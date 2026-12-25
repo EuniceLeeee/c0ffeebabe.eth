@@ -690,6 +690,17 @@ export class BackrunOverlayGraph {
   private sourceBlock = 0;
   private sourceBlockHash = "";
   private sourceGeneration = 0;
+  private pendingSourceGeneration: number | undefined;
+  private resolvedGraphGeneration = 0;
+  private readonly publicQuotesReplacedListeners = new Set<
+    (event: {
+      readonly session: NativeJointGraphSession | null;
+      readonly headNumber: number;
+      readonly headHash: string;
+      readonly graphGeneration: number;
+      readonly quoteCount: number;
+    }) => void
+  >();
 
   constructor(
     input: {
@@ -759,6 +770,49 @@ export class BackrunOverlayGraph {
 
   get currentSourceGeneration(): number {
     return this.sourceGeneration;
+  }
+
+  /**
+   * Monotonic resolved graph generation (`P0-D6`): incremented strictly AFTER `resolveHead`
+   * succeeds (when `applyPricing` runs with `deferGenerationCommit: true`) and on intra-block
+   * `replacePublicQuotes` swaps.
+   */
+  get graphGeneration(): number {
+    return this.resolvedGraphGeneration;
+  }
+
+  /**
+   * Commits the pending pricing generation and advances `graphGeneration` strictly AFTER
+   * `resolveHead` has succeeded (`P0-D6`). Never call before head resolution succeeds.
+   */
+  commitResolvedHeadGeneration(explicitGeneration?: number): number {
+    const targetSourceGen =
+      explicitGeneration !== undefined
+        ? explicitGeneration
+        : (this.pendingSourceGeneration ?? this.sourceGeneration);
+    this.pendingSourceGeneration = undefined;
+    this.sourceGeneration = targetSourceGen;
+    this.resolvedGraphGeneration = Math.max(this.resolvedGraphGeneration + 1, targetSourceGen);
+    return this.resolvedGraphGeneration;
+  }
+
+  /**
+   * Subscribes to mid-block `replacePublicQuotes` mutations so the runtime can notify Rust
+   * via lightweight `swapJointSession(session, graphGeneration)` (`ARCH-05`, `P0-D6`).
+   */
+  onPublicQuotesReplaced(
+    listener: (event: {
+      readonly session: NativeJointGraphSession | null;
+      readonly headNumber: number;
+      readonly headHash: string;
+      readonly graphGeneration: number;
+      readonly quoteCount: number;
+    }) => void,
+  ): () => void {
+    this.publicQuotesReplacedListeners.add(listener);
+    return () => {
+      this.publicQuotesReplacedListeners.delete(listener);
+    };
   }
 
   get ready(): boolean {
@@ -1354,11 +1408,24 @@ export class BackrunOverlayGraph {
           (this.edgesById.has(q.edgeId) && !this.publicQuotes.has(q.edgeId))) continue;
       next.set(q.edgeId, q);
     }
+    let publicQuotesChanged = false;
     const retired: number[] = [];
     for (const [id, old] of this.publicQuotes) {
       const replacement = next.get(id);
       if (replacement && replacement.edge.tokenIn === old.edge.tokenIn &&
-          replacement.edge.tokenOut === old.edge.tokenOut && replacement.edge.instanceKey === old.edge.instanceKey) continue;
+          replacement.edge.tokenOut === old.edge.tokenOut && replacement.edge.instanceKey === old.edge.instanceKey) {
+        if (
+          replacement.amountIn !== old.amountIn ||
+          replacement.amountOut !== old.amountOut ||
+          replacement.maxInput !== old.maxInput ||
+          replacement.expiresAtMs !== old.expiresAtMs ||
+          replacement.program !== old.program
+        ) {
+          publicQuotesChanged = true;
+        }
+        continue;
+      }
+      publicQuotesChanged = true;
       this.edgesById.delete(id);
       this.standbyEdgeIds.delete(id);
       const slot = this.slotByEdgeId.get(id);
@@ -1369,6 +1436,9 @@ export class BackrunOverlayGraph {
         this.markSlotMutated(slot);
         this.freeSlots.push(slot);
       }
+    }
+    if (!publicQuotesChanged && next.size !== this.publicQuotes.size) {
+      publicQuotesChanged = true;
     }
     this.publicQuotes.clear();
     for (const [id, quote] of next) {
@@ -1448,6 +1518,30 @@ export class BackrunOverlayGraph {
       this.updateStandbySlots(standbyIdsToSync, []);
     } else {
       this.updateStandbySlots(standbyIdsToSync, retired);
+    }
+    if (
+      publicQuotesChanged ||
+      hadDemotion ||
+      newlyPromotedQuotedIds.length > 0 ||
+      retired.length > 0
+    ) {
+      this.resolvedGraphGeneration++;
+      if (this.publicQuotesReplacedListeners.size > 0) {
+        const event = Object.freeze({
+          session: this.getNativeSession(),
+          headNumber: this.sourceBlock,
+          headHash: this.sourceBlockHash,
+          graphGeneration: this.resolvedGraphGeneration,
+          quoteCount: this.publicQuotes.size,
+        });
+        for (const listener of [...this.publicQuotesReplacedListeners]) {
+          try {
+            listener(event);
+          } catch {
+            // Isolate mid-block swap notification failures from public quote updates.
+          }
+        }
+      }
     }
   }
 
@@ -1642,10 +1736,38 @@ export class BackrunOverlayGraph {
   }
 
   /**
+   * Read-only handle to the live native Rust `JointGraphSession` (`null` before initial rebuild
+   * or when an injected JS mock `sessionFactory` is active).
+   */
+  getNativeSession(): NativeJointGraphSession | null {
+    if (this.sessionFactory) return null;
+    return this.session ?? null;
+  }
+
+  /**
+   * Read-only snapshot of active `edgeId -> rustSlot` mappings for in-process Rust Frozen Closure
+   * enumeration inside `HotPipelineEngine`.
+   */
+  getEdgeSlotMap(): Readonly<Record<string, number>> {
+    const out: Record<string, number> = {};
+    for (const [edgeId, slot] of this.slotByEdgeId.entries()) {
+      out[edgeId] = slot;
+    }
+    return Object.freeze(out);
+  }
+
+  /**
    * Project one complete BlockScan pricing publication. The first call (or a
    * topology change) rebuilds the session; later calls push only changed rows.
+   *
+   * When `opts.deferGenerationCommit` is true (`P0-D6`), `sourceGeneration` and `graphGeneration`
+   * are NOT incremented here; the caller MUST invoke `commitResolvedHeadGeneration()` strictly
+   * AFTER `resolveHead` succeeds.
    */
-  applyPricing(pricing: EffectiveEnumerationPricing): ApplyPricingResult {
+  applyPricing(
+    pricing: EffectiveEnumerationPricing,
+    opts?: { readonly deferGenerationCommit?: boolean },
+  ): ApplyPricingResult {
     const startedMs = performance.now();
     try {
     const edges = pricing.graph.edges;
@@ -1706,7 +1828,13 @@ export class BackrunOverlayGraph {
     }
     this.sourceBlock = pricing.sourceBlock;
     this.sourceBlockHash = pricing.sourceBlockHash.toLowerCase();
-    this.sourceGeneration = pricing.generation;
+    if (opts?.deferGenerationCommit) {
+      this.pendingSourceGeneration = pricing.generation;
+    } else {
+      this.pendingSourceGeneration = undefined;
+      this.sourceGeneration = pricing.generation;
+      this.resolvedGraphGeneration = Math.max(this.resolvedGraphGeneration + 1, pricing.generation);
+    }
     this.appliedPricing = pricing.effectiveMids;
     return { mode: !rebuild && !applied && !removed ? "unchanged" : mode, applied, removed, sourceBlock: this.sourceBlock };
     } finally {
@@ -4871,6 +4999,32 @@ export class BackrunOverlayGraph {
     }
     this.valuationPathCache.set(tok, null);
     return null;
+  }
+
+  /** Resolves funding token addresses (or active default funding tokens) to Rust `JointGraphSession` `u32` token IDs. */
+  resolveFundingTokenIds(tokens?: readonly string[]): number[] {
+    return Array.from(this.resolveFundingForOverlay(tokens).fundingIds);
+  }
+
+  /**
+   * Exact rational `(num, den)` converting 1 raw unit of `tokenAddr` into WETH wei along
+   * `resolveValuationPathToWeth` (exact product of hop quotes, zero `oneWethRaw` quantization drift).
+   */
+  resolveValuationRatioToWeth(
+    tokenAddr: string,
+  ): { readonly num: bigint; readonly den: bigint } | null {
+    const tok = tokenAddr.toLowerCase();
+    if (tok === WETH_LOWER || tok === ZERO_ADDR) return { num: 1n, den: 1n };
+    const path = this.resolveValuationPathToWeth(tok);
+    if (!path || path.length === 0) return null;
+    let num = 1n;
+    let den = 1n;
+    for (const step of path) {
+      if (step.amountIn <= 0n || step.amountOut <= 0n) return null;
+      num *= step.amountOut;
+      den *= step.amountIn;
+    }
+    return num > 0n && den > 0n ? { num, den } : null;
   }
 
   /** Raw units of `tokenAddr` in WETH wei, hop-by-hop floor division (conservative). */

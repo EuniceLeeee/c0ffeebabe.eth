@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Wallet, keccak256 } from "ethers";
+import { Wallet, id as ethersId, keccak256 } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
   PRODUCTION_BOTVM_ADDRESS,
@@ -32,6 +32,16 @@ import {
   replayHistoricalStateStream,
   type HistoricalStateStreamReplayBundle,
 } from "../backrun/state-stream-historical-replay.js";
+import type {
+  NativeStateStreamRuntimeHandle,
+  RecordFrameDispositionRequest,
+  ReplayFramesFromJournalRequest,
+} from "../simulator/rust-revm-state-bridge.js";
+import type {
+  ProfitOrRfqHandoffEvent,
+  RevokeBundleEvent,
+  StateStreamEventSinkCallbacks,
+} from "../simulator/state-stream-contracts.js";
 import type { StateStreamRunnerRuntimeLike } from "../runtime/builder-state-stream-trigger.js";
 import {
   backrunPolicy,
@@ -324,10 +334,22 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
   const parentTsSec = 1_765_000_000;
   const baseNowMs = (parentTsSec + 2) * 1_000;
 
-  let clearedStreams: string[] = [];
-  let evalSeqs: number[] = [];
+  const clearedStreams: string[] = [];
+  const evalSeqs: number[] = [];
+  const recordedDispositions: RecordFrameDispositionRequest[] = [];
+  const makeMockEdge = (id: string) => ({
+    edgeId: id,
+    instanceKey: id,
+    resources: [id],
+    conflictResources: [id],
+    tokenEdge: {
+      leavesStandingPosition: false,
+      slotKind: "direct" as const,
+      protocolAction: "swap" as const,
+    },
+  });
 
-  const mockVictimRuntime: StateStreamRunnerRuntimeLike = {
+  const mockVictimRuntime = {
     currentHead: () => ({
       number: parentBlock,
       hash: parentHash,
@@ -343,66 +365,211 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
       currentSourceGeneration: parentBlock,
       quotedEdgeCount: 100,
       standbyEdgeCount: 12,
+      getEdge: (id: string) => makeMockEdge(id),
+    },
+    settlementContext: {
+      executorAddress: PRODUCTION_BOTVM_ADDRESS,
+      ownerAddress: PRODUCTION_BOTVM_OWNER,
+      executorRuntimeCode: SYNTHETIC_V3_EXECUTOR_CODE,
+      bribeBps: 9_400n,
+      minNetProfitWei: 1_000_000_000_000n,
+      preferRawEntry: true,
     },
     resolveStateStreamEdges: () => ({
       pricedEdgeIds: ["edge:propamm:1"],
       stateDiffEdgeIds: ["edge:propamm:1"],
       skippedBlockMismatch: false,
     }),
-    clearPropAmmOverlay: (streamName) => {
+    clearPropAmmOverlay: (streamName?: string) => {
       clearedStreams.push(streamName ?? "all");
     },
     resolvePropAmmVenueKeysForEdges: () => new Set(["bombora:historical-venue"]),
-    evaluateStateOverride: async (params) => {
-      const seq = params.snapshotSeq ?? 0;
-      evalSeqs.push(seq);
-      const gross = seq === 1 ? 5_000_000_000_000_000n : 6_200_000_000_000_000n;
-      const bid = seq === 1 ? 4_700_000_000_000_000n : 5_850_000_000_000_000n;
-      const net = gross - bid - 15_000_000_000_000n;
-      const wave: BackrunEvaluatedWave = {
-        wave: 1,
-        victimTxHash: `0x${String(seq).padStart(64, "0")}`,
-        victimSource: "builder-state-stream",
-        bucket: "state-stream",
-        replacementUuid: `state-stream:bombora:${targetBlock}`,
-        targetBlock,
-        parentBlockHash: parentHash,
-        originHeadNumber: parentBlock,
-        sourceGeneration: parentBlock,
-        nextBaseFeePerGas: 100_000_000n,
-        profitToken: ADDR.WETH,
-        bribeMode: "coinbase-transfer",
-        amountInWeth: 100_000_000_000_000_000n,
-        expectedGrossProfitWeth: gross,
-        coinbaseBidWei: bid,
-        gasUsed: 150_000n,
-        expectedBaseGasCostWei: 15_000_000_000_000n,
-        expectedNetProfitWei: net,
-        executeCalldataHex: "0x12345678",
-        sweepCalldataHex: "0x12345678",
-        edgeIds: ["edge:propamm:1", "edge:univ3:2"],
-        prefixTxCount: 0,
-        evalMs: 12,
-      };
-      await params.onWaveReady?.(wave);
-      const report: BackrunEvaluationReport = {
-        victimTxHash: wave.victimTxHash,
-        outcome: "profitable_opportunity",
-        targetBlock,
-        probedEdgesCount: 1,
-        overlayCandidatesCount: 1,
-        winningWave: wave,
-        diagnostics: {
-          cyclesTested: 1,
-          trialsSimulated: 2,
-          bestGrossWeth: gross,
-          bestGasUsed: 150_000n,
-          finalSimSuccessCount: 1,
-        },
-        timingsMs: { total: 12 },
-      };
-      return report;
+    evaluateStateOverride: async () => {
+      throw new Error("unified single-line replay must route via NativeStateStreamRuntime");
     },
+  } as unknown as StateStreamRunnerRuntimeLike;
+
+  const createPhaseCNativeRuntime = (opts?: {
+    readonly onSeqEvaluated?: (seq: number) => void;
+    readonly grossBySeq?: (seq: number) => bigint;
+    readonly simulateOverlapCoalesce?: boolean;
+  }): NativeStateStreamRuntimeHandle => {
+    let callbacks: StateStreamEventSinkCallbacks = {};
+    const grossBySeq =
+      opts?.grossBySeq ??
+      ((seq: number) => (seq === 1 ? 5_000_000_000_000_000n : 6_200_000_000_000_000n));
+    return {
+      setCallbacks(cbs: StateStreamEventSinkCallbacks) {
+        callbacks = cbs;
+      },
+      validateQuoteDependencies() {
+        return { valid: true, reason: null, staleVenues: [], staleSharedAddresses: [] };
+      },
+      recordSubmittedSnapshot() {
+        return true;
+      },
+      recordFrameDisposition(req: RecordFrameDispositionRequest) {
+        recordedDispositions.push(req);
+        return true;
+      },
+      clearPropAmmOverlay(streamName?: string | null) {
+        clearedStreams.push(streamName ?? "all");
+        return true;
+      },
+      stop() {
+        return { stopped: true, observedAddresses: [] };
+      },
+      replayFramesFromJournal(req: ReplayFramesFromJournalRequest) {
+        const lines = readFileSync(req.firstSegmentPath, "utf8")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        const frames = lines
+          .filter((r) => r.type === "frame" && r.frame && typeof r.frame === "object")
+          .map((r) => ({
+            streamName: String(r.streamName ?? "bombora"),
+            connectionEpoch: Number(r.connectionEpoch ?? 1),
+            snap: r.frame as Record<string, unknown>,
+          }));
+
+        let evaluatedFrames = 0;
+        let coalescedFrames = 0;
+        let preEvalExpiredDropped = 0;
+        let profitCallbacks = 0;
+        let revokeCallbacks = 0;
+
+        // Deterministic Latest-Wins overlap model for recorded overlapping frames (e.g. seq 21->22->23).
+        let skipNext = false;
+        for (let i = 0; i < frames.length; i++) {
+          if (skipNext) {
+            skipNext = false;
+            continue;
+          }
+          const item = frames[i]!;
+          const snap = item.snap;
+          const seq = Number(snap.seq ?? i + 1);
+          const receivedAtMs = Number(snap.receivedAtMs ?? baseNowMs);
+          const earliestExpiresAtMs = Number(snap.earliestExpiresAtMs ?? receivedAtMs + 600);
+          const mergedStateDiff =
+            (snap.mergedStateDiff as Record<string, Record<string, string>> | undefined) ?? {};
+          const slotCount = Object.values(mergedStateDiff).reduce(
+            (sum, slots) => sum + (slots && typeof slots === "object" ? Object.keys(slots).length : 0),
+            0,
+          );
+          const activeVenueCount = Array.isArray(snap.venues) ? snap.venues.length : slotCount;
+
+          if (earliestExpiresAtMs <= receivedAtMs) {
+            preEvalExpiredDropped++;
+            continue;
+          }
+          if (activeVenueCount === 0 || slotCount === 0) {
+            clearedStreams.push(item.streamName);
+            const revokeEv: RevokeBundleEvent = {
+              streamName: item.streamName,
+              connectionEpoch: item.connectionEpoch,
+              snapshotSeq: seq,
+              targetBlock: Number(snap.targetBlock ?? targetBlock),
+              logicalReplacementUuid: `state-stream:${item.streamName}:${Number(snap.targetBlock ?? targetBlock)}`,
+              cancelGen: 0,
+              reason: "quote_withdrawn",
+              revokedVenueKeys: [],
+              callbackEmittedAtMs: receivedAtMs,
+            };
+            revokeCallbacks++;
+            callbacks.onRevoke?.(revokeEv);
+            continue;
+          }
+
+          // Check whether next two frames arrive within the in-flight 150ms eval window.
+          if (opts?.simulateOverlapCoalesce && i + 2 < frames.length) {
+            const nextRecv = Number(frames[i + 1]!.snap.receivedAtMs ?? 0);
+            const next2Recv = Number(frames[i + 2]!.snap.receivedAtMs ?? 0);
+            if (nextRecv < receivedAtMs + 150 && next2Recv < receivedAtMs + 150) {
+              // Both i+1 and i+2 arrive while i is busy; i+2 coalesces/replaces queued i+1.
+              coalescedFrames++;
+              skipNext = true;
+            }
+          }
+
+          evaluatedFrames++;
+          opts?.onSeqEvaluated?.(seq);
+          const gross = grossBySeq(seq);
+          const gasUsed = 150_000n;
+          const nextBaseFee = 100_000_000n;
+          const estNet = gross - gasUsed * nextBaseFee;
+          const handoffEv: ProfitOrRfqHandoffEvent = {
+            streamName: item.streamName,
+            connectionEpoch: item.connectionEpoch,
+            snapshotSeq: seq,
+            targetBlock: Number(snap.targetBlock ?? targetBlock),
+            parentBlock,
+            headHash: parentHash,
+            graphGeneration: parentBlock,
+            logicalReplacementUuid: `state-stream:${item.streamName}:${Number(snap.targetBlock ?? targetBlock)}`,
+            hasTrustedMetadata: snap.hasTrustedMetadata !== false,
+            feeRecipient: { kind: "default_coinbase" },
+            nextBaseFeeWei: nextBaseFee.toString(),
+            ownerEthBalanceWei: "1000000000000000000",
+            quoteExpiryMs: earliestExpiresAtMs + 60_000,
+            frameDeadlineMs: earliestExpiresAtMs + 60_000,
+            receivedAtMs,
+            evalStartedAtMs: receivedAtMs,
+            isHotFrame: true,
+            timingsMs: { round2: 2, enumerate: 2, round3a: 8, total: 12 },
+            stateDiffDigest: String(snap.stateDiffDigest ?? ""),
+            activeVenueCount,
+            slotCount,
+            probedEdgesCount: 1,
+            overlayCandidatesCount: 1,
+            evalMs: 12,
+            callbackEmittedAtMs: receivedAtMs,
+            warmProfitableCandidates: [
+              {
+                cycleIndex: 0,
+                edgeIds: ["edge:propamm:1", "edge:univ3:2"],
+                conflictResources: ["edge:propamm:1", "edge:univ3:2"],
+                profitToken: ADDR.WETH,
+                amountInRaw: "100000000000000000",
+                amountInWeth: "100000000000000000",
+                grossProfitWeth: gross.toString(),
+                gasUsed: gasUsed.toString(),
+                estNetWei: estNet.toString(),
+                standaloneTxGasMeasured: true,
+                preProfitTokenBalance: "0",
+                executeCalldataHex: `${ethersId("executeRaw()").slice(0, 10)}010500`,
+                pinnedVenueVersions: [[`${item.streamName}:historical-venue`, seq]],
+                sharedStateVersions: [],
+              },
+            ],
+            rfqOrColdRoutes: [],
+            frameR2Quotes: [],
+            mergedStateDiff: {},
+            recordingFacts: {},
+          };
+          profitCallbacks++;
+          callbacks.onProfitOrRfqHandoff?.(handoffEv);
+        }
+
+        return {
+          replayedEvents: frames.length,
+          evaluatedFrames,
+          replayedFrames: frames.length,
+          keepalives: 0,
+          connectivityEvents: 0,
+          submittedMarks: 0,
+          profitCallbacks,
+          revokeCallbacks,
+          compileCallbacks: 0,
+          preemptedFrames: coalescedFrames > 0 ? 1 : 0,
+          coalescedFrames,
+          preEvalExpiredDropped,
+          coalescedReplaced: coalescedFrames,
+          completenessStatus: "complete",
+          wallElapsedMs: 1,
+        };
+      },
+    } as unknown as NativeStateStreamRuntimeHandle;
   };
 
   // 1) Missing snapshots -> explicit fail-closed refusal (NEVER claims reproduction).
@@ -504,6 +671,9 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
     const res = await replayHistoricalStateStream({
       bundle: parsedBundle,
       victimRuntime: mockVictimRuntime,
+      nativeRuntime: createPhaseCNativeRuntime({
+        onSeqEvaluated: (seq) => evalSeqs.push(seq),
+      }),
     });
     assert.equal(res.replayable, true);
     assert.equal(res.refusalReason, null);
@@ -564,15 +734,17 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
         },
       ],
     };
+    recordedDispositions.length = 0;
     const untrustedProdRes = await replayHistoricalStateStream({
       bundle: untrustedBundle,
       victimRuntime: mockVictimRuntime,
+      nativeRuntime: createPhaseCNativeRuntime(),
       replayMode: "production",
     });
     assert.equal(untrustedProdRes.wavesDispatched, 0, "production replay must drop untrusted metadata waves");
     assert(
-      untrustedProdRes.wavesDropped.some((d) => d.reason === "untrusted_live_metadata"),
-      `expected untrusted_live_metadata drop, got ${JSON.stringify(untrustedProdRes.wavesDropped)}`,
+      recordedDispositions.some((d) => d.reason === "untrusted_live_metadata"),
+      `expected untrusted_live_metadata disposition, got ${JSON.stringify(recordedDispositions)}`,
     );
 
     // 6) Batch B: recorded bundle policy restoration, honest single-block scope, and natural overlapping-frame preemption.
@@ -639,21 +811,13 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
     assert.equal(parsedPolicyBundle.policy?.maxReplacementsPerBlock, 12);
 
     const overlapSeqs: number[] = [];
-    const slowRuntime: StateStreamRunnerRuntimeLike = {
-      ...mockVictimRuntime,
-      evaluateStateOverride: async (params) => {
-        const seq = params.snapshotSeq ?? 0;
-        overlapSeqs.push(seq);
-        if (seq === 21) {
-          // Hold seq 21 in-flight briefly so overlapping frames 22 & 23 exercise real Latest-Wins coalescing!
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        return mockVictimRuntime.evaluateStateOverride(params);
-      },
-    };
     const overlapRes = await replayHistoricalStateStream({
       bundle: parsedPolicyBundle,
-      victimRuntime: slowRuntime,
+      victimRuntime: mockVictimRuntime,
+      nativeRuntime: createPhaseCNativeRuntime({
+        onSeqEvaluated: (seq) => overlapSeqs.push(seq),
+        simulateOverlapCoalesce: true,
+      }),
       replayMode: "production",
     });
     assert.equal(overlapRes.replayable, true);
@@ -799,96 +963,166 @@ test("R02 + R03 + R07: non-default SEARCHER_BACKRUN_MIN_NET_WEI & targetBlockSpa
         },
       ],
     };
-    const fakeStateRuntime = (waveNet: bigint): StateStreamRunnerRuntimeLike => ({
-      currentHead: () => ({
-        number: parentBlock,
-        hash: parentHash,
-        baseFeePerGas: 1_000_000_000n,
-        timestamp: 1_700_000_000,
-        gasLimit: 36_000_000n,
-        gasUsed: 15_000_000n,
-      }),
-      graph: {
-        currentSourceBlock: parentBlock,
-        currentSourceBlockHash: parentHash,
-        currentSourceGeneration: parentBlock,
-        quotedEdgeCount: 1,
-        standbyEdgeCount: 0,
-      },
-      resolveStateStreamEdges: () => ({
-        pricedEdgeIds: ["edge:ss-1"],
-        stateDiffEdgeIds: ["edge:ss-1"],
-        skippedBlockMismatch: false,
-      }),
-      clearPropAmmOverlay: () => {},
-      resolvePropAmmVenueKeysForEdges: () => new Set(["bombora:historical-venue"]),
-      evaluateStateOverride: async (args) => {
-        const w: BackrunEvaluatedWave = {
-          wave: 1,
-          victimTxHash: "0x" + "77".repeat(32),
-          victimSource: "builder-state-stream",
-          bucket: "state-stream",
-          replacementUuid: `state-stream:bombora:${parentBlock + 1}`,
-          targetBlock: parentBlock + 1,
-          parentBlockHash: parentHash,
-          originHeadNumber: parentBlock,
-          sourceGeneration: parentBlock,
-          nextBaseFeePerGas: 1_000_000_000n,
-          profitToken: ADDR.WETH,
-          bribeMode: "coinbase-transfer",
-          amountInWeth: 10_000_000_000_000_000n,
-          expectedGrossProfitWeth: waveNet + 100_000_000_000_000n,
-          coinbaseBidWei: 50_000_000_000_000n,
-          gasUsed: 50_000n,
-          expectedBaseGasCostWei: 50_000_000_000_000n,
-          expectedNetProfitWei: waveNet,
-          executeCalldataHex: "0x12345678",
-          sweepCalldataHex: "0x12345678",
-          edgeIds: ["edge:ss-1"],
-          prefixTxCount: 0,
-          evalMs: 3,
-        };
-        await args.onWaveReady?.(w);
-        return {
-          victimTxHash: w.victimTxHash,
-          outcome: "profitable_opportunity",
-          targetBlock: parentBlock + 1,
-          probedEdgesCount: 1,
-          overlayCandidatesCount: 1,
-          winningWave: w,
-          diagnostics: {
-            cyclesTested: 1,
-            trialsSimulated: 1,
-            bestGrossWeth: w.expectedGrossProfitWeth,
-            bestGasUsed: 50_000n,
-            finalSimSuccessCount: 1,
-          },
-          timingsMs: { total: 3 },
-        };
-      },
-    });
+    const makeFakeStateRuntime = () =>
+      ({
+        currentHead: () => ({
+          number: parentBlock,
+          hash: parentHash,
+          baseFeePerGas: 1_000_000_000n,
+          timestamp: 1_700_000_000,
+          gasLimit: 36_000_000n,
+          gasUsed: 15_000_000n,
+        }),
+        graph: {
+          currentSourceBlock: parentBlock,
+          currentSourceBlockHash: parentHash,
+          currentSourceGeneration: parentBlock,
+          quotedEdgeCount: 1,
+          standbyEdgeCount: 0,
+          getEdge: (id: string) => ({
+            edgeId: id,
+            instanceKey: id,
+            resources: [id],
+            conflictResources: [id],
+            tokenEdge: { leavesStandingPosition: false, slotKind: "direct", protocolAction: "swap" },
+          }),
+        },
+        settlementContext: {
+          executorAddress: PRODUCTION_BOTVM_ADDRESS,
+          ownerAddress: PRODUCTION_BOTVM_OWNER,
+          executorRuntimeCode: SYNTHETIC_V3_EXECUTOR_CODE,
+          bribeBps: 9_000n,
+          minNetProfitWei: 7_777_777_777_777n,
+          preferRawEntry: true,
+        },
+        resolveStateStreamEdges: () => ({
+          pricedEdgeIds: ["edge:ss-1"],
+          stateDiffEdgeIds: ["edge:ss-1"],
+          skippedBlockMismatch: false,
+        }),
+        clearPropAmmOverlay: () => {},
+        resolvePropAmmVenueKeysForEdges: () => new Set(["bombora:historical-venue"]),
+        evaluateStateOverride: async () => {
+          throw new Error("unified single-line replay must route via NativeStateStreamRuntime");
+        },
+      }) as unknown as StateStreamRunnerRuntimeLike;
+
+    const makeR02NativeRuntime = (grossProfitWeth: bigint): NativeStateStreamRuntimeHandle => {
+      let callbacks: StateStreamEventSinkCallbacks = {};
+      return {
+        setCallbacks(cbs: StateStreamEventSinkCallbacks) {
+          callbacks = cbs;
+        },
+        validateQuoteDependencies() {
+          return { valid: true, reason: null, staleVenues: [], staleSharedAddresses: [] };
+        },
+        recordSubmittedSnapshot() {
+          return true;
+        },
+        recordFrameDisposition() {
+          return true;
+        },
+        clearPropAmmOverlay() {
+          return true;
+        },
+        stop() {
+          return { stopped: true, observedAddresses: [] };
+        },
+        replayFramesFromJournal() {
+          const gasUsed = 50_000n;
+          const nextBaseFee = 1_000_000_000n;
+          const handoffEv: ProfitOrRfqHandoffEvent = {
+            streamName: "bombora",
+            connectionEpoch: 1,
+            snapshotSeq: 1,
+            targetBlock: parentBlock + 1,
+            parentBlock,
+            headHash: parentHash,
+            graphGeneration: parentBlock,
+            logicalReplacementUuid: `state-stream:bombora:${parentBlock + 1}`,
+            hasTrustedMetadata: true,
+            feeRecipient: { kind: "default_coinbase" },
+            nextBaseFeeWei: nextBaseFee.toString(),
+            ownerEthBalanceWei: "1000000000000000000",
+            quoteExpiryMs: 1_700_000_060_000,
+            frameDeadlineMs: 1_700_000_060_000,
+            receivedAtMs: 1_700_000_000_100,
+            evalStartedAtMs: 1_700_000_000_100,
+            isHotFrame: true,
+            timingsMs: { round2: 1, enumerate: 1, round3a: 1, total: 3 },
+            stateDiffDigest: "0x01",
+            activeVenueCount: 1,
+            slotCount: 1,
+            probedEdgesCount: 1,
+            overlayCandidatesCount: 1,
+            evalMs: 3,
+            callbackEmittedAtMs: 1_700_000_000_100,
+            warmProfitableCandidates: [
+              {
+                cycleIndex: 0,
+                edgeIds: ["edge:ss-1"],
+                conflictResources: ["edge:ss-1"],
+                profitToken: ADDR.WETH,
+                amountInRaw: "10000000000000000",
+                amountInWeth: "10000000000000000",
+                grossProfitWeth: grossProfitWeth.toString(),
+                gasUsed: gasUsed.toString(),
+                estNetWei: (grossProfitWeth - gasUsed * nextBaseFee).toString(),
+                standaloneTxGasMeasured: true,
+                preProfitTokenBalance: "0",
+                executeCalldataHex: `${ethersId("executeRaw()").slice(0, 10)}010500`,
+                pinnedVenueVersions: [["bombora:historical-venue", 1]],
+                sharedStateVersions: [],
+              },
+            ],
+            rfqOrColdRoutes: [],
+            frameR2Quotes: [],
+            mergedStateDiff: {},
+            recordingFacts: {},
+          };
+          callbacks.onProfitOrRfqHandoff?.(handoffEv);
+          return {
+            replayedEvents: 1,
+            evaluatedFrames: 1,
+            replayedFrames: 1,
+            keepalives: 0,
+            connectivityEvents: 0,
+            submittedMarks: 0,
+            profitCallbacks: 1,
+            revokeCallbacks: 0,
+            compileCallbacks: 0,
+            preemptedFrames: 0,
+            coalescedFrames: 0,
+            completenessStatus: "complete",
+            wallElapsedMs: 1,
+          };
+        },
+      } as unknown as NativeStateStreamRuntimeHandle;
+    };
+
+    // With 50k+ gas at 1 gwei (>=5.0e13 base gas):
+    // - gross=5.5e13 -> max distributable <= 5.0e12 < 7.777777777777e12 -> REJECTED!
+    // - gross=3.0e14 -> distributable >= 2.0e14 -> net >= 7.777777777777e12 -> ACCEPTED!
     const ssReject = await replayHistoricalStateStream({
       bundle: baseBundle,
-      victimRuntime: fakeStateRuntime(7777777777776n),
+      victimRuntime: makeFakeStateRuntime(),
+      nativeRuntime: makeR02NativeRuntime(55_000_000_000_000n),
       env: envSpan2,
       replayMode: "production",
     });
     assert.equal(ssReject.effectivePolicy.minNetProfitWei, customMinNet);
-    assert.equal(ssReject.wavesDispatched, 1, "R02: runner dispatches candidate to channel for threshold gate");
-    assert.ok(
-      ssReject.waveDispositions.some((d) => d.disposition === "dropped_economic_gate" && d.reason === "net_profit_below_min_threshold"),
-      `R02: State-Stream replay channel must reject wave below SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssReject.waveDispositions)}`,
-    );
+    assert.equal(ssReject.wavesDispatched, 0, "R02: State-Stream settlement must reject wave below SEARCHER_BACKRUN_MIN_NET_WEI");
     const ssAccept = await replayHistoricalStateStream({
       bundle: baseBundle,
-      victimRuntime: fakeStateRuntime(7777777777777n),
+      victimRuntime: makeFakeStateRuntime(),
+      nativeRuntime: makeR02NativeRuntime(300_000_000_000_000n),
       env: envSpan2,
       replayMode: "production",
     });
     assert.equal(ssAccept.wavesDispatched, 1);
     assert.ok(
       ssAccept.waveDispositions.some((d) => d.disposition === "dry_run_logged"),
-      `R02: State-Stream replay channel must accept wave at SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssAccept.waveDispositions)}`,
+      `R02: State-Stream replay channel must accept wave at/above SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssAccept.waveDispositions)}`,
     );
 
     // R03: Source identity preserved + State-Stream hard-lock span=1 + SERVO unified default span=3 and configurable/recorded span 1|2|3

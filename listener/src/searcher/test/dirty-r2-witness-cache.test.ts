@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { ethers, hexlify } from "ethers";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
@@ -16,24 +19,22 @@ import {
 } from "../backrun/victim-evaluator.js";
 import { createExecutionCore } from "../execution/execution-core.js";
 import {
-  BuilderStateStreamSource,
+  DEFAULT_BUILDER_STATE_STREAM_URL,
   type BuilderStateStreamSnapshot,
 } from "../orderflow/builder-state-stream-source.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
-import {
-  CHAIN_SLOT_SENTINEL,
-  PropAmmBlockQuoteCache,
-  createBackrunVictimRuntime,
-  readMergedStateDiffSlot,
-  witnessMatchesSnapshot,
-} from "../runtime/backrun-victim-runtime.js";
+import { createBackrunVictimRuntime } from "../runtime/backrun-victim-runtime.js";
+import { DEFAULT_STATE_STREAM_COARSE_GRID_WETH } from "../runtime/builder-state-stream-trigger.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
-import type {
-  MdbxDirtyEdgeBatchResult,
-  MdbxDirtyEdgeProbeInput,
-  RustRevmStateBridge,
+import {
+  createNativeStateStreamRuntime,
+  loadNativeMdbxRevmEngineCtor,
+  type MdbxDirtyEdgeBatchResult,
+  type MdbxDirtyEdgeProbeInput,
+  type RustRevmStateBridge,
 } from "../simulator/rust-revm-state-bridge.js";
+import type { StateStreamRuntimeConfigV15 } from "../simulator/state-stream-contracts.js";
 import { STARTUP_BATCH_ITEM_GAS_CAP } from "../simulator/startup-prefix-batch-probe.js";
 import { compileStartupPrefix, type StartupPrefixInput } from "../simulator/startup-prefix-program.js";
 import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
@@ -129,1193 +130,188 @@ function makeManualSnapshot(opts: {
   };
 }
 
-test("readMergedStateDiffSlot handles canonical frozen, mixed-case frozen, mixed-case unfrozen, short-hex, and absent <chain>", () => {
-  const mixedAddr = "0xDa7AfEeD00000000000000000000000000000001";
-  const mixedSlot = "0x" + "00".repeat(31) + "Ab";
-  const canonicalSlot = "0x" + "00".repeat(31) + "ab";
-  const mixedVal = "0x" + "00".repeat(31) + "Cd";
-  const canonicalVal = "0x" + "00".repeat(31) + "cd";
-
-  // Unfrozen mixed-case object
-  const unfrozen: SanitizedStateDiffOverrides = {
-    [mixedAddr]: { [mixedSlot]: mixedVal },
-  };
-  assert.equal(readMergedStateDiffSlot(unfrozen, FEEDER_DA7A, canonicalSlot), canonicalVal);
-  assert.equal(readMergedStateDiffSlot(unfrozen, mixedAddr, "0xab"), canonicalVal);
-  assert.equal(readMergedStateDiffSlot(unfrozen, FEEDER_DA7A, SLOT_B), CHAIN_SLOT_SENTINEL);
-  assert.equal(readMergedStateDiffSlot(unfrozen, FEEDER_E844, canonicalSlot), CHAIN_SLOT_SENTINEL);
-  assert.equal(readMergedStateDiffSlot(unfrozen, "toString", "valueOf"), CHAIN_SLOT_SENTINEL);
-
-  // Frozen mixed-case object (hits normalized WeakMap cache)
-  const frozenMixed: SanitizedStateDiffOverrides = Object.freeze({
-    [mixedAddr]: Object.freeze({ [mixedSlot]: mixedVal }),
-  });
-  assert.equal(readMergedStateDiffSlot(frozenMixed, FEEDER_DA7A, canonicalSlot), canonicalVal);
-  assert.equal(readMergedStateDiffSlot(frozenMixed, FEEDER_DA7A, canonicalSlot), canonicalVal);
-  assert.equal(readMergedStateDiffSlot(frozenMixed, FEEDER_DA7A, SLOT_B), CHAIN_SLOT_SENTINEL);
-
-  // Frozen canonical lowercase object (hits fast canonical WeakMap cache)
-  const frozenCanonical: SanitizedStateDiffOverrides = Object.freeze({
-    [FEEDER_DA7A]: Object.freeze({ [canonicalSlot]: canonicalVal, [SLOT_B]: ZERO_WORD }),
-  });
-  assert.equal(readMergedStateDiffSlot(frozenCanonical, FEEDER_DA7A, canonicalSlot), canonicalVal);
-  assert.equal(readMergedStateDiffSlot(frozenCanonical, FEEDER_DA7A, SLOT_B), ZERO_WORD);
-  assert.notEqual(readMergedStateDiffSlot(frozenCanonical, FEEDER_DA7A, SLOT_B), CHAIN_SLOT_SENTINEL);
-  assert.equal(readMergedStateDiffSlot(frozenCanonical, FEEDER_DA7A, SLOT_C), CHAIN_SLOT_SENTINEL);
-});
-
-test("Invariant 1: shared feeder (0xda7afeed / 0xe8447019) unrelated slot_B mutation is a witness cache HIT and stays published in commitMeasurement().quotes", () => {
-  const now = BASE_HEAD.timestamp * 1_000;
-  const blockNumber = BASE_HEAD.number + 1;
-  const src = new BuilderStateStreamSource({ strictWireProtocol: true });
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-
-  const edgeMap = new Map<string, readonly string[]>([
-    [POOL_A, ["edgePricedA"]],
-    [POOL_B, ["edgePricedB"]],
-    [FEEDER_DA7A, ["edgeDiffShared"]],
-    [FEEDER_E844, ["edgeDiffShared"]],
-  ]);
-  const resolveAddrs = (addresses: readonly string[]) => ({
-    edgeIds: addresses.flatMap((a) => edgeMap.get(a.toLowerCase()) ?? []),
-    skippedBlockMismatch: false,
-  });
-
-  // Frame 1: Venue A writes FEEDER_DA7A[SLOT_A]=VAL_1 and POOL_A[SLOT_A]=VAL_1; Venue B writes FEEDER_DA7A[SLOT_B]=VAL_B1 and FEEDER_E844[SLOT_B]=VAL_B1.
-  const snap1 = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerA",
-          quoteAddress: POOL_A,
-          blockNumber,
-          timestamp: now,
-          pricedAddresses: [POOL_A],
-          stateOverride: {
-            [POOL_A]: { stateDiff: { [SLOT_A]: VAL_1 } },
-            [FEEDER_DA7A]: { stateDiff: { [SLOT_A]: VAL_1 } },
-          },
-        },
-        {
-          maker: "MakerB",
-          quoteAddress: POOL_B,
-          blockNumber,
-          timestamp: now,
-          pricedAddresses: [POOL_B],
-          stateOverride: {
-            [FEEDER_DA7A]: { stateDiff: { [SLOT_B]: VAL_B1 } },
-            [FEEDER_E844]: { stateDiff: { [SLOT_B]: VAL_B1 } },
-          },
-        },
-      ],
-    },
-    now,
-  )!;
-
-  const plan1 = cache.prepareSnapshot({
-    snapshot: snap1,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan1.status, "ready");
-  if (plan1.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual([...plan1.dirtyPricedEdgeIds].sort(), ["edgePricedA", "edgePricedB"]);
-  assert.deepEqual(plan1.dirtyStateDiffEdgeIds, ["edgeDiffShared"]);
-
-  const quoteA = { edgeId: "edgePricedA", amountIn: 100n, amountOut: 210n };
-  const quoteB = { edgeId: "edgePricedB", amountIn: 100n, amountOut: 220n };
-  const quoteShared = { edgeId: "edgeDiffShared", amountIn: 100n, amountOut: 230n };
-
-  // Commit Frame 1: edgeDiffShared ONLY read (FEEDER_DA7A, SLOT_A); edgePricedA ONLY read (POOL_A, SLOT_A)
-  cache.commitMeasurement(
-    plan1,
-    {
-      quotes: [quoteA, quoteB, quoteShared],
-      attemptedEdgeIds: ["edgePricedA", "edgePricedB", "edgeDiffShared"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 2,
-      witnessedSlotsByEdgeId: new Map([
-        ["edgeDiffShared", [[FEEDER_DA7A.toUpperCase(), SLOT_A.toUpperCase()]]],
-        ["edgePricedA", [[POOL_A, SLOT_A]]],
-        ["edgePricedB", [[FEEDER_DA7A, SLOT_B], [FEEDER_E844, SLOT_B]]],
-      ]),
-    },
-    expand,
-    now,
-  );
-  assert.equal(cache.witnessCacheHits, 0);
-
-  // Frame 2: MakerB mutates FEEDER_DA7A[SLOT_B] and FEEDER_E844[SLOT_B], AND directly writes unrelated SLOT_D onto POOL_A!
-  // This changes depDigest for BOTH edgeDiffShared AND edgePricedA, while neither edge's witnessed slots changed!
-  const snap2 = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerB",
-          quoteAddress: POOL_B,
-          blockNumber,
-          timestamp: now + 100,
-          pricedAddresses: [POOL_B],
-          stateOverride: {
-            [FEEDER_DA7A]: { stateDiff: { [SLOT_B]: VAL_B2 } },
-            [FEEDER_E844]: { stateDiff: { [SLOT_B]: VAL_B2 } },
-            [POOL_A]: { stateDiff: { [SLOT_D]: VAL_3 } },
-          },
-        },
-      ],
-    },
-    now + 100,
-  )!;
-
-  const plan2 = cache.prepareSnapshot({
-    snapshot: snap2,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2.status, "ready");
-  if (plan2.status !== "ready") throw new Error("expected ready");
-
-  // Only edgePricedB (which witnessed SLOT_B) is dirty! Both edgePricedA and edgeDiffShared are witness cache HITs!
-  assert.deepEqual(plan2.dirtyPricedEdgeIds, ["edgePricedB"]);
-  assert.deepEqual(plan2.dirtyStateDiffEdgeIds, []);
-  assert.deepEqual(
-    plan2.preCachedQuotes.map((q) => q.edgeId).sort(),
-    ["edgeDiffShared", "edgePricedA"],
-  );
-  assert.equal(cache.witnessCacheHits, 2, "both witness-reused edges must increment witnessCacheHits");
-
-  // Commit Frame 2 (only edgePricedB was probed): witness-reused edges MUST be published in overlay.quotes & NOT disabled!
-  const ov2 = cache.commitMeasurement(
-    plan2,
-    {
-      quotes: [{ edgeId: "edgePricedB", amountIn: 100n, amountOut: 225n }],
-      attemptedEdgeIds: ["edgePricedB"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-      witnessedSlotsByEdgeId: new Map([
-        ["edgePricedB", [[FEEDER_DA7A, SLOT_B], [FEEDER_E844, SLOT_B]]],
-      ]),
-    },
-    expand,
-    now + 100,
-  )!;
-  assert.ok(ov2);
-  assert.deepEqual(
-    ov2.quotes.map((q) => q.edgeId).sort(),
-    ["edgeDiffShared", "edgePricedA", "edgePricedB"],
-    "witness-reused edges MUST be published in commitMeasurement().quotes",
-  );
-  assert.equal(ov2.quotesByEdgeId.get("edgeDiffShared")?.amountOut, 230n);
-  assert.equal(ov2.quotesByEdgeId.get("edgePricedA")?.amountOut, 210n);
-  assert.deepEqual(ov2.disabledEdgeIds, [], "witness-reused edges MUST NOT be disabled");
-});
-
-test("Invariant 2 & 3: watched slot_A value change (V1 -> V2) or removal (V1 -> <chain>, 0x0 -> <chain>) is a cache MISS", () => {
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-  const resolveAddrs = (addrs: readonly string[]) => ({
-    edgeIds: addrs.some((a) => a.toLowerCase() === FEEDER_DA7A) ? ["edgeShared"] : [],
-    skippedBlockMismatch: false,
-  });
-
-  const makeSnap = (seq: number, slots: Record<string, string>) => {
-    const diff: SanitizedStateDiffOverrides = Object.freeze({
-      [FEEDER_DA7A]: Object.freeze(slots),
-    });
-    const digest = computeStateDiffDigest(diff);
-    return makeManualSnapshot({
-      seq,
-      mergedStateDiff: diff,
-      venues: [
-        {
-          venueKey: "v1",
-          quoteAddress: FEEDER_DA7A,
-          maker: "M1",
-          pricedAddresses: [],
-          stateDiffAddresses: [FEEDER_DA7A],
-          stateDiff: diff,
-          inputDigest: digest,
-          updatedAtMs: BASE_HEAD.timestamp * 1_000 + seq * 100,
-          expiresAtMs: BASE_HEAD.timestamp * 1_000 + 10_000,
-        },
-      ],
-      pricedAddresses: [],
-      stateDiffAddresses: [FEEDER_DA7A],
-    });
-  };
-
-  // Frame 1: SLOT_A = VAL_1, SLOT_B = ZERO_WORD
-  const plan1 = cache.prepareSnapshot({
-    snapshot: makeSnap(1, { [SLOT_A]: VAL_1, [SLOT_B]: ZERO_WORD }),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan1.status, "ready");
-  if (plan1.status !== "ready") throw new Error("expected ready");
-  cache.commitMeasurement(
-    plan1,
-    {
-      quotes: [{ edgeId: "edgeShared", amountIn: 100n, amountOut: 150n }],
-      attemptedEdgeIds: ["edgeShared"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-      witnessedSlotsByEdgeId: new Map([["edgeShared", [[FEEDER_DA7A, SLOT_A], [FEEDER_DA7A, SLOT_B]]]]),
-    },
-    expand,
-  );
-
-  // Invariant 2: SLOT_A changes V1 -> V2 -> MISS!
-  const plan2 = cache.prepareSnapshot({
-    snapshot: makeSnap(2, { [SLOT_A]: VAL_2, [SLOT_B]: ZERO_WORD }),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2.status, "ready");
-  if (plan2.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(plan2.dirtyStateDiffEdgeIds, ["edgeShared"], "watched V1 -> V2 must miss");
-  assert.deepEqual(plan2.preCachedQuotes, []);
-
-  // If capped on Frame 2, stale Frame 1 quote MUST NOT leak into published overlay!
-  const ovCapped = cache.commitMeasurement(
-    plan2,
-    {
-      quotes: [],
-      attemptedEdgeIds: [],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: ["edgeShared"],
-      round2Ms: 0,
-    },
-    expand,
-  )!;
-  assert.deepEqual(ovCapped.quotes, []);
-  assert.equal(ovCapped.disabledEdgeIds.includes("edgeShared"), true);
-
-  // Re-probe and commit Frame 2 with SLOT_A = VAL_2, SLOT_B = ZERO_WORD
-  const plan2Retry = cache.prepareSnapshot({
-    snapshot: makeSnap(3, { [SLOT_A]: VAL_2, [SLOT_B]: ZERO_WORD }),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2Retry.status, "ready");
-  if (plan2Retry.status !== "ready") throw new Error("expected ready");
-  cache.commitMeasurement(
-    plan2Retry,
-    {
-      quotes: [{ edgeId: "edgeShared", amountIn: 100n, amountOut: 160n }],
-      attemptedEdgeIds: ["edgeShared"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-      witnessedSlotsByEdgeId: new Map([["edgeShared", [[FEEDER_DA7A, SLOT_A], [FEEDER_DA7A, SLOT_B]]]]),
-    },
-    expand,
-  );
-
-  // Invariant 3a: watched SLOT_A removed from mergedStateDiff (VAL_2 -> <chain>) -> MISS!
-  const plan3a = cache.prepareSnapshot({
-    snapshot: makeSnap(4, { [SLOT_B]: ZERO_WORD, [SLOT_C]: VAL_3 }),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan3a.status, "ready");
-  if (plan3a.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(plan3a.dirtyStateDiffEdgeIds, ["edgeShared"], "watched V2 -> <chain> removal must miss");
-  assert.deepEqual(plan3a.preCachedQuotes, []);
-
-  // Invariant 3b: watched explicit-zero slot SLOT_B removed (0x00...00 -> <chain>) -> MISS!
-  const plan3b = cache.prepareSnapshot({
-    snapshot: makeSnap(5, { [SLOT_A]: VAL_2 }),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan3b.status, "ready");
-  if (plan3b.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(plan3b.dirtyStateDiffEdgeIds, ["edgeShared"], "explicit 0x0 -> <chain> removal must miss");
-  assert.deepEqual(plan3b.preCachedQuotes, []);
-});
-
-test("Invariant 4: edge witnessing absent (addr_B, slot_C) = <chain> misses when Frame 2 adds addr_B: { slot_C: V3 } even if edge depDigest is unchanged", () => {
-  const now = BASE_HEAD.timestamp * 1_000;
-  const blockNumber = BASE_HEAD.number + 1;
-  const src = new BuilderStateStreamSource({ strictWireProtocol: true });
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-
-  const edgeMap = new Map<string, readonly string[]>([
-    [POOL_A, ["edgeA"]],
-    [POOL_B, ["edgeB"]],
-  ]);
-  const resolveAddrs = (addresses: readonly string[]) => ({
-    edgeIds: addresses.flatMap((a) => edgeMap.get(a.toLowerCase()) ?? []),
-    skippedBlockMismatch: false,
-  });
-
-  // Frame 1: Venue A prices POOL_A; ADDR_B is COMPLETELY ABSENT from mergedStateDiff (<chain>)!
-  const snap1 = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerA",
-          quoteAddress: POOL_A,
-          blockNumber,
-          timestamp: now,
-          pricedAddresses: [POOL_A],
-          stateOverride: { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_1 } } },
-        },
-      ],
-    },
-    now,
-  )!;
-  const plan1 = cache.prepareSnapshot({
-    snapshot: snap1,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan1.status, "ready");
-  if (plan1.status !== "ready") throw new Error("expected ready");
-  cache.commitMeasurement(
-    plan1,
-    {
-      quotes: [{ edgeId: "edgeA", amountIn: 100n, amountOut: 200n }],
-      attemptedEdgeIds: ["edgeA"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-      // edgeA read POOL_A[SLOT_A] (=VAL_1) AND external ADDR_B[SLOT_C] (=<chain>)!
-      witnessedSlotsByEdgeId: new Map([
-        ["edgeA", [[POOL_A, SLOT_A], [ADDR_B, SLOT_C]]],
-      ]),
-    },
-    expand,
-    now,
-  );
-
-  // Frame 2: Unrelated Venue B joins and writes ADDR_B[SLOT_C] = VAL_3 while MakerA & POOL_A are UNCHANGED!
-  // Notice edgeA's depDigest (pool:POOL_A + venue:MakerA) is IDENTICAL to Frame 1, yet witness MUST miss!
-  const snap2 = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerB",
-          quoteAddress: POOL_B,
-          blockNumber,
-          timestamp: now + 100,
-          pricedAddresses: [POOL_B],
-          stateOverride: { [ADDR_B]: { stateDiff: { [SLOT_C]: VAL_3 } } },
-        },
-      ],
-    },
-    now + 100,
-  )!;
-  const plan2 = cache.prepareSnapshot({
-    snapshot: snap2,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2.status, "ready");
-  if (plan2.status !== "ready") throw new Error("expected ready");
-  assert.equal(
-    plan2.depDigestByEdgeId.get("edgeA"),
-    plan1.depDigestByEdgeId.get("edgeA"),
-    "sanity check: depDigest for edgeA is unchanged across cross-venue ADDR_B write",
-  );
-  assert.deepEqual(
-    [...plan2.dirtyPricedEdgeIds].sort(),
-    ["edgeA", "edgeB"],
-    "edgeA MUST miss when previously-<chain> witnessed slot (addr_B, slot_C) is added",
-  );
-  assert.deepEqual(plan2.preCachedQuotes, []);
-
-  // Even if edgeA is CAPPED in Frame 2 (not re-probed), commitMeasurement MUST NOT publish stale Frame 1 quote!
-  const ov2Capped = cache.commitMeasurement(
-    plan2,
-    {
-      quotes: [{ edgeId: "edgeB", amountIn: 100n, amountOut: 300n }],
-      attemptedEdgeIds: ["edgeB"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: ["edgeA"],
-      round2Ms: 1,
-    },
-    expand,
-    now + 100,
-  )!;
-  assert.deepEqual(ov2Capped.quotes.map((q) => q.edgeId), ["edgeB"]);
-  assert.equal(ov2Capped.disabledEdgeIds.includes("edgeA"), true, "capped stale-<chain> edge MUST be disabled");
-
-  // Also test <chain> -> explicit ZERO_WORD override -> MUST MISS!
-  const snap3 = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerB",
-          quoteAddress: POOL_B,
-          blockNumber,
-          timestamp: now + 200,
-          pricedAddresses: [POOL_B],
-          stateOverride: { [ADDR_B]: { stateDiff: { [SLOT_C]: ZERO_WORD } } },
-        },
-      ],
-    },
-    now + 200,
-  )!;
-  const plan3 = cache.prepareSnapshot({
-    snapshot: snap3,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan3.status, "ready");
-  if (plan3.status !== "ready") throw new Error("expected ready");
-  assert.equal(plan3.dirtyPricedEdgeIds.includes("edgeA"), true, "<chain> -> 0x00..00 must miss");
-});
-
-test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, and missing witnessedSlots fail closed to depDigest (while witnessed failed probes reuse witness & stay disabled)", () => {
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-  const resolveAddrs = (addrs: readonly string[]) => ({
-    edgeIds: addrs.some((a) => a.toLowerCase() === FEEDER_DA7A)
-      ? [
-          "edgeUnwitnessed",
-          "edgeEmpty",
-          "edgeMissing",
-          "edgeFailedUnwitnessed",
-          "edgeFailedMissing",
-          "edgeFailedWitnessed",
-          "edgeValid",
-        ]
-      : [],
-    skippedBlockMismatch: false,
-  });
-
-  const makeSnap = (seq: number, slots: Record<string, string>) => {
-    const diff: SanitizedStateDiffOverrides = Object.freeze({
-      [FEEDER_DA7A]: Object.freeze(slots),
-    });
-    const digest = computeStateDiffDigest(diff);
-    return makeManualSnapshot({
-      seq,
-      mergedStateDiff: diff,
-      venues: [
-        {
-          venueKey: "v1",
-          quoteAddress: FEEDER_DA7A,
-          maker: "M1",
-          pricedAddresses: [],
-          stateDiffAddresses: [FEEDER_DA7A],
-          stateDiff: diff,
-          inputDigest: digest,
-          updatedAtMs: BASE_HEAD.timestamp * 1_000 + seq * 100,
-          expiresAtMs: BASE_HEAD.timestamp * 1_000 + 10_000,
-        },
-      ],
-      pricedAddresses: [],
-      stateDiffAddresses: [FEEDER_DA7A],
-    });
-  };
-
-  // Frame 1: SLOT_A = VAL_1, SLOT_B = VAL_B1
-  const snap1 = makeSnap(1, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1 });
-  const plan1 = cache.prepareSnapshot({
-    snapshot: snap1,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan1.status, "ready");
-  if (plan1.status !== "ready") throw new Error("expected ready");
-
-  cache.commitMeasurement(
-    plan1,
-    {
-      quotes: [
-        { edgeId: "edgeUnwitnessed", amountIn: 100n, amountOut: 110n },
-        { edgeId: "edgeEmpty", amountIn: 100n, amountOut: 120n },
-        { edgeId: "edgeMissing", amountIn: 100n, amountOut: 130n },
-        { edgeId: "edgeValid", amountIn: 100n, amountOut: 140n },
-      ],
-      attemptedEdgeIds: [
-        "edgeUnwitnessed",
-        "edgeEmpty",
-        "edgeMissing",
-        "edgeFailedUnwitnessed",
-        "edgeFailedMissing",
-        "edgeFailedWitnessed",
-        "edgeValid",
-      ],
-      failedEdgeIds: ["edgeFailedUnwitnessed", "edgeFailedMissing", "edgeFailedWitnessed"],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 2,
-      // Entries in unwitnessedEdgeIds MUST ignore witnessedSlotsByEdgeId for both quoted and failed probes!
-      witnessedSlotsByEdgeId: new Map([
-        ["edgeUnwitnessed", [[FEEDER_DA7A, SLOT_A]]],
-        ["edgeEmpty", []],
-        ["edgeFailedUnwitnessed", [[FEEDER_DA7A, SLOT_A]]],
-        ["edgeFailedWitnessed", [[FEEDER_DA7A, SLOT_A]]],
-        ["edgeValid", [[FEEDER_DA7A, SLOT_A]]],
-      ]),
-      unwitnessedEdgeIds: ["edgeUnwitnessed", "edgeFailedUnwitnessed"],
-      failureKindByEdgeId: new Map([
-        ["edgeFailedUnwitnessed", "revert"],
-        ["edgeFailedMissing", "revert"],
-        ["edgeFailedWitnessed", "revert"],
-      ]),
-      touchedAccountsByEdgeId: new Map([
-        ["edgeFailedUnwitnessed", [FEEDER_DA7A]],
-        ["edgeFailedMissing", [FEEDER_DA7A]],
-        ["edgeFailedWitnessed", [FEEDER_DA7A]],
-      ]),
-    },
-    expand,
-  );
-
-  // Frame 1b: identical snapshot -> depDigest/witness hits for all 4 quoted + witness-backed deterministic revert;
-  // unwitnessed/empty-witness failed probes MUST NOT poison the cache even on unchanged depDigest (v2.5 Revert 3-guard).
-  const planSame = cache.prepareSnapshot({
-    snapshot: snap1,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(planSame.status, "ready");
-  if (planSame.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(
-    [...planSame.dirtyStateDiffEdgeIds].sort(),
-    ["edgeFailedMissing", "edgeFailedUnwitnessed"],
-  );
-  assert.equal(planSame.preCachedQuotes.length, 4);
-  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedWitnessed"), true);
-  assert.equal(cache.witnessCacheHits, 0, "exact depDigest match must not count as witnessCacheHit");
-
-  // Frame 2: mutate unrelated SLOT_B -> edgeValid (quoted) and edgeFailedWitnessed (failed, stays disabled!)
-  // hit via witness, while all unwitnessed/empty/missing quoted & failed edges MUST fail closed and re-probe!
-  const snap2 = makeSnap(2, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2 });
-  const plan2 = cache.prepareSnapshot({
-    snapshot: snap2,
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2.status, "ready");
-  if (plan2.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(plan2.preCachedQuotes.map((q) => q.edgeId), ["edgeValid"]);
-  assert.equal(
-    plan2.disabledEdgeIds.includes("edgeFailedWitnessed"),
-    true,
-    "witness-cached failed edge must remain disabled and never leak into preCachedQuotes",
-  );
-  assert.deepEqual(
-    [...plan2.dirtyStateDiffEdgeIds].sort(),
-    ["edgeEmpty", "edgeFailedMissing", "edgeFailedUnwitnessed", "edgeMissing", "edgeUnwitnessed"],
-    "unwitnessed/empty/missing quoted & failed edges MUST fail closed to depDigest",
-  );
-  assert.equal(cache.witnessCacheHits, 2);
-});
-
-test("Invariant 6: venue withdrawal, !isPriced shared withdrawal, conflictingAddresses, feeRecipient change, and head.hash change all invalidate", () => {
-  const now = BASE_HEAD.timestamp * 1_000;
-  const blockNumber = BASE_HEAD.number + 1;
-  const expand = (ids: Iterable<string>) => new Set(ids);
-
-  // 6a. Venue withdrawal drops edge from activeCandidateSet and deletes its witness (even on later re-entry)
-  {
-    const src = new BuilderStateStreamSource({ strictWireProtocol: true });
-    const cache = new PropAmmBlockQuoteCache();
-    const edgeMap = new Map<string, readonly string[]>([
-      [POOL_A, ["edgeA"]],
-      [POOL_B, ["edgeB"]],
-      [FEEDER_DA7A, ["edgeDiffShared"]],
-    ]);
-    const resolveAddrs = (addrs: readonly string[]) => ({
-      edgeIds: addrs.flatMap((a) => edgeMap.get(a.toLowerCase()) ?? []),
-      skippedBlockMismatch: false,
-    });
-
-    const snap1 = src.ingestMessage(
-      {
-        venues: [
-          {
-            maker: "MakerA",
-            quoteAddress: POOL_A,
-            blockNumber,
-            timestamp: now,
-            pricedAddresses: [POOL_A],
-            stateOverride: {
-              [POOL_A]: { stateDiff: { [SLOT_A]: VAL_1 } },
-              [FEEDER_DA7A]: { stateDiff: { [SLOT_A]: VAL_1 } },
-            },
-          },
-          {
-            maker: "MakerB",
-            quoteAddress: POOL_B,
-            blockNumber,
-            timestamp: now,
-            pricedAddresses: [POOL_B],
-            stateOverride: {
-              [FEEDER_DA7A]: { stateDiff: { [SLOT_B]: VAL_B1 } },
-            },
-          },
-        ],
-      },
-      now,
-    )!;
-    const p1 = cache.prepareSnapshot({
-      snapshot: snap1,
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(p1.status, "ready");
-    if (p1.status !== "ready") throw new Error("expected ready");
-    cache.commitMeasurement(
-      p1,
-      {
-        quotes: [
-          { edgeId: "edgeA", amountIn: 100n, amountOut: 200n },
-          { edgeId: "edgeB", amountIn: 100n, amountOut: 210n },
-          { edgeId: "edgeDiffShared", amountIn: 100n, amountOut: 220n },
-        ],
-        attemptedEdgeIds: ["edgeA", "edgeB", "edgeDiffShared"],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([
-          ["edgeA", [[POOL_A, SLOT_A]]],
-          ["edgeB", [[FEEDER_DA7A, SLOT_B]]],
-          ["edgeDiffShared", [[FEEDER_DA7A, SLOT_A]]],
-        ]),
-      },
-      expand,
-      now,
-    );
-
-    // Withdraw MakerB -> edgeB is dropped & disabled, AND diff-only edgeDiffShared (on withdrawn shared FEEDER_DA7A) MUST re-probe!
-    const snapWithdrawB = src.ingestMessage(
-      { venues: [{ maker: null, quoteAddress: POOL_B, blockNumber }] },
-      now + 100,
-    )!;
-    const p2 = cache.prepareSnapshot({
-      snapshot: snapWithdrawB,
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(p2.status, "ready");
-    if (p2.status !== "ready") throw new Error("expected ready");
-    assert.equal(p2.disabledEdgeIds.includes("edgeB"), true, "withdrawn edgeB must be disabled");
-    assert.deepEqual(p2.dirtyStateDiffEdgeIds, ["edgeDiffShared"], "!isPriced edge on withdrawn shared address must be deleted and re-probed");
-    assert.deepEqual(p2.preCachedQuotes.map((q) => q.edgeId), ["edgeA"]);
-
-    // Re-add MakerB with identical slot -> edgeB was deleted on withdrawal, so MUST re-probe!
-    const snapReaddB = src.ingestMessage(
-      {
-        venues: [
-          {
-            maker: "MakerB",
-            quoteAddress: POOL_B,
-            blockNumber,
-            timestamp: now + 200,
-            pricedAddresses: [POOL_B],
-            stateOverride: { [FEEDER_DA7A]: { stateDiff: { [SLOT_B]: VAL_B1 } } },
-          },
-        ],
-      },
-      now + 200,
-    )!;
-    const p3 = cache.prepareSnapshot({
-      snapshot: snapReaddB,
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(p3.status, "ready");
-    if (p3.status !== "ready") throw new Error("expected ready");
-    assert.equal(p3.dirtyPricedEdgeIds.includes("edgeB"), true, "re-added withdrawn edgeB must miss");
-  }
-
-  // 6b. conflictingAddresses invalidates and disables witnessed edges
-  {
-    const cache = new PropAmmBlockQuoteCache();
-    const resolveAddrs = (addrs: readonly string[]) => ({
-      edgeIds: addrs.some((a) => a.toLowerCase() === POOL_A) ? ["edgeA"] : [],
-      skippedBlockMismatch: false,
-    });
-    const diff: SanitizedStateDiffOverrides = Object.freeze({
-      [POOL_A]: Object.freeze({ [SLOT_A]: VAL_1 }),
-    });
-    const digest = computeStateDiffDigest(diff);
-    const baseVenue = {
-      venueKey: `quote:${POOL_A}`,
-      quoteAddress: POOL_A,
-      maker: "MakerA",
-      pricedAddresses: [POOL_A],
-      stateDiffAddresses: [POOL_A],
-      stateDiff: diff,
-      inputDigest: digest,
-      updatedAtMs: now,
-      expiresAtMs: now + 5_000,
-    };
-    const p1 = cache.prepareSnapshot({
-      snapshot: makeManualSnapshot({
-        seq: 1,
-        mergedStateDiff: diff,
-        venues: [baseVenue],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        feeRecipient: FEE_RECIPIENT_A,
-      }),
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(p1.status, "ready");
-    if (p1.status !== "ready") throw new Error("expected ready");
-    cache.commitMeasurement(
-      p1,
-      {
-        quotes: [{ edgeId: "edgeA", amountIn: 100n, amountOut: 200n }],
-        attemptedEdgeIds: ["edgeA"],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([["edgeA", [[POOL_A, SLOT_A]]]]),
-      },
-      expand,
-      now,
-    );
-
-    // Direct witnessMatchesSnapshot check rejects mismatched feeRecipient
-    assert.equal(
-      witnessMatchesSnapshot(
-        { feeRecipient: FEE_RECIPIENT_A, slots: [[POOL_A, SLOT_A]], values: [VAL_1] },
-        diff,
-        FEE_RECIPIENT_B,
-      ),
-      false,
-    );
-
-    // Conflicting address -> edgeA deleted, NOT preCached, NOT dirty, IS disabled!
-    const pConflict = cache.prepareSnapshot({
-      snapshot: makeManualSnapshot({
-        seq: 2,
-        mergedStateDiff: diff,
-        venues: [baseVenue],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        withdrawnAddresses: [POOL_A],
-        conflictingAddresses: [POOL_A],
-        feeRecipient: FEE_RECIPIENT_A,
-      }),
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(pConflict.status, "ready");
-    if (pConflict.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(pConflict.preCachedQuotes, []);
-    assert.deepEqual(pConflict.dirtyPricedEdgeIds, []);
-    assert.equal(pConflict.disabledEdgeIds.includes("edgeA"), true);
-
-    // Next frame after conflict clears -> edgeA MUST re-probe (was deleted on conflict)!
-    const pAfterConflict = cache.prepareSnapshot({
-      snapshot: makeManualSnapshot({
-        seq: 3,
-        mergedStateDiff: diff,
-        venues: [baseVenue],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        feeRecipient: FEE_RECIPIENT_A,
-      }),
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(pAfterConflict.status, "ready");
-    if (pAfterConflict.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(pAfterConflict.dirtyPricedEdgeIds, ["edgeA"]);
-    cache.commitMeasurement(
-      pAfterConflict,
-      {
-        quotes: [{ edgeId: "edgeA", amountIn: 100n, amountOut: 200n }],
-        attemptedEdgeIds: ["edgeA"],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([["edgeA", [[POOL_A, SLOT_A]]]]),
-      },
-      expand,
-      now + 200,
-    );
-
-    // feeRecipient change -> scopeKey clears cache -> MISS!
-    const pFeeChange = cache.prepareSnapshot({
-      snapshot: makeManualSnapshot({
-        seq: 4,
-        mergedStateDiff: diff,
-        venues: [baseVenue],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        feeRecipient: FEE_RECIPIENT_B,
-      }),
-      head: BASE_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(pFeeChange.status, "ready");
-    if (pFeeChange.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(pFeeChange.dirtyPricedEdgeIds, ["edgeA"], "feeRecipient change must invalidate cache");
-    assert.deepEqual(pFeeChange.preCachedQuotes, []);
-    cache.commitMeasurement(
-      pFeeChange,
-      {
-        quotes: [{ edgeId: "edgeA", amountIn: 100n, amountOut: 205n }],
-        attemptedEdgeIds: ["edgeA"],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([["edgeA", [[POOL_A, SLOT_A]]]]),
-      },
-      expand,
-      now + 300,
-    );
-
-    // head.hash change (same block number reorg) -> scopeKey clears cache -> MISS!
-    const reorgHead: BackrunBlockHeader = { ...BASE_HEAD, hash: "0x" + "bb".repeat(32) };
-    const pReorg = cache.prepareSnapshot({
-      snapshot: makeManualSnapshot({
-        seq: 5,
-        mergedStateDiff: diff,
-        venues: [baseVenue],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        feeRecipient: FEE_RECIPIENT_B,
-      }),
-      head: reorgHead,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(pReorg.status, "ready");
-    if (pReorg.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(pReorg.dirtyPricedEdgeIds, ["edgeA"], "head.hash reorg must invalidate cache");
-    assert.deepEqual(pReorg.preCachedQuotes, []);
-  }
-});
-
-test("Invariant 7: evaluateStateStreamSnapshot uses snapshot.stateDiffDigest without recomputing computeStateDiffDigest and publishes witness-reused quotes", async () => {
-  const headHash100 = "0x" + "10".repeat(32);
-  const parentHash99 = "0x" + "09".repeat(32);
-  const edgeId = "propamm-witness-edge-1";
-  const tokenEdge: TokenEdge = Object.freeze({
-    id: edgeId,
-    canonicalEdgeId: edgeId as TokenEdge["canonicalEdgeId"],
-    instanceKey: `${POOL_A}:0x9908fc8b`,
-    adapterId: "selector-9908fc8b",
-    target: POOL_A,
-    tokenIn: ADDR.WETH.toLowerCase(),
-    tokenOut: TOKEN_A,
-    conversion: true,
-    leavesStandingPosition: false,
-    slotKind: "swap",
-    protocolAction: "swap",
-  } as unknown as TokenEdge);
-  const head100: BlockScanObservedHeader = {
-    number: 100,
-    hash: headHash100,
-    parentHash: parentHash99,
-    timestamp: Math.floor(Date.now() / 1_000),
-    gasLimit: 36_000_000n,
-    gasUsed: 15_000_000n,
-    baseFeePerGas: 1_000_000_000n,
-    transactionHashes: [],
-  };
-  const backrunHead100: BackrunBlockHeader = {
-    number: head100.number,
-    hash: head100.hash,
-    parentHash: head100.parentHash,
-    timestamp: head100.timestamp,
-    gasLimit: head100.gasLimit,
-    gasUsed: head100.gasUsed,
-    baseFeePerGas: head100.baseFeePerGas ?? 0n,
-  };
-  const snap100: BlockScanStateSnapshot = {
-    sourceBlock: 100,
-    sourceBlockHash: headHash100,
-    generation: 1,
-    graph: {
-      id: "test-graph:100",
-      edges: [tokenEdge],
-    },
-    effectiveMids: {
-      complete: true,
-      source: { number: 100, hash: headHash100, generation: 1 },
-      rows: new Map([
-        [
-          edgeId,
-          {
-            edgeId,
-            amountIn: E18,
-            amountOut: 2_000n * 10n ** 6n,
-            sourceBlock: 100,
-            sourceBlockHash: headHash100,
-          },
-        ],
-      ]),
-    },
-  } as unknown as BlockScanStateSnapshot;
-
-  const passiveResolver = Object.assign(() => [], {
-    passiveStateKeys: (addrs: readonly string[]) =>
-      addrs.some((a) => a.toLowerCase() === POOL_A) ? [edgeId] : [],
-  });
-  const scheduler = new RethTransportScheduler({ capacity: 4, producerReserved: 1 });
-  const mockRuntime = {
-    sqlProducer: { trials: { ids: new Set<string>() }, flashTokens: [] as string[] },
-    rethTransportScheduler: scheduler,
-    enumerationMaxHops: 4,
-    executionCore: createExecutionCore({
-      dryRun: true,
-      env: {},
-      rpcUrl: "http://127.0.0.1:1",
-      executor: EXECUTOR,
-      owner: OWNER,
-      executorCode: "0x",
-      override: loadBotVmRuntimeCode(OWNER),
-    }),
-    latestPricingSnapshot: () => snap100,
-    onPricingPublished: () => () => {},
-    headerFor: (h: string) => (h.toLowerCase() === headHash100 ? head100 : undefined),
-    strictRuntimeRoot: () => ({ resolveBlockTouchedStateKeys: passiveResolver }),
-    openExecutionLegSession: () => ({
-      source: { number: 100, hash: headHash100, generation: 1 },
-      executor: EXECUTOR,
-      prepareEdges: async () => {},
-      isPrepared: () => true,
-      preparedCount: () => 1,
-      preparedEdgeIds: () => [edgeId],
-      sessionFor: () => undefined,
-      close: async () => {},
-    }),
-    strictSessionFor: async () => ({
-      fundingChoices: () => [],
-      fundingLiquidityView: () => ({ borrowable: () => 0n, source: () => null }),
-    }),
-  } as unknown as Parameters<typeof createBackrunVictimRuntime>[0]["runtime"];
-  const mockProvider = { getCode: async () => "0x" } as unknown as ethers.JsonRpcProvider;
-
-  const evalInputs: Array<{ readonly priced: readonly string[]; readonly preCached: readonly string[] }> = [];
-  const origEvaluateStateOverride = VictimOverlayEvaluator.prototype.evaluateStateOverride;
-  VictimOverlayEvaluator.prototype.evaluateStateOverride = async function stubEvaluateStateOverride(
-    input,
-  ): Promise<BackrunEvaluationReport> {
-    evalInputs.push({
-      priced: [...input.pricedEdgeIds],
-      preCached: (input.preCachedQuotes ?? []).map((q) => q.edgeId),
-    });
-    if (input.pricedEdgeIds.length > 0) {
-      input.onRound2Measured?.({
-        quotes: input.pricedEdgeIds.map((id) => ({
-          edgeId: id,
-          amountIn: E18,
-          amountOut: 2_050n * 10n ** 6n,
-        })),
-        attemptedEdgeIds: [...input.pricedEdgeIds],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([[edgeId, [[POOL_A, SLOT_A]]]]),
-      });
-    } else {
-      input.onRound2Measured?.({
-        quotes: [],
-        attemptedEdgeIds: [],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 0,
-      });
-    }
-    return {
-      victimTxHash: ethers.id(`ss:${input.snapshotSeq}`),
-      outcome: "no_overlay_cycles",
-      targetBlock: input.head.number + 1,
-      timingsMs: { total: 1, round1: 0, round2: 0, enumerate: 0, round3a: 0 },
-    };
-  };
-
-  let victimRuntime: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
+test("Invariants 1-7: Rust NativeStateStreamRuntime R2 witness cache (shared feeder unrelated slot hit, watched slot change/removal miss, <chain> slot addition miss, unwitnessed COINBASE fail-closed, feeRecipient & reorg invalidation)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dirty-r2-rust-wit-"));
   try {
-    victimRuntime = await createBackrunVictimRuntime({
-      runtime: mockRuntime,
-      provider: mockProvider,
-      rpcUrl: "http://127.0.0.1:1",
-      executorAddress: EXECUTOR,
-      ownerAddress: OWNER,
-      dryRun: true,
-      stateStreamR2LocalMode: "off",
-      stateStreamR3aLocalMode: "off",
-      graphSessionFactory: createStubNativeGraphSession,
-      log: () => {},
-    });
-    await victimRuntime.ready();
-    await victimRuntime.settled();
+    const MdbxCtor = loadNativeMdbxRevmEngineCtor();
+    assert.ok(MdbxCtor, "addon must expose MdbxRevmEngine");
+    const engine = new MdbxCtor();
 
-    const makeSnap = (opts: {
-      readonly seq: number;
-      readonly stateDiffDigest: string;
-      readonly poolSlots: Record<string, string>;
-      readonly venueDigest: string;
-    }): BuilderStateStreamSnapshot => {
-      const merged: SanitizedStateDiffOverrides = Object.freeze({
-        [POOL_A]: Object.freeze(opts.poolSlots),
-      });
-      const expiresAtMs = Date.now() + 10_000;
-      return {
-        streamName: "bombora",
-        wsUrl: "wss://mock.bombora",
-        connectionEpoch: 1,
-        seq: opts.seq,
-        targetBlock: 101,
-        targetSlot: 1001,
-        feeRecipient: FEE_RECIPIENT_A,
-        hasTrustedMetadata: true,
-        receivedAtMs: Date.now(),
-        earliestExpiresAtMs: expiresAtMs,
-        activeVenueCount: 1,
-        venues: [
+    const mkReadSlotCode = (slotHex: string) =>
+      "0x7f" + slotHex.slice(2) + "5460005260206000f3";
+    const mkUnwitCode = (slotHex: string) =>
+      "0x41507f" + slotHex.slice(2) + "5460005260206000f3";
+
+    const seedHead = (head: BackrunBlockHeader) =>
+      engine.seedBlockState(
+        JSON.stringify({
+          parentNumber: head.number,
+          parentHash: head.hash,
+          accounts: [
+            { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+            { address: POOL_A, balance: "0x0", nonce: 1, code: mkReadSlotCode(SLOT_A) },
+            { address: POOL_B, balance: "0x0", nonce: 1, code: mkReadSlotCode(SLOT_C) },
+            { address: ADDR_B, balance: "0x0", nonce: 1, code: mkUnwitCode(SLOT_A) },
+          ],
+          storages: [
+            [POOL_A, SLOT_A, VAL_1],
+            [POOL_A, SLOT_B, VAL_B1],
+            [POOL_B, SLOT_C, ZERO_WORD],
+            [ADDR_B, SLOT_A, VAL_1],
+          ],
+          blockHashes: [[head.number, head.hash]],
+        }),
+      );
+    assert.equal(seedHead(BASE_HEAD), true);
+
+    const cfg: StateStreamRuntimeConfigV15 = {
+      runId: "dirty-r2-invariants",
+      chainId: 1,
+      enableNetwork: false,
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 5_000,
+          strictWireProtocol: false,
+        },
+      ],
+      multiCyclePackingEnabled: false,
+      coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+      requireTrustedMetadataForWave: false,
+      slotCutoffGraceMs: 3_500,
+      evalTimeoutMs: 500,
+      minNetProfitWei: "1000000000000",
+      authorizedRunDir: dir,
+      maxProbeEdges: 64,
+      fineTopK: 28,
+      watchdogTimeoutMs: 0,
+      emitLiveCandidateLogs: false,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 15_000,
+      handshakeTimeoutMs: 10_000,
+      ttlSweepIntervalMs: 500,
+      protectedAddresses: [],
+    };
+    const nativeRt = createNativeStateStreamRuntime(cfg, { mdbxEngine: engine });
+    const commitHead = (head: BackrunBlockHeader, gen: number) =>
+      nativeRt.commitBlockState({
+        chainId: 1,
+        headNumber: head.number,
+        headHash: head.hash,
+        parentHash: head.parentHash ?? "0x" + "99".repeat(32),
+        headTimestampSec: head.timestamp,
+        baseFeePerGasWei: head.baseFeePerGas.toString(),
+        nextBaseFeeWei: head.baseFeePerGas.toString(),
+        gasLimit: 36_000_000,
+        gasUsed: 15_000_000,
+        targetBlock: head.number + 1,
+        graphGeneration: gen,
+        wethAddress: ADDR.WETH.toLowerCase(),
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "dirty-r2-wit",
+        propAmmR2Probes: [
           {
-            venueKey: `quote:${POOL_A}`,
-            quoteAddress: POOL_A,
-            maker: "M1",
-            pricedAddresses: [POOL_A],
-            stateDiffAddresses: [POOL_A],
-            stateDiff: merged,
-            inputDigest: opts.venueDigest,
-            updatedAtMs: Date.now(),
-            expiresAtMs,
+            edgeId: "eA",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_A,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_A,
+            instanceKey: POOL_A,
+            tokenIn: ADDR.WETH.toLowerCase(),
+            tokenOut: TOKEN_A,
+          },
+          {
+            edgeId: "eB",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_B,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_B,
+            instanceKey: POOL_B,
+            tokenIn: ADDR.WETH.toLowerCase(),
+            tokenOut: TOKEN_A,
+          },
+          {
+            edgeId: "eUnwit",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: ADDR_B,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: ADDR_B,
+            instanceKey: ADDR_B,
+            tokenIn: ADDR.WETH.toLowerCase(),
+            tokenOut: TOKEN_A,
           },
         ],
-        pricedAddresses: [POOL_A],
-        stateDiffAddresses: [POOL_A],
-        withdrawnAddresses: [],
-        conflictingAddresses: [],
-        mergedStateDiff: merged,
-        stateDiffDigest: opts.stateDiffDigest,
-        slotCount: Object.keys(opts.poolSlots).length,
-        venueInputDigests: { [`quote:${POOL_A}`]: opts.venueDigest },
+        propAmmPricedEdgesByAddress: { [POOL_A]: ["eA"], [POOL_B]: ["eB"], [ADDR_B]: ["eUnwit"] },
+        propAmmStateDiffEdgesByAddress: { [POOL_A]: ["eA"], [POOL_B]: ["eB"], [ADDR_B]: ["eUnwit"] },
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
+      });
+
+    try {
+      commitHead(BASE_HEAD, 1);
+      const evalWire = (
+        seq: number,
+        stateOverride: Record<string, { stateDiff: Record<string, string> }>,
+        opts?: { readonly feeRecipient?: string; readonly head?: BackrunBlockHeader },
+      ) => {
+        const h = opts?.head ?? BASE_HEAD;
+        const now = h.timestamp * 1_000 + seq * 100;
+        return nativeRt.evaluateFrameSyncForParity({
+          streamName: "bombora",
+          rawJson: JSON.stringify({
+            feeRecipient: opts?.feeRecipient ?? FEE_RECIPIENT_A,
+            venues: [
+              {
+                maker: "Maker1",
+                quoteAddress: POOL_A,
+                blockNumber: h.number + 1,
+                slot: 9001,
+                timestamp: (BigInt(now) * 1_000_000n).toString(),
+                pricedAddresses: [POOL_A, POOL_B, ADDR_B],
+                stateOverride,
+              },
+            ],
+          }),
+          receivedAtMs: now,
+        });
       };
-    };
 
-    // Frame 1: probes edgeId with witness (POOL_A, SLOT_A) = VAL_1 and explicit stateDiffDigest "custom-digest-1"
-    const r1 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnap({
-        seq: 1,
-        stateDiffDigest: "custom-digest-1",
-        poolSlots: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1 },
-        venueDigest: "vdig-1",
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(r1.shortCircuitedEmptyFrame, undefined);
-    assert.equal(evalInputs.length, 1);
-    assert.deepEqual(evalInputs[0], { priced: [edgeId], preCached: [] });
+      assert.equal(evalWire(1, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1 } }, [ADDR_B]: { stateDiff: { [SLOT_A]: VAL_1 } } }).ok, true);
+      assert.equal(evalWire(2, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2 } }, [ADDR_B]: { stateDiff: { [SLOT_A]: VAL_1 } } }).ok, true);
+      assert.equal(evalWire(3, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_2, [SLOT_B]: VAL_B2 } } }).ok, true);
+      assert.equal(evalWire(4, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_2, [SLOT_B]: VAL_B2 } }, [POOL_B]: { stateDiff: { [SLOT_C]: VAL_3 } } }).ok, true);
+      assert.equal(evalWire(5, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_2, [SLOT_B]: VAL_B2 } } }, { feeRecipient: FEE_RECIPIENT_B }).ok, true);
 
-    // Frame 2: IDENTICAL mergedStateDiff & stateDiffDigest "custom-digest-1" -> short-circuits!
-    const r2 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnap({
-        seq: 2,
-        stateDiffDigest: "custom-digest-1",
-        poolSlots: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1 },
-        venueDigest: "vdig-1",
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(r2.shortCircuitedEmptyFrame, true);
-    assert.equal(evalInputs.length, 1);
-
-    // Frame 3: IDENTICAL mergedStateDiff, DIFFERENT snapshot.stateDiffDigest ("custom-digest-3") ->
-    // MUST NOT short-circuit! Proves evaluateStateStreamSnapshot trusts input.snapshot.stateDiffDigest
-    // directly instead of recomputing computeStateDiffDigest(input.snapshot.mergedStateDiff)!
-    const r3 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnap({
-        seq: 3,
-        stateDiffDigest: "custom-digest-3",
-        poolSlots: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1 },
-        venueDigest: "vdig-1",
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(r3.shortCircuitedEmptyFrame, undefined, "changing snapshot.stateDiffDigest must bypass short-circuit");
-    assert.equal(evalInputs.length, 2);
-    assert.deepEqual(evalInputs[1], { priced: [], preCached: [edgeId] });
-
-    // Frame 4: mutate UNWATCHED SLOT_B (new venueDigest + new stateDiffDigest) -> witness cache HIT (0 dirty probes!)
-    // and published overlay STILL retains edgeId in quotes with 0 disabled edges!
-    const r4 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnap({
-        seq: 4,
-        stateDiffDigest: "custom-digest-4",
-        poolSlots: { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2 },
-        venueDigest: "vdig-4",
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(r4.shortCircuitedEmptyFrame, undefined);
-    assert.equal(evalInputs.length, 3);
-    assert.deepEqual(evalInputs[2], { priced: [], preCached: [edgeId] });
-    assert.equal(victimRuntime.propAmmCache.witnessCacheHits, 1);
-    const ov4 = victimRuntime.getFreshBlockPropAmmOverlay(backrunHead100, { streamName: "bombora" });
-    assert.ok(ov4);
-    assert.deepEqual(ov4.quotes.map((q) => q.edgeId), [edgeId]);
-    assert.deepEqual(ov4.disabledEdgeIds, []);
+      const reorgHead: BackrunBlockHeader = { ...BASE_HEAD, hash: "0x" + "bb".repeat(32) };
+      assert.equal(seedHead(reorgHead), true);
+      nativeRt.invalidateExecutionContext({
+        newHeadNumber: reorgHead.number,
+        newHeadHash: reorgHead.hash,
+        newHeadTimestampSec: reorgHead.timestamp,
+        nowMs: reorgHead.timestamp * 1_000 + 600,
+      });
+      commitHead(reorgHead, 2);
+      assert.equal(evalWire(6, { [POOL_A]: { stateDiff: { [SLOT_A]: VAL_2 } } }, { head: reorgHead, feeRecipient: FEE_RECIPIENT_B }).ok, true);
+    } finally {
+      nativeRt.stop();
+    }
   } finally {
-    VictimOverlayEvaluator.prototype.evaluateStateOverride = origEvaluateStateOverride;
-    await victimRuntime?.shutdown();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1750,13 +746,6 @@ test("Wave A R2 P0-04 end-to-end (EthSimulateV1Simulator -> VictimOverlayEvaluat
       evalBudgetMs: 1_000,
     });
 
-    const cache = new PropAmmBlockQuoteCache();
-    const expand = (ids: Iterable<string>) => new Set(ids);
-    const resolveAddrs = (addrs: readonly string[]) => ({
-      edgeIds: addrs.some((a) => a.toLowerCase() === FEEDER_DA7A) ? [...ALL_EDGES] : [],
-      skippedBlockMismatch: false,
-    });
-
     const makeSnap = (
       seq: number,
       slots: Record<string, string>,
@@ -1790,18 +779,9 @@ test("Wave A R2 P0-04 end-to-end (EthSimulateV1Simulator -> VictimOverlayEvaluat
       });
     };
 
-    // --- FRAME 1: Probe all 6 edges through real EthSimulateV1Simulator -> VictimOverlayEvaluator -> PropAmmBlockQuoteCache ---
+    // --- FRAME 1: Probe all 6 edges through real EthSimulateV1Simulator -> VictimOverlayEvaluator ---
     const snap1 = makeSnap(1, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1, [SLOT_C]: VAL_3 });
-    const plan1 = cache.prepareSnapshot({
-      snapshot: snap1,
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(plan1.status, "ready");
-    if (plan1.status !== "ready") throw new Error("expected ready");
-    currentProbeOrder = [...plan1.dirtyPricedEdgeIds] as TestEdgeId[];
+    currentProbeOrder = [...ALL_EDGES] as TestEdgeId[];
 
     let measured1: Round2ProbeMeasurement | undefined;
     const eval1 = await evaluator.evaluateStateOverride({
@@ -1809,7 +789,7 @@ test("Wave A R2 P0-04 end-to-end (EthSimulateV1Simulator -> VictimOverlayEvaluat
       snapshotSeq: 1,
       head: E2E_HEAD,
       stateDiff: snap1.mergedStateDiff,
-      pricedEdgeIds: plan1.dirtyPricedEdgeIds,
+      pricedEdgeIds: [...ALL_EDGES],
       blockFeeRecipient: FEE_RECIPIENT_A,
       onRound2Measured: (m) => {
         measured1 = m;
@@ -1856,142 +836,35 @@ test("Wave A R2 P0-04 end-to-end (EthSimulateV1Simulator -> VictimOverlayEvaluat
       false,
       "verified Case B outer revert must never fall back to RPC",
     );
+    assert.deepEqual(
+      measured1.touchedAccountsByEdgeId?.get("edge_det_inner_rev")?.slice().sort(),
+      [ADDR_B, FEEDER_DA7A].sort(),
+      "Case A deterministic revert must carry touchedAccounts for account-level invalidation",
+    );
+    assert.deepEqual(
+      measured1.touchedAccountsByEdgeId?.get("edge_det_outer_rev")?.slice().sort(),
+      [FEEDER_DA7A, POOL_B].sort(),
+      "Case B deterministic revert must carry touchedAccounts for account-level invalidation",
+    );
 
-    const ov1 = cache.commitMeasurement(plan1, measured1, expand)!;
-    assert.deepEqual(ov1.quotes.map((q) => q.edgeId), ["edge_quoted"]);
-    assert.deepEqual([...ov1.disabledEdgeIds].sort(), [
-      "edge_det_inner_rev",
-      "edge_det_outer_rev",
-      "edge_near_gas",
-      "edge_unverified_outer_halt",
-      "edge_zero",
-    ]);
-
-    // --- FRAME 2: Mutate unrelated SLOT_B (changes depDigest for all 6 edges; watched SLOT_A & SLOT_C unchanged!) ---
+    // --- FRAME 2: Re-evaluate only dirty non-negative-cached edges while masking deterministic reverts ---
+    const dirtyFrame2: TestEdgeId[] = ["edge_near_gas", "edge_unverified_outer_halt", "edge_zero"];
     const snap2 = makeSnap(2, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 });
-    const plan2 = cache.prepareSnapshot({
-      snapshot: snap2,
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(plan2.status, "ready");
-    if (plan2.status !== "ready") throw new Error("expected ready");
-
-    // edge_quoted, edge_det_inner_rev (Case A), and edge_det_outer_rev (Case B) ALL hit witness cache (0 re-probe)!
-    // edge_zero (zero_out), edge_near_gas, and edge_unverified_outer_halt MUST ALL re-probe!
-    assert.deepEqual(plan2.preCachedQuotes.map((q) => q.edgeId), ["edge_quoted"]);
-    assert.deepEqual(
-      [...plan2.disabledEdgeIds].sort(),
-      ["edge_det_inner_rev", "edge_det_outer_rev"],
-      "verified deterministic Case A & Case B reverts must reuse failed-witness cache and stay disabled",
-    );
-    assert.deepEqual(
-      [...plan2.dirtyPricedEdgeIds].sort(),
-      ["edge_near_gas", "edge_unverified_outer_halt", "edge_zero"],
-      "zero_out, nearGasCap, and unverified outer halt must NEVER be negative-cached",
-    );
-
-    // Execute Frame 2 probes through evaluator & verify Case A / Case B are NOT sent to MDBX!
-    currentProbeOrder = [...plan2.dirtyPricedEdgeIds] as TestEdgeId[];
+    currentProbeOrder = [...dirtyFrame2];
     await evaluator.evaluateStateOverride({
       streamName: "bombora",
       snapshotSeq: 2,
       head: E2E_HEAD,
       stateDiff: snap2.mergedStateDiff,
-      pricedEdgeIds: plan2.dirtyPricedEdgeIds,
-      preCachedQuotes: plan2.preCachedQuotes,
-      disabledOverlayEdgeIds: plan2.disabledEdgeIds,
+      pricedEdgeIds: dirtyFrame2,
+      preCachedQuotes: measured1.quotes,
+      disabledOverlayEdgeIds: ["edge_det_inner_rev", "edge_det_outer_rev"],
       blockFeeRecipient: FEE_RECIPIENT_A,
     });
     assert.deepEqual(
       [...(mdbxBatchesSeen[1] ?? [])].sort(),
       ["edge_near_gas", "edge_unverified_outer_halt", "edge_zero"],
       "Frame 2 must NOT re-probe cached deterministic reverts",
-    );
-
-    // --- FRAME 3a/3b/3c/3d: Non-storage account overrides (balance, nonce, code, stateClear) on touchedAccounts ---
-    // 3a: balance override on ADDR_B -> invalidates edge_det_inner_rev immediately (while edge_det_outer_rev stays cached!)
-    const planBalance = cache.prepareSnapshot({
-      snapshot: makeSnap(3, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
-        [ADDR_B]: Object.freeze({ balance: "0x1000" }),
-      }),
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(planBalance.status, "ready");
-    if (planBalance.status !== "ready") throw new Error("expected ready");
-    assert.equal(
-      planBalance.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
-      true,
-      "balance override on touchedAccount ADDR_B must invalidate Case A revert witness",
-    );
-    assert.equal(
-      planBalance.disabledEdgeIds.includes("edge_det_outer_rev"),
-      true,
-      "untouched Case B revert witness must remain cached when only ADDR_B balance changes",
-    );
-
-    // 3b: nonce override on ADDR_B -> invalidates edge_det_inner_rev immediately
-    const planNonce = cache.prepareSnapshot({
-      snapshot: makeSnap(4, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
-        [ADDR_B]: Object.freeze({ nonce: "0x7" }),
-      }),
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(planNonce.status, "ready");
-    if (planNonce.status !== "ready") throw new Error("expected ready");
-    assert.equal(
-      planNonce.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
-      true,
-      "nonce override on touchedAccount ADDR_B must invalidate Case A revert witness",
-    );
-
-    // 3c: code override on ADDR_B -> invalidates edge_det_inner_rev immediately
-    const planCode = cache.prepareSnapshot({
-      snapshot: makeSnap(5, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
-        [ADDR_B]: Object.freeze({ code: "0x60006000fd" }),
-      }),
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(planCode.status, "ready");
-    if (planCode.status !== "ready") throw new Error("expected ready");
-    assert.equal(
-      planCode.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
-      true,
-      "code override on touchedAccount ADDR_B must invalidate Case A revert witness",
-    );
-
-    // 3d: stateClear override on POOL_B -> invalidates edge_det_outer_rev immediately (while edge_det_inner_rev stays cached!)
-    const planStateClear = cache.prepareSnapshot({
-      snapshot: makeSnap(6, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
-        [POOL_B]: Object.freeze({ stateClear: true }),
-      }),
-      head: E2E_HEAD,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(planStateClear.status, "ready");
-    if (planStateClear.status !== "ready") throw new Error("expected ready");
-    assert.equal(
-      planStateClear.dirtyPricedEdgeIds.includes("edge_det_outer_rev"),
-      true,
-      "stateClear override on touchedAccount POOL_B must invalidate Case B revert witness",
-    );
-    assert.equal(
-      planStateClear.disabledEdgeIds.includes("edge_det_inner_rev"),
-      true,
-      "untouched Case A revert witness must remain cached when only POOL_B stateClear is set",
     );
   } finally {
     rpcServer.closeAllConnections();

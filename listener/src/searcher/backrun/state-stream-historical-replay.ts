@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   DEFAULT_BOMBORA_FEE_RECIPIENT,
   DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_STATE_STREAM_VENUE_TTL_MS,
   DEFAULT_TITAN_EU_STATE_STREAM_URL,
   DEFAULT_TITAN_FEE_RECIPIENT,
   type BuilderStateStreamSnapshot,
@@ -15,6 +28,7 @@ import {
   type SanitizedStateDiffOverrides,
 } from "../simulator/state-diff-override.js";
 import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
@@ -22,17 +36,18 @@ import {
   DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
   DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
-  LatestWinsStateStreamRunner,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
-  LiveStateStreamFrameRecorder,
+  resolveEndpointFeeRecipientSpec,
   serializeBackrunRecordingFacts,
   stateStreamFrameSegmentPath,
+  wireNativeStateStreamCallbacks,
   type LiveStateStreamFrameRecorderMetrics,
   type RecordedAmountExecutionStatus,
   type RecordedCompilationMetrics,
   type RecordedCycleAmountFact,
   type RecordedCycleExecutionFact,
   type RecordedEnumCandidateFact,
+  type RecordedEnumTableEdgeFact,
   type RecordedEvaluationFacts,
   type RecordedR2QuoteFact,
   type StateStreamFrameBusinessKey,
@@ -42,12 +57,34 @@ import {
   type StateStreamRecordingGapRecord,
   type StateStreamRunnerRuntimeLike,
 } from "../runtime/builder-state-stream-trigger.js";
+import {
+  BuilderBundleExecutor,
+  resolveStreamBuilderEndpoints,
+  type StateStreamWaveDispositionEvent,
+} from "../execution/builder-bundle-channel.js";
+import { isMultiCyclePackingEnabled } from "../execution/disjoint-cycle-packer.js";
+import { backrunMinimumNet } from "../execution/execution-core.js";
+import type { BackrunVictimRuntime } from "../runtime/backrun-victim-runtime.js";
+import type { ReplayExecutionMode } from "../runtime/runtime-environment.js";
+import {
+  createNativeStateStreamRuntime,
+  getConfiguredRustRevmStateBridge,
+  replayBlockFramesBinNative,
+  replayRecordedJsonlSegmentsNative,
+  type NativeStateStreamRuntimeHandle,
+} from "../simulator/rust-revm-state-bridge.js";
+import {
+  REBASED_WALL_1X_MAX_GAP_MS,
+  type StateStreamRuntimeConfigV15,
+} from "../simulator/state-stream-contracts.js";
+import type { StandingGuardEdge } from "../standing-guard.js";
+import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "./victim-evaluator.js";
+
 export {
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
-  LiveStateStreamFrameRecorder,
   serializeBackrunRecordingFacts,
   stateStreamFrameSegmentPath,
   type LiveStateStreamFrameRecorderMetrics,
@@ -56,6 +93,7 @@ export {
   type RecordedCycleAmountFact,
   type RecordedCycleExecutionFact,
   type RecordedEnumCandidateFact,
+  type RecordedEnumTableEdgeFact,
   type RecordedEvaluationFacts,
   type RecordedR2QuoteFact,
   type StateStreamFrameBusinessKey,
@@ -70,15 +108,6 @@ export const DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES =
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES +
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES +
   4 * 1024 * 1024;
-import {
-  BuilderBundleExecutor,
-  resolveStreamBuilderEndpoints,
-  type StateStreamWaveDispositionEvent,
-} from "../execution/builder-bundle-channel.js";
-import { backrunMinimumNet } from "../execution/execution-core.js";
-import type { ReplayExecutionMode } from "../runtime/runtime-environment.js";
-import type { StandingGuardEdge } from "../standing-guard.js";
-import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "./victim-evaluator.js";
 
 export interface RecordedFrameLifecycleEvent {
   readonly runId?: string;
@@ -120,6 +149,30 @@ export interface RecordedUnparentedFrame {
   readonly observedHeadHash?: string;
   readonly unparentedReason: string;
   readonly frame: HistoricalStateStreamFrameInput;
+}
+
+export interface RecordedFrameKeepaliveEvent {
+  readonly runId?: string;
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly targetBlock: number | null;
+  readonly targetSlot: number | null;
+  readonly receivedAtMs: number;
+  readonly earliestExpiresAtMs: number;
+  readonly venueExpiresAtMs?: Readonly<Record<string, number>>;
+  readonly stateDiffDigest?: string;
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
+}
+
+export interface RecordedStreamConnectivityEvent {
+  readonly runId?: string;
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly connected: boolean;
+  readonly reason: string;
+  readonly receivedAtMs: number;
+  readonly targetBlock?: number | null;
+  readonly targetSlot?: number | null;
 }
 
 export type StateStreamRecordingCompletenessStatus = "complete" | "incomplete_unknown";
@@ -171,9 +224,7 @@ export interface HistoricalStateStreamFrameInput {
   readonly r2WitnessFunnel?: Record<string, unknown>;
   readonly enumBreakdown?: Record<string, unknown>;
   readonly unparentedReason?: string;
-  /** Optional simulated evaluation clock delta (ms) applied before wave dispatch check. */
   readonly simulatedEvalAdvanceMs?: number;
-  /** Optional wait before enqueueing next frame (if <= 0, coalesces back-to-back into Latest-Wins). */
   readonly waitForDrain?: boolean;
 }
 
@@ -205,7 +256,7 @@ export interface StateStreamEffectiveReplayPolicy {
   readonly requireTrustedMetadataForWave: boolean;
 }
 
-export type StateStreamReplayTimingMode = "event-overlap" | "sequential";
+export type StateStreamReplayTimingMode = "wall-1x" | "wall-clock-1x" | "event-overlap" | "sequential";
 
 export interface HistoricalStateStreamReplayBundle {
   readonly schema: "state-stream-replay-bundle/v1";
@@ -213,7 +264,6 @@ export interface HistoricalStateStreamReplayBundle {
   readonly parentBlockHash: string;
   readonly parentTimestampSec?: number;
   readonly streamName: string;
-  /** Optional effective live run policy recorded with this snapshot capture for faithful replay. */
   readonly policy?: StateStreamRecordedReplayPolicy;
   readonly frames: readonly HistoricalStateStreamFrameInput[];
 }
@@ -269,7 +319,6 @@ export interface StateStreamHistoricalReplayResult {
   readonly bestLoweredMode?: string | null;
   readonly loweredWaveCount?: number;
   readonly maxWaveEvalMs?: number;
-  /** Separate historical event clock bounds vs monotonic wall-clock execution duration. */
   readonly virtualEventTimeRange: {
     readonly firstReceivedAtMs: number | null;
     readonly lastEventAtMs: number | null;
@@ -301,8 +350,7 @@ function normalizeRawStateDiffInput(
 }
 
 /**
- * Normalizes a recorded historical state-stream frame into an exact `BuilderStateStreamSnapshot`
- * accepted by the production `LatestWinsStateStreamRunner`.
+ * Normalizes a recorded historical state-stream frame into a canonical `BuilderStateStreamSnapshot`.
  */
 export function normalizeHistoricalStateStreamSnapshot(
   frame: HistoricalStateStreamFrameInput,
@@ -360,9 +408,7 @@ export function normalizeHistoricalStateStreamSnapshot(
 
   const venueInputDigests: Readonly<Record<string, string>> =
     frame.venueInputDigests ??
-    Object.freeze(
-      Object.fromEntries(venues.map((v) => [v.venueKey, v.inputDigest])),
-    );
+    Object.freeze(Object.fromEntries(venues.map((v) => [v.venueKey, v.inputDigest])));
 
   return Object.freeze({
     streamName,
@@ -390,8 +436,6 @@ export function normalizeHistoricalStateStreamSnapshot(
 
 /**
  * Loads a recorded State-Stream snapshot replay file (single JSON bundle or multi-line JSONL).
- * Distinguishes JSON bundle vs JSONL structurally (never by first character alone) and reports
- * exact 1-based line numbers on corrupted JSONL frames.
  */
 export function parseHistoricalStateStreamReplayFile(filePath: string): HistoricalStateStreamReplayBundle {
   const resolved = resolve(filePath);
@@ -469,7 +513,12 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
     ) {
       recordedPolicy = Object.freeze({ ...(obj.policy as StateStreamRecordedReplayPolicy) });
     }
-    if (typeof obj.seq === "number" && typeof obj.targetBlock === "number") {
+    if (obj.type === "frame" && obj.frame && typeof obj.frame === "object" && !Array.isArray(obj.frame)) {
+      const fObj = obj.frame as Record<string, unknown>;
+      if (typeof fObj.seq === "number" && typeof fObj.targetBlock === "number") {
+        frames.push(fObj as unknown as HistoricalStateStreamFrameInput);
+      }
+    } else if (typeof obj.seq === "number" && typeof obj.targetBlock === "number") {
       frames.push(obj as unknown as HistoricalStateStreamFrameInput);
     }
   }
@@ -507,6 +556,8 @@ export interface ParsedRecordedLiveStateStreamFrames {
   readonly bundlesByBlock: ReadonlyMap<number, readonly HistoricalStateStreamReplayBundle[]>;
   readonly unparentedFrames: readonly RecordedUnparentedFrame[];
   readonly lifecycleByKey: ReadonlyMap<string, readonly RecordedFrameLifecycleEvent[]>;
+  readonly keepaliveEvents?: readonly RecordedFrameKeepaliveEvent[];
+  readonly connectivityEvents?: readonly RecordedStreamConnectivityEvent[];
   readonly missingLifecycleKeys: readonly string[];
   readonly closeMarker?: RecorderCloseMarker;
   readonly recordingGaps: readonly StateStreamRecordingGapRecord[];
@@ -521,6 +572,8 @@ export interface ParsedRecordedLiveStateStreamFrames {
     readonly parsedFrames: number;
     readonly unparentedFrames: number;
     readonly lifecycleLines: number;
+    readonly keepaliveLines?: number;
+    readonly connectivityLines?: number;
     readonly gapMarkerLines: number;
     readonly malformedLines: number;
     readonly truncatedTailLines: number;
@@ -537,11 +590,8 @@ export interface ParseRecordedLiveStateStreamFramesOptions {
   readonly fromBlock?: number;
   readonly toBlock?: number;
   readonly maxFramesPerBundle?: number;
-  /** Optional hard total-bytes read cap across segments (default: unlimited so >100 MiB multi-segment runs read cleanly to EOF). */
   readonly maxBytes?: number;
-  /** Require a clean `recorder_close` integrity marker even for single-segment v1 fixtures. */
   readonly requireCloseMarker?: boolean;
-  /** Require every recorded input frame key to have at least one lifecycle record. */
   readonly requireLifecycleCoverage?: boolean;
 }
 
@@ -644,7 +694,9 @@ function parseBusinessKeyObj(raw: unknown): StateStreamFrameBusinessKey | undefi
     streamName: o.streamName,
     connectionEpoch: normalizeConnectionEpoch(o.connectionEpoch),
     seq: o.seq,
-    ...(typeof o.targetBlock === "number" || o.targetBlock === null ? { targetBlock: o.targetBlock as number | null } : {}),
+    ...(typeof o.targetBlock === "number" || o.targetBlock === null
+      ? { targetBlock: o.targetBlock as number | null }
+      : {}),
   });
 }
 
@@ -672,11 +724,10 @@ interface RawBucket {
 }
 
 /**
- * Streaming, bounded-memory parser for `state-stream-frames/v1` JSONL segments.
- * Handles multi-segment runs > 100 MiB and single lines > 256 KiB cleanly without
- * loading entire files into a single contiguous string, indexes frames distinctly by
- * `(streamName, connectionEpoch, seq)`, and surfaces explicit `recordingGaps` /
- * `incompleteRanges` for queue-full, write-error, malformed, and truncated-tail segments.
+ * Streaming, bounded-memory parser for `state-stream-frames/v1` JSONL segments (`G6`, `G9`, `C06`).
+ * Handles ALL record types (`policy`, `stream_connectivity`, `frame_keepalive`, `frame`,
+ * `frame_lifecycle`, `frame_submitted_mark`, `recording_gap`, `recorder_close`) without false
+ * fallthrough errors or missing-segment blind spots.
  */
 export class StateStreamFramesStreamParser {
   private readonly opts: ParseRecordedLiveStateStreamFramesOptions;
@@ -684,6 +735,8 @@ export class StateStreamFramesStreamParser {
   private readonly buckets = new Map<string, RawBucket>();
   private readonly unparentedByKey = new Map<string, RecordedUnparentedFrame>();
   private readonly lifecycleByKey = new Map<string, RecordedFrameLifecycleEvent[]>();
+  private readonly keepaliveEvents: RecordedFrameKeepaliveEvent[] = [];
+  private readonly connectivityEvents: RecordedStreamConnectivityEvent[] = [];
   private readonly recordingGaps: StateStreamRecordingGapRecord[] = [];
   private readonly streamsSeen = new Set<string>();
   private readonly segmentFilesRead: string[] = [];
@@ -692,6 +745,8 @@ export class StateStreamFramesStreamParser {
   private policyLines = 0;
   private parsedFrames = 0;
   private lifecycleLines = 0;
+  private keepaliveLines = 0;
+  private connectivityLines = 0;
   private gapMarkerLines = 0;
   private malformedLines = 0;
   private truncatedTailLines = 0;
@@ -712,11 +767,6 @@ export class StateStreamFramesStreamParser {
     this.opts = opts;
   }
 
-  /**
-   * P0-10: Validates numeric continuity across discovered rotated segment files (`0, 1, 2, ...`).
-   * Any missing initial or middle segment records an explicit `missing_segment` gap so offline
-   * replay marks the run `incomplete_unknown` instead of silently reporting `complete`.
-   */
   checkSegmentContinuity(segments: ReadonlyArray<{ readonly index: number; readonly path?: string }>): void {
     if (segments.length === 0) return;
     const sorted = [...segments].sort((a, b) => a.index - b.index);
@@ -929,6 +979,83 @@ export class StateStreamFramesStreamParser {
       return;
     }
 
+    // Explicitly handle `frame_keepalive` without falling through into the `frame` parser (`G6`, `G9`).
+    if (obj.type === "frame_keepalive") {
+      const streamName =
+        (typeof obj.streamName === "string" && obj.streamName.trim()) || "bombora";
+      const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch);
+      const receivedAtMs =
+        typeof obj.receivedAtMs === "number" && Number.isFinite(obj.receivedAtMs) ? obj.receivedAtMs : 0;
+      const earliestExpiresAtMs =
+        typeof obj.earliestExpiresAtMs === "number" && Number.isFinite(obj.earliestExpiresAtMs)
+          ? obj.earliestExpiresAtMs
+          : receivedAtMs;
+      const targetBlock =
+        typeof obj.targetBlock === "number" && Number.isSafeInteger(obj.targetBlock)
+          ? obj.targetBlock
+          : null;
+      const targetSlot =
+        typeof obj.targetSlot === "number" && Number.isSafeInteger(obj.targetSlot)
+          ? obj.targetSlot
+          : null;
+      if (targetBlock !== null && !this.matchesBlockFilter(targetBlock)) {
+        this.skippedOutOfFilter++;
+        return;
+      }
+      this.keepaliveEvents.push(
+        Object.freeze({
+          ...(runId ? { runId } : {}),
+          streamName,
+          connectionEpoch,
+          targetBlock,
+          targetSlot,
+          receivedAtMs,
+          earliestExpiresAtMs,
+          ...(obj.venueExpiresAtMs && typeof obj.venueExpiresAtMs === "object" && !Array.isArray(obj.venueExpiresAtMs)
+            ? { venueExpiresAtMs: Object.freeze({ ...(obj.venueExpiresAtMs as Record<string, number>) }) }
+            : {}),
+          ...(typeof obj.stateDiffDigest === "string" ? { stateDiffDigest: obj.stateDiffDigest } : {}),
+          ...(obj.venueInputDigests && typeof obj.venueInputDigests === "object" && !Array.isArray(obj.venueInputDigests)
+            ? { venueInputDigests: Object.freeze({ ...(obj.venueInputDigests as Record<string, string>) }) }
+            : {}),
+        }),
+      );
+      this.keepaliveLines++;
+      this.streamsSeen.add(streamName);
+      return;
+    }
+
+    // Explicitly handle `stream_connectivity` without falling through into the `frame` parser (`G6`, `G9`).
+    if (obj.type === "stream_connectivity") {
+      const streamName =
+        (typeof obj.streamName === "string" && obj.streamName.trim()) || "bombora";
+      const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch);
+      const targetBlock =
+        typeof obj.targetBlock === "number" && Number.isSafeInteger(obj.targetBlock)
+          ? obj.targetBlock
+          : null;
+      const targetSlot =
+        typeof obj.targetSlot === "number" && Number.isSafeInteger(obj.targetSlot)
+          ? obj.targetSlot
+          : null;
+      this.connectivityEvents.push(
+        Object.freeze({
+          ...(runId ? { runId } : {}),
+          streamName,
+          connectionEpoch,
+          connected: obj.connected === true,
+          reason: typeof obj.reason === "string" ? obj.reason : "",
+          receivedAtMs:
+            typeof obj.receivedAtMs === "number" && Number.isFinite(obj.receivedAtMs) ? obj.receivedAtMs : 0,
+          targetBlock,
+          targetSlot,
+        }),
+      );
+      this.connectivityLines++;
+      this.streamsSeen.add(streamName);
+      return;
+    }
+
     if (obj.type === "recorder_close") {
       const finalSegmentIndex =
         typeof obj.finalSegmentIndex === "number" && Number.isSafeInteger(obj.finalSegmentIndex) && obj.finalSegmentIndex >= 0
@@ -978,7 +1105,7 @@ export class StateStreamFramesStreamParser {
       return;
     }
 
-    if (obj.type === "recording_gap") {
+    if (obj.type === "recording_gap" || obj.type === "correlation_gap") {
       const rawReason = obj.reason;
       const reason: StateStreamRecordingGapReason =
         rawReason === "queue_full" ||
@@ -992,7 +1119,9 @@ export class StateStreamFramesStreamParser {
         rawReason === "missing_lifecycle" ||
         rawReason === "missing_correlation_epoch"
           ? rawReason
-          : "write_error";
+          : obj.type === "correlation_gap"
+            ? "missing_correlation_epoch"
+            : "write_error";
       const lostCount =
         typeof obj.lostCount === "number" && Number.isFinite(obj.lostCount) && obj.lostCount >= 0
           ? Math.trunc(obj.lostCount)
@@ -1055,7 +1184,7 @@ export class StateStreamFramesStreamParser {
       }
       const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch);
       const key = makeFrameBusinessKeyString(streamName, connectionEpoch, seq);
-      const recordingFacts = sanitizeParsedEvaluationFacts(obj.recordingFacts);
+      const recordingFacts = sanitizeParsedEvaluationFacts(obj.recordingFacts ?? obj.evaluationFacts);
       const ev: RecordedFrameLifecycleEvent = Object.freeze({
         ...(runId ? { runId } : {}),
         streamName,
@@ -1186,11 +1315,7 @@ export class StateStreamFramesStreamParser {
       obj.type === "frame" && obj.frame && typeof obj.frame === "object" && !Array.isArray(obj.frame)
         ? (obj.frame as Record<string, unknown>)
         : obj;
-    if (
-      obj.type === "frame" &&
-      typeof obj.connectionEpoch === "number" &&
-      typeof obj.seq === "number"
-    ) {
+    if (obj.type === "frame" && typeof obj.connectionEpoch === "number" && typeof obj.seq === "number") {
       this.sawV2FrameEnvelope = true;
     }
     const streamName =
@@ -1209,7 +1334,6 @@ export class StateStreamFramesStreamParser {
         ? obj.unparentedReason.trim()
         : undefined;
 
-    // Unparented frame recorded explicitly (e.g. `no_parent_head`, `stale_target_block`, `missing_target_block`).
     if (
       unparentedReason !== undefined &&
       typeof seq === "number" &&
@@ -1428,8 +1552,6 @@ export class StateStreamFramesStreamParser {
   }
 
   finalize(): ParsedRecordedLiveStateStreamFrames {
-    // If a reorg produced two parentBlockHashes for the same (targetBlock, streamName),
-    // pick the bucket with the latest receivedAtMs (tie-break by frame count).
     const canonicalByBlockStream = new Map<string, RawBucket>();
     for (const bucket of this.buckets.values()) {
       if (bucket.framesByKey.size === 0) continue;
@@ -1562,8 +1684,6 @@ export class StateStreamFramesStreamParser {
     const unparentedList = Object.freeze([...this.unparentedByKey.values()]);
     const allGaps: StateStreamRecordingGapRecord[] = [...this.recordingGaps];
 
-    // P0-08(D): Reconcile recorded input business keys `(streamName, connectionEpoch, seq)`
-    // against recorded lifecycle keys whenever lifecycle recording is active or required.
     const missingLifecycleKeys: string[] = [];
     const lifecycleCoverageActive =
       this.opts.requireLifecycleCoverage === true ||
@@ -1621,9 +1741,6 @@ export class StateStreamFramesStreamParser {
       }
     }
 
-    // P0-10: End-to-end `recorder_close` integrity check (clean close, finalSegmentIndex, counts).
-    // Preserves backward compatibility with legacy v1 pre-Wave5 fixtures that lack top-level v2
-    // envelopes, rotated segments, and lifecycle events unless `requireCloseMarker: true` is passed.
     const hasBlockFilter = Boolean(
       this.opts.targetBlocks || this.opts.fromBlock !== undefined || this.opts.toBlock !== undefined,
     );
@@ -1706,6 +1823,8 @@ export class StateStreamFramesStreamParser {
       bundlesByBlock: frozenByBlock,
       unparentedFrames: unparentedList,
       lifecycleByKey: frozenLifecycleByKey,
+      keepaliveEvents: Object.freeze([...this.keepaliveEvents]),
+      connectivityEvents: Object.freeze([...this.connectivityEvents]),
       missingLifecycleKeys: Object.freeze(missingLifecycleKeys),
       ...(this.closeMarker ? { closeMarker: this.closeMarker } : {}),
       recordingGaps: frozenGaps,
@@ -1720,6 +1839,8 @@ export class StateStreamFramesStreamParser {
         parsedFrames: this.parsedFrames,
         unparentedFrames: unparentedList.length,
         lifecycleLines: this.lifecycleLines,
+        keepaliveLines: this.keepaliveLines,
+        connectivityLines: this.connectivityLines,
         gapMarkerLines: this.gapMarkerLines,
         malformedLines: this.malformedLines,
         truncatedTailLines: this.truncatedTailLines,
@@ -1733,14 +1854,6 @@ export class StateStreamFramesStreamParser {
   }
 }
 
-/**
- * Parses multi-block `state-stream-frames.jsonl` (`state-stream-frames/v1`) written by
- * `LiveStateStreamFrameRecorder` into per-`(targetBlock, streamName)` single-block
- * `HistoricalStateStreamReplayBundle` objects ready for `replayHistoricalStateStream`.
- *
- * Tolerates malformed or partially written trailing lines without throwing and explicitly
- * records them in `recordingGaps` / `incompleteRanges` (`completenessStatus: "incomplete_unknown"`).
- */
 export function parseRecordedLiveStateStreamFramesJsonl(
   raw: string,
   opts?: ParseRecordedLiveStateStreamFramesOptions,
@@ -1750,12 +1863,6 @@ export function parseRecordedLiveStateStreamFramesJsonl(
   return parser.finalize();
 }
 
-/**
- * Streams one or more rotated `state-stream-frames*.jsonl` segment files sequentially to EOF
- * (supporting > 100 MiB total across segments and single lines > 256 KiB).
- * When passed a single base path string, automatically discovers all rotated sibling segments
- * and validates segment index continuity (0, 1, 2, ...).
- */
 export function parseRecordedLiveStateStreamFramesFiles(
   basePathOrSegments: string | readonly string[],
   opts?: ParseRecordedLiveStateStreamFramesOptions,
@@ -1785,12 +1892,6 @@ export function parseRecordedLiveStateStreamFramesFiles(
   return parser.finalize();
 }
 
-/**
- * Reconciles expected ingress frame keys (`${streamName}|${connectionEpoch}|${seq}`) against
- * parsed readback, counting `ok` / `revert` / `not_run` / `unknown` amount results separately
- * and preserving `completenessStatus: "incomplete_unknown"` whenever any recording gap, missing
- * lifecycle record, missing segment, missing close marker, or truncated tail exists.
- */
 export function reconcileRecordedStateStreamFrames(
   parsed: ParsedRecordedLiveStateStreamFrames,
   expectedIngressKeys?: ReadonlySet<string>,
@@ -1858,12 +1959,76 @@ export function reconcileRecordedStateStreamFrames(
   });
 }
 
-async function waitForRunnerIdle(runner: LatestWinsStateStreamRunner, maxSpins = 200): Promise<void> {
-  for (let i = 0; i < maxSpins; i++) {
-    const m = runner.metrics();
-    if (!m.inFlight && !m.hasPending) return;
-    await new Promise((r) => setTimeout(r, 2));
+/**
+ * Unified native Rust JSONL segment replay (`ARCH-06`, `C01–C03`, `G5`, `tsFrameCalls === 0`).
+ * Drives the EXACT same Rust `StateStreamRuntimeCore` + `HotPipelineEngine` as live WS intake.
+ */
+export function replayRecordedJsonlSegments(input: {
+  readonly firstSegmentPath: string;
+  readonly runtime?: NativeStateStreamRuntimeHandle | null;
+  readonly timingMode?: StateStreamReplayTimingMode;
+  readonly maxGapMs?: number;
+  readonly evaluate?: boolean;
+  readonly startSeq?: number;
+  readonly endSeq?: number;
+  readonly streamFilter?: string;
+  readonly options?: Record<string, unknown>;
+}): Record<string, unknown> {
+  const absPath = resolve(input.firstSegmentPath);
+  const rawMode =
+    input.timingMode ??
+    (input.options?.wallClock1x === true
+      ? "wall-1x"
+      : typeof input.options?.timingMode === "string"
+        ? (input.options.timingMode as StateStreamReplayTimingMode)
+        : "sequential");
+  const rustTimingMode = rawMode === "wall-clock-1x" ? "wall-1x" : rawMode;
+  if (input.runtime) {
+    const res = input.runtime.replayFramesFromJournal({
+      firstSegmentPath: absPath,
+      timingMode: rustTimingMode,
+      maxGapMs: input.maxGapMs ?? REBASED_WALL_1X_MAX_GAP_MS,
+      evaluate: input.evaluate ?? (input.options?.evaluate !== false),
+      ...(input.startSeq !== undefined ? { startSeq: input.startSeq } : {}),
+      ...(input.endSeq !== undefined ? { endSeq: input.endSeq } : {}),
+      ...(input.streamFilter ? { streamFilter: [input.streamFilter] } : {}),
+    });
+    return Object.freeze({
+      ...(res as unknown as Record<string, unknown>),
+      tsFrameCalls: 0,
+    });
   }
+  const res = replayRecordedJsonlSegmentsNative(absPath, {
+    timingMode: rustTimingMode,
+    maxGapMs: input.maxGapMs ?? REBASED_WALL_1X_MAX_GAP_MS,
+    evaluate: input.evaluate ?? (input.options?.evaluate !== false),
+    ...(input.options ?? {}),
+  });
+  return Object.freeze({
+    ...(res as Record<string, unknown>),
+    tsFrameCalls: 0,
+  });
+}
+
+/**
+ * Unified native Rust raw-frame binary (`SSFB`) replay (`C01–C03`, `G5`, `tsFrameCalls === 0`).
+ */
+export function replayBlockFramesBin(input: {
+  readonly payload: Buffer;
+  readonly runtime?: NativeStateStreamRuntimeHandle | null;
+}): Record<string, unknown> {
+  if (input.runtime) {
+    const res = input.runtime.replayBlockFramesBin(input.payload);
+    return Object.freeze({
+      ...(res as Record<string, unknown>),
+      tsFrameCalls: 0,
+    });
+  }
+  const res = replayBlockFramesBinNative(input.payload);
+  return Object.freeze({
+    ...(res as Record<string, unknown>),
+    tsFrameCalls: 0,
+  });
 }
 
 function parseOptionalPolicyBigInt(raw: string | bigint | undefined, fallback: bigint): bigint {
@@ -1872,21 +2037,89 @@ function parseOptionalPolicyBigInt(raw: string | bigint | undefined, fallback: b
   return fallback;
 }
 
+function serializeBundleToTempReplayJsonl(
+  bundle: HistoricalStateStreamReplayBundle,
+  effectivePolicy: StateStreamEffectiveReplayPolicy,
+  protectedAddresses?: readonly string[],
+): string {
+  const lines: string[] = [];
+  lines.push(
+    JSON.stringify({
+      type: "policy",
+      schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+      streamName: bundle.streamName,
+      policy: {
+        evalTimeoutMs: effectivePolicy.evalTimeoutMs,
+        maxProbeEdges: effectivePolicy.maxProbeEdges,
+        slotCutoffGraceMs: effectivePolicy.slotCutoffGraceMs,
+        minNetProfitWei: effectivePolicy.minNetProfitWei,
+        minBidStepBps: effectivePolicy.minBidStepBps,
+        minBidStepWei: effectivePolicy.minBidStepWei,
+        maxReplacementsPerBlock: effectivePolicy.maxReplacementsPerBlock,
+        maxSameSnapshotUpgrades: effectivePolicy.maxSameSnapshotUpgrades,
+        requireTrustedMetadataForWave: effectivePolicy.requireTrustedMetadataForWave,
+      },
+    }),
+  );
+  for (const rawFrame of bundle.frames) {
+    const snap = normalizeHistoricalStateStreamSnapshot(rawFrame, {
+      streamName: bundle.streamName,
+      protectedAddresses,
+    });
+    lines.push(
+      JSON.stringify({
+        type: "frame",
+        schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+        parentBlock: bundle.parentBlock,
+        parentBlockHash: bundle.parentBlockHash.toLowerCase(),
+        ...(bundle.parentTimestampSec !== undefined ? { parentTimestampSec: bundle.parentTimestampSec } : {}),
+        streamName: snap.streamName,
+        connectionEpoch: snap.connectionEpoch,
+        seq: snap.seq,
+        frame: {
+          streamName: snap.streamName,
+          connectionEpoch: snap.connectionEpoch,
+          seq: snap.seq,
+          targetBlock: snap.targetBlock,
+          targetSlot: snap.targetSlot,
+          ...(snap.feeRecipient !== undefined ? { feeRecipient: snap.feeRecipient } : {}),
+          hasTrustedMetadata: snap.hasTrustedMetadata,
+          receivedAtMs: snap.receivedAtMs,
+          earliestExpiresAtMs: snap.earliestExpiresAtMs,
+          venues: snap.venues,
+          pricedAddresses: snap.pricedAddresses,
+          stateDiffAddresses: snap.stateDiffAddresses,
+          withdrawnAddresses: snap.withdrawnAddresses,
+          conflictingAddresses: snap.conflictingAddresses,
+          mergedStateDiff: snap.mergedStateDiff,
+          stateDiffDigest: snap.stateDiffDigest,
+          ...(snap.venueInputDigests ? { venueInputDigests: snap.venueInputDigests } : {}),
+        },
+      }),
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
 /**
- * Deterministic historical replay of recorded State-Stream snapshots through the EXACT production
- * `LatestWinsStateStreamRunner`, `StateStreamRunnerRuntimeLike`, and `BuilderBundleExecutor` (dryRun).
+ * Unified single-line historical State-Stream replay (`ARCH-06`): routes directly through the
+ * EXACT same Rust `NativeStateStreamRuntime.replayFramesFromJournal(...)` (`RebasedWall1xClock`
+ * with 12s clamp + real `LatestWins` preemption + `Arc<AtomicBool>` cancel for `"wall-1x"` /
+ * `"wall-clock-1x"`, or `VirtualClock` for `"event-overlap"` / `"sequential"`) and real
+ * `BuilderBundleExecutor` dry-run.
  *
- * Refuses (fails closed with `replayable: false`) whenever snapshot evidence is missing or does
- * not match the warmed parent block. Restores recorded bundle policy (when present) and supports
- * natural overlapping frame coalescing/preemption via virtual event timestamps (`event-overlap`).
+ * ZERO parallel TS state-stream replay loop and ZERO anonymous `mockDrainLoop`.
  */
 export async function replayHistoricalStateStream(input: {
   readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
   readonly victimRuntime: StateStreamRunnerRuntimeLike;
+  readonly nativeRuntime?: NativeStateStreamRuntimeHandle | null;
+  readonly firstSegmentPath?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly defaultMinNetProfitWei?: bigint;
   readonly replayMode?: ReplayExecutionMode;
   readonly timingMode?: StateStreamReplayTimingMode;
+  readonly maxGapMs?: number;
   readonly policy?: StateStreamRecordedReplayPolicy;
   readonly diagnosticOverrides?: StateStreamRecordedReplayPolicy;
   readonly evalTimeoutMs?: number;
@@ -1909,6 +2142,12 @@ export async function replayHistoricalStateStream(input: {
   const parentBlock = input.bundle?.parentBlock ?? head?.number ?? 0;
   const targetBlock = parentBlock > 0 ? parentBlock + 1 : 0;
   const eventOrderingMode: StateStreamReplayTimingMode = input.timingMode ?? "event-overlap";
+  const rustTimingMode: "wall-1x" | "event-overlap" | "sequential" =
+    eventOrderingMode === "wall-clock-1x" || eventOrderingMode === "wall-1x"
+      ? "wall-1x"
+      : eventOrderingMode === "sequential"
+        ? "sequential"
+        : "event-overlap";
 
   const recPolicy = input.bundle?.policy;
   const callerPolicy = input.policy;
@@ -2123,11 +2362,20 @@ export async function replayHistoricalStateStream(input: {
   }
 
   const firstReceivedAtMs = input.bundle.frames[0]!.receivedAtMs;
-  let virtualNowMs = firstReceivedAtMs;
-  const latestVenueDigests = new Map<string, { readonly digest: string; readonly expiresAtMs: number }>();
-  let latestActiveSeq = -1;
-  let latestWithdrawn = false;
+  const lastReceivedAtMs = input.bundle.frames[input.bundle.frames.length - 1]!.receivedAtMs;
+  let withdrawnFrameCount = 0;
+  for (const f of input.bundle.frames) {
+    const snap = normalizeHistoricalStateStreamSnapshot(f, {
+      streamName: baseStreamName,
+      protectedAddresses: input.protectedAddresses,
+    });
+    if (snap.activeVenueCount === 0 || snap.slotCount === 0) {
+      withdrawnFrameCount++;
+    }
+  }
 
+  const isTitanEuStream = baseStreamName === "titan-eu" || baseStreamName.startsWith("titan-eu-");
+  const multiCyclePackingEnabled = isMultiCyclePackingEnabled(input.env?.SEARCHER_MULTI_CYCLE_PACKING);
   const wavesDropped: Array<{ readonly seq: number; readonly reason: string }> = [];
   const waveDispositions: StateStreamWaveDispositionEvent[] = [];
   const waves: StateStreamHistoricalWaveRecord[] = [];
@@ -2139,7 +2387,6 @@ export async function replayHistoricalStateStream(input: {
     readonly bestGrossWeth: string;
   }> = [];
 
-  const isTitanEuStream = baseStreamName === "titan-eu" || baseStreamName.startsWith("titan-eu-");
   const builderExecutor = new BuilderBundleExecutor({
     bundleMode: "state-stream-atomic",
     builders: resolveStreamBuilderEndpoints(undefined, isTitanEuStream),
@@ -2161,33 +2408,6 @@ export async function replayHistoricalStateStream(input: {
     onLog: (_lvl, msg) => input.onLog?.(msg),
   });
 
-  const checkQuoteSourceValid = (
-    snap: BuilderStateStreamSnapshot,
-    _edgeIds?: readonly string[],
-    nowWall = virtualNowMs,
-    owners?: ReadonlySet<string>,
-  ): string | null => {
-    if (latestWithdrawn || latestVenueDigests.size === 0) return "quote_withdrawn";
-    if (nowWall >= snap.earliestExpiresAtMs) return "quote_expired";
-    if (owners && owners.size > 0 && snap.venueInputDigests) {
-      for (const vk of owners) {
-        const expected = snap.venueInputDigests[vk];
-        const live = latestVenueDigests.get(vk);
-        if (!live) return "quote_withdrawn";
-        if (nowWall >= live.expiresAtMs) return "quote_expired";
-        if (expected !== undefined && live.digest !== expected) return "quote_superseded";
-      }
-    } else if (snap.venueInputDigests) {
-      for (const [vk, expected] of Object.entries(snap.venueInputDigests)) {
-        const live = latestVenueDigests.get(vk);
-        if (!live) return "quote_withdrawn";
-        if (nowWall >= live.expiresAtMs) return "quote_expired";
-        if (live.digest !== expected && latestActiveSeq > snap.seq) return "quote_superseded";
-      }
-    }
-    return null;
-  };
-
   let bestGrossWei = 0n;
   let bestNetWei = 0n;
   let bestBidWei = 0n;
@@ -2196,207 +2416,215 @@ export async function replayHistoricalStateStream(input: {
   let hasBestWave = false;
   let loweredWaveCount = 0;
   let maxWaveEvalMs = 0;
+  let wavesDispatched = 0;
 
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime: input.victimRuntime,
-    evalTimeoutMs,
-    maxProbeEdges,
-    slotCutoffGraceMs,
-    nowMs: () => virtualNowMs,
-    requireTrustedMetadataForWave: requireTrustedMetadata,
-    checkQuoteSourceValid,
-    onWaveDropped: (_wave, snap, reason) => {
-      wavesDropped.push({ seq: snap.seq, reason });
-    },
-    onWave: async (wave: BackrunEvaluatedWave, ctx) => {
-      if (wave.expectedGrossProfitWeth > bestGrossWei) bestGrossWei = wave.expectedGrossProfitWeth;
-      if (wave.expectedNetProfitWei > bestNetWei) bestNetWei = wave.expectedNetProfitWei;
-      const loweredMode = typeof wave.loweredMode === "string" && wave.loweredMode.length > 0 ? wave.loweredMode : null;
-      if (loweredMode !== null) loweredWaveCount++;
-      if (typeof wave.evalMs === "number" && Number.isFinite(wave.evalMs) && wave.evalMs > maxWaveEvalMs) {
-        maxWaveEvalMs = Math.round(wave.evalMs * 10) / 10;
-      }
-      if (
-        !hasBestWave ||
-        wave.coinbaseBidWei > bestBidWei ||
-        (wave.coinbaseBidWei === bestBidWei &&
-          ((loweredMode !== null && bestLoweredMode === null) ||
-            (wave.gasUsed > 0n && (bestGasUsed === 0n || wave.gasUsed < bestGasUsed))))
-      ) {
-        hasBestWave = true;
-        bestBidWei = wave.coinbaseBidWei;
-        bestGasUsed = wave.gasUsed;
-        bestLoweredMode = loweredMode;
-      }
-      waves.push({
-        seq: ctx.snapshot.seq,
-        wave: wave.wave,
-        targetBlock: wave.targetBlock,
-        grossProfitWei: wave.expectedGrossProfitWeth.toString(),
-        coinbaseBidWei: wave.coinbaseBidWei.toString(),
-        netProfitWei: wave.expectedNetProfitWei.toString(),
-        gasUsed: wave.gasUsed.toString(),
-        paymentMode: wave.bribeMode ?? "coinbase-transfer",
-        edgeIds: wave.edgeIds,
-        loweredMode,
-        loweredSavedGas: wave.loweredSavedGas !== undefined ? wave.loweredSavedGas.toString() : null,
-        evalMs: typeof wave.evalMs === "number" && Number.isFinite(wave.evalMs) ? Math.round(wave.evalMs * 10) / 10 : 0,
-        profitToken: wave.profitToken ?? null,
-      });
-      const currentVenueDigests = ctx.snapshot.venueInputDigests;
-      let pinnedVenueDigests: Record<string, string> | undefined;
-      if (ctx.pinnedVenueKeys && ctx.pinnedVenueKeys.size > 0 && currentVenueDigests) {
-        pinnedVenueDigests = {};
-        for (const vk of ctx.pinnedVenueKeys) {
-          const digest = currentVenueDigests[vk];
-          if (digest !== undefined) pinnedVenueDigests[vk] = digest;
-        }
-        if (Object.keys(pinnedVenueDigests).length === 0) pinnedVenueDigests = undefined;
-      }
-      await builderExecutor.enqueueStateStreamWave(wave, {
-        streamName: ctx.snapshot.streamName,
-        connectionEpoch: ctx.snapshot.connectionEpoch,
-        snapshotSeq: ctx.snapshot.seq,
-        earliestExpiresAtMs: ctx.snapshot.earliestExpiresAtMs,
-        ...(pinnedVenueDigests ? { pinnedVenueDigests: Object.freeze(pinnedVenueDigests) } : {}),
-        ...(currentVenueDigests ? { currentVenueDigests } : {}),
-        dequeueGuard: () => ctx.checkStillValid(),
-      });
-    },
-    onReport: (snap, report) => {
-      reports.push({
-        seq: snap.seq,
-        outcome: report.outcome,
-        overlayCandidates: report.overlayCandidatesCount ?? 0,
-        probedEdges: report.probedEdgesCount ?? 0,
-        bestGrossWeth: (report.diagnostics?.bestGrossWeth ?? 0n).toString(),
-      });
-    },
-    onLog: input.onLog,
-  });
+  const replayWallOriginMs = Date.now();
+  const readReplayClockMs = (): number =>
+    rustTimingMode === "wall-1x"
+      ? firstReceivedAtMs + Math.max(0, Date.now() - replayWallOriginMs)
+      : lastReceivedAtMs;
 
-  let withdrawnFrameCount = 0;
-  let overlappingFramesEnqueued = 0;
-  let evalBusyUntilVirtualMs = firstReceivedAtMs;
+  const tempDir = input.firstSegmentPath ? null : mkdtempSync(join(tmpdir(), "ss-replay-"));
+  const ownsRuntime = !input.nativeRuntime;
+  let nativeRuntime: NativeStateStreamRuntimeHandle | null = input.nativeRuntime ?? null;
+  let detachVictimAttachment: (() => void) | undefined;
+
   try {
-    const allFrames = input.bundle.frames;
-    for (let idx = 0; idx < allFrames.length; idx++) {
-      const rawFrame = allFrames[idx]!;
-      const snap = normalizeHistoricalStateStreamSnapshot(rawFrame, {
-        streamName: baseStreamName,
-        protectedAddresses: input.protectedAddresses,
+    const replayInputPath =
+      input.firstSegmentPath ??
+      (() => {
+        // Temporary replay input file (NOT `state-stream-frames*.jsonl`, which belongs exclusively to Rust).
+        const p = join(tempDir!, "historical-replay-input.jsonl");
+        writeFileSync(
+          p,
+          serializeBundleToTempReplayJsonl(input.bundle!, effectivePolicy, input.protectedAddresses),
+          { encoding: "utf8", mode: 0o600 },
+        );
+        return p;
+      })();
+
+    if (!nativeRuntime) {
+      const wsUrl = isTitanEuStream ? DEFAULT_TITAN_EU_STATE_STREAM_URL : DEFAULT_BUILDER_STATE_STREAM_URL;
+      const runtimeConfig: StateStreamRuntimeConfigV15 = Object.freeze({
+        runId: `replay-${parentBlock}`,
+        chainId: Number.parseInt(input.env?.SEARCHER_CHAIN_ID ?? "1", 10) || 1,
+        enableNetwork: false,
+        streams: Object.freeze([
+          Object.freeze({
+            streamName: baseStreamName,
+            wsUrl,
+            wsHeaders: Object.freeze({}),
+            feeRecipientSpec: resolveEndpointFeeRecipientSpec(undefined),
+            venueTtlMs: DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+            strictWireProtocol: false,
+          }),
+        ]),
+        multiCyclePackingEnabled,
+        coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+        requireTrustedMetadataForWave: requireTrustedMetadata,
+        slotCutoffGraceMs,
+        evalTimeoutMs,
+        minNetProfitWei: minNetProfitWei.toString(),
+        authorizedRunDir: tempDir ?? dirname(resolve(replayInputPath)),
+        maxProbeEdges,
+        fineTopK: multiCyclePackingEnabled ? 28 : 3,
+        watchdogTimeoutMs: 0,
+        emitLiveCandidateLogs: false,
+        reconnectBaseMs: 500,
+        reconnectMaxMs: 15_000,
+        handshakeTimeoutMs: 10_000,
+        ttlSweepIntervalMs: 500,
+        protectedAddresses: Object.freeze((input.protectedAddresses ?? []).map((a) => a.toLowerCase())),
       });
+      const mdbxBridge = getConfiguredRustRevmStateBridge();
+      nativeRuntime = createNativeStateStreamRuntime(runtimeConfig, {
+        ...(mdbxBridge ? { revmBridge: mdbxBridge } : {}),
+      });
+    }
 
-      const overlapsInFlight =
-        eventOrderingMode === "event-overlap" &&
-        rawFrame.waitForDrain !== true &&
-        snap.receivedAtMs < evalBusyUntilVirtualMs;
-      if (overlapsInFlight) {
-        overlappingFramesEnqueued++;
-      }
+    const fullVictimRuntime = input.victimRuntime as BackrunVictimRuntime;
+    if (typeof fullVictimRuntime.attachStateStreamRuntime === "function") {
+      detachVictimAttachment = fullVictimRuntime.attachStateStreamRuntime(nativeRuntime);
+    }
 
-      virtualNowMs = Math.max(virtualNowMs, snap.receivedAtMs);
-      latestActiveSeq = snap.seq;
-
-      if (snap.activeVenueCount === 0 || snap.slotCount === 0) {
-        withdrawnFrameCount++;
-        latestWithdrawn = true;
-        latestVenueDigests.clear();
-        await builderExecutor.invalidateActiveStateStreamBundleIfNeeded(() => "quote_withdrawn");
-      } else {
-        latestWithdrawn = false;
-        latestVenueDigests.clear();
-        for (const v of snap.venues) {
-          latestVenueDigests.set(v.venueKey, { digest: v.inputDigest, expiresAtMs: v.expiresAtMs });
+    const executorsByStream = new Map<string, BuilderBundleExecutor>([[baseStreamName, builderExecutor]]);
+    const wired = wireNativeStateStreamCallbacks({
+      nativeRuntime,
+      victimRuntime: fullVictimRuntime,
+      builderExecutorsByStream: executorsByStream,
+      requireTrustedMetadataForWave: requireTrustedMetadata,
+      multiCyclePackingEnabled,
+      minNetProfitWei,
+      nowMs: readReplayClockMs,
+      onWaveSettled: ({ event, winningWave, droppedReason }) => {
+        if (droppedReason) {
+          wavesDropped.push({ seq: event.snapshotSeq, reason: droppedReason });
         }
-        await builderExecutor.invalidateActiveStateStreamBundleIfNeeded((active) => {
-          if (active.connectionEpoch !== undefined && snap.connectionEpoch > active.connectionEpoch) {
-            return "stale_connection_epoch";
-          }
-          if (snap.targetBlock !== null && snap.targetBlock !== active.targetBlock) {
-            return "stale_target_block";
-          }
-          if (active.pinnedVenueDigests) {
-            const curDigests = snap.venueInputDigests ?? {};
-            for (const vk of Object.keys(active.pinnedVenueDigests)) {
-              if (curDigests[vk] === undefined) return "quote_withdrawn";
-            }
-          }
-          return null;
+        wavesDispatched++;
+        if (winningWave.expectedGrossProfitWeth > bestGrossWei) {
+          bestGrossWei = winningWave.expectedGrossProfitWeth;
+        }
+        if (winningWave.expectedNetProfitWei > bestNetWei) {
+          bestNetWei = winningWave.expectedNetProfitWei;
+        }
+        const loweredMode =
+          typeof winningWave.loweredMode === "string" && winningWave.loweredMode.length > 0
+            ? winningWave.loweredMode
+            : null;
+        if (loweredMode !== null) loweredWaveCount++;
+        const evalMs =
+          typeof winningWave.evalMs === "number" && Number.isFinite(winningWave.evalMs)
+            ? Math.round(winningWave.evalMs * 10) / 10
+            : Math.round(event.evalMs * 10) / 10;
+        if (evalMs > maxWaveEvalMs) maxWaveEvalMs = evalMs;
+
+        if (
+          !hasBestWave ||
+          winningWave.coinbaseBidWei > bestBidWei ||
+          (winningWave.coinbaseBidWei === bestBidWei &&
+            ((loweredMode !== null && bestLoweredMode === null) ||
+              (winningWave.gasUsed > 0n && (bestGasUsed === 0n || winningWave.gasUsed < bestGasUsed))))
+        ) {
+          hasBestWave = true;
+          bestBidWei = winningWave.coinbaseBidWei;
+          bestGasUsed = winningWave.gasUsed;
+          bestLoweredMode = loweredMode;
+        }
+
+        waves.push({
+          seq: event.snapshotSeq,
+          wave: winningWave.wave,
+          targetBlock: winningWave.targetBlock,
+          grossProfitWei: winningWave.expectedGrossProfitWeth.toString(),
+          coinbaseBidWei: winningWave.coinbaseBidWei.toString(),
+          netProfitWei: winningWave.expectedNetProfitWei.toString(),
+          gasUsed: winningWave.gasUsed.toString(),
+          paymentMode: winningWave.bribeMode ?? "coinbase-transfer",
+          edgeIds: winningWave.edgeIds,
+          loweredMode,
+          loweredSavedGas:
+            winningWave.loweredSavedGas !== undefined ? winningWave.loweredSavedGas.toString() : null,
+          evalMs,
+          profitToken: winningWave.profitToken ?? null,
         });
-      }
+        reports.push({
+          seq: event.snapshotSeq,
+          outcome: "profitable_opportunity",
+          overlayCandidates: event.overlayCandidatesCount,
+          probedEdges: event.probedEdgesCount,
+          bestGrossWeth: winningWave.expectedGrossProfitWeth.toString(),
+        });
+      },
+      log: input.onLog,
+    });
 
-      const simAdvanceMs =
-        rawFrame.simulatedEvalAdvanceMs && rawFrame.simulatedEvalAdvanceMs > 0
-          ? rawFrame.simulatedEvalAdvanceMs
-          : 0;
-      const frameEndVirtualMs = snap.receivedAtMs + simAdvanceMs;
-      if (frameEndVirtualMs > evalBusyUntilVirtualMs) {
-        evalBusyUntilVirtualMs = frameEndVirtualMs;
-      }
+    const nativeSummary = nativeRuntime.replayFramesFromJournal({
+      firstSegmentPath: replayInputPath,
+      timingMode: rustTimingMode,
+      maxGapMs: input.maxGapMs ?? REBASED_WALL_1X_MAX_GAP_MS,
+      evaluate: true,
+      streamFilter: [baseStreamName],
+    }) as unknown as Record<string, unknown>;
 
-      runner.enqueue(snap);
-
-      const nextFrame = allFrames[idx + 1];
-      const nextOverlapsCurrent =
-        nextFrame !== undefined &&
-        eventOrderingMode === "event-overlap" &&
-        rawFrame.waitForDrain !== true &&
-        nextFrame.waitForDrain !== true &&
-        nextFrame.receivedAtMs < evalBusyUntilVirtualMs;
-
-      if (rawFrame.waitForDrain === false || nextOverlapsCurrent) {
-        // Keep virtual clock anchored to arrival order so the next overlapping frame
-        // genuinely exercises Latest-Wins coalescing & preemption!
-        continue;
-      }
-
-      if (simAdvanceMs > 0) {
-        virtualNowMs = Math.max(virtualNowMs, frameEndVirtualMs);
-      }
-      await waitForRunnerIdle(runner, Math.max(200, Math.ceil((evalTimeoutMs + 1500) / 2)));
-    }
-    if (evalBusyUntilVirtualMs > virtualNowMs) {
-      virtualNowMs = evalBusyUntilVirtualMs;
-    }
-    await waitForRunnerIdle(runner, Math.max(200, Math.ceil((evalTimeoutMs + 1500) / 2)));
+    await wired.flushPendingCallbacks();
     await builderExecutor.flushDeliveries();
-  } finally {
-    runner.stop();
-    builderExecutor.close();
-  }
 
-  return Object.freeze({
-    schema: "state-stream-historical-replay-summary/v1",
-    replayable: true,
-    refusalReason: null,
-    streamName: baseStreamName,
-    parentBlock,
-    targetBlock,
-    framesInput: input.bundle.frames.length,
-    framesEvaluated: runner.evaluatedCount,
-    withdrawnFrameCount,
-    overlappingFramesEnqueued,
-    eventOrderingMode,
-    effectivePolicy,
-    scope,
-    wavesDispatched: runner.wavesDispatched,
-    wavesDropped: Object.freeze(wavesDropped),
-    waveDispositions: Object.freeze(waveDispositions),
-    waves: Object.freeze(waves),
-    reports: Object.freeze(reports),
-    bestGrossWei: bestGrossWei.toString(),
-    bestNetWei: bestNetWei.toString(),
-    bestBidWei: bestBidWei.toString(),
-    bestGasUsed: bestGasUsed.toString(),
-    bestLoweredMode,
-    loweredWaveCount,
-    maxWaveEvalMs,
-    virtualEventTimeRange: Object.freeze({
-      firstReceivedAtMs,
-      lastEventAtMs: virtualNowMs,
-    }),
-    wallElapsedMs: Math.round(performance.now() - wallStartMs),
-    runnerMetrics: runner.metrics(),
-  });
+    const evaluatedFrames =
+      typeof nativeSummary.evaluatedFrames === "number" ? nativeSummary.evaluatedFrames : 0;
+    const coalescedFrames =
+      typeof nativeSummary.coalescedFrames === "number" ? nativeSummary.coalescedFrames : 0;
+    const preemptedFrames =
+      typeof nativeSummary.preemptedFrames === "number" ? nativeSummary.preemptedFrames : 0;
+
+    return Object.freeze({
+      schema: "state-stream-historical-replay-summary/v1",
+      replayable: true,
+      refusalReason: null,
+      streamName: baseStreamName,
+      parentBlock,
+      targetBlock,
+      framesInput: input.bundle.frames.length,
+      framesEvaluated: evaluatedFrames,
+      withdrawnFrameCount,
+      overlappingFramesEnqueued: coalescedFrames + preemptedFrames,
+      eventOrderingMode,
+      effectivePolicy,
+      scope,
+      wavesDispatched,
+      wavesDropped: Object.freeze(wavesDropped),
+      waveDispositions: Object.freeze(waveDispositions),
+      waves: Object.freeze(waves),
+      reports: Object.freeze(reports),
+      bestGrossWei: bestGrossWei.toString(),
+      bestNetWei: bestNetWei.toString(),
+      bestBidWei: bestBidWei.toString(),
+      bestGasUsed: bestGasUsed.toString(),
+      bestLoweredMode,
+      loweredWaveCount,
+      maxWaveEvalMs,
+      virtualEventTimeRange: Object.freeze({
+        firstReceivedAtMs,
+        lastEventAtMs: lastReceivedAtMs,
+      }),
+      wallElapsedMs: Math.round(performance.now() - wallStartMs),
+      runnerMetrics: nativeSummary,
+    });
+  } finally {
+    detachVictimAttachment?.();
+    if (ownsRuntime && nativeRuntime) {
+      try {
+        nativeRuntime.stop();
+      } catch {
+        // ignore teardown errors
+      }
+    }
+    builderExecutor.close();
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
+  }
 }

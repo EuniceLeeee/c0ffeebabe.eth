@@ -2774,6 +2774,11 @@ pub struct FrameEdgeOwnership {
     pub venue_keys_by_edge: BTreeMap<String, BTreeSet<String>>,
     pub priced_edge_ids: BTreeSet<String>,
     pub diff_only_edge_ids: Vec<String>,
+    /// All edges ever directly priced in the current block/epoch scope (`P0-06`).
+    pub ever_priced_edge_ids: BTreeSet<String>,
+    /// Previously directly-priced edges whose pool/resource is STILL mutated in
+    /// `snapshot.state_diff_addresses` while absent from `priced_edge_ids` (`P0-06`).
+    pub suppressed_ever_priced_diff_edge_ids: BTreeSet<String>,
 }
 
 impl EdgeOwnershipTracker {
@@ -2809,6 +2814,7 @@ impl EdgeOwnershipTracker {
         let mut priced_edge_ids = BTreeSet::new();
         let mut active_set = BTreeSet::new();
         let mut diff_only_edge_ids = Vec::new();
+        let mut suppressed_ever_priced_diff_edge_ids = BTreeSet::new();
 
         for p_addr in &snapshot.priced_addresses {
             for eid in resolve_edges_for_addr(p_addr) {
@@ -2824,7 +2830,11 @@ impl EdgeOwnershipTracker {
         }
         for d_addr in &snapshot.state_diff_addresses {
             for eid in resolve_edges_for_addr(d_addr) {
-                if priced_edge_ids.contains(&eid) || self.ever_priced_edge_ids.contains(&eid) {
+                if priced_edge_ids.contains(&eid) {
+                    continue;
+                }
+                if self.ever_priced_edge_ids.contains(&eid) {
+                    suppressed_ever_priced_diff_edge_ids.insert(eid);
                     continue;
                 }
                 if active_set.insert(eid.clone()) {
@@ -2845,6 +2855,8 @@ impl EdgeOwnershipTracker {
             venue_keys_by_edge,
             priced_edge_ids,
             diff_only_edge_ids,
+            ever_priced_edge_ids: self.ever_priced_edge_ids.clone(),
+            suppressed_ever_priced_diff_edge_ids,
         }
     }
 }
@@ -3593,5 +3605,84 @@ mod tests {
             versions.validate_quote_dependencies(&req_a, now0 + 900),
             Err(QuoteDependencyInvalidReason::StreamDisconnected)
         );
+    }
+
+    #[test]
+    fn p0_06_ever_priced_edge_ids_persists_across_withdraw_until_clear() {
+        let mut acc = StateStreamAccumulator::new(&SourceConfigInput {
+            ws_url: Some("wss://bombora.example".to_string()),
+            stream_name: Some("bombora".to_string()),
+            venue_ttl_ms: Some(15_000.0),
+            fee_recipient: FeeRecipientInput::Omitted,
+            strict_wire_protocol: Some(true),
+            protected_addresses: Vec::new(),
+        })
+        .expect("accumulator");
+        let pool_a = "0x1111111111111111111111111111111111111111";
+        let pool_b = "0x2222222222222222222222222222222222222222";
+        let mut tracker = EdgeOwnershipTracker::default();
+        let resolve = |addr: &str| {
+            if addr.eq_ignore_ascii_case(pool_a) {
+                vec!["edge-a".to_string()]
+            } else if addr.eq_ignore_ascii_case(pool_b) {
+                vec!["edge-b".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        let t0 = 1_770_000_000_000u64;
+        // F1: A + B priced
+        let f1 = format!(
+            "{{\"venues\":[{{\"maker\":\"A\",\"quoteAddress\":\"{pool_a}\",\"blockNumber\":100,\"slot\":1,\"timestamp\":{t0},\"pricedAddresses\":[\"{pool_a}\"],\"stateOverride\":{{\"{pool_a}\":{{\"stateDiff\":{{\"0x01\":\"0x10\"}}}}}}}},{{\"maker\":\"B\",\"quoteAddress\":\"{pool_b}\",\"blockNumber\":100,\"slot\":1,\"timestamp\":{t0},\"pricedAddresses\":[\"{pool_b}\"],\"stateOverride\":{{\"{pool_b}\":{{\"stateDiff\":{{\"0x01\":\"0x20\"}}}}}}}}]}}"
+        );
+        let IngestResult::Snapshot(s1) = acc.ingest_raw_text(&f1, t0 as f64) else { panic!("f1") };
+        let o1 = tracker.assign_frame_owners(&s1, resolve);
+        assert!(o1.priced_edge_ids.contains("edge-a") && o1.priced_edge_ids.contains("edge-b"));
+        assert!(o1.ever_priced_edge_ids.contains("edge-a") && o1.ever_priced_edge_ids.contains("edge-b"));
+
+        // F2: A withdrawn
+        let f2 = format!("{{\"venues\":[{{\"maker\":null,\"quoteAddress\":\"{pool_a}\",\"blockNumber\":100}}]}}");
+        let IngestResult::Snapshot(s2) = acc.ingest_raw_text(&f2, (t0 + 100) as f64) else { panic!("f2") };
+        let o2 = tracker.assign_frame_owners(&s2, resolve);
+        assert!(!o2.priced_edge_ids.contains("edge-a") && o2.priced_edge_ids.contains("edge-b"));
+        assert!(o2.ever_priced_edge_ids.contains("edge-a"));
+
+        // F3a: B updates with ZERO stateDiff on A -> A NOT in suppressed_ever_priced_diff_edge_ids
+        // (normal unmodified on-chain AMM keeps valid Block-H base quote!).
+        let f3_clean = format!(
+            "{{\"venues\":[{{\"maker\":\"B\",\"quoteAddress\":\"{pool_b}\",\"blockNumber\":100,\"slot\":1,\"timestamp\":{},\"pricedAddresses\":[\"{pool_b}\"],\"stateOverride\":{{\"{pool_b}\":{{\"stateDiff\":{{\"0x01\":\"0x21\"}}}}}}}}]}}",
+            t0 + 200
+        );
+        let IngestResult::Snapshot(s3_clean) = acc.ingest_raw_text(&f3_clean, (t0 + 200) as f64) else { panic!("f3_clean") };
+        assert!(s3_clean.withdrawn_addresses.is_empty());
+        let o3_clean = tracker.assign_frame_owners(&s3_clean, resolve);
+        assert!(!o3_clean.priced_edge_ids.contains("edge-a") && o3_clean.priced_edge_ids.contains("edge-b"));
+        assert!(o3_clean.ever_priced_edge_ids.contains("edge-a"));
+        assert!(!o3_clean.suppressed_ever_priced_diff_edge_ids.contains("edge-a"));
+
+        // F3b: B updates AND still mutates pool_a (slot 0x02) in stateOverride while A absent from pricedAddresses ->
+        // A is suppressed from diff_only_edge_ids AND recorded in suppressed_ever_priced_diff_edge_ids!
+        let f3_diff = format!(
+            "{{\"venues\":[{{\"maker\":\"B\",\"quoteAddress\":\"{pool_b}\",\"blockNumber\":100,\"slot\":1,\"timestamp\":{},\"pricedAddresses\":[\"{pool_b}\"],\"stateOverride\":{{\"{pool_b}\":{{\"stateDiff\":{{\"0x01\":\"0x22\"}}}},\"{pool_a}\":{{\"stateDiff\":{{\"0x02\":\"0x19\"}}}}}}}}]}}",
+            t0 + 250
+        );
+        let IngestResult::Snapshot(s3_diff) = acc.ingest_raw_text(&f3_diff, (t0 + 250) as f64) else { panic!("f3_diff") };
+        assert!(s3_diff.withdrawn_addresses.is_empty());
+        let o3_diff = tracker.assign_frame_owners(&s3_diff, resolve);
+        assert!(!o3_diff.priced_edge_ids.contains("edge-a") && !o3_diff.diff_only_edge_ids.contains(&"edge-a".to_string()));
+        assert!(o3_diff.suppressed_ever_priced_diff_edge_ids.contains("edge-a"));
+
+        // F4: A re-priced -> priced_edge_ids contains A again & suppressed set clears; clear() resets block scope.
+        let f4 = format!(
+            "{{\"venues\":[{{\"maker\":\"A\",\"quoteAddress\":\"{pool_a}\",\"blockNumber\":100,\"slot\":1,\"timestamp\":{},\"pricedAddresses\":[\"{pool_a}\"],\"stateOverride\":{{\"{pool_a}\":{{\"stateDiff\":{{\"0x01\":\"0x11\"}}}}}}}}]}}",
+            t0 + 300
+        );
+        let IngestResult::Snapshot(s4) = acc.ingest_raw_text(&f4, (t0 + 300) as f64) else { panic!("f4") };
+        let o4 = tracker.assign_frame_owners(&s4, resolve);
+        assert!(o4.priced_edge_ids.contains("edge-a") && !o4.suppressed_ever_priced_diff_edge_ids.contains("edge-a"));
+        tracker.clear();
+        let o_after_clear = tracker.assign_frame_owners(&s3_diff, resolve);
+        assert!(!o_after_clear.ever_priced_edge_ids.contains("edge-a"));
+        assert!(!o_after_clear.suppressed_ever_priced_diff_edge_ids.contains("edge-a"));
     }
 }

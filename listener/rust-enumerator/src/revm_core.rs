@@ -72,6 +72,32 @@ pub const BULK_POOL_THREADS: usize = 2;
 const BULK_YIELD_CHUNK_SIZE: usize = 4;
 const BULK_PAUSE_SLICE: Duration = Duration::from_millis(5);
 
+static RESOLVED_HOT_POOL_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Resolves the unified hot-pool worker count (`mev-hot-*`), cached once per process:
+/// - `SEARCHER_HOT_POOL_THREADS` env override (`1..=64`) if valid;
+/// - `<= 8` logical CPUs (co-hosted 4-core/8-thread Reth machine) -> `4` (zero SMT contention, matches C2 `D10`);
+/// - `> 8` logical CPUs (e.g. 16-core/32-thread server) -> `(avail - 2).clamp(4, 32)`.
+pub fn hot_pool_threads() -> usize {
+    *RESOLVED_HOT_POOL_THREADS.get_or_init(|| {
+        if let Ok(raw) = std::env::var("SEARCHER_HOT_POOL_THREADS") {
+            if let Ok(parsed) = raw.trim().parse::<usize>() {
+                if (1..=64).contains(&parsed) {
+                    return parsed;
+                }
+            }
+        }
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(HOT_POOL_THREADS);
+        if avail <= 8 {
+            HOT_POOL_THREADS
+        } else {
+            avail.saturating_sub(2).clamp(HOT_POOL_THREADS, 32)
+        }
+    })
+}
+
 static HOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static BULK_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static HOT_IDLE_CV: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
@@ -168,7 +194,7 @@ pub(crate) fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
 pub(crate) fn shared_hot_pool() -> &'static rayon::ThreadPool {
     SHARED_HOT_POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(HOT_POOL_THREADS)
+            .num_threads(hot_pool_threads())
             .thread_name(|i| format!("mev-hot-{i}"))
             .build()
             .expect("failed to build shared hot rayon pool")
@@ -3075,7 +3101,7 @@ pub(crate) struct RevmCoreInner {
 
 impl RevmCoreInner {
     fn new(state_db: Arc<StateDb>, max_threads: usize) -> Result<Self> {
-        let hot_threads = max_threads.clamp(1, HOT_POOL_THREADS);
+        let hot_threads = max_threads.clamp(1, hot_pool_threads());
         let bulk_threads = max_threads.clamp(1, BULK_POOL_THREADS);
         // Ensure the unified process-wide 4+2 thread pools are initialized once and shared
         // across Closure + MDBX (never spawning duplicate `mdbx-hot-*` / `mdbx-bulk-*` pools!).
@@ -3857,6 +3883,7 @@ impl RevmCoreInner {
                     .unwrap_or(U256::ZERO),
                 max_amount_in: cyc.max_amount_in.as_deref().map(parse_u256).transpose()?,
                 state_overrides: loc_overrides,
+                conflict_resources: Vec::new(),
                 body,
             });
         }
@@ -5444,10 +5471,14 @@ impl RevmCoreInner {
                 b2_weth_candidates.sort_by(|(ia, eva, ra), (ib, evb, rb)| {
                     evb.cmp(eva).then_with(|| rb.cmp(ra)).then_with(|| ia.cmp(ib))
                 });
-                for (rank, (c_idx, _, _)) in b2_weth_candidates.into_iter().enumerate() {
-                    if rank < fine_top_k {
-                        selected_for_fine.push(c_idx);
-                    } else {
+                let sorted_indices: Vec<usize> =
+                    b2_weth_candidates.iter().map(|(c_idx, _, _)| *c_idx).collect();
+                let picked =
+                    select_conflict_aware_weth_fine_indices(&sorted_indices, &req.cycles, fine_top_k);
+                let picked_set: HashSet<usize> = picked.iter().copied().collect();
+                selected_for_fine.extend(picked);
+                for (c_idx, _, _) in b2_weth_candidates {
+                    if !picked_set.contains(&c_idx) {
                         results[c_idx].pruned_stage = Some(WireMdbxR3aPrunedStage::StageBTopk);
                     }
                 }
@@ -7262,10 +7293,14 @@ impl RevmCoreInner {
                 b2_weth_candidates.sort_by(|(ia, eva, ra), (ib, evb, rb)| {
                     evb.cmp(eva).then_with(|| rb.cmp(ra)).then_with(|| ia.cmp(ib))
                 });
-                for (rank, (c_idx, _, _)) in b2_weth_candidates.into_iter().enumerate() {
-                    if rank < fine_top_k {
-                        selected_for_fine.push(c_idx);
-                    } else {
+                let sorted_indices: Vec<usize> =
+                    b2_weth_candidates.iter().map(|(c_idx, _, _)| *c_idx).collect();
+                let picked =
+                    select_conflict_aware_weth_fine_indices(&sorted_indices, &req.cycles, fine_top_k);
+                let picked_set: HashSet<usize> = picked.iter().copied().collect();
+                selected_for_fine.extend(picked);
+                for (c_idx, _, _) in b2_weth_candidates {
+                    if !picked_set.contains(&c_idx) {
                         states[c_idx].pruned_stage = Some(WireMdbxR3aPrunedStage::StageBTopk);
                     }
                 }
@@ -7968,6 +8003,172 @@ impl RevmCoreInner {
             exec_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
     }
+
+    // -----------------------------------------------------------------------
+    // Pure-Rust In-Process Accessors for `hot_pipeline.rs` & `ws_stream.rs`
+    // (100% outside `mod napi_bindings` -> works under `--no-default-features`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn new_inproc(
+        state_db: Arc<StateDb>,
+        max_threads: usize,
+    ) -> std::result::Result<Self, String> {
+        Self::new(state_db, max_threads)
+    }
+
+    pub(crate) fn new_memory_only_inproc(
+        max_threads: usize,
+    ) -> std::result::Result<Self, String> {
+        Self::new(
+            Arc::new(StateDb::new_memory_only(crate::state_db::StateDbConfig::default())),
+            max_threads,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn state_db(&self) -> &Arc<StateDb> {
+        &self.state_db
+    }
+
+    pub(crate) fn register_code_bundle_inproc(
+        &self,
+        bundle_id: &str,
+        code_hex: &str,
+    ) -> std::result::Result<bool, String> {
+        let norm = bundle_id.trim().to_ascii_lowercase();
+        let bytes = parse_hex_bytes(code_hex)?;
+        let bc = build_bytecode(bytes)?;
+        let h = self.state_db.cache_bytecode(bc.clone());
+        let mut bundles = self
+            .code_bundles
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut *bundles).insert(norm, (h, bc));
+        Ok(true)
+    }
+
+    pub(crate) fn run_dirty_edges_inproc(
+        &self,
+        req: &WireMdbxDirtyEdgeReq,
+        touched_accounts_aware: bool,
+    ) -> std::result::Result<DirtyEdgeDetailedResp, String> {
+        self.price_dirty_edges_parallel_detailed(req, touched_accounts_aware)
+    }
+
+    pub(crate) fn run_r3a_sizing_inproc(
+        &self,
+        req: &WireMdbxR3aReq,
+    ) -> std::result::Result<WireMdbxR3aResp, String> {
+        self.execute_r3a_sizing_core(req)
+    }
+
+    pub(crate) fn run_single_leg_reprobe_bulk(
+        &self,
+        req: &WireMdbxDirtyEdgeReq,
+    ) -> std::result::Result<DirtyEdgeDetailedResp, String> {
+        let mut bulk_req = req.clone();
+        bulk_req.skip_witness = true;
+        bulk_req.max_threads = Some(BULK_POOL_THREADS);
+        self.price_dirty_edges_parallel_detailed(&bulk_req, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_profit_balance_inproc(
+        &self,
+        chain_id: u64,
+        parent_hash: B256,
+        target_env: &WireTargetEnv,
+        blob_base_fee: Option<u128>,
+        profit_token: Address,
+        executor: Address,
+        owner: Address,
+        pre_balance_slot: Option<U256>,
+        overrides: &[WireMdbxAccountOverride],
+    ) -> std::result::Result<Option<U256>, String> {
+        let (block_env, profile) = build_block_env_wire(target_env, blob_base_fee)?;
+        let mode = self
+            .state_db
+            .verify_tip_for_parent(parent_hash)
+            .map_err(|e| classify_verify_err(e).2)?;
+        let mut l0 = L0Overlay::new();
+        let bundles = self.snapshot_code_bundles();
+        let mut missing = Vec::new();
+        apply_wire_overrides_to_l0(&mut l0, overrides, &bundles, &mut missing)?;
+        if !missing.is_empty() {
+            return Err(format!("missing_code_bundle:{}", missing.join(",")));
+        }
+        let batch_tx = self
+            .state_db
+            .open_batch_tx(&mode)
+            .map_err(|e| format!("mdbx_read_txn_error:{e}"))?;
+        let view = self
+            .state_db
+            .view_with_verified_mode_and_tx(parent_hash, mode, &l0, batch_tx.as_ref());
+        let mut cache_db = CacheDB::new(view);
+        match read_profit_token_balance_generic(
+            &mut cache_db,
+            chain_id,
+            &block_env,
+            profile,
+            profit_token,
+            executor,
+            owner,
+            pre_balance_slot,
+        ) {
+            Ok(bal) => Ok(Some(bal)),
+            Err(BalanceReadError::ConcurrentMutation(m)) => {
+                Err(format!("concurrent_mutation:{m}"))
+            }
+            Err(BalanceReadError::Other(_)) => Ok(None),
+        }
+    }
+
+    /// Reads `owner`'s native ETH balance in `< 1 us` directly from verified MDBX/L1 state (`P0-B5`).
+    pub(crate) fn read_owner_eth_balance_inproc(
+        &self,
+        parent_hash: B256,
+        owner: Address,
+    ) -> std::result::Result<Option<U256>, String> {
+        let mode = self
+            .state_db
+            .verify_tip_for_parent(parent_hash)
+            .map_err(|e| classify_verify_err(e).2)?;
+        let l0 = L0Overlay::new();
+        let batch_tx = self
+            .state_db
+            .open_batch_tx(&mode)
+            .map_err(|e| format!("mdbx_read_txn_error:{e}"))?;
+        let view = self
+            .state_db
+            .view_with_verified_mode_and_tx(parent_hash, mode, &l0, batch_tx.as_ref());
+        match DatabaseRef::basic_ref(&view, owner) {
+            Ok(Some(info)) => Ok(Some(info.balance)),
+            Ok(None) => Ok(Some(U256::ZERO)),
+            Err(e) => Err(e.structured_reason()),
+        }
+    }
+
+    /// Computes EIP-1559 `nextBlockBaseFee` in `< 1 us` via `/rust-anything`-gated `deadline_grid_abi` (`P0-B6`).
+    pub(crate) fn read_head_next_base_fee_inproc(
+        &self,
+        parent_base_fee_wei: u128,
+        parent_gas_used: u64,
+        parent_gas_limit: u64,
+    ) -> Option<U256> {
+        let base_i256 = alloy_primitives::I256::try_from(parent_base_fee_wei).ok()?;
+        let gas_used_u256 = U256::from(parent_gas_used);
+        let gas_limit_i256 = alloy_primitives::I256::try_from(parent_gas_limit).ok()?;
+        let next_u512 = crate::deadline_grid_abi::next_block_base_fee(
+            Some(base_i256),
+            Some(gas_used_u256),
+            Some(gas_limit_i256),
+        )?;
+        let limbs = next_u512.as_limbs();
+        if limbs[4] != 0 || limbs[5] != 0 || limbs[6] != 0 || limbs[7] != 0 {
+            return None;
+        }
+        Some(U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8149,6 +8350,12 @@ mod napi_bindings {
         core: Arc<RevmCoreInner>,
     }
 
+    impl MdbxRevmEngine {
+        pub(crate) fn core(&self) -> Arc<RevmCoreInner> {
+            Arc::clone(&self.core)
+        }
+    }
+
     #[napi]
     impl MdbxRevmEngine {
         /// Open `MdbxRevmEngine`. Pass `mdbx_path = None` (or `""`) for memory-only / seeded L1 mode.
@@ -8181,7 +8388,7 @@ mod napi_bindings {
                 ),
                 _ => Arc::new(StateDb::new_memory_only(cfg)),
             };
-            let max_threads = opts.max_threads.unwrap_or(MAX_SAFE_THREADS);
+            let max_threads = opts.max_threads.unwrap_or_else(hot_pool_threads);
             let core = Arc::new(RevmCoreInner::new(state_db, max_threads).map_err(to_napi_err)?);
             Ok(Self { core })
         }
@@ -8807,6 +9014,86 @@ pub use napi_bindings::{
 // ---------------------------------------------------------------------------
 // Unit Tests (End-to-End R1 -> R2 -> R3a & 8-Core Parallel Pricing on Real MDBX)
 // ---------------------------------------------------------------------------
+
+/// Lossless conflict-aware WETH fine-search selector (`0x16` multi-cycle pack preserving):
+/// - When `fine_top_k <= 3` or no WETH candidate carries `conflict_resources` (legacy wire callers),
+///   selects exact `rank < fine_top_k`.
+/// - Otherwise:
+///   1. Always selects overall Top 3 WETH candidates (`rank < 3`);
+///   2. Within `rank < fine_top_k`, greedily selects up to 3 pairwise-disjoint `0x16` pack partners
+///      for Rank #1 (forming a 4-cycle disjoint pack), AND if Rank #2's conflict resource set differs
+///      from Rank #1, also greedily selects up to 3 pairwise-disjoint pack partners for Rank #2.
+fn select_conflict_aware_weth_fine_indices(
+    sorted_c_indices: &[usize],
+    cycles: &[WireMdbxR3aCycleInput],
+    fine_top_k: usize,
+) -> Vec<usize> {
+    if fine_top_k == 0 || sorted_c_indices.is_empty() {
+        return Vec::new();
+    }
+    let pool_cap = fine_top_k.min(sorted_c_indices.len());
+    let top_slice = &sorted_c_indices[..pool_cap];
+    let has_conflict_meta = top_slice
+        .iter()
+        .any(|&ci| !cycles[ci].conflict_resources.is_empty());
+    if fine_top_k <= 3 || !has_conflict_meta {
+        return top_slice.to_vec();
+    }
+    let mut selected = Vec::with_capacity(top_slice.len().min(9));
+    let mut selected_set = HashSet::with_capacity(top_slice.len().min(9));
+    let mut push_unique = |ci: usize| {
+        if selected_set.insert(ci) {
+            selected.push(ci);
+        }
+    };
+    for &ci in top_slice.iter().take(3) {
+        push_unique(ci);
+    }
+    let mut add_pack_partners = |anchor_ci: usize| {
+        let mut used: HashSet<&str> = cycles[anchor_ci]
+            .conflict_resources
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut partners_added = 0usize;
+        for &ci in top_slice {
+            if ci == anchor_ci {
+                continue;
+            }
+            let res = &cycles[ci].conflict_resources;
+            if res.iter().any(|r| used.contains(r.as_str())) {
+                continue;
+            }
+            for r in res {
+                used.insert(r.as_str());
+            }
+            push_unique(ci);
+            partners_added += 1;
+            if partners_added >= 3 {
+                break;
+            }
+        }
+    };
+    let r1 = top_slice[0];
+    add_pack_partners(r1);
+    if top_slice.len() >= 2 {
+        let r2 = top_slice[1];
+        let r1_set: HashSet<&str> = cycles[r1]
+            .conflict_resources
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let r2_set: HashSet<&str> = cycles[r2]
+            .conflict_resources
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if r1_set != r2_set {
+            add_pack_partners(r2);
+        }
+    }
+    selected
+}
 
 #[cfg(test)]
 mod tests {
@@ -9899,6 +10186,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -10343,6 +10631,7 @@ mod tests {
                     gas_price: Some(base_fee),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![WireMdbxAccountOverride {
                         address: weth,
                         balance: None,
@@ -10420,6 +10709,7 @@ mod tests {
                     gas_price: Some(high_base_fee),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![WireMdbxAccountOverride {
                         address: weth,
                         balance: None,
@@ -10626,6 +10916,7 @@ mod tests {
                 gas_price: Some(base_fee),
                 value: U256::ZERO,
                 max_amount_in: max_in.map(U256::from),
+                conflict_resources: Vec::new(),
                 state_overrides: vec![],
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
@@ -10788,6 +11079,7 @@ mod tests {
                 gas_price: Some(base_fee),
                 value: U256::ZERO,
                 max_amount_in: max_in.map(U256::from),
+                conflict_resources: Vec::new(),
                 state_overrides: vec![WireMdbxAccountOverride {
                     address: token_addr,
                     balance: None,
@@ -11188,6 +11480,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -11207,6 +11500,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -11226,6 +11520,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![WireMdbxAccountOverride {
                         address: token_good,
                         balance: None,
@@ -11253,6 +11548,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -11804,6 +12100,7 @@ mod tests {
                 gas_price: Some(base_fee),
                 value: U256::ZERO,
                 max_amount_in: None,
+                conflict_resources: Vec::new(),
                 state_overrides: vec![WireMdbxAccountOverride {
                     address: weth,
                     balance: None,
@@ -12056,6 +12353,7 @@ mod tests {
             gas_price: Some(base_fee),
             value: U256::ZERO,
             max_amount_in: None,
+            conflict_resources: Vec::new(),
             state_overrides: vec![WireMdbxAccountOverride {
                 address: weth,
                 balance: None,
@@ -12268,6 +12566,7 @@ mod tests {
                 gas_price: Some(base_fee),
                 value: U256::ZERO,
                 max_amount_in: None,
+                conflict_resources: Vec::new(),
                 state_overrides: vec![WireMdbxAccountOverride {
                     address: weth,
                     balance: None,
@@ -12654,6 +12953,7 @@ mod tests {
                     gas_price: Some(base_fee),
                     value: U256::ZERO,
                     max_amount_in: None,
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![WireMdbxAccountOverride {
                         address: weth,
                         balance: None,
@@ -12769,6 +13069,7 @@ mod tests {
             gas_price: Some(base_fee),
             value: U256::ZERO,
             max_amount_in: None,
+            conflict_resources: Vec::new(),
             state_overrides: vec![WireMdbxAccountOverride {
                 address: weth,
                 balance: None,
@@ -14008,6 +14309,7 @@ mod tests {
             gas_price: Some(base_fee),
             value: U256::ZERO,
             max_amount_in: None,
+            conflict_resources: Vec::new(),
             state_overrides: vec![WireMdbxAccountOverride {
                 address: weth,
                 balance: None,
@@ -14046,6 +14348,7 @@ mod tests {
             gas_price: Some(base_fee),
             value: U256::ZERO,
             max_amount_in: None,
+            conflict_resources: Vec::new(),
             state_overrides: vec![WireMdbxAccountOverride {
                 address: weth,
                 balance: None,
@@ -14081,6 +14384,7 @@ mod tests {
             gas_price: Some(base_fee),
             value: U256::ZERO,
             max_amount_in: None,
+            conflict_resources: Vec::new(),
             state_overrides: vec![],
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
@@ -14827,6 +15131,7 @@ mod tests {
                             gas_price: Some(1_000_000_000),
                             value: U256::ZERO,
                             max_amount_in: None,
+                            conflict_resources: Vec::new(),
                             state_overrides: vec![],
                             body: WireMdbxR3aCycleBody::InlineTemplate {
                                 template_calldata: vec![0u8; 36],
@@ -15378,6 +15683,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: Some(cap_2048),
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -15398,6 +15704,7 @@ mod tests {
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
                     max_amount_in: Some(cap_2048),
+                    conflict_resources: Vec::new(),
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -15465,5 +15772,74 @@ mod tests {
             "expected > 2.3 WETH gross near 500 WETH peak, got {}",
             b1.best_gross_abs
         );
+    }
+
+    #[test]
+    fn p0_conflict_aware_weth_fine_selection_and_hot_pool_threads() {
+        let mk_cyc = |id: &str, res: &[&str]| WireMdbxR3aCycleInput {
+            id: Some(id.to_string()),
+            profit_token: Address::repeat_byte(0xc0),
+            executor: Address::repeat_byte(0x20),
+            owner: Address::repeat_byte(0x10),
+            pre_balance_slot: Some(U256::ZERO),
+            gas_limit: 400_000,
+            gas_price: Some(1_000_000_000),
+            value: U256::ZERO,
+            max_amount_in: None,
+            state_overrides: vec![],
+            conflict_resources: res.iter().map(|s| (*s).to_string()).collect(),
+            body: WireMdbxR3aCycleBody::Empty,
+        };
+
+        // (a) 17 same-pool WETH clones -> only Top 3 selected!
+        let clones: Vec<WireMdbxR3aCycleInput> = (0..17)
+            .map(|i| mk_cyc(&format!("clone-{i}"), &["pool-a034"]))
+            .collect();
+        let idx17: Vec<usize> = (0..17).collect();
+        assert_eq!(
+            select_conflict_aware_weth_fine_indices(&idx17, &clones, 28),
+            vec![0, 1, 2]
+        );
+
+        // (b) 4 pairwise-disjoint WETH cycles -> all 4 selected for 0x16 pack!
+        let disjoint = vec![
+            mk_cyc("d0", &["pool-0"]),
+            mk_cyc("d1", &["pool-1"]),
+            mk_cyc("d2", &["pool-2"]),
+            mk_cyc("d3", &["pool-3"]),
+        ];
+        assert_eq!(
+            select_conflict_aware_weth_fine_indices(&[0, 1, 2, 3], &disjoint, 28),
+            vec![0, 1, 2, 3]
+        );
+
+        // (c) Rank #2 has different conflict set from Rank #1: #3 conflicts with #0 (p1)
+        //     but is disjoint from #1 (p2, x), so #3 MUST be selected for #1's 0x16 pack!
+        let dual_anchor = vec![
+            mk_cyc("r1", &["p1", "shared-x"]),
+            mk_cyc("r2", &["p2", "shared-x"]),
+            mk_cyc("r3", &["p1", "shared-x"]),
+            mk_cyc("p2-partner", &["p1"]),
+            mk_cyc("common-partner-a", &["p3"]),
+            mk_cyc("common-partner-b", &["p4"]),
+            mk_cyc("extra-clone", &["p1", "shared-x"]),
+        ];
+        let picked = select_conflict_aware_weth_fine_indices(
+            &[0, 1, 2, 3, 4, 5, 6],
+            &dual_anchor,
+            28,
+        );
+        assert_eq!(picked, vec![0, 1, 2, 4, 5, 3]);
+
+        // (d) Empty conflict_resources (legacy binary wire callers) -> exact rank < fine_top_k
+        let legacy: Vec<WireMdbxR3aCycleInput> =
+            (0..6).map(|i| mk_cyc(&format!("leg-{i}"), &[])).collect();
+        assert_eq!(
+            select_conflict_aware_weth_fine_indices(&[0, 1, 2, 3, 4, 5], &legacy, 5),
+            vec![0, 1, 2, 3, 4]
+        );
+
+        // (e) hot_pool_threads() returns >= 4 (and == 4 on <= 8-thread hosts unless overridden)
+        assert!(hot_pool_threads() >= HOT_POOL_THREADS);
     }
 }

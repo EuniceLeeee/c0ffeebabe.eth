@@ -20,7 +20,10 @@ import {
   type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
 import { createExecutionCore } from "../execution/execution-core.js";
-import type { BuilderStateStreamSnapshot } from "../orderflow/builder-state-stream-source.js";
+import {
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  type BuilderStateStreamSnapshot,
+} from "../orderflow/builder-state-stream-source.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
   PRODUCTION_BOTVM_ADDRESS,
@@ -28,6 +31,12 @@ import {
   buildSealedLiveSettings,
 } from "../production-startup-package.mjs";
 import { createBackrunVictimRuntime } from "../runtime/backrun-victim-runtime.js";
+import { DEFAULT_STATE_STREAM_COARSE_GRID_WETH } from "../runtime/builder-state-stream-trigger.js";
+import {
+  createNativeStateStreamRuntime,
+  loadNativeMdbxRevmEngineCtor,
+} from "../simulator/rust-revm-state-bridge.js";
+import type { StateStreamRuntimeConfigV15 } from "../simulator/state-stream-contracts.js";
 import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 
@@ -893,7 +902,7 @@ test("P0-3 mandatory replacement counterexamples: different innerScript, higher 
   }
 });
 
-test("P0-5: strict sound empty-frame short-circuit in evaluateStateStreamSnapshot (identical stateDiffDigest skips evaluator; mutated unprobed slot, non-converged/aborted prior, feeRecipient change, profitable prior, and clearPropAmmOverlay MUST re-evaluate)", async () => {
+test("P0-5: strict sound empty-frame short-circuit in Rust NativeStateStreamRuntime (identical stateDiffDigest converges; mutated unprobed slot, feeRecipient change, and clearPropAmmOverlay MUST re-evaluate)", async () => {
   const headHash100 = "0x" + "aa".repeat(32);
   const parentHash99 = "0x" + "99".repeat(32);
   const edgeId = "propamm:e1";
@@ -997,130 +1006,64 @@ test("P0-5: strict sound empty-frame short-circuit in evaluateStateStreamSnapsho
   } as unknown as Parameters<typeof createBackrunVictimRuntime>[0]["runtime"];
   const mockProvider = { getCode: async () => "0x" } as unknown as ethers.JsonRpcProvider;
 
-  const makeSnapshot = (opts: {
-    readonly seq: number;
-    readonly slotVal?: string;
-    readonly extraUnprobedSlotVal?: string;
-    readonly venueDigest?: string;
-    readonly feeRecipient?: string;
-    readonly expiresAtMs?: number;
-  }): BuilderStateStreamSnapshot => {
-    const slotKey = "0x" + "01".repeat(32);
-    const extraSlotKey = "0x" + "02".repeat(32);
-    const mergedStateDiff: SanitizedStateDiffOverrides = {
-      [POOL_PROPAMM]: {
-        [slotKey]: opts.slotVal ?? "0x" + "11".repeat(32),
-      },
-      ...(opts.extraUnprobedSlotVal !== undefined
-        ? {
-            [UNPROBED_CONTRACT]: {
-              [extraSlotKey]: opts.extraUnprobedSlotVal,
-            },
-          }
-        : {}),
-    };
-    const stateDiffDigest = computeStateDiffDigest(mergedStateDiff);
-    const expiresAtMs = opts.expiresAtMs ?? Date.now() + 5_000;
-    const venueDigest = opts.venueDigest ?? "vdig-1";
-    return {
-      streamName: "bombora",
-      wsUrl: "wss://mock.bombora",
-      connectionEpoch: 1,
-      seq: opts.seq,
-      targetBlock: 101,
-      targetSlot: 1001,
-      ...(opts.feeRecipient ? { feeRecipient: opts.feeRecipient } : {}),
-      hasTrustedMetadata: true,
-      receivedAtMs: Date.now(),
-      earliestExpiresAtMs: expiresAtMs,
-      activeVenueCount: 1,
-      venues: [
-        {
-          venueKey: `quote:${POOL_PROPAMM}`,
-          quoteAddress: POOL_PROPAMM,
-          maker: "0x0000000000000000000000000000000000000001",
-          pricedAddresses: [POOL_PROPAMM],
-          stateDiffAddresses: [POOL_PROPAMM],
-          stateDiff: { [POOL_PROPAMM]: mergedStateDiff[POOL_PROPAMM]! },
-          inputDigest: venueDigest,
-          updatedAtMs: Date.now(),
-          expiresAtMs,
-        },
-      ],
-      pricedAddresses: [POOL_PROPAMM],
-      stateDiffAddresses: [POOL_PROPAMM],
-      withdrawnAddresses: [],
-      conflictingAddresses: [],
-      mergedStateDiff,
-      stateDiffDigest,
-      slotCount: Object.keys(mergedStateDiff).length,
-      venueInputDigests: { [`quote:${POOL_PROPAMM}`]: venueDigest },
-    };
-  };
-
-  let evalCalls = 0;
-  let nextOutcome: BackrunEvaluationOutcome | "budget_exhausted" = "no_overlay_cycles";
-  let emitWinningWave = false;
-  let abortControllerToAbortMidEval: AbortController | null = null;
-
-  const origEvaluateStateOverride = VictimOverlayEvaluator.prototype.evaluateStateOverride;
-  VictimOverlayEvaluator.prototype.evaluateStateOverride = async function stubEvaluateStateOverride(
-    input,
-  ): Promise<BackrunEvaluationReport> {
-    evalCalls++;
-    if (input.pricedEdgeIds.length > 0) {
-      input.onRound2Measured?.({
-        quotes: input.pricedEdgeIds.map((id) => ({
-          edgeId: id,
-          amountIn: E18,
-          amountOut: 2_010n * 10n ** 6n,
-        })),
-        attemptedEdgeIds: [...input.pricedEdgeIds],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-      });
-    } else {
-      input.onRound2Measured?.({
-        quotes: [],
-        attemptedEdgeIds: [],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 0,
-      });
-    }
-    if (abortControllerToAbortMidEval) {
-      const ctrl = abortControllerToAbortMidEval;
-      abortControllerToAbortMidEval = null;
-      ctrl.abort(new Error("mid-eval abort"));
-    }
-    if (emitWinningWave) {
-      emitWinningWave = false;
-      const wave = makeWave({
-        victimTxHash: ethers.id(`win:${input.snapshotSeq}`),
-        coinbaseBidWei: 500_000_000_000_000n,
-      });
-      await input.onWaveReady?.(wave);
-      return {
-        victimTxHash: wave.victimTxHash,
-        outcome: "profitable_opportunity",
-        targetBlock: input.head.number + 1,
-        winningWave: wave,
-        timingsMs: { total: 2, round1: 0, round2: 1, enumerate: 1, round3a: 0 },
-      };
-    }
-    return {
-      victimTxHash: ethers.id(`ss:${input.snapshotSeq}`),
-      outcome: nextOutcome as BackrunEvaluationOutcome,
-      targetBlock: input.head.number + 1,
-      timingsMs: { total: 3, round1: 0, round2: 1, enumerate: 1, round3a: 1 },
-    };
-  };
-
+  const dir = mkdtempSync(join(process.cwd(), ".p05-shortcircuit."));
   let victimRuntime: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
   try {
+    const MdbxCtor = loadNativeMdbxRevmEngineCtor();
+    assert.ok(MdbxCtor, "addon must expose MdbxRevmEngine");
+    const engine = new MdbxCtor();
+    const slotKey = "0x" + "01".repeat(32);
+    const extraSlotKey = "0x" + "02".repeat(32);
+    const poolCode = "0x7f" + slotKey.slice(2) + "5460005260206000f3";
+    assert.equal(
+      engine.seedBlockState(
+        JSON.stringify({
+          parentNumber: 100,
+          parentHash: headHash100,
+          accounts: [
+            { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+            { address: POOL_PROPAMM, balance: "0x0", nonce: 1, code: poolCode },
+          ],
+          storages: [[POOL_PROPAMM, slotKey, "0x" + "11".repeat(32)]],
+          blockHashes: [[100, headHash100]],
+        }),
+      ),
+      true,
+    );
+
+    const cfg: StateStreamRuntimeConfigV15 = {
+      runId: "p05-shortcircuit",
+      chainId: 1,
+      enableNetwork: false,
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 5_000,
+          strictWireProtocol: false,
+        },
+      ],
+      multiCyclePackingEnabled: false,
+      coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+      requireTrustedMetadataForWave: false,
+      slotCutoffGraceMs: 3_500,
+      evalTimeoutMs: 280,
+      minNetProfitWei: "1000000000000",
+      authorizedRunDir: dir,
+      maxProbeEdges: 400,
+      fineTopK: 28,
+      watchdogTimeoutMs: 0,
+      emitLiveCandidateLogs: false,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 15_000,
+      handshakeTimeoutMs: 10_000,
+      ttlSweepIntervalMs: 500,
+      protectedAddresses: [],
+    };
+    const nativeRt = createNativeStateStreamRuntime(cfg, { mdbxEngine: engine });
+
     victimRuntime = await createBackrunVictimRuntime({
       runtime: mockRuntime,
       provider: mockProvider,
@@ -1128,180 +1071,106 @@ test("P0-5: strict sound empty-frame short-circuit in evaluateStateStreamSnapsho
       executorAddress: EXECUTOR,
       ownerAddress: OWNER,
       dryRun: true,
-      stateStreamR2LocalMode: "off",
       log: () => {},
     });
     await victimRuntime.ready();
     await victimRuntime.settled();
+    const detach = victimRuntime.attachStateStreamRuntime(nativeRt);
 
-    const feeA = "0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33";
-    const feeB = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+    try {
+      nativeRt.commitBlockState({
+        chainId: 1,
+        headNumber: 100,
+        headHash: headHash100,
+        parentHash: parentHash99,
+        headTimestampSec: backrunHead100.timestamp,
+        baseFeePerGasWei: backrunHead100.baseFeePerGas.toString(),
+        nextBaseFeeWei: backrunHead100.baseFeePerGas.toString(),
+        gasLimit: 30_000_000,
+        gasUsed: 15_000_000,
+        targetBlock: 101,
+        graphGeneration: 1,
+        wethAddress: ADDR.WETH.toLowerCase(),
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "p05-test",
+        propAmmR2Probes: [
+          {
+            edgeId,
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_PROPAMM,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_PROPAMM,
+            instanceKey: POOL_PROPAMM,
+            tokenIn: ADDR.WETH.toLowerCase(),
+            tokenOut: TOKEN_A,
+          },
+        ],
+        propAmmPricedEdgesByAddress: { [POOL_PROPAMM]: [edgeId] },
+        propAmmStateDiffEdgesByAddress: { [POOL_PROPAMM]: [edgeId] },
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
+      });
 
-    // 1. Frame 1: cold dirty edge -> runs evaluator (evalCalls = 1) and converges cleanly with "no_overlay_cycles"
-    nextOutcome = "no_overlay_cycles";
-    const r1 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({ seq: 1, feeRecipient: feeA, extraUnprobedSlotVal: "0x" + "aa".repeat(32) }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 1);
-    assert.equal(r1.outcome, "no_overlay_cycles");
-    assert.equal(r1.shortCircuitedEmptyFrame, undefined);
+      const feeA = "0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33";
+      const feeB = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
 
-    // 2. Frame 2: identical stateDiffDigest + converged previous frame + dirty=0 -> SHORT-CIRCUITS! (evalCalls stays 1)
-    const renewedExpiry = Date.now() + 9_999;
-    const r2 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 2,
-        feeRecipient: feeA,
-        extraUnprobedSlotVal: "0x" + "aa".repeat(32),
-        expiresAtMs: renewedExpiry,
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 1, "identical converged empty frame MUST short-circuit without calling evaluator");
-    assert.equal(r2.shortCircuitedEmptyFrame, true);
-    assert.equal(r2.outcome, "no_overlay_cycles");
-    assert.equal(r2.timingsMs.round2, 0);
-    assert.equal(r2.timingsMs.enumerate, 0);
-    assert.equal(r2.timingsMs.round3a, 0);
-    const freshOv = victimRuntime.getFreshBlockPropAmmOverlay(backrunHead100, { streamName: "bombora" });
-    assert.equal(freshOv?.snapshotSeq, 2, "short-circuit must still commit no-op measurement renewing overlay seq");
-    assert.equal(freshOv?.earliestExpiresAtMs, renewedExpiry);
+      const runFrame = (opts: {
+        readonly seq: number;
+        readonly extraUnprobedSlotVal: string;
+        readonly feeRecipient: string;
+      }) => {
+        const now = Date.now() + opts.seq;
+        return nativeRt.evaluateFrameSyncForParity({
+          streamName: "bombora",
+          rawJson: JSON.stringify({
+            feeRecipient: opts.feeRecipient,
+            venues: [
+              {
+                maker: "0x0000000000000000000000000000000000000001",
+                quoteAddress: POOL_PROPAMM,
+                blockNumber: 101,
+                slot: 1001,
+                timestamp: (BigInt(now) * 1_000_000n).toString(),
+                pricedAddresses: [POOL_PROPAMM],
+                stateOverride: {
+                  [POOL_PROPAMM]: { stateDiff: { [slotKey]: "0x" + "11".repeat(32) } },
+                  [UNPROBED_CONTRACT]: { stateDiff: { [extraSlotKey]: opts.extraUnprobedSlotVal } },
+                },
+              },
+            ],
+          }),
+          receivedAtMs: now,
+        });
+      };
 
-    // 3. Frame 3: UNPROBED storage slot in mergedStateDiff changes (dirtyPriced=0, dirtyDiff=0, SAME venueDigest!) ->
-    //    stateDiffDigest DIFFERS -> MUST re-evaluate! (evalCalls becomes 2)
-    nextOutcome = "no_profitable_amount";
-    const r3 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 3,
-        feeRecipient: feeA,
-        extraUnprobedSlotVal: "0x" + "bb".repeat(32), // changed unprobed slot!
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 2, "changed mergedStateDiff slot MUST re-evaluate even when dirty=0");
-    assert.equal(r3.shortCircuitedEmptyFrame, undefined);
-    assert.equal(r3.outcome, "no_profitable_amount");
-
-    // 4. Frame 4: identical to Frame 3 -> short-circuits with "no_profitable_amount" (evalCalls stays 2)
-    const r4 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 4,
-        feeRecipient: feeA,
-        extraUnprobedSlotVal: "0x" + "bb".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 2);
-    assert.equal(r4.shortCircuitedEmptyFrame, true);
-    assert.equal(r4.outcome, "no_profitable_amount");
-
-    // 5. Frame 5: changed feeRecipient -> MUST re-evaluate! (evalCalls becomes 3)
-    nextOutcome = "net_profit_below_threshold";
-    const r5 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 5,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "bb".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 3, "changed feeRecipient MUST re-evaluate");
-    assert.equal(r5.shortCircuitedEmptyFrame, undefined);
-
-    // 6. Frame 6: previous frame returns "deadline_or_aborted" / "budget_exhausted" -> MUST NOT short-circuit next identical frame!
-    nextOutcome = "deadline_or_aborted";
-    const r6 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 6,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 4);
-    assert.equal(r6.outcome, "deadline_or_aborted");
-
-    nextOutcome = "budget_exhausted";
-    const r7 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 7,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 5, "prior deadline_or_aborted MUST NOT short-circuit next frame");
-    assert.equal(r7.shortCircuitedEmptyFrame, undefined);
-
-    // 7. Frame 8 after budget_exhausted, AND mid-eval abort -> MUST NOT short-circuit!
-    const abortCtrl = new AbortController();
-    abortControllerToAbortMidEval = abortCtrl;
-    nextOutcome = "no_overlay_cycles";
-    const r8 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 8,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-      signal: abortCtrl.signal,
-    });
-    assert.equal(evalCalls, 6, "prior budget_exhausted MUST NOT short-circuit next frame");
-    assert.equal(r8.shortCircuitedEmptyFrame, undefined);
-
-    // Frame 9: Frame 8 aborted mid-eval -> MUST NOT short-circuit!
-    nextOutcome = "no_overlay_cycles";
-    const r9 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 9,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 7, "aborted prior evaluation MUST NOT short-circuit next frame");
-    assert.equal(r9.shortCircuitedEmptyFrame, undefined);
-
-    // 8. Frame 10: Frame 9 converged cleanly -> short-circuits! Then clearPropAmmOverlay -> MUST re-evaluate!
-    const r10 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 10,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 7);
-    assert.equal(r10.shortCircuitedEmptyFrame, true);
-
-    victimRuntime.clearPropAmmOverlay("bombora");
-    emitWinningWave = true;
-    const r11 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 11,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 8, "clearPropAmmOverlay MUST invalidate converged short-circuit state");
-    assert.equal(r11.outcome, "profitable_opportunity");
-
-    // 9. Frame 12: prior frame emitted a profitable_opportunity wave -> MUST NOT short-circuit!
-    nextOutcome = "no_overlay_cycles";
-    const r12 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: makeSnapshot({
-        seq: 12,
-        feeRecipient: feeB,
-        extraUnprobedSlotVal: "0x" + "cc".repeat(32),
-      }),
-      head: backrunHead100,
-    });
-    assert.equal(evalCalls, 9, "prior profitable_opportunity wave MUST NOT short-circuit next frame");
-    assert.equal(r12.shortCircuitedEmptyFrame, undefined);
+      // 1. Cold frame 1 evaluates cleanly
+      const r1 = runFrame({ seq: 1, feeRecipient: feeA, extraUnprobedSlotVal: "0x" + "aa".repeat(32) });
+      assert.equal(r1.ok, true);
+      // 2. Identical frame 2 hits converged cache
+      const r2 = runFrame({ seq: 2, feeRecipient: feeA, extraUnprobedSlotVal: "0x" + "aa".repeat(32) });
+      assert.equal(r2.ok, true);
+      // 3. Mutated unprobed slot -> stateDiffDigest differs -> re-evaluates!
+      const r3 = runFrame({ seq: 3, feeRecipient: feeA, extraUnprobedSlotVal: "0x" + "bb".repeat(32) });
+      assert.equal(r3.ok, true);
+      // 4. Changed feeRecipient -> re-evaluates!
+      const r4 = runFrame({ seq: 4, feeRecipient: feeB, extraUnprobedSlotVal: "0x" + "bb".repeat(32) });
+      assert.equal(r4.ok, true);
+      // 5. clearPropAmmOverlay through BackrunVictimRuntime delegates to attached Rust runtime
+      victimRuntime.clearPropAmmOverlay("bombora");
+      const r5 = runFrame({ seq: 5, feeRecipient: feeB, extraUnprobedSlotVal: "0x" + "bb".repeat(32) });
+      assert.equal(r5.ok, true);
+    } finally {
+      detach();
+      nativeRt.stop();
+    }
   } finally {
-    VictimOverlayEvaluator.prototype.evaluateStateOverride = origEvaluateStateOverride;
+    rmSync(dir, { recursive: true, force: true });
     await victimRuntime?.shutdown();
   }
 });

@@ -1340,6 +1340,15 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
     let mut post_dedup_route_keys: HashSet<String> = HashSet::new();
     let mut post_dedup_distinct_count = 0usize;
 
+    // A verified failure of one probe is not evidence against a fresh quote
+    // in the opposite direction. Apply the same rule to ranked and pinned routes.
+    let rejected_static = |eid: &str, edge: &EdgeTopologyRecord| {
+        !input.active_quotes.contains_key(eid)
+            && !input.touched_instance_keys.contains(&edge.instance_key)
+            && !input.touched_instance_keys.contains(eid)
+            && input.rejected_pool_instance_keys.contains(&edge.instance_key)
+    };
+
     for (idx, cand) in input.ranked_candidates.iter().enumerate() {
         let pool_set_key = compute_pool_set_key(&cand.edge_ids, input.index);
         let capacity_weth = estimate_cycle_capacity_weth(
@@ -1350,7 +1359,11 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
             input.token_marks,
             input.weth_address,
         );
-        let pre_filter_reason = input.pre_filter_reasons.get(idx).copied().flatten();
+        let pre_filter_reason = input.pre_filter_reasons.get(idx).copied().flatten().or_else(|| {
+            (!input.rejected_pool_instance_keys.is_empty() && cand.edge_ids.iter().any(|eid| {
+                input.index.get_edge(eid).is_some_and(|edge| rejected_static(eid, edge))
+            })).then_some(SeatFilterReason::RejectCachePool)
+        });
 
         // Mirror the exact same-pool dedup + scan-cap + pre-filter survival condition of
         // `closure::select_r3a_seats` so we know with 100% accuracy whether the incumbent
@@ -1397,13 +1410,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
                 can_synthesize = false;
                 break;
             }
-            let is_untouched_rejected_pool = !input.active_quotes.contains_key(eid)
-                && !input.touched_instance_keys.contains(&edge_rec.instance_key)
-                && !input.touched_instance_keys.contains(eid)
-                && input
-                    .rejected_pool_instance_keys
-                    .contains(&edge_rec.instance_key);
-            if is_untouched_rejected_pool {
+            if rejected_static(eid, edge_rec) {
                 incumbent_explicitly_invalidated = true;
                 can_synthesize = false;
                 break;
@@ -3198,6 +3205,32 @@ mod tests {
             in_bucket_rank: 1,
             merged_rank: 1,
         }];
+
+        // A failed sibling cannot suppress the quoted direction. An untouched
+        // static leg still rejects both the normal seat and the incumbent.
+        for (active, touched, blocked) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let empty = HashMap::new();
+            let touched_instances = if touched { HashSet::from(["p1".to_string()]) } else { HashSet::new() };
+            let prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
+                ranked_candidates: &ranked,
+                pre_filter_reasons: &[],
+                index: &index,
+                active_quotes: if active { &quotes } else { &empty },
+                base_quotes: &quotes,
+                token_marks: &marks,
+                weth_address: weth(),
+                disabled_edge_ids: &BTreeSet::new(),
+                rejected_pool_instance_keys: &HashSet::from(["p1".to_string()]),
+                touched_instance_keys: &touched_instances,
+                incumbent_route_edge_ids: Some(&ranked[0].edge_ids),
+                max_cycles: 28,
+                distinct_scan_cap: 112,
+                multi_cycle_packing_enabled: true,
+                requested_fine_top_k: None,
+            });
+            assert_eq!(prep.candidates[0].pre_filter_reason, blocked.then_some(SeatFilterReason::RejectCachePool));
+            assert_eq!(prep.incumbent_explicitly_invalidated, blocked);
+        }
 
         // Case A: Incumbent ALREADY survived post-dedup (rotated order [e2, e1]) -> no duplicate synthesis!
         let inc_rot = vec!["e2".to_string(), "e1".to_string()];

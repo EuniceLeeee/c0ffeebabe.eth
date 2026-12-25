@@ -38,10 +38,15 @@ import type { SimulationResult } from "../simulator/botvm-simulator.js";
 import { directRevertedRuntimeHop } from "../simulator/direct-revert-hop.js";
 import {
   canonicalCycleRouteKeyNative,
+  formatLogicalReplacementUuid,
   getConfiguredRustRevmStateBridge,
   selectR3aSeatsNative,
   type MdbxSimCallInput,
+  type ProfitOrRfqHandoffEvent,
+  type QuoteDependencyCheckRequest,
+  type QuoteDependencyCheckResult,
   type RustRevmStateBridge,
+  type WarmProfitableCandidatePayload,
 } from "../simulator/rust-revm-state-bridge.js";
 import {
   getPreRefundInnerGasUsed,
@@ -396,6 +401,16 @@ export interface BackrunEvaluatedWave {
   readonly priorIncumbentRouteKey?: string;
   /** True when the active incumbent route was explicitly re-evaluated in R3a (or invalidated) in this frame. */
   readonly priorIncumbentReevaluated?: boolean;
+  /** Number of disjoint cycles packed into this wave (`>= 2` for `0x16` multi-cycle packing). */
+  readonly packedCycleCount?: number;
+  /** Exact settlement opcode chosen by verified execution mode (`0x16` / `0x17` / `0x12` / `0x08` / `0x10`). */
+  readonly settlementOpcode?: 0x16 | 0x17 | 0x12 | 0x08 | 0x10;
+  /** Individual settled cycle edge-ID lists (length 1 for single cycle, >= 2 for `0x16`). */
+  readonly settledRoutes?: readonly (readonly string[])[];
+  /** Exact per-venue monotonic versions depended on by this wave's routes (`P0-02`, union across `0x16` cycles). */
+  readonly pinnedVenueVersions?: ReadonlyArray<readonly [string, number]>;
+  /** Exact shared-contract state versions depended on by this wave's routes (`P0-02`, union across `0x16` cycles). */
+  readonly sharedStateVersions?: ReadonlyArray<readonly [string, number]>;
 }
 
 export type BackrunEvaluationOutcome =
@@ -2221,8 +2236,8 @@ export class VictimOverlayEvaluator {
                 BACKRUN_R2_ITEMS_PER_CALL,
               );
             } catch (err) {
-              // Salvage any completed parallel envelope quotes into PropAmmBlockQuoteCache before rethrowing
-              // so an aborted/preempted frame warms the cache instead of leaving subsequent frames cold.
+              // Salvage any completed parallel envelope quotes via callback before rethrowing
+              // so an aborted/preempted frame warms quote state instead of discarding completed probes.
               if (attemptedEdgeIds.length > 0 && onRound2Measured) {
                 const unfinished = probeEdgeIds.filter((_, idx) => !settledIndices.has(idx));
                 onRound2Measured({
@@ -4409,7 +4424,12 @@ export class VictimOverlayEvaluator {
                 ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
                 : {}),
               executeCalldataHex: sim.calldata, sweepCalldataHex: sweep?.calldataHex ?? sim.calldata,
-              sweepMode: sweep?.mode, expectedBaseGasCostWei: selected.baseGasCostWei,
+              sweepMode: sweep?.mode,
+              ...(resolveSettlementOpcode(sweep?.mode, 1, selected.bribeMode) !== undefined
+                ? { settlementOpcode: resolveSettlementOpcode(sweep?.mode, 1, selected.bribeMode) }
+                : {}),
+              settledRoutes: Object.freeze([executedEdgeIds]),
+              expectedBaseGasCostWei: selected.baseGasCostWei,
               coinbaseBidWei: selected.coinbaseBidWei, expectedNetProfitWei: selected.expectedNetProfitWei,
               gasUsed: selected.totalGasUsed, nextBaseFeePerGas: nextBaseFee,
               evalMs: performance.now() - startedAt,
@@ -4959,6 +4979,10 @@ export class VictimOverlayEvaluator {
                   gasUsed: packedEval.decision.totalGasUsed,
                   nextBaseFeePerGas: nextBaseFee,
                   evalMs: performance.now() - startedAt,
+                  packedCycleCount: selected.length,
+                  settlementOpcode: 0x16,
+                  settledRoutes: Object.freeze(selected.map((s) => s.edgeIds)),
+                  ...priorIncumbentWaveMeta,
                 };
               } catch {
                 return primaryWave;
@@ -6209,4 +6233,1024 @@ export class VictimOverlayEvaluator {
 
 export function formatEthWei(wei: bigint): string {
   return ethers.formatEther(wei);
+}
+
+export type SettlementOpcode = 0x16 | 0x17 | 0x12 | 0x08 | 0x10;
+
+/**
+ * Derives the exact on-chain settlement opcode from the actual verified execution mode (`P0-D6`).
+ */
+export function resolveSettlementOpcode(
+  sweepMode: WethSweepEncodingMode | undefined,
+  packedCycleCount = 1,
+  bribeMode?: "coinbase-transfer" | "gas-priority-fee",
+): SettlementOpcode | undefined {
+  if (packedCycleCount >= 2) return 0x16;
+  if (sweepMode === "v5-dynamic-0x17") return 0x17;
+  if (sweepMode === "v3-fast-0x12") return 0x12;
+  if (sweepMode === "priority-fee-0x08") return 0x08;
+  if (sweepMode === "v2-native-0x10") return 0x10;
+  if (bribeMode === "gas-priority-fee") return 0x08;
+  return undefined;
+}
+
+/**
+ * Merges per-route `(key, version)` pairs into a deterministic deduplicated union (`P0-02`),
+ * retaining the highest monotonic version observed for any shared key across packed `0x16` cycles.
+ */
+export function mergeQuoteDependencyVersions(
+  lists: ReadonlyArray<ReadonlyArray<readonly [string, number]> | undefined>,
+): ReadonlyArray<readonly [string, number]> {
+  const byKey = new Map<string, number>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const [rawKey, rawVer] of list) {
+      if (typeof rawKey !== "string" || rawKey.length === 0) continue;
+      if (typeof rawVer !== "number" || !Number.isFinite(rawVer)) continue;
+      const prev = byKey.get(rawKey);
+      if (prev === undefined || rawVer > prev) {
+        byKey.set(rawKey, rawVer);
+      }
+    }
+  }
+  return Object.freeze(
+    [...byKey.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([k, v]) => Object.freeze([k, v] as const)),
+  );
+}
+
+export interface HotEngineProfitableCandidate {
+  readonly cycleIndex: number;
+  readonly edgeIds: readonly string[];
+  readonly conflictResources?: readonly string[];
+  readonly profitToken: string;
+  readonly flashToken?: string;
+  readonly tailConversionEdgeId?: string;
+  readonly amountInWeth: string | bigint;
+  readonly amountInRaw?: string | bigint;
+  readonly grossProfitWeth: string | bigint;
+  readonly grossProfitRaw?: string | bigint;
+  readonly estNetWei?: string | bigint;
+  readonly gasUsed: string | bigint;
+  readonly preRefundInnerGasUsed?: string | bigint;
+  readonly standaloneTxGasMeasured?: boolean;
+  readonly preProfitTokenBalance?: string | bigint;
+  readonly executeCalldataHex: string;
+  readonly pinnedVenueVersions?: ReadonlyArray<readonly [string, number]>;
+  readonly sharedStateVersions?: ReadonlyArray<readonly [string, number]>;
+  /** Optional plan/sim attached by TS RFQ or cold fallback lane for static gas lowering (`P0-D6`). */
+  readonly resolvedPlan?: ResolvedPlan;
+  readonly simResult?: EthSimulateV1SimulationResult;
+}
+
+export interface VictimRuntimeSettlementContext {
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  readonly executorRuntimeCode?: string;
+  readonly preferRawEntry?: boolean;
+  readonly bribeBps: bigint;
+  readonly minNetProfitWei: bigint;
+  readonly walletFloorWei?: bigint;
+  readonly standingMarkerPath: string;
+  readonly simulator?: Pick<
+    EthSimulateV1Simulator,
+    "simulateScriptExecution"
+  > &
+    Partial<Pick<EthSimulateV1Simulator, "tryLowerProfitablePlan">>;
+}
+
+export interface SettleFusedHotPipelineCandidatesVictimRuntimeLike {
+  readonly graph: Pick<BackrunOverlayGraph, "getEdge" | "valueTokenInWeth"> &
+    Partial<
+      Pick<
+        BackrunOverlayGraph,
+        | "getPublicQuote"
+        | "wethToTokenAmount"
+        | "currentSourceBlockHash"
+        | "currentSourceGeneration"
+        | "graphGeneration"
+      >
+    >;
+  readonly settlementContext?: VictimRuntimeSettlementContext;
+}
+
+export interface SettleFusedHotPipelineCandidatesInput {
+  readonly candidates: readonly (WarmProfitableCandidatePayload | HotEngineProfitableCandidate)[];
+  readonly head: BackrunBlockHeader;
+  /** Optional 1-way Rust handoff event supplying stream/block/baseFee/balance/stateDiff defaults. */
+  readonly event?: ProfitOrRfqHandoffEvent;
+  /** Optional runtime handle supplying graph, simulator, executor, bribeBps, walletFloorWei, and standingMarkerPath. */
+  readonly victimRuntime?: SettleFusedHotPipelineCandidatesVictimRuntimeLike;
+  readonly targetBlock?: number;
+  readonly nextBaseFee?: bigint;
+  readonly streamName?: string;
+  readonly snapshotSeq?: number;
+  readonly sourceGeneration?: number;
+  readonly wave?: 1 | 2;
+  readonly cancelGen?: number;
+  readonly replacementUuid?: string;
+  readonly logicalReplacementUuid?: string;
+  readonly victimTxHash?: string;
+  readonly walletBalance?: bigint;
+  readonly walletFloorWei?: bigint;
+  readonly minNetProfitWei?: bigint;
+  readonly bribeBps?: bigint;
+  readonly executorAddress?: string;
+  readonly ownerAddress?: string;
+  readonly executorRuntimeCode?: string;
+  readonly preferRawEntry?: boolean;
+  readonly multiCyclePackingEnabled?: boolean;
+  readonly standingMarkerPath?: string;
+  readonly graph?: Pick<
+    BackrunOverlayGraph,
+    "getEdge" | "valueTokenInWeth"
+  > &
+    Partial<
+      Pick<
+        BackrunOverlayGraph,
+        | "getPublicQuote"
+        | "wethToTokenAmount"
+        | "currentSourceBlockHash"
+        | "currentSourceGeneration"
+        | "graphGeneration"
+      >
+    >;
+  readonly simulator?: Pick<
+    EthSimulateV1Simulator,
+    "simulateScriptExecution"
+  > &
+    Partial<Pick<EthSimulateV1Simulator, "tryLowerProfitablePlan">>;
+  readonly extraStateDiff?: SanitizedStateDiffOverrides;
+  readonly feeRecipient?: string;
+  readonly evalMs?: number;
+  readonly allowSyntheticPackedSettlement?: boolean;
+  /** Optional public quote map for dynamic RFQ / public overlay `quoteGuard` checks (`P0-D6`). */
+  readonly publicQuoteMap?: ReadonlyMap<string, PublicOverlayQuote>;
+  /** Optional Rust authoritative quote-dependency freshness checker (`P0-02`). */
+  readonly validateQuoteDependencies?: (
+    req: QuoteDependencyCheckRequest,
+  ) => QuoteDependencyCheckResult;
+  readonly connectionEpoch?: number;
+  readonly quoteExpiryMs?: number;
+  readonly frameDeadlineMs?: number;
+  /** Simple 0-arg quote freshness guard (e.g. from `builder-state-stream-trigger.ts`). */
+  readonly quoteGuard?: () => string | null;
+  /** Optional custom per-route freshness guard invoked alongside public quote + Rust version checks. */
+  readonly checkQuoteValidity?: (
+    edgeIds: readonly string[],
+    pinnedVenueVersions: ReadonlyArray<readonly [string, number]>,
+    sharedStateVersions: ReadonlyArray<readonly [string, number]>,
+  ) => string | null;
+  /** Active incumbent route metadata for Seat #1 / `priorIncumbentReevaluated` accounting (`P0-B7`). */
+  readonly priorIncumbent?: {
+    readonly routeKey?: string;
+    readonly edgeIds?: readonly string[];
+  } | null;
+  readonly priorIncumbentRouteKey?: string;
+  readonly incumbentRouteEdgeIds?: readonly string[];
+  readonly priorIncumbentReevaluated?: boolean;
+  readonly signal?: AbortSignal;
+  readonly deadlineAtMs?: number;
+}
+
+export interface SettleFusedHotPipelineCandidatesResult {
+  readonly outcome: BackrunEvaluationOutcome;
+  readonly winningWave?: BackrunEvaluatedWave;
+  readonly settlementOpcode?: SettlementOpcode;
+  readonly routes: readonly (readonly string[])[];
+  readonly pinnedVenueVersions: ReadonlyArray<readonly [string, number]>;
+  readonly sharedStateVersions: ReadonlyArray<readonly [string, number]>;
+  readonly standingBlocked: boolean;
+  readonly bestGrossWeth: bigint;
+  readonly bestGasUsed: bigint;
+}
+
+function parseHotCandidateBigInt(
+  raw: string | bigint | number | undefined,
+  fallback = 0n,
+): bigint {
+  if (typeof raw === "bigint") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return BigInt(Math.trunc(raw));
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^-?\d+$/.test(trimmed) || /^0x[0-9a-f]+$/i.test(trimmed)) {
+      try {
+        return BigInt(trimmed);
+      } catch {
+        return fallback;
+      }
+    }
+  }
+  return fallback;
+}
+
+function isBetterSettledWave(
+  candidate: BackrunEvaluatedWave,
+  currentBest: BackrunEvaluatedWave | undefined,
+): boolean {
+  if (!currentBest) return true;
+  if (candidate.coinbaseBidWei !== currentBest.coinbaseBidWei) {
+    return candidate.coinbaseBidWei > currentBest.coinbaseBidWei;
+  }
+  if (candidate.expectedNetProfitWei !== currentBest.expectedNetProfitWei) {
+    return candidate.expectedNetProfitWei > currentBest.expectedNetProfitWei;
+  }
+  if (candidate.gasUsed !== currentBest.gasUsed) {
+    return candidate.gasUsed < currentBest.gasUsed;
+  }
+  return candidate.expectedGrossProfitWeth > currentBest.expectedGrossProfitWeth;
+}
+
+/**
+ * Unified 1-way TS settlement lane (`ARCH-03`, `P0-02`, `P0-B4`, `P0-B7`, `P0-D6`) supporting:
+ *   - Wave 1 immediate warm candidates from Rust `ProfitOrRfqHandoffEvent`;
+ *   - Wave 2 combined warm + dynamic RFQ candidates packed cleanly into `0x16` (`A+B+C`)
+ *     with exact union of `(pinnedVenueVersions, sharedStateVersions)`.
+ *
+ * Enforces all `P0-D6` invariants:
+ *   1. `conservativeStandaloneGasFromBatch` whenever `!standaloneTxGasMeasured`;
+ *   2. Compares ALL settled candidates by `coinbaseBidWei` (never early-breaks on first `estNetWei`);
+ *   3. Derives accurate `settlementOpcode` (`0x16`/`0x17`/`0x12`/`0x08`/`0x10`) from actual sweep mode;
+ *   4. Applies `quoteGuard` (public quotes + Rust `validateQuoteDependencies`), `walletFloorWei`,
+ *      and `runFinalSimWithLowering` / `tryLowerProfitablePlan` static gas lowering when eligible;
+ *   5. Preserves `preProfitTokenBalance` (`P0-B4`) and populates `priorIncumbentReevaluated` (`P0-B7`).
+ */
+export async function settleFusedHotPipelineCandidates(
+  input: SettleFusedHotPipelineCandidatesInput,
+): Promise<SettleFusedHotPipelineCandidatesResult> {
+  if (input.candidates.length === 0) {
+    return {
+      outcome: "no_profitable_amount",
+      routes: [],
+      pinnedVenueVersions: Object.freeze([]),
+      sharedStateVersions: Object.freeze([]),
+      standingBlocked: false,
+      bestGrossWeth: 0n,
+      bestGasUsed: 0n,
+    };
+  }
+
+  const ev = input.event;
+  const ctx = input.victimRuntime?.settlementContext;
+  const resolvedGraph = input.graph ?? input.victimRuntime?.graph;
+  if (!resolvedGraph) {
+    throw new Error("settleFusedHotPipelineCandidates requires graph or victimRuntime");
+  }
+  const resolvedStreamName = input.streamName ?? ev?.streamName ?? "state-stream";
+  const resolvedTargetBlock = input.targetBlock ?? ev?.targetBlock ?? input.head.number + 1;
+  const resolvedSnapshotSeq = input.snapshotSeq ?? ev?.snapshotSeq ?? 0;
+  const resolvedSourceGeneration =
+    input.sourceGeneration ??
+    ev?.graphGeneration ??
+    resolvedGraph.graphGeneration ??
+    resolvedGraph.currentSourceGeneration ??
+    input.head.number;
+  const resolvedNextBaseFee =
+    input.nextBaseFee ??
+    (ev?.nextBaseFeeWei !== undefined
+      ? parseHotCandidateBigInt(ev.nextBaseFeeWei, input.head.baseFeePerGas)
+      : (nextBlockBaseFee(input.head) ?? input.head.baseFeePerGas));
+  const resolvedWalletBalance =
+    input.walletBalance ??
+    (ev?.ownerEthBalanceWei !== undefined ? parseHotCandidateBigInt(ev.ownerEthBalanceWei, 0n) : 0n);
+  const resolvedWalletFloorWei = input.walletFloorWei ?? ctx?.walletFloorWei;
+  const resolvedMinNetProfitWei = input.minNetProfitWei ?? ctx?.minNetProfitWei ?? 0n;
+  const resolvedBribeBps = input.bribeBps ?? ctx?.bribeBps ?? 9_000n;
+  const resolvedExecutorAddress = input.executorAddress ?? ctx?.executorAddress ?? ADDR.WETH;
+  const resolvedOwnerAddress = input.ownerAddress ?? ctx?.ownerAddress ?? resolvedExecutorAddress;
+  const resolvedExecutorRuntimeCode = input.executorRuntimeCode ?? ctx?.executorRuntimeCode;
+  const resolvedStandingMarkerPath = input.standingMarkerPath ?? ctx?.standingMarkerPath ?? "";
+  const resolvedSimulator = input.simulator ?? ctx?.simulator;
+  const resolvedExtraStateDiff =
+    input.extraStateDiff ?? (ev?.mergedStateDiff as SanitizedStateDiffOverrides | undefined);
+  const resolvedEvalMs = input.evalMs ?? ev?.evalMs ?? 0;
+  const resolvedConnectionEpoch = input.connectionEpoch ?? ev?.connectionEpoch;
+  const resolvedQuoteExpiryMs = input.quoteExpiryMs ?? ev?.quoteExpiryMs;
+  const resolvedFrameDeadlineMs = input.frameDeadlineMs ?? ev?.frameDeadlineMs;
+  const resolvedDeadlineAtMs =
+    input.deadlineAtMs ??
+    (resolvedFrameDeadlineMs !== undefined && resolvedQuoteExpiryMs !== undefined
+      ? Math.min(resolvedFrameDeadlineMs, resolvedQuoteExpiryMs)
+      : (resolvedFrameDeadlineMs ?? resolvedQuoteExpiryMs));
+
+  const nativeSweep = supportsBotVmNativeCoinbaseSweep(resolvedExecutorRuntimeCode);
+  const fastV3Sweep = supportsBotVmV3FastOpcodes(resolvedExecutorRuntimeCode);
+  const v5DynamicSweep = supportsBotVmV5DynamicSweep(resolvedExecutorRuntimeCode);
+  const v4TrySubscripts = supportsBotVmV4TrySubscripts(resolvedExecutorRuntimeCode);
+  const preferRawEntry = input.preferRawEntry ?? ctx?.preferRawEntry ?? true;
+  const waveNum: 1 | 2 = input.wave ?? 1;
+  const headHashLower = input.head.hash.toLowerCase();
+  const replacementUuid =
+    input.replacementUuid ??
+    input.logicalReplacementUuid ??
+    ev?.logicalReplacementUuid ??
+    formatLogicalReplacementUuid(resolvedStreamName, resolvedTargetBlock, input.cancelGen ?? 0);
+  const victimTxHash =
+    input.victimTxHash ?? ethers.id(`${replacementUuid}:${resolvedSnapshotSeq}`);
+
+  const resolvedIncumbentEdgeIds =
+    input.incumbentRouteEdgeIds ?? input.priorIncumbent?.edgeIds;
+  const resolvedIncumbentRouteKey =
+    input.priorIncumbentRouteKey ??
+    input.priorIncumbent?.routeKey ??
+    (resolvedIncumbentEdgeIds && resolvedIncumbentEdgeIds.length > 0
+      ? canonicalCycleRouteKey(resolvedIncumbentEdgeIds)
+      : undefined);
+
+  const standingAllowed = (edgeIds: readonly string[]): boolean =>
+    evaluateStandingGuard(
+      edgeIds.map((id) => {
+        const te = resolvedGraph.getEdge(id)?.tokenEdge;
+        return te
+          ? {
+              leavesStandingPosition: te.leavesStandingPosition,
+              slotKind: te.slotKind,
+              protocolAction: te.protocolAction,
+            }
+          : { leavesStandingPosition: true };
+      }),
+      resolvedStandingMarkerPath,
+    ).allowed;
+
+  const resolvePinnedPublicQuotes = (edgeIds: readonly string[]): readonly PublicOverlayQuote[] => {
+    const out: PublicOverlayQuote[] = [];
+    for (const eid of edgeIds) {
+      const fromMap = input.publicQuoteMap?.get(eid);
+      const fromGraph = fromMap ?? resolvedGraph.getPublicQuote?.(eid);
+      if (fromGraph && "program" in fromGraph) {
+        out.push(fromGraph);
+      }
+    }
+    return out;
+  };
+
+  const buildQuoteGuard = (
+    edgeIds: readonly string[],
+    pinnedVenueVersions: ReadonlyArray<readonly [string, number]>,
+    sharedStateVersions: ReadonlyArray<readonly [string, number]>,
+  ): { readonly checkQuoteValidity?: () => string | null } => {
+    const pinnedPublic = resolvePinnedPublicQuotes(edgeIds);
+    // `P0-08B`: validate every single candidate (or packed `0x16` wave) strictly against its OWN
+    // `(pinnedVenueVersions, sharedStateVersions)` plus frame-level checks — NEVER a global union!
+    const hasRustDepValidator =
+      input.validateQuoteDependencies !== undefined &&
+      resolvedConnectionEpoch !== undefined;
+    const hasFrameQuoteGuard = input.quoteGuard !== undefined;
+    const hasCustomCheck = input.checkQuoteValidity !== undefined;
+    if (pinnedPublic.length === 0 && !hasRustDepValidator && !hasFrameQuoteGuard && !hasCustomCheck) {
+      return {};
+    }
+    return {
+      checkQuoteValidity: () => {
+        if (pinnedPublic.length > 0) {
+          const curHash = resolvedGraph.currentSourceBlockHash;
+          const curGen = resolvedGraph.currentSourceGeneration;
+          if (
+            (curHash !== undefined && curHash !== "" && curHash !== headHashLower) ||
+            (curGen !== undefined && curGen > 0 && curGen !== resolvedSourceGeneration)
+          ) {
+            return "stale_public_overlay";
+          }
+          const minExpiryCutoff = Math.max(Date.now(), (input.head.timestamp + 12) * 1000);
+          for (const q of pinnedPublic) {
+            if (resolvedGraph.getPublicQuote && resolvedGraph.getPublicQuote(q.edgeId) !== q) {
+              return "quote_withdrawn";
+            }
+            if (q.expiresAtMs <= minExpiryCutoff) {
+              return "quote_withdrawn";
+            }
+          }
+        }
+        if (hasRustDepValidator) {
+          const depRes = input.validateQuoteDependencies!({
+            streamName: resolvedStreamName,
+            targetBlock: resolvedTargetBlock,
+            headHash: headHashLower,
+            graphGeneration: ev?.graphGeneration ?? resolvedSourceGeneration,
+            connectionEpoch: resolvedConnectionEpoch!,
+            pinnedVenueVersions,
+            sharedStateVersions,
+            quoteExpiryMs: resolvedQuoteExpiryMs ?? Number.MAX_SAFE_INTEGER,
+            frameDeadlineMs: resolvedFrameDeadlineMs ?? Number.MAX_SAFE_INTEGER,
+          });
+          if (!depRes.valid) {
+            return depRes.reason ?? "quote_dependency_stale";
+          }
+        }
+        if (hasFrameQuoteGuard) {
+          const frameReason = input.quoteGuard!();
+          if (frameReason) return frameReason;
+        }
+        if (hasCustomCheck) {
+          const customReason = input.checkQuoteValidity!(
+            edgeIds,
+            pinnedVenueVersions,
+            sharedStateVersions,
+          );
+          if (customReason) return customReason;
+        }
+        return null;
+      },
+    };
+  };
+
+  interface ParsedHotCandidate {
+    readonly raw: HotEngineProfitableCandidate;
+    readonly cycleIndex: number;
+    readonly edgeIds: readonly string[];
+    readonly conflictResources: readonly string[];
+    readonly profitToken: string;
+    readonly amountInWeth: bigint;
+    readonly grossProfitWeth: bigint;
+    readonly grossProfitRaw: bigint;
+    readonly estNetWei: bigint;
+    readonly gasUsed: bigint;
+    readonly preRefundInnerGasUsed?: bigint;
+    readonly preProfitTokenBalance?: bigint;
+    readonly standaloneTxGasMeasured: boolean;
+    readonly executeCalldataHex: string;
+    readonly pinnedVenueVersions: ReadonlyArray<readonly [string, number]>;
+    readonly sharedStateVersions: ReadonlyArray<readonly [string, number]>;
+    readonly resolvedPlan?: ResolvedPlan;
+    readonly simResult?: EthSimulateV1SimulationResult;
+  }
+
+  let bestGrossWeth = 0n;
+  let bestGasUsed = 0n;
+  let standingBlocked = false;
+  let quoteGuardRejectedAny = false;
+  const parsed: ParsedHotCandidate[] = [];
+
+  for (const rawCand of input.candidates) {
+    const cand = rawCand as HotEngineProfitableCandidate;
+    const profitTokenLower = cand.profitToken.toLowerCase();
+    const isWethProfit = profitTokenLower === WETH_LOWER;
+    let grossProfitWeth = parseHotCandidateBigInt(cand.grossProfitWeth);
+    let grossProfitRaw: bigint;
+    if (isWethProfit) {
+      grossProfitRaw =
+        cand.grossProfitRaw !== undefined
+          ? parseHotCandidateBigInt(cand.grossProfitRaw)
+          : grossProfitWeth;
+    } else if (cand.grossProfitRaw !== undefined) {
+      grossProfitRaw = parseHotCandidateBigInt(cand.grossProfitRaw);
+      const valuedFromRaw =
+        grossProfitRaw > 0n
+          ? resolvedGraph.valueTokenInWeth?.(profitTokenLower, grossProfitRaw)
+          : undefined;
+      if (valuedFromRaw != null && valuedFromRaw > 0n) {
+        grossProfitWeth = valuedFromRaw;
+      } else if (grossProfitWeth <= 0n || grossProfitWeth === grossProfitRaw) {
+        // Fail closed: raw non-WETH token units MUST NEVER be treated as WETH wei.
+        continue;
+      }
+    } else {
+      // Native Rust `WarmProfitableCandidatePayload` already converts non-WETH profit to WETH wei
+      // in `cand.grossProfitWeth` and omits `cand.grossProfitRaw`; NEVER re-value `grossProfitWeth`.
+      if (grossProfitWeth <= 0n) continue;
+      grossProfitRaw = resolvedGraph.wethToTokenAmount?.(profitTokenLower, grossProfitWeth) ?? 0n;
+    }
+    const executedEdgeIds =
+      cand.tailConversionEdgeId !== undefined
+        ? [...cand.edgeIds, cand.tailConversionEdgeId]
+        : [...cand.edgeIds];
+    const firstEdge = executedEdgeIds.length > 0 ? resolvedGraph.getEdge(executedEdgeIds[0]!) : undefined;
+    const explicitFlashToken = cand.flashToken ?? firstEdge?.tokenIn;
+    const flashTokenLower = (explicitFlashToken ?? cand.profitToken).toLowerCase();
+    const amountInRaw =
+      cand.amountInRaw !== undefined ? parseHotCandidateBigInt(cand.amountInRaw) : 0n;
+    let amountInWeth = parseHotCandidateBigInt(cand.amountInWeth);
+    if (
+      flashTokenLower !== WETH_LOWER &&
+      cand.amountInRaw !== undefined &&
+      amountInRaw > 0n &&
+      (explicitFlashToken !== undefined || amountInWeth <= 0n)
+    ) {
+      const valuedIn = resolvedGraph.valueTokenInWeth?.(flashTokenLower, amountInRaw);
+      if (valuedIn != null && valuedIn > 0n) {
+        amountInWeth = valuedIn;
+      }
+    }
+    const rawGasUsed = parseHotCandidateBigInt(cand.gasUsed);
+    const standaloneTxGasMeasured = cand.standaloneTxGasMeasured === true;
+    const effectiveGasUsed =
+      rawGasUsed > 0n
+        ? standaloneTxGasMeasured
+          ? rawGasUsed
+          : conservativeStandaloneGasFromBatch(rawGasUsed, cand.executeCalldataHex)
+        : 0n;
+
+    if (grossProfitWeth > bestGrossWeth) {
+      bestGrossWeth = grossProfitWeth;
+      bestGasUsed = effectiveGasUsed;
+    }
+    if (executedEdgeIds.length === 0 || grossProfitWeth <= 0n || effectiveGasUsed <= 0n) continue;
+    if (!standingAllowed(executedEdgeIds)) {
+      standingBlocked = true;
+      continue;
+    }
+
+    const pinnedVenueVersions = mergeQuoteDependencyVersions([cand.pinnedVenueVersions]);
+    const sharedStateVersions = mergeQuoteDependencyVersions([cand.sharedStateVersions]);
+    const guard = buildQuoteGuard(executedEdgeIds, pinnedVenueVersions, sharedStateVersions);
+    if (guard.checkQuoteValidity?.()) {
+      quoteGuardRejectedAny = true;
+      continue;
+    }
+
+    const baseGasCost = effectiveGasUsed * resolvedNextBaseFee;
+    const rawEstNet =
+      isWethProfit && cand.estNetWei !== undefined && standaloneTxGasMeasured
+        ? parseHotCandidateBigInt(cand.estNetWei)
+        : grossProfitWeth - baseGasCost;
+    const preRefundInnerGasUsed =
+      cand.preRefundInnerGasUsed !== undefined
+        ? parseHotCandidateBigInt(cand.preRefundInnerGasUsed)
+        : undefined;
+    const preProfitTokenBalance =
+      cand.preProfitTokenBalance !== undefined
+        ? parseHotCandidateBigInt(cand.preProfitTokenBalance)
+        : undefined;
+    const resSet = new Set<string>();
+    if (Array.isArray(cand.conflictResources)) {
+      for (const r of cand.conflictResources) {
+        if (typeof r === "string" && r.length > 0) resSet.add(r.toLowerCase());
+      }
+    }
+    for (const eid of executedEdgeIds) {
+      const edgeRec = resolvedGraph.getEdge(eid);
+      if (edgeRec) {
+        resSet.add(edgeRec.instanceKey.toLowerCase());
+        for (const r of edgeRec.resources) resSet.add(r.toLowerCase());
+        for (const cr of edgeRec.conflictResources) resSet.add(cr.toLowerCase());
+      } else if (resSet.size === 0) {
+        resSet.add(eid.toLowerCase());
+      }
+    }
+    parsed.push({
+      raw: cand,
+      cycleIndex: cand.cycleIndex,
+      edgeIds: Object.freeze(executedEdgeIds),
+      conflictResources: Object.freeze([...resSet]),
+      profitToken: cand.profitToken,
+      amountInWeth,
+      grossProfitWeth,
+      grossProfitRaw,
+      estNetWei: rawEstNet,
+      gasUsed: effectiveGasUsed,
+      ...(preRefundInnerGasUsed !== undefined ? { preRefundInnerGasUsed } : {}),
+      ...(preProfitTokenBalance !== undefined ? { preProfitTokenBalance } : {}),
+      standaloneTxGasMeasured,
+      executeCalldataHex: cand.executeCalldataHex,
+      pinnedVenueVersions,
+      sharedStateVersions,
+      ...(cand.resolvedPlan ? { resolvedPlan: cand.resolvedPlan } : {}),
+      ...(cand.simResult ? { simResult: cand.simResult } : {}),
+    });
+  }
+
+  if (parsed.length === 0) {
+    return {
+      outcome: standingBlocked
+        ? "standing_position_unauthorized"
+        : quoteGuardRejectedAny
+          ? "final_verification_failed"
+          : "no_profitable_amount",
+      routes: [],
+      pinnedVenueVersions: Object.freeze([]),
+      sharedStateVersions: Object.freeze([]),
+      standingBlocked,
+      bestGrossWeth,
+      bestGasUsed,
+    };
+  }
+
+  const priorIncumbentWaveMeta =
+    resolvedIncumbentRouteKey !== undefined
+      ? {
+          priorIncumbentRouteKey: resolvedIncumbentRouteKey,
+          priorIncumbentReevaluated:
+            input.priorIncumbentReevaluated ??
+            parsed.some((c) => canonicalCycleRouteKey(c.edgeIds) === resolvedIncumbentRouteKey),
+        }
+      : input.priorIncumbentReevaluated !== undefined
+        ? { priorIncumbentReevaluated: input.priorIncumbentReevaluated }
+        : {};
+
+  // Pre-sort deterministically by exact BigInt `estNetWei` desc (safe > MAX_SAFE_INTEGER),
+  // then evaluate ALL surviving candidates and choose strictly by highest `coinbaseBidWei` (`P0-D6`).
+  parsed.sort((a, b) => {
+    if (b.estNetWei !== a.estNetWei) return b.estNetWei > a.estNetWei ? 1 : -1;
+    if (b.grossProfitWeth !== a.grossProfitWeth) return b.grossProfitWeth > a.grossProfitWeth ? 1 : -1;
+    return a.cycleIndex - b.cycleIndex;
+  });
+
+  const buildSingleCycleWave = (
+    cand: ParsedHotCandidate,
+    overrides?: {
+      readonly executeCalldataHex?: string;
+      readonly gasUsed?: bigint;
+      readonly preRefundInnerGasUsed?: bigint;
+      readonly preProfitTokenBalance?: bigint;
+      readonly grossProfitWeth?: bigint;
+      readonly grossProfitRaw?: bigint;
+      readonly loweringReceipt?: StaticLoweringSimReceipt;
+    },
+  ): BackrunEvaluatedWave | null => {
+    const calldataHex = overrides?.executeCalldataHex ?? cand.executeCalldataHex;
+    const rawSwapGasUsed = overrides?.gasUsed ?? cand.gasUsed;
+    const grossWeth = overrides?.grossProfitWeth ?? cand.grossProfitWeth;
+    const grossRaw = overrides?.grossProfitRaw ?? cand.grossProfitRaw;
+    const preWethBal = overrides?.preProfitTokenBalance ?? cand.preProfitTokenBalance;
+    const preRefundInner = overrides?.preRefundInnerGasUsed ?? cand.preRefundInnerGasUsed;
+    const paymentInput = {
+      profitToken: cand.profitToken,
+      rawSwapGasUsed,
+      nextBaseFee: resolvedNextBaseFee,
+      grossProfitWeth: grossWeth,
+      minNetProfitWei: resolvedMinNetProfitWei,
+      bribeBps: resolvedBribeBps,
+      walletBalance: resolvedWalletBalance,
+      ...(resolvedWalletFloorWei !== undefined ? { walletFloorWei: resolvedWalletFloorWei } : {}),
+      ...(preWethBal !== undefined ? { preWethBalance: preWethBal } : {}),
+      executeCalldataHex: calldataHex,
+      nativeSweepSupported: nativeSweep,
+      fastV3SweepSupported: fastV3Sweep,
+      dynamicShareSweepSupported: v5DynamicSweep,
+      preferDynamicShareSweep: v5DynamicSweep,
+      useRawEntry: preferRawEntry,
+      ...(preRefundInner !== undefined ? { preRefundInnerGasUsed: preRefundInner } : {}),
+    };
+    const decision = settleVerifiedExecution(paymentInput);
+    if (!decision) return null;
+    const sweep = decision.wethPayment
+      ? encodeWethPayment(decision.wethPayment, resolvedExecutorAddress, resolvedOwnerAddress)
+      : undefined;
+    const opcode = resolveSettlementOpcode(sweep?.mode, 1, decision.bribeMode);
+    const guard = buildQuoteGuard(
+      cand.edgeIds,
+      cand.pinnedVenueVersions,
+      cand.sharedStateVersions,
+    );
+    if (guard.checkQuoteValidity?.()) return null;
+    return {
+      wave: waveNum,
+      victimTxHash,
+      targetBlock: resolvedTargetBlock,
+      replacementUuid,
+      parentBlockHash: headHashLower,
+      originHeadNumber: input.head.number,
+      sourceGeneration: resolvedSourceGeneration,
+      victimSource: "builder-state-stream",
+      bucket: "state-stream",
+      ...priorIncumbentWaveMeta,
+      ...guard,
+      edgeIds: cand.edgeIds,
+      amountInWeth: cand.amountInWeth,
+      profitToken: cand.profitToken,
+      expectedGrossProfitRaw: grossRaw,
+      expectedGrossProfitWeth: grossWeth,
+      ...(decision.wethPayment
+        ? { wethPayment: decision.wethPayment }
+        : { tokenPaymentInput: Object.freeze(paymentInput) }),
+      bribeMode: decision.bribeMode,
+      maxPriorityFeePerGas: decision.maxPriorityFeePerGas,
+      nativeSweepSupported: nativeSweep,
+      fastV3SweepSupported: fastV3Sweep,
+      dynamicShareSweepSupported: v5DynamicSweep,
+      ...(decision.wethPayment?.input.preWethBalance !== undefined
+        ? { preWethBalance: decision.wethPayment.input.preWethBalance }
+        : preWethBal !== undefined
+          ? { preWethBalance: preWethBal }
+          : {}),
+      ...(overrides?.loweringReceipt
+        ? {
+            loweredMode: overrides.loweringReceipt.mode,
+            loweredSavedGas: overrides.loweringReceipt.savedGas,
+          }
+        : {}),
+      executeCalldataHex: calldataHex,
+      sweepCalldataHex: sweep?.calldataHex ?? calldataHex,
+      ...(sweep ? { sweepMode: sweep.mode } : {}),
+      ...(opcode !== undefined ? { settlementOpcode: opcode } : {}),
+      settledRoutes: Object.freeze([cand.edgeIds]),
+      ...(cand.pinnedVenueVersions.length > 0
+        ? { pinnedVenueVersions: cand.pinnedVenueVersions }
+        : {}),
+      ...(cand.sharedStateVersions.length > 0
+        ? { sharedStateVersions: cand.sharedStateVersions }
+        : {}),
+      expectedBaseGasCostWei: decision.baseGasCostWei,
+      coinbaseBidWei: decision.coinbaseBidWei,
+      expectedNetProfitWei: decision.expectedNetProfitWei,
+      gasUsed: decision.totalGasUsed,
+      nextBaseFeePerGas: resolvedNextBaseFee,
+      evalMs: resolvedEvalMs,
+    };
+  };
+
+  let primaryCandidate: ParsedHotCandidate | undefined;
+  let primaryWave: BackrunEvaluatedWave | undefined;
+
+  for (const cand of parsed) {
+    const wave = buildSingleCycleWave(cand);
+    if (!wave) continue;
+    if (isBetterSettledWave(wave, primaryWave)) {
+      primaryCandidate = cand;
+      primaryWave = wave;
+    }
+  }
+
+  // Optional static gas lowering (`P0-D6`) via `runFinalSimWithLowering` / `tryLowerProfitablePlan`
+  // when a non-v4-compact dynamic/cold candidate carries a `ResolvedPlan` and budget permits.
+  if (
+    primaryCandidate &&
+    primaryWave &&
+    primaryCandidate.resolvedPlan &&
+    primaryCandidate.simResult &&
+    !isBotVmV4CompactDynamicScript(primaryCandidate.executeCalldataHex) &&
+    resolvePinnedPublicQuotes(primaryCandidate.edgeIds).length === 0 &&
+    resolvedSimulator?.tryLowerProfitablePlan &&
+    !input.signal?.aborted &&
+    (resolvedDeadlineAtMs === undefined || Date.now() + 90 <= resolvedDeadlineAtMs)
+  ) {
+    try {
+      const lowerDeadlineMs =
+        resolvedDeadlineAtMs !== undefined
+          ? Math.min(resolvedDeadlineAtMs, Date.now() + 180)
+          : Date.now() + 180;
+      const loweredOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+        mode: "single-lowered",
+        plan: primaryCandidate.resolvedPlan,
+        unloweredSim: primaryCandidate.simResult,
+        grossProfitWeth: primaryCandidate.grossProfitWeth,
+        nextBaseFee: resolvedNextBaseFee,
+        lowerProfitableSimulation: resolvedSimulator.tryLowerProfitablePlan.bind(resolvedSimulator),
+        signal: input.signal ?? new AbortController().signal,
+        loweringDeadlineAtMs: lowerDeadlineMs,
+      });
+      if (loweredOutcome.lowered && loweredOutcome.finalSim.success && loweredOutcome.finalSim.gasUsed > 0n) {
+        const finalSim = loweredOutcome.finalSim as EthSimulateV1SimulationResult;
+        const loweredGrossRaw = finalSim.grossProfit > 0n ? finalSim.grossProfit : primaryCandidate.grossProfitRaw;
+        const loweredGrossWeth =
+          primaryCandidate.profitToken.toLowerCase() === WETH_LOWER
+            ? loweredGrossRaw
+            : (resolvedGraph.valueTokenInWeth?.(primaryCandidate.profitToken.toLowerCase(), loweredGrossRaw) ??
+                primaryCandidate.grossProfitWeth);
+        const receipt = loweredOutcome.loweringReceipt ?? getStaticLoweringReceipt(finalSim);
+        const simPreRefund = getPreRefundInnerGasUsed(finalSim);
+        const loweredWave = buildSingleCycleWave(primaryCandidate, {
+          executeCalldataHex: finalSim.calldata,
+          gasUsed: finalSim.gasUsed,
+          grossProfitWeth: loweredGrossWeth,
+          grossProfitRaw: loweredGrossRaw,
+          ...(simPreRefund !== undefined ? { preRefundInnerGasUsed: simPreRefund } : {}),
+          ...(finalSim.preProfitTokenBalance !== undefined
+            ? { preProfitTokenBalance: finalSim.preProfitTokenBalance }
+            : {}),
+          ...(receipt ? { loweringReceipt: receipt } : {}),
+        });
+        if (loweredWave && isBetterSettledWave(loweredWave, primaryWave)) {
+          primaryWave = loweredWave;
+        }
+      }
+    } catch {
+      // Lowering timeout/failure falls back cleanly to already-verified `primaryWave`.
+    }
+  }
+
+  if (!primaryWave || !primaryCandidate) {
+    return {
+      outcome: "net_profit_below_threshold",
+      routes: [],
+      pinnedVenueVersions: Object.freeze([]),
+      sharedStateVersions: Object.freeze([]),
+      standingBlocked,
+      bestGrossWeth,
+      bestGasUsed,
+    };
+  }
+
+  // B06 / ARCH-03: Unified `0x16` (`A+B+C`) disjoint multi-cycle WETH packing across ALL
+  // surviving candidates (warm Wave 1 OR combined warm + dynamic RFQ Wave 2) with exact union
+  // of `(pinnedVenueVersions, sharedStateVersions)` (`P0-02`).
+  if (
+    input.multiCyclePackingEnabled &&
+    v5DynamicSweep &&
+    v4TrySubscripts &&
+    primaryWave.profitToken?.toLowerCase() === WETH_LOWER &&
+    parsed.length >= 2 &&
+    !input.signal?.aborted
+  ) {
+    // `P0-08B`: Re-verify each candidate's OWN dependencies right before `0x16` selection so a
+    // mid-settlement change to an unrelated candidate excludes ONLY that stale candidate rather
+    // than poisoning fresh disjoint cycles, then union ONLY the cycles actually selected into `0x16`.
+    const packCandidates: PackableCycleCandidate<ParsedHotCandidate>[] = parsed
+      .filter((c) => {
+        if (c.profitToken.toLowerCase() !== WETH_LOWER || c.grossProfitWeth <= 0n || c.estNetWei <= 0n) {
+          return false;
+        }
+        const candGuard = buildQuoteGuard(
+          c.edgeIds,
+          c.pinnedVenueVersions,
+          c.sharedStateVersions,
+        );
+        return !candGuard.checkQuoteValidity?.();
+      })
+      .map((c) => ({
+        cycleIndex: c.cycleIndex,
+        edgeIds: c.edgeIds,
+        conflictResources: c.conflictResources,
+        profitToken: c.profitToken,
+        amountInWeth: c.amountInWeth,
+        grossProfitWeth: c.grossProfitWeth,
+        estNetWei: c.estNetWei,
+        gasUsed: c.gasUsed,
+        ...(c.preRefundInnerGasUsed !== undefined
+          ? { preRefundInnerGasUsed: c.preRefundInnerGasUsed }
+          : {}),
+        ...(c.standaloneTxGasMeasured ? { standaloneTxGasMeasured: true } : {}),
+        executeCalldataHex: c.executeCalldataHex,
+        meta: c,
+      }));
+    const selected = selectDisjointWethCycles({
+      multiCyclePackingEnabled: true,
+      v5DynamicSweep: true,
+      v4TrySubscripts: true,
+      candidates: packCandidates,
+      primaryCycleIndex: primaryCandidate.cycleIndex,
+    });
+    if (selected && selected.length >= 2) {
+      try {
+        const packedPayload = buildPackedMultiCyclePayload(selected, preferRawEntry);
+        const mergedPinnedVenueVersions = mergeQuoteDependencyVersions(
+          selected.map((s) => s.meta?.pinnedVenueVersions),
+        );
+        const mergedSharedStateVersions = mergeQuoteDependencyVersions(
+          selected.map((s) => s.meta?.sharedStateVersions),
+        );
+        const mergedGuard = buildQuoteGuard(
+          packedPayload.mergedEdgeIds,
+          mergedPinnedVenueVersions,
+          mergedSharedStateVersions,
+        );
+        if (standingAllowed(packedPayload.mergedEdgeIds) && !mergedGuard.checkQuoteValidity?.()) {
+          let packedGrossWeth = 0n;
+          let packedBilledTxGas = 0n;
+          let packedPreRefundInnerGas: bigint | undefined;
+          let packedPreWethBalance: bigint | undefined = primaryWave.preWethBalance;
+          let packedSimOk = false;
+
+          if (resolvedSimulator) {
+            const simSource: CanonicalSource = {
+              number: input.head.number,
+              hash: input.head.hash,
+              generation: resolvedSourceGeneration,
+            };
+            const simHeader: BlockScanObservedHeader = {
+              number: input.head.number,
+              hash: input.head.hash,
+              parentHash: input.head.parentHash,
+              timestamp: input.head.timestamp,
+              baseFeePerGas: input.head.baseFeePerGas,
+              gasUsed: input.head.gasUsed,
+              gasLimit: input.head.gasLimit,
+              transactionHashes: [],
+            };
+            const packedSim = await resolvedSimulator.simulateScriptExecution(
+              {
+                profitToken: ADDR.WETH,
+                scriptHex: packedPayload.packedScriptHex,
+              },
+              {
+                source: simSource,
+                header: simHeader,
+                captureAmountEvidence: false,
+                prefixCalls: [],
+                ...(isNonEmptyStateDiffOverrides(resolvedExtraStateDiff)
+                  ? { extraStateDiffOverrides: resolvedExtraStateDiff }
+                  : {}),
+                ...(input.feeRecipient ? { blockFeeRecipient: input.feeRecipient } : {}),
+                signal: input.signal ?? new AbortController().signal,
+                deadlineAtMs: resolvedDeadlineAtMs ?? Date.now() + 250,
+              },
+            );
+            if (packedSim.success && packedSim.grossProfit > 0n && packedSim.gasUsed > 0n) {
+              packedGrossWeth = packedSim.grossProfit;
+              packedBilledTxGas = packedSim.gasUsed;
+              packedPreRefundInnerGas = getPreRefundInnerGasUsed(packedSim);
+              packedPreWethBalance = packedSim.preProfitTokenBalance ?? primaryWave.preWethBalance;
+              packedSimOk = true;
+            }
+          } else if (input.allowSyntheticPackedSettlement) {
+            for (const s of selected) {
+              packedGrossWeth += s.grossProfitWeth;
+              packedBilledTxGas += s.gasUsed > 21_000n ? s.gasUsed - 21_000n : s.gasUsed;
+            }
+            packedBilledTxGas += 21_000n + BigInt(selected.length) * 8_000n;
+            packedSimOk = packedGrossWeth > 0n && packedBilledTxGas > 0n;
+          }
+
+          if (packedSimOk) {
+            const packedEval = evaluatePackedMultiCycleSettlement({
+              payload: packedPayload,
+              packedGrossWeth,
+              packedBilledTxGas,
+              ...(packedPreRefundInnerGas !== undefined ? { packedPreRefundInnerGas } : {}),
+              ...(packedPreWethBalance !== undefined ? { preWethBalance: packedPreWethBalance } : {}),
+              primarySingleBidWei: primaryWave.coinbaseBidWei,
+              primarySingleNetWei: primaryWave.expectedNetProfitWei,
+              ...(primaryWave.wethPayment?.input !== undefined
+                ? { primarySingleInput: primaryWave.wethPayment.input }
+                : {}),
+              nextBaseFee: resolvedNextBaseFee,
+              minNetProfitWei: resolvedMinNetProfitWei,
+              bribeBps: resolvedBribeBps,
+              walletBalance: resolvedWalletBalance,
+              ...(resolvedWalletFloorWei !== undefined ? { walletFloorWei: resolvedWalletFloorWei } : {}),
+              executorAddress: resolvedExecutorAddress,
+              ownerAddress: resolvedOwnerAddress,
+              nativeSweepSupported: nativeSweep,
+              fastV3SweepSupported: fastV3Sweep,
+              useRawEntry: preferRawEntry,
+            });
+            if (packedEval && !mergedGuard.checkQuoteValidity?.()) {
+              const packedRoutes = Object.freeze(selected.map((s) => s.edgeIds));
+              const packedWave: BackrunEvaluatedWave = {
+                wave: waveNum,
+                victimTxHash,
+                targetBlock: resolvedTargetBlock,
+                replacementUuid,
+                parentBlockHash: headHashLower,
+                originHeadNumber: input.head.number,
+                sourceGeneration: resolvedSourceGeneration,
+                victimSource: "builder-state-stream",
+                bucket: "state-stream",
+                ...priorIncumbentWaveMeta,
+                ...mergedGuard,
+                edgeIds: packedPayload.mergedEdgeIds,
+                amountInWeth: packedPayload.totalAmountInWeth,
+                profitToken: ADDR.WETH,
+                expectedGrossProfitRaw: packedGrossWeth,
+                expectedGrossProfitWeth: packedGrossWeth,
+                wethPayment: packedEval.wethPayment,
+                bribeMode: packedEval.decision.bribeMode,
+                maxPriorityFeePerGas: packedEval.decision.maxPriorityFeePerGas,
+                nativeSweepSupported: nativeSweep,
+                fastV3SweepSupported: fastV3Sweep,
+                dynamicShareSweepSupported: true,
+                preWethBalance: packedEval.wethPayment.input.preWethBalance,
+                executeCalldataHex: packedPayload.packedExecuteCalldataHex,
+                sweepCalldataHex: packedEval.sweepCalldataHex,
+                sweepMode: packedEval.sweepMode,
+                expectedBaseGasCostWei: packedEval.decision.baseGasCostWei,
+                coinbaseBidWei: packedEval.decision.coinbaseBidWei,
+                expectedNetProfitWei: packedEval.decision.expectedNetProfitWei,
+                gasUsed: packedEval.decision.totalGasUsed,
+                nextBaseFeePerGas: resolvedNextBaseFee,
+                evalMs: resolvedEvalMs,
+                packedCycleCount: selected.length,
+                settlementOpcode: 0x16,
+                settledRoutes: packedRoutes,
+                ...(mergedPinnedVenueVersions.length > 0
+                  ? { pinnedVenueVersions: mergedPinnedVenueVersions }
+                  : {}),
+                ...(mergedSharedStateVersions.length > 0
+                  ? { sharedStateVersions: mergedSharedStateVersions }
+                  : {}),
+              };
+              return {
+                outcome: "profitable_opportunity",
+                winningWave: packedWave,
+                settlementOpcode: 0x16,
+                routes: packedRoutes,
+                pinnedVenueVersions: mergedPinnedVenueVersions,
+                sharedStateVersions: mergedSharedStateVersions,
+                standingBlocked,
+                bestGrossWeth: packedGrossWeth > bestGrossWeth ? packedGrossWeth : bestGrossWeth,
+                bestGasUsed: packedEval.decision.totalGasUsed,
+              };
+            }
+          }
+        }
+      } catch {
+        // Fall through safely to verified single-cycle `primaryWave`.
+      }
+    }
+  }
+
+  return {
+    outcome: "profitable_opportunity",
+    winningWave: primaryWave,
+    ...(primaryWave.settlementOpcode !== undefined
+      ? { settlementOpcode: primaryWave.settlementOpcode }
+      : {}),
+    routes: Object.freeze([primaryCandidate.edgeIds]),
+    pinnedVenueVersions: primaryCandidate.pinnedVenueVersions,
+    sharedStateVersions: primaryCandidate.sharedStateVersions,
+    standingBlocked,
+    bestGrossWeth,
+    bestGasUsed,
+  };
 }

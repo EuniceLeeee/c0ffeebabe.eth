@@ -992,6 +992,9 @@ const HELP_TEXT = [
   "  --allow-stale-ready         Fall back to closest pool Ready when txBlock is outside GCS Parquet bounds.",
   "  --max-replays <N>           Cap on number of unique replay groups executed in Stage 3.",
   "  --state-stream-frames-file <FILE> Explicit recorded state-stream-frames.jsonl for batch State-Stream replay.",
+  "  --state-stream-timing <MODE> State-Stream replay timing: wall-1x | event-overlap | sequential.",
+  "                              Defaults to wall-1x in --live-run batch mode (real-speed preemption),",
+  "                              or event-overlap for standalone --state-stream-replay-file.",
   "  --mev-share-frames-file <FILE>    Explicit recorded mev-share-frames.jsonl for MEV-Share hint replay.",
   "  --no-state-stream-replay    Disable automatic default State-Stream frame replay in --live-run / batch modes.",
   "  --out-dir <DIR>             Batch output root (default <repoRoot>/replay/runs/batch-<runId>).",
@@ -1010,6 +1013,7 @@ const HELP_TEXT = [
   "  --runtime-source <SRC>      workspace (default) | release (executes sealed --release-dir runtime code).",
   "  --release-dir <DIR>         Sealed release root directory required when --runtime-source=release.",
   "  --state-stream-replay-file <FILE> Replay recorded historical State-Stream snapshots against --target-block N.",
+  "  --state-stream-timing <MODE> Timing mode for State-Stream replay: wall-1x | event-overlap | sequential.",
 ].join("\n");
 
 async function allocateFreeLocalPort(): Promise<number> {
@@ -1594,10 +1598,41 @@ export interface ReplayExecutionSummary {
   readonly error: string | null;
 }
 
+export type StateStreamCliTimingMode = "wall-1x" | "event-overlap" | "sequential";
+
+/**
+ * Parse and strictly validate `--state-stream-timing <wall-1x|event-overlap|sequential>`.
+ * Defaults to `"wall-1x"` in `--live-run` batch mode (real-speed preemption) and
+ * `"event-overlap"` for standalone synthetic single-block `--state-stream-replay-file` runs.
+ */
+export function parseStateStreamTimingFlag(
+  raw: string | boolean | readonly string[] | undefined,
+  opts?: { readonly isLiveRun?: boolean; readonly defaultMode?: StateStreamCliTimingMode },
+): StateStreamCliTimingMode {
+  const fallback: StateStreamCliTimingMode =
+    opts?.defaultMode ?? (opts?.isLiveRun ? "wall-1x" : "event-overlap");
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "string") {
+    throw new Error(
+      `Invalid --state-stream-timing: ${String(raw)} (expected wall-1x, event-overlap, or sequential)`,
+    );
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "wall-1x" || normalized === "event-overlap" || normalized === "sequential") {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid --state-stream-timing: ${raw} (expected wall-1x, event-overlap, or sequential)`,
+  );
+}
+
 export interface StateStreamBatchReplaySummary {
   readonly targetBlock: number;
   readonly streamName: string;
   readonly replayRunDir: string;
+  readonly timingMode?: StateStreamCliTimingMode;
   readonly replayable: boolean;
   readonly refusalReason: string | null;
   readonly framesInput: number;
@@ -1729,10 +1764,18 @@ export function parseStateStreamReplaySummary(
       ? summary.bestLoweredMode
       : bestLoweredFromWaves;
 
+  const parsedTimingMode =
+    summary?.timingMode === "wall-1x" ||
+    summary?.timingMode === "event-overlap" ||
+    summary?.timingMode === "sequential"
+      ? (summary.timingMode as StateStreamCliTimingMode)
+      : undefined;
+
   return Object.freeze({
     targetBlock,
     streamName,
     replayRunDir,
+    ...(parsedTimingMode !== undefined ? { timingMode: parsedTimingMode } : {}),
     replayable: Boolean(summary?.replayable),
     refusalReason: typeof summary?.refusalReason === "string" ? summary.refusalReason : null,
     framesInput: Number(summary?.framesInput ?? 0),
@@ -2733,6 +2776,9 @@ async function runBatchTxReplayMode(
 
   const noReplay = Boolean(values["no-replay"] || values["analyze-only"] || values["triage-only"]);
   const noStateStreamReplay = values["no-state-stream-replay"] === true;
+  const effectiveStateStreamTiming = parseStateStreamTimingFlag(values["state-stream-timing"], {
+    isLiveRun: liveRunSpec !== undefined,
+  });
   const stateStreamFramesFile =
     typeof values["state-stream-frames-file"] === "string" && values["state-stream-frames-file"].trim().length > 0
       ? resolve(values["state-stream-frames-file"])
@@ -3917,7 +3963,12 @@ async function runBatchTxReplayMode(
               ...(batchCodeRoot.releaseDir ? ["--release-dir", batchCodeRoot.releaseDir] : []),
             ];
             if (grp.stateStreamReplayFile) {
-              attemptArgs.push("--state-stream-replay-file", grp.stateStreamReplayFile);
+              attemptArgs.push(
+                "--state-stream-replay-file",
+                grp.stateStreamReplayFile,
+                "--state-stream-timing",
+                effectiveStateStreamTiming,
+              );
             } else if (grp.backrunVictimTx !== null) {
               attemptArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
               if (grp.ignoreBlockPrefix) {
@@ -5813,6 +5864,7 @@ async function main(): Promise<void> {
       "release-dir": { type: "string" },
       "state-stream-replay-file": { type: "string" },
       "state-stream-frames-file": { type: "string" },
+      "state-stream-timing": { type: "string" },
       "mev-share-frames-file": { type: "string" },
       "no-state-stream-replay": { type: "boolean" },
       tx: { type: "string", multiple: true },
@@ -5851,6 +5903,11 @@ async function main(): Promise<void> {
   if (values.help) {
     console.log(HELP_TEXT);
     return;
+  }
+
+  // Strictly validate --state-stream-timing up front before release delegation or batch dispatch.
+  if (values["state-stream-timing"] !== undefined) {
+    parseStateStreamTimingFlag(values["state-stream-timing"]);
   }
 
   const replayMode: ReplayExecutionMode = parseReplayExecutionMode(values["replay-mode"], "diagnostic");
@@ -5953,6 +6010,9 @@ async function main(): Promise<void> {
   const stateStreamReplayFile = values["state-stream-replay-file"]
     ? resolve(values["state-stream-replay-file"])
     : undefined;
+  const stateStreamTimingMode = parseStateStreamTimingFlag(values["state-stream-timing"], {
+    defaultMode: "event-overlap",
+  });
   const mevShareFramesFile =
     typeof values["mev-share-frames-file"] === "string" && values["mev-share-frames-file"].trim().length > 0
       ? resolve(values["mev-share-frames-file"])
@@ -7488,12 +7548,14 @@ async function main(): Promise<void> {
         const result = await productionRuntime.replayStateStream({
           bundle,
           replayMode,
+          timingMode: stateStreamTimingMode,
           policy: explicitPolicy,
           shadowLogPath: stateStreamShadowLogPath,
           onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
         });
         const summary = {
           ...result,
+          timingMode: stateStreamTimingMode,
           replayProvenance,
           runDir,
           anchorBlock,
@@ -7507,6 +7569,7 @@ async function main(): Promise<void> {
             phase: "finished",
             mode: "state-stream",
             replayMode,
+            timingMode: stateStreamTimingMode,
             summaryPath,
             replayable: result.replayable,
             refusalReason: result.refusalReason,

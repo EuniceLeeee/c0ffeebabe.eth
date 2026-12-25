@@ -630,7 +630,7 @@ test("Batch 1 B: State-Stream policy forwarding preserves all 9 fields & policyF
       quotedEdgeCount: 0,
       getEdge: () => undefined,
     },
-    evaluateStateStreamSnapshot: async () => {
+    evaluateStateOverride: async () => {
       throw new Error("should not evaluate empty frames");
     },
   } as unknown as Parameters<typeof replayHistoricalStateStream>[0]["victimRuntime"];

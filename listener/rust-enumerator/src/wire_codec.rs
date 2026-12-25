@@ -2581,6 +2581,9 @@ pub struct WireMdbxR3aCycleInput {
     pub value: U256,
     pub max_amount_in: Option<U256>,
     pub state_overrides: Vec<WireMdbxAccountOverride>,
+    /// In-memory-only conflict resource keys for lossless conflict-aware R3a fine selection.
+    /// Intentionally NOT serialized in binary MSG 15 (preserves 100% wire compatibility).
+    pub conflict_resources: Vec<String>,
     pub body: WireMdbxR3aCycleBody,
 }
 
@@ -3935,6 +3938,7 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
             value,
             max_amount_in,
             state_overrides: loc_overrides,
+            conflict_resources: Vec::new(),
             body,
         });
     }
@@ -4975,6 +4979,7 @@ mod tests {
                     value: U256::ZERO,
                     max_amount_in: None,
                     state_overrides: vec![],
+                    conflict_resources: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![4],
@@ -4994,6 +4999,7 @@ mod tests {
                     value: U256::from(10u64),
                     max_amount_in: None,
                     state_overrides: vec![],
+                    conflict_resources: vec![],
                     body: WireMdbxR3aCycleBody::ExplicitCalls(vec![
                         WireR3aExplicitCall {
                             amount: Some(WireR3aAmount::U256(U256::from(1234u64))),
@@ -5022,6 +5028,7 @@ mod tests {
                     value: U256::ZERO,
                     max_amount_in: None,
                     state_overrides: vec![],
+                    conflict_resources: vec![],
                     body: WireMdbxR3aCycleBody::Empty,
                 },
             ],
@@ -5397,6 +5404,7 @@ mod tests {
                     value: U256::ZERO,
                     max_amount_in: Some(U256::from(64_000_000_000_000_000_000u128)),
                     state_overrides: vec![],
+                    conflict_resources: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
@@ -5416,6 +5424,7 @@ mod tests {
                     value: U256::ZERO,
                     max_amount_in: None,
                     state_overrides: vec![],
+                    conflict_resources: vec![],
                     body: WireMdbxR3aCycleBody::Empty,
                 },
             ],
@@ -5713,6 +5722,7 @@ mod tests {
                 value: U256::ZERO,
                 max_amount_in: Some(U256::from(2_048_000_000_000_000_000_000u128)),
                 state_overrides: vec![],
+                conflict_resources: vec![],
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![36],

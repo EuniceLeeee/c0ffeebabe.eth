@@ -1,13 +1,16 @@
 import {
   executionBoundaryViolations,
   liveNoOfflineAnalysisRepoViolations,
+  pureRustCoreViolations,
   sharedCapabilityOwnerViolations,
+  singleLineTeardownViolations,
   startupRevertFilterOwnerViolations,
   touchedDiskReadViolations,
   walkCentralTouchTransitiveViolations,
 } from "./execution-boundary.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
 import { FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS } from "../build-declarative-production.js";
@@ -1058,6 +1061,12 @@ function checkStartupRevertFilterSingleOwner(failures: string[]): void {
     .filter((f) => /\.(?:ts|mts|mjs|js)$/.test(f))
     .map((f) => ({ relFromRepo: relative(repoRoot, f).split("\\").join("/"), text: readFileSync(f, "utf8") }));
   failures.push(...sharedCapabilityOwnerViolations(listenerFiles));
+  failures.push(...singleLineTeardownViolations(listenerFiles));
+
+  const rustSrcRoot = existsSync(resolve("rust-enumerator/src"))
+    ? resolve("rust-enumerator/src")
+    : resolve(dirname(fileURLToPath(import.meta.url)), "../../../rust-enumerator/src");
+  failures.push(...pureRustCoreViolations(rustSrcRoot));
 }
 
 function main(): void {

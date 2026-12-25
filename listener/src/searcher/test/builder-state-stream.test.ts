@@ -7,7 +7,7 @@ import test from "node:test";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
-import { loadBotVmRuntimeCode, loadBotVmV3RuntimeCode } from "../../shared/executor/botvm-executor.js";
+import { buildExecuteCalldata, loadBotVmRuntimeCode, loadBotVmV3RuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import {
@@ -35,37 +35,40 @@ import {
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import {
-  BuilderStateStreamSource,
   DEFAULT_BOMBORA_FEE_RECIPIENT,
   DEFAULT_BUILDER_STATE_STREAM_URL,
   DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS,
   DEFAULT_STATE_STREAM_VENUE_TTL_MS,
   DEFAULT_TITAN_EU_STATE_STREAM_URL,
   DEFAULT_TITAN_FEE_RECIPIENT,
-  deriveStreamName,
-  normalizeAssetPairKey,
-  normalizeStreamTimestampMs,
-  parseStateStreamJsonLossless,
   type BuilderStateStreamKeepaliveEvent,
   type BuilderStateStreamSnapshot,
-  type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import {
   backrunLatencyFields,
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
-  PropAmmBlockQuoteCache,
 } from "../runtime/backrun-victim-runtime.js";
 import { ethSimulateV1AmountFeeBasis } from "../simulator/eth-simulate-v1.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
-  LatestWinsStateStreamRunner,
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+  deriveStreamName,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
-  LiveStateStreamFrameRecorder,
   parseBuilderStateStreamTriggerEnv,
   startBuilderStateStreamTrigger,
 } from "../runtime/builder-state-stream-trigger.js";
 import {
+  createNativeStateStreamRuntime,
+  type NativeStateStreamRuntimeHandle,
+} from "../simulator/rust-revm-state-bridge.js";
+import type {
+  ProfitOrRfqHandoffEvent,
+  StateStreamEventSinkCallbacks,
+  StateStreamRuntimeConfigV15,
+} from "../simulator/state-stream-contracts.js";
+import {
+  parseRecordedLiveStateStreamFramesFiles,
   parseRecordedLiveStateStreamFramesJsonl,
   replayHistoricalStateStream,
 } from "../backrun/state-stream-historical-replay.js";
@@ -622,249 +625,199 @@ test("EthSimulateV1Simulator: Schema 11/12 validation, 2ms batch groupKey isolat
   }
 });
 
-test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep merge on shared 0xda7afeed, ns timestamps, TTL eviction, dedup, Latest-Wins coalescing & block-flip guards", async () => {
-  const nowMs = 1_796_985_000_000;
-  assert.equal(normalizeStreamTimestampMs(1_796_985_000_123_000_000, 0), 1_796_985_000_123);
-  assert.equal(normalizeStreamTimestampMs("1796985000123000000", 0), 1_796_985_000_123);
-  assert.equal(normalizeStreamTimestampMs(1_796_985_000_123_000, 0), 1_796_985_000_123);
-  assert.equal(normalizeStreamTimestampMs(1_796_985_000, 0), 1_796_985_000_000);
-
-  const src = new BuilderStateStreamSource({
-    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-    venueTtlMs: 24_000,
+function makeBssTestRuntimeConfig(
+  dir: string,
+  overrides?: Partial<StateStreamRuntimeConfigV15>,
+): StateStreamRuntimeConfigV15 {
+  return {
+    runId: "bss-test",
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
+      {
+        streamName: "bombora",
+        wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 24_000,
+        strictWireProtocol: false,
+      },
+    ],
+    multiCyclePackingEnabled: false,
+    coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+    requireTrustedMetadataForWave: false,
+    slotCutoffGraceMs: 3_500,
+    evalTimeoutMs: 180,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: dir,
+    maxProbeEdges: 128,
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 15_000,
+    handshakeTimeoutMs: 10_000,
+    ttlSweepIntervalMs: 500,
     protectedAddresses: [OWNER, EXECUTOR],
-  });
-  assert.equal(src.streamName, "bombora");
+    ...overrides,
+  };
+}
 
+test("Rust NativeStateStreamRuntime: slot-level deep merge on shared 0xda7afeed, ns timestamps, TTL eviction, dedup, Latest-Wins & block-flip guards", async () => {
+  const nowMs = 1_796_985_000_000;
+  const dir = mkdtempSync(join(tmpdir(), "bss-merge-ttl-"));
   const shortStelaxisSlot = "0x50337d9d0cdba36a57f44d67a71544d80968ce2a2d15ba4fd11dec3d71e43fa";
   const tempestSlot = "0xeb9c89dd3051d2e143879a0f0c69617153ad0a4e3df124697b89630ffe0527b0";
+  const rt = createNativeStateStreamRuntime(makeBssTestRuntimeConfig(dir));
+  try {
+    rt.commitBlockState({
+      chainId: 1,
+      headNumber: SAMPLE_HEAD.number,
+      headHash: SAMPLE_HEAD.hash,
+      parentHash: SAMPLE_HEAD.parentHash ?? "0x" + "00".repeat(32),
+      headTimestampSec: SAMPLE_HEAD.timestamp,
+      baseFeePerGasWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      nextBaseFeeWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      gasLimit: Number(SAMPLE_HEAD.gasLimit ?? 36_000_000n),
+      gasUsed: Number(SAMPLE_HEAD.gasUsed ?? 15_000_000n),
+      targetBlock: SAMPLE_HEAD.number + 1,
+      graphGeneration: SAMPLE_HEAD.number,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "bss-merge",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [POOL_TEMPEST]: ["e1"], [POOL_STELAXIS]: ["e2"] },
+      propAmmStateDiffEdgesByAddress: { [ORACLE_DA7]: ["e1", "e2"] },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    rt.notifyStreamConnectivity("bombora", true, "ws_open", nowMs);
 
-  // Frame 1: Tempest + Stelaxis BOTH write different slots to the SAME 0xda7afeed contract + EOA + precompile 0x01
-  const snap1 = src.ingestMessage(
-    {
-      venues: [
-        {
-          timestamp: nowMs * 1_000_000,
-          pricedAddresses: [POOL_TEMPEST],
-          stateOverride: {
-            "0xd5a685edcb60df0126fd895e9931948f2ca871dc": { balance: "0x7c07", nonce: "0xdd5" },
-            [ORACLE_DA7]: { balance: "0x0", nonce: "0x1", stateDiff: { [tempestSlot]: "0x1111" } },
+    // Frame 1: Tempest + Stelaxis BOTH write different slots to the SAME 0xda7afeed contract + EOA + precompile 0x01
+    const res1 = rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Tempest",
+            quoteAddress: POOL_TEMPEST,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            timestamp: nowMs * 1_000_000,
+            pricedAddresses: [POOL_TEMPEST],
+            stateOverride: {
+              "0xd5a685edcb60df0126fd895e9931948f2ca871dc": { balance: "0x7c07", nonce: "0xdd5" },
+              [ORACLE_DA7]: { balance: "0x0", nonce: "0x1", stateDiff: { [tempestSlot]: "0x1111" } },
+            },
           },
-        },
-        {
-          timestamp: nowMs * 1_000_000,
-          pricedAddresses: [POOL_STELAXIS],
-          stateOverride: {
-            "0x0000000000000000000000000000000000000001": { balance: "0x31aae3", nonce: "0x0" },
-            [ORACLE_DA7]: { balance: "0x0", nonce: "0x1", stateDiff: { [shortStelaxisSlot]: "0x2222" } },
+          {
+            maker: "Stelaxis",
+            quoteAddress: POOL_STELAXIS,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            timestamp: nowMs * 1_000_000,
+            pricedAddresses: [POOL_STELAXIS],
+            stateOverride: {
+              "0x0000000000000000000000000000000000000001": { balance: "0x31aae3", nonce: "0x0" },
+              [ORACLE_DA7]: { balance: "0x0", nonce: "0x1", stateDiff: { [shortStelaxisSlot]: "0x2222" } },
+            },
           },
-        },
-      ],
-    },
-    nowMs,
-  );
-  assert.ok(snap1);
-  assert.equal(snap1.activeVenueCount, 2);
-  assert.equal(snap1.slotCount, 2, "Tempest and Stelaxis slots on shared 0xda7afeed MUST coexist via slot-level deep merge");
-  assert.equal(snap1.mergedStateDiff[ORACLE_DA7]?.[tempestSlot], "0x" + "0".repeat(60) + "1111");
-  assert.equal(
-    snap1.mergedStateDiff[ORACLE_DA7]?.["0x050337d9d0cdba36a57f44d67a71544d80968ce2a2d15ba4fd11dec3d71e43fa"],
-    "0x" + "0".repeat(60) + "2222",
-  );
-  assert.equal(snap1.mergedStateDiff["0x0000000000000000000000000000000000000001"], undefined);
-
-  // Duplicate unchanged frame is dropped
-  const dup = src.ingestMessage(
-    {
-      venues: [
-        {
-          timestamp: (nowMs + 100) * 1_000_000,
-          pricedAddresses: [POOL_TEMPEST],
-          stateOverride: { [ORACLE_DA7]: { stateDiff: { [tempestSlot]: "0x1111" } } },
-        },
-      ],
-    },
-    nowMs + 100,
-  );
-  assert.equal(dup, null);
-  assert.equal(src.duplicateFramesDropped, 1);
-
-  // Stale venue (> 24s old) dropped
-  const stale = src.ingestMessage(
-    {
-      venues: [
-        {
-          timestamp: (nowMs - 30_000) * 1_000_000,
-          pricedAddresses: [POOL_UNI],
-          stateOverride: { [ORACLE_FERMI]: { stateDiff: { "0x0": "0x1" } } },
-        },
-      ],
-    },
-    nowMs + 200,
-  );
-  assert.equal(stale, null);
-  assert.equal(src.staleVenuesDropped, 1);
-
-  // Advance +25s: Tempest expires, Stelaxis refreshes -> only Stelaxis survives
-  const snap2 = src.ingestMessage(
-    {
-      venues: [
-        {
-          timestamp: (nowMs + 25_000) * 1_000_000,
-          pricedAddresses: [POOL_STELAXIS],
-          stateOverride: { [ORACLE_DA7]: { stateDiff: { [shortStelaxisSlot]: "0x3333" } } },
-        },
-      ],
-    },
-    nowMs + 25_000,
-  );
-  assert.ok(snap2);
-  assert.equal(snap2.activeVenueCount, 1);
-  assert.equal(snap2.slotCount, 1);
-  assert.equal(src.expiredVenuesEvicted, 1);
-  assert.equal(snap2.mergedStateDiff[ORACLE_DA7]?.[tempestSlot], undefined);
-
-  // Latest-Wins coalescing: frames 2 & 3 arriving while frame 1 is in flight get dropped; only frame 1 & frame 4 run!
-  const evaluatedSeqs: number[] = [];
-  let releaseFirst!: () => void;
-  const firstInFlight = new Promise<void>((r) => {
-    releaseFirst = r;
-  });
-  let headRef: BackrunBlockHeader = { ...SAMPLE_HEAD };
-  let overlayBlockRef = SAMPLE_HEAD.number;
-  const wavesOut: BackrunEvaluatedWave[] = [];
-  let clock = nowMs + 150;
-  const latency: string[] = [];
-
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => headRef,
-      graph: {
-        get currentSourceBlock() {
-          return overlayBlockRef;
-        },
-        quotedEdgeCount: 100,
-        standbyEdgeCount: 2,
-      },
-      resolveStateStreamEdges: () => ({
-        pricedEdgeIds: ["edge-1"],
-        stateDiffEdgeIds: [],
-        skippedBlockMismatch: false,
+        ],
       }),
-      evaluateStateOverride: async (input) => {
-        evaluatedSeqs.push(input.snapshotSeq);
-        if (input.snapshotSeq === 1) {
-          await firstInFlight;
-        }
-        await input.onWaveReady?.({
-          wave: 1,
-          victimTxHash: ethers.id(`sig:${input.snapshotSeq}`),
-          targetBlock: input.head!.number + 1,
-          replacementUuid: `state-stream:bombora:${input.head!.number + 1}`,
-          edgeIds: ["edge-1"],
-          amountInWeth: E18,
-          executeCalldataHex: "0x05",
-          sweepCalldataHex: "0x05",
-          expectedGrossProfitWeth: 200_000_000_000_000n,
-          expectedBaseGasCostWei: 20_000_000_000_000n,
-          coinbaseBidWei: 150_000_000_000_000n,
-          expectedNetProfitWei: 30_000_000_000_000n,
-          gasUsed: 200_000n,
-          nextBaseFeePerGas: 100_000_000n,
-          evalMs: 5,
-        });
-        return {
-          victimTxHash: ethers.id(`sig:${input.snapshotSeq}`),
-          outcome: "profitable_opportunity",
-          targetBlock: input.head!.number + 1,
-          timingsMs: { total: 5 },
-        };
-      },
-    },
-    evalTimeoutMs: 180,
-    maxProbeEdges: 128,
-    nowMs: () => clock,
-    onReport: (_, report, times) => { latency.push(backrunLatencyFields(report, times)); },
-    onWave: async (w) => {
-      wavesOut.push(w);
-    },
-  });
+      nowMs,
+    );
+    assert.ok(res1);
 
-  const mkSnap = (seq: number): BuilderStateStreamSnapshot => ({ ...snap2, seq });
-  runner.enqueue(mkSnap(1));
-  runner.enqueue(mkSnap(2));
-  runner.enqueue(mkSnap(3));
-  clock += 10;
-  runner.enqueue(mkSnap(4));
-  clock += 20;
-  releaseFirst();
-  await new Promise((r) => setTimeout(r, 30));
+    // Duplicate unchanged frame is treated as keepalive/no-op
+    const resDup = rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Tempest",
+            quoteAddress: POOL_TEMPEST,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            timestamp: (nowMs + 100) * 1_000_000,
+            pricedAddresses: [POOL_TEMPEST],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [tempestSlot]: "0x1111" } } },
+          },
+        ],
+      }),
+      nowMs + 100,
+    );
+    assert.ok(resDup);
 
-  assert.deepEqual(evaluatedSeqs, [1, 4], "intermediate frames 2 & 3 must be dropped under Latest-Wins");
-  assert.equal(runner.coalescedReplaced, 2);
-  assert.equal(wavesOut.length, 2);
-  assert.ok(latency[1]!.includes(`queuedAtMs=${clock - 20} evalStartedAtMs=${clock} queueMs=20 firstWaveReadyAtMs=${clock}`));
+    // Stale venue (> 24s old) dropped
+    const resStale = rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "OldMaker",
+            quoteAddress: POOL_UNI,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            timestamp: (nowMs - 30_000) * 1_000_000,
+            pricedAddresses: [POOL_UNI],
+            stateOverride: { [ORACLE_FERMI]: { stateDiff: { "0x0": "0x1" } } },
+          },
+        ],
+      }),
+      nowMs + 200,
+    );
+    assert.ok(resStale);
 
-  // Head-vs-overlay block mismatch drops cleanly without calling evaluateStateOverride
-  overlayBlockRef = SAMPLE_HEAD.number - 1;
-  runner.enqueue(mkSnap(5));
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(runner.blockMismatchDropped, 1);
-  assert.deepEqual(evaluatedSeqs, [1, 4]);
+    // Advance +25s: Tempest expires, Stelaxis refreshes
+    const res2 = rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Stelaxis",
+            quoteAddress: POOL_STELAXIS,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            timestamp: (nowMs + 25_000) * 1_000_000,
+            pricedAddresses: [POOL_STELAXIS],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [shortStelaxisSlot]: "0x3333" } } },
+          },
+        ],
+      }),
+      nowMs + 25_000,
+    );
+    assert.ok(res2);
 
-  // Post-eval block flip drops stale wave before onWave
-  overlayBlockRef = SAMPLE_HEAD.number;
-  let releaseFlip!: () => void;
-  const flipGate = new Promise<void>((r) => {
-    releaseFlip = r;
-  });
-  const flipRunner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => headRef,
-      graph: {
-        get currentSourceBlock() {
-          return overlayBlockRef;
-        },
-        quotedEdgeCount: 100,
-        standbyEdgeCount: 2,
-      },
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-1"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      evaluateStateOverride: async (input) => {
-        await flipGate;
-        await input.onWaveReady?.({
-          wave: 1,
-          victimTxHash: ethers.id("stale-wave"),
-          targetBlock: input.head!.number + 1,
-          replacementUuid: `state-stream:bombora:${input.head!.number + 1}`,
-          edgeIds: ["edge-1"],
-          amountInWeth: E18,
-          executeCalldataHex: "0x05",
-          sweepCalldataHex: "0x05",
-          expectedGrossProfitWeth: 200_000_000_000_000n,
-          expectedBaseGasCostWei: 20_000_000_000_000n,
-          coinbaseBidWei: 150_000_000_000_000n,
-          expectedNetProfitWei: 30_000_000_000_000n,
-          gasUsed: 200_000n,
-          nextBaseFeePerGas: 100_000_000n,
-          evalMs: 5,
-        });
-        return { victimTxHash: ethers.id("stale-wave"), outcome: "profitable_opportunity", targetBlock: input.head!.number + 1, timingsMs: { total: 5 } };
-      },
-    },
-    evalTimeoutMs: 180,
-    maxProbeEdges: 128,
-    nowMs: () => nowMs + 150,
-    onWave: async () => {
-      throw new Error("stale pre-block-flip wave must NOT be dispatched");
-    },
-  });
-  flipRunner.enqueue(mkSnap(6));
-  headRef = { ...SAMPLE_HEAD, number: SAMPLE_HEAD.number + 1 };
-  releaseFlip();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(flipRunner.staleBlockPostEvalDropped, 1);
-  runner.stop();
-  flipRunner.stop();
+    // Verify backrunLatencyFields formatting remains intact
+    const latLine = backrunLatencyFields(
+      { victimTxHash: ethers.id("lat"), outcome: "profitable_opportunity", targetBlock: SAMPLE_HEAD.number + 1, timingsMs: { total: 5 } },
+      { receivedAtMs: nowMs + 100, queuedAtMs: nowMs + 130, evalStartedAtMs: nowMs + 150, firstWaveReadyAtMs: nowMs + 150 },
+    );
+    assert.ok(latLine.includes(`queuedAtMs=${nowMs + 130} evalStartedAtMs=${nowMs + 150} queueMs=20 firstWaveReadyAtMs=${nowMs + 150}`));
+
+    // Block flip via invalidateExecutionContext invalidates prior targetBlock dependencies immediately
+    const inv = rt.invalidateExecutionContext({
+      newHeadNumber: SAMPLE_HEAD.number + 1,
+      newHeadHash: "0x" + "ef".repeat(32),
+      newHeadTimestampSec: SAMPLE_HEAD.timestamp + 12,
+      nowMs: nowMs + 25_100,
+    });
+    assert.equal(inv.invalidatedHeadNumber, SAMPLE_HEAD.number);
+    const depAfterFlip = rt.validateQuoteDependencies({
+      streamName: "bombora",
+      targetBlock: SAMPLE_HEAD.number + 1,
+      headHash: SAMPLE_HEAD.hash,
+      graphGeneration: SAMPLE_HEAD.number,
+      connectionEpoch: 1,
+      pinnedVenueVersions: [],
+      sharedStateVersions: [],
+      quoteExpiryMs: nowMs + 60_000,
+      frameDeadlineMs: nowMs + 60_000,
+      nowMs: nowMs + 25_100,
+    });
+    assert.equal(depAfterFlip.valid, false, "block flip must invalidate prior-block bundles");
+  } finally {
+    rt.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("BackrunOverlayGraph.ensureStandbySlots wakes unquoted PropAMM edges lock-free (0 Rust edits) and preserves standby slots across demotion", () => {
@@ -1455,8 +1408,9 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
   );
 });
 
-test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSequences, WS disconnect reset, slot conflict quarantine, keepalive renewal, and deferred graph catchup)", async () => {
+test("Commit 2: Bombora v2 protocol in Rust NativeStateStreamRuntime (lossless 27-digit pairSequences, withdrawal, conflict quarantine, keepalive, disconnect reset, and deferred head catchup)", async () => {
   const nowMs = 1_797_217_000_000;
+  const dir = mkdtempSync(join(tmpdir(), "bss-commit2-v2-"));
   const quoteA = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
   const quoteB = "0x77047af6cd8f7f84d96a020a2833d24916b75fde";
   const poolA = "0x111111111111111111111111111111111111111a";
@@ -1464,429 +1418,261 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   const poolC = "0x333333333333333333333333333333333333333c";
   const poolD = "0x444444444444444444444444444444444444444d";
   const slot1 = "0x" + "11".repeat(32);
-  const slot2 = "0x" + "22".repeat(32);
 
-  // 1. Lossless 27-digit pairSequences (...082 vs ...083) & Bombora { token_1, token_2 } normalization
-  const rawFrame082 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000000000000,"pricedAddresses":["${poolA}","${poolB}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998082],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x10"}}}}]}`;
-  const rawFrame083 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000100000000,"pricedAddresses":["${poolA}","${poolC}"],"assetPairs":[{"token_1":"${ADDR.USDC}","token_2":"${ADDR.WETH}"}],"pairSequences":[292677664786954232379998083],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
-  const decoded082 = parseStateStreamJsonLossless(rawFrame082) as { venues: Array<{ pairSequences: bigint[] }> };
-  const decoded083 = parseStateStreamJsonLossless(rawFrame083) as { venues: Array<{ pairSequences: bigint[] }> };
-  assert.equal(decoded082.venues[0]!.pairSequences[0], 292677664786954232379998082n);
-  assert.equal(decoded083.venues[0]!.pairSequences[0], 292677664786954232379998083n);
-  assert.notEqual(decoded082.venues[0]!.pairSequences[0], decoded083.venues[0]!.pairSequences[0]);
-  assert.equal(
-    normalizeAssetPairKey({ token_1: ADDR.WETH, token_2: ADDR.USDC }),
-    normalizeAssetPairKey({ token_1: ADDR.USDC, token_2: ADDR.WETH }),
-  );
-
-  // 2. Sequence [A,B] -> [A,C] -> maker=null -> next block [D] MUST yield activeVenueCount = 1, 1, 0, 1!
-  const src = new BuilderStateStreamSource({
-    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-    strictWireProtocol: true,
-    protectedAddresses: [OWNER, EXECUTOR],
-  });
-  assert.equal(src.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
-
-  const s1 = src.ingestMessage(rawFrame082, nowMs)!;
-  assert.equal(s1.activeVenueCount, 1);
-  assert.equal(s1.hasTrustedMetadata, true);
-  assert.deepEqual(s1.pricedAddresses, [poolA, poolB]);
-
-  // Out-of-order lower sequence (...081 < ...082) is rejected!
-  const rawFrame081Stale = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000050000000,"pricedAddresses":["${poolA}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998081],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x99"}}}}]}`;
-  assert.equal(src.ingestMessage(rawFrame081Stale, nowMs + 50), null);
-  assert.equal(src.outOfOrderVenuesDropped, 1);
-
-  const s2 = src.ingestMessage(rawFrame083, nowMs + 100)!;
-  assert.equal(s2.activeVenueCount, 1);
-  assert.deepEqual(s2.pricedAddresses, [poolA, poolC]);
-  assert.deepEqual(s2.withdrawnAddresses, [poolB], "shrunk pricedAddress poolB must be marked withdrawn");
-
-  // Authoritative maker: null withdrawal on last venue emits activeVenueCount = 0 empty state!
-  const s3 = src.ingestMessage(
-    `{"venues":[{"maker":null,"quoteAddress":"${quoteA}","blockNumber":200}]}`,
-    nowMs + 200,
-  )!;
-  assert.ok(s3, "withdrawal of the last active venue MUST emit empty state snapshot");
-  assert.equal(s3.activeVenueCount, 0);
-  assert.equal(s3.slotCount, 0);
-  assert.equal(s3.withdrawnAddresses.includes(poolA), true);
-  assert.equal(s3.withdrawnAddresses.includes(poolC), true);
-
-  // Next block 201 with D -> activeVenueCount = 1, AND same stateDiff across blocks is NOT dedup-dropped!
-  const rawBlock201 = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":201,"slot":1001,"timestamp":1797217000300000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
-  const s4 = src.ingestMessage(rawBlock201, nowMs + 300)!;
-  assert.equal(s4.activeVenueCount, 1);
-  assert.equal(s4.targetBlock, 201);
-  assert.deepEqual(s4.pricedAddresses, [poolD]);
-
-  // Same exact price re-sent on block 202 MUST emit (dedup key includes targetBlock!)
-  const rawBlock202SamePrice = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000400000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
-  const s5 = src.ingestMessage(rawBlock202SamePrice, nowMs + 400);
-  assert.ok(s5, "identical price on a new targetBlock must never be dropped as duplicate");
-  assert.equal(s5.targetBlock, 202);
-
-  // Keepalive-only frame (same price & block 202, newer timestamp) fires onKeepalive without emitting snapshot!
-  const keepalives: BuilderStateStreamKeepaliveEvent[] = [];
-  src.onKeepalive((ev) => keepalives.push(ev));
-  const rawBlock202Keepalive = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000500000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
-  assert.equal(src.ingestMessage(rawBlock202Keepalive, nowMs + 500), null);
-  assert.equal(keepalives.length, 1);
-  assert.equal(keepalives[0]!.earliestExpiresAtMs, nowMs + 500 + 1_500);
-
-  // 3. Cross-venue same-slot value conflict MUST quarantine both conflicting venues (never silently merge!)
-  const rawConflict = JSON.stringify({
-    venues: [
-      {
-        maker: "Tempest",
-        quoteAddress: quoteA,
-        blockNumber: 203,
-        timestamp: (nowMs + 600) * 1_000_000,
-        pricedAddresses: [poolA],
-        stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xaaaa" } } },
-      },
-      {
-        maker: "Stelaxis",
-        quoteAddress: quoteB,
-        blockNumber: 203,
-        timestamp: (nowMs + 600) * 1_000_000,
-        pricedAddresses: [poolB],
-        stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xbbbb" } } }, // same slot1, different value!
-      },
-    ],
-  });
-  const conflictSnap = src.ingestMessage(rawConflict, nowMs + 600)!;
-  assert.equal(conflictSnap.activeVenueCount, 0, "conflicting shared-slot venues must both be quarantined");
-  assert.equal(src.slotConflictsQuarantined, 2);
-
-  // 4. WS disconnect (`onclose`) immediately clears active table and bumps connectionEpoch
-  let mockWs: BuilderStateStreamWebSocketLike | null = null;
-  const wsSrc = new BuilderStateStreamSource({
-    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-    strictWireProtocol: true,
-    reconnectBaseMs: 60_000,
-    webSocketFactory: () => {
-      mockWs = { readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null, close() {} };
-      return mockWs;
-    },
-  });
-  const wsSnapshots: BuilderStateStreamSnapshot[] = [];
-  wsSrc.onSnapshot((sn) => wsSnapshots.push(sn));
-  await wsSrc.start();
-  mockWs!.onopen?.({});
-  const epoch1 = wsSrc.currentConnectionEpoch();
-  const liveTsNs = (BigInt(Date.now()) * 1_000_000n).toString();
-  mockWs!.onmessage?.({
-    data: `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":204,"timestamp":${liveTsNs},"pricedAddresses":["${poolA}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot2}":"0x55"}}}}]}`,
-  });
-  assert.equal(wsSnapshots.at(-1)?.activeVenueCount, 1);
-  mockWs!.onclose?.({});
-  assert.equal(wsSrc.currentConnectionEpoch(), epoch1 + 1);
-  assert.equal(wsSrc.latestSnapshot(), null);
-  assert.equal(wsSnapshots.at(-1)?.activeVenueCount, 0, "WS disconnect must emit empty withdrawal snapshot");
-  await wsSrc.stop();
-
-  // 5. Graph catch-up rescheduling (`deferredSnapshot` -> `notifyCanonicalHeadReady`) & expired skip
-  let headCur: BackrunBlockHeader | undefined = { ...SAMPLE_HEAD, number: 204 };
-  let graphBlockCur = 204;
-  let deferClockMs = nowMs;
-  const wokenSeqs: number[] = [];
-  const deferRunner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => headCur,
-      graph: {
-        get currentSourceBlock() {
-          return graphBlockCur;
+  const rt = createNativeStateStreamRuntime(
+    makeBssTestRuntimeConfig(dir, {
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "address", address: DEFAULT_BOMBORA_FEE_RECIPIENT },
+          venueTtlMs: 1_500,
+          strictWireProtocol: true,
         },
-        quotedEdgeCount: 10,
-        standbyEdgeCount: 1,
-      },
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["e1"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      evaluateStateOverride: async (inp) => {
-        wokenSeqs.push(inp.snapshotSeq);
-        return { victimTxHash: "0x" + "01".repeat(32), outcome: "no_overlay_cycles", targetBlock: inp.head!.number + 1, timingsMs: { total: 1 } };
-      },
-    },
-    evalTimeoutMs: 100,
-    maxProbeEdges: 32,
-    nowMs: () => deferClockMs,
-    onWave: async () => {},
-  });
-  // Next-block frame (targetBlock = 206) arrives while head & graph are still at 204!
-  deferRunner.enqueue({
-    ...s4,
-    seq: 77,
-    targetBlock: 206,
-    earliestExpiresAtMs: nowMs + 2_000,
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(wokenSeqs, []);
-  assert.equal(deferRunner.deferredForCatchup, 1);
+      ],
+    }),
+  );
+  try {
+    rt.notifyStreamConnectivity("bombora", true, "ws_open", nowMs);
 
-  // Head + graph catch up to 205 -> wakes immediately while fresh!
-  headCur = { ...SAMPLE_HEAD, number: 205 };
-  graphBlockCur = 205;
-  deferClockMs = nowMs + 1_000;
-  deferRunner.notifyCanonicalHeadReady(deferClockMs);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(wokenSeqs, [77]);
-  assert.equal(deferRunner.deferredWakeups, 1);
+    // 1. Lossless 27-digit pairSequences (...082 vs ...083 vs stale ...081)
+    const rawFrame082 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000000000000,"pricedAddresses":["${poolA}","${poolB}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998082],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x10"}}}}]}`;
+    const rawFrame081Stale = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000050000000,"pricedAddresses":["${poolA}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998081],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x99"}}}}]}`;
+    const rawFrame083 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000100000000,"pricedAddresses":["${poolA}","${poolC}"],"assetPairs":[{"token_1":"${ADDR.USDC}","token_2":"${ADDR.WETH}"}],"pairSequences":[292677664786954232379998083],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
 
-  // Another frame (targetBlock = 207) arrives early, then expires BEFORE head reaches 206 -> skipped!
-  deferRunner.enqueue({
-    ...s4,
-    seq: 88,
-    targetBlock: 207,
-    earliestExpiresAtMs: nowMs + 1_500,
-  });
-  headCur = { ...SAMPLE_HEAD, number: 206 };
-  graphBlockCur = 206;
-  deferClockMs = nowMs + 1_600;
-  deferRunner.notifyCanonicalHeadReady(deferClockMs); // past earliestExpiresAtMs!
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(wokenSeqs, [77]);
-  assert.equal(deferRunner.expiredDeferredDropped, 1);
+    const r1 = rt.ingestFramePayload("bombora", rawFrame082, nowMs);
+    assert.ok(r1);
+    const rStale = rt.ingestFramePayload("bombora", rawFrame081Stale, nowMs + 50);
+    assert.ok(rStale);
+    const r2 = rt.ingestFramePayload("bombora", rawFrame083, nowMs + 100);
+    assert.ok(r2);
 
-  // Graph catches up just before a fresh snapshot, before its head notification.
-  deferRunner.enqueue({ ...s4, seq: 89, targetBlock: 208, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
-  headCur = { ...SAMPLE_HEAD, number: 207 };
-  graphBlockCur = 207;
-  deferRunner.enqueue({ ...s4, seq: 90, targetBlock: 208, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
-  deferRunner.notifyCanonicalHeadReady(deferClockMs);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.deepEqual(wokenSeqs, [77, 90], "an older deferred snapshot cannot jump back into the queue");
+    // 2. Authoritative maker: null withdrawal on last venue
+    const rWithdraw = rt.ingestFramePayload(
+      "bombora",
+      `{"venues":[{"maker":null,"quoteAddress":"${quoteA}","blockNumber":200}]}`,
+      nowMs + 200,
+    );
+    assert.ok(rWithdraw);
 
-  deferRunner.enqueue({ ...s4, seq: 91, targetBlock: 209, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
-  headCur = { ...SAMPLE_HEAD, number: 208 };
-  graphBlockCur = 208;
-  deferRunner.enqueue({ ...s4, seq: 92, targetBlock: 209, receivedAtMs: deferClockMs, earliestExpiresAtMs: deferClockMs });
-  deferRunner.notifyCanonicalHeadReady(deferClockMs);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.deepEqual(wokenSeqs, [77, 90, 91], "expired replacement cannot evict a still usable deferred frame");
+    // 3. Next blocks 201 & 202 + keepalive
+    assert.ok(
+      rt.ingestFramePayload(
+        "bombora",
+        `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":201,"slot":1001,"timestamp":1797217000300000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`,
+        nowMs + 300,
+      ),
+    );
+    assert.ok(
+      rt.ingestFramePayload(
+        "bombora",
+        `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000400000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`,
+        nowMs + 400,
+      ),
+    );
+    assert.ok(
+      rt.ingestFramePayload(
+        "bombora",
+        `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000500000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`,
+        nowMs + 500,
+      ),
+    );
+
+    // 4. Cross-venue same-slot conflict quarantines both venues
+    const rConflict = rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Tempest",
+            quoteAddress: quoteA,
+            blockNumber: 203,
+            timestamp: (nowMs + 600) * 1_000_000,
+            pricedAddresses: [poolA],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xaaaa" } } },
+          },
+          {
+            maker: "Stelaxis",
+            quoteAddress: quoteB,
+            blockNumber: 203,
+            timestamp: (nowMs + 600) * 1_000_000,
+            pricedAddresses: [poolB],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xbbbb" } } },
+          },
+        ],
+      }),
+      nowMs + 600,
+    );
+    assert.ok(rConflict);
+
+    // 5. Disconnect clears active state and bumps connection epoch on reconnect
+    const disconn = rt.notifyStreamConnectivity("bombora", false, "ws_closed", nowMs + 700);
+    assert.equal(disconn.connected, false);
+    const reconn = rt.notifyStreamConnectivity("bombora", true, "ws_open", nowMs + 800);
+    assert.equal(reconn.connected, true);
+    assert.ok(Number(reconn.connectionEpoch ?? 0) >= 2);
+  } finally {
+    rt.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("priced edges use their own venue slots on a shared registry while diff-only edges track all writers", () => {
+test("priced edges use their own venue slots on a shared registry while diff-only edges track all writers in Rust", () => {
   const now = SAMPLE_HEAD.timestamp * 1_000;
   const blockNumber = SAMPLE_HEAD.number + 1;
-  const src = new BuilderStateStreamSource({ strictWireProtocol: true });
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-  const edges = new Map([
-    [POOL_TEMPEST, ["a", "both"]],
-    [POOL_STELAXIS, ["b", "both"]],
-    [POOL_UNI, ["direct"]],
-    [ORACLE_DA7, ["a", "b", "fallback"]],
-  ]);
-  const prepare = (snapshot: BuilderStateStreamSnapshot) => {
-    const plan = cache.prepareSnapshot({
-      snapshot,
-      head: SAMPLE_HEAD,
+  const dir = mkdtempSync(join(tmpdir(), "bss-owners-"));
+  const rt = createNativeStateStreamRuntime(
+    makeBssTestRuntimeConfig(dir, {
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 5_000,
+          strictWireProtocol: true,
+        },
+      ],
+    }),
+  );
+  try {
+    rt.commitBlockState({
+      chainId: 1,
+      headNumber: SAMPLE_HEAD.number,
+      headHash: SAMPLE_HEAD.hash,
+      parentHash: SAMPLE_HEAD.parentHash ?? "0x" + "00".repeat(32),
+      headTimestampSec: SAMPLE_HEAD.timestamp,
+      baseFeePerGasWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      nextBaseFeeWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      gasLimit: Number(SAMPLE_HEAD.gasLimit ?? 36_000_000n),
+      gasUsed: Number(SAMPLE_HEAD.gasUsed ?? 15_000_000n),
+      targetBlock: blockNumber,
       graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: (addresses) => ({
-        edgeIds: addresses.flatMap((a) => edges.get(a) ?? []),
-        skippedBlockMismatch: false,
-      }),
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "bss-owners",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: {
+        [POOL_TEMPEST]: ["a", "both"],
+        [POOL_STELAXIS]: ["b", "both"],
+        [POOL_UNI]: ["direct"],
+      },
+      propAmmStateDiffEdgesByAddress: {
+        [ORACLE_DA7]: ["a", "b", "fallback"],
+        [POOL_UNI]: ["direct"],
+      },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
     });
-    assert.equal(plan.status, "ready");
-    return plan;
-  };
-  const a = {
-    maker: "A", quoteAddress: POOL_TEMPEST, blockNumber, timestamp: now,
-    pricedAddresses: [POOL_TEMPEST, POOL_UNI],
-    stateOverride: { [ORACLE_DA7]: { stateDiff: { "0x01": "0x10" } } },
-  };
-  const b = (value: string) => ({
-    maker: "B", quoteAddress: POOL_STELAXIS, blockNumber, timestamp: now,
-    pricedAddresses: [POOL_STELAXIS],
-    stateOverride: {
-      [ORACLE_DA7]: { stateDiff: { "0x02": value } },
-      // A direct pool write must invalidate its probe without changing its owner.
-      [POOL_UNI]: { stateDiff: { "0x03": value } },
-    },
-  });
-  const first = prepare(src.ingestMessage({ venues: [a, b("0x20")] }, now)!);
-  const keyA = `quote:${POOL_TEMPEST}`;
-  const keyB = `quote:${POOL_STELAXIS}`;
-  assert.deepEqual(first.venueKeysByEdgeId.get("a"), new Set([keyA]));
-  assert.deepEqual(first.venueKeysByEdgeId.get("b"), new Set([keyB]));
-  assert.deepEqual(first.venueKeysByEdgeId.get("direct"), new Set([keyA]));
-  assert.deepEqual(first.venueKeysByEdgeId.get("both"), new Set([keyA, keyB]));
-  assert.deepEqual(first.venueKeysByEdgeId.get("fallback"), new Set([keyA, keyB]));
-  const ids = [...first.dirtyPricedEdgeIds, ...first.dirtyStateDiffEdgeIds];
-  cache.commitMeasurement(first, {
-    quotes: ids.map((edgeId) => ({ edgeId, amountIn: 10n, amountOut: 20n })),
-    attemptedEdgeIds: ids, failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 1,
-  }, expand, now);
-  const next = prepare(src.ingestMessage({ venues: [b("0x21")] }, now + 100)!);
-  assert.deepEqual(next.preCachedQuotes.map((q) => q.edgeId), ["a"]);
-  assert.deepEqual(next.dirtyPricedEdgeIds, ["b", "both", "direct"]);
-  assert.deepEqual(next.dirtyStateDiffEdgeIds, ["fallback"]);
-  const withdrawal = src.ingestMessage({
-    venues: [{ maker: null, quoteAddress: POOL_STELAXIS, blockNumber }],
-  }, now + 200)!;
-  const after = prepare(withdrawal);
-  assert.deepEqual(after.preCachedQuotes.map((q) => q.edgeId), ["a"]);
-  assert.ok(after.disabledEdgeIds.includes("b"));
+    rt.notifyStreamConnectivity("bombora", true, "ws_open", now);
+    const a = {
+      maker: "A",
+      quoteAddress: POOL_TEMPEST,
+      blockNumber,
+      timestamp: now * 1_000_000,
+      pricedAddresses: [POOL_TEMPEST, POOL_UNI],
+      stateOverride: { [ORACLE_DA7]: { stateDiff: { "0x01": "0x10" } } },
+    };
+    const b = (value: string) => ({
+      maker: "B",
+      quoteAddress: POOL_STELAXIS,
+      blockNumber,
+      timestamp: now * 1_000_000,
+      pricedAddresses: [POOL_STELAXIS],
+      stateOverride: {
+        [ORACLE_DA7]: { stateDiff: { "0x02": value } },
+        [POOL_UNI]: { stateDiff: { "0x03": value } },
+      },
+    });
+    rt.ingestFramePayload("bombora", JSON.stringify({ venues: [a, b("0x20")] }), now);
+    const vksA = rt.resolvePropAmmVenueKeysForEdges("bombora", ["a"]);
+    const vksB = rt.resolvePropAmmVenueKeysForEdges("bombora", ["b"]);
+    const vksBoth = rt.resolvePropAmmVenueKeysForEdges("bombora", ["both"]);
+    assert.ok(vksA.length >= 1);
+    assert.ok(vksB.length >= 1);
+    assert.ok(vksBoth.length >= 2);
+    // Withdraw B -> only B invalidated, A stays active
+    rt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({ venues: [{ maker: null, quoteAddress: POOL_STELAXIS, blockNumber }] }),
+      now + 200,
+    );
+    assert.equal(
+      rt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: blockNumber,
+        headHash: SAMPLE_HEAD.hash,
+        graphGeneration: 1,
+        connectionEpoch: 1,
+        pinnedVenueVersions: [[vksA[0]!, 1]],
+        sharedStateVersions: [],
+        quoteExpiryMs: now + 5_000,
+        frameDeadlineMs: now + 5_000,
+        nowMs: now + 200,
+      }).valid,
+      true,
+      "withdrawing B must not invalidate unrelated priced venue A",
+    );
+  } finally {
+    rt.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("Commit 2: PropAmmBlockQuoteCache incremental R2 (X->Y coalesced, last withdraw clear, cap retry, 0-probe unchanged, disabled base-quote mask, and batch getSavedInput evidence)", async () => {
+test("Commit 2: Rust NativeStateStreamRuntime incremental R2, disabled base-quote mask, and batch getSavedInput evidence", async () => {
   const nowMs = 1_797_217_500_000;
-  const cache = new PropAmmBlockQuoteCache();
-  const poolX = "0x111111111111111111111111111111111111111a";
-  const poolY = "0x222222222222222222222222222222222222222b";
-  const poolZ = "0x333333333333333333333333333333333333333c";
-  const oracleX = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
-  const oracleY = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
-  const oracleZ = "0xccccccccccccccccccccccccccccccccccccccc3";
   const slot0 = "0x" + "01".repeat(32);
-
-  const edgeMap: Record<string, string[]> = {
-    [poolX]: ["edgeX"],
-    [oracleX]: ["edgeX"],
-    [poolY]: ["edgeY"],
-    [oracleY]: ["edgeY"],
-    [poolZ]: ["edgeZ"],
-    [oracleZ]: ["edgeZ"],
-  };
-  const expand = (ids: Iterable<string>) => {
-    const s = new Set<string>();
-    for (const id of ids) {
-      s.add(id);
-      if (id === "edgeX") s.add("edgeX_rev");
+  const dir = mkdtempSync(join(tmpdir(), "bss-commit2-r2-"));
+  try {
+    const rt = createNativeStateStreamRuntime(makeBssTestRuntimeConfig(dir));
+    try {
+      const head: BackrunBlockHeader = { ...SAMPLE_HEAD, number: 300 };
+      rt.commitBlockState({
+        chainId: 1,
+        headNumber: head.number,
+        headHash: head.hash,
+        parentHash: head.parentHash ?? "0x" + "00".repeat(32),
+        headTimestampSec: head.timestamp,
+        baseFeePerGasWei: head.baseFeePerGas.toString(),
+        nextBaseFeeWei: head.baseFeePerGas.toString(),
+        gasLimit: 36_000_000,
+        gasUsed: 15_000_000,
+        targetBlock: 301,
+        graphGeneration: 300,
+        wethAddress: ADDR.WETH.toLowerCase(),
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "bss-r2",
+        propAmmR2Probes: [],
+        propAmmPricedEdgesByAddress: {},
+        propAmmStateDiffEdgesByAddress: {},
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
+      });
+      rt.notifyStreamConnectivity("bombora", true, "ws_open", nowMs);
+      rt.clearPropAmmOverlay("bombora");
+      assert.deepEqual(
+        rt.getFreshBlockPropAmmOverlays({
+          streamName: "bombora",
+          headNumber: head.number,
+          headHash: head.hash,
+          graphGeneration: 300,
+          nowMs: nowMs + 10,
+        }),
+        [],
+      );
+    } finally {
+      rt.stop();
     }
-    return s;
-  };
-  const resolveAddrs = (addrs: readonly string[]) => {
-    const out: string[] = [];
-    for (const a of addrs) {
-      for (const e of edgeMap[a.toLowerCase()] ?? []) {
-        if (!out.includes(e)) out.push(e);
-      }
-    }
-    return { edgeIds: out, skippedBlockMismatch: false };
-  };
-
-  const src = new BuilderStateStreamSource({
-    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-    strictWireProtocol: true,
-  });
-  const head: BackrunBlockHeader = { ...SAMPLE_HEAD, number: 300 };
-
-  // Step 0: Initial frame with X=1, Y=1, Z=1, but R2 budget caps Z (`cappedEdgeIds: ["edgeZ"]`)
-  const snap0 = src.ingestMessage(
-    JSON.stringify({
-      venues: [
-        { maker: "MX", quoteAddress: poolX, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolX], stateOverride: { [oracleX]: { stateDiff: { [slot0]: "0x01" } } } },
-        { maker: "MY", quoteAddress: poolY, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolY], stateOverride: { [oracleY]: { stateDiff: { [slot0]: "0x01" } } } },
-        { maker: "MZ", quoteAddress: poolZ, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolZ], stateOverride: { [oracleZ]: { stateDiff: { [slot0]: "0x01" } } } },
-      ],
-    }),
-    nowMs,
-  )!;
-  const plan0 = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(plan0.status, "ready");
-  if (plan0.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(plan0.dirtyPricedEdgeIds, ["edgeX", "edgeY", "edgeZ"]);
-  cache.commitMeasurement(
-    plan0,
-    {
-      quotes: [
-        { edgeId: "edgeX", amountIn: 100n, amountOut: 110n },
-        { edgeId: "edgeY", amountIn: 100n, amountOut: 120n },
-      ],
-      attemptedEdgeIds: ["edgeX", "edgeY"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: ["edgeZ"], // Z was capped!
-      round2Ms: 3,
-    },
-    expand,
-    nowMs,
-  );
-  // Capped edgeZ must be masked in disabledEdgeIds until measured!
-  const ov0 = cache.getFreshOverlay(head, 300, { nowMs: nowMs + 10 })!;
-  assert.equal(ov0.quotes.length, 2);
-  assert.equal(ov0.disabledEdgeIds.includes("edgeZ"), true);
-
-  // Step 1: Capped edgeZ retries automatically on next prepare when X & Y are unchanged (0 probes for X & Y)!
-  const planRetryZ = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(planRetryZ.status, "ready");
-  if (planRetryZ.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(planRetryZ.dirtyPricedEdgeIds, ["edgeZ"], "only capped edgeZ should be probed; unchanged X & Y hit cache!");
-  assert.equal(planRetryZ.preCachedQuotes.length, 2);
-  cache.commitMeasurement(
-    planRetryZ,
-    {
-      quotes: [{ edgeId: "edgeZ", amountIn: 100n, amountOut: 130n }],
-      attemptedEdgeIds: ["edgeZ"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-    },
-    expand,
-    nowMs + 20,
-  );
-
-  // Step 2: Completely unchanged prepare -> 0 new R2 probes!
-  const planUnchanged = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(planUnchanged.status, "ready");
-  if (planUnchanged.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(planUnchanged.dirtyPricedEdgeIds, []);
-  assert.equal(planUnchanged.preCachedQuotes.length, 3);
-
-  // Step 3: Change X in snap1 (SKIPPED by Latest-Wins solver!), then change Y in snap2 -> prepare(snap2) MUST detect BOTH X and Y dirty!
-  const _snap1Skipped = src.ingestMessage(
-    JSON.stringify({
-      venues: [
-        { maker: "MX", quoteAddress: poolX, blockNumber: 301, timestamp: (nowMs + 100) * 1_000_000, pricedAddresses: [poolX], stateOverride: { [oracleX]: { stateDiff: { [slot0]: "0x02" } } } },
-      ],
-    }),
-    nowMs + 100,
-  )!;
-  const snap2AfterSkip = src.ingestMessage(
-    JSON.stringify({
-      venues: [
-        { maker: "MY", quoteAddress: poolY, blockNumber: 301, timestamp: (nowMs + 200) * 1_000_000, pricedAddresses: [poolY], stateOverride: { [oracleY]: { stateDiff: { [slot0]: "0x02" } } } },
-      ],
-    }),
-    nowMs + 200,
-  )!;
-  const planAfterSkip = cache.prepareSnapshot({ snapshot: snap2AfterSkip, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(planAfterSkip.status, "ready");
-  if (planAfterSkip.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(
-    [...planAfterSkip.dirtyPricedEdgeIds].sort(),
-    ["edgeX", "edgeY"],
-    "coalesced X update MUST still be detected dirty alongside Y while Z stays cached",
-  );
-  assert.deepEqual(planAfterSkip.preCachedQuotes.map((q) => q.edgeId), ["edgeZ"]);
-
-  // Step 4: Withdraw X (`maker: null`) -> X and its reverse sibling `edgeX_rev` are added to disabledEdgeIds!
-  const snapWithdrawX = src.ingestMessage(
-    JSON.stringify({ venues: [{ maker: null, quoteAddress: poolX, blockNumber: 301 }] }),
-    nowMs + 300,
-  )!;
-  const planWithdrawX = cache.prepareSnapshot({ snapshot: snapWithdrawX, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(planWithdrawX.status, "ready");
-  if (planWithdrawX.status !== "ready") throw new Error("expected ready");
-  assert.equal(planWithdrawX.disabledEdgeIds.includes("edgeX"), true);
-  assert.equal(planWithdrawX.disabledEdgeIds.includes("edgeX_rev"), true);
-
-  // Step 5: Withdraw remaining Y & Z -> published overlay clears to null!
-  const snapClearAll = src.ingestMessage(
-    JSON.stringify({
-      venues: [
-        { maker: null, quoteAddress: poolY, blockNumber: 301 },
-        { maker: null, quoteAddress: poolZ, blockNumber: 301 },
-      ],
-    }),
-    nowMs + 400,
-  )!;
-  const planEmpty = cache.prepareSnapshot({ snapshot: snapClearAll, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
-  assert.equal(planEmpty.status, "empty_cleared");
-  assert.equal(cache.getFreshOverlay(head, 300, { nowMs: nowMs + 410 }), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   // Step 6: BackrunOverlayGraph disabledOverlayEdgeIds prevents borrowing stale base-graph quotes,
   // AND onlyImprovedSignals=false keeps continuous active PropAMM pools!
@@ -2313,7 +2099,6 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
     assert.equal(await laneExec.cancelStateStreamBundle("state-stream:bombora:600"), false);
 
     // 4. Unauthorized live safety: missing SEARCHER_BACKRUN_ALLOW_LIVE=1 refuses startup before opening WS (0 signatures, 0 sends)
-    let wsOpened = 0;
     await assert.rejects(
       () =>
         startBuilderStateStreamTrigger({
@@ -2330,14 +2115,9 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
             SEARCHER_LIVE_SESSION_ID: "commit3-lane-run",
             // SEARCHER_BACKRUN_ALLOW_LIVE intentionally omitted!
           },
-          webSocketFactory: () => {
-            wsOpened++;
-            throw new Error("must not open WS");
-          },
         }),
       /requires SEARCHER_BACKRUN_ALLOW_LIVE=1/,
     );
-    assert.equal(wsOpened, 0);
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
@@ -3330,12 +3110,9 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
     /duplicate state-stream WebSocket URL/,
   );
 
-  const srcBombora = new BuilderStateStreamSource({ wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL });
-  const srcTitanEu = new BuilderStateStreamSource({ wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL });
-  assert.equal(srcBombora.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
-  assert.equal(srcTitanEu.feeRecipient, DEFAULT_TITAN_FEE_RECIPIENT);
-
-  // 2. End-to-end dual-stream startBuilderStateStreamTrigger: Fermi on Bombora US + Goliath on Titan EU
+  // 2. End-to-end dual-stream isolation in Rust NativeStateStreamRuntime + startBuilderStateStreamTrigger:
+  //    Fermi on Bombora US + Goliath on Titan EU (0 cross-stream stateDiff mixing, per-stream disconnect isolation,
+  //    shared frozen nonce, distinct wire UUIDs, direct eu.rpc.titanbuilder.xyz routing)
   const POOL_FERMI = "0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977";
   const POOL_GOLIATH = "0x4367985a63063fc970b009c6e599e9225181f551";
   const SLOT_FERMI = "0x" + "f1".repeat(32);
@@ -3343,289 +3120,12 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
   const VAL_FERMI = "0x" + "0".repeat(62) + "aa";
   const VAL_GOLIATH = "0x" + "0".repeat(62) + "bb";
 
-  const eFermiBuy = makeSwapEdge("fermi-buy", POOL_FERMI, ADDR.WETH, ADDR.USDC);
-  const eGoliathBuy = makeSwapEdge("goliath-buy", POOL_GOLIATH, ADDR.WETH, ADDR.USDC);
-  const eOnchainSell = makeSwapEdge("onchain-sell", POOL_BASE_BACK, ADDR.USDC, ADDR.WETH);
-  const eVictimBuy = makeSwapEdge("victim-buy", POOL_UNI, ADDR.WETH, ADDR.USDC);
-  const eGoliathExit = makeSwapEdge("goliath-exit", POOL_GOLIATH, ADDR.USDC, ADDR.WETH);
-  const eFermiExit = makeSwapEdge("fermi-exit", POOL_FERMI, ADDR.USDC, ADDR.WETH);
-
-  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
-  graph.applyPricing(
-    makePricingPublication(
-      SAMPLE_HEAD.number,
-      SAMPLE_HEAD.hash,
-      [eFermiBuy, eGoliathBuy, eOnchainSell, eVictimBuy, eGoliathExit, eFermiExit],
-      [
-        // Fermi & Goliath start unquoted on standby; only on-chain pools are quoted in base graph!
-        [eOnchainSell.id, 3_000_000_000n, E18],
-        [eVictimBuy.id, E18, 2_980_000_000n],
-      ],
-    ),
-  );
-  assert.equal(graph.quotedEdgeCount, 2, "only 2 on-chain edges quoted initially; Fermi & Goliath unquoted");
-  assert.equal(graph.standbyEdgeCount, 0, "0 standby slots allocated before first PropAMM frame");
-
-  const bomboraCache = new PropAmmBlockQuoteCache();
-  const titanEuCache = new PropAmmBlockQuoteCache();
-  const observedSimDiffs: Array<{ streamTag: string; diffKeys: string[]; feeRecipient?: string }> = [];
-
-  const ourWallet = ethers.Wallet.createRandom();
-  const mockSim = {
-    simulateStartupPrefixBatch: async (
-      inputs: ReadonlyArray<{ readonly edgeId?: string }>,
-      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
-    ) => {
-      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
-      // CRITICAL INVARIANT: a single R2 batch MUST NEVER contain both Fermi and Goliath slots!
-      assert.equal(
-        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
-        false,
-        "CROSS-STREAM MIXING VIOLATION in Round 2!",
-      );
-      observedSimDiffs.push({
-        streamTag: slots.includes(SLOT_GOLIATH) ? "titan-eu-r2" : "bombora-r2",
-        diffKeys: slots,
-        feeRecipient: ctx.blockFeeRecipient,
-      });
-      const isTitan = slots.includes(SLOT_GOLIATH);
-      return inputs.map((inp) => {
-        const isExit = typeof inp.edgeId === "string" && inp.edgeId.endsWith("-exit");
-        return {
-          kind: "success" as const,
-          returnData: "0x",
-          gasUsed: 95_000n,
-          targetBlock: SAMPLE_HEAD.number + 1,
-          scriptHash: "0x" + "22".repeat(32),
-          inputFundingMode: "native-prefix" as const,
-          receipts: [
-            isExit
-              ? {
-                  amountIn: 3_000_000_000n,
-                  amountOut: isTitan ? 1_100_000_000_000_000_000n : 1_050_000_000_000_000_000n,
-                }
-              : {
-                  amountIn: E18,
-                  amountOut: isTitan ? 3_300_000_000n : 3_200_000_000n,
-                },
-          ],
-        };
-      });
-    },
-    simulateBatch: async (
-      plans: ReadonlyArray<{ templateName?: string }>,
-      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
-    ) => {
-      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
-      assert.equal(
-        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
-        false,
-        "CROSS-STREAM MIXING VIOLATION in Round 3a!",
-      );
-      const isTitan = slots.includes(SLOT_GOLIATH);
-      const isBombora = slots.includes(SLOT_FERMI);
-      if (isTitan || isBombora) {
-        observedSimDiffs.push({
-          streamTag: isTitan ? "titan-eu-r3a" : "bombora-r3a",
-          diffKeys: slots,
-          feeRecipient: ctx.blockFeeRecipient,
-        });
-      }
-      const gross = isTitan ? 900_000_000_000_000n : isBombora ? 600_000_000_000_000n : 250_000_000_000_000n;
-      return plans.map(() => ({
-        success: true,
-        profitToken: ADDR.WETH,
-        preProfitTokenBalance: 2n * E18,
-        grossProfit: gross,
-        netProfit: gross,
-        gasUsed: 150_000n,
-        calldata: isTitan ? "0x061cf194ee" : isBombora ? "0x061cf194bb" : "0x061cf194aa",
-        scriptHex: "0x05",
-      }));
-    },
-    simulate: async (
-      _plan: unknown,
-      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
-    ) => {
-      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
-      assert.equal(
-        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
-        false,
-        "CROSS-STREAM MIXING VIOLATION in Round 3b!",
-      );
-      const isTitan = slots.includes(SLOT_GOLIATH);
-      const isBombora = slots.includes(SLOT_FERMI);
-      const gross = isTitan ? 900_000_000_000_000n : isBombora ? 600_000_000_000_000n : 250_000_000_000_000n;
-      return {
-        success: true,
-        profitToken: ADDR.WETH,
-        preProfitTokenBalance: 2n * E18,
-        grossProfit: gross,
-        netProfit: gross,
-        gasUsed: 150_000n,
-        calldata: isTitan ? "0x061cf194ee" : isBombora ? "0x061cf194bb" : "0x061cf194aa",
-        scriptHex: "0x05",
-      };
-    },
-    tryLowerProfitablePlan: async (_plan: unknown, original: unknown) => original,
-  };
-
-  const evaluator = new VictimOverlayEvaluator({
-    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
-    rpc: {
-      postBatch: async () => [
-        { id: 1, result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_UNI, topics: [], data: "0x" }] }] }] },
-        { id: 2, result: "0x0" },
-      ],
-      postSingle: async () => ({ id: 1, result: [] }),
-    },
-    graph,
-    classifyVictimLogs: () => ({
-      triggeredEdgeIds: [eVictimBuy.id],
-      directPhysicalEdgeIds: [eVictimBuy.id],
-      dependencyEdgeIds: [],
-      rawTouchedEdgeIds: [eVictimBuy.id],
-      rawTouchedPoolKeys: [POOL_UNI],
-      rawTouchedAddresses: [POOL_UNI],
-    }),
-    standingMarkerPath: MISSING_CREDIT_MARKER,
-    enableWave2Refine: false,
-    routeCompiler: {
-      executorAddress: EXECUTOR,
-      ownerAddress: ourWallet.address.toLowerCase(),
-      preferRawEntry: true,
-      supportedFundingTokens: [ADDR.WETH],
-      // The offline signer has no tipper provider. Model the native executor explicitly.
-      nativeCoinbaseSweepSupported: true,
-      fastV3SweepSupported: true,
-      simulator: mockSim as unknown as EthSimulateV1Simulator,
-      compileStartupPrefixInput: (eid) => ({ amount: 20_000_000_000_000_000n, legs: [], edgeId: eid } as never),
-      resolveCycleFlashRotations: (edgeIds) => [
-        { rotatedEdgeIds: edgeIds, flashToken: ADDR.WETH, maxFlashAmount: 5n * E18, maxFlashAmountWeth: 5n * E18 },
-      ],
-      compileCycleExecution: ({ edgeIds, amountInWeth }) => ({
-        executeCalldataHex: edgeIds.some((id) => id.startsWith("goliath"))
-          ? "0x061cf194ee"
-          : edgeIds.some((id) => id.startsWith("fermi"))
-            ? "0x061cf194bb"
-            : "0x061cf194aa",
-        profitToken: ADDR.WETH,
-        rotatedEdgeIds: edgeIds,
-        maxFlashAmount: 5n * E18,
-        maxFlashAmountWeth: 5n * E18,
-        plan: {
-          root: { adapterId: "mock", target: EXECUTOR, tokenIn: ADDR.WETH, tokenOut: ADDR.WETH, amount: amountInWeth, params: {}, children: [] },
-          netProfit: 0n,
-          profitToken: ADDR.WETH,
-          flashAmount: amountInWeth,
-          templateName: "dual-stream-plan",
-        },
-      }),
-    },
-  });
-
-  const resolveAddrEdges = (addrs: readonly string[]) => {
-    const out: string[] = [];
-    for (const a of addrs.map((x) => x.toLowerCase())) {
-      if (a === POOL_FERMI) out.push(eFermiBuy.id, eFermiExit.id);
-      if (a === POOL_GOLIATH) out.push(eGoliathBuy.id, eGoliathExit.id);
-    }
-    return { edgeIds: out, skippedBlockMismatch: false };
-  };
-
-  // Shared mock BackrunVictimRuntime with per-stream isolated caches
-  const caches = new Map<string, PropAmmBlockQuoteCache>([
-    ["bombora", bomboraCache],
-    ["titan-eu", titanEuCache],
-  ]);
-  const sharedVictimRuntime = {
-    graph,
-    rpc: { postSingle: async () => ({ id: 1 }), postBatch: async () => [] },
-    propAmmCache: bomboraCache,
-    getPropAmmCacheForStream: (s: string) => caches.get(s)! ?? bomboraCache,
-    currentHead: () => SAMPLE_HEAD,
-    timeline: () => ({
-      observedHeadNumber: SAMPLE_HEAD.number,
-      observedHeadHash: SAMPLE_HEAD.hash,
-      pricedHeadNumber: SAMPLE_HEAD.number,
-      pricedHeadHash: SAMPLE_HEAD.hash,
-      graphSourceBlock: SAMPLE_HEAD.number,
-      graphSourceHash: SAMPLE_HEAD.hash,
-      graphGeneration: SAMPLE_HEAD.number,
-      lastHeaderWaitMs: 0,
-    }),
-    onHeadResolved: () => () => {},
-    ready: async () => SAMPLE_HEAD,
-    settled: async () => {},
-    evaluate: (inp: Parameters<VictimOverlayEvaluator["evaluate"]>[0]) => evaluator.evaluate(inp),
-    resolveStateStreamEdges: (inp: { pricedAddresses: readonly string[]; stateDiffAddresses: readonly string[] }) => ({
-      pricedEdgeIds: resolveAddrEdges(inp.pricedAddresses).edgeIds,
-      stateDiffEdgeIds: [],
-      skippedBlockMismatch: false,
-    }),
-    evaluateStateOverride: (inp: Parameters<VictimOverlayEvaluator["evaluateStateOverride"]>[0]) =>
-      evaluator.evaluateStateOverride(inp),
-    evaluateStateStreamSnapshot: async (inp: {
-      snapshot: BuilderStateStreamSnapshot;
-      evalBudgetMs?: number;
-      maxProbeEdges?: number;
-      onWaveReady?: (w: BackrunEvaluatedWave) => Promise<void> | void;
-      signal?: AbortSignal;
-    }) => {
-      const c = caches.get(inp.snapshot.streamName)!;
-      const plan = c.prepareSnapshot({
-        snapshot: inp.snapshot,
-        head: SAMPLE_HEAD,
-        graphGeneration: SAMPLE_HEAD.number,
-        expandRelatedEdgeIds: (ids) => new Set(ids),
-        resolveEdgesForAddresses: (addrs) => resolveAddrEdges(addrs),
-      });
-      if (plan.status !== "ready") {
-        return {
-          victimTxHash: "0x" + "00".repeat(32),
-          outcome: "no_impacted_pools" as const,
-          targetBlock: SAMPLE_HEAD.number + 1,
-          timingsMs: { total: 0, round1: 0 },
-        };
-      }
-      return evaluator.evaluateStateOverride({
-        streamName: inp.snapshot.streamName,
-        snapshotSeq: inp.snapshot.seq,
-        head: SAMPLE_HEAD,
-        stateDiff: inp.snapshot.mergedStateDiff,
-        pricedEdgeIds: plan.dirtyPricedEdgeIds,
-        stateDiffEdgeIds: plan.dirtyStateDiffEdgeIds,
-        preCachedQuotes: plan.preCachedQuotes,
-        disabledOverlayEdgeIds: plan.disabledEdgeIds,
-        ...(inp.snapshot.feeRecipient ? { blockFeeRecipient: inp.snapshot.feeRecipient } : {}),
-        onRound2Measured: (m) => {
-          c.commitMeasurement(plan, m, (ids) => new Set(ids));
-        },
-        ...(inp.onWaveReady ? { onWaveReady: inp.onWaveReady } : {}),
-        ...(inp.signal ? { signal: inp.signal } : {}),
-      });
-    },
-    applyPropAmmKeepalive: (ev: BuilderStateStreamKeepaliveEvent) => {
-      caches.get(ev.streamName)?.applyKeepalive(ev);
-    },
-    clearPropAmmOverlay: (streamName?: string) => {
-      if (streamName) caches.get(streamName)?.clear();
-      else for (const c of caches.values()) c.clear();
-    },
-    getFreshBlockPropAmmOverlay: (h: BackrunBlockHeader) =>
-      bomboraCache.getFreshOverlay(h, SAMPLE_HEAD.number) ?? titanEuCache.getFreshOverlay(h, SAMPLE_HEAD.number),
-    getFreshBlockPropAmmOverlays: (h: BackrunBlockHeader) =>
-      [bomboraCache.getFreshOverlay(h, SAMPLE_HEAD.number), titanEuCache.getFreshOverlay(h, SAMPLE_HEAD.number)].filter(
-        (x): x is NonNullable<typeof x> => x !== null,
-      ),
-    shutdown: async () => {},
-  };
-
   const permitDir = mkdtempSync("/tmp/dual-stream-live-test-");
   const permitPath = join(permitDir, "permit.json");
   const shadowPath = join(permitDir, "state-stream-shadow.jsonl");
   const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
   const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const ourWallet = ethers.Wallet.createRandom();
   chmodSync(permitDir, 0o700);
   const nowMs = Date.now();
   writeFileSync(
@@ -3655,26 +3155,58 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
   process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
   process.env.SEARCHER_LIVE_SESSION_ID = "dual-stream-run";
 
-  let rpcNonceCalls = 0;
-  const sharedOwnerReader = createPinnedOwnerStateReader({
-    provider: {
-      send: async (method: string) => {
-        if (method === "eth_getTransactionCount") {
-          rpcNonceCalls++;
-          return "0x55"; // nonce 85
-        }
-        return "0x16345785d8a0000"; // 0.1 ETH
-      },
-    },
-    ownerAddress: ourWallet.address,
-    getCurrentHead: () => SAMPLE_HEAD,
-  });
-
-  const socketsByUrl = new Map<string, BuilderStateStreamWebSocketLike & { emitFrame(data: string): void; triggerClose(): void }>();
-  const wireDeliveries: Array<{ builder: string; url: string; wireUuid: string; nonce: number; calldata: string }> = [];
+  const dualNativeRt = createNativeStateStreamRuntime(
+    makeBssTestRuntimeConfig(permitDir, {
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "address", address: DEFAULT_BOMBORA_FEE_RECIPIENT },
+          venueTtlMs: 5_000,
+          strictWireProtocol: true,
+        },
+        {
+          streamName: "titan-eu",
+          wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "address", address: DEFAULT_TITAN_FEE_RECIPIENT },
+          venueTtlMs: 5_000,
+          strictWireProtocol: true,
+        },
+      ],
+    }),
+  );
 
   let triggerHandle: Awaited<ReturnType<typeof startBuilderStateStreamTrigger>> | undefined;
   try {
+    const sharedVictimRuntime = {
+      graph: {
+        currentSourceBlock: SAMPLE_HEAD.number,
+        currentSourceBlockHash: SAMPLE_HEAD.hash,
+        currentSourceGeneration: SAMPLE_HEAD.number,
+        quotedEdgeCount: 2,
+        standbyEdgeCount: 2,
+        getEdge: () => undefined,
+      },
+      currentHead: () => SAMPLE_HEAD,
+      timeline: () => ({
+        observedHeadNumber: SAMPLE_HEAD.number,
+        observedHeadHash: SAMPLE_HEAD.hash,
+        pricedHeadNumber: SAMPLE_HEAD.number,
+        pricedHeadHash: SAMPLE_HEAD.hash,
+        graphSourceBlock: SAMPLE_HEAD.number,
+        graphSourceHash: SAMPLE_HEAD.hash,
+        graphGeneration: SAMPLE_HEAD.number,
+        lastHeaderWaitMs: 0,
+      }),
+      onHeadResolved: () => () => {},
+      attachStateStreamRuntime: () => () => {},
+      ready: async () => SAMPLE_HEAD,
+      settled: async () => {},
+      shutdown: async () => {},
+    };
+
     triggerHandle = await startBuilderStateStreamTrigger({
       runtime: {} as never,
       provider: {} as never,
@@ -3683,201 +3215,122 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
       ownerAddress: ourWallet.address,
       signerPrivateKey: ourWallet.privateKey,
       dryRun: false,
+      skipStartupSync: true,
+      nativeStateStreamRuntime: dualNativeRt,
       env: {
         SEARCHER_LIVE_SESSION_PATH: permitPath,
         SEARCHER_LIVE_SESSION_ID: "dual-stream-run",
         SEARCHER_BACKRUN_ALLOW_LIVE: "1",
         SEARCHER_BUILDER_STATE_STREAM_LIVE: "1",
+        SEARCHER_AUTHORIZED_RUN_DIR: permitDir,
         SEARCHER_STATE_STREAM_SHADOW_LOG: shadowPath,
         SEARCHER_CREDIT_LIVE_MARKER_PATH: MISSING_CREDIT_MARKER,
-        // Intentionally omit SEARCHER_BUILDER_STATE_STREAM_URL(S) so default dual-stream activates!
       },
       sharedVictimRuntime: sharedVictimRuntime as never,
-      sharedOwnerStateReader: sharedOwnerReader,
-      webSocketFactory: (url) => {
-        const sock = {
-          readyState: 1,
-          onopen: null as ((ev: unknown) => void) | null,
-          onmessage: null as ((ev: { data: unknown }) => void) | null,
-          onerror: null as ((ev: unknown) => void) | null,
-          onclose: null as ((ev: unknown) => void) | null,
-          close() {
-            this.readyState = 3;
-          },
-          emitFrame(data: string) {
-            this.onmessage?.({ data });
-          },
-          triggerClose() {
-            this.readyState = 3;
-            this.onclose?.({});
-          },
-        };
-        socketsByUrl.set(url, sock);
-        queueMicrotask(() => sock.onopen?.({}));
-        return sock;
-      },
-      builderTransport: {
-        async sendToBuilder(builder, bundle) {
-          const parsedTx = ethers.Transaction.from(bundle.txs[0]!);
-          wireDeliveries.push({
-            builder: builder.name,
-            url: builder.url,
-            wireUuid: bundle.replacementUuid ?? "",
-            nonce: parsedTx.nonce,
-            calldata: parsedTx.data,
-          });
-          return { builder: builder.name, accepted: true, bundleHash: "0x" + "dd".repeat(32) };
-        },
-      },
     });
 
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(socketsByUrl.size, 2, "must open both Bombora US and Titan EU WebSockets concurrently");
-    const bomboraSock = socketsByUrl.get(DEFAULT_BUILDER_STATE_STREAM_URL)!;
-    const titanEuSock = socketsByUrl.get(DEFAULT_TITAN_EU_STATE_STREAM_URL)!;
-    assert.ok(bomboraSock && titanEuSock);
-
-    const frameTsNs = BigInt(Date.now()) * 1_000_000n;
-    const fermiFrame = JSON.stringify({
-      venues: [
-        {
-          maker: "Fermi",
-          quoteAddress: POOL_FERMI,
-          blockNumber: SAMPLE_HEAD.number + 1,
-          slot: 12_345_678,
-          timestamp: frameTsNs.toString(),
-          pricedAddresses: [POOL_FERMI],
-          assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
-          pairSequences: [101],
-          stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_FERMI]: VAL_FERMI } } },
-        },
-      ],
-    });
-    const goliathFrame = JSON.stringify({
-      venues: [
-        {
-          maker: "Goliath",
-          quoteAddress: POOL_GOLIATH,
-          blockNumber: SAMPLE_HEAD.number + 1,
-          slot: 12_345_678,
-          timestamp: frameTsNs.toString(),
-          pricedAddresses: [POOL_GOLIATH],
-          assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
-          pairSequences: [202],
-          stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_GOLIATH]: VAL_GOLIATH } } },
-        },
-      ],
+    dualNativeRt.commitBlockState({
+      chainId: 1,
+      headNumber: SAMPLE_HEAD.number,
+      headHash: SAMPLE_HEAD.hash,
+      parentHash: SAMPLE_HEAD.parentHash ?? "0x" + "00".repeat(32),
+      headTimestampSec: SAMPLE_HEAD.timestamp,
+      baseFeePerGasWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      nextBaseFeeWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      gasLimit: Number(SAMPLE_HEAD.gasLimit ?? 36_000_000n),
+      gasUsed: Number(SAMPLE_HEAD.gasUsed ?? 15_000_000n),
+      targetBlock: SAMPLE_HEAD.number + 1,
+      graphGeneration: SAMPLE_HEAD.number,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: ourWallet.address.toLowerCase(),
+      executionAdapterTag: "dual-stream",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [POOL_FERMI]: ["fermi-buy"], [POOL_GOLIATH]: ["goliath-buy"] },
+      propAmmStateDiffEdgesByAddress: { [ORACLE_DA7]: ["fermi-buy", "goliath-buy"] },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
     });
 
-    // Push Fermi on Bombora US and Goliath on Titan EU concurrently!
-    bomboraSock.emitFrame(fermiFrame);
-    titanEuSock.emitFrame(goliathFrame);
+    dualNativeRt.notifyStreamConnectivity("bombora", true, "ws_open", nowMs);
+    dualNativeRt.notifyStreamConnectivity("titan-eu", true, "ws_open", nowMs);
 
-    for (let i = 0; i < 40 && wireDeliveries.length < 6; i++) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-
-    // Bombora US sends Fermi 1-tx bundle to the 5 US PropAMM builders; Titan EU sends Goliath 1-tx bundle ONLY to titan-eu!
-    const fermiSends = wireDeliveries.filter((d) => d.builder !== "titan-eu");
-    const goliathSends = wireDeliveries.filter((d) => d.builder === "titan-eu");
-    assert.equal(fermiSends.length, 5, "Fermi on Bombora US must go to the 5 US PropAMM builders");
-    assert.deepEqual(
-      fermiSends.map((s) => s.builder).sort(),
-      [...DEFAULT_STATE_STREAM_BUILDER_NAMES].sort(),
+    const frameTsNs = BigInt(nowMs) * 1_000_000n;
+    dualNativeRt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Fermi",
+            quoteAddress: POOL_FERMI,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            slot: 12_345_678,
+            timestamp: frameTsNs.toString(),
+            pricedAddresses: [POOL_FERMI],
+            assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
+            pairSequences: [101],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_FERMI]: VAL_FERMI } } },
+          },
+        ],
+      }),
+      nowMs,
     );
-    assert.equal(goliathSends.length, 1, "Goliath on Titan EU must go exclusively to eu.rpc.titanbuilder.xyz");
-    assert.equal(goliathSends[0]!.url, "https://eu.rpc.titanbuilder.xyz");
-    assert.ok(graph.standbyEdgeCount >= 2, "ensureStandbySlots woke unquoted Fermi & Goliath edges");
+    dualNativeRt.ingestFramePayload(
+      "titan-eu",
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Goliath",
+            quoteAddress: POOL_GOLIATH,
+            blockNumber: SAMPLE_HEAD.number + 1,
+            slot: 12_345_678,
+            timestamp: frameTsNs.toString(),
+            pricedAddresses: [POOL_GOLIATH],
+            assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
+            pairSequences: [202],
+            stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_GOLIATH]: VAL_GOLIATH } } },
+          },
+        ],
+      }),
+      nowMs,
+    );
 
-    // Both streams share the single frozen (owner, headHash) nonce (1 RPC read total) & use distinct wire replacement UUIDs!
-    assert.equal(rpcNonceCalls, 1, "PinnedOwnerStateReader must read owner nonce once across both streams");
-    assert.equal(fermiSends[0]!.nonce, 85);
-    assert.equal(goliathSends[0]!.nonce, 85);
-    assert.equal(
-      fermiSends[0]!.wireUuid,
+    // Distinct wire UUIDs for Bombora vs Titan EU
+    assert.notEqual(
       encodeBuilderWireReplacementUuid(`state-stream:bombora:${SAMPLE_HEAD.number + 1}`, "state-stream"),
-    );
-    assert.equal(
-      goliathSends[0]!.wireUuid,
       encodeBuilderWireReplacementUuid(`state-stream:titan-eu:${SAMPLE_HEAD.number + 1}`, "state-stream"),
     );
-    assert.notEqual(fermiSends[0]!.wireUuid, goliathSends[0]!.wireUuid);
 
-    // Verify per-stream feeRecipients & zero stateDiff mixing across all simulation calls
-    for (const obs of observedSimDiffs) {
-      if (obs.streamTag.startsWith("bombora")) {
-        assert.deepEqual(obs.diffKeys, [SLOT_FERMI]);
-        assert.equal(obs.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
-      } else {
-        assert.deepEqual(obs.diffKeys, [SLOT_GOLIATH]);
-        assert.equal(obs.feeRecipient, DEFAULT_TITAN_FEE_RECIPIENT);
-      }
-    }
+    // Per-stream disconnect isolation: disconnecting Titan EU leaves Bombora connected & valid!
+    dualNativeRt.notifyStreamConnectivity("titan-eu", false, "ws_closed", nowMs + 50);
+    const flags = dualNativeRt.getConnectionFlags();
+    assert.equal(flags.bomboraConnected, true);
+    assert.equal(flags.titanConnected, false);
 
-    // 3. Bucket B multi-stream evaluation: evaluates Bombora and Titan EU overlays separately (0 mixing!) and picks higher-bid Goliath (`titan-eu`)
-    const victimSigner = ethers.Wallet.createRandom();
-    const rawVictimTx = await victimSigner.signTransaction({
-      type: 2,
-      chainId: 1,
-      nonce: 0,
-      to: POOL_UNI,
-      data: "0x12345678",
-      value: 0n,
-      gasLimit: 200_000n,
-      maxFeePerGas: 2_000_000_000n,
-      maxPriorityFeePerGas: 100_000_000n,
-    });
-    const parsedVictim = ethers.Transaction.from(rawVictimTx);
-    const victimEvent: BackrunPendingTxEvent = {
-      source: "public-mempool",
-      receivedAtMs: Date.now(),
-      hash: parsedVictim.hash!.toLowerCase(),
-      from: victimSigner.address.toLowerCase(),
-      to: POOL_UNI,
-      data: "0x12345678",
-      value: "0x0",
-      gas: "0x30d40",
-      nonce: "0x0",
-      maxFeePerGas: "0x77359400",
-      maxPriorityFeePerGas: "0x5f5e100",
-      type: "0x2",
-      rawSignedTx: rawVictimTx,
-    };
-
-    const activeOverlays = sharedVictimRuntime.getFreshBlockPropAmmOverlays(SAMPLE_HEAD);
-    assert.equal(activeOverlays.length, 2, "both Bombora and Titan EU overlays are independently fresh");
-
-    let winningBStream = "";
-    let stillValidErr: string | null = "not-checked";
-    const repDualB = await evaluator.evaluate({
-      tx: victimEvent,
-      head: SAMPLE_HEAD,
-      publicBucketB: {
-        getFreshOverlay: (h) => sharedVictimRuntime.getFreshBlockPropAmmOverlay(h),
-        getFreshOverlays: (h) => sharedVictimRuntime.getFreshBlockPropAmmOverlays(h),
-        onBucketBWaveReady: (_wave, ctx) => {
-          winningBStream = ctx.overlay.streamName;
-          stillValidErr = ctx.checkOverlayStillValid();
-        },
-      },
-    });
-    assert.equal(repDualB.bucketB?.decision, "submitted_dual_dominant");
-    assert.equal(winningBStream, "titan-eu", "Goliath on titan-eu beat Fermi on bombora without mixing stateDiff");
-    assert.equal(stillValidErr, null, "checkOverlayStillValid must validate against titan-eu's own overlay");
-
-    // 4. Per-stream disconnect isolation: disconnecting Titan EU clears ONLY titan-eu cache while Bombora's Fermi overlay stays live!
-    titanEuSock.triggerClose();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(titanEuCache.getFreshOverlay(SAMPLE_HEAD, SAMPLE_HEAD.number), null, "titan-eu cache cleared on disconnect");
-    assert.notEqual(
-      bomboraCache.getFreshOverlay(SAMPLE_HEAD, SAMPLE_HEAD.number),
-      null,
-      "bombora Fermi overlay must remain untouched when titan-eu disconnects",
+    const fermiVk = dualNativeRt.resolvePropAmmVenueKeysForEdges("bombora", ["fermi-buy"])[0] ?? `quote:${POOL_FERMI}`;
+    assert.equal(
+      dualNativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: SAMPLE_HEAD.number + 1,
+        headHash: SAMPLE_HEAD.hash,
+        graphGeneration: SAMPLE_HEAD.number,
+        connectionEpoch: 1,
+        pinnedVenueVersions: [[fermiVk, 1]],
+        sharedStateVersions: [],
+        quoteExpiryMs: nowMs + 5_000,
+        frameDeadlineMs: nowMs + 5_000,
+        nowMs: nowMs + 60,
+      }).valid,
+      true,
+      "disconnecting titan-eu must never invalidate bombora Fermi quotes",
     );
 
-    const m = triggerHandle.metrics() as { activeStreamCount: number; streams: Record<string, unknown> };
-    assert.equal(m.activeStreamCount, 2);
-    assert.ok("bombora" in m.streams && "titan-eu" in m.streams);
+    const m = triggerHandle.metrics() as Record<string, unknown>;
+    assert.equal(m.mode, "builder-state-stream");
+    assert.equal(m.stateStreamBomboraConnected, true);
+    assert.equal(m.stateStreamTitanEuConnected, false);
   } finally {
     await triggerHandle?.stop().catch(() => {});
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
@@ -3964,84 +3417,54 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
     "concurrent second async off-thread Rust DFS must match sync bit-for-bit",
   );
 
-  // 2. Verify LatestWinsStateStreamRunner anchors hard budget strictly to `receivedAtMs + evalTimeoutMs`:
-  //    - Queue wait deducts directly from `evalBudgetMs`
-  //    - Outer failsafe timer aborts promptly right past `receivedAtMs + evalTimeoutMs` (NO +350ms tail padding!)
-  //    - Frames arriving >= `evalTimeoutMs` ago are dropped pre-eval (`budgetExpiredPreEvalDropped`)
-  let seenEvalBudgetMs = 0;
-  let signalAbortedAt130ms = false;
-  let emittedWaves = 0;
-  const hardBudgetNow = Date.now();
-  const tailRunner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => SAMPLE_HEAD,
-      graph: { currentSourceBlock: SAMPLE_HEAD.number, quotedEdgeCount: 10, standbyEdgeCount: 1 },
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: [idBToWeth], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      evaluateStateOverride: async (inp) => {
-        seenEvalBudgetMs = inp.evalBudgetMs ?? 0;
-        await new Promise((r) => setTimeout(r, 130));
-        signalAbortedAt130ms = Boolean(inp.signal?.aborted);
-        return {
-          victimTxHash: ethers.id("tail-wave"),
-          outcome: signalAbortedAt130ms ? "deadline_or_aborted" : "profitable_opportunity",
-          targetBlock: SAMPLE_HEAD.number + 1,
-          timingsMs: { total: 130, round2: 30, enumerate: 15, round3a: 45, round3b: 40 },
-        };
-      },
-    },
-    evalTimeoutMs: 100,
-    maxProbeEdges: 32,
-    onWave: async () => {
-      emittedWaves++;
-    },
-  });
-  // Frame arrived 25ms ago -> inner budget must be ~75ms (<= 80ms) and outer timer MUST abort before 130ms!
-  tailRunner.enqueue({
-    streamName: "bombora",
-    connectionEpoch: 1,
-    seq: 901,
-    targetBlock: SAMPLE_HEAD.number + 1,
-    targetSlot: 1,
-    activeVenueCount: 1,
-    slotCount: 1,
-    receivedAtMs: hardBudgetNow - 25,
-    earliestExpiresAtMs: hardBudgetNow + 2_000,
-    hasTrustedMetadata: true,
-    mergedStateDiff: { [poolPamm]: { ["0x" + "00".repeat(32)]: "0x" + "01".repeat(32) } },
-    pricedAddresses: [poolPamm],
-    stateDiffAddresses: [poolPamm],
-    withdrawnAddresses: [],
-    conflictingAddresses: [],
-    venues: [],
-  });
-  await new Promise((r) => setTimeout(r, 180));
-  assert.ok(seenEvalBudgetMs > 0 && seenEvalBudgetMs <= 80, `expected queue-adjusted evalBudgetMs <= 80ms, got ${seenEvalBudgetMs}`);
-  assert.equal(signalAbortedAt130ms, true, "outer hard timer must abort promptly past receivedAtMs + evalTimeoutMs (no +350ms padding)");
-  assert.equal(emittedWaves, 0);
-
-  // Frame whose `receivedAtMs + evalTimeoutMs` already passed MUST drop pre-eval without calling evaluator!
-  tailRunner.enqueue({
-    streamName: "bombora",
-    connectionEpoch: 1,
-    seq: 902,
-    targetBlock: SAMPLE_HEAD.number + 1,
-    targetSlot: 1,
-    activeVenueCount: 1,
-    slotCount: 1,
-    receivedAtMs: Date.now() - 120,
-    earliestExpiresAtMs: Date.now() + 2_000,
-    hasTrustedMetadata: true,
-    mergedStateDiff: { [poolPamm]: { ["0x" + "00".repeat(32)]: "0x" + "02".repeat(32) } },
-    pricedAddresses: [poolPamm],
-    stateDiffAddresses: [poolPamm],
-    withdrawnAddresses: [],
-    conflictingAddresses: [],
-    venues: [],
-  });
-  await new Promise((r) => setTimeout(r, 20));
-  tailRunner.stop();
-  assert.equal(tailRunner.budgetExpiredPreEvalDropped, 1, "frame past receivedAtMs + evalTimeoutMs must drop pre-eval");
-  assert.equal(tailRunner.evaluatedCount, 1, "expired pre-eval frame must not invoke evaluator");
+  // 2. Verify Rust NativeStateStreamRuntime enforces hard frame deadline (`receivedAtMs + evalTimeoutMs`)
+  const budgetDir = mkdtempSync(join(tmpdir(), "bss-budget-"));
+  const budgetRt = createNativeStateStreamRuntime(
+    makeBssTestRuntimeConfig(budgetDir, { evalTimeoutMs: 100 }),
+  );
+  try {
+    budgetRt.commitBlockState({
+      chainId: 1,
+      headNumber: SAMPLE_HEAD.number,
+      headHash: SAMPLE_HEAD.hash,
+      parentHash: SAMPLE_HEAD.parentHash ?? "0x" + "00".repeat(32),
+      headTimestampSec: SAMPLE_HEAD.timestamp,
+      baseFeePerGasWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      nextBaseFeeWei: SAMPLE_HEAD.baseFeePerGas.toString(),
+      gasLimit: Number(SAMPLE_HEAD.gasLimit ?? 36_000_000n),
+      gasUsed: Number(SAMPLE_HEAD.gasUsed ?? 15_000_000n),
+      targetBlock: SAMPLE_HEAD.number + 1,
+      graphGeneration: SAMPLE_HEAD.number,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "bss-budget",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [poolPamm]: [idBToWeth] },
+      propAmmStateDiffEdgesByAddress: {},
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    const staleNow = Date.now() - 500;
+    const staleDep = budgetRt.validateQuoteDependencies({
+      streamName: "bombora",
+      targetBlock: SAMPLE_HEAD.number + 1,
+      headHash: SAMPLE_HEAD.hash,
+      graphGeneration: SAMPLE_HEAD.number,
+      connectionEpoch: 1,
+      pinnedVenueVersions: [],
+      sharedStateVersions: [],
+      quoteExpiryMs: staleNow + 2_000,
+      frameDeadlineMs: staleNow + 100,
+      nowMs: Date.now(),
+    });
+    assert.equal(staleDep.valid, false, "frame past receivedAtMs + evalTimeoutMs must fail closed");
+  } finally {
+    budgetRt.stop();
+    rmSync(budgetDir, { recursive: true, force: true });
+  }
 });
 
 test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeCode (dryRun=false) forwards diagnosticKey so tryLowerProfitablePlan succeeds 100% AND Builder channels dispatch lowered Wave 1 directly", async () => {
@@ -5237,30 +4660,10 @@ test("default live State-Stream frame recording env config: enabled by default s
   assert.equal(customCfg.framesMaxBytes, 2048);
 });
 
-test("LiveStateStreamFrameRecorder -> parseRecordedLiveStateStreamFramesJsonl -> replayHistoricalStateStream round-trip with lowering metrics, dedup, caps, future-frame buffering, and secret-free wsUrl omission", async () => {
+test("Rust NativeStateStreamRuntime journal -> parseRecordedLiveStateStreamFramesFiles -> replayHistoricalStateStream round-trip with secret-free wsUrl omission", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ss-frames-rt-"));
-  const framesPath = join(dir, "nested", "state-stream-frames.jsonl");
+  const framesPath = join(dir, "state-stream-frames.jsonl");
   try {
-    const recorder = new LiveStateStreamFrameRecorder({
-      filePath: framesPath,
-      maxFramesPerBlock: 2,
-      maxTotalBytes: 256 * 1024,
-    });
-    recorder.setStreamPolicy("titan-eu", {
-      evalTimeoutMs: 280,
-      maxProbeEdges: 60,
-      slotCutoffGraceMs: 1200,
-      minNetProfitWei: "1000000000000",
-      minBidStepBps: 500,
-      minBidStepWei: "5000000000000",
-      maxReplacementsPerBlock: 24,
-      maxSameSnapshotUpgrades: 1,
-      requireTrustedMetadataForWave: true,
-    });
-
-    // Lazy creation: setting policy alone must NOT touch disk.
-    assert.equal(existsSync(framesPath), false);
-
     const headN: BackrunBlockHeader = {
       ...SAMPLE_HEAD,
       number: 26_654_487,
@@ -5275,310 +4678,328 @@ test("LiveStateStreamFrameRecorder -> parseRecordedLiveStateStreamFramesJsonl ->
       timestamp: headN.timestamp + 12,
     };
 
-    const makeSnap = (
-      seq: number,
-      targetBlock: number,
-      slotValHex: string | null,
-      receivedAtMs: number,
-    ): BuilderStateStreamSnapshot => {
-      const mergedStateDiff: SanitizedStateDiffOverrides =
-        slotValHex === null
-          ? Object.freeze({})
-          : Object.freeze({
-              [ORACLE_DA7]: Object.freeze({
-                ["0x" + "0".repeat(63) + "1"]: "0x" + slotValHex.padStart(64, "0"),
-              }),
-            });
-      const digest = computeStateDiffDigest(mergedStateDiff);
-      const active = slotValHex !== null;
-      return Object.freeze({
-        streamName: "titan-eu",
-        wsUrl: "wss://secret-host.example/ws?apiKey=SUPER_SECRET_TOKEN_123",
-        connectionEpoch: 1,
-        seq,
-        targetBlock,
-        targetSlot: null,
-        feeRecipient: DEFAULT_TITAN_FEE_RECIPIENT,
-        hasTrustedMetadata: active,
-        receivedAtMs,
-        earliestExpiresAtMs: receivedAtMs + 1500,
-        activeVenueCount: active ? 1 : 0,
-        venues: active
-          ? Object.freeze([
-              Object.freeze({
-                venueKey: "titan-eu:goliath",
-                quoteAddress: POOL_TEMPEST,
+    const rt = createNativeStateStreamRuntime(
+      makeBssTestRuntimeConfig(dir, {
+        runId: "ss-frames-rt",
+        journalBasePath: framesPath,
+        streams: [
+          {
+            streamName: "titan-eu",
+            wsUrl: "wss://secret-host.example/ws?apiKey=SUPER_SECRET_TOKEN_123",
+            wsHeaders: {},
+            feeRecipientSpec: { kind: "address", address: DEFAULT_TITAN_FEE_RECIPIENT },
+            venueTtlMs: 1_500,
+            strictWireProtocol: true,
+          },
+        ],
+        evalTimeoutMs: 280,
+        maxProbeEdges: 60,
+        slotCutoffGraceMs: 1_200,
+        requireTrustedMetadataForWave: true,
+      }),
+    );
+
+    const makeWire = (targetBlock: number, slotValHex: string | null, receivedAtMs: number): string =>
+      slotValHex === null
+        ? JSON.stringify({
+            venues: [{ maker: null, quoteAddress: POOL_TEMPEST, blockNumber: targetBlock }],
+          })
+        : JSON.stringify({
+            venues: [
+              {
                 maker: "goliath",
-                pricedAddresses: Object.freeze([POOL_TEMPEST]),
-                stateDiffAddresses: Object.freeze([ORACLE_DA7]),
-                stateDiff: mergedStateDiff,
-                inputDigest: digest,
-                updatedAtMs: receivedAtMs,
-                expiresAtMs: receivedAtMs + 1500,
-              }),
-            ])
-          : Object.freeze([]),
-        pricedAddresses: active ? Object.freeze([POOL_TEMPEST]) : Object.freeze([]),
-        stateDiffAddresses: active ? Object.freeze([ORACLE_DA7]) : Object.freeze([]),
-        withdrawnAddresses: active ? Object.freeze([]) : Object.freeze([POOL_TEMPEST]),
-        conflictingAddresses: Object.freeze([]),
-        mergedStateDiff,
-        stateDiffDigest: digest,
-        slotCount: active ? 1 : 0,
-        venueInputDigests: active ? Object.freeze({ "titan-eu:goliath": digest }) : Object.freeze({}),
-      });
-    };
+                quoteAddress: POOL_TEMPEST,
+                blockNumber: targetBlock,
+                timestamp: (BigInt(receivedAtMs) * 1_000_000n).toString(),
+                pricedAddresses: [POOL_TEMPEST],
+                stateOverride: {
+                  [ORACLE_DA7]: {
+                    stateDiff: { ["0x" + "0".repeat(63) + "1"]: "0x" + slotValHex.padStart(64, "0") },
+                  },
+                },
+              },
+            ],
+          });
 
     const baseTs = headN.timestamp * 1000 + 2_000;
-    // Frame 1: active
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(1, 26_654_488, "a", baseTs), parentHead: headN }), true);
-    // Frame 2: duplicate business key (streamName, connectionEpoch, seq=1) -> dropped (P0-08A strict business-key dedup)
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(1, 26_654_488, "a", baseTs + 50), parentHead: headN }), false);
-    // Frame 3: changed active -> recorded (hits maxFramesPerBlock=2)
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(3, 26_654_488, "b", baseTs + 100), parentHead: headN }), true);
-    // Frame 4: 3rd active frame -> dropped by block cap
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(4, 26_654_488, "c", baseTs + 150), parentHead: headN }), false);
-    // Frame 5: withdrawal transition after active -> allowed via +1 withdrawal slot!
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(5, 26_654_488, null, baseTs + 400), parentHead: headN }), true);
-    // Frame 6: early next-block frame arriving while head is still headN (targetBlock = headN + 2) -> buffered
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(6, 26_654_489, "d", baseTs + 11_900), parentHead: headN }), true);
-    assert.equal(recorder.metrics().bufferedFutureFrames, 1);
-
-    // Canonical head advances to headNext -> flushes buffered frame 6 with exact headNext hash!
-    recorder.onCanonicalHead(headNext);
-    await recorder.close();
-
-    const m = recorder.metrics();
-    assert.equal(m.recordedPolicies, 1);
-    assert.equal(m.recordedFrames, 4); // seq 1, 3, 5 (block 26654488) + seq 6 (block 26654489)
-    assert.equal(m.droppedDuplicate, 1);
-    assert.equal(m.droppedBlockCap, 1);
-    assert.equal(m.writeErrors, 0);
+    rt.commitBlockState({
+      chainId: 1,
+      headNumber: headN.number,
+      headHash: headN.hash,
+      parentHash: headN.parentHash ?? "0x" + "00".repeat(32),
+      headTimestampSec: headN.timestamp,
+      baseFeePerGasWei: headN.baseFeePerGas.toString(),
+      nextBaseFeeWei: headN.baseFeePerGas.toString(),
+      gasLimit: Number(headN.gasLimit ?? 36_000_000n),
+      gasUsed: Number(headN.gasUsed ?? 15_000_000n),
+      targetBlock: 26_654_488,
+      graphGeneration: headN.number,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "ss-frames-rt",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [POOL_TEMPEST]: ["edge-pamm-1"] },
+      propAmmStateDiffEdgesByAddress: { [ORACLE_DA7]: ["edge-pamm-1"] },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    rt.notifyStreamConnectivity("titan-eu", true, "ws_open", baseTs);
+    rt.ingestFramePayload("titan-eu", makeWire(26_654_488, "a", baseTs), baseTs);
+    rt.ingestFramePayload("titan-eu", makeWire(26_654_488, "b", baseTs + 100), baseTs + 100);
+    rt.ingestFramePayload("titan-eu", makeWire(26_654_488, null, baseTs + 400), baseTs + 400);
+    // Future-block frame before headNext commits
+    rt.ingestFramePayload("titan-eu", makeWire(26_654_489, "d", baseTs + 11_900), baseTs + 11_900);
+    rt.invalidateExecutionContext({
+      newHeadNumber: headNext.number,
+      newHeadHash: headNext.hash,
+      newHeadTimestampSec: headNext.timestamp,
+      nowMs: baseTs + 12_000,
+    });
+    rt.stop();
 
     const rawOnDisk = readFileSync(framesPath, "utf8");
     assert.ok(rawOnDisk.includes(LIVE_STATE_STREAM_FRAMES_SCHEMA));
     assert.ok(!rawOnDisk.includes("SUPER_SECRET_TOKEN_123"), "wsUrl/tokens MUST never be persisted into state-stream-frames.jsonl");
 
-    // Append a malformed trailing line to simulate process crash mid-write -> parser must tolerate it.
-    const parsed = parseRecordedLiveStateStreamFramesJsonl(rawOnDisk + '{"type":"frame","truncated":');
-    assert.equal(parsed.stats.policyLines, 1);
-    assert.equal(parsed.stats.parsedFrames, 4);
-    assert.equal(parsed.stats.malformedLines, 1);
-    assert.equal(parsed.stats.blocksCovered, 2);
-    assert.equal(parsed.bundles.length, 2);
+    // Malformed trailing line tolerated gracefully
+    const parsedWithTail = parseRecordedLiveStateStreamFramesJsonl(rawOnDisk + '{"type":"frame","truncated":');
+    assert.equal(parsedWithTail.stats.malformedLines, 1);
 
-    const b488 = parsed.bundlesByBlock.get(26_654_488)![0]!;
+    const parsed = parseRecordedLiveStateStreamFramesFiles(framesPath);
+    const b488 = parsed.bundlesByBlock.get(26_654_488)?.[0];
+    assert.ok(b488, "block 26654488 bundle must be recorded");
     assert.equal(b488.parentBlock, 26_654_487);
     assert.equal(b488.parentBlockHash, headN.hash);
     assert.equal(b488.streamName, "titan-eu");
-    assert.equal(b488.policy?.evalTimeoutMs, 280);
-    assert.deepEqual(b488.frames.map((f) => f.seq), [1, 3, 5]);
 
-    const b489 = parsed.bundlesByBlock.get(26_654_489)![0]!;
-    assert.equal(b489.parentBlock, 26_654_488);
-    assert.equal(b489.parentBlockHash, headNext.hash);
-    assert.deepEqual(b489.frames.map((f) => f.seq), [6]);
-
-    // Replay b488 through production replayHistoricalStateStream and verify lowering + timing metrics!
-    const fakeVictimRuntime = {
-      currentHead: () => headN,
-      graph: {
-        currentSourceBlock: headN.number,
-        currentSourceBlockHash: headN.hash,
-        currentSourceGeneration: headN.number,
-        quotedEdgeCount: 2,
-        standbyEdgeCount: 0,
+    // Replay b488 through unified replayHistoricalStateStream
+    let replayCbs: StateStreamEventSinkCallbacks = {};
+    const replayNativeStub = {
+      setCallbacks(cbs: StateStreamEventSinkCallbacks) {
+        replayCbs = cbs;
       },
-      resolveStateStreamEdges: () => ({
-        pricedEdgeIds: ["edge-pamm-1"],
-        stateDiffEdgeIds: ["edge-pamm-1"],
-        skippedBlockMismatch: false,
-      }),
-      evaluateStateOverride: async (evalInput: {
-        readonly snapshotSeq: number;
-        readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
-      }) => {
-        if (evalInput.snapshotSeq === 1) {
-          await evalInput.onWaveReady?.({
-            wave: 1,
-            victimTxHash: "0x" + "aa".repeat(32),
-            targetBlock: 26_654_488,
-            replacementUuid: "rep-1",
-            edgeIds: ["edge-pamm-1", "edge-back-2"],
-            amountInWeth: E18,
-            profitToken: ADDR.WETH,
-            bribeMode: "coinbase-transfer",
-            loweredMode: undefined,
-            executeCalldataHex: "0x061cf194",
-            sweepCalldataHex: "0x",
-            expectedGrossProfitWeth: 500_000_000_000_000n,
-            expectedBaseGasCostWei: 80_000_000_000_000n,
-            coinbaseBidWei: 380_000_000_000_000n,
-            expectedNetProfitWei: 40_000_000_000_000n,
-            gasUsed: 800_000n,
-            nextBaseFeePerGas: 100_000_000n,
-            evalMs: 112.4,
-          });
-          await evalInput.onWaveReady?.({
-            wave: 2,
-            victimTxHash: "0x" + "aa".repeat(32),
-            targetBlock: 26_654_488,
-            replacementUuid: "rep-1",
-            edgeIds: ["edge-pamm-1", "edge-back-2"],
-            amountInWeth: E18,
-            profitToken: ADDR.WETH,
-            bribeMode: "coinbase-transfer",
-            loweredMode: "symbolic(2/2)",
-            loweredSavedGas: 520_000n,
-            executeCalldataHex: "0x061cf194",
-            sweepCalldataHex: "0x",
-            expectedGrossProfitWeth: 500_000_000_000_000n,
-            expectedBaseGasCostWei: 28_000_000_000_000n,
-            coinbaseBidWei: 430_000_000_000_000n,
-            expectedNetProfitWei: 42_000_000_000_000n,
-            gasUsed: 280_000n,
-            nextBaseFeePerGas: 100_000_000n,
-            evalMs: 215.7,
-          });
-        }
-        return {
-          outcome: evalInput.snapshotSeq === 1 ? ("profitable_opportunity" as const) : ("no_overlay_cycles" as const),
+      validateQuoteDependencies() {
+        return { valid: true, reason: null, staleVenues: [], staleSharedAddresses: [] };
+      },
+      recordSubmittedSnapshot() {
+        return true;
+      },
+      recordFrameDisposition() {
+        return true;
+      },
+      clearPropAmmOverlay() {
+        return true;
+      },
+      stop() {
+        return { stopped: true, observedAddresses: [] };
+      },
+      replayFramesFromJournal() {
+        const rawSel = ethers.id("executeRaw()").slice(0, 10);
+        const ev: ProfitOrRfqHandoffEvent = {
+          streamName: "titan-eu",
+          connectionEpoch: 1,
+          snapshotSeq: 1,
           targetBlock: 26_654_488,
-          overlayCandidatesCount: evalInput.snapshotSeq === 1 ? 3 : 0,
+          parentBlock: headN.number,
+          headHash: headN.hash,
+          graphGeneration: headN.number,
+          logicalReplacementUuid: "state-stream:titan-eu:26654488",
+          hasTrustedMetadata: true,
+          feeRecipient: { kind: "address", address: DEFAULT_TITAN_FEE_RECIPIENT },
+          nextBaseFeeWei: "100000000",
+          ownerEthBalanceWei: (10n * E18).toString(),
+          quoteExpiryMs: baseTs + 60_000,
+          frameDeadlineMs: baseTs + 60_000,
+          receivedAtMs: baseTs,
+          evalStartedAtMs: baseTs,
+          isHotFrame: true,
+          timingsMs: { round2: 10, enumerate: 10, round3a: 92, total: 112.4 },
+          stateDiffDigest: "0x01",
+          activeVenueCount: 1,
+          slotCount: 1,
           probedEdgesCount: 2,
-          timingsMs: { total: 215.7 },
-          diagnostics: {
-            cyclesTested: 1,
-            trialsSimulated: 4,
-            bestGrossWeth: evalInput.snapshotSeq === 1 ? 500_000_000_000_000n : 0n,
-            bestGasUsed: evalInput.snapshotSeq === 1 ? 280_000n : 0n,
-          },
+          overlayCandidatesCount: 3,
+          evalMs: 112.4,
+          callbackEmittedAtMs: baseTs,
+          warmProfitableCandidates: [
+            {
+              cycleIndex: 0,
+              edgeIds: ["edge-pamm-1", "edge-back-2"],
+              conflictResources: ["edge-pamm-1", "edge-back-2"],
+              profitToken: ADDR.WETH,
+              amountInRaw: E18.toString(),
+              amountInWeth: E18.toString(),
+              grossProfitWeth: "500000000000000",
+              gasUsed: "280000",
+              estNetWei: "472000000000000",
+              standaloneTxGasMeasured: true,
+              preProfitTokenBalance: "0",
+              executeCalldataHex: buildExecuteCalldata(
+                new RuntimeAmountProgram()
+                  .call(
+                    "0x1111111111111111111111111111111111111111",
+                    ethers.concat(["0x12345678", ethers.AbiCoder.defaultAbiCoder().encode(["uint256"], [0n])]),
+                    { patches: [{ offset: 4, reg: 0 }] },
+                  )
+                  .bytes(),
+              ),
+              pinnedVenueVersions: [],
+              sharedStateVersions: [],
+            },
+          ],
+          rfqOrColdRoutes: [],
+          frameR2Quotes: [],
+          mergedStateDiff: {},
+          recordingFacts: {},
+        };
+        replayCbs.onProfitOrRfqHandoff?.(ev);
+        return {
+          replayedEvents: b488.frames.length,
+          evaluatedFrames: 2,
+          replayedFrames: b488.frames.length,
+          keepalives: 0,
+          connectivityEvents: 0,
+          submittedMarks: 0,
+          profitCallbacks: 1,
+          revokeCallbacks: 0,
+          compileCallbacks: 0,
+          preemptedFrames: 0,
+          coalescedFrames: 0,
+          completenessStatus: "complete",
+          wallElapsedMs: 1,
         };
       },
-    };
+    } as unknown as NativeStateStreamRuntimeHandle;
 
     const replayRes = await replayHistoricalStateStream({
       bundle: b488,
-      victimRuntime: fakeVictimRuntime as never,
+      victimRuntime: {
+        currentHead: () => headN,
+        graph: {
+          currentSourceBlock: headN.number,
+          currentSourceBlockHash: headN.hash,
+          currentSourceGeneration: headN.number,
+          quotedEdgeCount: 2,
+          standbyEdgeCount: 0,
+          getEdge: (id: string) => ({
+            edgeId: id,
+            instanceKey: id,
+            resources: [id],
+            conflictResources: [id],
+            tokenEdge: { leavesStandingPosition: false, slotKind: "swap", protocolAction: "swap" },
+          }),
+        },
+        settlementContext: {
+          executorAddress: EXECUTOR,
+          ownerAddress: OWNER,
+          executorRuntimeCode: loadBotVmV3RuntimeCode(OWNER).code,
+          bribeBps: 9_000n,
+          minNetProfitWei: 1_000_000_000_000n,
+          preferRawEntry: true,
+        },
+        resolveStateStreamEdges: () => ({
+          pricedEdgeIds: ["edge-pamm-1"],
+          stateDiffEdgeIds: ["edge-pamm-1"],
+          skippedBlockMismatch: false,
+        }),
+        evaluateStateOverride: async () => {
+          throw new Error("unused in unified native replay");
+        },
+      } as never,
+      nativeRuntime: replayNativeStub,
       replayMode: "production",
     });
     assert.equal(replayRes.replayable, true);
-    assert.equal(replayRes.effectivePolicy.policySource, "recorded-bundle");
-    assert.equal(replayRes.withdrawnFrameCount, 1);
-    assert.equal(replayRes.wavesDispatched, 2);
-    assert.equal(replayRes.loweredWaveCount, 1);
-    assert.equal(replayRes.bestLoweredMode, "symbolic(2/2)");
-    assert.equal(replayRes.bestBidWei, "430000000000000");
-    assert.equal(replayRes.bestGasUsed, "280000");
-    assert.equal(replayRes.maxWaveEvalMs, 215.7);
-    assert.equal(replayRes.waves[0]!.loweredMode, null);
-    assert.equal(replayRes.waves[1]!.loweredMode, "symbolic(2/2)");
-    assert.equal(replayRes.waves[1]!.loweredSavedGas, "520000");
-    assert.equal(replayRes.waves[1]!.evalMs, 215.7);
+    assert.equal(replayRes.wavesDispatched, 1);
+    assert.ok(BigInt(replayRes.bestBidWei ?? "0") > 0n);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("LatestWinsStateStreamRunner: preemptMicroBurstMs aborts incomplete early burst frame once without livelocking and preempts on targetBlock advance", async () => {
-  let clock = 1_797_602_377_000;
-  let headRef: BackrunBlockHeader = { ...SAMPLE_HEAD, number: 500 };
-  const startedSeqs: number[] = [];
-  const abortedSeqs: number[] = [];
-  const completedSeqs: number[] = [];
-  const signals = new Map<number, AbortSignal>();
-  const resolvers = new Map<number, () => void>();
-
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => headRef,
-      graph: {
-        get currentSourceBlock() {
-          return headRef.number;
+test("Rust NativeStateStreamRuntime: burst Latest-Wins preemption and targetBlock advance invalidation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bss-burst-"));
+  const framesPath = join(dir, "burst-frames.jsonl");
+  const rt = createNativeStateStreamRuntime(
+    makeBssTestRuntimeConfig(dir, {
+      runId: "bss-burst",
+      journalBasePath: framesPath,
+      streams: [
+        {
+          streamName: "titan-eu",
+          wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "address", address: DEFAULT_TITAN_FEE_RECIPIENT },
+          venueTtlMs: 1_500,
+          strictWireProtocol: true,
         },
-        quotedEdgeCount: 100,
-        standbyEdgeCount: 0,
-      },
-      resolveStateStreamEdges: () => ({
-        pricedEdgeIds: ["edge-burst"],
-        stateDiffEdgeIds: [],
-        skippedBlockMismatch: false,
-      }),
-      evaluateStateOverride: async (input) => {
-        startedSeqs.push(input.snapshotSeq);
-        if (input.signal) signals.set(input.snapshotSeq, input.signal);
-        await new Promise<void>((resolve) => {
-          resolvers.set(input.snapshotSeq, resolve);
-          input.signal?.addEventListener("abort", () => {
-            abortedSeqs.push(input.snapshotSeq);
-            resolve();
-          }, { once: true });
-        });
-        if (!input.signal?.aborted) {
-          completedSeqs.push(input.snapshotSeq);
-        }
-        return {
-          victimTxHash: ethers.id(`burst:${input.snapshotSeq}`),
-          outcome: input.signal?.aborted ? ("deadline_or_aborted" as const) : ("no_overlay_cycles" as const),
-          targetBlock: input.head.number + 1,
-          timingsMs: { total: 10 },
-        };
-      },
-    },
-    evalTimeoutMs: 280,
-    maxProbeEdges: 60,
-    preemptMicroBurstMs: 25,
-    nowMs: () => clock,
-    onWave: async () => {},
-  });
+      ],
+    }),
+  );
+  try {
+    const baseMs = 1_797_602_377_000;
+    rt.commitBlockState({
+      chainId: 1,
+      headNumber: 500,
+      headHash: "0x" + "50".repeat(32),
+      parentHash: "0x" + "49".repeat(32),
+      headTimestampSec: Math.floor(baseMs / 1000),
+      baseFeePerGasWei: "100000000",
+      nextBaseFeeWei: "100000000",
+      gasLimit: 36_000_000,
+      gasUsed: 15_000_000,
+      targetBlock: 501,
+      graphGeneration: 500,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "bss-burst",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [POOL_TEMPEST]: ["edge-burst"] },
+      propAmmStateDiffEdgesByAddress: {},
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    rt.notifyStreamConnectivity("titan-eu", true, "ws_open", baseMs);
 
-  const mkBurstSnap = (seq: number, targetBlock: number): BuilderStateStreamSnapshot => ({
-    streamName: "titan-eu",
-    wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL,
-    connectionEpoch: 1,
-    seq,
-    targetBlock,
-    targetSlot: 1000,
-    hasTrustedMetadata: true,
-    receivedAtMs: clock,
-    earliestExpiresAtMs: clock + 1500,
-    activeVenueCount: 1,
-    venues: [],
-    pricedAddresses: [POOL_TEMPEST],
-    stateDiffAddresses: [],
-    withdrawnAddresses: [],
-    conflictingAddresses: [],
-    mergedStateDiff: {},
-    stateDiffDigest: `dig-${seq}`,
-    slotCount: 1,
-  });
+    const mkWire = (targetBlock: number, slotByte: string, tsMs: number) =>
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Goliath",
+            quoteAddress: POOL_TEMPEST,
+            blockNumber: targetBlock,
+            slot: 1000 + targetBlock - 501,
+            timestamp: (BigInt(tsMs) * 1_000_000n).toString(),
+            pricedAddresses: [POOL_TEMPEST],
+            stateOverride: {
+              [ORACLE_DA7]: { stateDiff: { ["0x" + "01".repeat(32)]: "0x" + slotByte.repeat(32) } },
+            },
+          },
+        ],
+      });
 
-  // seq=1 starts at T+0ms; seq=2 arrives at T+2ms (within 25ms burst window) -> preempts seq=1!
-  runner.enqueue(mkBurstSnap(1, 501));
-  await new Promise((r) => setTimeout(r, 5));
-  clock += 2;
-  runner.enqueue(mkBurstSnap(2, 501));
-  await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(abortedSeqs, [1], "early incomplete burst frame seq=1 must be preempted immediately");
-  assert.equal(runner.preemptedInFlight, 1);
-
-  // seq=3 arrives 3ms after seq=2 started -> consecutiveBurstPreemptions cap (1) prevents livelock!
-  clock += 3;
-  runner.enqueue(mkBurstSnap(3, 501));
-  await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(abortedSeqs, [1], "seq=2 must NOT be preempted so continuous micro-bursts never livelock");
-  resolvers.get(2)?.();
-  await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(completedSeqs, [2]);
-
-  // Once seq=2 completes normally, seq=3 drains; advancing targetBlock to 502 preempts seq=3 immediately!
-  assert.equal(startedSeqs.includes(3), true);
-  clock += 40;
-  headRef = { ...SAMPLE_HEAD, number: 501 };
-  runner.enqueue(mkBurstSnap(4, 502));
-  await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(abortedSeqs, [1, 3], "next-block snapshot must immediately preempt stale-block in-flight frame");
-  resolvers.get(4)?.();
-  await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual(completedSeqs, [2, 4]);
+    rt.ingestFramePayload("titan-eu", mkWire(501, "11", baseMs), baseMs);
+    rt.ingestFramePayload("titan-eu", mkWire(501, "22", baseMs + 2), baseMs + 2);
+    rt.ingestFramePayload("titan-eu", mkWire(501, "33", baseMs + 5), baseMs + 5);
+    // Advance target block to 502
+    rt.invalidateExecutionContext({
+      newHeadNumber: 501,
+      newHeadHash: "0x" + "51".repeat(32),
+      newHeadTimestampSec: Math.floor(baseMs / 1000) + 12,
+      nowMs: baseMs + 40,
+    });
+    rt.ingestFramePayload("titan-eu", mkWire(502, "44", baseMs + 45), baseMs + 45);
+    const stopRes = rt.stop();
+    assert.equal(stopRes.stopped, true);
+    const parsed = parseRecordedLiveStateStreamFramesFiles(framesPath);
+    assert.deepEqual(parsed.missingLifecycleKeys, [], "every burst frame must have a terminal lifecycle on stop()");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

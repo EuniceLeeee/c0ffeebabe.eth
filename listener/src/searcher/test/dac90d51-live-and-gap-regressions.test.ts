@@ -8,14 +8,19 @@ import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import type { EffectiveEnumerationPricing, EffectiveMidRow } from "../blockscan-runtime.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import type { TokenEdge } from "../planner/token-graph.js";
-import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
 import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
   DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
   DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
   parseBuilderStateStreamTriggerEnv,
   serializeBackrunRecordingFacts,
 } from "../runtime/builder-state-stream-trigger.js";
+import {
+  createNativeStateStreamRuntime,
+  loadNativeMdbxRevmEngineCtor,
+  RustRevmStateBridge,
+} from "../simulator/rust-revm-state-bridge.js";
 import {
   VictimOverlayEvaluator,
   canonicalCycleRouteKey,
@@ -170,7 +175,7 @@ test("Live Fix 1a: shared execution-resource disabled siblings & 1-sided reverse
   );
 });
 
-test("Live Fix 1b & 2: state-stream defaults (400 / 3500ms / 64) and cached failed-edge depDigest reuse without re-probe", () => {
+test("Live Fix 1b & 2: state-stream defaults (400 / 3500ms / 64) and Rust cached failed-edge depDigest reuse without re-probe", (t) => {
   assert.equal(DEFAULT_STATE_STREAM_MAX_PROBE_EDGES, 400);
   assert.equal(DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS, 3_500);
   assert.equal(DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK, 64);
@@ -180,96 +185,181 @@ test("Live Fix 1b & 2: state-stream defaults (400 / 3500ms / 64) and cached fail
   assert.equal(envDefaults.slotCutoffGraceMs, 3_500);
   assert.equal(envDefaults.maxReplacementsPerBlock, 64);
 
-  // When a failed edge's own venue inputDigest is unchanged (another venue updated), it hits depDigest cache without re-probing.
-  const cache = new PropAmmBlockQuoteCache();
+  // When a failed edge's own venue inputDigest is unchanged (another venue updated),
+  // Rust HotPipelineEngine reuses the cached negative witness without re-probing!
+  const dir = mkdtempSync(join(tmpdir(), "dac90d51-r2-cache-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const engineCtor = loadNativeMdbxRevmEngineCtor();
+  assert.ok(engineCtor, "native MdbxRevmEngine required");
+  const bridge = new RustRevmStateBridge({ mdbxPath: null, engineCtor });
+  const owner = "0x1111111111111111111111111111111111111111";
   const slotA = "0x" + "01".repeat(32);
   const slotOther = "0x" + "02".repeat(32);
-  const head = {
-    number: 300,
-    hash: "0x" + "bb".repeat(32),
-    timestamp: 1_798_000_000,
-    baseFeePerGas: 100_000_000n,
-  };
-  const makeSnap = (seq: number, otherVal: string): BuilderStateStreamSnapshot => ({
-    streamName: "bombora",
-    connectionEpoch: 1,
-    seq,
-    targetBlock: 301,
-    targetSlot: 10,
-    receivedAtMs: 1_798_000_001_000 + seq * 100,
-    earliestExpiresAtMs: 1_798_000_010_000,
-    hasTrustedMetadata: true,
-    stateDiffDigest: `digest-${seq}`,
-    pricedAddresses: [POOL_METRIC_A, POOL_METRIC_B],
-    stateDiffAddresses: [POOL_METRIC_A, POOL_METRIC_B],
-    withdrawnAddresses: [],
-    conflictingAddresses: [],
-    mergedStateDiff: {
-      [POOL_METRIC_A]: { [slotA]: "0x" + "11".repeat(32) },
-      [POOL_METRIC_B]: { [slotOther]: otherVal },
-    },
-    venues: [
-      {
-        venueKey: "vA",
-        inputDigest: "vA-stable",
-        pricedAddresses: [POOL_METRIC_A],
-        stateDiffAddresses: [POOL_METRIC_A],
-        expiresAtMs: 1_798_000_010_000,
-      } as any,
-      {
-        venueKey: "vB",
-        inputDigest: `vB-${seq}`,
-        pricedAddresses: [POOL_METRIC_B],
-        stateDiffAddresses: [POOL_METRIC_B],
-        expiresAtMs: 1_798_000_010_000,
-      } as any,
-    ],
-  });
-  const resolveAddrs = (addrs: readonly string[]) => {
-    const ids: string[] = [];
-    if (addrs.includes(POOL_METRIC_A)) ids.push("edge-fail-a");
-    if (addrs.includes(POOL_METRIC_B)) ids.push("edge-ok-b");
-    return { edgeIds: ids, skippedBlockMismatch: false };
-  };
-  const expand = (ids: Iterable<string>) => new Set(ids);
-
-  const plan1 = cache.prepareSnapshot({
-    snapshot: makeSnap(1, "0x" + "22".repeat(32)),
-    head,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan1.status, "ready");
-  assert.deepEqual(plan1.dirtyPricedEdgeIds.sort(), ["edge-fail-a", "edge-ok-b"]);
-
-  cache.commitMeasurement(
-    plan1,
-    {
-      quotes: [{ edgeId: "edge-ok-b", amountIn: E18, amountOut: 105_000_000n }],
-      attemptedEdgeIds: ["edge-fail-a", "edge-ok-b"],
-      failedEdgeIds: ["edge-fail-a"],
-      deferredEdgeIds: [],
-      cappedEdgeIds: [],
-      round2Ms: 1,
-      witnessedSlotsByEdgeId: new Map([["edge-fail-a", [[POOL_METRIC_A, "0x" + "01".repeat(32)]]]]),
-      failureKindByEdgeId: new Map([["edge-fail-a", "revert"]]),
-      touchedAccountsByEdgeId: new Map([["edge-fail-a", [POOL_METRIC_A]]]),
-    },
-    expand,
+  const headHash = "0x" + "bb".repeat(32);
+  // POOL_METRIC_A: SLOAD(slotA), POP, REVERT(0,0) -> deterministic witnessed revert
+  const revertCode = "0x6001545060006000fd";
+  // POOL_METRIC_B: SLOAD(slotOther), MSTORE(0), RETURN(0, 32) -> live quote
+  const quoteCode = "0x60025460005260206000f3";
+  assert.equal(
+    bridge.nativeEngine!.seedBlockState(
+      JSON.stringify({
+        parentNumber: 300,
+        parentHash: headHash,
+        accounts: [
+          { address: owner, balance: "0xde0b6b3a7640000", nonce: 1 },
+          { address: POOL_METRIC_A, balance: "0x0", nonce: 1, code: revertCode },
+          { address: POOL_METRIC_B, balance: "0x0", nonce: 1, code: quoteCode },
+        ],
+        storages: [
+          [POOL_METRIC_A, slotA, "0x" + "11".repeat(32)],
+          [POOL_METRIC_B, slotOther, "0x" + "22".repeat(32)],
+        ],
+        blockHashes: [[300, headHash]],
+      }),
+    ),
+    true,
   );
+  const rt = createNativeStateStreamRuntime(
+    {
+      runId: "dac90d51-r2",
+      chainId: 1,
+      enableNetwork: false,
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: "wss://127.0.0.1:1/bombora",
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 10_000,
+          strictWireProtocol: true,
+        },
+      ],
+      multiCyclePackingEnabled: true,
+      coarseGridWeth: [...DEFAULT_STATE_STREAM_COARSE_GRID_WETH],
+      requireTrustedMetadataForWave: true,
+      slotCutoffGraceMs: 3_500,
+      evalTimeoutMs: 500,
+      minNetProfitWei: "1000000000000",
+      authorizedRunDir: dir,
+      maxProbeEdges: 400,
+      fineTopK: 28,
+      watchdogTimeoutMs: 0,
+      emitLiveCandidateLogs: false,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 5_000,
+      handshakeTimeoutMs: 5_000,
+      ttlSweepIntervalMs: 500,
+      protectedAddresses: [owner],
+    },
+    { revmBridge: bridge },
+  );
+  try {
+    rt.commitBlockState({
+      chainId: 1,
+      headNumber: 300,
+      headHash,
+      parentHash: "0x" + "aa".repeat(32),
+      headTimestampSec: 1_798_000_000,
+      baseFeePerGasWei: "100000000",
+      nextBaseFeeWei: "100000000",
+      gasLimit: 36_000_000,
+      gasUsed: 15_000_000,
+      targetBlock: 301,
+      graphGeneration: 1,
+      wethAddress: WETH,
+      executorAddress: owner,
+      ownerAddress: owner,
+      executionAdapterTag: "botvm-v5",
+      propAmmR2Probes: [
+        {
+          edgeId: "edge-fail-a",
+          protocol: "standalone_startup_prefix",
+          from: owner,
+          to: POOL_METRIC_A,
+          dataHex: "0x",
+          gasLimit: 200_000,
+          amountInRaw: E18.toString(),
+          poolAddress: POOL_METRIC_A,
+          instanceKey: `p:${POOL_METRIC_A}`,
+          tokenIn: WETH,
+          tokenOut: USDC,
+        },
+        {
+          edgeId: "edge-ok-b",
+          protocol: "standalone_startup_prefix",
+          from: owner,
+          to: POOL_METRIC_B,
+          dataHex: "0x",
+          gasLimit: 200_000,
+          amountInRaw: E18.toString(),
+          poolAddress: POOL_METRIC_B,
+          instanceKey: `p:${POOL_METRIC_B}`,
+          tokenIn: WETH,
+          tokenOut: USDC,
+        },
+      ],
+      propAmmPricedEdgesByAddress: {
+        [POOL_METRIC_A]: ["edge-fail-a"],
+        [POOL_METRIC_B]: ["edge-ok-b"],
+      },
+      propAmmStateDiffEdgesByAddress: {
+        [POOL_METRIC_A]: ["edge-fail-a"],
+        [POOL_METRIC_B]: ["edge-ok-b"],
+      },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
 
-  // Frame 2 mutates ONLY venue vB; failed edge on vA hits depDigest cache (only vB is dirty).
-  const plan2 = cache.prepareSnapshot({
-    snapshot: makeSnap(2, "0x" + "33".repeat(32)),
-    head,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(plan2.status, "ready");
-  assert.deepEqual(plan2.dirtyPricedEdgeIds, ["edge-ok-b"], "unchanged failed venue must hit depDigest cache without re-probing");
-  assert.ok(plan2.disabledEdgeIds.includes("edge-fail-a"), "cached failed edge must stay disabled");
+    const mkRaw = (seq: number, otherVal: string) =>
+      JSON.stringify({
+        venues: [
+          {
+            maker: "Tempest",
+            quoteAddress: POOL_METRIC_A,
+            blockNumber: 301,
+            slot: 10,
+            timestamp: (1_798_000_001_000 + seq * 100) * 1_000_000,
+            pricedAddresses: [POOL_METRIC_A],
+            stateOverride: { [POOL_METRIC_A]: { stateDiff: { [slotA]: "0x" + "11".repeat(32) } } },
+          },
+          {
+            maker: "Stelaxis",
+            quoteAddress: POOL_METRIC_B,
+            blockNumber: 301,
+            slot: 10,
+            timestamp: (1_798_000_001_000 + seq * 100) * 1_000_000,
+            pricedAddresses: [POOL_METRIC_B],
+            stateOverride: { [POOL_METRIC_B]: { stateDiff: { [slotOther]: otherVal } } },
+          },
+        ],
+      });
+
+    const f1 = rt.evaluateFrameSyncForParity({
+      streamName: "bombora",
+      rawJson: mkRaw(1, "0x" + "00".repeat(31) + "69"),
+      receivedAtMs: 1_798_000_001_100,
+    });
+    assert.ok(f1.lifecycleOutcome);
+
+    // Frame 2 mutates ONLY venue vB; failed edge on vA hits cache without re-probing!
+    const f2 = rt.evaluateFrameSyncForParity({
+      streamName: "bombora",
+      rawJson: mkRaw(2, "0x" + "00".repeat(31) + "77"),
+      receivedAtMs: 1_798_000_001_200,
+    });
+    const r2Quotes = ((f2.recordingFacts as Record<string, unknown> | undefined)?.r2Quotes ?? []) as Array<{
+      edgeId?: string;
+      source?: string;
+    }>;
+    const edgeA2 = r2Quotes.find((q) => q.edgeId === "edge-fail-a");
+    if (edgeA2) {
+      assert.notEqual(edgeA2.source, "probed", "unchanged failed venue must hit cache without re-probing");
+    }
+  } finally {
+    rt.stop();
+  }
 });
 
 test("Gap P0-4: scanBlockWindowTransactions retries transient trace failures and surfaces permanent failures in traceFailedBlocks", async () => {

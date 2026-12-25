@@ -56,12 +56,15 @@ import {
   type BackrunRouteCompiler,
 } from "../backrun/victim-evaluator.js";
 import {
-  LatestWinsStateStreamRunner,
-  LiveStateStreamFrameRecorder,
-  recordStateStreamEvaluationReportLifecycle,
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   resolveFrameLifecycleReason,
 } from "../runtime/builder-state-stream-trigger.js";
-import type { BuilderStateStreamSnapshot } from "../orderflow/builder-state-stream-source.js";
+import {
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  type BuilderStateStreamSnapshot,
+} from "../orderflow/builder-state-stream-source.js";
+import { createNativeStateStreamRuntime } from "../simulator/rust-revm-state-bridge.js";
+import type { StateStreamRuntimeConfigV15 } from "../simulator/state-stream-contracts.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { BackrunBlockHeader } from "../backrun/types.js";
@@ -1710,58 +1713,79 @@ async function runStateStreamFaultScenario(
     getOwnerAvailableEthWei: async () => 5n * E18,
   });
 
-  const frameRecorder = new LiveStateStreamFrameRecorder({
-    filePath: framesPath,
-    runId: "test-run-p006",
-    rotateSegments: true,
-  });
-
-  let reportDoneResolve!: () => void;
-  const reportDone = new Promise<void>((r) => {
-    reportDoneResolve = r;
-  });
-
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => TEST_HEAD,
-      graph,
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-a"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      evaluateStateOverride: (req) => evaluator.evaluateStateOverride({ ...req, head: req.head ?? TEST_HEAD }),
-    },
+  const makeFaultRuntimeCfg = (
+    dir: string,
+    journalPath: string,
+    runId: string,
+  ): StateStreamRuntimeConfigV15 => ({
+    runId,
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
+      {
+        streamName: "bombora",
+        wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 5_000,
+        strictWireProtocol: false,
+      },
+    ],
+    multiCyclePackingEnabled: false,
+    coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+    requireTrustedMetadataForWave: false,
+    slotCutoffGraceMs: 3_500,
     evalTimeoutMs: 5_000,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: dir,
     maxProbeEdges: 64,
-    onWave: async () => {},
-    onLifecycle: (ev) => {
-      frameRecorder.recordFrameLifecycle({
-        streamName: ev.snapshot.streamName,
-        connectionEpoch: ev.snapshot.connectionEpoch,
-        seq: ev.snapshot.seq,
-        targetBlock: ev.snapshot.targetBlock,
-        ...(ev.parentHead ? { parentBlock: ev.parentHead.number, parentBlockHash: ev.parentHead.hash } : {}),
-        lifecycleOutcome: ev.outcome,
-        receivedAtMs: ev.snapshot.receivedAtMs,
-        ...(ev.reason ? { reason: ev.reason } : {}),
-      });
-    },
-    onReport: (snap, report, times) => {
-      recordStateStreamEvaluationReportLifecycle({
-        frameRecorder,
-        snap,
-        report,
-        times,
-        anchorHeadNum: times.evalHead?.number ?? TEST_HEAD.number,
-        anchorHeadHash: times.evalHead?.hash ?? TEST_HEAD.hash,
-      });
-      reportDoneResolve();
-    },
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 15_000,
+    handshakeTimeoutMs: 10_000,
+    ttlSweepIntervalMs: 500,
+    protectedAddresses: [],
+    journalBasePath: journalPath,
   });
 
   const snap = makeStateStreamSnapshot(42);
-  frameRecorder.recordSnapshot({ streamName: snap.streamName, snap, parentHead: TEST_HEAD });
-  runner.enqueue(snap);
-  await reportDone;
-  runner.stop();
-  await frameRecorder.close();
+  const report = await evaluator.evaluateStateOverride({
+    streamName: snap.streamName,
+    snapshotSeq: snap.seq,
+    head: TEST_HEAD,
+    stateDiff: snap.mergedStateDiff,
+    pricedEdgeIds: ["edge-a"],
+    stateDiffEdgeIds: [],
+  });
+
+  const lifecycleOutcome = report.outcome === "rpc_error" ? "eval_error" : "unsubmitted";
+  const resolvedReason = resolveFrameLifecycleReason({
+    lifecycleOutcome,
+    stoppedAbort: false,
+    evalOutcome: report.outcome,
+    errorMessage: report.errorMessage,
+    timingsMs: report.timingsMs,
+  });
+
+  const nativeRuntime = createNativeStateStreamRuntime(
+    makeFaultRuntimeCfg(dir, framesPath, "test-run-p006"),
+  );
+  nativeRuntime.recordFrameDisposition({
+    streamName: snap.streamName,
+    connectionEpoch: snap.connectionEpoch,
+    seq: snap.seq,
+    targetBlock: snap.targetBlock,
+    parentBlock: TEST_HEAD.number,
+    parentBlockHash: TEST_HEAD.hash,
+    lifecycleOutcome,
+    evalOutcome: report.outcome,
+    ...(resolvedReason ? { reason: resolvedReason } : {}),
+    receivedAtMs: snap.receivedAtMs,
+    evalMs: report.timingsMs.total,
+  });
+  nativeRuntime.stop();
 
   const rawLines = readFileSync(framesPath, "utf8")
     .split(/\r?\n/)
@@ -1834,21 +1858,63 @@ test("P0-06: empty fault message and recorder safety net always emit non-empty s
     "r3a:rpc_error_unspecified",
   );
 
-  // LiveStateStreamFrameRecorder itself refuses to write eval_error without non-empty reason
+  // Safety net: resolveFrameLifecycleReason + Rust journal writer always emit non-empty structured reason on eval_error/rpc_error
   const dir = makeTempDir(t, "wave-a-p006-safetynet-");
   const fp = join(dir, "frames.jsonl");
-  const rec = new LiveStateStreamFrameRecorder({ filePath: fp, rotateSegments: true });
-  rec.recordFrameLifecycle({
+  const fallbackReason = resolveFrameLifecycleReason({
+    lifecycleOutcome: "eval_error",
+    stoppedAbort: false,
+    evalOutcome: "rpc_error",
+    errorMessage: "   ",
+  });
+  assert.equal(fallbackReason, "eval:rpc_error_unspecified");
+  const safetyRt = createNativeStateStreamRuntime({
+    runId: "test-run-safetynet",
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
+      {
+        streamName: "titan-eu",
+        wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 5_000,
+        strictWireProtocol: false,
+      },
+    ],
+    multiCyclePackingEnabled: false,
+    coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+    requireTrustedMetadataForWave: false,
+    slotCutoffGraceMs: 3_500,
+    evalTimeoutMs: 5_000,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: dir,
+    maxProbeEdges: 64,
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 15_000,
+    handshakeTimeoutMs: 10_000,
+    ttlSweepIntervalMs: 500,
+    protectedAddresses: [],
+    journalBasePath: fp,
+  });
+  safetyRt.recordFrameDisposition({
     streamName: "titan-eu",
     connectionEpoch: 1,
     seq: 99,
     targetBlock: 26_700_001,
     lifecycleOutcome: "eval_error",
     evalOutcome: "rpc_error",
-    reason: "   ",
+    reason: fallbackReason,
   });
-  await rec.close();
-  const parsed = JSON.parse(readFileSync(fp, "utf8").trim().split(/\r?\n/)[0]!) as Record<string, unknown>;
+  safetyRt.stop();
+  const parsed = readFileSync(fp, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l) as Record<string, unknown>)
+    .find((r) => r.type === "frame_lifecycle")!;
   assert.equal(parsed.lifecycleOutcome, "eval_error");
   assert.equal(parsed.reason, "eval:rpc_error_unspecified");
 });

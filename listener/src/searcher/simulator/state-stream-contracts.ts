@@ -71,6 +71,7 @@ export interface WarmProfitableCandidatePayload {
   readonly amountInWeth: string;
   readonly amountInRaw: string;
   readonly grossProfitWeth: string;
+  readonly grossProfitRaw?: string;
   readonly estNetWei: string;
   readonly gasUsed: string;
   readonly preRefundInnerGasUsed?: string;
@@ -147,6 +148,9 @@ export interface ColdCompileEvent {
   readonly graphGeneration: number;
   readonly callbackEmittedAtMs: number;
   readonly routes: readonly RfqOrColdRouteHandoff[];
+  readonly missingProbeEdgeIds?: readonly string[];
+  /** Static edges lacking pre-registered single-leg self-heal probes (`P0-03C`). */
+  readonly missingStaticSelfHealEdgeIds?: readonly string[];
 }
 
 export interface RevokeBundleEvent {
@@ -224,6 +228,8 @@ export interface InvalidateExecutionContextRequest {
   readonly newHeadHash: string;
   readonly newHeadTimestampSec: number;
   readonly nowMs: number;
+  /** Monotonic execution epoch incremented on every observed head/reorg (`P0-01`). */
+  readonly executionEpoch?: number;
 }
 
 export interface InvalidateExecutionContextResult {
@@ -253,6 +259,8 @@ export interface PropAmmR2ProbeSpec {
   readonly diagnosticKeyHex?: string;
   readonly diagnosticFlowHashes?: readonly string[];
   readonly isStandby?: boolean;
+  readonly slotIndex?: number;
+  readonly conflictResources?: readonly string[];
 }
 
 export interface R2ProbeRegistrationAudit {
@@ -281,6 +289,18 @@ export interface RefreshedBaseQuoteEntry {
   readonly stateResourceKeys: readonly string[];
 }
 
+export interface HotInternalAccountOverrideWire {
+  readonly address: string;
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly codeHex?: string;
+  readonly codeBundleId?: string;
+  readonly stateClear?: boolean;
+  readonly stateDiff?: ReadonlyArray<readonly [string, string]>;
+  /** Marks this override as strictly R2/probe-only so it is NEVER injected into R3a (`P0-05`). */
+  readonly isR2ProbeOnly?: boolean;
+}
+
 export interface CommitBlockStateRequest {
   readonly chainId: number;
   readonly headNumber: number;
@@ -293,6 +313,10 @@ export interface CommitBlockStateRequest {
   readonly gasUsed: number;
   readonly targetBlock: number;
   readonly graphGeneration: number;
+  /** Monotonic execution epoch captured when block `H` pricing started (`P0-01`). */
+  readonly executionEpoch?: number;
+  /** True when refreshing compiler authority on the SAME committed head hash (`P0-03B`). */
+  readonly isAuthorityRefresh?: boolean;
   readonly wethAddress: string;
   readonly executorAddress: string;
   readonly ownerAddress: string;
@@ -307,6 +331,8 @@ export interface CommitBlockStateRequest {
   readonly r2DefaultRecorderCodeBundleId?: string;
   readonly r2HarnessAddresses?: readonly string[];
   readonly baseProbeRequiredCodeBundleIds?: readonly string[];
+  /** Dedicated R2-only probe overrides (BatchProbe owner code, diagnostic slots) never leaked into R3a (`P0-05`). */
+  readonly r2OnlyProbeOverrides?: readonly HotInternalAccountOverrideWire[];
   readonly preCommitFailedProbes?: ReadonlyArray<readonly [string, string]>;
 }
 
@@ -323,6 +349,36 @@ export interface SwapJointSessionRequest {
   readonly headHash: string;
   readonly graphGeneration: number;
   readonly reason: string;
+}
+
+// ============================================================================
+// 5b. Active Submission State (`P0-10`)
+// ============================================================================
+
+export interface RecordSubmittedSnapshotRequest {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock: number;
+  readonly parentBlock: number;
+  readonly parentBlockHash: string;
+  readonly logicalReplacementUuid: string;
+  readonly cancelGen: number;
+  /** Monotonic builder replacement revision (`P0-10`). */
+  readonly revision?: number;
+  readonly quoteExpiryMs: number;
+  readonly pinnedVenueKeys: readonly string[];
+  readonly pinnedVenueVersions?: ReadonlyArray<readonly [string, number]>;
+  readonly sharedStateVersions?: ReadonlyArray<readonly [string, number]>;
+  readonly edgeIds: readonly string[];
+  readonly submissionId?: string;
+  readonly wave?: number;
+}
+
+export interface RestoreActiveSubmittedRequest {
+  readonly streamName: string;
+  readonly targetBlock: number;
+  readonly active: RecordSubmittedSnapshotRequest | null;
 }
 
 // ============================================================================

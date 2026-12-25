@@ -38,6 +38,7 @@ import {
   type StateCallControl,
 } from "../../shared/state/state-backend.js";
 import { isLoopbackRpcUrl } from "../../shared/rpc/gzip-json-rpc-provider.js";
+import { SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP } from "../simulator/state-stream-contracts.js";
 import type { ResolvedPlanNode } from "../../shared/types/plan.js";
 import { createAdapterFamilyExactQuoteCache } from "../adapter-family-exact-quote-cache.js";
 import {
@@ -815,6 +816,10 @@ export function createBlockScanPriceRuntime(input: {
   checkStartupPrices?: (effective: EffectiveMidSnapshot, edges: readonly TokenEdge[]) => void;
   requireFreshStartupDirections?: () => ReadonlySet<string> | undefined;
   extraTouchedStateKeys?: () => ReadonlySet<string> | undefined;
+  /** Production read-only pre-pricing force-refresh edge IDs (e.g. Rust SingleLegSelfHealer, cap 2,048). */
+  getDynamicForceRefreshEdgeIds?: () => readonly string[];
+  /** Captures pure on-chain block touched state keys BEFORE merging dynamic force-refresh keys. */
+  onOnChainTouchedStateKeysObserved?: (keys: ReadonlySet<string>) => void;
   selectedAuthority?: (req: {
     purpose: StrictSessionRequest["purpose"];
     source: CanonicalSource;
@@ -1195,14 +1200,48 @@ export function createBlockScanPriceRuntime(input: {
               previous: EffectiveMidSnapshot | undefined,
               touchedStateKeys: ReadonlySet<string> | undefined,
             ) => {
+              const pureOnChainTouched = reuse?.actualTouchedBeforeForcedRefresh ?? touchedStateKeys;
+              if (pureOnChainTouched) {
+                input.onOnChainTouchedStateKeysObserved?.(new Set<string>(pureOnChainTouched));
+              }
               const extraTouched =
                 previous && previous === reuse?.previous
                   ? input.extraTouchedStateKeys?.()
                   : undefined;
-              const effectiveTouchedStateKeys =
+              const dynamicForceRefreshRaw =
+                previous && previous === reuse?.previous && input.getDynamicForceRefreshEdgeIds
+                  ? readBoundedDynamicForceRefreshEdgeIds(input.getDynamicForceRefreshEdgeIds)
+                  : undefined;
+              const dynamicForceRefresh =
+                dynamicForceRefreshRaw && dynamicForceRefreshRaw.length > 0
+                  ? resolveDynamicForceRefreshInputs(
+                      dynamicForceRefreshRaw,
+                      quoteEdges,
+                      pricing.pricingStateKeyByEdgeKey,
+                      SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+                    )
+                  : undefined;
+              const baseTouchedWithExtra =
                 extraTouched && extraTouched.size > 0
                   ? new Set([...(touchedStateKeys ?? []), ...extraTouched])
                   : touchedStateKeys;
+              const effectiveTouchedStateKeys =
+                dynamicForceRefresh && dynamicForceRefresh.touchedStateKeys.size > 0
+                  ? new Set([
+                      ...(baseTouchedWithExtra ?? []),
+                      ...dynamicForceRefresh.touchedStateKeys,
+                    ])
+                  : baseTouchedWithExtra;
+              const staticRequireFresh =
+                previous && previous === reuse?.previous
+                  ? input.requireFreshStartupDirections?.()
+                  : undefined;
+              const effectiveRequireFreshEdgeIds =
+                dynamicForceRefresh && dynamicForceRefresh.edgeIds.size > 0
+                  ? staticRequireFresh && staticRequireFresh.size > 0
+                    ? new Set([...staticRequireFresh, ...dynamicForceRefresh.edgeIds])
+                    : dynamicForceRefresh.edgeIds
+                  : staticRequireFresh;
               return buildEffectiveMids({
                 pricing,
                 quoteGraph: reuse?.quoteGraph,
@@ -1217,17 +1256,14 @@ export function createBlockScanPriceRuntime(input: {
                 ...(reuse?.perBlockRefreshStateKeys
                   ? { perBlockRefreshStateKeys: reuse.perBlockRefreshStateKeys }
                   : {}),
-                requireFreshEdgeIds:
-                  previous && previous === reuse?.previous
-                    ? input.requireFreshStartupDirections?.()
-                    : undefined,
+                requireFreshEdgeIds: effectiveRequireFreshEdgeIds,
                 ...(() => {
                   const observed = reuse?.actualTouchedBeforeForcedRefresh;
                   if (
                     !observed ||
                     !previous ||
                     previous !== reuse.previous ||
-                    effectiveTouchedStateKeys !== reuse.touchedStateKeys
+                    baseTouchedWithExtra !== reuse.touchedStateKeys
                   ) {
                     return {};
                   }
@@ -2965,6 +3001,13 @@ export interface AssembleLiveBlockScanRuntimeInput {
   readonly admitCandidateSelectors?: boolean;
   /** Optional CLI-requested selectors to force re-quote on warm (e.g. replay --refresh-selectors). */
   readonly forceRefreshSelectors?: ReadonlySet<string>;
+  /**
+   * Independent production read-only pre-pricing force-refresh edge IDs provider (`P0-01`, cap 2,048).
+   * Read BEFORE BlockScan incremental pricing on each new block `H` and merged strictly in-memory
+   * (NEVER pollutes L0 `touched.json` or L0 fingerprint; completely separate from test-only
+   * `forceRefreshSelectors`).
+   */
+  readonly getDynamicForceRefreshEdgeIds?: () => readonly string[];
   /** Optional extra-refresh hook for acceptance tests (runs within L0-matched continuation only). */
   readonly computeExtraRefresh?: (restored: EffectiveMidSnapshot) => {
     readonly touchedStateKeys: ReadonlySet<string>;
@@ -3910,9 +3953,35 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const verifiedObservedHeaders = createVerifiedObservedHeaderCache(
     VERIFIED_OBSERVED_HEADERS_MAX_ENTRIES,
   );
+  const observedHeadListeners = new Set<
+    (head: CachedBlockScanObservedHeader) => void
+  >();
+  let lastObservedHeadKey = "";
+  const onObservedHead = (
+    listener: (head: CachedBlockScanObservedHeader) => void,
+  ): (() => void) => {
+    observedHeadListeners.add(listener);
+    return () => {
+      observedHeadListeners.delete(listener);
+    };
+  };
   const rememberObservedHeader = (
     block: BlockScanObservedHeader,
-  ): CachedBlockScanObservedHeader => verifiedObservedHeaders.remember(block);
+  ): CachedBlockScanObservedHeader => {
+    const observed = verifiedObservedHeaders.remember(block);
+    const headKey = `${observed.number}:${observed.hash}`;
+    if (headKey !== lastObservedHeadKey) {
+      lastObservedHeadKey = headKey;
+      for (const listener of [...observedHeadListeners]) {
+        try {
+          listener(observed);
+        } catch {
+          // Isolate head-observation listeners from BlockScan ingestion.
+        }
+      }
+    }
+    return observed;
+  };
   const startupExecutionPreflight = blockScanRethTransportScheduler
     ? createLiveStartupExecutionPreflight({
         rpcUrl,
@@ -4048,6 +4117,16 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1";
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
   let pendingExtraTouchedStateKeys: ReadonlySet<string> | undefined;
+  let dynamicForceRefreshEdgeIdsProvider: (() => readonly string[]) | undefined =
+    input.getDynamicForceRefreshEdgeIds;
+  let lastOnChainBlockTouchedKeys: ReadonlySet<string> = new Set();
+  const setDynamicForceRefreshEdgeIdsProvider = (
+    providerFn: (() => readonly string[]) | undefined,
+  ): void => {
+    dynamicForceRefreshEdgeIdsProvider = providerFn;
+  };
+  const readDynamicForceRefreshEdgeIds = (): readonly string[] =>
+    readBoundedDynamicForceRefreshEdgeIds(dynamicForceRefreshEdgeIdsProvider);
   const flashEntryTokens =
     flashTokens.length > 0
       ? new Set([
@@ -4093,6 +4172,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     checkStartupPrices: checkFirstPrices,
     requireFreshStartupDirections: () => pendingFreshStartupDirections,
     extraTouchedStateKeys: () => pendingExtraTouchedStateKeys,
+    getDynamicForceRefreshEdgeIds: readDynamicForceRefreshEdgeIds,
+    onOnChainTouchedStateKeysObserved: (keys) => {
+      lastOnChainBlockTouchedKeys = keys;
+    },
     fixedEffectiveWethInput: blockScanStageSettings.fixedEffectiveWethInput,
     blockScanRuntimeAbort,
     blockScanRethTransportScheduler,
@@ -6118,6 +6201,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     zombieR2LocalDisabled,
     lastPublicationObserverTiming: () => lastPublicationObserverTiming,
     onPricingPublished,
+    onObservedHead,
+    setDynamicForceRefreshEdgeIdsProvider,
+    readDynamicForceRefreshEdgeIds,
+    lastOnChainBlockTouchedStateKeys: (): ReadonlySet<string> => lastOnChainBlockTouchedKeys,
     waitForInitialPriceCatchup: (signal?: AbortSignal) =>
       initialCatchupTracker.waitForInitialPriceCatchup(signal),
     isInitialPriceCatchupReady: () => initialCatchupTracker.isReady(),
@@ -6650,4 +6737,108 @@ export async function classifyReceiptPhysicalPoolEdges(input: {
     isRoutable: () => true,
     isNonPriceImpactEdge: (id) => readySummary.nonPriceImpactEdgeIds.has(id),
   }).directPhysicalEdgeIds;
+}
+
+export const MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
+
+const dynamicForceRefreshEdgeIndexCache = new WeakMap<
+  readonly TokenEdge[],
+  Map<string, TokenEdge>
+>();
+
+function getOrBuildEdgeIndexById(edges: readonly TokenEdge[]): Map<string, TokenEdge> {
+  const cached = dynamicForceRefreshEdgeIndexCache.get(edges);
+  if (cached) return cached;
+  const map = new Map<string, TokenEdge>();
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i]!;
+    const key = blockScanEdgeKey(edge);
+    if (!map.has(key)) map.set(key, edge);
+    if (edge.canonicalEdgeId && !map.has(edge.canonicalEdgeId)) {
+      map.set(edge.canonicalEdgeId, edge);
+    }
+  }
+  dynamicForceRefreshEdgeIndexCache.set(edges, map);
+  return map;
+}
+
+/**
+ * Safely invokes a production read-only dynamic force-refresh edge IDs provider (`P0-01`),
+ * deduplicating and clamping strictly to `cap` (`2,048`). Never throws into BlockScan pricing.
+ */
+export function readBoundedDynamicForceRefreshEdgeIds(
+  provider: (() => readonly string[]) | undefined,
+  cap = MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS,
+): readonly string[] {
+  if (!provider) return Object.freeze([]);
+  const hardCap = Math.max(0, Math.min(MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, Math.trunc(cap)));
+  if (hardCap === 0) return Object.freeze([]);
+  let rawList: readonly string[];
+  try {
+    rawList = provider();
+  } catch {
+    return Object.freeze([]);
+  }
+  if (!Array.isArray(rawList) || rawList.length === 0) return Object.freeze([]);
+  const seen = new Set<string>();
+  const bounded: string[] = [];
+  for (let i = 0; i < rawList.length && bounded.length < hardCap; i++) {
+    const raw = rawList[i];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    bounded.push(trimmed);
+  }
+  return Object.freeze(bounded);
+}
+
+/**
+ * Resolves bounded dynamic force-refresh edge IDs (e.g. from Rust `getForceRefreshEdgeIds()`,
+ * cap `2,048`) into non-persistent in-memory `{ edgeIds, touchedStateKeys }` merged BEFORE
+ * BlockScan incremental pricing runs on block `H` (`P0-01`).
+ *
+ * Strictly in-memory: NEVER mutates L0 `touched.json`, continuation snapshots, or L0 fingerprint,
+ * and completely decoupled from the test-only `forceRefreshSelectors` switch.
+ */
+export function resolveDynamicForceRefreshInputs(
+  rawEdgeIds: readonly string[],
+  edges: readonly TokenEdge[],
+  pricingStateKeyByEdgeKey?: ReadonlyMap<string, string>,
+  cap = MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS,
+): {
+  readonly edgeIds: ReadonlySet<string>;
+  readonly touchedStateKeys: ReadonlySet<string>;
+} {
+  const hardCap = Math.max(0, Math.min(MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, Math.trunc(cap)));
+  const edgeIds = new Set<string>();
+  const touchedStateKeys = new Set<string>();
+  if (hardCap === 0 || rawEdgeIds.length === 0) {
+    return { edgeIds, touchedStateKeys };
+  }
+  const byId = getOrBuildEdgeIndexById(edges);
+  let accepted = 0;
+  for (let i = 0; i < rawEdgeIds.length && accepted < hardCap; i++) {
+    const raw = rawEdgeIds[i];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    accepted++;
+    const matchedEdge = byId.get(trimmed);
+    if (matchedEdge) {
+      const canonicalKey = blockScanEdgeKey(matchedEdge);
+      edgeIds.add(canonicalKey);
+      const stateKey = (
+        pricingStateKeyByEdgeKey?.get(canonicalKey) ??
+        matchedEdge.stateResourceKey ??
+        matchedEdge.target
+      ).toLowerCase();
+      if (stateKey.length > 0) touchedStateKeys.add(stateKey);
+    } else {
+      // Allow direct state-key or edge-id passthrough (e.g. unit tests / pool state keys).
+      edgeIds.add(trimmed);
+      touchedStateKeys.add(trimmed.toLowerCase());
+    }
+  }
+  return { edgeIds, touchedStateKeys };
 }

@@ -692,7 +692,7 @@ function normalizeTraceCallPath(path: string | readonly number[] | undefined): s
   return typeof path === "string" ? path : "";
 }
 
-function isStrictDescendantCallPath(ancestor: string, descendant: string): boolean {
+export function isStrictDescendantCallPath(ancestor: string, descendant: string): boolean {
   if (ancestor === descendant) return false;
   return ancestor === "" ? descendant !== "" : descendant.startsWith(`${ancestor},`);
 }

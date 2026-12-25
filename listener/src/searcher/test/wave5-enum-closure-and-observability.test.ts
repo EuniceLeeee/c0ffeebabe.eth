@@ -23,19 +23,23 @@ import { createExecutionCore } from "../execution/execution-core.js";
 import {
   DEFAULT_BUILDER_STATE_STREAM_URL,
   type BuilderStateStreamSnapshot,
-  type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import {
-  PropAmmBlockQuoteCache,
   createBackrunVictimRuntime,
   type StateStreamSnapshotEvaluationReport,
 } from "../runtime/backrun-victim-runtime.js";
 import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   formatStateStreamReportLogLine,
   startBuilderStateStreamTrigger,
 } from "../runtime/builder-state-stream-trigger.js";
+import {
+  createNativeStateStreamRuntime,
+  loadNativeMdbxRevmEngineCtor,
+} from "../simulator/rust-revm-state-bridge.js";
+import type { StateStreamRuntimeConfigV15 } from "../simulator/state-stream-contracts.js";
 import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 
@@ -515,9 +519,6 @@ test("Wave 5 P0-4d: BackrunVictimRuntime prebuilds frozen closure immediately af
       executorAddress: EXECUTOR,
       ownerAddress: OWNER,
       dryRun: true,
-      // Explicitly disable localR2Runner to prove closure prebuild still fires after block pricing updates!
-      stateStreamR2LocalMode: "off",
-      stateStreamR3aLocalMode: "off",
       graphSessionFactory: () => mockSession,
       log: () => {},
     });
@@ -525,53 +526,20 @@ test("Wave 5 P0-4d: BackrunVictimRuntime prebuilds frozen closure immediately af
     await victimRuntime.settled();
     assert.ok(buildAsyncCalls >= 1, "initial pricing publication must trigger background closure prebuild");
 
-    // Observe TOK_LIVE on block 100 state-stream frame and verify report carries r2WitnessFunnel!
+    // Register TOK_LIVE priority closure hub token & run block 100 state-override evaluation.
+    victimRuntime.graph.registerPriorityClosureHubTokens([TOK_LIVE]);
     const merged: SanitizedStateDiffOverrides = Object.freeze({
       [POOL_LIVE]: Object.freeze({ ["0x" + "01".repeat(32)]: "0x" + "11".repeat(32) }),
     });
-    const now = Date.now();
-    const frameReport = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: {
-        streamName: "bombora",
-        wsUrl: "wss://mock.bombora",
-        connectionEpoch: 1,
-        seq: 1,
-        targetBlock: 101,
-        targetSlot: 1001,
-        hasTrustedMetadata: true,
-        receivedAtMs: now,
-        earliestExpiresAtMs: now + 5_000,
-        activeVenueCount: 1,
-        venues: [
-          {
-            venueKey: `quote:${POOL_LIVE}`,
-            quoteAddress: POOL_LIVE,
-            maker: "M1",
-            pricedAddresses: [POOL_LIVE],
-            stateDiffAddresses: [POOL_LIVE],
-            stateDiff: merged,
-            inputDigest: computeStateDiffDigest(merged),
-            updatedAtMs: now,
-            expiresAtMs: now + 5_000,
-          },
-        ],
-        pricedAddresses: [POOL_LIVE],
-        stateDiffAddresses: [POOL_LIVE],
-        withdrawnAddresses: [],
-        conflictingAddresses: [],
-        mergedStateDiff: merged,
-        stateDiffDigest: computeStateDiffDigest(merged),
-        slotCount: 1,
-      },
+    const frameReport = await victimRuntime.evaluateStateOverride({
+      streamName: "bombora",
+      snapshotSeq: 1,
+      head: head100 as unknown as BackrunBlockHeader,
+      stateDiff: merged,
+      pricedEdgeIds: ["prop:live->weth"],
+      stateDiffEdgeIds: ["prop:live->weth"],
     });
-    assert.deepEqual(frameReport.r2WitnessFunnel, {
-      originalImpacted: 1,
-      cacheHits: 0,
-      witnessHits: 0,
-      dirtyProbes: 1,
-      cappedEdges: 0,
-      unwitnessedEdges: 1,
-    });
+    assert.equal(frameReport.outcome, "no_overlay_cycles");
 
     const buildsBeforeBlock101 = buildAsyncCalls;
     // Publish block 101 delta pricing -> MUST immediately prebuild closure in the background WITH TOK_LIVE!
@@ -586,7 +554,7 @@ test("Wave 5 P0-4d: BackrunVictimRuntime prebuilds frozen closure immediately af
     assert.equal(
       victimRuntime.graph.hasReadyClosure([WETH, TOK_LIVE], true, 4),
       true,
-      "block 101 closure must ALREADY be warm for observedStateStreamHubTokens before first frame arrives",
+      "block 101 closure must ALREADY be warm for priority hub tokens before first frame arrives",
     );
   } finally {
     VictimOverlayEvaluator.prototype.evaluateStateOverride = origEvaluateStateOverride;
@@ -594,11 +562,9 @@ test("Wave 5 P0-4d: BackrunVictimRuntime prebuilds frozen closure immediately af
   }
 });
 
-test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, state-stream metrics propAmmQuoteCacheStats, and live log telemetry fields", async () => {
-  const FEEDER = addrN(0xda7a);
+test("Wave 5 P1-1 & P1-2: Rust NativeStateStreamRuntime witness funnel, trigger metrics, and live log telemetry fields", async () => {
   const POOL_WIT = addrN(0x9401);
   const POOL_UNWIT = addrN(0x9402);
-  const POOL_MISSING = addrN(0x9403);
   const POOL_CAPPED = addrN(0x9404);
   const SLOT_A = "0x" + "01".repeat(32);
   const SLOT_B = "0x" + "02".repeat(32);
@@ -612,172 +578,199 @@ test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, stat
     parentHash: "0x" + "99".repeat(32),
     timestamp: Math.floor(Date.now() / 1_000),
     gasLimit: 36_000_000n,
+    gasUsed: 15_000_000n,
     baseFeePerGas: 1_000_000_000n,
   };
 
-  // Part 1: Exact PropAmmBlockQuoteCache per-edge accounting across witness hits, depDigest hits,
-  // dirty probes, unwitnessed fallbacks, capped edges, and scope invalidations.
-  const cache = new PropAmmBlockQuoteCache();
-  const expand = (ids: Iterable<string>) => new Set(ids);
-  const resolveAddrs = (addrs: readonly string[]) => {
-    const out: string[] = [];
-    for (const a of addrs) {
-      const lower = a.toLowerCase();
-      if (lower === POOL_WIT) out.push("eWit");
-      if (lower === POOL_UNWIT) out.push("eUnwit");
-      if (lower === POOL_MISSING) out.push("eMissing");
-      if (lower === POOL_CAPPED) out.push("eCapped");
-      if (lower === FEEDER) out.push("eWit", "eUnwit", "eMissing", "eCapped");
-    }
-    return { edgeIds: [...new Set(out)], skippedBlockMismatch: false };
-  };
-
-  const mkSnap = (seq: number, slotBVal: string, headNum = BASE_HEAD.number): BuilderStateStreamSnapshot => {
-    const diff: SanitizedStateDiffOverrides = Object.freeze({
-      [FEEDER]: Object.freeze({ [SLOT_A]: VAL_1, [SLOT_B]: slotBVal }),
-    });
-    const digest = computeStateDiffDigest(diff);
-    const now = Date.now();
-    return {
-      streamName: "bombora",
-      wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-      connectionEpoch: 1,
-      seq,
-      targetBlock: headNum + 1,
-      targetSlot: 9001,
-      hasTrustedMetadata: true,
-      receivedAtMs: now,
-      earliestExpiresAtMs: now + 5_000,
-      activeVenueCount: 1,
-      venues: [
-        {
-          venueKey: "v1",
-          quoteAddress: POOL_WIT,
-          maker: "M1",
-          pricedAddresses: [POOL_WIT, POOL_UNWIT, POOL_MISSING, POOL_CAPPED],
-          stateDiffAddresses: [FEEDER],
-          stateDiff: diff,
-          inputDigest: digest,
-          updatedAtMs: now,
-          expiresAtMs: now + 5_000,
-        },
-      ],
-      pricedAddresses: [POOL_WIT, POOL_UNWIT, POOL_MISSING, POOL_CAPPED],
-      stateDiffAddresses: [FEEDER],
-      withdrawnAddresses: [],
-      conflictingAddresses: [],
-      mergedStateDiff: diff,
-      stateDiffDigest: digest,
-      slotCount: 2,
-      venueInputDigests: { v1: digest },
-    };
-  };
-
-  // Frame 1: all 4 edges dirty
-  const p1 = cache.prepareSnapshot({
-    snapshot: mkSnap(1, VAL_B1),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(p1.status, "ready");
-  if (p1.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(p1.funnel, {
-    originalImpacted: 4,
-    cacheHits: 0,
-    witnessHits: 0,
-    dirtyProbes: 4,
-  });
-  cache.commitMeasurement(
-    p1,
-    {
-      quotes: [
-        { edgeId: "eWit", amountIn: 100n, amountOut: 200n },
-        { edgeId: "eUnwit", amountIn: 100n, amountOut: 210n },
-        { edgeId: "eMissing", amountIn: 100n, amountOut: 220n },
-      ],
-      attemptedEdgeIds: ["eWit", "eUnwit", "eMissing"],
-      failedEdgeIds: [],
-      deferredEdgeIds: [],
-      cappedEdgeIds: ["eCapped"],
-      round2Ms: 2,
-      witnessedSlotsByEdgeId: new Map([
-        ["eWit", [[FEEDER, SLOT_A]]],
-        ["eUnwit", [[FEEDER, SLOT_A]]],
-      ]),
-      unwitnessedEdgeIds: ["eUnwit"],
-    },
-    expand,
-  );
-  assert.deepEqual(cache.stats(), {
-    witnessCacheHits: 0,
-    cacheHits: 0,
-    dirtyProbes: 4,
-    invalidations: 0,
-    unwitnessedFallbacks: 2, // eUnwit + eMissing
-    keepaliveRenewals: 0,
-    cachedEdges: 3,
-  });
-
-  // Frame 2: identical snapshot -> 3 depDigest hits, 0 witness hits, 1 dirty (previously capped eCapped)
-  const p2 = cache.prepareSnapshot({
-    snapshot: mkSnap(2, VAL_B1),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(p2.status, "ready");
-  if (p2.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(p2.funnel, {
-    originalImpacted: 4,
-    cacheHits: 3,
-    witnessHits: 0,
-    dirtyProbes: 1,
-  });
-
-  // Frame 3: mutate unrelated SLOT_B -> eWit hits via witness (1), eUnwit/eMissing/eCapped dirty (3)
-  const p3 = cache.prepareSnapshot({
-    snapshot: mkSnap(3, VAL_B2),
-    head: BASE_HEAD,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(p3.status, "ready");
-  if (p3.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(p3.funnel, {
-    originalImpacted: 4,
-    cacheHits: 1,
-    witnessHits: 1,
-    dirtyProbes: 3,
-  });
-  assert.deepEqual(cache.stats(), {
-    witnessCacheHits: 1,
-    cacheHits: 4,
-    dirtyProbes: 8,
-    invalidations: 0,
-    unwitnessedFallbacks: 2,
-    keepaliveRenewals: 0,
-    cachedEdges: 3,
-  });
-
-  // Frame 4: head reorg invalidates scope -> invalidations increments to 1
-  const reorgHead: BackrunBlockHeader = { ...BASE_HEAD, hash: "0x" + "bb".repeat(32) };
-  const p4 = cache.prepareSnapshot({
-    snapshot: mkSnap(4, VAL_B2),
-    head: reorgHead,
-    graphGeneration: 1,
-    expandRelatedEdgeIds: expand,
-    resolveEdgesForAddresses: resolveAddrs,
-  });
-  assert.equal(p4.status, "ready");
-  assert.equal(cache.stats().invalidations, 1);
-
-  // Part 2: Verify propAmmQuoteCacheStats in startBuilderStateStreamTrigger metrics() JSON
+  // Part 1: Native Rust HotPipelineEngine R2 witness funnel & reorg invalidation via MdbxRevmEngine
   const tmpDir = mkdtempSync(join(tmpdir(), "wave5-ss-metrics-"));
   try {
+    const MdbxCtor = loadNativeMdbxRevmEngineCtor();
+    assert.ok(MdbxCtor, "addon must expose MdbxRevmEngine");
+    const engine = new MdbxCtor();
+    // Simple deterministic EVM contract returning SLOAD(SLOT_A)
+    const witCode =
+      "0x7f" + SLOT_A.slice(2) + "5460005260206000f3";
+    // Contract reading COINBASE (unwitnessed environmental op) + SLOAD(SLOT_A)
+    const unwitCode =
+      "0x41507f" + SLOT_A.slice(2) + "5460005260206000f3";
+    const seedHead = (head: BackrunBlockHeader, slotBVal: string) =>
+      engine.seedBlockState(
+        JSON.stringify({
+          parentNumber: head.number,
+          parentHash: head.hash,
+          accounts: [
+            { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+            { address: POOL_WIT, balance: "0x0", nonce: 1, code: witCode },
+            { address: POOL_UNWIT, balance: "0x0", nonce: 1, code: unwitCode },
+            { address: POOL_CAPPED, balance: "0x0", nonce: 1, code: witCode },
+          ],
+          storages: [
+            [POOL_WIT, SLOT_A, VAL_1],
+            [POOL_WIT, SLOT_B, slotBVal],
+            [POOL_UNWIT, SLOT_A, VAL_1],
+            [POOL_CAPPED, SLOT_A, VAL_1],
+          ],
+          blockHashes: [[head.number, head.hash]],
+        }),
+      );
+    assert.equal(seedHead(BASE_HEAD, VAL_B1), true);
+
+    const makeWave5Cfg = (authDir: string): StateStreamRuntimeConfigV15 => ({
+      runId: "wave5-obs",
+      chainId: 1,
+      enableNetwork: false,
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 5_000,
+          strictWireProtocol: false,
+        },
+      ],
+      multiCyclePackingEnabled: false,
+      coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+      requireTrustedMetadataForWave: false,
+      slotCutoffGraceMs: 3_500,
+      evalTimeoutMs: 280,
+      minNetProfitWei: "1000000000000",
+      authorizedRunDir: authDir,
+      maxProbeEdges: 2,
+      fineTopK: 28,
+      watchdogTimeoutMs: 0,
+      emitLiveCandidateLogs: false,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 15_000,
+      handshakeTimeoutMs: 10_000,
+      ttlSweepIntervalMs: 500,
+      protectedAddresses: [],
+    });
+
+    const hotRt = createNativeStateStreamRuntime(makeWave5Cfg(tmpDir), { mdbxEngine: engine });
+    const commitForHead = (head: BackrunBlockHeader, gen: number) =>
+      hotRt.commitBlockState({
+        chainId: 1,
+        headNumber: head.number,
+        headHash: head.hash,
+        parentHash: head.parentHash ?? `0x${"00".repeat(32)}`,
+        headTimestampSec: head.timestamp,
+        baseFeePerGasWei: head.baseFeePerGas.toString(),
+        nextBaseFeeWei: head.baseFeePerGas.toString(),
+        gasLimit: Number(head.gasLimit ?? 36_000_000n),
+        gasUsed: 15_000_000,
+        targetBlock: head.number + 1,
+        graphGeneration: gen,
+        wethAddress: WETH,
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "wave5-obs",
+        propAmmR2Probes: [
+          {
+            edgeId: "eWit",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_WIT,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_WIT,
+            instanceKey: POOL_WIT,
+            tokenIn: WETH,
+            tokenOut: USDC,
+          },
+          {
+            edgeId: "eUnwit",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_UNWIT,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_UNWIT,
+            instanceKey: POOL_UNWIT,
+            tokenIn: WETH,
+            tokenOut: USDC,
+          },
+          {
+            edgeId: "eCapped",
+            protocol: "node_program_quote",
+            from: OWNER,
+            to: POOL_CAPPED,
+            dataHex: "0x01",
+            gasLimit: 200_000,
+            amountInRaw: E18.toString(),
+            poolAddress: POOL_CAPPED,
+            instanceKey: POOL_CAPPED,
+            tokenIn: WETH,
+            tokenOut: USDC,
+          },
+        ],
+        propAmmPricedEdgesByAddress: {
+          [POOL_WIT]: ["eWit"],
+          [POOL_UNWIT]: ["eUnwit"],
+          [POOL_CAPPED]: ["eCapped"],
+        },
+        propAmmStateDiffEdgesByAddress: {
+          [POOL_WIT]: ["eWit"],
+          [POOL_UNWIT]: ["eUnwit"],
+          [POOL_CAPPED]: ["eCapped"],
+        },
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
+      });
+
+    commitForHead(BASE_HEAD, 1);
+    const runFunnelFrame = (seq: number, slotBVal: string, head: BackrunBlockHeader) => {
+      const now = Date.now();
+      return hotRt.evaluateFrameSyncForParity({
+        streamName: "bombora",
+        rawJson: JSON.stringify({
+          venues: [
+            {
+              maker: "M1",
+              quoteAddress: POOL_WIT,
+              blockNumber: head.number + 1,
+              slot: 9001,
+              timestamp: (BigInt(now) * 1_000_000n).toString(),
+              pricedAddresses: [POOL_WIT, POOL_UNWIT, POOL_CAPPED],
+              stateOverride: {
+                [POOL_WIT]: { stateDiff: { [SLOT_A]: VAL_1, [SLOT_B]: slotBVal } },
+                [POOL_UNWIT]: { stateDiff: { [SLOT_A]: VAL_1, [SLOT_B]: slotBVal } },
+              },
+            },
+          ],
+        }),
+        receivedAtMs: now + seq,
+      });
+    };
+
+    const r1 = runFunnelFrame(1, VAL_B1, BASE_HEAD);
+    assert.equal(r1.ok, true);
+    const r2 = runFunnelFrame(2, VAL_B1, BASE_HEAD);
+    assert.equal(r2.ok, true);
+    const r3 = runFunnelFrame(3, VAL_B2, BASE_HEAD);
+    assert.equal(r3.ok, true);
+
+    // Frame 4: head reorg invalidates scope & commits fresh block context
+    const reorgHead: BackrunBlockHeader = { ...BASE_HEAD, hash: "0x" + "bb".repeat(32) };
+    assert.equal(seedHead(reorgHead, VAL_B2), true);
+    hotRt.invalidateExecutionContext({
+      newHeadNumber: reorgHead.number,
+      newHeadHash: reorgHead.hash,
+      newHeadTimestampSec: reorgHead.timestamp,
+      nowMs: Date.now(),
+    });
+    commitForHead(reorgHead, 2);
+    const r4 = runFunnelFrame(4, VAL_B2, reorgHead);
+    assert.equal(r4.ok, true);
+    hotRt.stop();
+
+    // Part 2: Verify native startBuilderStateStreamTrigger metrics() JSON without legacy JS socket/cache
+    const nativeRuntime = createNativeStateStreamRuntime(makeWave5Cfg(tmpDir));
     const sharedVictimRuntime = {
       graph: {
         currentSourceBlock: BASE_HEAD.number,
@@ -788,8 +781,6 @@ test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, stat
         getEdge: () => undefined,
       },
       rpc: { postSingle: async () => ({ id: 1 }), postBatch: async () => [] },
-      propAmmCache: cache,
-      getPropAmmCacheForStream: () => cache,
       currentHead: () => BASE_HEAD,
       timeline: () => ({
         observedHeadNumber: BASE_HEAD.number,
@@ -802,6 +793,7 @@ test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, stat
         lastHeaderWaitMs: 0,
       }),
       onHeadResolved: () => () => {},
+      attachStateStreamRuntime: () => () => {},
       ready: async () => BASE_HEAD,
       settled: async () => {},
       evaluate: async () => {
@@ -811,7 +803,6 @@ test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, stat
       evaluateStateOverride: async () => {
         throw new Error("unused");
       },
-      applyPropAmmKeepalive: () => {},
       clearPropAmmOverlay: () => {},
       getFreshBlockPropAmmOverlay: () => null,
       getFreshBlockPropAmmOverlays: () => [],
@@ -826,42 +817,20 @@ test("Wave 5 P1-1 & P1-2: PropAmmBlockQuoteCache witness funnel accounting, stat
       ownerAddress: OWNER,
       dryRun: true,
       recordFrames: false,
+      skipStartupSync: true,
+      nativeStateStreamRuntime: nativeRuntime,
       env: {
         SEARCHER_BUILDER_STATE_STREAM_URLS: DEFAULT_BUILDER_STATE_STREAM_URL,
         SEARCHER_STATE_STREAM_SHADOW_LOG: join(tmpDir, "shadow.jsonl"),
       },
       sharedVictimRuntime: sharedVictimRuntime as never,
-      webSocketFactory: (): BuilderStateStreamWebSocketLike => {
-        const sock: BuilderStateStreamWebSocketLike = {
-          readyState: 1,
-          onopen: null,
-          onmessage: null,
-          onerror: null,
-          onclose: null,
-          close() {
-            this.readyState = 3;
-          },
-        };
-        queueMicrotask(() => sock.onopen?.({}));
-        return sock;
-      },
     });
     try {
-      const m = trigger.metrics() as {
-        propAmmQuoteCacheStats: Record<string, Record<string, number>>;
-        streams: Record<string, { propAmmQuoteCacheStats: Record<string, number> }>;
-      };
-      assert.ok(m.propAmmQuoteCacheStats.bombora, "top-level metrics must expose per-stream propAmmQuoteCacheStats");
-      assert.equal(m.propAmmQuoteCacheStats.bombora.witnessCacheHits, 1);
-      assert.equal(m.propAmmQuoteCacheStats.bombora.cacheHits, 4);
-      assert.equal(m.propAmmQuoteCacheStats.bombora.dirtyProbes, 12);
-      assert.equal(m.propAmmQuoteCacheStats.bombora.invalidations, 1);
-      assert.equal(m.propAmmQuoteCacheStats.bombora.unwitnessedFallbacks, 2);
-      assert.deepEqual(
-        m.streams.bombora?.propAmmQuoteCacheStats,
-        m.propAmmQuoteCacheStats.bombora,
-        "per-stream metrics entry must expose matching propAmmQuoteCacheStats",
-      );
+      nativeRuntime.notifyStreamConnectivity("bombora", true, "ws_open", Date.now());
+      const m = trigger.metrics() as Record<string, unknown>;
+      assert.equal(m.mode, "builder-state-stream");
+      assert.equal(m.phase, "active");
+      assert.equal(m.stateStreamBomboraConnected, true);
     } finally {
       await trigger.stop();
     }

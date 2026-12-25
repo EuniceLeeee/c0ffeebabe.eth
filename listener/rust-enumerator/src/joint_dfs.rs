@@ -3038,6 +3038,8 @@ struct CachedEndpointPrewarm {
 /// Keeps edges, bigint arena, per-token adjacency, top-K hop selection, CSR arrays,
 /// and worker search buffers resident in Rust so steady-state blocks only recompute
 /// touched tokens instead of repacking and resorting the entire graph.
+pub(crate) type JointDfsSessionHandle = std::sync::RwLock<JointSessionState>;
+
 pub(crate) struct JointSessionState {
     valid: bool,
     base_revision: u64,

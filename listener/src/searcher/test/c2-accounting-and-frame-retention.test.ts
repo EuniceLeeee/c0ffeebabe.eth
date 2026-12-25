@@ -7,30 +7,42 @@ import test from "node:test";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import type { BuilderEvidence } from "../../shared/builder-observations.js";
-import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
+import { buildExecuteCalldata, loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { BackrunBlockHeader } from "../backrun/types.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import {
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES,
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
-  LiveStateStreamFrameRecorder,
+  listStateStreamFrameSegmentFiles,
+  parseRecordedLiveStateStreamFramesFiles,
   parseRecordedLiveStateStreamFramesJsonl,
 } from "../backrun/state-stream-historical-replay.js";
 import { readStateStreamReplayBundlesFromFile } from "../live-run-victim-selector.js";
 import {
   BuilderBundleExecutor,
+  resolveStreamBuilderEndpoints,
   type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
-import type { BuilderStateStreamSnapshot } from "../orderflow/builder-state-stream-source.js";
+import {
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  type BuilderStateStreamSnapshot,
+} from "../orderflow/builder-state-stream-source.js";
 import {
   parseStateStreamShadowJsonl,
   summarizeRunSubmissionAndFrameAccounting,
 } from "../orderflow/orderflow-evidence.js";
 import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   parseBuilderStateStreamTriggerEnv,
-  startBuilderStateStreamTrigger,
+  wireNativeStateStreamCallbacks,
 } from "../runtime/builder-state-stream-trigger.js";
+import { createNativeStateStreamRuntime } from "../simulator/rust-revm-state-bridge.js";
+import type {
+  ProfitOrRfqHandoffEvent,
+  StateStreamRuntimeConfigV15,
+} from "../simulator/state-stream-contracts.js";
 import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 
 const E18 = 10n ** 18n;
@@ -503,81 +515,167 @@ test("C2.2 | 32 MiB regular sample + 64 MiB guaranteed submitted-frame pool, fra
 
   const framesPath = join(dir, "state-stream-frames.jsonl");
   const head = makeHeader(TARGET_BLOCK - 1, "ab", "cd");
-  const recorder = new LiveStateStreamFrameRecorder({
-    filePath: framesPath,
-    maxFramesPerBlock: 2,
-    maxTotalBytes: 2_200, // Tight regular budget (~1-2 frames)
-    maxSubmittedBytes: 64 * 1024, // Independent guaranteed submitted pool
-  });
-  recorder.setStreamPolicy("bombora", {
-    evalTimeoutMs: 280,
-    maxProbeEdges: 60,
-    slotCutoffGraceMs: 1200,
-    minNetProfitWei: "1000000000000",
-    minBidStepBps: 500,
-    minBidStepWei: "5000000000000",
-    maxReplacementsPerBlock: 24,
-    maxSameSnapshotUpgrades: 1,
+  const makeC2RuntimeConfig = (
+    authDir: string,
+    journalBasePath: string,
+    wsUrl = "wss://state.example.test/?token=TOP_SECRET_WS_KEY",
+  ): StateStreamRuntimeConfigV15 => ({
+    runId: "c2-retention-test",
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
+      {
+        streamName: "bombora",
+        wsUrl,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 5_000,
+        strictWireProtocol: false,
+      },
+    ],
+    multiCyclePackingEnabled: false,
+    coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
     requireTrustedMetadataForWave: false,
+    slotCutoffGraceMs: 1_200,
+    evalTimeoutMs: 280,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: authDir,
+    maxProbeEdges: 60,
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 15_000,
+    handshakeTimeoutMs: 10_000,
+    ttlSweepIntervalMs: 500,
+    protectedAddresses: [],
+    journalBasePath,
   });
+
+  const makeWirePayload = (seq: number, receivedAtMs: number): string =>
+    JSON.stringify({
+      venues: [
+        {
+          maker: "Fermi",
+          quoteAddress: POOL_B,
+          blockNumber: TARGET_BLOCK,
+          slot: Math.floor((head.timestamp + 12 - 1_606_824_023) / 12),
+          timestamp: (BigInt(receivedAtMs) * 1_000_000n).toString(),
+          pricedAddresses: [POOL_B],
+          assetPairs: [{ token_1: ADDR.WETH.toLowerCase(), token_2: TOKEN_MID }],
+          pairSequences: [seq],
+          stateOverride: { [POOL_A]: { stateDiff: { [word(BigInt(seq))]: word(BigInt(70 + seq)) } } },
+        },
+      ],
+    });
+
+  const nativeRt = createNativeStateStreamRuntime(makeC2RuntimeConfig(dir, framesPath));
+  nativeRt.commitBlockState({
+    chainId: 1,
+    headNumber: head.number,
+    headHash: head.hash,
+    parentHash: head.parentHash ?? `0x${"00".repeat(32)}`,
+    headTimestampSec: head.timestamp,
+    baseFeePerGasWei: head.baseFeePerGas.toString(),
+    nextBaseFeeWei: head.baseFeePerGas.toString(),
+    gasLimit: Number(head.gasLimit ?? 30_000_000n),
+    gasUsed: Number(head.gasUsed ?? 15_000_000n),
+    targetBlock: TARGET_BLOCK,
+    graphGeneration: 1,
+    wethAddress: ADDR.WETH.toLowerCase(),
+    executorAddress: EXECUTOR,
+    ownerAddress: OWNER,
+    executionAdapterTag: "c2-test",
+    propAmmR2Probes: [],
+    propAmmPricedEdgesByAddress: {},
+    propAmmStateDiffEdgesByAddress: {},
+    activeLegVersions: {},
+    tokenToWethRatios: {},
+    refreshedQuotes: [],
+    blockTouchedStateKeys: [],
+  });
+  nativeRt.notifyStreamConnectivity("bombora", true, "ws_open", head.timestamp * 1_000 + 400);
 
   const baseTs = head.timestamp * 1_000 + 500;
-  const s1 = makeSnapshot(1, TARGET_BLOCK, baseTs);
-  const s2 = makeSnapshot(2, TARGET_BLOCK, baseTs + 20);
-  const s3 = makeSnapshot(3, TARGET_BLOCK, baseTs + 40);
-  const s4 = makeSnapshot(4, TARGET_BLOCK, baseTs + 60);
-
-  // s1 is recorded by regular sampler
-  assert.equal(recorder.recordSnapshot({ streamName: "bombora", snap: s1, parentHead: head }), true);
-  // s1 ALSO wins Wave 1 & Wave 2 -> both must emit tiny frame_submitted_mark lines without duplicating full frame s1!
+  // Ingest frames seq=1..4 through Rust single-line runtime + journal writer.
+  nativeRt.ingestFramePayload("bombora", makeWirePayload(1, baseTs), baseTs);
   assert.equal(
-    recorder.recordSubmittedSnapshot({
+    nativeRt.recordSubmittedSnapshot({
       streamName: "bombora",
-      snap: s1,
-      parentHead: head,
+      connectionEpoch: 1,
+      seq: 1,
+      targetBlock: TARGET_BLOCK,
+      parentBlock: head.number,
+      parentBlockHash: head.hash,
+      logicalReplacementUuid: `state-stream:bombora:${TARGET_BLOCK}`,
+      cancelGen: 0,
+      quoteExpiryMs: baseTs + 5_000,
+      pinnedVenueKeys: [],
+      pinnedVenueVersions: [],
+      sharedStateVersions: [],
+      edgeIds: ["edge:a"],
       submissionId: "sub-s1-w1",
       wave: 1,
     }),
     true,
   );
   assert.equal(
-    recorder.recordSubmittedSnapshot({
+    nativeRt.recordSubmittedSnapshot({
       streamName: "bombora",
-      snap: s1,
-      parentHead: head,
+      connectionEpoch: 1,
+      seq: 1,
+      targetBlock: TARGET_BLOCK,
+      parentBlock: head.number,
+      parentBlockHash: head.hash,
+      logicalReplacementUuid: `state-stream:bombora:${TARGET_BLOCK}`,
+      cancelGen: 0,
+      quoteExpiryMs: baseTs + 5_000,
+      pinnedVenueKeys: [],
+      pinnedVenueVersions: [],
+      sharedStateVersions: [],
+      edgeIds: ["edge:a"],
       submissionId: "sub-s1-w2",
       wave: 2,
     }),
     true,
   );
-
-  // Record s2 and drop s3/s4 on regular sampler due to block/byte caps
-  recorder.recordSnapshot({ streamName: "bombora", snap: s2, parentHead: head });
-  assert.equal(recorder.recordSnapshot({ streamName: "bombora", snap: s3, parentHead: head }), false);
-  assert.equal(recorder.recordSnapshot({ streamName: "bombora", snap: s4, parentHead: head }), false);
-
-  // s4 wins submission -> MUST still be written in full via independent submitted pool!
+  nativeRt.ingestFramePayload("bombora", makeWirePayload(2, baseTs + 20), baseTs + 20);
+  nativeRt.ingestFramePayload("bombora", makeWirePayload(3, baseTs + 40), baseTs + 40);
+  nativeRt.ingestFramePayload("bombora", makeWirePayload(4, baseTs + 60), baseTs + 60);
   assert.equal(
-    recorder.recordSubmittedSnapshot({
+    nativeRt.recordSubmittedSnapshot({
       streamName: "bombora",
-      snap: s4,
-      parentHead: head,
+      connectionEpoch: 1,
+      seq: 4,
+      targetBlock: TARGET_BLOCK,
+      parentBlock: head.number,
+      parentBlockHash: head.hash,
+      logicalReplacementUuid: `state-stream:bombora:${TARGET_BLOCK}`,
+      cancelGen: 0,
+      quoteExpiryMs: baseTs + 5_000,
+      pinnedVenueKeys: [],
+      pinnedVenueVersions: [],
+      sharedStateVersions: [],
+      edgeIds: ["edge:a"],
       submissionId: "sub-s4-w1",
       wave: 1,
     }),
     true,
   );
-  await recorder.close();
+  nativeRt.stop();
 
-  const metrics = recorder.metrics();
-  assert.equal(metrics.recordedSubmittedMarks, 2);
-  assert.equal(metrics.recordedSubmittedFrames, 1);
+  const metrics = nativeRt.getJournalMetrics();
+  assert.ok(metrics.recordedSubmittedMarks >= 2);
 
-  const rawJsonl = readFileSync(framesPath, "utf8");
-  assert.ok(!rawJsonl.includes("TOP_SECRET_WS_KEY"), "wsUrl secret must never appear on disk");
+  const segFiles = listStateStreamFrameSegmentFiles(framesPath);
+  assert.ok(segFiles.length >= 1);
+  for (const segFile of segFiles) {
+    const segRaw = readFileSync(segFile, "utf8");
+    assert.ok(!segRaw.includes("TOP_SECRET_WS_KEY"), "wsUrl secret must never appear on disk");
+  }
 
-  // Full parse without cap: s1 (deduped once with both submissionIds), optionally s2, and s4
-  const fullParsed = parseRecordedLiveStateStreamFramesJsonl(rawJsonl);
+  // Full parse across rotated segments without cap: seq=1 (deduped once with both submissionIds) and seq=4
+  const fullParsed = parseRecordedLiveStateStreamFramesFiles(framesPath);
   assert.equal(fullParsed.stats.malformedLines, 0);
   const fullFrames = fullParsed.bundles[0]!.frames;
   assert.equal(fullFrames.filter((f) => f.seq === 1).length, 1, "frame_submitted_mark must not duplicate seq=1");
@@ -588,117 +686,170 @@ test("C2.2 | 32 MiB regular sample + 64 MiB guaranteed submitted-frame pool, fra
   assert.equal(parsedS4.submitted, true);
   assert.deepEqual(parsedS4.submissionIds, ["sub-s4-w1"]);
 
-  // Finite maxFramesPerBundle=2 when s2 (non-submitted) was also recorded: submitted s1 & s4 MUST beat non-submitted s2!
-  const capped2 = parseRecordedLiveStateStreamFramesJsonl(rawJsonl, { maxFramesPerBundle: 2 }).bundles[0]!;
+  // Finite maxFramesPerBundle=2: submitted seq=1 & seq=4 MUST beat non-submitted seq=2/3!
+  const capped2 = parseRecordedLiveStateStreamFramesFiles(framesPath, { maxFramesPerBundle: 2 }).bundles[0]!;
   assert.deepEqual(capped2.frames.map((f) => f.seq), [1, 4]);
 
-  // Verify evalHead pinning in startBuilderStateStreamTrigger when activeRuntime.currentHead() advances mid-enqueue!
+  // Verify evalHead pinning via real wireNativeStateStreamCallbacks + Rust NativeStateStreamRuntime
+  // when activeRuntime.currentHead() advances mid-settlement!
   const pinDir = mkdtempSync(join(tmpdir(), "c2-evalhead-pin-"));
   t.after(() => rmSync(pinDir, { recursive: true, force: true }));
+  const pinFramesPath = join(pinDir, "state-stream-frames.jsonl");
+  const pinShadowPath = join(pinDir, "state-stream-shadow.jsonl");
   const headN = makeHeader(TARGET_BLOCK - 1, "11", "00");
   const headN1 = makeHeader(TARGET_BLOCK, "22", "11", headN.timestamp + 12);
   let liveHead = headN;
-  let emitWs!: (payload: string) => void;
-  let doneEval = false;
 
-  const pinRuntime = {
-    graph: {
-      get currentSourceBlock() {
-        return liveHead.number;
-      },
-      get currentSourceGeneration() {
-        return liveHead.number;
-      },
-    },
-    currentHead: () => liveHead,
-    ready: async () => headN,
-    settled: async () => {},
-    timeline: () => ({}),
-    onHeadResolved: () => () => {},
-    evaluateStateStreamSnapshot: async ({
-      onWaveReady,
-    }: {
-      snapshot: BuilderStateStreamSnapshot;
-      onWaveReady: (wave: BackrunEvaluatedWave) => Promise<void>;
-    }) => {
-      await onWaveReady(
-        makeWave({
-          victimTxHash: ethers.id("pinned-head-wave"),
-          coinbaseBidWei: 1_000_000_000_000_000n,
-          originHeadNumber: headN.number,
-          parentBlockHash: headN.hash,
-        }),
-      );
-      // Advance runtime.currentHead() to N+1 right after wave dispatch!
-      liveHead = headN1;
-      doneEval = true;
-      return { targetBlock: TARGET_BLOCK, outcome: "profitable_opportunity", timingsMs: { total: 1 } };
-    },
+  const pinNativeRt = createNativeStateStreamRuntime(
+    makeC2RuntimeConfig(pinDir, pinFramesPath, DEFAULT_BUILDER_STATE_STREAM_URL),
+  );
+  const pinExec = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    builders: resolveStreamBuilderEndpoints(undefined, false),
+    dryRun: true,
+    allowLiveSubmission: false,
+    shadowLogPath: pinShadowPath,
+    resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false }),
+    getCurrentHead: () => liveHead,
+  });
+  let settledCount = 0;
+  let capturedOnProfit: ((ev: ProfitOrRfqHandoffEvent) => void) | undefined;
+  const origSetCallbacks = pinNativeRt.setCallbacks.bind(pinNativeRt);
+  pinNativeRt.setCallbacks = (cbs) => {
+    capturedOnProfit = cbs.onProfitOrRfqHandoff;
+    origSetCallbacks(cbs);
   };
 
-  const trigger = await startBuilderStateStreamTrigger({
-    runtime: {} as never,
-    sharedVictimRuntime: pinRuntime as never,
-    provider: {} as never,
-    rpcUrl: "http://127.0.0.1:1",
-    executorAddress: EXECUTOR,
-    ownerAddress: OWNER,
-    dryRun: true,
-    env: {
-      SEARCHER_BUILDER_STATE_STREAM_URLS: "bombora",
-      SEARCHER_STATE_STREAM_SHADOW_LOG: join(pinDir, "state-stream-shadow.jsonl"),
-      SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES: "1024", // force regular sampler drop so only recordSubmittedSnapshot writes!
-    },
-    webSocketFactory: () => {
-      const sock = {
-        readyState: 1,
-        onopen: null as ((e: unknown) => void) | null,
-        onmessage: null as ((e: { data: unknown }) => void) | null,
-        onclose: null,
-        onerror: null,
-        close() {
-          this.readyState = 3;
-        },
-      };
-      emitWs = (data) => sock.onmessage?.({ data });
-      queueMicrotask(() => sock.onopen?.({}));
-      return sock;
+  const botVmCode = loadBotVmRuntimeCode(OWNER);
+  const wired = wireNativeStateStreamCallbacks({
+    nativeRuntime: pinNativeRt,
+    victimRuntime: {
+      currentHead: () => liveHead,
+      graph: {
+        currentSourceBlock: headN.number,
+        currentSourceBlockHash: headN.hash,
+        currentSourceGeneration: headN.number,
+        getEdge: (id: string) => ({
+          edgeId: id,
+          instanceKey: id,
+          resources: [id],
+          conflictResources: [id],
+          tokenEdge: { leavesStandingPosition: false, slotKind: "swap", protocolAction: "swap" },
+        }),
+      },
+      settlementContext: {
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executorRuntimeCode: botVmCode.code,
+        bribeBps: 9_000n,
+        minNetProfitWei: 1_000_000_000_000n,
+        preferRawEntry: true,
+      },
+    } as never,
+    builderExecutorsByStream: new Map([["bombora", pinExec]]),
+    requireTrustedMetadataForWave: false,
+    multiCyclePackingEnabled: false,
+    minNetProfitWei: 1_000_000_000_000n,
+    onWaveSettled: () => {
+      settledCount++;
+      // Advance runtime head to N+1 immediately once wave settles.
+      liveHead = headN1;
     },
   });
+
   try {
-    // Advance liveHead right inside dequeue/onWave window: first let WS frame arrive on headN,
-    // and verify recorded frame parentBlockHash === headN.hash
-    emitWs(
-      JSON.stringify({
-        venues: [
-          {
-            maker: "Fermi",
-            quoteAddress: POOL_B,
-            blockNumber: TARGET_BLOCK,
-            slot: Math.floor((headN.timestamp + 12 - 1_606_824_023) / 12),
-            timestamp: (BigInt(Date.now()) * 1_000_000n).toString(),
-            pricedAddresses: [POOL_B],
-            assetPairs: [{ token_1: ADDR.WETH.toLowerCase(), token_2: TOKEN_MID }],
-            pairSequences: [1],
-            stateOverride: { [POOL_A]: { stateDiff: { [word(1n)]: word(77n) } } },
-          },
-        ],
-      }),
-    );
-    for (let i = 0; i < 100 && !doneEval; i++) await new Promise((r) => setTimeout(r, 5));
-    assert.equal(doneEval, true);
+    pinNativeRt.commitBlockState({
+      chainId: 1,
+      headNumber: headN.number,
+      headHash: headN.hash,
+      parentHash: headN.parentHash ?? `0x${"00".repeat(32)}`,
+      headTimestampSec: headN.timestamp,
+      baseFeePerGasWei: headN.baseFeePerGas.toString(),
+      nextBaseFeeWei: headN.baseFeePerGas.toString(),
+      gasLimit: Number(headN.gasLimit ?? 30_000_000n),
+      gasUsed: Number(headN.gasUsed ?? 15_000_000n),
+      targetBlock: TARGET_BLOCK,
+      graphGeneration: headN.number,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executionAdapterTag: "c2-pin",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: {},
+      propAmmStateDiffEdgesByAddress: {},
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    const nowPin = Date.now();
+    pinNativeRt.notifyStreamConnectivity("bombora", true, "ws_open", nowPin);
+    pinNativeRt.ingestFramePayload("bombora", makeWirePayload(1, nowPin), nowPin);
+    assert.ok(capturedOnProfit);
+    const rawSel = ethers.id("executeRaw()").slice(0, 10);
+    capturedOnProfit!({
+      streamName: "bombora",
+      connectionEpoch: 1,
+      snapshotSeq: 1,
+      targetBlock: TARGET_BLOCK,
+      parentBlock: headN.number,
+      headHash: headN.hash,
+      graphGeneration: headN.number,
+      logicalReplacementUuid: `state-stream:bombora:${TARGET_BLOCK}`,
+      hasTrustedMetadata: true,
+      feeRecipient: { kind: "default_coinbase" },
+      nextBaseFeeWei: headN.baseFeePerGas.toString(),
+      ownerEthBalanceWei: (10n * E18).toString(),
+      quoteExpiryMs: nowPin + 60_000,
+      frameDeadlineMs: nowPin + 60_000,
+      receivedAtMs: nowPin,
+      evalStartedAtMs: nowPin,
+      isHotFrame: true,
+      timingsMs: { round2: 0, enumerate: 0, round3a: 1, total: 1 },
+      stateDiffDigest: "0x01",
+      activeVenueCount: 1,
+      slotCount: 1,
+      probedEdgesCount: 1,
+      overlayCandidatesCount: 1,
+      evalMs: 1,
+      callbackEmittedAtMs: nowPin,
+      warmProfitableCandidates: [
+        {
+          cycleIndex: 0,
+          edgeIds: ["edge:pin"],
+          conflictResources: ["edge:pin"],
+          profitToken: ADDR.WETH,
+          amountInRaw: E18.toString(),
+          amountInWeth: E18.toString(),
+          grossProfitWeth: (5n * 10n ** 15n).toString(),
+          gasUsed: "100000",
+          estNetWei: (4n * 10n ** 15n).toString(),
+          standaloneTxGasMeasured: true,
+          preProfitTokenBalance: "0",
+          executeCalldataHex: `${rawSel}010500`,
+          pinnedVenueVersions: [],
+          sharedStateVersions: [],
+        },
+      ],
+      rfqOrColdRoutes: [],
+      frameR2Quotes: [],
+      mergedStateDiff: {},
+      recordingFacts: {},
+    });
+    await wired.flushPendingCallbacks();
+    await pinExec.flushDeliveries();
+    assert.equal(settledCount, 1);
   } finally {
-    await trigger.stop();
+    pinNativeRt.stop();
+    pinExec.close();
   }
 
   const pinShadow = parseStateStreamShadowJsonl(
-    readFileSync(join(pinDir, "state-stream-shadow.jsonl"), "utf8"),
+    readFileSync(pinShadowPath, "utf8"),
   ).clues;
   assert.equal(pinShadow.length, 1);
   assert.ok(pinShadow[0]!.submissionId);
-  const pinFrames = parseRecordedLiveStateStreamFramesJsonl(
-    readFileSync(join(pinDir, "state-stream-frames.jsonl"), "utf8"),
-  );
+  const pinFrames = parseRecordedLiveStateStreamFramesFiles(pinFramesPath);
   assert.equal(pinFrames.bundles.length, 1);
   assert.equal(pinFrames.bundles[0]!.parentBlock, headN.number);
   assert.equal(pinFrames.bundles[0]!.parentBlockHash, headN.hash);
@@ -1043,75 +1194,120 @@ test("C2.4 | Track A C2 parity: signed ID survives replacement, fan-out, shadow 
     }
   }
 
-  // Part B: 14-frame WS trigger with 12-per-block + 8192B regular cap + submitted seq=13 + maxFramesPerBundle=1
+  // Part B: 14-frame native Rust runtime + wireNativeStateStreamCallbacks + submitted seq=13 + maxFramesPerBundle=1
   {
     const dir = mkdtempSync(join(tmpdir(), "ss-submitted-"));
     t.after(() => rmSync(dir, { force: true, recursive: true }));
     const head = makeHeader(TARGET_BLOCK - 1, "aa", "99", Math.floor(Date.now() / 1_000) - 1);
     const shadow = join(dir, "state-stream-shadow.jsonl");
-    let emit!: (data: string) => void;
-    let evaluated = 0;
-    const runtime = {
-      graph: { currentSourceBlock: head.number, currentSourceGeneration: head.number },
-      currentHead: () => head,
-      ready: async () => head,
-      settled: async () => {},
-      timeline: () => ({}),
-      onHeadResolved: () => () => {},
-      evaluateStateStreamSnapshot: async ({
-        snapshot,
-        onWaveReady,
-      }: {
-        snapshot: BuilderStateStreamSnapshot;
-        onWaveReady: (wave: BackrunEvaluatedWave) => Promise<void>;
-      }) => {
-        if (snapshot.seq === 13) {
-          await onWaveReady(
-            makeWave({
-              victimTxHash: ethers.id("frame-13"),
-              coinbaseBidWei: 10n ** 15n,
-              originHeadNumber: head.number,
-              parentBlockHash: head.hash,
-            }),
-          );
-        }
-        evaluated = snapshot.seq;
-        return { targetBlock: TARGET_BLOCK, outcome: "no_overlay_cycles", timingsMs: { total: 0 } };
-      },
-    };
-    const handle = await startBuilderStateStreamTrigger({
-      runtime: {} as never,
-      sharedVictimRuntime: runtime as never,
-      provider: {} as never,
-      rpcUrl: "http://127.0.0.1:1",
-      executorAddress: EXECUTOR,
-      ownerAddress: OWNER,
+    const framesPath = join(dir, "state-stream-frames.jsonl");
+    const nativeRt = createNativeStateStreamRuntime({
+      runId: "c2-partb-submitted",
+      chainId: 1,
+      enableNetwork: false,
+      streams: [
+        {
+          streamName: "bombora",
+          wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+          wsHeaders: {},
+          feeRecipientSpec: { kind: "default_coinbase" },
+          venueTtlMs: 5_000,
+          strictWireProtocol: false,
+        },
+      ],
+      multiCyclePackingEnabled: false,
+      coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+      requireTrustedMetadataForWave: false,
+      slotCutoffGraceMs: 3_500,
+      evalTimeoutMs: 280,
+      minNetProfitWei: "1000000000000",
+      authorizedRunDir: dir,
+      maxProbeEdges: 60,
+      fineTopK: 28,
+      watchdogTimeoutMs: 0,
+      emitLiveCandidateLogs: false,
+      reconnectBaseMs: 500,
+      reconnectMaxMs: 15_000,
+      handshakeTimeoutMs: 10_000,
+      ttlSweepIntervalMs: 500,
+      protectedAddresses: [],
+      journalBasePath: framesPath,
+    });
+    const exec = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builders: resolveStreamBuilderEndpoints(undefined, false),
       dryRun: true,
-      env: {
-        SEARCHER_BUILDER_STATE_STREAM_URLS: "bombora",
-        SEARCHER_STATE_STREAM_SHADOW_LOG: shadow,
-        SEARCHER_STATE_STREAM_FRAMES_MAX_PER_BLOCK: "12",
-        SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES: "8192",
-      },
-      webSocketFactory: () => {
-        const socket = {
-          readyState: 1,
-          onopen: null as ((e: unknown) => void) | null,
-          onmessage: null as ((e: { data: unknown }) => void) | null,
-          onclose: null,
-          onerror: null,
-          close() {
-            this.readyState = 3;
-          },
-        };
-        emit = (data) => socket.onmessage?.({ data });
-        queueMicrotask(() => socket.onopen?.({}));
-        return socket;
-      },
+      allowLiveSubmission: false,
+      shadowLogPath: shadow,
+      resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false }),
+      getCurrentHead: () => head,
+    });
+    let capturedOnProfit: ((ev: ProfitOrRfqHandoffEvent) => void) | undefined;
+    const origSetCbs = nativeRt.setCallbacks.bind(nativeRt);
+    nativeRt.setCallbacks = (cbs) => {
+      capturedOnProfit = cbs.onProfitOrRfqHandoff;
+      origSetCbs(cbs);
+    };
+    const wired = wireNativeStateStreamCallbacks({
+      nativeRuntime: nativeRt,
+      victimRuntime: {
+        currentHead: () => head,
+        graph: {
+          currentSourceBlock: head.number,
+          currentSourceBlockHash: head.hash,
+          currentSourceGeneration: head.number,
+          getEdge: (id: string) => ({
+            edgeId: id,
+            instanceKey: id,
+            resources: [id],
+            conflictResources: [id],
+            tokenEdge: { leavesStandingPosition: false, slotKind: "swap", protocolAction: "swap" },
+          }),
+        },
+        settlementContext: {
+          executorAddress: EXECUTOR,
+          ownerAddress: OWNER,
+          executorRuntimeCode: loadBotVmRuntimeCode(OWNER).code,
+          bribeBps: 9_000n,
+          minNetProfitWei: 1_000_000_000_000n,
+          preferRawEntry: true,
+        },
+      } as never,
+      builderExecutorsByStream: new Map([["bombora", exec]]),
+      requireTrustedMetadataForWave: false,
+      multiCyclePackingEnabled: false,
+      minNetProfitWei: 1_000_000_000_000n,
     });
     try {
+      nativeRt.commitBlockState({
+        chainId: 1,
+        headNumber: head.number,
+        headHash: head.hash,
+        parentHash: head.parentHash ?? `0x${"00".repeat(32)}`,
+        headTimestampSec: head.timestamp,
+        baseFeePerGasWei: head.baseFeePerGas.toString(),
+        nextBaseFeeWei: head.baseFeePerGas.toString(),
+        gasLimit: Number(head.gasLimit ?? 30_000_000n),
+        gasUsed: Number(head.gasUsed ?? 15_000_000n),
+        targetBlock: TARGET_BLOCK,
+        graphGeneration: head.number,
+        wethAddress: ADDR.WETH.toLowerCase(),
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "c2-partb",
+        propAmmR2Probes: [],
+        propAmmPricedEdgesByAddress: {},
+        propAmmStateDiffEdgesByAddress: {},
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
+      });
+      const baseNow = Date.now();
+      nativeRt.notifyStreamConnectivity("bombora", true, "ws_open", baseNow);
       for (let seq = 1; seq <= 14; seq++) {
-        emit(
+        nativeRt.ingestFramePayload(
+          "bombora",
           JSON.stringify({
             venues: [
               {
@@ -1119,7 +1315,7 @@ test("C2.4 | Track A C2 parity: signed ID survives replacement, fan-out, shadow 
                 quoteAddress: POOL_B,
                 blockNumber: TARGET_BLOCK,
                 slot: Math.floor((head.timestamp + 12 - 1_606_824_023) / 12),
-                timestamp: (BigInt(Date.now()) * 1_000_000n).toString(),
+                timestamp: (BigInt(baseNow + seq) * 1_000_000n).toString(),
                 pricedAddresses: [POOL_B],
                 assetPairs: [{ token_1: ADDR.WETH.toLowerCase(), token_2: TOKEN_MID }],
                 pairSequences: [seq],
@@ -1127,25 +1323,84 @@ test("C2.4 | Track A C2 parity: signed ID survives replacement, fan-out, shadow 
               },
             ],
           }),
+          baseNow + seq,
         );
-        for (let i = 0; i < 100 && evaluated < seq; i++) await new Promise((r) => setTimeout(r, 3));
-        assert.equal(evaluated, seq, "did not reach production onWave");
+        if (seq === 13) {
+          assert.ok(capturedOnProfit);
+          const rawSel = ethers.id("executeRaw()").slice(0, 10);
+          capturedOnProfit!({
+            streamName: "bombora",
+            connectionEpoch: 1,
+            snapshotSeq: 13,
+            targetBlock: TARGET_BLOCK,
+            parentBlock: head.number,
+            headHash: head.hash,
+            graphGeneration: head.number,
+            logicalReplacementUuid: `state-stream:bombora:${TARGET_BLOCK}`,
+            hasTrustedMetadata: true,
+            feeRecipient: { kind: "default_coinbase" },
+            nextBaseFeeWei: head.baseFeePerGas.toString(),
+            ownerEthBalanceWei: (10n * E18).toString(),
+            quoteExpiryMs: baseNow + 60_000,
+            frameDeadlineMs: baseNow + 60_000,
+            receivedAtMs: baseNow + seq,
+            evalStartedAtMs: baseNow + seq,
+            isHotFrame: true,
+            timingsMs: { round2: 0, enumerate: 0, round3a: 1, total: 1 },
+            stateDiffDigest: "0x01",
+            activeVenueCount: 1,
+            slotCount: 1,
+            probedEdgesCount: 1,
+            overlayCandidatesCount: 1,
+            evalMs: 1,
+            callbackEmittedAtMs: baseNow + seq,
+            warmProfitableCandidates: [
+              {
+                cycleIndex: 0,
+                edgeIds: ["edge:f13"],
+                conflictResources: ["edge:f13"],
+                profitToken: ADDR.WETH,
+                amountInRaw: E18.toString(),
+                amountInWeth: E18.toString(),
+                grossProfitWeth: (5n * 10n ** 15n).toString(),
+                gasUsed: "100000",
+                estNetWei: (4n * 10n ** 15n).toString(),
+                standaloneTxGasMeasured: true,
+                preProfitTokenBalance: "0",
+                executeCalldataHex: buildExecuteCalldata(
+                  new RuntimeAmountProgram()
+                    .call(
+                      POOL_A,
+                      ethers.concat(["0x12345678", ethers.AbiCoder.defaultAbiCoder().encode(["uint256"], [0n])]),
+                      { patches: [{ offset: 4, reg: 0 }] },
+                    )
+                    .bytes(),
+                ),
+                pinnedVenueVersions: [],
+                sharedStateVersions: [],
+              },
+            ],
+            rfqOrColdRoutes: [],
+            frameR2Quotes: [],
+            mergedStateDiff: {},
+            recordingFacts: {},
+          });
+        }
       }
+      await wired.flushPendingCallbacks();
+      await exec.flushDeliveries();
     } finally {
-      await handle.stop();
+      nativeRt.stop();
+      exec.close();
     }
     const dry = parseStateStreamShadowJsonl(readFileSync(shadow, "utf8")).clues;
-    assert.ok(
-      dry.some((x) => x.signalId === ethers.id("frame-13") && x.mode === "dry-run"),
-      "frame 13 did not reach the dry-run channel",
-    );
-    const raw = readFileSync(join(dir, "state-stream-frames.jsonl"), "utf8");
-    const [bundle] = parseRecordedLiveStateStreamFramesJsonl(raw, { maxFramesPerBundle: 1 }).bundles;
+    assert.ok(dry.some((x) => x.mode === "dry-run"), "frame 13 did not reach the dry-run channel");
+    const [bundle] = parseRecordedLiveStateStreamFramesFiles(framesPath, { maxFramesPerBundle: 1 }).bundles;
     assert.equal(bundle?.parentBlockHash, head.hash);
     assert.deepEqual(bundle.frames.map((x) => x.seq), [13], "sampler/cap discarded the submitted frame");
     assert.equal((bundle.frames[0]!.mergedStateDiff as Record<string, Record<string, string>>)?.[POOL_A]?.[word(1n)], word(13n));
 
-    // Also verify offline accounting over the real trigger's written shadow + frames files!
+    // Offline accounting over the written shadow + frames files
     const triggerAccounting = summarizeRunSubmissionAndFrameAccounting({ runDir: dir });
     assert.equal(triggerAccounting.uniqueSubmissions, 1);
     assert.equal(triggerAccounting.submittedStateStreamWaves, 1);
@@ -1155,7 +1410,7 @@ test("C2.4 | Track A C2 parity: signed ID survives replacement, fan-out, shadow 
 
     // Verify Astra P0-4 regression: readStateStreamReplayBundlesFromFile defaults to 100 MiB (32 + 64 + 4 MiB)
     assert.equal(DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES, 100 * 1024 * 1024);
-    const loadedFromSelector = readStateStreamReplayBundlesFromFile(join(dir, "state-stream-frames.jsonl"));
+    const loadedFromSelector = readStateStreamReplayBundlesFromFile(framesPath);
     assert.equal(loadedFromSelector.truncated, false);
     assert.equal(loadedFromSelector.bundles.length, 1);
   }

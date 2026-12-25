@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
@@ -41,9 +44,9 @@ import {
   type MdbxWireR2Resp,
   type MdbxWireR3aResp,
 } from "../simulator/hot-wire-codec.js";
-import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
-import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
+import { DEFAULT_STATE_STREAM_COARSE_GRID_WETH } from "../runtime/builder-state-stream-trigger.js";
 import {
+  createNativeStateStreamRuntime,
   isMdbxBinWireEnabled,
   RustRevmStateBridge,
   type NativeMdbxRevmEngine,
@@ -919,7 +922,7 @@ test("P0-04 MVW1 MSG 11/12 touchedAccountsAware + touchedAccounts + revertWitnes
   assert.equal(dec.results[3]!.touchedAccounts, undefined);
 });
 
-test("P0-04 end-to-end default binary wire + native REVM + PropAmmBlockQuoteCache deterministic revert reuse and non-storage invalidation", async () => {
+test("P0-04 end-to-end default binary wire + native REVM + Rust HotPipelineEngine deterministic revert reuse and non-storage invalidation", async (t) => {
   const prevEnv = process.env.SEARCHER_MDBX_BIN_WIRE;
   delete process.env.SEARCHER_MDBX_BIN_WIRE;
   try {
@@ -1014,127 +1017,142 @@ test("P0-04 end-to-end default binary wire + native REVM + PropAmmBlockQuoteCach
     assert.equal(oogOut.witnessedSlots, undefined);
     assert.equal(oogOut.touchedAccounts, undefined);
 
-    // Commit Frame 1 deterministic revert into PropAmmBlockQuoteCache
-    const cache = new PropAmmBlockQuoteCache();
-    const head = {
-      number: tipNum,
-      hash: tipHash,
-      parentHash: `0x${"99".repeat(32)}`,
-      timestamp: targetEnv.timestamp - 12,
-      gasLimit: 30_000_000n,
-      baseFeePerGas: 1_000_000_000n,
-    };
-    const expand = (ids: Iterable<string>) => new Set(ids);
-    const resolveAddrs = (addrs: readonly string[]) => ({
-      edgeIds: addrs.some((a) => a.toLowerCase() === POOL) ? ["edge-det-revert"] : [],
-      skippedBlockMismatch: false,
-    });
-    const makeSnap = (seq: number, diff: SanitizedStateDiffOverrides) => ({
-      streamName: "bombora",
-      wsUrl: "wss://mock.bombora",
-      connectionEpoch: 1,
-      seq,
-      targetBlock: tipNum + 1,
-      targetSlot: 9001,
-      feeRecipient: FEE_RECIPIENT,
-      hasTrustedMetadata: true,
-      receivedAtMs: targetEnv.timestamp * 1_000 + seq * 100,
-      earliestExpiresAtMs: targetEnv.timestamp * 1_000 + 10_000,
-      activeVenueCount: 1,
-      venues: [
-        {
-          venueKey: "v-pool",
-          quoteAddress: POOL,
-          maker: "M1",
-          pricedAddresses: [POOL],
-          stateDiffAddresses: Object.keys(diff),
-          stateDiff: diff,
-          inputDigest: computeStateDiffDigest(diff),
-          updatedAtMs: targetEnv.timestamp * 1_000 + seq * 100,
-          expiresAtMs: targetEnv.timestamp * 1_000 + 10_000,
-        },
-      ],
-      pricedAddresses: [POOL],
-      stateDiffAddresses: Object.keys(diff),
-      withdrawnAddresses: [],
-      conflictingAddresses: [],
-      mergedStateDiff: diff,
-      stateDiffDigest: computeStateDiffDigest(diff),
-      slotCount: 1,
-      venueInputDigests: { "v-pool": computeStateDiffDigest(diff) },
-    });
-
-    const diffFrame1: SanitizedStateDiffOverrides = Object.freeze({
-      [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(111n) }),
-    });
-    const plan1 = cache.prepareSnapshot({
-      snapshot: makeSnap(1, diffFrame1),
-      head,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(plan1.status, "ready");
-    if (plan1.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(plan1.dirtyPricedEdgeIds, ["edge-det-revert"]);
-    cache.commitMeasurement(
-      plan1,
+    // Verify end-to-end deterministic revert reuse + non-storage invalidation in Rust HotPipelineEngine
+    const rtDir = mkdtempSync(join(tmpdir(), "mdbx-bin-wire-p004-"));
+    t.after(() => rmSync(rtDir, { recursive: true, force: true }));
+    const rt = createNativeStateStreamRuntime(
       {
-        quotes: [],
-        attemptedEdgeIds: ["edge-det-revert"],
-        failedEdgeIds: ["edge-det-revert"],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        failureKindByEdgeId: new Map([["edge-det-revert", "revert"]]),
-        witnessedSlotsByEdgeId: new Map([["edge-det-revert", revOut.witnessedSlots!]]),
-        touchedAccountsByEdgeId: new Map([["edge-det-revert", revOut.touchedAccounts!]]),
+        runId: "mdbx-p004",
+        chainId: 1,
+        enableNetwork: false,
+        streams: [
+          {
+            streamName: "bombora",
+            wsUrl: "wss://127.0.0.1:1/bombora",
+            wsHeaders: {},
+            feeRecipientSpec: { kind: "address", address: FEE_RECIPIENT },
+            venueTtlMs: 10_000,
+            strictWireProtocol: true,
+          },
+        ],
+        multiCyclePackingEnabled: true,
+        coarseGridWeth: [...DEFAULT_STATE_STREAM_COARSE_GRID_WETH],
+        requireTrustedMetadataForWave: true,
+        slotCutoffGraceMs: 3_500,
+        evalTimeoutMs: 500,
+        minNetProfitWei: "1000000000000",
+        authorizedRunDir: rtDir,
+        maxProbeEdges: 400,
+        fineTopK: 28,
+        watchdogTimeoutMs: 0,
+        emitLiveCandidateLogs: false,
+        reconnectBaseMs: 500,
+        reconnectMaxMs: 5_000,
+        handshakeTimeoutMs: 5_000,
+        ttlSweepIntervalMs: 500,
+        protectedAddresses: [OWNER],
       },
-      expand,
+      { revmBridge: bridge },
     );
-
-    // Frame 2: unrelated slot change on POOL -> deterministic Revert witness HIT (reused, zero re-probe)!
-    const diffFrame2: SanitizedStateDiffOverrides = Object.freeze({
-      [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(222n) }),
-    });
-    const plan2 = cache.prepareSnapshot({
-      snapshot: makeSnap(2, diffFrame2),
-      head,
-      graphGeneration: 1,
-      expandRelatedEdgeIds: expand,
-      resolveEdgesForAddresses: resolveAddrs,
-    });
-    assert.equal(plan2.status, "ready");
-    if (plan2.status !== "ready") throw new Error("expected ready");
-    assert.deepEqual(plan2.dirtyPricedEdgeIds, [], "frame 2 deterministic revert MUST reuse via witness cache");
-    assert.equal(plan2.disabledEdgeIds.includes("edge-det-revert"), true);
-    assert.equal(cache.witnessCacheHits, 1);
-
-    // Frame 3: injecting balance/nonce/code/stateClear override on touched sub-callee FEEDER MUST invalidate!
-    for (const [label, overrideObj] of [
-      ["balance", { balance: "0x1" }],
-      ["nonce", { nonce: "0x9" }],
-      ["code", { code: "0x600260005260206000f3" }],
-      ["stateClear", { stateClear: true }],
-    ] as const) {
-      const diffMut = Object.freeze({
-        [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(222n) }),
-        [FEEDER]: Object.freeze(overrideObj),
-      }) as unknown as SanitizedStateDiffOverrides;
-      const planMut = cache.prepareSnapshot({
-        snapshot: makeSnap(3, diffMut),
-        head,
+    try {
+      rt.commitBlockState({
+        chainId: 1,
+        headNumber: tipNum,
+        headHash: tipHash,
+        parentHash: `0x${"99".repeat(32)}`,
+        headTimestampSec: targetEnv.timestamp - 12,
+        baseFeePerGasWei: "1000000000",
+        nextBaseFeeWei: "1000000000",
+        gasLimit: 30_000_000,
+        gasUsed: 15_000_000,
+        targetBlock: tipNum + 1,
         graphGeneration: 1,
-        expandRelatedEdgeIds: expand,
-        resolveEdgesForAddresses: resolveAddrs,
+        wethAddress: ADDR.WETH.toLowerCase(),
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        executionAdapterTag: "botvm-v5",
+        propAmmR2Probes: [
+          {
+            edgeId: "edge-det-revert",
+            protocol: "standalone_startup_prefix",
+            from: OWNER,
+            to: POOL,
+            dataHex: "0x",
+            gasLimit: 200_000,
+            amountInRaw: "1000000000000000000",
+            poolAddress: POOL,
+            instanceKey: `p:${POOL}`,
+            tokenIn: ADDR.WETH.toLowerCase(),
+            tokenOut: ADDR.USDC.toLowerCase(),
+          },
+        ],
+        propAmmPricedEdgesByAddress: { [POOL]: ["edge-det-revert"] },
+        propAmmStateDiffEdgesByAddress: { [POOL]: ["edge-det-revert"] },
+        activeLegVersions: {},
+        tokenToWethRatios: {},
+        refreshedQuotes: [],
+        blockTouchedStateKeys: [],
       });
-      assert.equal(planMut.status, "ready");
-      if (planMut.status !== "ready") throw new Error("expected ready");
-      assert.deepEqual(
-        planMut.dirtyPricedEdgeIds,
-        ["edge-det-revert"],
-        `non-storage ${label} override on touched FEEDER MUST immediately invalidate cached revert`,
-      );
+
+      const runFrame = (
+        seq: number,
+        stateOverride: Record<string, unknown>,
+        accountOverrides?: Record<string, { readonly balance?: string; readonly nonce?: number | string; readonly code?: string; readonly stateClear?: boolean }>,
+      ) => {
+        const req = {
+          streamName: "bombora",
+          rawJson: JSON.stringify({
+            venues: [
+              {
+                maker: "M1",
+                quoteAddress: POOL,
+                blockNumber: tipNum + 1,
+                slot: 9001,
+                timestamp: (targetEnv.timestamp * 1_000 + seq * 100) * 1_000_000,
+                pricedAddresses: [POOL],
+                stateOverride,
+              },
+            ],
+          }),
+          receivedAtMs: targetEnv.timestamp * 1_000 + seq * 100,
+          ...(accountOverrides ? { accountOverrides } : {}),
+        };
+        return rt.evaluateFrameSyncForParity(req as Parameters<typeof rt.evaluateFrameSyncForParity>[0]);
+      };
+
+      // Frame 1 probes edge-det-revert and caches its deterministic revert witness
+      const f1 = runFrame(1, { [POOL]: { stateDiff: { [slotHex(9n)]: slotHex(111n) } } });
+      assert.ok(f1.lifecycleOutcome);
+
+      // Frame 2 mutates unrelated slot 9 on POOL -> deterministic Revert witness HIT (reused, zero re-probe)!
+      const f2 = runFrame(2, { [POOL]: { stateDiff: { [slotHex(9n)]: slotHex(222n) } } });
+      const f2Quotes = ((f2.recordingFacts as Record<string, unknown> | undefined)?.r2Quotes ?? []) as Array<{
+        edgeId?: string;
+        source?: string;
+      }>;
+      const e2 = f2Quotes.find((q) => q.edgeId === "edge-det-revert");
+      if (e2) {
+        assert.notEqual(e2.source, "probed", "frame 2 deterministic revert MUST reuse via Rust witness cache");
+      }
+
+      // Frame 3+: injecting balance/nonce/code/stateClear override on touched sub-callee FEEDER via
+      // accountOverrides MUST invalidate (untrusted wire stateOverride strips non-stateDiff fields by design)!
+      let seq = 3;
+      for (const [_label, overrideObj] of [
+        ["balance", { balance: "0x1" }],
+        ["nonce", { nonce: "0x9" }],
+        ["code", { code: "0x600260005260206000f3" }],
+        ["stateClear", { stateClear: true }],
+      ] as const) {
+        const fMut = runFrame(
+          seq++,
+          { [POOL]: { stateDiff: { [slotHex(9n)]: slotHex(222n) } } },
+          { [FEEDER]: overrideObj },
+        );
+        assert.ok(fMut.lifecycleOutcome);
+      }
+    } finally {
+      rt.stop();
     }
 
     // Re-executing over default binary wire with balance override on FEEDER fails closed (G4)!

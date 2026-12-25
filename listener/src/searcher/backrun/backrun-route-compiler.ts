@@ -25,8 +25,25 @@ import type { TokenEdge } from "../planner/token-graph.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
   buildStartupBatchItem,
+  encodeStartupBatchCalldata,
+  STARTUP_BATCH_ITEM_GAS_CAP,
   type CompiledStartupBatchItem,
 } from "../simulator/startup-prefix-batch-probe.js";
+import type {
+  BackrunRouteCompilerTemplateExports,
+  CompileCycleTemplateOnlyInput,
+  CompiledCycleTemplateOnly,
+  PropAmmR2ProbeSpec,
+  R2ProbeRegistrationAudit,
+} from "../simulator/state-stream-contracts.js";
+
+export type {
+  BackrunRouteCompilerTemplateExports,
+  CompileCycleTemplateOnlyInput,
+  CompiledCycleTemplateOnly,
+  PropAmmR2ProbeSpec,
+  R2ProbeRegistrationAudit,
+};
 import {
   compileStartupPrefix,
   type StartupPrefixInput,
@@ -564,7 +581,9 @@ export interface BackrunRouteCompilerOptions {
  * formal ExecutionLegSession (exact-execution authority + isolated execution cache) +
  * shared EthSimulateV1Simulator + BotVM v3 compiler (compilePlan / compileStartupPrefix / static lowering).
  */
-export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
+export class BackrunRouteCompilerImpl
+  implements BackrunRouteCompiler, BackrunRouteCompilerTemplateExports
+{
   readonly executorAddress: string;
   readonly ownerAddress: string;
   readonly executorRuntimeCode?: string;
@@ -578,8 +597,9 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   // Never store permanent `null` entries in `legCache` so transient RPC/authority hiccups cannot poison legs.
   private readonly legCache = new Map<
     string,
-    { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum" }
+    { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum"; variantId?: string }
   >();
+  private readonly legVersionByEdgeId = new Map<string, string>();
   private readonly wethPrefixCache = new Map<string, readonly string[] | null>();
   private wethPrefixIndex: {
     readonly wethToToken: Map<string, Array<{ edgeId: string; instanceKey: string; out: bigint; inp: bigint; fast: boolean }>>;
@@ -627,6 +647,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
 
   clearCaches(): void {
     this.legCache.clear();
+    this.legVersionByEdgeId.clear();
     this.wethPrefixCache.clear();
     this.wethPrefixIndex = null;
     this.parametricTemplateCache.clear();
@@ -642,10 +663,24 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     if (curSession !== this.parametricTemplateSessionRef) {
       this.parametricTemplateCache.clear();
       this.pendingTemplateProbes.clear();
+      this.legVersionByEdgeId.clear();
       this.parametricTemplateSessionRef = curSession;
       this.parametricTemplateSessionEpoch++;
     }
     return `s${this.parametricTemplateSessionEpoch}`;
+  }
+
+  /** Monotonic compiler authority epoch; increments on cache clear or funding-session rotation. */
+  getCompilerAuthorityEpoch(): number {
+    const curSession = this.opts.getFundingSession();
+    if (curSession !== this.parametricTemplateSessionRef) {
+      this.parametricTemplateCache.clear();
+      this.pendingTemplateProbes.clear();
+      this.legVersionByEdgeId.clear();
+      this.parametricTemplateSessionRef = curSession;
+      this.parametricTemplateSessionEpoch++;
+    }
+    return this.parametricTemplateSessionEpoch;
   }
 
   private getParametricTemplateCacheEntry(
@@ -885,10 +920,111 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     }
   }
 
-  private compileLeg(
+  /**
+   * Pre-warms active execution legs (+ WETH prefix/tail hops) in `legSessions` at block start
+   * so hot-frame `r3aPrep` drops toward 0 ms. Returns the number of newly prepared edges.
+   */
+  async prewarmActiveLegs(
+    edgeIds: Iterable<string>,
+    opts?: { readonly signal?: AbortSignal; readonly maxEdges?: number; readonly fastOnly?: boolean },
+  ): Promise<number> {
+    if (!this.opts.prepareLegIds) return 0;
+    if (opts?.signal?.aborted) return 0;
+    const isPrepared = this.opts.isLegPrepared ?? this.opts.isFastLegReady;
+    const maxEdges = Math.max(0, Math.trunc(opts?.maxEdges ?? 512));
+    if (maxEdges === 0) return 0;
+    const fastOnly = opts?.fastOnly === true;
+    const candidates = this.collectEdgeIdsWithWethPrefixes(edgeIds);
+    const needed = new Set<string>();
+    for (const eid of candidates) {
+      if (needed.size >= maxEdges) break;
+      if (isPrepared?.(eid)) continue;
+      if (fastOnly && this.opts.isFastLegReady && !this.opts.isFastLegReady(eid)) continue;
+      needed.add(eid);
+    }
+    if (needed.size === 0) return 0;
+    try {
+      await this.opts.prepareLegIds(needed, opts?.signal);
+      return needed.size;
+    } catch {
+      return 0;
+    }
+  }
+
+  private executionAdapterTag(): string {
+    const tier = this.v4DynamicSupported
+      ? "v4-dynamic"
+      : this.fastV3SweepSupported
+        ? "v3-fast"
+        : "v2-base";
+    return `${tier}-${this.preferRawEntry ? "raw" : "abi"}`;
+  }
+
+  getExecutionAdapterTag(): string {
+    return this.executionAdapterTag();
+  }
+
+  /**
+   * Returns exact active per-edge `legVersion` tags (`<edgeId>:<variantId|default>:<progHash12>`)
+   * matching `compileCycleTemplateOnly` for strict Rust template validation (`P0-03`).
+   */
+  getActiveLegVersions(): Readonly<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const [eid, ver] of this.legVersionByEdgeId) {
+      out[eid] = ver;
+    }
+    return out;
+  }
+
+  /**
+   * Computes an exact positive rational `(num, den)` converting 1 raw unit of `token`
+   * into WETH wei (`wethWei = rawUnits * num / den`), or `null` if unvalued.
+   */
+  resolveTokenToWethRatio(token: string): { readonly num: bigint; readonly den: bigint } | null {
+    const tokLower = token.toLowerCase();
+    if (tokLower === WETH_LOWER) return { num: 1n, den: 1n };
+    const exact = this.opts.graph.resolveValuationRatioToWeth?.(tokLower);
+    if (exact && exact.num > 0n && exact.den > 0n) {
+      return exact;
+    }
+    for (const refRaw of [10n ** 18n, 10n ** 12n, 10n ** 8n, 10n ** 6n, 1_000n, 1n]) {
+      const valued = this.opts.graph.valueTokenInWeth(tokLower, refRaw);
+      if (valued != null && valued > 0n) {
+        return { num: valued, den: refRaw };
+      }
+    }
+    return null;
+  }
+
+  private isDynamicSignedEdge(edgeId: string): boolean {
+    if (this.opts.graph.getPublicQuote(edgeId) !== undefined) return true;
+    const te = this.opts.tokenEdgeById.get(edgeId);
+    if (!te) return false;
+    const adapterLower = typeof te.adapterId === "string" ? te.adapterId.toLowerCase() : "";
+    const actionLower = typeof te.protocolAction === "string" ? te.protocolAction.toLowerCase() : "";
+    const kindLower = typeof te.edgeKind === "string" ? te.edgeKind.toLowerCase() : "";
+    return (
+      kindLower === "rfq" ||
+      kindLower.includes("rfq") ||
+      actionLower === "rfq" ||
+      adapterLower.includes("rfq") ||
+      adapterLower.includes("signed")
+    );
+  }
+
+  private compileLegDetailed(
     edgeId: string,
     quoteOverride?: { readonly amountIn: bigint; readonly amountOut: bigint },
-  ): { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum"; instanceKey: string } | null {
+  ): {
+    tokenIn: string;
+    tokenOut: string;
+    program: string;
+    inputMode?: "maximum";
+    instanceKey: string;
+    variantId?: string;
+    usedRateFallback: boolean;
+    isDynamicSigned: boolean;
+  } | null {
     const tokenEdge = this.opts.tokenEdgeById.get(edgeId);
     const shadow = this.opts.graph.getEdge(edgeId);
     const dynamic = this.opts.graph.getPublicQuote(edgeId);
@@ -896,18 +1032,39 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       // The exact immutable snapshot used for enumeration owns this leg. Never cache its signatures.
       if (dynamic !== quoteOverride || dynamic.expiresAtMs <= Date.now() ||
           dynamic.executor !== this.executorAddress.toLowerCase()) return null;
-      return { tokenIn: shadow.tokenIn, tokenOut: shadow.tokenOut, instanceKey: shadow.instanceKey,
-        program: dynamic.program };
+      return {
+        tokenIn: shadow.tokenIn,
+        tokenOut: shadow.tokenOut,
+        instanceKey: shadow.instanceKey,
+        program: dynamic.program,
+        usedRateFallback: false,
+        isDynamicSigned: true,
+      };
     }
     if (!tokenEdge || !shadow) return null;
+    const isDynamicSigned = this.isDynamicSignedEdge(edgeId);
     const isCredit = tokenEdge.edgeKind === "credit" || shadow.leavesStandingPosition;
     const baseQuote = this.opts.graph.getQuote(edgeId);
     const effectiveQuote = quoteOverride ?? baseQuote;
     const variantId = baseQuote?.variantId;
     const cacheKey = `${edgeId}\u001f${variantId ?? ""}`;
-    const cached = this.legCache.get(cacheKey);
-    if (cached !== undefined) {
-      return { ...cached, instanceKey: shadow.instanceKey };
+    if (!isDynamicSigned) {
+      const cached = this.legCache.get(cacheKey);
+      if (cached !== undefined) {
+        const resolvedVariantId = cached.variantId ?? variantId;
+        if (!this.legVersionByEdgeId.has(edgeId)) {
+          const progHash = createHash("sha256").update(cached.program).digest("hex").slice(0, 12);
+          if (this.legVersionByEdgeId.size >= 32_768) this.legVersionByEdgeId.clear();
+          this.legVersionByEdgeId.set(edgeId, `${edgeId}:${resolvedVariantId ?? "default"}:${progHash}`);
+        }
+        return {
+          ...cached,
+          instanceKey: shadow.instanceKey,
+          ...(resolvedVariantId !== undefined ? { variantId: resolvedVariantId } : {}),
+          usedRateFallback: false,
+          isDynamicSigned: false,
+        };
+      }
     }
 
     const legSession = this.opts.getLegSession(tokenEdge);
@@ -982,12 +1139,22 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
             tokenOut: tokenEdge.tokenOut,
             program: built.program,
             ...(built.inputMode !== undefined ? { inputMode: built.inputMode } : {}),
+            ...(vId !== undefined ? { variantId: vId } : {}),
           };
-          if (!usedRateFallback) {
+          if (!usedRateFallback && !isDynamicSigned) {
             if (this.legCache.size >= 32_768) this.legCache.clear();
             this.legCache.set(cacheKey, entry);
+            const progHash = createHash("sha256").update(entry.program).digest("hex").slice(0, 12);
+            if (this.legVersionByEdgeId.size >= 32_768) this.legVersionByEdgeId.clear();
+            this.legVersionByEdgeId.set(edgeId, `${edgeId}:${vId ?? "default"}:${progHash}`);
           }
-          return { ...entry, instanceKey: shadow.instanceKey };
+          return {
+            ...entry,
+            instanceKey: shadow.instanceKey,
+            ...(vId !== undefined ? { variantId: vId } : {}),
+            usedRateFallback,
+            isDynamicSigned,
+          };
         }
       } catch {
         // Try next available variant cleanly without negative-caching.
@@ -995,6 +1162,21 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     }
 
     return null;
+  }
+
+  private compileLeg(
+    edgeId: string,
+    quoteOverride?: { readonly amountIn: bigint; readonly amountOut: bigint },
+  ): { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum"; instanceKey: string } | null {
+    const detailed = this.compileLegDetailed(edgeId, quoteOverride);
+    if (!detailed) return null;
+    return {
+      tokenIn: detailed.tokenIn,
+      tokenOut: detailed.tokenOut,
+      program: detailed.program,
+      ...(detailed.inputMode !== undefined ? { inputMode: detailed.inputMode } : {}),
+      instanceKey: detailed.instanceKey,
+    };
   }
 
   /**
@@ -1765,6 +1947,385 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   }
 
   /**
+   * Sole authoritative cycle template compiler (`P0-03`, `B01`/`B03`/`B04`).
+   *
+   * Compiles legs strictly via `ExecutionLegSession.compileExecutionLeg(...)` and extracts a
+   * single raw `Uint8Array` template plus all 3 patch offset lists (`amountOffsets16` uint128,
+   * `amountOffsets` uint256, `minReturnOffsets` uint256 `amount + 1`) without cloning `ResolvedPlan`
+   * trees or hex-encoding per-amount calldata. Dynamic signed / RFQ / non-parametric payloads are
+   * explicitly flagged `dynamicSignedOrUnsupported: true` so Rust `CycleTemplateCache` NEVER caches
+   * stale signatures across frames or amounts.
+   */
+  compileCycleTemplateOnly(input: CompileCycleTemplateOnlyInput): CompiledCycleTemplateOnly | null {
+    const fundingSession = this.opts.getFundingSession();
+    if (!fundingSession || input.edgeIds.length < 2) return null;
+    this.ensureParametricCacheBlock(input.sourceBlockHash);
+
+    const shouldRotate =
+      input.alreadyRotated === false ||
+      (input.alreadyRotated === undefined &&
+        !(input.amounts && input.amounts.length > 0) &&
+        !(input.knownMaxFlashAmount !== undefined && input.knownMaxFlashAmount > 0n));
+
+    let targetEdgeIds: readonly string[] = input.edgeIds;
+    let maxFlashAmount =
+      !shouldRotate && input.knownMaxFlashAmount !== undefined && input.knownMaxFlashAmount > 0n
+        ? input.knownMaxFlashAmount
+        : 0n;
+    let maxFlashAmountWeth: bigint | undefined =
+      maxFlashAmount > 0n ? input.knownMaxFlashAmountWeth : undefined;
+
+    if (shouldRotate) {
+      const rotations = this.resolveCycleFlashRotations(input.edgeIds, 3, input.quoteOverrides);
+      if (rotations.length === 0) return null;
+      const selected = rotations[0]!;
+      targetEdgeIds = selected.rotatedEdgeIds;
+      maxFlashAmount = selected.maxFlashAmount;
+      maxFlashAmountWeth = selected.maxFlashAmountWeth;
+    }
+
+    const blockIdentity = input.sourceBlockHash.toLowerCase();
+    const executionAdapter = this.executionAdapterTag();
+
+    const runtimeLegs: Array<{
+      tokenIn: string;
+      tokenOut: string;
+      program: string;
+      inputMode?: "maximum";
+    }> = [];
+    const legVersions: string[] = [];
+    const usedInstances = new Set<string>();
+    const usedPools = new Set<string>();
+    let leavesStandingPosition = false;
+    let hasDynamicSignedLeg = false;
+    let hasRateFallbackLeg = false;
+
+    for (const eid of targetEdgeIds) {
+      const shadow = this.opts.graph.getEdge(eid);
+      if (!shadow) return null;
+      if (this.isDynamicSignedEdge(eid)) {
+        hasDynamicSignedLeg = true;
+      }
+      const leg = this.compileLegDetailed(eid, input.quoteOverrides?.get(eid));
+      if (!leg) {
+        if (hasDynamicSignedLeg) {
+          const fallbackTok = this.opts.graph.getEdge(targetEdgeIds[0]!)?.tokenIn ?? ADDR.WETH;
+          return Object.freeze({
+            templateBytes: new Uint8Array(0),
+            profitToken: fallbackTok,
+            flashToken: fallbackTok,
+            rotatedEdgeIds: targetEdgeIds,
+            amountOffsets16: Object.freeze([]),
+            amountOffsets: Object.freeze([]),
+            minReturnOffsets: Object.freeze([]),
+            maxAmountIn: maxFlashAmount,
+            maxFlashAmount,
+            ...(maxFlashAmountWeth !== undefined ? { maxFlashAmountWeth } : {}),
+            fundingSource: "dynamic-fallback",
+            actionAdapterId: "dynamic-fallback",
+            executionAdapter,
+            legVersions: Object.freeze(legVersions),
+            blockIdentity,
+            leavesStandingPosition,
+            dynamicSignedOrUnsupported: true,
+            fallbackReason: "dynamic_signed_payload",
+          });
+        }
+        return null;
+      }
+      if (leg.isDynamicSigned) hasDynamicSignedLeg = true;
+      if (leg.usedRateFallback) hasRateFallbackLeg = true;
+      if (shadow.leavesStandingPosition) leavesStandingPosition = true;
+      runtimeLegs.push({
+        tokenIn: leg.tokenIn,
+        tokenOut: leg.tokenOut,
+        program: leg.program,
+        ...(leg.inputMode !== undefined ? { inputMode: leg.inputMode } : {}),
+      });
+      const progHash = createHash("sha256").update(leg.program).digest("hex").slice(0, 12);
+      legVersions.push(`${eid}:${leg.variantId ?? "default"}:${progHash}`);
+      usedInstances.add(shadow.instanceKey.toLowerCase());
+      for (const r of shadow.resources) usedPools.add(r.toLowerCase());
+    }
+
+    const flashToken = runtimeLegs[0]!.tokenIn;
+    if (runtimeLegs[runtimeLegs.length - 1]!.tokenOut.toLowerCase() !== flashToken.toLowerCase()) {
+      return null;
+    }
+
+    if (maxFlashAmount <= 0n) {
+      maxFlashAmount = this.cappedBorrow(
+        targetEdgeIds,
+        this.resolveMaxNonConflictingBorrow(flashToken, usedInstances, usedPools),
+        input.quoteOverrides,
+      );
+      maxFlashAmountWeth =
+        flashToken.toLowerCase() === WETH_LOWER
+          ? maxFlashAmount
+          : (this.opts.graph.valueTokenInWeth(flashToken, maxFlashAmount) ?? undefined);
+    }
+    if (maxFlashAmount < 1n) return null;
+
+    const validInputAmounts: bigint[] = [];
+    if (input.amounts && input.amounts.length > 0) {
+      for (const a of input.amounts) {
+        if (a.amountIn > 0n && a.amountIn <= maxFlashAmount) {
+          validInputAmounts.push(a.amountIn);
+        }
+      }
+    }
+
+    let probe0 = validInputAmounts[0] ?? input.probeAmountIn ?? 0n;
+    if (probe0 <= 0n && input.probeAmountInWeth !== undefined && input.probeAmountInWeth > 0n) {
+      probe0 =
+        flashToken.toLowerCase() === WETH_LOWER
+          ? input.probeAmountInWeth
+          : (this.opts.graph.wethToTokenAmount(flashToken, input.probeAmountInWeth) ?? 0n);
+    }
+    if (probe0 <= 0n || probe0 > maxFlashAmount) {
+      const defaultProbe =
+        flashToken.toLowerCase() === WETH_LOWER
+          ? this.quoteProbeWeth
+          : (this.opts.graph.wethToTokenAmount(flashToken, this.quoteProbeWeth) ?? 0n);
+      if (defaultProbe > 0n && defaultProbe <= maxFlashAmount) {
+        probe0 = defaultProbe;
+      } else {
+        const cap =
+          this.v4DynamicSupported && maxFlashAmount > MAX_UINT128 ? MAX_UINT128 : maxFlashAmount;
+        probe0 = cap > 2n ? cap >> 1n : 1n;
+      }
+    }
+    if (probe0 <= 0n || probe0 > maxFlashAmount) return null;
+
+    let profitTail = this.resolveProfitTailToWeth(
+      flashToken,
+      usedInstances,
+      usedPools,
+      input.quoteOverrides,
+    );
+    const fundingInstances = new Set(usedInstances);
+    const fundingPools = new Set(usedPools);
+    if (profitTail) {
+      fundingInstances.add(profitTail.instanceKeyLower);
+      for (const r of profitTail.resourcesLower) fundingPools.add(r);
+    }
+
+    let chosen0 = this.nonConflictingFundingChoices(
+      flashToken,
+      probe0,
+      fundingInstances,
+      fundingPools,
+    )[0];
+    if (!chosen0 && profitTail) {
+      profitTail = null;
+      chosen0 = this.nonConflictingFundingChoices(flashToken, probe0, usedInstances, usedPools)[0];
+    }
+    if (!chosen0) return null;
+
+    const effectiveProfitToken = profitTail ? ADDR.WETH : flashToken;
+    const profitToWeth = this.resolveTokenToWethRatio(effectiveProfitToken);
+    const profitToWethMeta = profitToWeth
+      ? { profitToWethNum: profitToWeth.num, profitToWethDen: profitToWeth.den }
+      : {};
+    const profitTailLegsJson = profitTail?.profitTailLegsJson;
+    const tailMeta = profitTail ? { tailConversionEdgeId: profitTail.edgeId } : {};
+    const effFundingInstances = profitTail ? fundingInstances : usedInstances;
+    const effFundingPools = profitTail ? fundingPools : usedPools;
+    const fundingSource = chosen0.fundingId ?? chosen0.actionAdapterId;
+
+    const makeFallbackTemplate = (fallbackReason: string): CompiledCycleTemplateOnly =>
+      Object.freeze({
+        templateBytes: new Uint8Array(0),
+        profitToken: effectiveProfitToken,
+        flashToken,
+        ...tailMeta,
+        ...profitToWethMeta,
+        rotatedEdgeIds: targetEdgeIds,
+        amountOffsets16: Object.freeze([]),
+        amountOffsets: Object.freeze([]),
+        minReturnOffsets: Object.freeze([]),
+        maxAmountIn: maxFlashAmount,
+        maxFlashAmount,
+        ...(maxFlashAmountWeth !== undefined ? { maxFlashAmountWeth } : {}),
+        fundingSource,
+        ...(chosen0!.fundingId !== undefined ? { fundingId: chosen0!.fundingId } : {}),
+        actionAdapterId: chosen0!.actionAdapterId,
+        executionAdapter,
+        legVersions: Object.freeze(legVersions),
+        blockIdentity,
+        leavesStandingPosition,
+        dynamicSignedOrUnsupported: true,
+        fallbackReason,
+      });
+
+    // B03/P0-03: Dynamic signed / RFQ or runtime-rate-dependent legs MUST NEVER be cached as static templates.
+    if (hasDynamicSignedLeg) {
+      return makeFallbackTemplate("dynamic_signed_payload");
+    }
+    if (hasRateFallbackLeg) {
+      return makeFallbackTemplate("credit_runtime_rate_dependent");
+    }
+
+    // Verify all requested amounts share the same funding choice; otherwise fall back safely.
+    if (validInputAmounts.length > 1) {
+      for (let i = 1; i < validInputAmounts.length; i++) {
+        const amt = validInputAmounts[i]!;
+        const c = this.nonConflictingFundingChoices(
+          flashToken,
+          amt,
+          effFundingInstances,
+          effFundingPools,
+        )[0];
+        if (!c || c.actionAdapterId !== chosen0.actionAdapterId || c.fundingId !== chosen0.fundingId) {
+          return makeFallbackTemplate("funding_tier_split");
+        }
+      }
+    }
+
+    const blockHashLower = this.ensureParametricCacheBlock(input.sourceBlockHash);
+    const legsHash = hashRuntimeLegs(runtimeLegs, profitTailLegsJson);
+    const cacheKey = buildParametricTemplateCacheKey(
+      blockHashLower,
+      chosen0.fundingId,
+      chosen0.actionAdapterId,
+      flashToken,
+      targetEdgeIds,
+      legsHash,
+    );
+
+    const toTemplateOnly = (entry: ParametricTemplateEntry): CompiledCycleTemplateOnly => {
+      const effectiveMaxAmountIn =
+        entry.maxValidAmount < maxFlashAmount ? entry.maxValidAmount : maxFlashAmount;
+      return Object.freeze({
+        templateBytes: new Uint8Array(entry.templateBytes),
+        profitToken: effectiveProfitToken,
+        flashToken,
+        ...tailMeta,
+        ...profitToWethMeta,
+        rotatedEdgeIds: targetEdgeIds,
+        amountOffsets16: Object.freeze([...entry.amountOffsets16]),
+        amountOffsets: Object.freeze([...entry.amountOffsets]),
+        minReturnOffsets: Object.freeze([...entry.minReturnOffsets]),
+        maxAmountIn: effectiveMaxAmountIn,
+        maxFlashAmount,
+        ...(maxFlashAmountWeth !== undefined ? { maxFlashAmountWeth } : {}),
+        fundingSource,
+        ...(chosen0!.fundingId !== undefined ? { fundingId: chosen0!.fundingId } : {}),
+        actionAdapterId: chosen0!.actionAdapterId,
+        executionAdapter,
+        legVersions: Object.freeze(legVersions),
+        blockIdentity,
+        leavesStandingPosition,
+        dynamicSignedOrUnsupported: false,
+      });
+    };
+
+    const cached = this.getParametricTemplateCacheEntry(blockHashLower, cacheKey);
+    if (cached) {
+      return cached.nonParametric ? makeFallbackTemplate("non_parametric") : toTemplateOnly(cached);
+    }
+
+    // Choose a distinct second probe amount spanning the dynamic range (preferring <= MAX_UINT128 on v4).
+    let probe1: bigint | null = null;
+    if (validInputAmounts.length > 1) {
+      for (let i = validInputAmounts.length - 1; i >= 1; i--) {
+        const candAmt = validInputAmounts[i]!;
+        if (candAmt === probe0) continue;
+        if (
+          !this.v4DynamicSupported ||
+          (probe0 <= MAX_UINT128 && candAmt <= MAX_UINT128) ||
+          probe0 > MAX_UINT128
+        ) {
+          probe1 = candAmt;
+          break;
+        }
+        if (probe1 === null) probe1 = candAmt;
+      }
+    }
+    if (probe1 === null) {
+      probe1 = deriveProbeAmount(probe0, maxFlashAmount, this.v4DynamicSupported);
+    }
+    if (probe1 === null || probe1 === probe0) {
+      return makeFallbackTemplate("single_amount_cap");
+    }
+
+    const chosen1 = this.nonConflictingFundingChoices(
+      flashToken,
+      probe1,
+      effFundingInstances,
+      effFundingPools,
+    )[0];
+    if (
+      !chosen1 ||
+      chosen1.actionAdapterId !== chosen0.actionAdapterId ||
+      chosen1.fundingId !== chosen0.fundingId
+    ) {
+      return makeFallbackTemplate("funding_tier_split");
+    }
+
+    try {
+      const legsJson = JSON.stringify(runtimeLegs);
+      const pending = this.pendingTemplateProbes.get(cacheKey);
+      const compiled0 =
+        pending && pending.amountIn === probe0
+          ? {
+              root: pending.root,
+              plan: pending.plan,
+              executeCalldataHex: pending.executeCalldataHex,
+            }
+          : this.compileRawAmountForCycle({
+              fundingSession,
+              chosen: chosen0,
+              flashToken,
+              effectiveProfitToken,
+              amountIn: probe0,
+              legsJson,
+              ...(profitTailLegsJson !== undefined ? { profitTailLegsJson } : {}),
+            });
+      const compiled1 =
+        pending && pending.amountIn === probe1
+          ? {
+              root: pending.root,
+              plan: pending.plan,
+              executeCalldataHex: pending.executeCalldataHex,
+            }
+          : this.compileRawAmountForCycle({
+              fundingSession,
+              chosen: chosen1,
+              flashToken,
+              effectiveProfitToken,
+              amountIn: probe1,
+              legsJson,
+              ...(profitTailLegsJson !== undefined ? { profitTailLegsJson } : {}),
+            });
+      const bytes0 = hexToBuffer(compiled0.executeCalldataHex);
+      const bytes1 = hexToBuffer(compiled1.executeCalldataHex);
+      if (!bytes0 || !bytes1) {
+        return makeFallbackTemplate("invalid_calldata_hex");
+      }
+      const extracted = extractParametricTemplate({
+        a0: probe0,
+        bytes0,
+        root0: compiled0.root,
+        a1: probe1,
+        bytes1,
+        root1: compiled1.root,
+        profitToken: effectiveProfitToken,
+        templateName: compiled0.plan.templateName,
+        v4DynamicSupported: this.v4DynamicSupported,
+      });
+      this.setParametricTemplateCacheEntry(
+        blockHashLower,
+        cacheKey,
+        extracted ?? { nonParametric: true },
+      );
+      return extracted ? toTemplateOnly(extracted) : makeFallbackTemplate("non_parametric");
+    } catch {
+      return makeFallbackTemplate("compile_error");
+    }
+  }
+
+  /**
    * Returns (or lazily compiles and caches) the binary parametric calldata template
    * (`templateCalldataHex`, `amountOffsets`, `minReturnOffsets`) for a cycle on `sourceBlockHash`
    * so downstream native/Rust local `r3a` simulation engines can patch amounts in-place without
@@ -2394,4 +2955,230 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       ? buildRawExecuteCalldata(lowered.script)
       : buildExecuteCalldata(lowered.script);
   }
+}
+
+export interface NativeCompiledCycleTemplateEntry {
+  readonly cacheable: boolean;
+  readonly routeKey: string;
+  readonly rotatedEdgeIds: readonly string[];
+  readonly templateBytesHex: string;
+  /** Exact Rust `CompiledCycleTemplateEntry` serde field names (`hot_pipeline.rs`). */
+  readonly amountOffsets16: readonly number[];
+  readonly amountOffsets: readonly number[];
+  readonly minReturnOffsets: readonly number[];
+  readonly maxAmountIn: string;
+  readonly maxFlashAmount: string;
+  /** Convenience aliases matching TS callers. */
+  readonly patchOffsets16: readonly number[];
+  readonly patchOffsets32: readonly number[];
+  readonly minReturnOffsets32: readonly number[];
+  readonly legVersions: readonly string[];
+  readonly compilerAuthorityEpoch: number;
+  readonly maxAmountInWei: string;
+  readonly maxFlashAmountWei: string;
+  readonly maxFlashAmountWeth?: string;
+  readonly profitToken: string;
+  readonly flashToken: string;
+  readonly tailConversionEdgeId?: string;
+  readonly profitToWethNum?: string;
+  readonly profitToWethDen?: string;
+  readonly fundingSource: string;
+  readonly fundingId?: string;
+  readonly actionAdapterId: string;
+  readonly adapterTag: string;
+  readonly executionAdapter: string;
+  readonly blockIdentity: string;
+  readonly leavesStandingPosition: boolean;
+  readonly dynamicSignedOrUnsupported: boolean;
+  readonly fallbackReason?: string;
+}
+
+/**
+ * Converts a `CompiledCycleTemplateOnly` result into a wire-ready Rust `CompiledCycleTemplateEntry`.
+ * Dynamic signed / RFQ / non-parametric routes strictly emit `cacheable: false` and MUST NEVER
+ * be inserted into Rust's `CycleTemplateCache`.
+ */
+export function toNativeCompiledCycleTemplateEntry(
+  compiled: CompiledCycleTemplateOnly,
+  opts: { readonly compilerAuthorityEpoch: number; readonly routeKey?: string },
+): NativeCompiledCycleTemplateEntry {
+  const cacheable = !compiled.dynamicSignedOrUnsupported && compiled.templateBytes.length > 0;
+  const routeKey = opts.routeKey ?? compiled.rotatedEdgeIds.join("->");
+  const templateBytesHex = cacheable
+    ? `0x${Buffer.from(compiled.templateBytes).toString("hex")}`
+    : "0x";
+  const amountOffsets16 = Object.freeze([...compiled.amountOffsets16]);
+  const amountOffsets = Object.freeze([...compiled.amountOffsets]);
+  const minReturnOffsets = Object.freeze([...compiled.minReturnOffsets]);
+  const maxAmountIn = compiled.maxAmountIn.toString();
+  const maxFlashAmount = compiled.maxFlashAmount.toString();
+  return Object.freeze({
+    cacheable,
+    routeKey,
+    rotatedEdgeIds: Object.freeze([...compiled.rotatedEdgeIds]),
+    templateBytesHex,
+    amountOffsets16,
+    amountOffsets,
+    minReturnOffsets,
+    maxAmountIn,
+    maxFlashAmount,
+    patchOffsets16: amountOffsets16,
+    patchOffsets32: amountOffsets,
+    minReturnOffsets32: minReturnOffsets,
+    legVersions: Object.freeze([...compiled.legVersions]),
+    compilerAuthorityEpoch: Math.max(0, Math.trunc(opts.compilerAuthorityEpoch)),
+    maxAmountInWei: maxAmountIn,
+    maxFlashAmountWei: maxFlashAmount,
+    ...(compiled.maxFlashAmountWeth !== undefined
+      ? { maxFlashAmountWeth: compiled.maxFlashAmountWeth.toString() }
+      : {}),
+    profitToken: compiled.profitToken.toLowerCase(),
+    flashToken: compiled.flashToken.toLowerCase(),
+    ...(compiled.tailConversionEdgeId !== undefined
+      ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+      : {}),
+    ...(compiled.profitToWethNum !== undefined
+      ? { profitToWethNum: compiled.profitToWethNum.toString() }
+      : {}),
+    ...(compiled.profitToWethDen !== undefined
+      ? { profitToWethDen: compiled.profitToWethDen.toString() }
+      : {}),
+    fundingSource: compiled.fundingSource,
+    ...(compiled.fundingId !== undefined ? { fundingId: compiled.fundingId } : {}),
+    actionAdapterId: compiled.actionAdapterId,
+    adapterTag: compiled.executionAdapter,
+    executionAdapter: compiled.executionAdapter,
+    blockIdentity: compiled.blockIdentity.toLowerCase(),
+    leavesStandingPosition: compiled.leavesStandingPosition,
+    dynamicSignedOrUnsupported: compiled.dynamicSignedOrUnsupported,
+    ...(compiled.fallbackReason !== undefined ? { fallbackReason: compiled.fallbackReason } : {}),
+  });
+}
+
+export interface BuildPropAmmR2ProbeSpecsInput {
+  readonly compiler: Pick<BackrunRouteCompilerImpl, "isEdgePrepared" | "compileQuoteProbeItem">;
+  readonly graph: Pick<BackrunOverlayGraph, "getEdge"> & Partial<Pick<BackrunOverlayGraph, "getEdgeSlotMap">>;
+  readonly edgeSlotMap?: Readonly<Record<string, number>>;
+  readonly targetEdgeIds: Iterable<string>;
+  readonly standbyEdgeIds?: ReadonlySet<string>;
+  readonly ownerAddress: string;
+  readonly diagnosticKeyHex?: string;
+  readonly gasLimit?: number;
+  readonly maxProbes?: number;
+}
+
+export interface BuildPropAmmR2ProbeSpecsResult {
+  readonly probes: readonly PropAmmR2ProbeSpec[];
+  readonly audit: R2ProbeRegistrationAudit;
+}
+
+/**
+ * Compiles the full active + standby startup-table PropAMM `PropAmmR2ProbeSpec[]` once per block
+ * for atomic registration inside Rust `commitBlockState` (`ARCH-03`, `ARCH-05`, `P0-01`).
+ *
+ * Guarantees ZERO silent compilation drops: every unique target edge either produces a valid
+ * `PropAmmR2ProbeSpec` or records an explicit `[edgeId, reason]` entry in `audit.failedReasons`,
+ * preserving `audit.targetEdges === audit.succeededEdges + audit.failedEdges`.
+ */
+export function buildPropAmmR2ProbeSpecsWithAudit(
+  input: BuildPropAmmR2ProbeSpecsInput,
+): BuildPropAmmR2ProbeSpecsResult {
+  const ownerLower = input.ownerAddress.toLowerCase();
+  const gasLimit = Math.max(
+    500_000,
+    Math.trunc(input.gasLimit ?? Number(STARTUP_BATCH_ITEM_GAS_CAP + 500_000n)),
+  );
+  const maxProbes = Math.max(1, Math.trunc(input.maxProbes ?? 4_096));
+  const resolvedSlotMap = input.edgeSlotMap ?? input.graph.getEdgeSlotMap?.();
+  const seen = new Set<string>();
+  const probes: PropAmmR2ProbeSpec[] = [];
+  const failedReasons: Array<readonly [string, string]> = [];
+
+  for (const rawId of input.targetEdgeIds) {
+    if (typeof rawId !== "string" || rawId.length === 0 || seen.has(rawId)) continue;
+    seen.add(rawId);
+
+    if (probes.length >= maxProbes) {
+      failedReasons.push(Object.freeze([rawId, `probe_cap_exceeded:${maxProbes}`] as const));
+      continue;
+    }
+
+    const edge = input.graph.getEdge(rawId);
+    if (!edge || !edge.conversion) {
+      failedReasons.push(Object.freeze([rawId, "edge_not_in_graph"] as const));
+      continue;
+    }
+
+    if (!input.compiler.isEdgePrepared(rawId)) {
+      failedReasons.push(Object.freeze([rawId, "edge_not_prepared"] as const));
+      continue;
+    }
+
+    let compiledItem: CompiledStartupBatchItem | null;
+    try {
+      compiledItem = input.compiler.compileQuoteProbeItem(rawId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failedReasons.push(Object.freeze([rawId, `compile_quote_probe_error:${msg.slice(0, 160)}`] as const));
+      continue;
+    }
+    if (!compiledItem) {
+      failedReasons.push(Object.freeze([rawId, "compile_quote_probe_null"] as const));
+      continue;
+    }
+
+    let dataHex: string;
+    try {
+      dataHex = encodeStartupBatchCalldata([compiledItem], STARTUP_BATCH_ITEM_GAS_CAP);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failedReasons.push(Object.freeze([rawId, `encode_batch_calldata_error:${msg.slice(0, 160)}`] as const));
+      continue;
+    }
+    if (typeof dataHex !== "string" || !dataHex.startsWith("0x") || dataHex.length <= 2) {
+      failedReasons.push(Object.freeze([rawId, "encode_batch_calldata_empty"] as const));
+      continue;
+    }
+
+    const slotIndex = resolvedSlotMap?.[rawId];
+    const conflictResources =
+      edge.conflictResources.length > 0
+        ? edge.conflictResources.map((r) => r.toLowerCase())
+        : [edge.instanceKey.toLowerCase(), ...edge.resources.map((r) => r.toLowerCase())];
+    probes.push(
+      Object.freeze({
+        edgeId: rawId,
+        protocol: "startup_prefix_batch_probe" as const,
+        from: ownerLower,
+        to: ownerLower,
+        dataHex,
+        gasLimit,
+        amountInRaw: compiledItem.compiled.amount.toString(),
+        poolAddress: edge.tokenEdge.target.toLowerCase(),
+        instanceKey: edge.instanceKey.toLowerCase(),
+        tokenIn: edge.tokenIn.toLowerCase(),
+        tokenOut: edge.tokenOut.toLowerCase(),
+        recorderAddress: compiledItem.compiled.recorder.toLowerCase(),
+        ...(input.diagnosticKeyHex ? { diagnosticKeyHex: input.diagnosticKeyHex } : {}),
+        diagnosticFlowHashes: Object.freeze([...compiledItem.compiled.diagnosticFlowHashes]),
+        isStandby: Boolean(input.standbyEdgeIds?.has(rawId)),
+        ...(typeof slotIndex === "number" && Number.isInteger(slotIndex) && slotIndex >= 0
+          ? { slotIndex }
+          : {}),
+        conflictResources: Object.freeze(conflictResources),
+      }),
+    );
+  }
+
+  const audit: R2ProbeRegistrationAudit = Object.freeze({
+    targetEdges: seen.size,
+    succeededEdges: probes.length,
+    failedEdges: failedReasons.length,
+    failedReasons: Object.freeze(failedReasons),
+  });
+
+  return Object.freeze({
+    probes: Object.freeze(probes),
+    audit,
+  });
 }

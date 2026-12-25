@@ -23,14 +23,82 @@ import {
   type MdbxWireR3aTrialOutcome,
 } from "./hot-wire-codec.js";
 
-export { MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32, MDBX_REQ_FLAG_HAS_DEADLINE };
+import {
+  formatLogicalReplacementUuid,
+  REBASED_WALL_1X_MAX_GAP_MS,
+  SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+  STATE_STREAM_REPLACEMENT_UUID_PREFIX,
+  type ColdCompileEvent,
+  type CommitBlockStateRequest,
+  type CommitBlockStateResult,
+  type FeeRecipientSpecWire,
+  type ForceRefreshSnapshot,
+  type FrameR2QuoteEntry,
+  type FrameStageTimingsMs,
+  type HotInternalAccountOverrideWire,
+  type InvalidateExecutionContextRequest,
+  type InvalidateExecutionContextResult,
+  type ObservedAddressRecord,
+  type ObservedAddressRole,
+  type PriorBlockSelfHealSummary,
+  type ProbeProtocolWire,
+  type ProfitOrRfqHandoffEvent,
+  type PropAmmR2ProbeSpec,
+  type QuoteDependencyCheckRequest,
+  type QuoteDependencyCheckResult,
+  type R2ProbeRegistrationAudit,
+  type RefreshedBaseQuoteEntry,
+  type RevokeBundleEvent,
+  type RfqOrColdRouteHandoff,
+  type StateStreamEndpointConfig,
+  type StateStreamEventSinkCallbacks,
+  type StateStreamRuntimeConfigV15,
+  type SwapJointSessionRequest,
+  type WarmProfitableCandidatePayload,
+} from "./state-stream-contracts.js";
+
+export {
+  formatLogicalReplacementUuid,
+  MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32,
+  MDBX_REQ_FLAG_HAS_DEADLINE,
+  REBASED_WALL_1X_MAX_GAP_MS,
+  SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+  STATE_STREAM_REPLACEMENT_UUID_PREFIX,
+};
 
 export type {
+  ColdCompileEvent,
+  CommitBlockStateRequest,
+  CommitBlockStateResult,
+  FeeRecipientSpecWire,
+  ForceRefreshSnapshot,
+  FrameR2QuoteEntry,
+  FrameStageTimingsMs,
+  HotInternalAccountOverrideWire,
+  InvalidateExecutionContextRequest,
+  InvalidateExecutionContextResult,
   MdbxR3aPrunedStage,
   MdbxR3aTwoStageConfig,
   MdbxWireR3aCycleInput,
   MdbxWireR3aCycleOutcome,
   MdbxWireR3aTrialOutcome,
+  ObservedAddressRecord,
+  ObservedAddressRole,
+  PriorBlockSelfHealSummary,
+  ProbeProtocolWire,
+  ProfitOrRfqHandoffEvent,
+  PropAmmR2ProbeSpec,
+  QuoteDependencyCheckRequest,
+  QuoteDependencyCheckResult,
+  R2ProbeRegistrationAudit,
+  RefreshedBaseQuoteEntry,
+  RevokeBundleEvent,
+  RfqOrColdRouteHandoff,
+  StateStreamEndpointConfig,
+  StateStreamEventSinkCallbacks,
+  StateStreamRuntimeConfigV15,
+  SwapJointSessionRequest,
+  WarmProfitableCandidatePayload,
 };
 
 const DEFAULT_RETH_MDBX_PATH = "/mnt/reth/mainnet/db";
@@ -2314,4 +2382,1230 @@ export function selectR3aSeatsNative(
         }
       : {}),
   });
+}
+
+// ============================================================================
+// Wave C v1.5 Sole TS<->Rust Bridge (StateStreamRuntime + Pure-Rust ABI/Journal)
+// ============================================================================
+
+export type DecodedSolidityRevert =
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "panic"; readonly panicCode: string };
+
+export interface RevertedRuntimeHopCallFrame {
+  readonly type?: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly input?: string;
+  readonly output?: string;
+  readonly error?: string;
+  readonly gasUsed?: string;
+  readonly calls?: readonly RevertedRuntimeHopCallFrame[];
+}
+
+export interface RevertedRuntimeHopPlanNode {
+  readonly adapterId: string;
+  readonly amount: bigint | string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly legsJson?: string | null;
+  readonly children: readonly RevertedRuntimeHopPlanNode[];
+}
+
+export interface RevertedRuntimeHopPlan {
+  readonly root: RevertedRuntimeHopPlanNode;
+  readonly flashAmount: bigint | string;
+}
+
+export interface RevertedRuntimeHopEdge {
+  readonly target: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+}
+
+export type RevertedRuntimeHopInput =
+  | {
+      readonly plan: RevertedRuntimeHopPlan;
+      readonly edges: readonly RevertedRuntimeHopEdge[];
+      readonly trace: RevertedRuntimeHopCallFrame;
+      readonly executor: string;
+    }
+  | {
+      readonly planJson: string;
+      readonly edgesJson: string;
+      readonly traceJson: string;
+      readonly executor: string;
+    };
+
+export interface NativeStateStreamRuntimeRaw {
+  setCallbacks?(
+    onProfitOrRfqHandoff?: ((...args: unknown[]) => void) | null,
+    onCompileColdRoutes?: ((...args: unknown[]) => void) | null,
+    onRevoke?: ((...args: unknown[]) => void) | null,
+  ): void;
+  setCustomTlsCaPem?(pem?: string | null): boolean;
+  start(
+    onProfitOrRfqHandoff?: ((...args: unknown[]) => void) | null,
+    onCompileColdRoutes?: ((...args: unknown[]) => void) | null,
+    onRevoke?: ((...args: unknown[]) => void) | null,
+  ): boolean;
+  stop(): string;
+  stopIngestion?(): boolean | string;
+  closeJournal?(): string;
+  pendingTsfnCallbacks?(): number;
+  recordShutdownDrainGap?(droppedCount: number, reason: string): void;
+  invalidateExecutionContext(reqJson: string): string;
+  getForceRefreshEdgeIds(): string;
+  commitBlockState(reqJson: string, jointSession?: unknown | null): string;
+  swapJointSession(reqJson: string, jointSession: unknown): boolean;
+  registerCompiledTemplates(templatesJson: string): number;
+  registerPropAmmR2ProbesJson?(probesJson: string): number;
+  registerPropAmmR2Probes?(probesJson: string): number;
+  registerBaseSingleLegProbesJson?(probesJson: string): number;
+  registerBaseSingleLegProbes?(probesJson: string): number;
+  lookupCompiledTemplateJson?(keyJson: string): string;
+  lookupCompiledTemplate?(keyJson: string): string;
+  validateQuoteDependencies(reqJson: string): string;
+  recordSubmittedSnapshot(reqJson: string): boolean;
+  restoreOrClearActiveSubmitted?(reqJson: string): boolean;
+  restoreOrClearActiveSubmittedJson?(reqJson: string): boolean;
+  recordFrameDisposition?(reqJson: string): boolean;
+  recordLifecycleDisposition?(reqJson: string): boolean;
+  clearActiveSubmittedBundle(
+    streamNameOrJson: string,
+    targetBlock?: number | null,
+    cancelGen?: number | null,
+    reason?: string | null,
+  ): boolean;
+  getFreshBlockPropAmmOverlays(queryJson: string): string;
+  resolvePropAmmVenueKeysForEdges?(streamName: string, edgeIds: string[]): string[];
+  clearPropAmmOverlay(streamName?: string | null): boolean;
+  getJournalMetrics(): string;
+  getConnectionFlags?(): string;
+  runtimeStats?(optionsJson?: string | null): string;
+  ingestFramePayload?(streamName: string, rawJson: string, receivedAtMs: number): string;
+  notifyStreamConnectivity?(
+    streamName: string,
+    connected: boolean,
+    reason?: string | null,
+    nowMs?: number | null,
+  ): string;
+  replayFramesFromJournal(reqJson: string): string;
+  replayBlockFramesBin?(payload: Buffer): string;
+  evaluateFrameSyncForParity(reqJson: string): string;
+  readProfitBalanceJson?(reqJson: string): string | null;
+  readProfitBalance?(reqJson: string): string | null;
+}
+
+export type NativeStateStreamRuntimeCtor = new (
+  configJson: string,
+  revmEngine?: NativeMdbxRevmEngine | null,
+  flightRecorder?: unknown | null,
+) => NativeStateStreamRuntimeRaw;
+
+interface NativeWaveCAddonExports extends NativeReceiptAndSeatAddonExports {
+  readonly NativeStateStreamRuntime?: NativeStateStreamRuntimeCtor;
+  readonly decodeSolidityRevertHex?: (
+    rawHex: string,
+  ) => { readonly kind: "error" | "panic"; readonly message?: string; readonly panicCode?: string } | null;
+  readonly revertedRuntimeHopNative?: (
+    planJson: string,
+    edgesJson: string,
+    traceJson: string,
+    executor: string,
+  ) => number | null;
+  readonly patchCycleTemplateBytes?: (
+    templateBytes: Buffer,
+    amountInDec: string,
+    amountOffsets16: number[],
+    amountOffsets32: number[],
+    minReturnOffsets32?: number[] | null,
+    minReturnDec?: string | null,
+  ) => Buffer | null;
+  readonly readStateStreamJournalSegments?: (
+    firstSegmentPath: string,
+    optionsJson?: string | null,
+  ) => string;
+  readonly replayRecordedJsonlSegments?: (
+    firstSegmentPath: string,
+    optionsJson?: string | null,
+  ) => string;
+  readonly replayBlockFramesBin?: (payload: Buffer) => string;
+  readonly getStateStreamRuntimeStats?: (optionsJson?: string | null) => string;
+}
+
+let cachedWaveCAddon: NativeWaveCAddonExports | null | undefined;
+
+function loadNativeWaveCAddon(): NativeWaveCAddonExports {
+  if (cachedWaveCAddon) return cachedWaveCAddon;
+  verifyRustEnumerationArtifact();
+  const req = createRequire(import.meta.url);
+  cachedWaveCAddon = req(RUST_ENUMERATOR_BINARY) as NativeWaveCAddonExports;
+  return cachedWaveCAddon;
+}
+
+function tryLoadNativeWaveCAddon(): NativeWaveCAddonExports | null {
+  if (cachedWaveCAddon !== undefined) return cachedWaveCAddon;
+  try {
+    return loadNativeWaveCAddon();
+  } catch {
+    cachedWaveCAddon = null;
+    return null;
+  }
+}
+
+export function hasNativeStateStreamRuntime(): boolean {
+  const addon = tryLoadNativeWaveCAddon();
+  return typeof addon?.NativeStateStreamRuntime === "function";
+}
+
+export function decodeSolidityRevertHex(rawHex: string): DecodedSolidityRevert | null {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.decodeSolidityRevertHex !== "function") {
+    throw new Error("Rust addon missing decodeSolidityRevertHex; run npm run build:enumerator");
+  }
+  const decoded = addon.decodeSolidityRevertHex(rawHex);
+  if (!decoded) return null;
+  if (decoded.kind === "error" && typeof decoded.message === "string") {
+    return Object.freeze({ kind: "error", message: decoded.message });
+  }
+  if (decoded.kind === "panic" && typeof decoded.panicCode === "string") {
+    return Object.freeze({ kind: "panic", panicCode: decoded.panicCode });
+  }
+  return null;
+}
+
+function serializeRevertPlanNode(node: RevertedRuntimeHopPlanNode): Record<string, unknown> {
+  const legsRaw =
+    typeof node.legsJson === "string"
+      ? node.legsJson
+      : typeof node.params?.legs === "string"
+        ? node.params.legs
+        : null;
+  return {
+    adapterId: node.adapterId,
+    amount: typeof node.amount === "bigint" ? node.amount.toString() : String(node.amount),
+    legsJson: legsRaw,
+    children: node.children.map(serializeRevertPlanNode),
+  };
+}
+
+function serializeRevertCallFrame(frame: RevertedRuntimeHopCallFrame): Record<string, unknown> {
+  return {
+    ...(frame.type !== undefined ? { type: frame.type } : {}),
+    ...(frame.from !== undefined ? { from: frame.from } : {}),
+    ...(frame.to !== undefined ? { to: frame.to } : {}),
+    ...(frame.input !== undefined ? { input: frame.input } : {}),
+    ...(frame.output !== undefined ? { output: frame.output } : {}),
+    ...(frame.error !== undefined ? { error: frame.error } : {}),
+    calls: Array.isArray(frame.calls) ? frame.calls.map(serializeRevertCallFrame) : [],
+  };
+}
+
+export function revertedRuntimeHopNative(input: RevertedRuntimeHopInput): number | null {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.revertedRuntimeHopNative !== "function") {
+    throw new Error("Rust addon missing revertedRuntimeHopNative; run npm run build:enumerator");
+  }
+  const planJson =
+    "planJson" in input
+      ? input.planJson
+      : JSON.stringify({
+          root: serializeRevertPlanNode(input.plan.root),
+          flashAmount:
+            typeof input.plan.flashAmount === "bigint"
+              ? input.plan.flashAmount.toString()
+              : String(input.plan.flashAmount),
+        });
+  const edgesJson =
+    "edgesJson" in input
+      ? input.edgesJson
+      : JSON.stringify(
+          input.edges.map((e) => ({
+            target: e.target,
+            tokenIn: e.tokenIn,
+            tokenOut: e.tokenOut,
+          })),
+        );
+  const traceJson =
+    "traceJson" in input
+      ? input.traceJson
+      : JSON.stringify(serializeRevertCallFrame(input.trace));
+  const out = addon.revertedRuntimeHopNative(planJson, edgesJson, traceJson, input.executor);
+  return typeof out === "number" && Number.isSafeInteger(out) && out >= 0 ? out : null;
+}
+
+export function patchCycleTemplateBytesNative(input: {
+  readonly templateBytes: Uint8Array | Buffer;
+  readonly amountIn: bigint | string;
+  readonly amountOffsets16: readonly number[];
+  readonly amountOffsets32: readonly number[];
+  readonly minReturnOffsets32?: readonly number[];
+  readonly minReturn?: bigint | string;
+}): Uint8Array | null {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.patchCycleTemplateBytes !== "function") {
+    throw new Error("Rust addon missing patchCycleTemplateBytes; run npm run build:enumerator");
+  }
+  const buf = Buffer.isBuffer(input.templateBytes)
+    ? input.templateBytes
+    : Buffer.from(
+        input.templateBytes.buffer,
+        input.templateBytes.byteOffset,
+        input.templateBytes.byteLength,
+      );
+  const amountInDec =
+    typeof input.amountIn === "bigint" ? input.amountIn.toString() : String(input.amountIn);
+  const minReturnDec =
+    input.minReturn !== undefined
+      ? typeof input.minReturn === "bigint"
+        ? input.minReturn.toString()
+        : String(input.minReturn)
+      : null;
+  const out = addon.patchCycleTemplateBytes(
+    buf,
+    amountInDec,
+    [...input.amountOffsets16],
+    [...input.amountOffsets32],
+    input.minReturnOffsets32 ? [...input.minReturnOffsets32] : null,
+    minReturnDec,
+  );
+  return out ? new Uint8Array(out.buffer, out.byteOffset, out.byteLength) : null;
+}
+
+export function readStateStreamJournalSegmentsNative(
+  firstSegmentPath: string,
+  options?: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.readStateStreamJournalSegments !== "function") {
+    throw new Error(
+      "Rust addon missing readStateStreamJournalSegments; run npm run build:enumerator",
+    );
+  }
+  const raw = addon.readStateStreamJournalSegments(
+    firstSegmentPath,
+    options !== undefined ? JSON.stringify(options) : null,
+  );
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+export function replayRecordedJsonlSegmentsNative(
+  firstSegmentPath: string,
+  options?: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.replayRecordedJsonlSegments !== "function") {
+    throw new Error(
+      "Rust addon missing replayRecordedJsonlSegments; run npm run build:enumerator",
+    );
+  }
+  const raw = addon.replayRecordedJsonlSegments(
+    firstSegmentPath,
+    options !== undefined ? JSON.stringify(options) : null,
+  );
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+export function replayBlockFramesBinNative(
+  payload: Buffer | Uint8Array,
+): Record<string, unknown> {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.replayBlockFramesBin !== "function") {
+    throw new Error("Rust addon missing replayBlockFramesBin; run npm run build:enumerator");
+  }
+  const buf = Buffer.isBuffer(payload)
+    ? payload
+    : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+  return JSON.parse(addon.replayBlockFramesBin(buf)) as Record<string, unknown>;
+}
+
+export function getStateStreamRuntimeStatsNative(
+  options?: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const addon = loadNativeWaveCAddon();
+  if (typeof addon.getStateStreamRuntimeStats !== "function") {
+    throw new Error("Rust addon missing getStateStreamRuntimeStats; run npm run build:enumerator");
+  }
+  return JSON.parse(
+    addon.getStateStreamRuntimeStats(options !== undefined ? JSON.stringify(options) : null),
+  ) as Record<string, unknown>;
+}
+
+export interface BlockEdgeTopologyEntryWire {
+  readonly edgeId: string;
+  readonly instanceKey: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly resources?: readonly string[];
+  readonly conflictResources?: readonly string[];
+  readonly depthScore?: number;
+  readonly leavesStandingPosition?: boolean;
+  readonly conversion?: boolean;
+  readonly isDynamicRfq?: boolean;
+  readonly slotIndex?: number;
+  readonly baseAmountInRaw?: string;
+  readonly baseAmountOutRaw?: string;
+}
+
+/**
+ * Extended `CommitBlockStateRequest` carrying optional flattened graph/compiler metadata
+ * matching Rust `BlockGraphMetadata` (`hot_pipeline.rs`).
+ */
+export interface CommitBlockStateRequestWithGraphMeta extends CommitBlockStateRequest {
+  readonly compilerAuthorityEpoch?: number;
+  readonly edgeSlotMap?: Readonly<Record<string, number>>;
+  readonly edgeTopology?: readonly BlockEdgeTopologyEntryWire[];
+  readonly fundingTokens?: readonly number[];
+  readonly dynamicRfqEdgeIds?: readonly string[];
+  readonly publicQuoteEdgeIds?: readonly string[];
+  readonly initialDisabledEdgeIds?: readonly string[];
+  readonly baseSingleLegProbes?: readonly PropAmmR2ProbeSpec[];
+  readonly baseProbeSharedOverrides?: readonly HotInternalAccountOverrideWire[];
+  readonly maxHops?: number;
+  readonly minSpreadBps?: number;
+  readonly allowRepeatedPools?: boolean;
+  readonly allowRepeatedTokens?: boolean;
+  readonly allowProtocolRepeats?: boolean;
+  readonly prefixPruningEnabled?: boolean;
+  readonly maxPrefixDrawdownBps?: number;
+  readonly hopTokensPerStep?: number;
+  readonly cleanBlocksToEvict?: number;
+}
+
+export interface NativeCompiledCycleTemplateWire {
+  readonly cacheable?: boolean;
+  readonly routeKey?: string;
+  readonly rotatedEdgeIds: readonly string[];
+  readonly templateBytesHex: string;
+  readonly amountOffsets16?: readonly number[];
+  readonly amountOffsets?: readonly number[];
+  readonly minReturnOffsets?: readonly number[];
+  readonly maxAmountIn?: string;
+  readonly maxFlashAmount?: string;
+  readonly patchOffsets16?: readonly number[];
+  readonly patchOffsets32?: readonly number[];
+  readonly minReturnOffsets32?: readonly number[];
+  readonly legVersions: readonly string[];
+  readonly compilerAuthorityEpoch: number;
+  readonly maxAmountInWei?: string;
+  readonly maxFlashAmountWei?: string;
+  readonly maxFlashAmountWeth?: string;
+  readonly profitToken: string;
+  readonly flashToken: string;
+  readonly tailConversionEdgeId?: string;
+  readonly profitToWethNum?: string;
+  readonly profitToWethDen?: string;
+  readonly fundingSource: string;
+  readonly fundingId?: string;
+  readonly actionAdapterId: string;
+  readonly adapterTag?: string;
+  readonly executionAdapter: string;
+  readonly blockIdentity: string;
+  readonly leavesStandingPosition: boolean;
+  readonly dynamicSignedOrUnsupported: boolean;
+  readonly fallbackReason?: string;
+  readonly preBalanceSlot?: string;
+}
+
+export interface RecordSubmittedSnapshotRequest {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock: number;
+  readonly parentBlock: number;
+  readonly parentBlockHash: string;
+  readonly logicalReplacementUuid: string;
+  readonly cancelGen: number;
+  readonly quoteExpiryMs: number;
+  readonly pinnedVenueKeys: readonly string[];
+  readonly pinnedVenueVersions?: ReadonlyArray<readonly [string, number]>;
+  readonly sharedStateVersions?: ReadonlyArray<readonly [string, number]>;
+  readonly edgeIds: readonly string[];
+  readonly submissionId?: string;
+  readonly signalId?: string;
+  readonly wave?: number;
+  readonly revision?: number | null;
+  readonly disposition?: string;
+  readonly firstWaveReadyAtMs?: number;
+  readonly winningWave?: Readonly<Record<string, unknown>> | null;
+  readonly builderResponse?: Readonly<Record<string, unknown>>;
+}
+
+export interface RestoreActiveSubmittedRequest {
+  readonly streamName: string;
+  readonly targetBlock: number;
+  readonly active: RecordSubmittedSnapshotRequest | null;
+}
+
+export interface RecordFrameDispositionRequest {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock?: number | null;
+  readonly parentBlock?: number | null;
+  readonly parentBlockHash?: string | null;
+  readonly lifecycleOutcome: string;
+  readonly reason?: string;
+  readonly evalOutcome?: string;
+  readonly evalMs?: number;
+  readonly receivedAtMs?: number;
+  readonly recordedAtMs?: number;
+  readonly firstWaveReadyAtMs?: number;
+  readonly submissionId?: string;
+  readonly signalId?: string;
+  readonly wave?: number;
+  readonly revision?: number | null;
+  readonly disposition?: string;
+  readonly winningWave?: Readonly<Record<string, unknown>> | null;
+  readonly builderResponse?: Readonly<Record<string, unknown>>;
+  readonly dynamicRfqCycleExecutions?: readonly Readonly<Record<string, unknown>>[];
+  readonly mergedRfqCycleExecutions?: readonly Readonly<Record<string, unknown>>[];
+}
+
+export interface ClearActiveSubmittedBundleRequest {
+  readonly streamName: string;
+  readonly targetBlock?: number | null;
+  readonly cancelGen?: number | null;
+  readonly reason?: string | null;
+}
+
+export interface GetFreshBlockPropAmmOverlaysQuery {
+  readonly streamName?: string;
+  readonly headNumber: number;
+  readonly headHash: string;
+  readonly graphGeneration: number;
+  readonly nowMs?: number;
+  readonly maxAgeMs?: number;
+  readonly requireTrustedMetadata?: boolean;
+}
+
+export interface NativePropAmmOverlayPayload {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly snapshotSeq: number;
+  readonly headNumber: number;
+  readonly headHash: string;
+  readonly targetBlock: number;
+  readonly targetSlot?: number | null;
+  readonly graphGeneration: number;
+  readonly feeRecipient?: FeeRecipientSpecWire | string | null;
+  readonly hasTrustedMetadata: boolean;
+  readonly stateDiffDigest: string;
+  readonly mergedStateDiff: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly quotes: ReadonlyArray<{
+    readonly edgeId: string;
+    readonly amountIn: string;
+    readonly amountOut: string;
+  }>;
+  readonly disabledEdgeIds: readonly string[];
+  readonly dependencyAddresses?: readonly string[];
+  readonly publishedAtMs: number;
+  readonly earliestExpiresAtMs: number;
+  readonly activeVenueCount?: number;
+  readonly venueExpiresAtMs?: Readonly<Record<string, number>>;
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
+  readonly venueKeysByEdgeId?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface NativeStateStreamJournalMetrics {
+  readonly filePath?: string;
+  readonly currentSegmentIndex: number;
+  readonly segmentsRotated: number;
+  readonly queued: number;
+  readonly queuedBytes: number;
+  readonly ordinaryQueued: number;
+  readonly ordinaryQueuedBytes: number;
+  readonly submittedQueued: number;
+  readonly submittedQueuedBytes: number;
+  readonly dropped: number;
+  readonly submittedDropped: number;
+  readonly outerDropped?: number;
+  readonly outerGapRanges?: readonly Readonly<Record<string, unknown>>[];
+  readonly recordedFrames: number;
+  readonly recordedUnparentedFrames: number;
+  readonly recordedSubmittedFrames: number;
+  readonly recordedSubmittedMarks: number;
+  readonly recordedLifecycleEvents: number;
+  readonly recordedKeepalives: number;
+  readonly recordedConnectivity: number;
+  readonly recordedPolicies: number;
+  readonly recordedGapMarkers: number;
+  readonly bytesWritten: number;
+  readonly writeErrors: number;
+  readonly hasAnyGap: boolean;
+  readonly lastWriteFailed: boolean;
+  readonly wroteCloseMarker: boolean;
+  readonly closed: boolean;
+  readonly [key: string]: unknown;
+}
+
+export interface NativeStateStreamConnectionFlags {
+  readonly connected: boolean;
+  readonly bomboraConnected: boolean;
+  readonly titanConnected: boolean;
+  readonly streams: Readonly<Record<string, boolean>>;
+  readonly runtimeStats?: Readonly<Record<string, unknown>>;
+  readonly [key: string]: unknown;
+}
+
+export interface NativeStateStreamStopResult {
+  readonly stopped: boolean;
+  readonly observedAddresses: readonly ObservedAddressRecord[];
+  readonly journalMetrics?: NativeStateStreamJournalMetrics;
+  readonly runtimeStats?: Readonly<Record<string, unknown>>;
+}
+
+export interface ReplayFramesFromJournalRequest {
+  readonly firstSegmentPath: string;
+  readonly timingMode: "wall-1x" | "event-overlap" | "sequential";
+  readonly maxGapMs?: number;
+  readonly evaluate?: boolean;
+  readonly startSeq?: number;
+  readonly endSeq?: number;
+  /** Matches Rust `Option<String>` (`streamFilter`); arrays are normalized to first element. */
+  readonly streamFilter?: string | readonly string[] | null;
+}
+
+export interface ReplayFramesFromJournalResult {
+  readonly replayedEvents: number;
+  readonly evaluatedFrames: number;
+  readonly replayedFrames: number;
+  readonly keepalives: number;
+  readonly connectivityEvents: number;
+  readonly submittedMarks: number;
+  readonly profitCallbacks: number;
+  readonly revokeCallbacks: number;
+  readonly compileCallbacks: number;
+  readonly preemptedFrames: number;
+  readonly coalescedFrames: number;
+  readonly completenessStatus: string;
+  readonly wallElapsedMs: number;
+}
+
+export interface ParityAccountOverrideWire {
+  readonly balance?: string | null;
+  readonly nonce?: number | string | null;
+  readonly code?: string | null;
+  readonly codeHex?: string | null;
+  readonly stateClear?: boolean;
+}
+
+export type EvaluateFrameSyncForParityRequest =
+  | {
+      readonly streamName: string;
+      readonly rawJson: string;
+      readonly receivedAtMs: number;
+      readonly feeRecipient?: FeeRecipientSpecWire | string | null;
+      readonly isReplay?: boolean;
+      readonly deadlineAtMs?: number;
+      readonly accountOverrides?: Readonly<Record<string, ParityAccountOverrideWire>>;
+    }
+  | {
+      readonly streamName: string;
+      readonly connectionEpoch?: number;
+      readonly snapshotSeq: number;
+      readonly targetBlock: number;
+      readonly targetSlot?: number | null;
+      readonly receivedAtMs: number;
+      readonly earliestExpiresAtMs: number;
+      readonly feeRecipient?: FeeRecipientSpecWire | string | null;
+      readonly isReplay?: boolean;
+      readonly deadlineAtMs?: number;
+      readonly accountOverrides?: Readonly<Record<string, ParityAccountOverrideWire>>;
+      readonly hasTrustedMetadata: boolean;
+      readonly stateDiffDigest?: string;
+      readonly mergedStateDiff: Readonly<Record<string, Readonly<Record<string, string>>>>;
+      readonly pricedAddresses: readonly string[];
+      readonly stateDiffAddresses: readonly string[];
+      readonly withdrawnAddresses?: readonly string[];
+      readonly conflictingAddresses?: readonly string[];
+      readonly venues?: readonly Readonly<Record<string, unknown>>[];
+      readonly nowMs?: number;
+    };
+
+export interface EvaluateFrameSyncForParityResult {
+  readonly ok?: boolean;
+  readonly lifecycleOutcome: string;
+  readonly evalOutcome?: string;
+  readonly reason?: string | null;
+  readonly targetBlock?: number;
+  readonly parentBlock?: number;
+  readonly parentBlockHash?: string;
+  readonly evalStartedAtMs?: number;
+  readonly probedEdgesCount?: number;
+  readonly overlayCandidatesCount?: number;
+  readonly profitOrRfqHandoff?: ProfitOrRfqHandoffEvent | null;
+  readonly handoff?: ProfitOrRfqHandoffEvent | null;
+  readonly coldCompile?: ColdCompileEvent | null;
+  readonly liveCandidateLogLine?: string | null;
+  readonly convergenceCacheEligible?: boolean;
+  readonly recordingFacts?: Readonly<Record<string, unknown>>;
+  readonly evalMs?: number;
+  readonly timingsMs?: FrameStageTimingsMs;
+  readonly [key: string]: unknown;
+}
+
+export interface ReadProfitBalanceRequest {
+  readonly profitToken?: string;
+  readonly tokenAddress?: string;
+  readonly executor?: string;
+  readonly holderAddress?: string;
+  readonly owner?: string;
+  readonly parentHash?: string;
+  readonly preBalanceSlot?: string;
+  readonly mergedStateDiff?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
+export interface ReadProfitBalanceResult {
+  readonly ok: boolean;
+  readonly balanceWei?: string;
+  readonly reason?: string;
+}
+
+export interface CreateNativeStateStreamRuntimeOptions {
+  readonly mdbxEngine?: NativeMdbxRevmEngine | RustRevmStateBridge | null;
+  readonly revmBridge?: RustRevmStateBridge | null;
+  readonly flightRecorder?: unknown | null;
+  readonly callbacks?: StateStreamEventSinkCallbacks;
+  readonly customTlsCaPem?: string | null;
+  readonly runtimeCtor?: NativeStateStreamRuntimeCtor;
+}
+
+function extractCallbackPayloadJson(args: readonly unknown[]): string | null {
+  if (args.length === 0) return null;
+  if (typeof args[0] === "string") return args[0];
+  if (args.length >= 2 && (args[0] === null || args[0] === undefined) && typeof args[1] === "string") {
+    return args[1];
+  }
+  return null;
+}
+
+function validateRequiredRuntimeConfigV15(config: StateStreamRuntimeConfigV15): void {
+  if (!config || typeof config !== "object") {
+    throw new Error("StateStreamRuntimeConfigV15 is required");
+  }
+  if (typeof config.multiCyclePackingEnabled !== "boolean") {
+    throw new Error("StateStreamRuntimeConfigV15.multiCyclePackingEnabled must be boolean");
+  }
+  if (!Array.isArray(config.coarseGridWeth) || config.coarseGridWeth.length === 0) {
+    throw new Error("StateStreamRuntimeConfigV15.coarseGridWeth must be a non-empty string[]");
+  }
+  if (typeof config.requireTrustedMetadataForWave !== "boolean") {
+    throw new Error("StateStreamRuntimeConfigV15.requireTrustedMetadataForWave must be boolean");
+  }
+  if (typeof config.slotCutoffGraceMs !== "number" || !Number.isFinite(config.slotCutoffGraceMs)) {
+    throw new Error("StateStreamRuntimeConfigV15.slotCutoffGraceMs must be a finite number");
+  }
+  if (
+    typeof config.evalTimeoutMs !== "number" ||
+    !Number.isFinite(config.evalTimeoutMs) ||
+    config.evalTimeoutMs <= 0
+  ) {
+    throw new Error("StateStreamRuntimeConfigV15.evalTimeoutMs must be a positive finite number");
+  }
+  if (typeof config.minNetProfitWei !== "string" || config.minNetProfitWei.trim().length === 0) {
+    throw new Error("StateStreamRuntimeConfigV15.minNetProfitWei must be a non-empty decimal string");
+  }
+  if (typeof config.authorizedRunDir !== "string" || config.authorizedRunDir.trim().length === 0) {
+    throw new Error("StateStreamRuntimeConfigV15.authorizedRunDir must be a non-empty path");
+  }
+  if (typeof config.maxProbeEdges !== "number" || !Number.isFinite(config.maxProbeEdges)) {
+    throw new Error("StateStreamRuntimeConfigV15.maxProbeEdges must be a finite number");
+  }
+  if (typeof config.fineTopK !== "number" || !Number.isFinite(config.fineTopK)) {
+    throw new Error("StateStreamRuntimeConfigV15.fineTopK must be a finite number");
+  }
+  if (typeof config.watchdogTimeoutMs !== "number" || !Number.isFinite(config.watchdogTimeoutMs)) {
+    throw new Error("StateStreamRuntimeConfigV15.watchdogTimeoutMs must be a finite number");
+  }
+  if (typeof config.emitLiveCandidateLogs !== "boolean") {
+    throw new Error("StateStreamRuntimeConfigV15.emitLiveCandidateLogs must be boolean");
+  }
+}
+
+/**
+ * Strictly-typed sole TypeScript handle over Rust `NativeStateStreamRuntime` (`lib.rs` +
+ * `ws_stream.rs` + `hot_pipeline.rs`). No other module may `require("blockscan_enumerator.node")`.
+ */
+export class NativeStateStreamRuntimeHandle {
+  private readonly native: NativeStateStreamRuntimeRaw;
+
+  constructor(
+    native: NativeStateStreamRuntimeRaw,
+    callbacks?: StateStreamEventSinkCallbacks,
+  ) {
+    this.native = native;
+    if (callbacks) {
+      this.setCallbacks(callbacks);
+    }
+  }
+
+  private wrapCallbacks(callbacks?: StateStreamEventSinkCallbacks): {
+    readonly onProfit?: (...args: unknown[]) => void;
+    readonly onCompile?: (...args: unknown[]) => void;
+    readonly onRevoke?: (...args: unknown[]) => void;
+  } {
+    if (!callbacks) return {};
+    return {
+      ...(callbacks.onProfitOrRfqHandoff
+        ? {
+            onProfit: (...args: unknown[]) => {
+              const json = extractCallbackPayloadJson(args);
+              if (json === null) return;
+              callbacks.onProfitOrRfqHandoff!(JSON.parse(json) as ProfitOrRfqHandoffEvent);
+            },
+          }
+        : {}),
+      ...(callbacks.onCompileColdRoutes
+        ? {
+            onCompile: (...args: unknown[]) => {
+              const json = extractCallbackPayloadJson(args);
+              if (json === null) return;
+              callbacks.onCompileColdRoutes!(JSON.parse(json) as ColdCompileEvent);
+            },
+          }
+        : {}),
+      ...(callbacks.onRevoke
+        ? {
+            onRevoke: (...args: unknown[]) => {
+              const json = extractCallbackPayloadJson(args);
+              if (json === null) return;
+              callbacks.onRevoke!(JSON.parse(json) as RevokeBundleEvent);
+            },
+          }
+        : {}),
+    };
+  }
+
+  setCallbacks(callbacks: StateStreamEventSinkCallbacks): void {
+    if (typeof this.native.setCallbacks !== "function") return;
+    const wrapped = this.wrapCallbacks(callbacks);
+    this.native.setCallbacks(
+      wrapped.onProfit ?? null,
+      wrapped.onCompile ?? null,
+      wrapped.onRevoke ?? null,
+    );
+  }
+
+  setCustomTlsCaPem(pem: string | null): boolean {
+    if (typeof this.native.setCustomTlsCaPem !== "function") return false;
+    return this.native.setCustomTlsCaPem(pem);
+  }
+
+  start(callbacks?: StateStreamEventSinkCallbacks): boolean {
+    if (callbacks) {
+      const wrapped = this.wrapCallbacks(callbacks);
+      return this.native.start(
+        wrapped.onProfit ?? null,
+        wrapped.onCompile ?? null,
+        wrapped.onRevoke ?? null,
+      );
+    }
+    return this.native.start();
+  }
+
+  stop(): NativeStateStreamStopResult {
+    const raw = this.native.stop();
+    return JSON.parse(raw) as NativeStateStreamStopResult;
+  }
+
+  /**
+   * Phase 1 of ordered shutdown (`P0-15`): stops WebSocket ingestion and drains in-flight
+   * Rust evaluation jobs + observed addresses while keeping the single-owner journal OPEN
+   * for late TS callbacks.
+   */
+  stopIngestion(): NativeStateStreamStopResult {
+    if (typeof this.native.stopIngestion !== "function") {
+      return { stopped: false, observedAddresses: [] };
+    }
+    const raw = this.native.stopIngestion();
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return JSON.parse(raw) as NativeStateStreamStopResult;
+    }
+    return { stopped: raw === true, observedAddresses: [] };
+  }
+
+  /**
+   * Returns count of in-flight Rust -> JS ThreadsafeFunction callbacks not yet entered on JS (`P0-15`).
+   */
+  pendingTsfnCallbacks(): number {
+    if (typeof this.native.pendingTsfnCallbacks !== "function") return 0;
+    const count = this.native.pendingTsfnCallbacks();
+    return typeof count === "number" && Number.isFinite(count) && count > 0
+      ? Math.trunc(count)
+      : 0;
+  }
+
+  /**
+   * Records an explicit outer journal gap and marks close unclean when shutdown callback
+   * draining times out with pending TSFN/async callbacks (`P0-15`).
+   */
+  recordShutdownDrainGap(droppedCount: number, reason: string): void {
+    if (typeof this.native.recordShutdownDrainGap !== "function") return;
+    const safeCount =
+      Number.isFinite(droppedCount) && droppedCount > 0 ? Math.trunc(droppedCount) : 0;
+    this.native.recordShutdownDrainGap(safeCount, reason);
+  }
+
+  /**
+   * Phase 2 of ordered shutdown (`P0-15`): sweeps unclosed frames, flushes & closes the
+   * single-owner journal (`recorder_close`) + stdout logger AFTER late TS callbacks and
+   * builder deliveries have flushed.
+   */
+  closeJournal(): NativeStateStreamJournalMetrics | null {
+    if (typeof this.native.closeJournal === "function") {
+      const raw = this.native.closeJournal();
+      if (typeof raw !== "string") return null;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "null") return null;
+      return JSON.parse(trimmed) as NativeStateStreamJournalMetrics;
+    }
+    return this.stop().journalMetrics ?? null;
+  }
+
+  invalidateExecutionContext(
+    req: InvalidateExecutionContextRequest,
+  ): InvalidateExecutionContextResult {
+    const raw = this.native.invalidateExecutionContext(JSON.stringify(req));
+    return JSON.parse(raw) as InvalidateExecutionContextResult;
+  }
+
+  getForceRefreshEdgeIds(): ForceRefreshSnapshot {
+    const raw = this.native.getForceRefreshEdgeIds();
+    const parsed = JSON.parse(raw) as ForceRefreshSnapshot;
+    const cap = Math.min(
+      SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+      typeof parsed.cap === "number" && Number.isFinite(parsed.cap)
+        ? Math.max(0, Math.trunc(parsed.cap))
+        : SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+    );
+    const edgeIds = Array.isArray(parsed.edgeIds) ? parsed.edgeIds.slice(0, cap) : [];
+    return Object.freeze({ edgeIds: Object.freeze(edgeIds), cap });
+  }
+
+  commitBlockState(
+    req: CommitBlockStateRequestWithGraphMeta,
+    jointSession?: unknown | null,
+  ): CommitBlockStateResult {
+    const raw = this.native.commitBlockState(JSON.stringify(req), jointSession ?? null);
+    return JSON.parse(raw) as CommitBlockStateResult;
+  }
+
+  swapJointSession(req: SwapJointSessionRequest, jointSession: unknown): boolean {
+    return this.native.swapJointSession(JSON.stringify(req), jointSession);
+  }
+
+  registerCompiledTemplates(templates: readonly NativeCompiledCycleTemplateWire[]): number {
+    // Hard fence (P0-03 / B03): NEVER register dynamic signed / RFQ / non-cacheable templates.
+    // Normalize field names to match Rust `hot_pipeline.rs::CompiledCycleTemplateEntry` cleanly.
+    const normalized = templates
+      .filter(
+        (t) =>
+          t.cacheable !== false &&
+          t.dynamicSignedOrUnsupported !== true &&
+          typeof t.templateBytesHex === "string" &&
+          t.templateBytesHex.length > 2,
+      )
+      .map((t) => ({
+        ...t,
+        amountOffsets16: t.amountOffsets16 ?? t.patchOffsets16 ?? [],
+        amountOffsets: t.amountOffsets ?? t.patchOffsets32 ?? [],
+        minReturnOffsets: t.minReturnOffsets ?? t.minReturnOffsets32 ?? [],
+        maxAmountIn: t.maxAmountIn ?? t.maxAmountInWei ?? "0",
+        maxFlashAmount: t.maxFlashAmount ?? t.maxFlashAmountWei ?? "0",
+      }));
+    if (normalized.length === 0) return 0;
+    return this.native.registerCompiledTemplates(JSON.stringify(normalized));
+  }
+
+  registerPropAmmR2Probes(probes: readonly PropAmmR2ProbeSpec[]): number {
+    if (probes.length === 0) return 0;
+    const fn =
+      typeof this.native.registerPropAmmR2ProbesJson === "function"
+        ? this.native.registerPropAmmR2ProbesJson.bind(this.native)
+        : typeof this.native.registerPropAmmR2Probes === "function"
+          ? this.native.registerPropAmmR2Probes.bind(this.native)
+          : null;
+    if (!fn) return 0;
+    return fn(JSON.stringify(probes));
+  }
+
+  /** Registers single-leg self-heal probes for missing static base edges (`P0-03C`). */
+  registerBaseSingleLegProbes(probes: readonly PropAmmR2ProbeSpec[]): number {
+    if (probes.length === 0) return 0;
+    const fn =
+      typeof this.native.registerBaseSingleLegProbesJson === "function"
+        ? this.native.registerBaseSingleLegProbesJson.bind(this.native)
+        : typeof this.native.registerBaseSingleLegProbes === "function"
+          ? this.native.registerBaseSingleLegProbes.bind(this.native)
+          : null;
+    if (!fn) return 0;
+    return fn(JSON.stringify(probes));
+  }
+
+  lookupCompiledTemplateJson(key: Readonly<Record<string, unknown>>): Record<string, unknown> | null {
+    const fn =
+      typeof this.native.lookupCompiledTemplateJson === "function"
+        ? this.native.lookupCompiledTemplateJson.bind(this.native)
+        : typeof this.native.lookupCompiledTemplate === "function"
+          ? this.native.lookupCompiledTemplate.bind(this.native)
+          : null;
+    if (!fn) return null;
+    const raw = fn(JSON.stringify(key));
+    if (!raw || raw === "null") return null;
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  validateQuoteDependencies(req: QuoteDependencyCheckRequest): QuoteDependencyCheckResult {
+    const raw = this.native.validateQuoteDependencies(JSON.stringify(req));
+    return JSON.parse(raw) as QuoteDependencyCheckResult;
+  }
+
+  recordSubmittedSnapshot(req: RecordSubmittedSnapshotRequest): boolean {
+    return this.native.recordSubmittedSnapshot(JSON.stringify(req));
+  }
+
+  /**
+   * Restores a prior incumbent bundle or clears active submission tracking on async builder
+   * delivery failure (`P0-10`).
+   */
+  restoreOrClearActiveSubmitted(req: RestoreActiveSubmittedRequest): boolean {
+    const fn =
+      typeof this.native.restoreOrClearActiveSubmitted === "function"
+        ? this.native.restoreOrClearActiveSubmitted.bind(this.native)
+        : typeof this.native.restoreOrClearActiveSubmittedJson === "function"
+          ? this.native.restoreOrClearActiveSubmittedJson.bind(this.native)
+          : null;
+    if (!fn) {
+      if (req.active === null) {
+        return this.clearActiveSubmittedBundle(req.streamName, req.targetBlock);
+      }
+      return this.recordSubmittedSnapshot(req.active);
+    }
+    return fn(JSON.stringify(req));
+  }
+
+  recordFrameDisposition(req: RecordFrameDispositionRequest): boolean {
+    const fn =
+      typeof this.native.recordFrameDisposition === "function"
+        ? this.native.recordFrameDisposition.bind(this.native)
+        : typeof this.native.recordLifecycleDisposition === "function"
+          ? this.native.recordLifecycleDisposition.bind(this.native)
+          : null;
+    if (!fn) return false;
+    const normalized =
+      req.dynamicRfqCycleExecutions === undefined && req.mergedRfqCycleExecutions !== undefined
+        ? { ...req, dynamicRfqCycleExecutions: req.mergedRfqCycleExecutions }
+        : req;
+    return fn(JSON.stringify(normalized));
+  }
+
+  clearActiveSubmittedBundle(
+    streamNameOrReq: string | ClearActiveSubmittedBundleRequest,
+    targetBlock?: number | null,
+    cancelGen?: number | null,
+    reason?: string | null,
+  ): boolean {
+    if (typeof streamNameOrReq === "string") {
+      return this.native.clearActiveSubmittedBundle(
+        streamNameOrReq,
+        targetBlock ?? null,
+        cancelGen ?? null,
+        reason ?? null,
+      );
+    }
+    return this.native.clearActiveSubmittedBundle(JSON.stringify(streamNameOrReq));
+  }
+
+  getFreshBlockPropAmmOverlays(
+    query: GetFreshBlockPropAmmOverlaysQuery,
+  ): readonly NativePropAmmOverlayPayload[] {
+    const raw = this.native.getFreshBlockPropAmmOverlays(JSON.stringify(query));
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as NativePropAmmOverlayPayload[]) : [];
+  }
+
+  resolvePropAmmVenueKeysForEdges(
+    streamName: string,
+    edgeIds: readonly string[],
+  ): readonly string[] {
+    if (typeof this.native.resolvePropAmmVenueKeysForEdges !== "function") return [];
+    return this.native.resolvePropAmmVenueKeysForEdges(streamName, [...edgeIds]);
+  }
+
+  clearPropAmmOverlay(streamName?: string | null): boolean {
+    return this.native.clearPropAmmOverlay(streamName ?? null);
+  }
+
+  getJournalMetrics(): NativeStateStreamJournalMetrics {
+    return JSON.parse(this.native.getJournalMetrics()) as NativeStateStreamJournalMetrics;
+  }
+
+  getConnectionFlags(): NativeStateStreamConnectionFlags {
+    if (typeof this.native.getConnectionFlags !== "function") {
+      return Object.freeze({
+        connected: false,
+        bomboraConnected: false,
+        titanConnected: false,
+        streams: Object.freeze({}),
+      });
+    }
+    return JSON.parse(this.native.getConnectionFlags()) as NativeStateStreamConnectionFlags;
+  }
+
+  runtimeStats(options?: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    if (typeof this.native.runtimeStats !== "function") return {};
+    return JSON.parse(
+      this.native.runtimeStats(options !== undefined ? JSON.stringify(options) : null),
+    ) as Record<string, unknown>;
+  }
+
+  ingestFramePayload(
+    streamName: string,
+    rawJson: string,
+    receivedAtMs: number,
+  ): Record<string, unknown> {
+    if (typeof this.native.ingestFramePayload !== "function") {
+      throw new Error("NativeStateStreamRuntime missing ingestFramePayload");
+    }
+    return JSON.parse(
+      this.native.ingestFramePayload(streamName, rawJson, receivedAtMs),
+    ) as Record<string, unknown>;
+  }
+
+  notifyStreamConnectivity(
+    streamName: string,
+    connected: boolean,
+    reason?: string | null,
+    nowMs?: number | null,
+  ): Record<string, unknown> {
+    if (typeof this.native.notifyStreamConnectivity !== "function") {
+      throw new Error("NativeStateStreamRuntime missing notifyStreamConnectivity");
+    }
+    return JSON.parse(
+      this.native.notifyStreamConnectivity(streamName, connected, reason ?? null, nowMs ?? null),
+    ) as Record<string, unknown>;
+  }
+
+  replayFramesFromJournal(
+    req: ReplayFramesFromJournalRequest,
+  ): ReplayFramesFromJournalResult {
+    const streamFilterStr =
+      typeof req.streamFilter === "string"
+        ? req.streamFilter
+        : Array.isArray(req.streamFilter) && req.streamFilter.length > 0
+          ? req.streamFilter[0]
+          : undefined;
+    const wire = {
+      firstSegmentPath: req.firstSegmentPath,
+      timingMode: req.timingMode,
+      ...(req.maxGapMs !== undefined ? { maxGapMs: req.maxGapMs } : {}),
+      ...(req.evaluate !== undefined ? { evaluate: req.evaluate } : {}),
+      ...(req.startSeq !== undefined ? { startSeq: req.startSeq } : {}),
+      ...(req.endSeq !== undefined ? { endSeq: req.endSeq } : {}),
+      ...(streamFilterStr !== undefined ? { streamFilter: streamFilterStr } : {}),
+    };
+    return JSON.parse(
+      this.native.replayFramesFromJournal(JSON.stringify(wire)),
+    ) as ReplayFramesFromJournalResult;
+  }
+
+  replayBlockFramesBin(payload: Buffer | Uint8Array): Record<string, unknown> {
+    if (typeof this.native.replayBlockFramesBin !== "function") {
+      return replayBlockFramesBinNative(payload);
+    }
+    const buf = Buffer.isBuffer(payload)
+      ? payload
+      : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+    return JSON.parse(this.native.replayBlockFramesBin(buf)) as Record<string, unknown>;
+  }
+
+  evaluateFrameSyncForParity(
+    req: EvaluateFrameSyncForParityRequest,
+  ): EvaluateFrameSyncForParityResult {
+    const normalizeFeeRecipient = (
+      val: FeeRecipientSpecWire | string | null | undefined,
+    ): FeeRecipientSpecWire | undefined => {
+      if (val === undefined) return undefined;
+      if (val === null) return { kind: "disabled" };
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed.toLowerCase() === "none") return { kind: "disabled" };
+        return { kind: "address", address: trimmed };
+      }
+      return val;
+    };
+    const normalizedFeeRecipient = normalizeFeeRecipient(req.feeRecipient);
+    const wire = {
+      streamName: req.streamName,
+      rawJson: "rawJson" in req ? req.rawJson : JSON.stringify(req),
+      receivedAtMs: req.receivedAtMs,
+      ...(normalizedFeeRecipient !== undefined ? { feeRecipient: normalizedFeeRecipient } : {}),
+      ...(req.isReplay !== undefined ? { isReplay: req.isReplay } : {}),
+      ...(req.deadlineAtMs !== undefined ? { deadlineAtMs: req.deadlineAtMs } : {}),
+      ...(req.accountOverrides !== undefined ? { accountOverrides: req.accountOverrides } : {}),
+    };
+    const parsed = JSON.parse(
+      this.native.evaluateFrameSyncForParity(JSON.stringify(wire)),
+    ) as EvaluateFrameSyncForParityResult;
+    if (parsed.handoff === undefined && parsed.profitOrRfqHandoff !== undefined) {
+      return { ...parsed, handoff: parsed.profitOrRfqHandoff };
+    }
+    if (parsed.profitOrRfqHandoff === undefined && parsed.handoff !== undefined) {
+      return { ...parsed, profitOrRfqHandoff: parsed.handoff };
+    }
+    return parsed;
+  }
+
+  readProfitBalanceJson(req: ReadProfitBalanceRequest): ReadProfitBalanceResult | null {
+    const fn =
+      typeof this.native.readProfitBalanceJson === "function"
+        ? this.native.readProfitBalanceJson.bind(this.native)
+        : typeof this.native.readProfitBalance === "function"
+          ? this.native.readProfitBalance.bind(this.native)
+          : null;
+    if (!fn) return null;
+    const wire = {
+      profitToken: req.profitToken ?? req.tokenAddress ?? "",
+      ...(req.executor ?? req.holderAddress ? { executor: req.executor ?? req.holderAddress } : {}),
+      ...(req.owner ? { owner: req.owner } : {}),
+      ...(req.preBalanceSlot ? { preBalanceSlot: req.preBalanceSlot } : {}),
+      ...(req.mergedStateDiff ? { mergedStateDiff: req.mergedStateDiff } : {}),
+    };
+    const raw = fn(JSON.stringify(wire));
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "null") return null;
+    if (/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(trimmed)) {
+      return Object.freeze({ ok: true, balanceWei: trimmed });
+    }
+    return JSON.parse(trimmed) as ReadProfitBalanceResult;
+  }
+}
+
+export function createNativeStateStreamRuntime(
+  config: StateStreamRuntimeConfigV15,
+  opts: CreateNativeStateStreamRuntimeOptions = {},
+): NativeStateStreamRuntimeHandle {
+  validateRequiredRuntimeConfigV15(config);
+  const ctor = opts.runtimeCtor ?? loadNativeWaveCAddon().NativeStateStreamRuntime;
+  if (typeof ctor !== "function") {
+    throw new Error("Rust addon missing NativeStateStreamRuntime; run npm run build:enumerator");
+  }
+  const revmEngine =
+    opts.mdbxEngine instanceof RustRevmStateBridge
+      ? opts.mdbxEngine.nativeEngine
+      : (opts.mdbxEngine ?? opts.revmBridge?.nativeEngine ?? null);
+  const rawFlightRecorder =
+    opts.flightRecorder &&
+    typeof opts.flightRecorder === "object" &&
+    "native" in (opts.flightRecorder as Record<string, unknown>)
+      ? ((opts.flightRecorder as { readonly native?: unknown }).native ?? null)
+      : (opts.flightRecorder ?? null);
+  const native = new ctor(JSON.stringify(config), revmEngine, rawFlightRecorder);
+  const handle = new NativeStateStreamRuntimeHandle(native, opts.callbacks);
+  if (opts.customTlsCaPem !== undefined) {
+    handle.setCustomTlsCaPem(opts.customTlsCaPem);
+  }
+  return handle;
 }

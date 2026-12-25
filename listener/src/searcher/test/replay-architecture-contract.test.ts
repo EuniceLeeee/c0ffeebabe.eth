@@ -13,13 +13,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import ts from "typescript";
 
-import { executionBoundaryViolations } from "./execution-boundary.js";
+import {
+  builderStateStreamSourceFacadeViolations,
+  checkPureRustSourceText,
+  executionBoundaryViolations,
+  PURE_RUST_ZERO_JSON_VALUE_MODULES,
+  PURE_RUST_ZERO_NAPI_MODULES,
+  pureRustCoreViolations,
+  RUST_MODULE_LINE_BUDGETS,
+  SHARED_CAPABILITY_OWNERS,
+  sharedCapabilityOwnerViolations,
+  singleLineTeardownViolations,
+} from "./execution-boundary.js";
 import { liveContinuationFiles } from "../blockscan-live-continuation.js";
 import {
   classifyWinnerPools,
@@ -46,7 +57,10 @@ import {
   STALL_CODE,
   VictimFlightRecorder,
 } from "../backrun/victim-flight-recorder.js";
-import { createStateStreamFlightRecorderPricedAddressTracker } from "../runtime/builder-state-stream-trigger.js";
+import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+} from "../runtime/builder-state-stream-trigger.js";
+import { createNativeStateStreamRuntime } from "../simulator/rust-revm-state-bridge.js";
 import {
   buildFamilyCallFoldingPolicy,
   isDeclaredWrapperOrStatelessRouter,
@@ -1007,6 +1021,198 @@ describe("Architecture & Drift-Prevention Gates (A01-A15)", () => {
     assert.ok(seen.has(join(SEARCHER_DIR, "production-runtime.ts")));
     assert.deepEqual(failures, []);
   });
+
+  test("A16 | Pure-Rust 11-module zero-napi, 8-module zero-serde_json::Value, line budgets, and SHARED_CAPABILITY_OWNERS pass", () => {
+    const rustSrcDir = join(LISTENER_DIR, "rust-enumerator", "src");
+    assert.equal(PURE_RUST_ZERO_NAPI_MODULES.length, 11);
+    assert.equal(PURE_RUST_ZERO_JSON_VALUE_MODULES.length, 8);
+    assert.equal(RUST_MODULE_LINE_BUDGETS["hot_pipeline.rs"], 4_000);
+    assert.equal(RUST_MODULE_LINE_BUDGETS["ws_stream.rs"], 2_500);
+
+    // Real repository scan across all 11 pure-Rust core modules + 8 zero-Value modules + line budgets.
+    assert.deepEqual(pureRustCoreViolations(rustSrcDir), []);
+
+    // Counterexamples proving every pure-Rust static gate rejects regressions.
+    assert.ok(
+      checkPureRustSourceText("hot_pipeline.rs", "use napi::bindgen_prelude::*;\npub fn f() {}", {
+        forbidNapi: true,
+      }).some((v) => v.includes("[pure-rust-core:zero-napi]")),
+    );
+    assert.ok(
+      checkPureRustSourceText("ws_stream.rs", "#[napi]\npub struct Bad {}", {
+        forbidNapi: true,
+      }).some((v) => v.includes("[pure-rust-core:zero-napi]")),
+    );
+    assert.ok(
+      checkPureRustSourceText("state_stream_codec.rs", "pub struct Bad { pub x: serde_json::Value }", {
+        forbidSerdeJsonValue: true,
+      }).some((v) => v.includes("[pure-rust-core:zero-json-value]")),
+    );
+    assert.ok(
+      checkPureRustSourceText("hot_pipeline.rs", "fn a() {}\n".repeat(4_002), {
+        maxLines: 4_000,
+      }).some((v) => v.includes("[pure-rust-core:line-budget]")),
+    );
+    assert.ok(
+      checkPureRustSourceText("ws_stream.rs", "fn a() {}\n".repeat(2_502), {
+        maxLines: 2_500,
+      }).some((v) => v.includes("[pure-rust-core:line-budget]")),
+    );
+
+    // All 5 required Wave A/B/C shared capability owners + sole template compiler registered once.
+    const requiredOwners: Record<string, readonly string[]> = {
+      "call-tree-folding": ["call-tree-pool-folding.ts"],
+      "runtime-hop-failed-decoder": ["r2_receipt_decode.rs"],
+      "r3a-seat-selector": ["closure.rs"],
+      "state-stream-ws-and-hot-engine": ["state_stream_codec.rs", "ws_stream.rs", "hot_pipeline.rs"],
+      "state-stream-journal": ["state_stream_journal.rs"],
+      "backrun-route-template-compiler": ["backrun-route-compiler.ts"],
+    };
+    for (const [id, ownerNeedles] of Object.entries(requiredOwners)) {
+      const matches = SHARED_CAPABILITY_OWNERS.filter((c) => c.id === id);
+      assert.equal(matches.length, 1, `SHARED_CAPABILITY_OWNERS must register ${id} exactly once`);
+      const entry = matches[0]!;
+      for (const needle of ownerNeedles) {
+        assert.ok(entry.owner.includes(needle), `${id} owner (${entry.owner}) missing ${needle}`);
+      }
+      assert.ok(entry.patterns.length > 0 || Boolean(entry.requires), `${id} must declare patterns or requires`);
+    }
+
+    // Scan every real non-test source file under listener/src/.
+    const walkListenerSrc = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+        if (e.name === "node_modules" || e.name === "dist" || e.name === "target") return [];
+        const p = join(dir, e.name);
+        return e.isDirectory()
+          ? walkListenerSrc(p)
+          : e.isFile() && /\.(?:ts|mts|mjs|js)$/.test(e.name)
+            ? [p]
+            : [];
+      });
+    const allListenerFiles = walkListenerSrc(join(LISTENER_DIR, "src")).map((abs) => ({
+      relFromRepo: relative(REPO_ROOT, abs).replaceAll("\\", "/"),
+      text: readText(abs),
+    }));
+    assert.deepEqual(sharedCapabilityOwnerViolations(allListenerFiles), []);
+
+    // Counterexamples proving every owner gate catches hand-rolled TS regressions.
+    const checkCounterexample = (relFromRepo: string, text: string, capId: string): void => {
+      const hits = sharedCapabilityOwnerViolations([{ relFromRepo, text }]);
+      assert.ok(
+        hits.some((h) => h.includes(`[shared-capability-owner:${capId}]`)),
+        `expected ${capId} gate to reject ${relFromRepo}, got: ${hits.join("; ")}`,
+      );
+    };
+    checkCounterexample(
+      "listener/src/searcher/simulator/direct-revert-hop.ts",
+      'const iface = new Interface(["error RuntimeHopFailed(uint256)"]); export const d = (x: string) => iface.parseError(x);',
+      "runtime-hop-failed-decoder",
+    );
+    checkCounterexample(
+      "listener/src/searcher/simulator/custom-decoder.ts",
+      'export const f = (b: Uint8Array) => b.toString().includes("0x219f5d17") ? b.subarray(4) : b;',
+      "runtime-hop-failed-decoder",
+    );
+    checkCounterexample(
+      "listener/src/searcher/backrun/custom-seats.ts",
+      "export function pick(xs: any[]) { const protectedShort: any[] = []; for (const x of xs) { protectedShort.push(x); } return protectedShort; }",
+      "r3a-seat-selector",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced.ts",
+      "export class LatestWinsStateStreamRunner {}",
+      "state-stream-ws-and-hot-engine",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-selfheal.ts",
+      "export class RuntimeSingleLegSelfHealController {}",
+      "state-stream-ws-and-hot-engine",
+    );
+    checkCounterexample(
+      "listener/src/searcher/backrun/reintroduced-mock.ts",
+      "export function mockDrainLoop() {}",
+      "state-stream-ws-and-hot-engine",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-switch.ts",
+      'export const stateStreamHotMode = "shadow";',
+      "state-stream-ws-and-hot-engine",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-rfq.ts",
+      'export const rec = { type: "dynamic_rfq_executions" };',
+      "state-stream-ws-and-hot-engine",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-journal.ts",
+      'import { appendFileSync } from "node:fs"; export const w = (s: string) => appendFileSync("state-stream-frames.jsonl", s);',
+      "state-stream-journal",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-recorder.ts",
+      'export class LiveStateStreamFrameRecorder {}',
+      "state-stream-journal",
+    );
+    checkCounterexample(
+      "listener/src/searcher/runtime/reintroduced-compiler.ts",
+      "export function compileCycleTemplateOnly() { return null; }",
+      "backrun-route-template-compiler",
+    );
+
+    // Zero .parseError( in simulator/revert-hop.ts (routed to Rust decoder).
+    const revertHopSrc = readSearcherCode("simulator/revert-hop.ts");
+    assert.equal(revertHopSrc.includes(".parseError("), false, "simulator/revert-hop.ts must not call .parseError(");
+  });
+
+  test("A17 | Wave C single-line teardown locked in production searcher/ and builder-state-stream-trigger L496 stays green", () => {
+    const walkProdSearcher = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+        if (["node_modules", "dist", "target", "test", "tests", "fixtures"].includes(e.name)) return [];
+        const p = join(dir, e.name);
+        return e.isDirectory()
+          ? walkProdSearcher(p)
+          : e.isFile() && /\.(?:ts|mts|mjs|js)$/.test(e.name) && !e.name.includes(".test.")
+            ? [p]
+            : [];
+      });
+    const prodFiles = walkProdSearcher(SEARCHER_DIR).map((abs) => ({
+      relFromRepo: relative(REPO_ROOT, abs).replaceAll("\\", "/"),
+      text: readText(abs),
+    }));
+    assert.deepEqual(singleLineTeardownViolations(prodFiles), []);
+
+    // Counterexamples for pure facade & single-line teardown
+    assert.ok(
+      builderStateStreamSourceFacadeViolations(
+        "listener/src/searcher/orderflow/builder-state-stream-source.ts",
+        "export function deriveStreamName(url: string) { return url; }",
+      ).some((v) => v.includes("[single-line-teardown:facade]")),
+    );
+    assert.ok(
+      singleLineTeardownViolations([
+        {
+          relFromRepo: "listener/src/searcher/orderflow/builder-state-stream-source.ts",
+          text: "export class BuilderStateStreamSource {}",
+        },
+      ]).length > 0,
+    );
+    assert.ok(
+      singleLineTeardownViolations([
+        {
+          relFromRepo: "listener/src/searcher/runtime/backrun-victim-runtime.ts",
+          text: "export class PropAmmBlockQuoteCache {}",
+        },
+      ]).length > 0,
+    );
+
+    // execution-boundary.ts:L496 invariant: builder-state-stream-trigger.ts retains backrunSigningState,
+    // recordStateStreamAddress, and recordHeadObserved.
+    const triggerSrc = readSearcherCode("runtime/builder-state-stream-trigger.ts");
+    assert.deepEqual(
+      executionBoundaryViolations("src/searcher/runtime/builder-state-stream-trigger.ts", triggerSrc),
+      [],
+    );
+  });
 });
 
 // ============================================================================
@@ -1207,14 +1413,79 @@ describe("Live Unified Observer & FlightRecorder (L01-L10)", () => {
 
   test("L08 | State-Stream pricedAddresses deduplicates per (stream, block) and restores from SQLite", async (t) => {
     const dir = makeTempDir(t);
+    const quoteA = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
+    const oracleSlot = "0x" + "11".repeat(32);
     await runNativeRecorder(dir, (r) => {
-      for (const streamName of ["bombora", "titan-eu"]) {
-        const tracker = createStateStreamFlightRecorderPricedAddressTracker({ streamName, flightRecorder: r });
-        const add = (seq: number, targetBlock: number, pricedAddresses: string[]) =>
-          tracker({ streamName, seq, targetBlock, pricedAddresses, receivedAtMs: NOW_MS + seq });
-        assert.deepEqual(add(1, 200, [POOL1]), [POOL1]);
-        assert.deepEqual(add(2, 200, [POOL1, POOL2]), [POOL2]);
-        assert.deepEqual(add(3, 201, [POOL1]), [POOL1]);
+      const rt = createNativeStateStreamRuntime(
+        {
+          runId: "arch-l08",
+          chainId: 1,
+          enableNetwork: false,
+          streams: [
+            {
+              streamName: "bombora",
+              wsUrl: "wss://127.0.0.1:1/bombora",
+              wsHeaders: {},
+              feeRecipientSpec: { kind: "default_coinbase" },
+              venueTtlMs: 1_500,
+              strictWireProtocol: true,
+            },
+            {
+              streamName: "titan-eu",
+              wsUrl: "wss://127.0.0.1:2/titan-eu",
+              wsHeaders: {},
+              feeRecipientSpec: { kind: "default_coinbase" },
+              venueTtlMs: 1_500,
+              strictWireProtocol: true,
+            },
+          ],
+          multiCyclePackingEnabled: true,
+          coarseGridWeth: [...DEFAULT_STATE_STREAM_COARSE_GRID_WETH],
+          requireTrustedMetadataForWave: true,
+          slotCutoffGraceMs: 3_500,
+          evalTimeoutMs: 280,
+          minNetProfitWei: "1000000000000",
+          authorizedRunDir: dir,
+          maxProbeEdges: 400,
+          fineTopK: 28,
+          watchdogTimeoutMs: 0,
+          emitLiveCandidateLogs: false,
+          reconnectBaseMs: 500,
+          reconnectMaxMs: 5_000,
+          handshakeTimeoutMs: 5_000,
+          ttlSweepIntervalMs: 500,
+          protectedAddresses: [],
+        },
+        { flightRecorder: r },
+      );
+      try {
+        for (const streamName of ["bombora", "titan-eu"]) {
+          const push = (seq: number, targetBlock: number, pricedAddresses: string[]) =>
+            rt.ingestFramePayload(
+              streamName,
+              JSON.stringify({
+                venues: [
+                  {
+                    maker: "Tempest",
+                    quoteAddress: quoteA,
+                    blockNumber: targetBlock,
+                    slot: 1000 + targetBlock,
+                    timestamp: (NOW_MS + seq) * 1_000_000,
+                    pricedAddresses,
+                    stateOverride: {
+                      [POOL1]: { stateDiff: { [oracleSlot]: "0x" + seq.toString(16).padStart(64, "0") } },
+                    },
+                  },
+                ],
+              }),
+              NOW_MS + seq,
+            );
+          push(1, 200, [POOL1]);
+          push(2, 200, [POOL1, POOL2]);
+          push(3, 201, [POOL1]);
+        }
+      } finally {
+        rt.stop();
       }
     });
     const index = readLiveRunFlightRecorder(dir);

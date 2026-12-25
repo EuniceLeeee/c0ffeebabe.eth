@@ -5678,17 +5678,38 @@ pub mod disk_writer {
         JournalBusinessKey, JournalStreamParser, ParsedJournalOutput, RecordingGapReason,
         RecordingGapRecord, StreamParserOptions, LIVE_STATE_STREAM_FRAMES_SCHEMA,
     };
+    use crate::state_stream_codec::{StreamFrameSnapshot, StreamKeepaliveEvent};
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashSet;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufReader, BufWriter, Read, Write};
     use std::path::{Component, Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     pub const DEFAULT_DISK_MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
     pub const MIN_DISK_SEGMENT_BYTES: u64 = 1024;
+    pub(crate) const DEFAULT_JOURNAL_CHANNEL_CAP: usize = 4_096;
+    pub(crate) const DEFAULT_STDOUT_LOG_CHANNEL_CAP: usize = 256;
     const WRITER_BUF_CAPACITY: usize = 256 * 1024;
     const READER_BUF_CAPACITY: usize = 256 * 1024;
     const MAX_IN_MEMORY_GAPS: usize = 1_024;
     const MAX_PENDING_GAPS: usize = 256;
+
+    #[inline]
+    fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[inline]
+    fn read_ok<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+        rw.read().unwrap_or_else(|e| e.into_inner())
+    }
+    #[inline]
+    fn write_ok<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+        rw.write().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub fn system_now_unix_ms() -> i64 {
         SystemTime::now()
@@ -6093,6 +6114,8 @@ pub mod disk_writer {
         pub submitted_queued_bytes: usize,
         pub dropped: u64,
         pub submitted_dropped: u64,
+        pub outer_dropped: u64,
+        pub outer_gap_ranges: Vec<RecordingGapRecord>,
         pub recorded_frames: u64,
         pub recorded_unparented_frames: u64,
         pub recorded_submitted_frames: u64,
@@ -6150,6 +6173,8 @@ pub mod disk_writer {
         recorded_gap_markers: u64,
         bytes_written: u64,
         write_errors: u64,
+        outer_dropped: u64,
+        outer_gap_ranges: Vec<RecordingGapRecord>,
         has_any_gap: bool,
         last_write_failed: bool,
         wrote_close_marker: bool,
@@ -6202,6 +6227,8 @@ pub mod disk_writer {
                 recorded_gap_markers: 0,
                 bytes_written: 0,
                 write_errors: 0,
+                outer_dropped: 0,
+                outer_gap_ranges: Vec::new(),
                 has_any_gap: false,
                 last_write_failed: false,
                 wrote_close_marker: false,
@@ -6225,6 +6252,28 @@ pub mod disk_writer {
             self.recording_gaps.push(gap.clone());
             if self.pending_gaps.len() < MAX_PENDING_GAPS {
                 self.pending_gaps.push(gap);
+            }
+        }
+
+        /// Records drops that occurred in the outer producer -> actor bounded channel (`P0-15`)
+        /// so completeness metrics, emitted `recording_gap` markers, and `recorder_close.clean`
+        /// all reflect outer-queue loss with zero silent drops.
+        pub fn record_external_queue_drops(
+            &mut self,
+            dropped_count: u64,
+            gaps: Vec<RecordingGapRecord>,
+        ) {
+            if dropped_count == 0 && gaps.is_empty() {
+                return;
+            }
+            self.outer_dropped = self.outer_dropped.saturating_add(dropped_count);
+            self.has_any_gap = true;
+            for gap in gaps {
+                if self.outer_gap_ranges.len() >= MAX_IN_MEMORY_GAPS {
+                    self.outer_gap_ranges.remove(0);
+                }
+                self.outer_gap_ranges.push(gap.clone());
+                self.push_gap(gap);
             }
         }
 
@@ -6458,10 +6507,15 @@ pub mod disk_writer {
                 || self.recorded_policies > 0
                 || self.recorded_submitted_marks > 0
                 || self.recorded_keepalives > 0
-                || self.recorded_connectivity > 0;
+                || self.recorded_connectivity > 0
+                || self.recorded_gap_markers > 0;
             if wrote_anything && !self.last_write_failed {
-                let total_dropped = self.retention.counters.ordinary_dropped
-                    + self.retention.counters.submitted_dropped;
+                let total_dropped = self
+                    .retention
+                    .counters
+                    .ordinary_dropped
+                    .saturating_add(self.retention.counters.submitted_dropped)
+                    .saturating_add(self.outer_dropped);
                 let had_gap = self.write_errors > 0
                     || total_dropped > 0
                     || self.recorded_gap_markers > 0
@@ -6542,8 +6596,10 @@ pub mod disk_writer {
                 ordinary_queued_bytes: c.ordinary_queued_bytes,
                 submitted_queued: c.submitted_queued_items,
                 submitted_queued_bytes: c.submitted_queued_bytes,
-                dropped: c.ordinary_dropped,
+                dropped: c.ordinary_dropped.saturating_add(self.outer_dropped),
                 submitted_dropped: c.submitted_dropped,
+                outer_dropped: self.outer_dropped,
+                outer_gap_ranges: self.outer_gap_ranges.clone(),
                 recorded_frames: self.recorded_frames,
                 recorded_unparented_frames: self.recorded_unparented_frames,
                 recorded_submitted_frames: self.recorded_submitted_frames,
@@ -6555,7 +6611,7 @@ pub mod disk_writer {
                 recorded_gap_markers: self.recorded_gap_markers,
                 bytes_written: self.bytes_written,
                 write_errors: self.write_errors,
-                has_any_gap: self.has_any_gap,
+                has_any_gap: self.has_any_gap || self.outer_dropped > 0,
                 last_write_failed: self.last_write_failed,
                 wrote_close_marker: self.wrote_close_marker,
                 closed: self.closed,
@@ -6563,9 +6619,898 @@ pub mod disk_writer {
         }
     }
 
+    // ---- Async Single-Owner Journal Actor (`P0-15`) & Bounded Stdout Logger (`P0-16`) ----------
+
+    enum JournalCmd {
+        Enqueue(CoreNode, i64),
+        Flush(u64, Vec<RecordingGapRecord>, mpsc::SyncSender<()>),
+        Metrics(
+            u64,
+            Vec<RecordingGapRecord>,
+            mpsc::SyncSender<DiskWriterMetrics>,
+        ),
+        Close(
+            i64,
+            u64,
+            Vec<RecordingGapRecord>,
+            mpsc::SyncSender<DiskWriterMetrics>,
+        ),
+    }
+
+    #[derive(Default)]
+    struct JournalTrackers {
+        written_frames: HashSet<(String, u64, u64)>,
+        terminal_lifecycles: HashSet<(String, u64, u64)>,
+        submitted_marks: HashSet<(String, u64, u64, String)>,
+    }
+
+    #[derive(Default)]
+    struct OuterDropState {
+        run_id: Option<String>,
+        total_dropped: u64,
+        pending_dropped: u64,
+        all_gaps: Vec<RecordingGapRecord>,
+        pending_gaps: Vec<RecordingGapRecord>,
+    }
+
+    impl OuterDropState {
+        fn push_coalesced(list: &mut Vec<RecordingGapRecord>, cap: usize, gap: RecordingGapRecord) {
+            if let Some(last) = list.last_mut() {
+                if last.reason == gap.reason
+                    && last.stream_name == gap.stream_name
+                    && last.error_message == gap.error_message
+                {
+                    if let Some(lk) = gap.last_key {
+                        last.last_key = Some(lk);
+                    }
+                    last.lost_count = last.lost_count.saturating_add(gap.lost_count);
+                    last.timestamp_ms = gap.timestamp_ms;
+                    return;
+                }
+            }
+            if list.len() >= cap {
+                list.remove(0);
+            }
+            list.push(gap);
+        }
+
+        fn record_drop(&mut self, node: &CoreNode, now_ms: u64) {
+            let key = extract_business_key(node, self.run_id.as_deref());
+            self.total_dropped = self.total_dropped.saturating_add(1);
+            self.pending_dropped = self.pending_dropped.saturating_add(1);
+            let gap = RecordingGapRecord {
+                reason: RecordingGapReason::QueueFull,
+                run_id: self.run_id.clone(),
+                stream_name: key.as_ref().map(|k| k.stream_name.clone()),
+                segment_index: None,
+                segment_path: None,
+                first_key: key.clone(),
+                last_key: key,
+                lost_count: 1,
+                timestamp_ms: now_ms as i64,
+                error_message: Some("outer_journal_queue_full".to_string()),
+            };
+            Self::push_coalesced(&mut self.all_gaps, MAX_IN_MEMORY_GAPS, gap.clone());
+            Self::push_coalesced(&mut self.pending_gaps, MAX_PENDING_GAPS, gap);
+        }
+
+        fn record_external_gap(&mut self, lost_count: u64, reason: &str, now_ms: u64) -> RecordingGapRecord {
+            let lost = lost_count.max(1);
+            self.total_dropped = self.total_dropped.saturating_add(lost);
+            self.pending_dropped = self.pending_dropped.saturating_add(lost);
+            let msg = if reason.trim().is_empty() {
+                "external_shutdown_drain_gap".to_string()
+            } else {
+                reason.trim().to_string()
+            };
+            let gap = RecordingGapRecord {
+                reason: RecordingGapReason::UncleanClose,
+                run_id: self.run_id.clone(),
+                stream_name: None,
+                segment_index: None,
+                segment_path: None,
+                first_key: None,
+                last_key: None,
+                lost_count: lost as i64,
+                timestamp_ms: now_ms as i64,
+                error_message: Some(msg),
+            };
+            Self::push_coalesced(&mut self.all_gaps, MAX_IN_MEMORY_GAPS, gap.clone());
+            Self::push_coalesced(&mut self.pending_gaps, MAX_PENDING_GAPS, gap.clone());
+            gap
+        }
+
+        fn take_pending(&mut self) -> (u64, Vec<RecordingGapRecord>) {
+            let d = self.pending_dropped;
+            self.pending_dropped = 0;
+            let g = std::mem::take(&mut self.pending_gaps);
+            (d, g)
+        }
+
+        fn restore_pending(&mut self, dropped: u64, gaps: Vec<RecordingGapRecord>) {
+            if dropped == 0 && gaps.is_empty() {
+                return;
+            }
+            self.pending_dropped = self.pending_dropped.saturating_add(dropped);
+            let mut merged = gaps;
+            merged.append(&mut self.pending_gaps);
+            if merged.len() > MAX_PENDING_GAPS {
+                let excess = merged.len() - MAX_PENDING_GAPS;
+                merged.drain(0..excess);
+            }
+            self.pending_gaps = merged;
+        }
+    }
+
+    pub(crate) struct JournalActor {
+        base_path: PathBuf,
+        tx: mpsc::SyncSender<JournalCmd>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+        closed: AtomicBool,
+        trackers: Mutex<JournalTrackers>,
+        outer_drops: Mutex<OuterDropState>,
+        final_metrics: Mutex<Option<DiskWriterMetrics>>,
+    }
+
+    impl JournalActor {
+        pub(crate) fn open(cfg: JournalDiskWriterConfig) -> Result<Self, String> {
+            Self::open_with_capacity_and_sink(
+                cfg,
+                DEFAULT_JOURNAL_CHANNEL_CAP,
+                Box::new(FileSegmentSink::new()),
+            )
+        }
+
+        pub(crate) fn open_with_capacity_and_sink(
+            cfg: JournalDiskWriterConfig,
+            capacity: usize,
+            sink: Box<dyn JournalSegmentSink>,
+        ) -> Result<Self, String> {
+            let run_id = cfg
+                .run_id
+                .as_deref()
+                .map(core::js_trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut writer = JournalDiskWriter::open_with_sink(cfg, sink)?;
+            let base_path = writer.base_path().to_path_buf();
+            let (tx, rx) = mpsc::sync_channel::<JournalCmd>(capacity.max(1));
+            let handle = thread::Builder::new()
+                .name("mev-ss-journal-io".into())
+                .spawn(move || {
+                    let mut pending = 0usize;
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(JournalCmd::Enqueue(node, ts)) => {
+                                let _ = writer.enqueue_record(&node, ts);
+                                pending += 1;
+                                while pending < 64 {
+                                    match rx.try_recv() {
+                                        Ok(JournalCmd::Enqueue(n2, t2)) => {
+                                            let _ = writer.enqueue_record(&n2, t2);
+                                            pending += 1;
+                                        }
+                                        Ok(JournalCmd::Flush(d, g, ack)) => {
+                                            writer.record_external_queue_drops(d, g);
+                                            writer.flush(ts);
+                                            pending = 0;
+                                            let _ = ack.try_send(());
+                                        }
+                                        Ok(JournalCmd::Metrics(d, g, rep)) => {
+                                            writer.record_external_queue_drops(d, g);
+                                            writer.flush(ts);
+                                            pending = 0;
+                                            let _ = rep.try_send(writer.metrics());
+                                        }
+                                        Ok(JournalCmd::Close(c, d, g, rep)) => {
+                                            writer.record_external_queue_drops(d, g);
+                                            let _ = rep.try_send(writer.close(c));
+                                            return;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                if pending >= 64 {
+                                    writer.flush(ts);
+                                    pending = 0;
+                                }
+                            }
+                            Ok(JournalCmd::Flush(d, g, ack)) => {
+                                writer.record_external_queue_drops(d, g);
+                                writer.flush(system_now_unix_ms());
+                                pending = 0;
+                                let _ = ack.try_send(());
+                            }
+                            Ok(JournalCmd::Metrics(d, g, rep)) => {
+                                writer.record_external_queue_drops(d, g);
+                                writer.flush(system_now_unix_ms());
+                                pending = 0;
+                                let _ = rep.try_send(writer.metrics());
+                            }
+                            Ok(JournalCmd::Close(c, d, g, rep)) => {
+                                writer.record_external_queue_drops(d, g);
+                                let _ = rep.try_send(writer.close(c));
+                                return;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if pending > 0 {
+                                    writer.flush(system_now_unix_ms());
+                                    pending = 0;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                let _ = writer.close(system_now_unix_ms());
+                                return;
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn journal IO thread failed: {e}"))?;
+            Ok(Self {
+                base_path,
+                tx,
+                worker: Mutex::new(Some(handle)),
+                closed: AtomicBool::new(false),
+                trackers: Mutex::new(JournalTrackers::default()),
+                outer_drops: Mutex::new(OuterDropState {
+                    run_id,
+                    ..OuterDropState::default()
+                }),
+                final_metrics: Mutex::new(None),
+            })
+        }
+
+        pub(crate) fn send_record(&self, node: CoreNode, now_ms: u64) -> bool {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            match self.tx.try_send(JournalCmd::Enqueue(node, now_ms as i64)) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(JournalCmd::Enqueue(n, _)))
+                | Err(mpsc::TrySendError::Disconnected(JournalCmd::Enqueue(n, _))) => {
+                    lock_ok(&self.outer_drops).record_drop(&n, now_ms);
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+
+        /// Records an explicit external gap (e.g. `shutdown_tsfn_drain_timeout`, `P0-15`) so
+        /// `metrics()`, on-disk `recording_gap`, and `recorder_close { clean: false }` all
+        /// surface the completeness gap deterministically.
+        pub(crate) fn record_external_gap(&self, lost_count: u64, reason: &str, now_ms: u64) {
+            if lost_count == 0 && reason.trim().is_empty() {
+                return;
+            }
+            let gap = lock_ok(&self.outer_drops).record_external_gap(lost_count, reason, now_ms);
+            if self.closed.load(Ordering::Acquire) {
+                if let Some(ref mut fin) = *lock_ok(&self.final_metrics) {
+                    let lost = lost_count.max(1);
+                    fin.outer_dropped = fin.outer_dropped.saturating_add(lost);
+                    fin.dropped = fin.dropped.saturating_add(lost);
+                    fin.has_any_gap = true;
+                    if fin.outer_gap_ranges.len() < MAX_IN_MEMORY_GAPS {
+                        fin.outer_gap_ranges.push(gap);
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn send_frame(
+            &self,
+            s: &str,
+            ep: u64,
+            seq: u64,
+            node: CoreNode,
+            now_ms: u64,
+        ) -> bool {
+            if !self.send_record(node, now_ms) {
+                return false;
+            }
+            lock_ok(&self.trackers)
+                .written_frames
+                .insert((s.into(), ep, seq));
+            true
+        }
+
+        pub(crate) fn send_terminal_lifecycle_once(
+            &self,
+            s: &str,
+            ep: u64,
+            seq: u64,
+            node: CoreNode,
+            now_ms: u64,
+        ) -> bool {
+            let key = (s.to_string(), ep, seq);
+            let mut g = lock_ok(&self.trackers);
+            if g.terminal_lifecycles.contains(&key) {
+                return false;
+            }
+            if !self.send_record(node, now_ms) {
+                return false;
+            }
+            g.terminal_lifecycles.insert(key);
+            true
+        }
+
+        pub(crate) fn send_disposition_lifecycle(
+            &self,
+            s: &str,
+            ep: u64,
+            seq: u64,
+            node: CoreNode,
+            now_ms: u64,
+        ) -> bool {
+            let mut g = lock_ok(&self.trackers);
+            if !self.send_record(node, now_ms) {
+                return false;
+            }
+            g.terminal_lifecycles.insert((s.into(), ep, seq));
+            true
+        }
+
+        pub(crate) fn send_submitted_mark_once(
+            &self,
+            s: &str,
+            ep: u64,
+            seq: u64,
+            sub_id: &str,
+            node: CoreNode,
+            now_ms: u64,
+        ) -> bool {
+            let key = (s.to_string(), ep, seq, sub_id.to_string());
+            let mut g = lock_ok(&self.trackers);
+            if g.submitted_marks.contains(&key) {
+                return true;
+            }
+            if !self.send_record(node, now_ms) {
+                return false;
+            }
+            g.submitted_marks.insert(key);
+            true
+        }
+
+        pub(crate) fn unclosed_frame_keys(&self) -> Vec<(String, u64, u64)> {
+            let g = lock_ok(&self.trackers);
+            g.written_frames
+                .iter()
+                .filter(|k| !g.terminal_lifecycles.contains(*k))
+                .cloned()
+                .collect()
+        }
+
+        pub(crate) fn metrics(&self) -> Option<DiskWriterMetrics> {
+            if self.closed.load(Ordering::Acquire) {
+                return lock_ok(&self.final_metrics).clone();
+            }
+            let (d, g) = lock_ok(&self.outer_drops).take_pending();
+            let (tx, rx) = mpsc::sync_channel(1);
+            match self.tx.try_send(JournalCmd::Metrics(d, g, tx)) {
+                Ok(()) => match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(mut m) => {
+                        let od = lock_ok(&self.outer_drops);
+                        if od.pending_dropped > 0 {
+                            m.outer_dropped = m.outer_dropped.saturating_add(od.pending_dropped);
+                            m.dropped = m.dropped.saturating_add(od.pending_dropped);
+                            m.has_any_gap = true;
+                            m.outer_gap_ranges.extend(od.pending_gaps.iter().cloned());
+                        }
+                        Some(m)
+                    }
+                    Err(_) => Some(self.fallback_outer_metrics()),
+                },
+                Err(mpsc::TrySendError::Full(JournalCmd::Metrics(d0, g0, _)))
+                | Err(mpsc::TrySendError::Disconnected(JournalCmd::Metrics(d0, g0, _))) => {
+                    lock_ok(&self.outer_drops).restore_pending(d0, g0);
+                    Some(self.fallback_outer_metrics())
+                }
+                Err(_) => Some(self.fallback_outer_metrics()),
+            }
+        }
+
+        fn fallback_outer_metrics(&self) -> DiskWriterMetrics {
+            let od = lock_ok(&self.outer_drops);
+            DiskWriterMetrics {
+                file_path: self.base_path.clone(),
+                current_segment_index: 0,
+                segments_rotated: 0,
+                queued: 0,
+                queued_bytes: 0,
+                ordinary_queued: 0,
+                ordinary_queued_bytes: 0,
+                submitted_queued: 0,
+                submitted_queued_bytes: 0,
+                dropped: od.total_dropped,
+                submitted_dropped: 0,
+                outer_dropped: od.total_dropped,
+                outer_gap_ranges: od.all_gaps.clone(),
+                recorded_frames: 0,
+                recorded_unparented_frames: 0,
+                recorded_submitted_frames: 0,
+                recorded_submitted_marks: 0,
+                recorded_lifecycle_events: 0,
+                recorded_keepalives: 0,
+                recorded_connectivity: 0,
+                recorded_policies: 0,
+                recorded_gap_markers: 0,
+                bytes_written: 0,
+                write_errors: 0,
+                has_any_gap: od.total_dropped > 0,
+                last_write_failed: false,
+                wrote_close_marker: false,
+                closed: self.closed.load(Ordering::Acquire),
+            }
+        }
+
+        pub(crate) fn flush_sync(&self) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let (d, g) = lock_ok(&self.outer_drops).take_pending();
+            let (tx, rx) = mpsc::sync_channel(1);
+            match self.tx.send(JournalCmd::Flush(d, g, tx)) {
+                Ok(()) => {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                Err(mpsc::SendError(JournalCmd::Flush(d0, g0, _))) => {
+                    lock_ok(&self.outer_drops).restore_pending(d0, g0);
+                }
+                Err(_) => {}
+            }
+        }
+
+        pub(crate) fn close(&self, now_ms: u64) -> Option<DiskWriterMetrics> {
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return lock_ok(&self.final_metrics).clone();
+            }
+            let (d, g) = lock_ok(&self.outer_drops).take_pending();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let res = match self.tx.send(JournalCmd::Close(now_ms as i64, d, g, tx)) {
+                Ok(()) => rx.recv_timeout(Duration::from_secs(5)).ok(),
+                Err(mpsc::SendError(JournalCmd::Close(_, d0, g0, _))) => {
+                    lock_ok(&self.outer_drops).restore_pending(d0, g0);
+                    None
+                }
+                Err(_) => None,
+            };
+            if let Some(h) = lock_ok(&self.worker).take() {
+                let _ = h.join();
+            }
+            *lock_ok(&self.final_metrics) = res.clone();
+            res
+        }
+    }
+
+    pub(crate) struct BoundedStdoutLogger {
+        tx: RwLock<Option<mpsc::SyncSender<String>>>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+        closed: AtomicBool,
+        written: AtomicU64,
+        dropped: AtomicU64,
+    }
+
+    impl BoundedStdoutLogger {
+        pub(crate) fn spawn() -> Result<Self, String> {
+            Self::spawn_inner(DEFAULT_STDOUT_LOG_CHANNEL_CAP, None)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn spawn_with_writer(
+            capacity: usize,
+            writer: Box<dyn Write + Send>,
+        ) -> Result<Self, String> {
+            Self::spawn_inner(capacity, Some(writer))
+        }
+
+        fn spawn_inner(
+            capacity: usize,
+            custom_writer: Option<Box<dyn Write + Send>>,
+        ) -> Result<Self, String> {
+            let (tx, rx) = mpsc::sync_channel::<String>(capacity.max(1));
+            let handle = thread::Builder::new()
+                .name("mev-ss-stdout-log".into())
+                .spawn(move || {
+                    let emit = |w: &mut dyn Write, s: &str| {
+                        let _ = w.write_all(s.as_bytes());
+                        if !s.ends_with('\n') {
+                            let _ = w.write_all(b"\n");
+                        }
+                    };
+                    let drain_loop = |w: &mut dyn Write| {
+                        let mut n = 0usize;
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(100)) {
+                                Ok(line) => {
+                                    emit(w, &line);
+                                    n += 1;
+                                    if n >= 16 {
+                                        let _ = w.flush();
+                                        n = 0;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    while let Ok(line) = rx.try_recv() {
+                                        emit(w, &line);
+                                    }
+                                    let _ = w.flush();
+                                    return;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if n > 0 {
+                                        let _ = w.flush();
+                                        n = 0;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let Some(mut custom) = custom_writer {
+                        drain_loop(&mut *custom);
+                    } else {
+                        let stdout = io::stdout();
+                        let mut w = BufWriter::with_capacity(64 * 1024, stdout.lock());
+                        drain_loop(&mut w);
+                    }
+                })
+                .map_err(|e| format!("spawn stdout logger failed: {e}"))?;
+            Ok(Self {
+                tx: RwLock::new(Some(tx)),
+                worker: Mutex::new(Some(handle)),
+                closed: AtomicBool::new(false),
+                written: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+            })
+        }
+
+        pub(crate) fn try_log_line(&self, line: String) {
+            if self.closed.load(Ordering::Acquire) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let sent = read_ok(&self.tx)
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(line).is_ok());
+            if sent {
+                self.written.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        pub(crate) fn counts(&self) -> (u64, u64) {
+            (
+                self.written.load(Ordering::Relaxed),
+                self.dropped.load(Ordering::Relaxed),
+            )
+        }
+
+        /// `P0-16`: Reliably terminates the background logger by closing and dropping the last
+        /// `SyncSender` BEFORE `join()` — zero deadlock even when the bounded queue is 100% full.
+        pub(crate) fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+            drop(write_ok(&self.tx).take());
+            if let Some(h) = lock_ok(&self.worker).take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    // ---- Shared Journal Metrics Wire & Pure CoreNode Builders / Replay Timeline ----------------
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JournalMetricsOut {
+        pub file_path: String,
+        pub current_segment_index: u32,
+        pub segments_rotated: u32,
+        pub queued: usize,
+        pub queued_bytes: usize,
+        pub ordinary_queued: usize,
+        pub ordinary_queued_bytes: usize,
+        pub submitted_queued: usize,
+        pub submitted_queued_bytes: usize,
+        pub dropped: u64,
+        pub submitted_dropped: u64,
+        pub outer_dropped: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub outer_gap_ranges: Vec<RecordingGapRecord>,
+        pub recorded_frames: u64,
+        pub recorded_unparented_frames: u64,
+        pub recorded_submitted_frames: u64,
+        pub recorded_submitted_marks: u64,
+        pub recorded_lifecycle_events: u64,
+        pub recorded_keepalives: u64,
+        pub recorded_connectivity: u64,
+        pub recorded_policies: u64,
+        pub recorded_gap_markers: u64,
+        pub bytes_written: u64,
+        pub write_errors: u64,
+        pub has_any_gap: bool,
+        pub last_write_failed: bool,
+        pub wrote_close_marker: bool,
+        pub closed: bool,
+    }
+
+    impl From<DiskWriterMetrics> for JournalMetricsOut {
+        fn from(m: DiskWriterMetrics) -> Self {
+            Self {
+                file_path: m.file_path.to_string_lossy().into_owned(),
+                current_segment_index: m.current_segment_index,
+                segments_rotated: m.segments_rotated,
+                queued: m.queued,
+                queued_bytes: m.queued_bytes,
+                ordinary_queued: m.ordinary_queued,
+                ordinary_queued_bytes: m.ordinary_queued_bytes,
+                submitted_queued: m.submitted_queued,
+                submitted_queued_bytes: m.submitted_queued_bytes,
+                dropped: m.dropped,
+                submitted_dropped: m.submitted_dropped,
+                outer_dropped: m.outer_dropped,
+                outer_gap_ranges: m.outer_gap_ranges,
+                recorded_frames: m.recorded_frames,
+                recorded_unparented_frames: m.recorded_unparented_frames,
+                recorded_submitted_frames: m.recorded_submitted_frames,
+                recorded_submitted_marks: m.recorded_submitted_marks,
+                recorded_lifecycle_events: m.recorded_lifecycle_events,
+                recorded_keepalives: m.recorded_keepalives,
+                recorded_connectivity: m.recorded_connectivity,
+                recorded_policies: m.recorded_policies,
+                recorded_gap_markers: m.recorded_gap_markers,
+                bytes_written: m.bytes_written,
+                write_errors: m.write_errors,
+                has_any_gap: m.has_any_gap,
+                last_write_failed: m.last_write_failed,
+                wrote_close_marker: m.wrote_close_marker,
+                closed: m.closed,
+            }
+        }
+    }
+
+    /// Fluent builder for strongly-typed `CoreNode::Object` journal records.
+    pub(crate) struct CoreObj(Vec<(String, CoreNode)>);
+    impl CoreObj {
+        pub(crate) fn new(kind: &str) -> Self {
+            Self(vec![
+                ("type".into(), CoreNode::Str(kind.into())),
+                ("schema".into(), CoreNode::Str(LIVE_STATE_STREAM_FRAMES_SCHEMA.into())),
+            ])
+        }
+        pub(crate) fn empty() -> Self { Self(Vec::new()) }
+        pub(crate) fn s(mut self, k: &str, v: impl Into<String>) -> Self { self.0.push((k.into(), CoreNode::Str(v.into()))); self }
+        pub(crate) fn u(mut self, k: &str, v: u64) -> Self { self.0.push((k.into(), CoreNode::UInt(v))); self }
+        pub(crate) fn b(mut self, k: &str, v: bool) -> Self { self.0.push((k.into(), CoreNode::Bool(v))); self }
+        pub(crate) fn n(mut self, k: &str, v: CoreNode) -> Self { self.0.push((k.into(), v)); self }
+        pub(crate) fn os(mut self, k: &str, v: Option<&str>) -> Self { if let Some(x) = v { self.0.push((k.into(), CoreNode::Str(x.into()))); } self }
+        pub(crate) fn ou(mut self, k: &str, v: Option<u64>) -> Self { if let Some(x) = v { self.0.push((k.into(), CoreNode::UInt(x))); } self }
+        pub(crate) fn of(mut self, k: &str, v: Option<f64>) -> Self { if let Some(x) = v { self.0.push((k.into(), CoreNode::Float(x))); } self }
+        pub(crate) fn build(self) -> CoreNode { CoreNode::Object(self.0) }
+    }
+
+    fn str_arr(items: &[String]) -> CoreNode {
+        CoreNode::Array(items.iter().map(|s| CoreNode::Str(s.clone())).collect())
+    }
+
+    pub(crate) fn snapshot_to_core_node(snap: &StreamFrameSnapshot, scrubbed_url: &str) -> CoreNode {
+        let venues: Vec<CoreNode> = snap
+            .venues
+            .iter()
+            .map(|v| {
+                CoreObj::empty()
+                    .s("venueKey", &v.venue_key)
+                    .os("quoteAddress", v.quote_address.as_deref())
+                    .os("maker", v.maker.as_deref())
+                    .n("pricedAddresses", str_arr(&v.priced_addresses))
+                    .n("stateDiffAddresses", str_arr(&v.state_diff_addresses))
+                    .n("stateDiff", core::state_diff_to_core_node(&v.state_diff))
+                    .s("inputDigest", &v.input_digest)
+                    .u("updatedAtMs", v.updated_at_ms.max(0.0) as u64)
+                    .u("expiresAtMs", v.expires_at_ms.max(0.0) as u64)
+                    .build()
+            })
+            .collect();
+        let mut obj = CoreObj::empty()
+            .s("streamName", &snap.stream_name)
+            .s("wsUrl", scrubbed_url)
+            .u("connectionEpoch", snap.connection_epoch)
+            .u("seq", snap.seq)
+            .ou("targetBlock", snap.target_block)
+            .ou("targetSlot", snap.target_slot)
+            .os("feeRecipient", snap.fee_recipient.as_deref())
+            .b("hasTrustedMetadata", snap.has_trusted_metadata)
+            .u("receivedAtMs", snap.received_at_ms.max(0.0) as u64)
+            .u("earliestExpiresAtMs", snap.earliest_expires_at_ms.max(0.0) as u64)
+            .u("activeVenueCount", snap.active_venue_count as u64)
+            .n("venues", CoreNode::Array(venues))
+            .n("pricedAddresses", str_arr(&snap.priced_addresses))
+            .n("stateDiffAddresses", str_arr(&snap.state_diff_addresses))
+            .n("withdrawnAddresses", str_arr(&snap.withdrawn_addresses))
+            .n("conflictingAddresses", str_arr(&snap.conflicting_addresses))
+            .n("mergedStateDiff", core::state_diff_to_core_node(&snap.merged_state_diff))
+            .s("stateDiffDigest", &snap.state_diff_digest)
+            .u("slotCount", snap.slot_count as u64);
+        if let Some(ref digs) = snap.venue_input_digests {
+            obj = obj.n(
+                "venueInputDigests",
+                CoreNode::Object(
+                    digs.iter()
+                        .map(|(k, v)| (k.clone(), CoreNode::Str(v.clone())))
+                        .collect(),
+                ),
+            );
+        }
+        obj.build()
+    }
+
+    pub(crate) enum ReplayEventKind {
+        Connectivity {
+            stream_name: String,
+            connected: bool,
+            reason: Option<String>,
+        },
+        Keepalive {
+            stream_name: String,
+            event: StreamKeepaliveEvent,
+        },
+        Frame {
+            stream_name: String,
+            raw_wire_json: String,
+        },
+        SubmittedMark {
+            stream_name: String,
+            connection_epoch: u64,
+            seq: u64,
+            target_block: u64,
+            parent_block: u64,
+            parent_block_hash: String,
+            submission_id: Option<String>,
+            wave: Option<u32>,
+        },
+    }
+
+    pub(crate) struct ReplayTimelineEvent {
+        pub(crate) ts_ms: u64,
+        pub(crate) order: u64,
+        pub(crate) kind: ReplayEventKind,
+    }
+
+    fn normalize_stream_key_local(name: &str) -> String {
+        let t = name.trim();
+        if t.is_empty() {
+            "bombora".into()
+        } else {
+            t.to_ascii_lowercase()
+        }
+    }
+
+    pub(crate) fn recorded_frame_node_to_wire_json(frame: &CoreNode, ts_ms: u64) -> Option<String> {
+        let wrap_diff = |entries: &[(String, CoreNode)]| {
+            CoreNode::Object(
+                entries
+                    .iter()
+                    .map(|(a, sl)| (a.clone(), CoreNode::Object(vec![("stateDiff".into(), sl.clone())])))
+                    .collect(),
+            )
+        };
+        let (tb, tslot, mut wire_venues) = (frame.get("targetBlock"), frame.get("targetSlot"), Vec::new());
+        if let Some(vs) = frame.get("venues").and_then(CoreNode::as_array) {
+            for v in vs {
+                let mut e = vec![("timestamp".into(), CoreNode::UInt(ts_ms))];
+                if let Some(b) = tb { e.push(("blockNumber".into(), b.clone())); }
+                if let Some(sl) = tslot { e.push(("slot".into(), sl.clone())); }
+                for k in ["quoteAddress", "maker", "pricedAddresses"] {
+                    if let Some(val) = v.get(k) { e.push((k.into(), val.clone())); }
+                }
+                if let Some(sd) = v.get("stateDiff").and_then(CoreNode::as_object) {
+                    e.push(("stateOverride".into(), wrap_diff(sd)));
+                }
+                wire_venues.push(CoreNode::Object(e));
+            }
+        } else if let Some(msd) = frame.get("mergedStateDiff").and_then(CoreNode::as_object) {
+            let mut e = vec![
+                ("timestamp".into(), CoreNode::UInt(ts_ms)),
+                ("venue".into(), CoreNode::Str("recorded".into())),
+                ("stateOverride".into(), wrap_diff(msd)),
+            ];
+            if let Some(b) = tb { e.push(("blockNumber".into(), b.clone())); }
+            if let Some(pa) = frame.get("pricedAddresses") { e.push(("pricedAddresses".into(), pa.clone())); }
+            wire_venues.push(CoreNode::Object(e));
+        }
+        serde_json::to_string(&CoreNode::Object(vec![("venues".into(), CoreNode::Array(wire_venues))])).ok()
+    }
+
+    pub(crate) fn build_replay_timeline(
+        parsed: &ParsedJournalOutput,
+        stream_filter: Option<&str>,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+    ) -> Vec<ReplayTimelineEvent> {
+        let filter_s = stream_filter.map(normalize_stream_key_local);
+        let (mut events, mut ord) = (Vec::new(), 0u64);
+        for ev in &parsed.connectivity_events {
+            let sn = normalize_stream_key_local(&ev.stream_name);
+            if filter_s.as_ref().is_some_and(|f| f != &sn) { continue; }
+            ord += 1;
+            events.push(ReplayTimelineEvent {
+                ts_ms: ev.received_at_ms.max(0) as u64,
+                order: ord,
+                kind: ReplayEventKind::Connectivity {
+                    stream_name: sn,
+                    connected: ev.connected,
+                    reason: ev.reason.clone(),
+                },
+            });
+        }
+        for ka in &parsed.keepalive_events {
+            let sn = normalize_stream_key_local(&ka.stream_name);
+            if filter_s.as_ref().is_some_and(|f| f != &sn) { continue; }
+            ord += 1;
+            let event = StreamKeepaliveEvent {
+                stream_name: sn.clone(),
+                connection_epoch: ka.connection_epoch.max(1) as u64,
+                target_block: ka.target_block.flatten().map(|b| b.max(0) as u64),
+                target_slot: None,
+                received_at_ms: ka.received_at_ms as f64,
+                earliest_expires_at_ms: ka.earliest_expires_at_ms as f64,
+                venue_expires_at_ms: ka
+                    .venue_expires_at_ms
+                    .as_ref()
+                    .map(|m| m.iter().map(|(k, &v)| (k.clone(), v as f64)).collect())
+                    .unwrap_or_default(),
+                state_diff_digest: ka.state_diff_digest.clone(),
+                venue_input_digests: ka
+                    .venue_input_digests
+                    .as_ref()
+                    .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default(),
+            };
+            events.push(ReplayTimelineEvent {
+                ts_ms: ka.received_at_ms.max(0) as u64,
+                order: ord,
+                kind: ReplayEventKind::Keepalive { stream_name: sn, event },
+            });
+        }
+        for bundle in &parsed.bundles {
+            let sn = normalize_stream_key_local(&bundle.stream_name);
+            if filter_s.as_ref().is_some_and(|f| f != &sn) { continue; }
+            for f in &bundle.frames {
+                let fseq = f.get("seq").and_then(CoreNode::as_safe_i64).unwrap_or(0).max(0) as u64;
+                if start_seq.is_some_and(|s| fseq < s) || end_seq.is_some_and(|e| fseq > e) { continue; }
+                let ts_ms = f.get("receivedAtMs").and_then(CoreNode::as_f64).map(|v| v.max(0.0) as u64).unwrap_or(0);
+                if let Some(raw_wire_json) = recorded_frame_node_to_wire_json(f, ts_ms) {
+                    ord += 1;
+                    events.push(ReplayTimelineEvent {
+                        ts_ms,
+                        order: ord,
+                        kind: ReplayEventKind::Frame { stream_name: sn.clone(), raw_wire_json },
+                    });
+                }
+                if f.get("submitted").and_then(CoreNode::as_bool) == Some(true) {
+                    ord += 1;
+                    events.push(ReplayTimelineEvent {
+                        ts_ms: ts_ms.saturating_add(1),
+                        order: ord,
+                        kind: ReplayEventKind::SubmittedMark {
+                            stream_name: sn.clone(),
+                            connection_epoch: f.get("connectionEpoch").and_then(CoreNode::as_safe_i64).unwrap_or(1).max(1) as u64,
+                            seq: fseq,
+                            target_block: f.get("targetBlock").and_then(CoreNode::as_safe_i64).unwrap_or(bundle.parent_block + 1).max(0) as u64,
+                            parent_block: bundle.parent_block.max(0) as u64,
+                            parent_block_hash: bundle.parent_block_hash.clone(),
+                            submission_id: f.get("submissionId").and_then(CoreNode::as_str).map(str::to_string),
+                            wave: f.get("wave").and_then(CoreNode::as_safe_i64).map(|w| w.max(0) as u32),
+                        },
+                    });
+                }
+            }
+        }
+        events.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.order.cmp(&b.order)));
+        events
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::BufRead;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -6795,7 +7740,18 @@ pub mod disk_writer {
                         let mode = fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
                         assert_eq!(mode.ok(), Some(0o600));
                     }
-                    let text = fs::read_to_string(p).unwrap_or_default();
+                    let mut text = String::new();
+                    if let Ok(f) = fs::File::open(p) {
+                        let mut reader = BufReader::new(f);
+                        let mut line = String::new();
+                        while let Ok(n) = reader.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            text.push_str(&line);
+                            line.clear();
+                        }
+                    }
                     assert!(
                         !text.contains("secret123"),
                         "wsUrl must be scrubbed from disk"
@@ -7248,10 +8204,288 @@ pub mod disk_writer {
             ]);
             assert_eq!(w.enqueue_record(&lc, 1000), Ok(true));
             let _ = w.close(1005);
-            let disk_text = fs::read_to_string(&base).unwrap_or_default();
+            let mut disk_text = String::new();
+            if let Ok(f) = fs::File::open(&base) {
+                let mut reader = BufReader::new(f);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    disk_text.push_str(&line);
+                    line.clear();
+                }
+            }
             assert!(!disk_text.contains("grossProfitWeth"));
             assert!(!disk_text.contains("gasUsed"));
             assert!(!disk_text.contains("estNetWei"));
+        }
+
+        #[test]
+        fn p0_15_journal_actor_outer_queue_full_surfaces_gap_and_defers_dedup_marking() {
+            use std::sync::{Arc, Condvar};
+
+            struct GatedSink {
+                inner: FileSegmentSink,
+                gate: Arc<(Mutex<bool>, Condvar)>,
+                entered_write: Arc<AtomicBool>,
+            }
+            impl JournalSegmentSink for GatedSink {
+                fn open_segment(&mut self, path: &Path) -> io::Result<()> {
+                    self.inner.open_segment(path)
+                }
+                fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+                    self.entered_write.store(true, Ordering::Release);
+                    let mut open = lock_ok(&self.gate.0);
+                    while !*open {
+                        open = self
+                            .gate
+                            .1
+                            .wait(open)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(open);
+                    self.inner.write_record(bytes)
+                }
+                fn flush_segment(&mut self) -> io::Result<()> {
+                    self.inner.flush_segment()
+                }
+            }
+
+            let td = TempDirGuard::new("p015-outer-full");
+            let run_dir = td.path.join("run-p015");
+            fs::create_dir_all(&run_dir).ok();
+            let base = run_dir.join("state-stream-frames.jsonl");
+            let mut cfg = JournalDiskWriterConfig::new(base.clone(), run_dir);
+            cfg.run_id = Some("p015".into());
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered = Arc::new(AtomicBool::new(false));
+            let sink = Box::new(GatedSink {
+                inner: FileSegmentSink::new(),
+                gate: Arc::clone(&gate),
+                entered_write: Arc::clone(&entered),
+            });
+            let actor = match JournalActor::open_with_capacity_and_sink(cfg, 2, sink) {
+                Ok(a) => a,
+                Err(e) => {
+                    assert!(e.is_empty(), "open actor failed: {e}");
+                    return;
+                }
+            };
+            // Send 1 frame + 64 batch items or wait for flush timeout so the worker blocks inside GatedSink.
+            assert!(actor.send_frame("bombora", 1, 1, make_frame_node(1, false, 0), 1000));
+            let wait_t0 = std::time::Instant::now();
+            while !entered.load(Ordering::Acquire) && wait_t0.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entered.load(Ordering::Acquire));
+
+            // Fill the 2-slot outer channel completely while worker is blocked in write_record.
+            assert!(actor.send_frame("bombora", 1, 2, make_frame_node(2, false, 0), 1001));
+            assert!(actor.send_frame("bombora", 1, 3, make_frame_node(3, false, 0), 1002));
+
+            // Next sends MUST hit Full, return false, record outer drop, and NOT poison dedup trackers!
+            let lc_node = CoreNode::Object(vec![
+                ("type".into(), CoreNode::Str("frame_lifecycle".into())),
+                ("streamName".into(), CoreNode::Str("bombora".into())),
+                ("connectionEpoch".into(), CoreNode::Int(1)),
+                ("seq".into(), CoreNode::Int(1)),
+                ("lifecycleOutcome".into(), CoreNode::Str("evaluated".into())),
+            ]);
+            let sub_node = CoreNode::Object(vec![
+                ("type".into(), CoreNode::Str("frame_submitted_mark".into())),
+                ("streamName".into(), CoreNode::Str("bombora".into())),
+                ("connectionEpoch".into(), CoreNode::Int(1)),
+                ("targetBlock".into(), CoreNode::Int(200)),
+                ("parentBlock".into(), CoreNode::Int(199)),
+                (
+                    "parentBlockHash".into(),
+                    CoreNode::Str(format!("0x{}", "a1".repeat(32))),
+                ),
+                ("seq".into(), CoreNode::Int(1)),
+                ("submitted".into(), CoreNode::Bool(true)),
+                ("submissionId".into(), CoreNode::Str("sub-1".into())),
+            ]);
+            assert!(!actor.send_frame("bombora", 1, 4, make_frame_node(4, false, 0), 1003));
+            assert!(!actor.send_terminal_lifecycle_once("bombora", 1, 1, lc_node.clone(), 1004));
+            assert!(!actor.send_submitted_mark_once("bombora", 1, 1, "sub-1", sub_node.clone(), 1005));
+
+            // Live metrics MUST immediately surface the outer drops without blocking!
+            let live_m = actor.metrics();
+            assert!(live_m.as_ref().is_some_and(|m| m.outer_dropped == 3 && m.has_any_gap && !m.outer_gap_ranges.is_empty()));
+
+            // Unblock the sink -> retry lifecycle & submitted mark MUST succeed because failed sends did NOT claim dedup!
+            {
+                let mut open = lock_ok(&gate.0);
+                *open = true;
+                gate.1.notify_all();
+            }
+            actor.flush_sync();
+            assert!(actor.send_terminal_lifecycle_once("bombora", 1, 1, lc_node, 1010));
+            assert!(actor.send_submitted_mark_once("bombora", 1, 1, "sub-1", sub_node, 1011));
+            // Second attempt is deduplicated now that the first succeeded!
+            assert!(!actor.send_terminal_lifecycle_once(
+                "bombora",
+                1,
+                1,
+                CoreNode::Object(vec![
+                    ("type".into(), CoreNode::Str("frame_lifecycle".into())),
+                    ("streamName".into(), CoreNode::Str("bombora".into())),
+                    ("connectionEpoch".into(), CoreNode::Int(1)),
+                    ("seq".into(), CoreNode::Int(1)),
+                    ("lifecycleOutcome".into(), CoreNode::Str("evaluated".into())),
+                ]),
+                1012
+            ));
+
+            let fin = actor.close(1020);
+            assert!(fin.as_ref().is_some_and(|m| {
+                m.closed
+                    && m.outer_dropped == 3
+                    && m.dropped >= 3
+                    && m.has_any_gap
+                    && m.wrote_close_marker
+                    && !m.outer_gap_ranges.is_empty()
+                    && m.recorded_lifecycle_events >= 1
+                    && m.recorded_submitted_marks >= 1
+            }));
+
+            // Cold disk readback MUST report incomplete_unknown + unclean close marker!
+            let parsed = read_journal_segments(&base, StreamParserOptions::default(), 2000).ok();
+            assert!(parsed.is_some());
+            if let Some(p) = parsed {
+                assert_eq!(p.completeness_status, "incomplete_unknown");
+                assert!(p.close_marker.as_ref().is_some_and(|c| !c.clean && c.queue_dropped >= 3));
+                assert!(p.recording_gaps.iter().any(|g| g.reason == RecordingGapReason::QueueFull));
+            }
+        }
+
+        #[test]
+        fn p0_15_record_external_gap_forces_unclean_close_and_incomplete_readback() {
+            let td = TempDirGuard::new("p015-ext-gap");
+            let run_dir = td.path.join("run-ext");
+            fs::create_dir_all(&run_dir).ok();
+            let base = run_dir.join("state-stream-frames.jsonl");
+            let mut cfg = JournalDiskWriterConfig::new(base.clone(), run_dir);
+            cfg.run_id = Some("p015-ext".into());
+            let actor = match JournalActor::open(cfg) {
+                Ok(a) => a,
+                Err(e) => {
+                    assert!(e.is_empty(), "open actor failed: {e}");
+                    return;
+                }
+            };
+            assert!(actor.send_frame("bombora", 1, 1, make_frame_node(1, false, 0), 1000));
+            actor.record_external_gap(2, "shutdown_tsfn_drain_timeout", 1010);
+            let live = actor.metrics();
+            assert!(live.as_ref().is_some_and(|m| {
+                m.has_any_gap
+                    && m.outer_dropped == 2
+                    && m.outer_gap_ranges.iter().any(|g| {
+                        g.reason == RecordingGapReason::UncleanClose
+                            && g.error_message.as_deref() == Some("shutdown_tsfn_drain_timeout")
+                            && g.lost_count == 2
+                    })
+            }));
+            let fin = actor.close(1020);
+            assert!(fin.as_ref().is_some_and(|m| {
+                m.closed && m.wrote_close_marker && m.has_any_gap && m.outer_dropped == 2
+            }));
+            let parsed = read_journal_segments(&base, StreamParserOptions::default(), 2000).ok();
+            assert!(parsed.is_some());
+            if let Some(p) = parsed {
+                assert_eq!(p.completeness_status, "incomplete_unknown");
+                assert!(p.close_marker.as_ref().is_some_and(|c| !c.clean && c.queue_dropped >= 2));
+                assert!(p.recording_gaps.iter().any(|g| {
+                    g.reason == RecordingGapReason::UncleanClose
+                        && g.error_message.as_deref() == Some("shutdown_tsfn_drain_timeout")
+                }));
+            }
+        }
+
+        #[test]
+        fn p0_16_bounded_stdout_logger_close_full_queue_terminates_without_deadlock() {
+            use std::sync::{Arc, Condvar};
+
+            struct GatedWriter {
+                gate: Arc<(Mutex<bool>, Condvar)>,
+                entered: Arc<AtomicBool>,
+                out: Arc<Mutex<Vec<u8>>>,
+            }
+            impl Write for GatedWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.entered.store(true, Ordering::Release);
+                    let mut open = lock_ok(&self.gate.0);
+                    while !*open {
+                        open = self
+                            .gate
+                            .1
+                            .wait(open)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(open);
+                    lock_ok(&self.out).extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered = Arc::new(AtomicBool::new(false));
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let logger = match BoundedStdoutLogger::spawn_with_writer(
+                4,
+                Box::new(GatedWriter {
+                    gate: Arc::clone(&gate),
+                    entered: Arc::clone(&entered),
+                    out: Arc::clone(&out),
+                }),
+            ) {
+                Ok(l) => Arc::new(l),
+                Err(e) => {
+                    assert!(e.is_empty(), "spawn logger failed: {e}");
+                    return;
+                }
+            };
+            logger.try_log_line("line-0".into());
+            let t0 = std::time::Instant::now();
+            while !entered.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entered.load(Ordering::Acquire));
+
+            // Saturate all 4 slots + overflow 6 extra lines while worker is blocked.
+            for i in 1..=10 {
+                logger.try_log_line(format!("line-{i}"));
+            }
+            let (written, dropped) = logger.counts();
+            assert_eq!(written, 5);
+            assert_eq!(dropped, 6);
+
+            // Invoke close() while queue is 100% full, then release writer gate -> MUST terminate cleanly!
+            let logger_c = Arc::clone(&logger);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_c = Arc::clone(&done);
+            let closer = thread::spawn(move || {
+                logger_c.close();
+                done_c.store(true, Ordering::Release);
+            });
+            thread::sleep(Duration::from_millis(20));
+            {
+                let mut open = lock_ok(&gate.0);
+                *open = true;
+                gate.1.notify_all();
+            }
+            let wait_close = std::time::Instant::now();
+            while !done.load(Ordering::Acquire) && wait_close.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done.load(Ordering::Acquire), "BoundedStdoutLogger::close deadlocked on full queue");
+            let _ = closer.join();
+            let text = String::from_utf8_lossy(&lock_ok(&out)).into_owned();
+            assert!(text.contains("line-0\n") && text.contains("line-4\n"));
         }
     }
 }

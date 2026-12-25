@@ -26,7 +26,6 @@ import {
 import {
   DEFAULT_BUILDER_STATE_STREAM_URL,
   DEFAULT_TITAN_EU_STATE_STREAM_URL,
-  type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import {
   appendOrderflowBlockIntegritySeals,
@@ -60,7 +59,11 @@ import {
   DEFAULT_MAX_PROPAMM_PREWARM_SEEDS,
   selectBoundedPropAmmPrewarmSeeds,
 } from "../runtime/backrun-victim-runtime.js";
-import { startBuilderStateStreamTrigger } from "../runtime/builder-state-stream-trigger.js";
+import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
+  startBuilderStateStreamTrigger,
+} from "../runtime/builder-state-stream-trigger.js";
+import { createNativeStateStreamRuntime } from "../simulator/rust-revm-state-bridge.js";
 import { exportAndUnpackLiveSnapshot } from "../runtime/live-snapshot-client.js";
 import { executionBoundaryViolations } from "./execution-boundary.js";
 
@@ -710,6 +713,8 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
       return () => pricingListeners.delete(fn);
     },
   };
+  let observedAddressesCb: ((records: readonly any[]) => void) | undefined;
+  let attachedNative: ReturnType<typeof createNativeStateStreamRuntime> | undefined;
   const fakeVictimRuntime = {
     ready: async () => curHead,
     currentHead: () => curHead,
@@ -717,20 +722,36 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
       headListeners.add(fn);
       return () => headListeners.delete(fn);
     },
+    attachStateStreamRuntime(
+      handle: ReturnType<typeof createNativeStateStreamRuntime>,
+      opts?: { readonly onObservedAddresses?: (records: readonly any[]) => void },
+    ) {
+      attachedNative = handle;
+      observedAddressesCb = opts?.onObservedAddresses;
+      return () => {
+        attachedNative = undefined;
+        observedAddressesCb = undefined;
+      };
+    },
+    invalidateStateStreamHead(req: {
+      readonly newHeadNumber: number;
+      readonly newHeadHash: string;
+      readonly newHeadTimestampSec: number;
+      readonly nowMs: number;
+    }) {
+      if (!attachedNative) return null;
+      const res = attachedNative.invalidateExecutionContext(req);
+      if (res.observedAddresses.length > 0) {
+        observedAddressesCb?.(res.observedAddresses);
+      }
+      return res;
+    },
     graph: { currentSourceBlock: head1.number, quotedEdgeCount: 0, getEdge: () => undefined },
     timeline: () => null,
     resolveStateStreamEdges: () => ({
       skippedBlockMismatch: false,
       pricedEdgeIds: [],
       stateDiffEdgeIds: [],
-    }),
-    applyPropAmmKeepalive: () => {},
-    evaluateBuilderStateStreamSnapshot: async () => ({
-      outcome: "no_candidates",
-      targetBlock: curHead.number + 1,
-      timingsMs: { total: 1 },
-      overlayCandidatesCount: 0,
-      probedEdgesCount: 0,
     }),
     shutdown: async () => {},
   };
@@ -742,7 +763,45 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
     getCurrentHead: () => curHead,
   });
 
-  const sockets = new Map<string, BuilderStateStreamWebSocketLike & { emitFrame(data: string): void }>();
+  const nativeRuntime = createNativeStateStreamRuntime({
+    runId: "evidence-ss-trigger",
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
+      {
+        streamName: "bombora",
+        wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 1_500,
+        strictWireProtocol: true,
+      },
+      {
+        streamName: "titan-eu",
+        wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 1_500,
+        strictWireProtocol: true,
+      },
+    ],
+    multiCyclePackingEnabled: true,
+    coarseGridWeth: [...DEFAULT_STATE_STREAM_COARSE_GRID_WETH],
+    requireTrustedMetadataForWave: true,
+    slotCutoffGraceMs: 3_500,
+    evalTimeoutMs: 280,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: root,
+    maxProbeEdges: 400,
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 5_000,
+    handshakeTimeoutMs: 5_000,
+    ttlSweepIntervalMs: 500,
+    protectedAddresses: [ownerAddr, execAddr],
+  });
   const capturedLogs: string[] = [];
   const origConsoleLog = console.log;
   let handle: Awaited<ReturnType<typeof startBuilderStateStreamTrigger>>;
@@ -751,6 +810,9 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
     origConsoleLog(...args);
   };
   try {
+    const baseNowMs = Date.now();
+    nativeRuntime.notifyStreamConnectivity("bombora", true, "ws_open", baseNowMs);
+    nativeRuntime.notifyStreamConnectivity("titan-eu", true, "ws_open", baseNowMs);
     handle = await startBuilderStateStreamTrigger({
       runtime: fakeRuntime as never,
       provider: {} as never,
@@ -758,6 +820,7 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
       executorAddress: execAddr,
       ownerAddress: ownerAddr,
       dryRun: true,
+      skipStartupSync: true,
       env: {
         SEARCHER_STATE_STREAM_SHADOW_LOG: join(root, "state-stream-shadow.jsonl"),
         SEARCHER_BUILDER_STATE_STREAM_URLS: `${DEFAULT_BUILDER_STATE_STREAM_URL},${DEFAULT_TITAN_EU_STATE_STREAM_URL}`,
@@ -766,31 +829,38 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
       sharedOwnerStateReader: sharedOwnerReader,
       sharedOrderflowJournal: journal,
       recordHeadInOrderflowJournal: true,
-      webSocketFactory: (url) => {
-        const sock = {
-          readyState: 1,
-          onopen: null as ((ev: unknown) => void) | null,
-          onmessage: null as ((ev: { data: unknown }) => void) | null,
-          onerror: null as ((ev: unknown) => void) | null,
-          onclose: null as ((ev: unknown) => void) | null,
-          close() {
-            this.readyState = 3;
-          },
-          emitFrame(data: string) {
-            this.onmessage?.({ data });
-          },
-        };
-        sockets.set(url, sock);
-        // Open synchronously in microtask before emit.
-        queueMicrotask(() => sock.onopen?.({}));
-        return sock;
-      },
+      nativeStateStreamRuntime: nativeRuntime,
     });
   } finally {
     console.log = origConsoleLog;
   }
 
   try {
+    const baseNowMs = Date.now();
+    nativeRuntime.commitBlockState({
+      chainId: 1,
+      headNumber: head1.number,
+      headHash: head1.hash,
+      parentHash: head1.parentHash,
+      headTimestampSec: head1.timestamp,
+      baseFeePerGasWei: head1.baseFeePerGas.toString(),
+      nextBaseFeeWei: head1.baseFeePerGas.toString(),
+      gasLimit: Number(head1.gasLimit),
+      gasUsed: Number(head1.gasUsed),
+      targetBlock: head1.number + 1,
+      graphGeneration: 1,
+      wethAddress: WETH,
+      executorAddress: execAddr,
+      ownerAddress: ownerAddr,
+      executionAdapterTag: "botvm-v5",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: {},
+      propAmmStateDiffEdgesByAddress: {},
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
     await new Promise((r) => setTimeout(r, 20));
     const { createBootMilestoneTracker } = await import("../../../../scripts/verify-manual-live-release.mjs");
     const ssTracker = createBootMilestoneTracker({
@@ -828,13 +898,13 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
 
     const poolFermi = "0xca89d04b00000000000000000000000000000011";
     const oracleFermi = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
-    const bomboraSock = sockets.get(DEFAULT_BUILDER_STATE_STREAM_URL)!;
-    const baseNs = BigInt(Date.now()) * 1_000_000n;
+    const baseNs = BigInt(baseNowMs) * 1_000_000n;
 
     // Push 5 frames for the SAME targetBlock with changing slot values (simulating 100ms ticks):
     // journal MUST deduplicate to exactly 1 `priced` + 1 `stateDiff` record for that block!
     for (let i = 0; i < 5; i++) {
-      bomboraSock.emitFrame(
+      nativeRuntime.ingestFramePayload(
+        "bombora",
         JSON.stringify({
           venues: [
             {
@@ -852,12 +922,44 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
             },
           ],
         }),
+        baseNowMs + i * 100,
       );
     }
 
-    // Advance to next block -> dedup set resets and records once for block + 2!
+    // Advance to next block -> P0-01 synchronous drain flushes block + 1 and resets dedup for block + 2!
     curHead = { ...head1, number: head1.number + 1, hash: hash32(head1.number + 1) };
-    bomboraSock.emitFrame(
+    fakeVictimRuntime.invalidateStateStreamHead({
+      newHeadNumber: curHead.number,
+      newHeadHash: curHead.hash,
+      newHeadTimestampSec: curHead.timestamp + 12,
+      nowMs: baseNowMs + 12_000,
+    });
+    nativeRuntime.commitBlockState({
+      chainId: 1,
+      headNumber: curHead.number,
+      headHash: curHead.hash,
+      parentHash: head1.hash,
+      headTimestampSec: curHead.timestamp + 12,
+      baseFeePerGasWei: curHead.baseFeePerGas.toString(),
+      nextBaseFeeWei: curHead.baseFeePerGas.toString(),
+      gasLimit: Number(curHead.gasLimit),
+      gasUsed: Number(curHead.gasUsed),
+      targetBlock: curHead.number + 1,
+      graphGeneration: 2,
+      wethAddress: WETH,
+      executorAddress: execAddr,
+      ownerAddress: ownerAddr,
+      executionAdapterTag: "botvm-v5",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: {},
+      propAmmStateDiffEdgesByAddress: {},
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    nativeRuntime.ingestFramePayload(
+      "bombora",
       JSON.stringify({
         venues: [
           {
@@ -875,12 +977,19 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
           },
         ],
       }),
+      baseNowMs + 12_050,
     );
 
     // Advance head to head1.number + 2 and simulate WS disconnect (emits withdrawn snapshot with targetBlock === null):
     // trigger MUST NOT guess targetBlock = head + 1 (head1.number + 3) when snapshot targetBlock is null!
     curHead = { ...head1, number: head1.number + 2, hash: hash32(head1.number + 2) };
-    bomboraSock.onclose?.({});
+    fakeVictimRuntime.invalidateStateStreamHead({
+      newHeadNumber: curHead.number,
+      newHeadHash: curHead.hash,
+      newHeadTimestampSec: curHead.timestamp + 24,
+      nowMs: baseNowMs + 24_000,
+    });
+    nativeRuntime.notifyStreamConnectivity("bombora", false, "ws_close", baseNowMs + 24_050);
 
     await handle.stop();
     await journal.close();

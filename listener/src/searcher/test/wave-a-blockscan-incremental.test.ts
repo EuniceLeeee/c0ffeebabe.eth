@@ -3022,8 +3022,6 @@ test("Wave A R2 P0-01: cut-block closure timeout and native deadlineHit classify
       executorAddress: EXECUTOR,
       ownerAddress: OWNER,
       dryRun: true,
-      stateStreamR2LocalMode: "off",
-      stateStreamR3aLocalMode: "off",
       graphSessionFactory: () => mockSession,
       log: () => {},
     });
@@ -3039,46 +3037,27 @@ test("Wave A R2 P0-01: cut-block closure timeout and native deadlineHit classify
     latestSnap = snap8301 as unknown as BlockScanStateSnapshot;
     pricingListener?.(latestSnap, obs8301);
     assert.equal(victimRuntime.graph.hasReadyClosure([WETH, tokA], true, 4), false);
-
-    // Seed PropAMM cache with a witnessed R2 quote for idPropOut on block 8301 so Frame 1
-    // immediately enters VictimOverlayEvaluator enumeration with 0 dirty R2 edges.
-    const snapA1 = makeStreamSnap(1, "cut-block-same");
-    const streamCache = victimRuntime.getPropAmmCacheForStream("bombora");
-    const seededPlan = streamCache.prepareSnapshot({
-      snapshot: snapA1,
-      head: head8301,
-      graphGeneration: victimRuntime.graph.currentSourceGeneration,
-      expandRelatedEdgeIds: (ids) => victimRuntime!.graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
-      resolveEdgesForAddresses: (addrs) => ({
-        edgeIds: addrs.some((a) => a.toLowerCase() === poolProp) ? [idPropOut] : [],
-        skippedBlockMismatch: false,
-      }),
-    });
-    assert.equal(seededPlan.status, "ready");
-    if (seededPlan.status !== "ready") throw new Error("expected ready plan");
-    streamCache.commitMeasurement(
-      seededPlan,
-      {
-        quotes: [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 106n) / 100n }],
-        attemptedEdgeIds: [idPropOut],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
-        witnessedSlotsByEdgeId: new Map([[idPropOut, [[poolProp, SLOT_1]]]]),
-      },
-      (ids) => victimRuntime!.graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
+    assert.equal(
+      "getPropAmmCacheForStream" in victimRuntime,
+      false,
+      "legacy JS PropAmmBlockQuoteCache must be physically deleted",
     );
+
+    const preCachedQuote = [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 106n) / 100n }];
 
     // 1. Cut-block Frame 1: 500ms frame budget is NOT expired, yet strict ~28ms enum sub-budget
     //    hits deadlineAtMs waiting on closure build #2 -> MUST classify as `deadline_or_aborted`
-    //    (NEVER `no_overlay_cycles`) and MUST NOT write lastConvergedSnapshotByStream!
-    const r1 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapA1,
+    //    (NEVER `no_overlay_cycles`)!
+    const snapA1 = makeStreamSnap(1, "cut-block-same");
+    const r1 = await victimRuntime.evaluateStateOverride({
+      streamName: snapA1.streamName,
+      snapshotSeq: snapA1.seq,
       head: head8301,
+      stateDiff: snapA1.mergedStateDiff,
+      pricedEdgeIds: [],
+      preCachedQuotes: preCachedQuote,
       evalBudgetMs: 500,
     });
-    assert.equal(r1.shortCircuitedEmptyFrame, undefined);
     assert.equal(
       r1.outcome,
       "deadline_or_aborted",
@@ -3095,20 +3074,19 @@ test("Wave A R2 P0-01: cut-block closure timeout and native deadlineHit classify
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.equal(victimRuntime.graph.hasReadyClosure([WETH, tokA], true, 4), true);
 
-    // Frame 2 with IDENTICAL head, stateDiff, stateDiffDigest, activeEdgeIds, disabledEdgeIds, and 0 dirty R2 edges:
-    // MUST NOT short-circuit! MUST re-enumerate and discover the winning cycle [idBaseIn, idPropOut]!
+    // Frame 2 with IDENTICAL head, stateDiff, and preCachedQuote:
+    // MUST re-enumerate and discover the winning cycle [idBaseIn, idPropOut]!
     const snapA2 = makeStreamSnap(2, "cut-block-same");
     assert.equal(snapA2.stateDiffDigest, snapA1.stateDiffDigest);
-    const r2 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapA2,
+    const r2 = await victimRuntime.evaluateStateOverride({
+      streamName: snapA2.streamName,
+      snapshotSeq: snapA2.seq,
       head: head8301,
+      stateDiff: snapA2.mergedStateDiff,
+      pricedEdgeIds: [],
+      preCachedQuotes: preCachedQuote,
       evalBudgetMs: 500,
     });
-    assert.equal(
-      r2.shortCircuitedEmptyFrame,
-      undefined,
-      "Frame 2 after cut-block enum timeout MUST NOT be falsely short-circuited by convergence cache",
-    );
     assert.equal(closureEnumCalls, 1, "Frame 2 MUST re-enumerate once closure is ready");
     assert.notEqual(r2.outcome, "no_overlay_cycles");
     assert.notEqual(r2.outcome, "deadline_or_aborted");
@@ -3123,62 +3101,129 @@ test("Wave A R2 P0-01: cut-block closure timeout and native deadlineHit classify
     );
 
     // 2. Native Rust mid-flight `stats: { deadlineHit: true }` with `cycles: []` inside 500ms budget:
-    //    MUST also classify as `deadline_or_aborted` and MUST NOT convergence-cache!
+    //    MUST also classify as `deadline_or_aborted`!
     enumMode = "native_deadline_hit";
     const snapB1 = makeStreamSnap(3, "native-deadline-same");
-    const r3 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapB1,
+    const r3 = await victimRuntime.evaluateStateOverride({
+      streamName: snapB1.streamName,
+      snapshotSeq: snapB1.seq,
       head: head8301,
+      stateDiff: snapB1.mergedStateDiff,
+      pricedEdgeIds: [],
+      preCachedQuotes: preCachedQuote,
       evalBudgetMs: 500,
     });
-    assert.equal(r3.shortCircuitedEmptyFrame, undefined);
     assert.equal(r3.outcome, "deadline_or_aborted");
     assert.equal(closureEnumCalls, 2);
 
     enumMode = "win";
     const snapB2 = makeStreamSnap(4, "native-deadline-same");
-    const r4 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapB2,
+    const r4 = await victimRuntime.evaluateStateOverride({
+      streamName: snapB2.streamName,
+      snapshotSeq: snapB2.seq,
       head: head8301,
+      stateDiff: snapB2.mergedStateDiff,
+      pricedEdgeIds: [],
+      preCachedQuotes: preCachedQuote,
       evalBudgetMs: 500,
     });
-    assert.equal(
-      r4.shortCircuitedEmptyFrame,
-      undefined,
-      "Frame after native Rust deadlineHit MUST NOT be falsely short-circuited",
-    );
     assert.equal(closureEnumCalls, 3);
     assert.equal(
       r4.topCandidates?.some((c) => c.edgeIds.join("->") === `${idBaseIn}->${idPropOut}`),
       true,
     );
 
-    // 3. Control: genuine warm empty enumeration (deadlineHit: false, cycles: []) DOES still convergence-cache!
+    // 3. Control: genuine warm empty enumeration (deadlineHit: false, cycles: []) returns `no_overlay_cycles`.
     enumMode = "empty";
     const snapC1 = makeStreamSnap(5, "warm-empty-same");
-    const r5 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapC1,
+    const r5 = await victimRuntime.evaluateStateOverride({
+      streamName: snapC1.streamName,
+      snapshotSeq: snapC1.seq,
       head: head8301,
+      stateDiff: snapC1.mergedStateDiff,
+      pricedEdgeIds: [],
+      preCachedQuotes: preCachedQuote,
       evalBudgetMs: 500,
     });
-    assert.equal(r5.shortCircuitedEmptyFrame, undefined);
     assert.equal(r5.outcome, "no_overlay_cycles");
     assert.equal(closureEnumCalls, 4);
-
-    const snapC2 = makeStreamSnap(6, "warm-empty-same");
-    const r6 = await victimRuntime.evaluateStateStreamSnapshot({
-      snapshot: snapC2,
-      head: head8301,
-      evalBudgetMs: 500,
-    });
-    assert.equal(
-      r6.shortCircuitedEmptyFrame,
-      true,
-      "genuinely converged warm empty frame MUST still short-circuit identical subsequent frames",
-    );
-    assert.equal(closureEnumCalls, 4, "short-circuited converged empty frame must not re-enumerate");
   } finally {
     releaseCutBlockBuild?.();
     await victimRuntime?.shutdown();
+  }
+});
+
+test("State stream reserves dependency-only slots before the native block snapshot", async () => {
+  const owner = addr(0xa011);
+  const executor = addr(0xa012);
+  const token = addr(0xa013);
+  const oracle = addr(0xa014);
+  const base = makeClosureTestEdge("base", addr(0xa015), WETH, token);
+  const passive = makeClosureTestEdge("pool", addr(0xa016), token, WETH);
+  const baseId = blockScanEdgeKey(base);
+  const passiveId = blockScanEdgeKey(passive);
+  const snap = mkPartialClosureSnap(8710, [base, passive], new Map([
+    [baseId, { num: 1n, den: 1n }],
+  ])) as unknown as BlockScanStateSnapshot;
+  const header = {
+    number: 8710, hash: blockHash(8710), parentHash: blockHash(8709),
+    timestamp: Math.floor(Date.now() / 1000), baseFeePerGas: 1_000_000_000n,
+    gasLimit: 36_000_000n, gasUsed: 15_000_000n, transactionHashes: [],
+  };
+  const root = {
+    blockTouchedDependencyAddresses: () => [oracle],
+    resolveBlockTouchedStateKeys: Object.assign(() => [], {
+      passiveStateKeys: (addresses: readonly string[]) => addresses.includes(oracle) ? [passiveId] : [],
+    }),
+  };
+  const runtime = {
+    sqlProducer: { trials: { ids: new Set<string>() }, flashTokens: [WETH] },
+    rethTransportScheduler: new RethTransportScheduler({ capacity: 4, producerReserved: 1 }),
+    enumerationMaxHops: 6,
+    executionCore: createExecutionCore({
+      dryRun: true, env: {}, rpcUrl: "http://127.0.0.1:1", executor, owner,
+      executorCode: "0x", override: loadBotVmRuntimeCode(owner),
+    }),
+    latestPricingSnapshot: () => snap,
+    onPricingPublished: () => () => {},
+    headerFor: () => header,
+    strictRuntimeRoot: () => root,
+    openExecutionLegSession: () => ({
+      source: { number: header.number, hash: header.hash, generation: header.number },
+      executor, prepareEdges: async () => {}, isPrepared: () => false,
+      preparedCount: () => 0, preparedEdgeIds: () => [],
+      sessionFor: () => undefined, close: async () => {},
+    }),
+    strictSessionFor: async () => ({
+      fundingChoices: () => [],
+      fundingLiquidityView: () => ({ borrowable: () => 0n, source: () => null }),
+    }),
+  } as unknown as Parameters<typeof createBackrunVictimRuntime>[0]["runtime"];
+  const victim = await createBackrunVictimRuntime({
+    runtime, provider: { getCode: async () => "0x" } as unknown as ethers.JsonRpcProvider,
+    rpcUrl: "http://127.0.0.1:1", executorAddress: executor, ownerAddress: owner,
+    dryRun: true, log: () => {},
+  });
+  try {
+    await victim.ready();
+    await victim.settled();
+    type Handle = Parameters<typeof victim.attachStateStreamRuntime>[0];
+    const commits: Parameters<Handle["commitBlockState"]>[0][] = [];
+    const detach = victim.attachStateStreamRuntime({
+      commitBlockState(req: Parameters<Handle["commitBlockState"]>[0]) { commits.push(req); return {}; },
+    } as unknown as Handle);
+    detach();
+    assert.equal(commits.length, 1);
+    const commit = commits[0]!;
+    assert.deepEqual(commit.propAmmStateDiffEdgesByAddress?.[oracle], [passiveId]);
+    const slot = commit.edgeSlotMap?.[passiveId];
+    assert.ok(typeof slot === "number");
+    assert.equal(slot, victim.graph.getEdgeSlotMap()[passiveId]);
+    assert.notEqual(slot, commit.edgeSlotMap?.[baseId]);
+    assert.equal(commit.edgeTopology?.find(e => e.edgeId === passiveId)?.slotIndex, slot);
+    assert.equal(victim.graph.getQuote(passiveId), undefined);
+    assert.equal(commit.refreshedQuotes.some(q => q.edgeId === passiveId), false);
+  } finally {
+    await victim.shutdown();
   }
 });

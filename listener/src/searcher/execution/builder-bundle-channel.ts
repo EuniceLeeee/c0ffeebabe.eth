@@ -134,6 +134,8 @@ export interface StateStreamWaveDispositionEvent {
   readonly reason?: string;
   readonly acceptedBuilders?: number;
   readonly totalBuilders?: number;
+  /** True when at least one builder lane timed out after dispatch so remote state is unknown (`P0-10`). */
+  readonly remoteOrderUnknown?: boolean;
 }
 
 export interface StateStreamBundleSubmissionRequest {
@@ -3049,6 +3051,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       const remoteOrderUnknownEndpoints = outcomes
         .filter((o) => o.timedOut)
         .map((o) => o.result.builder);
+      const hasLaneRemoteOrderUnknown =
+        remoteOrderUnknownEndpoints.length > 0 ||
+        this.builders.some((b) => {
+          const unknown = this.remoteOrderUnknownByLane.get(`${b.name.toLowerCase()}|${wireUuid}`);
+          return (
+            unknown !== undefined &&
+            unknown.targetBlock === req.targetBlock &&
+            unknown.revision >= revision
+          );
+        });
       const supersededEndpoints = outcomes
         .filter((o) => o.superseded)
         .map((o) => o.result.builder);
@@ -3109,6 +3121,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(!anyAccepted ? { reason: allSuperseded ? "superseded_by_newer_revision" : "all_builders_rejected" } : {}),
         acceptedBuilders: acceptedCount,
         totalBuilders: builderResults.length,
+        ...(hasLaneRemoteOrderUnknown ? { remoteOrderUnknown: true } : {}),
       });
 
       const earliestWireStartMs = builderResults.reduce<number | null>(

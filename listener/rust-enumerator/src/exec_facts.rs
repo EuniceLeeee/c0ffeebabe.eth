@@ -1836,6 +1836,12 @@ pub struct PropAmmPublishedOverlay {
     pub venue_input_digests: BTreeMap<String, B256>,
     pub venue_keys_by_edge_id: BTreeMap<String, BTreeSet<String>>,
     pub active_venue_count: usize,
+    /// Execution epoch bound to this published overlay (`P0-09`).
+    pub execution_epoch: u64,
+    /// Pinned maker versions active when this overlay was computed (`P0-09`).
+    pub pinned_venue_versions: BTreeMap<String, u64>,
+    /// Shared-state contract versions active when this overlay was computed (`P0-09`).
+    pub shared_state_versions: BTreeMap<Address, u64>,
 }
 
 /// Freshness query parameters for Bucket B overlay reads.
@@ -1981,6 +1987,21 @@ impl NativePropAmmOverlayStore {
     /// Protection #4 (`P0-C4`): publish ONLY when `input.resp_ok == true`, and strictly exclude
     /// every edge in `disabled_edge_ids` (as well as any zero-amount quote) from `published.quotes`.
     pub fn publish_overlay(&self, input: PropAmmPublishInput) -> PublishOverlayOutcome {
+        self.publish_overlay_guarded(input, None, || true)
+    }
+
+    /// Guarded publish (`P0-09`): verifies `expected_witness_epoch` and `is_still_valid()` INSIDE
+    /// the write lock so a disconnected, withdrawn, or preempted R2 frame can NEVER republish a
+    /// stale overlay after `clear_overlay` or venue mutation.
+    pub fn publish_overlay_guarded<F>(
+        &self,
+        input: PropAmmPublishInput,
+        expected_witness_epoch: Option<WitnessCacheEpochToken>,
+        is_still_valid: F,
+    ) -> PublishOverlayOutcome
+    where
+        F: FnOnce() -> bool,
+    {
         if !input.resp_ok {
             return PublishOverlayOutcome::RejectedNotOk;
         }
@@ -2003,6 +2024,18 @@ impl NativePropAmmOverlayStore {
         let key = ov.stream_name.clone();
         let arc_ov = Arc::new(ov);
         let mut guard = self.write_inner();
+        if let Some(expected) = expected_witness_epoch {
+            let cur_tok = WitnessCacheEpochToken {
+                global_epoch: guard.global_witness_epoch,
+                stream_epoch: guard.stream_witness_epochs.get(&key).copied().unwrap_or(0),
+            };
+            if cur_tok != expected {
+                return PublishOverlayOutcome::RejectedNotOk;
+            }
+        }
+        if !is_still_valid() {
+            return PublishOverlayOutcome::RejectedNotOk;
+        }
         guard.overlays.insert(key, arc_ov);
         PublishOverlayOutcome::Published {
             retained_quotes,
@@ -2214,13 +2247,16 @@ struct WitnessCacheEntry {
     dep_digest: B256,
     status: WitnessCachedEdgeStatus,
     witness: Option<SlotReadWitness>,
+    touched_accounts: Vec<Address>,
 }
 
-/// Witness cache lookup result distinguishing direct `dep_digest` hit vs slot-witness hit.
+/// Witness cache lookup result distinguishing direct `dep_digest` hit vs slot-witness hit,
+/// and preserving full REVM `touched_accounts` dependencies (`P0-08A`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WitnessCacheHit {
     pub status: WitnessCachedEdgeStatus,
     pub is_witness_hit: bool,
+    pub touched_accounts: Vec<Address>,
 }
 
 /// Pure Rust R2 witness quote/revert cache paired with `NativePropAmmOverlayStore` epoch tokens.
@@ -2266,9 +2302,34 @@ impl NativeWitnessQuoteCache {
         amount_out: U256,
         witness: Option<SlotReadWitness>,
     ) {
+        let touched = witness
+            .as_ref()
+            .map(|w| w.touched_accounts.clone())
+            .unwrap_or_default();
+        self.commit_quoted_with_touched(edge_id, dep_digest, amount_in, amount_out, witness, touched);
+    }
+
+    /// Commits a positive quote preserving explicit REVM `touched_accounts` dependencies (`P0-08A`).
+    pub fn commit_quoted_with_touched(
+        &mut self,
+        edge_id: String,
+        dep_digest: B256,
+        amount_in: U256,
+        amount_out: U256,
+        witness: Option<SlotReadWitness>,
+        mut touched_accounts: Vec<Address>,
+    ) {
         if amount_in.is_zero() || amount_out.is_zero() {
             self.entries.remove(&edge_id);
             return;
+        }
+        if touched_accounts.is_empty() {
+            if let Some(ref w) = witness {
+                touched_accounts = w.touched_accounts.clone();
+            }
+        } else {
+            touched_accounts.sort_unstable();
+            touched_accounts.dedup();
         }
         self.entries.insert(
             edge_id,
@@ -2279,6 +2340,7 @@ impl NativeWitnessQuoteCache {
                     amount_out,
                 },
                 witness,
+                touched_accounts,
             },
         );
     }
@@ -2300,8 +2362,21 @@ impl NativeWitnessQuoteCache {
             self.entries.remove(edge_id);
             return false;
         };
-        let reason = match fact {
-            ExecFact::VerifiedRevert { reason, .. } => reason.clone(),
+        let (reason, touched_accounts) = match fact {
+            ExecFact::VerifiedRevert {
+                reason,
+                touched_accounts,
+                ..
+            } => {
+                let mut t = if touched_accounts.is_empty() {
+                    w.touched_accounts.clone()
+                } else {
+                    touched_accounts.clone()
+                };
+                t.sort_unstable();
+                t.dedup();
+                (reason.clone(), t)
+            }
             _ => {
                 self.entries.remove(edge_id);
                 return false;
@@ -2313,6 +2388,7 @@ impl NativeWitnessQuoteCache {
                 dep_digest,
                 status: WitnessCachedEdgeStatus::VerifiedRevert { reason },
                 witness: Some(w),
+                touched_accounts,
             },
         );
         true
@@ -2343,6 +2419,7 @@ impl NativeWitnessQuoteCache {
                     Some(WitnessCacheHit {
                         status: entry.status.clone(),
                         is_witness_hit: entry.dep_digest != dep_digest,
+                        touched_accounts: entry.touched_accounts.clone(),
                     })
                 } else {
                     None
@@ -2354,6 +2431,7 @@ impl NativeWitnessQuoteCache {
                         return Some(WitnessCacheHit {
                             status: entry.status.clone(),
                             is_witness_hit: entry.dep_digest != dep_digest,
+                            touched_accounts: entry.touched_accounts.clone(),
                         });
                     }
                     return None;
@@ -2362,6 +2440,7 @@ impl NativeWitnessQuoteCache {
                     Some(WitnessCacheHit {
                         status: entry.status.clone(),
                         is_witness_hit: false,
+                        touched_accounts: entry.touched_accounts.clone(),
                     })
                 } else {
                     None
@@ -3490,6 +3569,9 @@ mod tests {
                 venue_input_digests: venue_digests.clone(),
                 venue_keys_by_edge_id: BTreeMap::new(),
                 active_venue_count: 1,
+                execution_epoch: 1,
+                pinned_venue_versions: BTreeMap::new(),
+                shared_state_versions: BTreeMap::new(),
             }
         };
 
@@ -3995,6 +4077,92 @@ mod tests {
             )
             .expect("witness hit across different dep_digest");
         assert!(hit.is_witness_hit);
+        assert_eq!(hit.touched_accounts, vec![addr(1)]);
+
+        // P0-08A: quoted witness hit preserves explicit touched_accounts (including shared oracle)
+        let oracle = addr(9);
+        let wit_oracle = build_slot_read_witness(
+            &[(addr(1), b256(10))],
+            &diff,
+            FeeRecipientSpec::DefaultCoinbase,
+            &[addr(1), oracle],
+        )
+        .expect("witness with oracle");
+        cache_b.commit_quoted_with_touched(
+            "e-oracle".to_string(),
+            b256(4),
+            U256::from(10u64),
+            U256::from(20u64),
+            Some(wit_oracle),
+            vec![oracle, addr(1)],
+        );
+        let hit_o = cache_b
+            .lookup(
+                &store,
+                "e-oracle",
+                b256(77),
+                &diff,
+                FeeRecipientSpec::DefaultCoinbase,
+            )
+            .expect("oracle witness hit");
+        assert!(hit_o.is_witness_hit);
+        assert_eq!(hit_o.touched_accounts, vec![addr(1), oracle]);
+
+        // P0-09: publish_overlay_guarded rejects stale witness token & failing live validator
+        let pre_tok = store.current_witness_epoch("bombora");
+        let _ = store.clear_overlay(Some("bombora"));
+        let stale_ov = PropAmmPublishedOverlay {
+            stream_name: "bombora".to_string(),
+            connection_epoch: 1,
+            snapshot_seq: 1,
+            head_number: 100,
+            head_hash: b256(0xaa),
+            target_block: 101,
+            target_slot: None,
+            graph_generation: 1,
+            fee_recipient: FeeRecipientSpec::DefaultCoinbase,
+            has_trusted_metadata: true,
+            state_diff_digest: b256(0xbb),
+            merged_state_diff: CanonicalStateDiff::default(),
+            quotes: vec![PropAmmOverlayQuote {
+                edge_id: "e1".to_string(),
+                amount_in: U256::from(1u64),
+                amount_out: U256::from(2u64),
+            }],
+            disabled_edge_ids: BTreeSet::new(),
+            published_at_ms: 1_000,
+            earliest_expires_at_ms: 5_000,
+            venue_expires_at_ms: BTreeMap::new(),
+            venue_input_digests: BTreeMap::new(),
+            venue_keys_by_edge_id: BTreeMap::new(),
+            active_venue_count: 1,
+            execution_epoch: 1,
+            pinned_venue_versions: BTreeMap::new(),
+            shared_state_versions: BTreeMap::new(),
+        };
+        assert_eq!(
+            store.publish_overlay_guarded(
+                PropAmmPublishInput {
+                    resp_ok: true,
+                    overlay: stale_ov.clone(),
+                },
+                Some(pre_tok),
+                || true,
+            ),
+            PublishOverlayOutcome::RejectedNotOk
+        );
+        let cur_tok = store.current_witness_epoch("bombora");
+        assert_eq!(
+            store.publish_overlay_guarded(
+                PropAmmPublishInput {
+                    resp_ok: true,
+                    overlay: stale_ov,
+                },
+                Some(cur_tok),
+                || false,
+            ),
+            PublishOverlayOutcome::RejectedNotOk
+        );
 
         // Global clear_overlay(None) invalidates BOTH bombora AND titan-eu witness caches atomically!
         store.clear_overlay(None);

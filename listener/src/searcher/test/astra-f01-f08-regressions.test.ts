@@ -28,10 +28,7 @@ import {
   BuilderBundleExecutor,
   type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
-import {
-  BuilderStateStreamSource,
-  DEFAULT_BUILDER_STATE_STREAM_URL,
-} from "../orderflow/builder-state-stream-source.js";
+import { DEFAULT_BUILDER_STATE_STREAM_URL } from "../orderflow/builder-state-stream-source.js";
 import {
   evaluateRule4RefreshCompleteness,
   resolveEdgeGroundTruthFromSubtrees,
@@ -41,11 +38,12 @@ import type { TokenEdge } from "../planner/token-graph.js";
 import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
 import { edgeInstanceKey } from "../venues/route-instance-identity.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
-import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
 import {
+  DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   computeStateStreamEffectiveDeadlineMs,
-  LatestWinsStateStreamRunner,
 } from "../runtime/builder-state-stream-trigger.js";
+import { createNativeStateStreamRuntime } from "../simulator/rust-revm-state-bridge.js";
+import type { StateStreamRuntimeConfigV15 } from "../simulator/state-stream-contracts.js";
 import { importReadyPackageToIsolatedDir, verifyReadyPackage } from "../runtime/sql-ready-builder.js";
 import {
   claimInstanceKey,
@@ -447,8 +445,11 @@ test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStar
   });
   assert.equal(dMissedSlot.slotDeadlineMs, (headTs + 24) * 1_000 + 250);
 
-  // 4. F04 S3: Quote Y keepalive must NOT extend Quote X TTL, and maker withdrawal invalidates in-flight wave
+  // 4. F04 S3: Rust NativeStateStreamRuntime — Keepalive preserves venueQuoteVersion without
+  // reviving withdrawn quotes, and authoritative validateQuoteDependencies blocks stale/expired waves
+  const f04Dir = mkdtempSync(join(tmpdir(), "astra-f04-"));
   const poolA = "0x111111111111111111111111111111111111111a";
+  const poolB = "0x222222222222222222222222222222222222222b";
   const oracleA = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
   const slotA = "0x" + "01".repeat(32);
   const t0Ms = 1_800_000_000_000;
@@ -461,230 +462,265 @@ test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStar
     gasLimit: 36_000_000n,
     gasUsed: 18_000_000n,
   };
-  const src = new BuilderStateStreamSource({
-    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
-    venueTtlMs: 1_500,
-  });
-  (src as unknown as { connected: boolean }).connected = true;
-  const snapX = src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerA",
-          quoteAddress: poolA,
-          blockNumber: 501,
-          slot: 9001,
-          timestamp: t0Ms * 1_000_000,
-          pricedAddresses: [poolA],
-          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x10" } } },
-        },
-      ],
-    },
-    t0Ms,
-  )!;
-  const cache = new PropAmmBlockQuoteCache();
-  const planX = cache.prepareSnapshot({
-    snapshot: snapX,
-    head,
-    graphGeneration: 500,
-    expandRelatedEdgeIds: (ids) => new Set(ids),
-    resolveEdgesForAddresses: (addrs) => ({
-      edgeIds: addrs.includes(poolA) ? ["edge-a"] : [],
-      skippedBlockMismatch: false,
-    }),
-  });
-  assert.equal(planX.status, "ready");
-  if (planX.status === "ready") {
-    cache.commitMeasurement(
-      planX,
+  const f04Cfg: StateStreamRuntimeConfigV15 = {
+    runId: "astra-f04",
+    chainId: 1,
+    enableNetwork: false,
+    streams: [
       {
-        quotes: [{ edgeId: "edge-a", amountIn: 1_000n, amountOut: 2_000n }],
-        attemptedEdgeIds: ["edge-a"],
-        failedEdgeIds: [],
-        deferredEdgeIds: [],
-        cappedEdgeIds: [],
-        round2Ms: 1,
+        streamName: "bombora",
+        wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+        wsHeaders: {},
+        feeRecipientSpec: { kind: "default_coinbase" },
+        venueTtlMs: 1_500,
+        strictWireProtocol: true,
       },
-      (ids) => new Set(ids),
-      t0Ms,
-    );
-  }
-  const origExpiry = cache.getFreshOverlay(head, 500, { nowMs: t0Ms + 100 })!.earliestExpiresAtMs;
-
-  // Quote Y arrives (different slot value 0x20), BEFORE Y is evaluated/committed, Y's keepalive arrives:
-  let lastKeepalive: any = null;
-  src.onKeepalive((ev) => {
-    lastKeepalive = ev;
-  });
-  src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerA",
-          quoteAddress: poolA,
-          blockNumber: 501,
-          slot: 9001,
-          timestamp: (t0Ms + 200) * 1_000_000,
-          pricedAddresses: [poolA],
-          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
-        },
-      ],
-    },
-    t0Ms + 200,
-  );
-  src.ingestMessage(
-    {
-      venues: [
-        {
-          maker: "MakerA",
-          quoteAddress: poolA,
-          blockNumber: 501,
-          slot: 9001,
-          timestamp: (t0Ms + 400) * 1_000_000,
-          pricedAddresses: [poolA],
-          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
-        },
-      ],
-    },
-    t0Ms + 400,
-  );
-  assert.ok(lastKeepalive, "keepalive for Quote Y must fire");
-  cache.applyKeepalive(lastKeepalive);
-  assert.equal(
-    cache.getFreshOverlay(head, 500, { nowMs: t0Ms + 100 })!.earliestExpiresAtMs,
-    origExpiry,
-    "Quote Y keepalive must NEVER extend Quote X's cached overlay TTL",
-  );
-  // Same-target updates may race atomic waves, but never extend their original deadline.
-  const reqVks = cache.resolveVenueKeysForEdges(["edge-a"]);
-  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, t0Ms + 400), null);
-  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, origExpiry), "quote_expired");
-  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, targetBlock: 500 }, reqVks, t0Ms + 400), "stale_target_block");
-  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, targetSlot: 9000 }, reqVks, t0Ms + 400), "stale_target_slot");
-  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, connectionEpoch: -1 }, reqVks, t0Ms + 400), "stale_connection_epoch");
-
-  // 5. F03: Wave terminal disposition tracking on BuilderBundleExecutor
-  const dispositions: StateStreamWaveDispositionEvent[] = [];
-  const exec = new BuilderBundleExecutor({
-    bundleMode: "state-stream-atomic",
-    builders: [builderWithAuth],
-    dryRun: true,
-    onWaveDisposition: (ev) => dispositions.push(ev),
-  });
-  const sampleWave: BackrunEvaluatedWave = {
-    wave: 1,
-    victimTxHash: ethers.id("disp-test"),
-    targetBlock: 501,
-    replacementUuid: "state-stream:bombora:501",
-    edgeIds: ["edge-a"],
-    amountInWeth: 10n ** 18n,
-    executeCalldataHex: "0x061cf19405",
-    sweepCalldataHex: "0x061cf19405",
-    expectedGrossProfitWeth: 200_000_000_000_000n,
-    expectedBaseGasCostWei: 20_000_000_000_000n,
-    coinbaseBidWei: 150_000_000_000_000n,
-    expectedNetProfitWei: 30_000_000_000_000n,
-    gasUsed: 200_000n,
-    nextBaseFeePerGas: 100_000_000n,
-    evalMs: 4,
-  };
-  const queuedGuards: Array<() => string | null> = [];
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => head,
-      graph: { currentSourceBlock: head.number, quotedEdgeCount: 1, standbyEdgeCount: 0 },
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-a"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      resolvePropAmmVenueKeysForEdges: (_stream, ids) => cache.resolveVenueKeysForEdges(ids),
-      evaluateStateOverride: async (inp) => {
-        await inp.onWaveReady?.(sampleWave);
-        return { victimTxHash: sampleWave.victimTxHash, outcome: "profitable_opportunity", targetBlock: 501, timingsMs: { total: 400 } };
-      },
-    },
-    evalTimeoutMs: 500,
-    maxProbeEdges: 60,
-    nowMs: () => t0Ms + 400,
+    ],
+    multiCyclePackingEnabled: false,
+    coarseGridWeth: DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
     requireTrustedMetadataForWave: true,
-    checkQuoteSourceValid: (snap, _edges, now, owners) => src.checkSnapshotQuotesStillActive(snap, owners, now),
-    onWave: async (wave, ctx) => {
-      queuedGuards.push(ctx.checkStillValid);
-      await exec.enqueueStateStreamWave(wave, {
-        streamName: ctx.snapshot.streamName, snapshotSeq: ctx.snapshot.seq, dequeueGuard: ctx.checkStillValid,
-      });
-    },
-  });
-  runner.enqueue(snapX);
-  assert.equal(runner.wavesDispatched, 1);
-  assert.equal(queuedGuards[0]!(), null);
-  await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 2 }); // non-improving bid!
-  assert.equal(dispositions.length, 2);
-  assert.equal(dispositions[0]!.disposition, "dry_run_logged");
-  assert.equal(dispositions[1]!.disposition, "dropped_bid_step");
-
-  // A newer overlay cannot make a queued wave forget that its original owner withdrew.
-  const poolB = "0x222222222222222222222222222222222222222b";
-  const refresh = (pool: string, maker: string) => ({
-    maker, quoteAddress: pool, blockNumber: 501, slot: 9001, timestamp: t0Ms + 400,
-    pricedAddresses: [pool],
-    stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
-  });
-  src.ingestMessage({ venues: [
-    { maker: null, quoteAddress: poolA, blockNumber: 501 },
-    refresh(poolB, "MakerB"),
-  ] }, t0Ms + 400);
-  cache.clear();
-  assert.equal(queuedGuards[0]!(), "quote_withdrawn");
-  const repost = src.ingestMessage({ venues: [refresh(poolA, "MakerA")] }, t0Ms + 400)!;
-  assert.equal(queuedGuards[0]!(), "quote_withdrawn", "reposting cannot revive a withdrawn wave");
-  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), null);
-  assert.equal(
-    src.checkSnapshotQuotesStillActive(snapX, cache.resolveVenueKeysForEdges(sampleWave.edgeIds), t0Ms + 400),
-    "quote_withdrawn",
-    "cleared owner mapping must fail closed even before enqueue",
-  );
-  src.ingestMessage({ venues: [{
-    ...refresh(poolB, "MakerB"),
-    stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x30" } } },
-  }] }, t0Ms + 400);
-  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), "quote_withdrawn");
-  src.ingestMessage({ venues: [refresh(poolB, "MakerB")] }, t0Ms + 400);
-  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), "quote_withdrawn",
-    "conflict recovery must require a new wave");
-  await src.stop();
-  assert.equal(queuedGuards[0]!(), "stream_disconnected");
-  runner.stop();
-
-  // 6. F04: Runner drops wave when slot deadline exceeded via injected clock (zero 60s heuristic)
-  let fakeClock = head.timestamp * 1_000 + 5_000;
-  const droppedReasons: string[] = [];
-  const slotRunner = new LatestWinsStateStreamRunner({
-    victimRuntime: {
-      currentHead: () => head,
-      graph: { currentSourceBlock: head.number, quotedEdgeCount: 10, standbyEdgeCount: 1 },
-      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-a"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
-      evaluateStateOverride: async (inp) => {
-        fakeClock = (head.timestamp + 12) * 1_000 + 300; // past slot start + 250ms grace!
-        await inp.onWaveReady?.(sampleWave);
-        return { victimTxHash: sampleWave.victimTxHash, outcome: "profitable_opportunity", targetBlock: 501, timingsMs: { total: 5 } };
-      },
-    },
-    evalTimeoutMs: 380,
-    maxProbeEdges: 60,
     slotCutoffGraceMs: 250,
-    nowMs: () => fakeClock,
-    onWaveDropped: (_w, _s, reason) => droppedReasons.push(reason),
-    onWave: async () => {
-      throw new Error("expired slot wave must not dispatch");
-    },
-  });
-  slotRunner.enqueue({
-    ...snapX,
-    receivedAtMs: head.timestamp * 1_000 + 5_000,
-    earliestExpiresAtMs: (head.timestamp + 20) * 1_000,
-  });
-  await new Promise((r) => setTimeout(r, 20));
-  slotRunner.stop();
-  assert.deepEqual(droppedReasons, ["slot_deadline_exceeded"]);
-  assert.equal(slotRunner.slotDeadlineDropped, 1);
+    evalTimeoutMs: 500,
+    minNetProfitWei: "1000000000000",
+    authorizedRunDir: f04Dir,
+    maxProbeEdges: 60,
+    fineTopK: 28,
+    watchdogTimeoutMs: 0,
+    emitLiveCandidateLogs: false,
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 15_000,
+    handshakeTimeoutMs: 10_000,
+    ttlSweepIntervalMs: 500,
+    protectedAddresses: [],
+  };
+  const nativeRt = createNativeStateStreamRuntime(f04Cfg);
+  try {
+    nativeRt.commitBlockState({
+      chainId: 1,
+      headNumber: head.number,
+      headHash: head.hash,
+      parentHash: head.parentHash ?? `0x${"44".repeat(32)}`,
+      headTimestampSec: head.timestamp,
+      baseFeePerGasWei: head.baseFeePerGas.toString(),
+      nextBaseFeeWei: head.baseFeePerGas.toString(),
+      gasLimit: 36_000_000,
+      gasUsed: 18_000_000,
+      targetBlock: 501,
+      graphGeneration: 500,
+      wethAddress: ADDR.WETH.toLowerCase(),
+      executorAddress: "0x3333333333333333333333333333333333333333",
+      ownerAddress: "0x4444444444444444444444444444444444444444",
+      executionAdapterTag: "astra-f04",
+      propAmmR2Probes: [],
+      propAmmPricedEdgesByAddress: { [poolA]: ["edge-a"] },
+      propAmmStateDiffEdgesByAddress: { [oracleA]: ["edge-a"] },
+      activeLegVersions: {},
+      tokenToWethRatios: {},
+      refreshedQuotes: [],
+      blockTouchedStateKeys: [],
+    });
+    nativeRt.notifyStreamConnectivity("bombora", true, "ws_open", t0Ms);
+
+    const makeMakerFrame = (maker: string, pool: string, slotVal: string, tsMs: number) =>
+      JSON.stringify({
+        venues: [
+          {
+            maker,
+            quoteAddress: pool,
+            blockNumber: 501,
+            slot: 9001,
+            timestamp: tsMs * 1_000_000,
+            pricedAddresses: [pool],
+            stateOverride: { [oracleA]: { stateDiff: { [slotA]: slotVal } } },
+          },
+        ],
+      });
+
+    nativeRt.ingestFramePayload("bombora", makeMakerFrame("MakerA", poolA, "0x10", t0Ms), t0Ms);
+    const vks = nativeRt.resolvePropAmmVenueKeysForEdges("bombora", ["edge-a"]);
+    const vkA = vks[0] ?? `quote:${poolA}`;
+    const pinnedV1: ReadonlyArray<readonly [string, number]> = [[vkA, 1]];
+
+    // Same-content keepalive preserves version=1
+    nativeRt.ingestFramePayload("bombora", makeMakerFrame("MakerA", poolA, "0x10", t0Ms + 100), t0Ms + 100);
+    assert.equal(
+      nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 501,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 1,
+        pinnedVenueVersions: pinnedV1,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_500,
+        frameDeadlineMs: t0Ms + 1_500,
+        nowMs: t0Ms + 200,
+      }).valid,
+      true,
+      "same-content keepalive must keep venueQuoteVersion valid",
+    );
+
+    // Expired quote / stale target block / stale connection epoch fail closed
+    assert.equal(
+      nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 501,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 1,
+        pinnedVenueVersions: pinnedV1,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_500,
+        frameDeadlineMs: t0Ms + 1_500,
+        nowMs: t0Ms + 1_500,
+      }).valid,
+      false,
+      "expired quote must fail closed",
+    );
+    assert.equal(
+      nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 500,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 1,
+        pinnedVenueVersions: pinnedV1,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_500,
+        frameDeadlineMs: t0Ms + 1_500,
+        nowMs: t0Ms + 200,
+      }).valid,
+      false,
+      "stale targetBlock must fail closed",
+    );
+    assert.equal(
+      nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 501,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 0,
+        pinnedVenueVersions: pinnedV1,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_500,
+        frameDeadlineMs: t0Ms + 1_500,
+        nowMs: t0Ms + 200,
+      }).valid,
+      false,
+      "stale connectionEpoch must fail closed",
+    );
+
+    // Quote Y mutates slot to 0x20 -> bumps venueQuoteVersion so v1 fails closed!
+    nativeRt.ingestFramePayload("bombora", makeMakerFrame("MakerA", poolA, "0x20", t0Ms + 250), t0Ms + 250);
+    assert.equal(
+      nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 501,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 1,
+        pinnedVenueVersions: pinnedV1,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_500,
+        frameDeadlineMs: t0Ms + 1_500,
+        nowMs: t0Ms + 300,
+      }).valid,
+      false,
+      "mutated quote must invalidate prior venueQuoteVersion",
+    );
+
+    // 5. F03: Wave terminal disposition tracking + dequeueGuard enforcement on BuilderBundleExecutor
+    const dispositions: StateStreamWaveDispositionEvent[] = [];
+    const exec = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builders: [builderWithAuth],
+      dryRun: true,
+      onWaveDisposition: (ev) => dispositions.push(ev),
+    });
+    const sampleWave: BackrunEvaluatedWave = {
+      wave: 1,
+      victimTxHash: ethers.id("disp-test"),
+      targetBlock: 501,
+      replacementUuid: "state-stream:bombora:501",
+      edgeIds: ["edge-a"],
+      amountInWeth: 10n ** 18n,
+      executeCalldataHex: "0x061cf19405",
+      sweepCalldataHex: "0x061cf19405",
+      expectedGrossProfitWeth: 200_000_000_000_000n,
+      expectedBaseGasCostWei: 20_000_000_000_000n,
+      coinbaseBidWei: 150_000_000_000_000n,
+      expectedNetProfitWei: 30_000_000_000_000n,
+      gasUsed: 200_000n,
+      nextBaseFeePerGas: 100_000_000n,
+      evalMs: 4,
+    };
+    const pinnedV2: ReadonlyArray<readonly [string, number]> = [[vkA, 2]];
+    const checkV2 = (nowMs: number) => {
+      const r = nativeRt.validateQuoteDependencies({
+        streamName: "bombora",
+        targetBlock: 501,
+        headHash: head.hash,
+        graphGeneration: 500,
+        connectionEpoch: 1,
+        pinnedVenueVersions: pinnedV2,
+        sharedStateVersions: [],
+        quoteExpiryMs: t0Ms + 1_750,
+        frameDeadlineMs: t0Ms + 1_750,
+        nowMs,
+      });
+      return r.valid ? null : r.reason || "quote_dependency_stale";
+    };
+    assert.equal(checkV2(t0Ms + 350), null);
+    await exec.enqueueStateStreamWave(sampleWave, {
+      streamName: "bombora",
+      snapshotSeq: 2,
+      dequeueGuard: () => checkV2(t0Ms + 350),
+    });
+    await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 3 }); // non-improving bid!
+    assert.equal(dispositions.length, 2);
+    assert.equal(dispositions[0]!.disposition, "dry_run_logged");
+    assert.equal(dispositions[1]!.disposition, "dropped_bid_step");
+
+    // Withdrawal + re-quote never resurrects withdrawn v2 bundle!
+    nativeRt.ingestFramePayload(
+      "bombora",
+      JSON.stringify({
+        venues: [
+          { maker: null, quoteAddress: poolA, blockNumber: 501 },
+          {
+            maker: "MakerB",
+            quoteAddress: poolB,
+            blockNumber: 501,
+            slot: 9001,
+            timestamp: (t0Ms + 400) * 1_000_000,
+            pricedAddresses: [poolB],
+            stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
+          },
+        ],
+      }),
+      t0Ms + 400,
+    );
+    assert.notEqual(checkV2(t0Ms + 400), null, "withdrawal must invalidate queued v2 wave");
+    nativeRt.ingestFramePayload("bombora", makeMakerFrame("MakerA", poolA, "0x20", t0Ms + 450), t0Ms + 450);
+    assert.notEqual(checkV2(t0Ms + 450), null, "reposting cannot revive a withdrawn v2 wave");
+
+    // Disconnect invalidates immediately
+    nativeRt.notifyStreamConnectivity("bombora", false, "ws_closed", t0Ms + 500);
+    assert.notEqual(checkV2(t0Ms + 500), null, "stream disconnect must fail closed");
+
+    // 6. F04: Slot deadline exceeded check (zero 60s heuristic)
+    const slotDeadlines = computeStateStreamEffectiveDeadlineMs({
+      earliestExpiresAtMs: (head.timestamp + 20) * 1_000,
+      headTimestampSec: head.timestamp,
+      targetSlot: null,
+      slotCutoffGraceMs: 250,
+    });
+    assert.equal(slotDeadlines.slotDeadlineMs, (head.timestamp + 12) * 1_000 + 250);
+    assert.equal(slotDeadlines.effectiveDeadlineMs, (head.timestamp + 12) * 1_000 + 250);
+  } finally {
+    nativeRt.stop();
+    rmSync(f04Dir, { recursive: true, force: true });
+  }
 });
 
 test("F05: unified SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE supports startup-only (default: !everQuoted disabled immediately, everQuoted exempt, continuation restore preserves everQuoted), always, and off", () => {

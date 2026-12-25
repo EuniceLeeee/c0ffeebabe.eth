@@ -257,6 +257,7 @@ struct InPairEntry {
 }
 
 /// Summary statistics returned after building or reusing a `FrozenClosureTable`.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrozenClosureStats {
     pub(crate) base_revision: u64,
@@ -338,6 +339,7 @@ impl FrozenClosureTable {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn covers_all_hubs(&self, required_hubs: &[u32], tokens_len: usize) -> bool {
         if tokens_len > self.tokens_len {
             // Note: dormant standby allocations may extend token_names without bumping base_revision;
@@ -374,6 +376,7 @@ impl FrozenClosureTable {
         self.pair_edges.len()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stats(&self, build_ms: f64) -> FrozenClosureStats {
         FrozenClosureStats {
             base_revision: self.base_revision,
@@ -424,6 +427,7 @@ impl FrozenClosureTable {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn out_pairs_of(&self, u: u32) -> &[OutPairEntry] {
         let idx = u as usize;
         if idx >= self.tokens_len {
@@ -987,7 +991,7 @@ impl FrozenClosureTable {
                     } else {
                         sa / r_ab
                     };
-                    if sb.is_finite() && sb >= 1e-100 && sb <= 1e100 {
+                    if sb.is_finite() && (1e-100..=1e100).contains(&sb) {
                         token_scale[b] = sb;
                         queue.push_back(b);
                     }
@@ -1004,7 +1008,7 @@ impl FrozenClosureTable {
                         continue;
                     }
                     let sb = sa * r_ba;
-                    if sb.is_finite() && sb >= 1e-100 && sb <= 1e100 {
+                    if sb.is_finite() && (1e-100..=1e100).contains(&sb) {
                         token_scale[b] = sb;
                         queue.push_back(b);
                     }
@@ -1094,6 +1098,7 @@ impl FrozenClosureTable {
             // BOTH `out_pairs` and `in_pairs` concurrently (mega-hubs get their own parallel slices!).
             let pair_step = (total_pairs / 16).max(256);
 
+            #[allow(clippy::type_complexity)]
             let mut out_chunks: Vec<(usize, &mut [OutPairEntry], &mut [u32], &mut [f64])> =
                 Vec::with_capacity(24);
             {
@@ -1201,7 +1206,7 @@ impl FrozenClosureTable {
                         .for_each(|(t_start, p_slice, m_slice)| {
                             yield_if_hot_in_flight();
                             let base_off = in_offsets[t_start] as usize;
-                            for local_i in 0..m_slice.len() {
+                            for (local_i, max_slot) in m_slice.iter_mut().enumerate() {
                                 let v = t_start + local_i;
                                 let s = in_offsets[v] as usize;
                                 let e = in_offsets[v + 1] as usize;
@@ -1223,7 +1228,7 @@ impl FrozenClosureTable {
                                             .then_with(|| a.from.cmp(&b.from))
                                     });
                                 }
-                                m_slice[local_i] = slice[0].span.ub1_f64;
+                                *max_slot = slice[0].span.ub1_f64;
                             }
                         });
                 },
@@ -1255,8 +1260,7 @@ impl FrozenClosureTable {
                                     let v = dense_in_hubs[slot];
                                     let s = in_offsets[v] as usize;
                                     let e = in_offsets[v + 1] as usize;
-                                    for pos in s..e {
-                                        let ent = in_pairs[pos];
+                                    for (pos, ent) in in_pairs.iter().enumerate().take(e).skip(s) {
                                         let f = ent.from as usize;
                                         idx_row[f] = pos as u32;
                                         ub_row[f] = to_f32_upper(ent.span.ub1_f64);
@@ -1298,8 +1302,7 @@ impl FrozenClosureTable {
         // `shared_hot_pool()` using an 8-byte compact incoming edge array (zero FxHashMap on mainnet!).
         let mut hub_targets: Vec<(u32, u32)> = Vec::with_capacity(hubs.len());
         let mut other_targets: Vec<(u32, u32)> = Vec::new();
-        for t in 0..tokens_len {
-            let deg = in_counts[t];
+        for (t, &deg) in in_counts.iter().enumerate().take(tokens_len) {
             if deg > 0 {
                 let t_u32 = t as u32;
                 if hub_set.contains(&t_u32) {
@@ -1532,6 +1535,7 @@ impl FrozenClosureTable {
 
     /// Rank up to `max_pools` core counterparty pool indices deterministically from the lossless
     /// base-graph index, weighting hub-to-hub edges highest and hub-incident edges second.
+    #[allow(dead_code)]
     pub(crate) fn core_pool_indices(&self, max_pools: usize) -> Vec<u32> {
         if max_pools == 0 || self.pair_edges.is_empty() {
             return Vec::new();
@@ -1656,6 +1660,7 @@ fn edges_conflict(session: &JointSessionState, a_idx: u32, b_idx: u32) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn edge_conflicts_with_path(
     session: &JointSessionState,
     cand_idx: u32,
@@ -2283,8 +2288,16 @@ impl<'a> FrameUb2<'a> {
     }
 }
 
+// Successors only depend on this frame, the target, the current token and
+// remaining length. Prefix-dependent tests must stay on the consuming side.
+type DeepSuccessor = (u32, f64, f64);
+type DeepRow = std::sync::OnceLock<Box<[DeepSuccessor]>>;
+
 /// Optional exact higher-hop reverse bounds (`ub3`, `ub4`) built ONLY when `max_hops >= 5`.
 struct DeepTargetBounds {
+    // Share only the graph's dense rows between workers. Sparse rows use
+    // stack-depth scratch space. Neither path limits the number of edges.
+    successors: Vec<[DeepRow; 4]>,
     ub3: Vec<f64>,
     ub4: Option<Vec<f64>>,
 }
@@ -2354,7 +2367,10 @@ impl DeepTargetBounds {
             None
         };
 
-        Self { ub3, ub4 }
+        let successors = (0..table.dense_out_idx.len() / n.max(1))
+            .map(|_| std::array::from_fn(|_| DeepRow::new()))
+            .collect();
+        Self { ub3, ub4, successors }
     }
 }
 
@@ -2624,6 +2640,9 @@ impl<'a> ClosureQueryCtx<'a> {
     }
 }
 
+/// Candidate middle token entry `(m2, ub1_src_m2 * ub1_m2_dst, base_span_src_m2, base_span_m2_dst, ub1_m2_dst)`.
+type Mid2Cand = (u32, f64, Option<PairSpan>, Option<PairSpan>, f64);
+
 /// Per-worker lock-free collector & factored branch-and-bound searcher.
 struct LocalClosureCollector<'a> {
     ctx: &'a ClosureQueryCtx<'a>,
@@ -2634,11 +2653,10 @@ struct LocalClosureCollector<'a> {
     scratch_pool_key: Vec<u32>,
     scratch_rotated: Vec<usize>,
     /// Reusable per-worker scratch vector for candidate middle tokens (zero inner allocations).
-    /// `(m2, ub1_src_m2 * ub1_m2_dst, base_span_src_m2, base_span_m2_dst, ub1_m2_dst)`
-    scratch_m2: Vec<(u32, f64, Option<PairSpan>, Option<PairSpan>, f64)>,
+    scratch_m2: Vec<Mid2Cand>,
     scratch_seen: FxHashSet<u32>,
     expanded: u64,
-    next_deadline_check: u64,
+    deadline_ticks: u32,
     joins: u64,
     closed: u64,
     local_deadline_hit: bool,
@@ -2657,7 +2675,7 @@ impl<'a> LocalClosureCollector<'a> {
             scratch_m2: Vec::with_capacity(64),
             scratch_seen: FxHashSet::default(),
             expanded: 0,
-            next_deadline_check: 512,
+            deadline_ticks: 0,
             joins: 0,
             closed: 0,
             local_deadline_hit: false,
@@ -2673,8 +2691,10 @@ impl<'a> LocalClosureCollector<'a> {
             self.local_deadline_hit = true;
             return true;
         }
-        if self.expanded >= self.next_deadline_check {
-            self.next_deadline_check = self.expanded + 512;
+        // A deep subtree can reject all prefixes before a final join.
+        self.deadline_ticks += 1;
+        if self.deadline_ticks >= 512 {
+            self.deadline_ticks = 0;
             if deadline_expired(self.ctx.deadline_at_ms) {
                 self.ctx.deadline_hit_flag.store(true, AtomicOrdering::Relaxed);
                 self.local_deadline_hit = true;
@@ -3346,7 +3366,7 @@ impl<'a> LocalClosureCollector<'a> {
                         s1: Option<PairSpan>,
                         s2: Option<PairSpan>,
                         seen: &mut FxHashSet<u32>,
-                        out_vec: &mut Vec<(u32, f64, Option<PairSpan>, Option<PairSpan>, f64)>| {
+                        out_vec: &mut Vec<Mid2Cand>| {
             if r1 <= 0.0 || r2 <= 0.0 {
                 return;
             }
@@ -4133,7 +4153,7 @@ impl<'a> LocalClosureCollector<'a> {
     // -------------------------------------------------------------------------
     fn run_deep_hops_group(&mut self, g_idx: usize, total_hops: usize) {
         let ctx = self.ctx;
-        if ctx.max_hops < total_hops || total_hops < 5 || total_hops > 6 {
+        if ctx.max_hops < total_hops || !(5..=6).contains(&total_hops) {
             return;
         }
         let g = &ctx.pair_groups[g_idx];
@@ -4145,6 +4165,7 @@ impl<'a> LocalClosureCollector<'a> {
         let uv_funded =
             ctx.funding_empty || ctx.funding_set.contains(&u) || ctx.funding_set.contains(&v);
 
+        let mut scratch: [Vec<DeepSuccessor>; 4] = std::array::from_fn(|_| Vec::new());
         for &e0_pos in &g.edges {
             if self.check_deadline() {
                 return;
@@ -4163,6 +4184,7 @@ impl<'a> LocalClosureCollector<'a> {
             path_tokens[1] = v;
 
             self.dfs_deep_rec(
+                &mut scratch[..total_hops - 2],
                 v,
                 u,
                 e0.idx,
@@ -4184,6 +4206,7 @@ impl<'a> LocalClosureCollector<'a> {
     #[allow(clippy::too_many_arguments)]
     fn dfs_deep_rec(
         &mut self,
+        scratch: &mut [Vec<DeepSuccessor>],
         curr: u32,
         target_u: u32,
         root_ov_idx: u32,
@@ -4244,68 +4267,79 @@ impl<'a> LocalClosureCollector<'a> {
             }
         };
 
-        // Gather surviving next tokens sorted descending by `ub1(curr, nxt) * tail_ub(nxt)`.
-        let mut cands: Vec<(u32, f64, f64)> = Vec::new();
-        let mut seen: FxHashSet<u32> = FxHashSet::default();
-
-        let mut try_next = |nxt: u32| {
-            if rem == 2 && !already_funded && !ctx.funding_set.contains(&nxt) {
-                return;
-            }
-            if strict_no_repeat {
-                if path_tokens[..=depth].contains(&nxt) {
+        let Some((row, rest)) = scratch.split_last_mut() else {
+            return;
+        };
+        let populate = |out: &mut Vec<DeepSuccessor>, shared: bool| {
+            out.clear();
+            let mut add = |nxt: u32| {
+                let tail_ub = next_tail_ub(nxt);
+                if tail_ub <= 0.0 {
                     return;
                 }
-            } else if proto_no_self {
-                if nxt == curr || (rem == 2 && nxt == target_u) {
+                let r1 = ctx.frame_ub1(curr, nxt);
+                if r1 <= 0.0 {
                     return;
                 }
-                // Token can appear at most twice in protocol-repeat cycles.
-                let cnt = path_tokens[..=depth].iter().filter(|&&t| t == nxt).count();
-                if cnt >= 2 {
-                    return;
+                let upper = mul_ub_admissible(r1, tail_ub);
+                if shared || !should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
+                    out.push((nxt, upper, tail_ub));
+                }
+            };
+            for e in ctx.table.live_out_pairs_of(curr) {
+                add(e.to);
+            }
+            for &m in ctx.out_ov_dead_ends {
+                if ctx.table.pair_span(curr, m).is_some() {
+                    add(m);
                 }
             }
-            if !seen.insert(nxt) {
-                return;
+            if let Some(groups) = ctx.out_ov_groups_by_token.get(&curr) {
+                for &idx in groups {
+                    add(ctx.pair_groups[idx].to);
+                }
             }
-            let tail_ub = next_tail_ub(nxt);
-            if tail_ub <= 0.0 {
-                return;
+            // Duplicate base/overlay pairs have identical frame_ub1 and tail.
+            out.sort_unstable_by(|a, b| cmp_ub_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+            out.dedup_by_key(|e| e.0);
+        };
+        let slot = ctx.table.dense_out_slot_of(curr) as usize;
+        let cands: &[DeepSuccessor] = match deep_u.and_then(|d| d.successors.get(slot)) {
+            Some(rows) => rows[rem - 2].get_or_init(|| {
+                let mut out = Vec::new();
+                populate(&mut out, true);
+                out.into_boxed_slice()
+            }),
+            None => {
+                populate(row, false);
+                row
             }
-            let r1 = ctx.frame_ub1(curr, nxt);
-            if r1 <= 0.0 {
-                return;
-            }
-            let upper = mul_ub_admissible(r1, tail_ub);
-            if should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
-                return;
-            }
-            cands.push((nxt, upper, tail_ub));
         };
 
-        for out_e in ctx.table.live_out_pairs_of(curr) {
-            try_next(out_e.to);
-        }
-        for &m in ctx.out_ov_dead_ends {
-            if ctx.table.pair_span(curr, m).is_some() {
-                try_next(m);
-            }
-        }
-        if let Some(ov_outs) = ctx.out_ov_groups_by_token.get(&curr) {
-            for &g_idx in ov_outs {
-                try_next(ctx.pair_groups[g_idx].to);
-            }
-        }
-        cands.sort_unstable_by(|a, b| cmp_ub_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
-
-        for (nxt, upper, tail_ub) in cands {
+        for &(nxt, upper, tail_ub) in cands {
             if self.check_deadline() {
                 return;
             }
             let cur_floor = self.break_floor_for_hops(total_hops);
             if should_prune(mul_ub_admissible(prefix_f, upper), cur_floor) {
                 break;
+            }
+            if rem == 2 && !already_funded && !ctx.funding_set.contains(&nxt) {
+                continue;
+            }
+            if strict_no_repeat {
+                if path_tokens[..=depth].contains(&nxt) {
+                    continue;
+                }
+            } else if proto_no_self {
+                if nxt == curr || (rem == 2 && nxt == target_u) {
+                    continue;
+                }
+                // Token can appear at most twice in protocol-repeat cycles.
+                let cnt = path_tokens[..=depth].iter().filter(|&&t| t == nxt).count();
+                if cnt >= 2 {
+                    continue;
+                }
             }
             let next_rep = has_token_repeat || path_tokens[..=depth].contains(&nxt);
             let next_funded = already_funded || ctx.funding_set.contains(&nxt);
@@ -4344,6 +4378,7 @@ impl<'a> LocalClosureCollector<'a> {
                         path_edges[depth] = ov.idx;
                         path_pools[depth] = ov.pool;
                         self.dfs_deep_rec(
+                            rest,
                             nxt,
                             target_u,
                             root_ov_idx,
@@ -4394,6 +4429,7 @@ impl<'a> LocalClosureCollector<'a> {
                         path_edges[depth] = be.edge_idx;
                         path_pools[depth] = be.pool;
                         self.dfs_deep_rec(
+                            rest,
                             nxt,
                             target_u,
                             root_ov_idx,
@@ -4452,6 +4488,7 @@ where
     Ok(stats)
 }
 
+#[allow(clippy::type_complexity)]
 fn enumerate_with_frozen_closure_slices_compute(
     session: &JointSessionState,
     table: &FrozenClosureTable,
@@ -6340,9 +6377,13 @@ pub fn select_r3a_seats(
     }
 
     // Mark every non-selected, non-pre-filtered input candidate with `SeatCap` (`L3033-L3038`).
-    for cand_idx in 0..candidates.len() {
-        if !selected_orig_set.contains(&(cand_idx as i32)) && filter_reasons[cand_idx].is_none() {
-            filter_reasons[cand_idx] = Some(R3aFilterReason::SeatCap);
+    for (cand_idx, reason_slot) in filter_reasons
+        .iter_mut()
+        .enumerate()
+        .take(candidates.len())
+    {
+        if !selected_orig_set.contains(&(cand_idx as i32)) && reason_slot.is_none() {
+            *reason_slot = Some(R3aFilterReason::SeatCap);
         }
     }
 
@@ -6438,12 +6479,12 @@ fn select_short_protected_positions(
                 picked_count += 1;
             }
         }
-        for pos in 0..distinct.len() {
+        for sel in picked.iter_mut().take(distinct.len()) {
             if picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] {
-                picked[pos] = true;
+            if !*sel {
+                *sel = true;
                 picked_count += 1;
             }
         }
@@ -6576,12 +6617,12 @@ fn select_short_protected_positions(
             }
         }
 
-        for pos in 0..distinct.len() {
+        for sel in picked.iter_mut().take(distinct.len()) {
             if picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] {
-                picked[pos] = true;
+            if !*sel {
+                *sel = true;
                 picked_count += 1;
             }
         }
@@ -6592,7 +6633,7 @@ fn select_short_protected_positions(
     let base_short_quota = if max_cycles == 3 {
         2
     } else {
-        (max_cycles / 2).min(4).max(1)
+        (max_cycles / 2).clamp(1, 4)
     };
     let short_quota = short_cycles.len().min(base_short_quota);
     let short_target_total = max_cycles.min(picked_count.max(short_quota));
@@ -6650,12 +6691,12 @@ fn select_short_protected_positions(
             picked_count += 1;
         }
     }
-    for pos in 0..distinct.len() {
+    for sel in picked.iter_mut().take(distinct.len()) {
         if picked_count >= max_cycles {
             break;
         }
-        if !picked[pos] {
-            picked[pos] = true;
+        if !*sel {
+            *sel = true;
             picked_count += 1;
         }
     }
@@ -6663,6 +6704,7 @@ fn select_short_protected_positions(
 }
 
 /// Measure wall-clock elapsed time when building a `FrozenClosureTable`.
+#[allow(dead_code)]
 pub(crate) fn build_frozen_closure_timed(
     session: &JointSessionState,
     hub_tokens: &[u32],
@@ -6967,6 +7009,53 @@ mod tests {
         );
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].0, vec![2, 0, 3, 1]);
+    }
+
+    #[test]
+    fn deep_suffix_rows_keep_prefix_constraints_and_frame_isolation() {
+        // Two prefixes reach the same dense hub H=3 with four hops left.
+        // Each prefix forbids a different choice of return token. The first
+        // overlay is weaker so caching its pruning decisions loses branches.
+        let names: Vec<_> = (0..26).map(|i| format!("T{i}")).collect();
+        let tokens: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut edges = Vec::new();
+        let mut add = |from, to| {
+            let idx = edges.len() as u32;
+            edges.push((from, to, idx, 100, 100, Some((100, 100))));
+            idx as usize
+        };
+        let ra = add(0, 1);
+        let rb = add(0, 2);
+        let ah = add(1, 3);
+        let bh = add(2, 3);
+        let az = add(1, 4);
+        let bz = add(2, 4);
+        let end = add(4, 0);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for m in 5..26 {
+            let hm = add(3, m);
+            let ma = add(m, 1);
+            let mb = add(m, 2);
+            a.push(vec![ra, ah, hm, mb, bz, end]);
+            b.push(vec![rb, bh, hm, ma, az, end]);
+        }
+        let session = init_session(&edges, &tokens, edges.len() as u32, None);
+        session.build_frozen_closure_with_hops(&[0, 3], true, 6).unwrap();
+        for (rate_a, rate_b) in [(99, 102), (101, 102), (102, 99)] {
+            let paths = run_closure_overlay(&session, &[
+                (ra as u32, true, rate_a, 100, 1),
+                (rb as u32, true, rate_b, 100, 1),
+            ], &[0], false, 1.0, 6.0, false, 1);
+            let mut got: Vec<_> = paths.into_iter().map(|p| p.0)
+                .filter(|path| path.len() == 6).collect();
+            let mut expected = Vec::new();
+            if rate_a > 100 { expected.extend(a.clone()); }
+            if rate_b > 100 { expected.extend(b.clone()); }
+            got.sort();
+            expected.sort();
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]

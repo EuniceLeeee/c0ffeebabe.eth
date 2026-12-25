@@ -1,12 +1,249 @@
 import { DEFAULT_BUILDER_ENDPOINTS, getDefaultBuilderEndpoints, parseBuilderRegion } from "../../submitter.js";
 import type { PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import { BuilderBundleExecutor, type BuilderBundleExecutorOptions } from "../execution/builder-bundle-channel.js";
 import { DsloSource } from "../orderflow/kyberswap-dslo-source.js";
 import type { BackrunVictimRuntime } from "./backrun-victim-runtime.js";
 import {
-  DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS, DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
-  LatestWinsStateStreamRunner, type PublicQuoteSnapshot,
+  computeStateStreamEffectiveDeadlineMs,
+  DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
+  DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+  type PublicQuoteSnapshot,
 } from "./builder-state-stream-trigger.js";
+
+/**
+ * Minimal single-slot latest-wins scheduler exclusively for public KyberSwap DSLO
+ * quotes (`runtime.evaluateStateOverride`), completely decoupled from the Rust
+ * PropAMM state-stream engine.
+ */
+class PublicQuoteLatestWinsScheduler {
+  private pending: PublicQuoteSnapshot | null = null;
+  private deferred: PublicQuoteSnapshot | null = null;
+  private inFlight = false;
+  private activeController: AbortController | null = null;
+  private activeSnapshot: PublicQuoteSnapshot | null = null;
+  private activeWaveProduced = false;
+  private stopped = false;
+  private snapshotsReceived = 0;
+  private coalescedReplaced = 0;
+  private evaluatedCount = 0;
+  private wavesDispatched = 0;
+
+  constructor(
+    private readonly opts: {
+      readonly victimRuntime: BackrunVictimRuntime;
+      readonly evalTimeoutMs: number;
+      readonly slotCutoffGraceMs: number;
+      readonly onWave: (
+        wave: BackrunEvaluatedWave,
+        ctx: { readonly snapshot: PublicQuoteSnapshot; readonly checkStillValid: () => string | null },
+      ) => Promise<void>;
+      readonly onLog?: (msg: string) => void;
+    },
+  ) {}
+
+  enqueue(snapshot: PublicQuoteSnapshot): void {
+    if (this.stopped) return;
+    this.snapshotsReceived++;
+    if (this.inFlight) {
+      if (this.pending !== null) this.coalescedReplaced++;
+      this.pending = snapshot;
+      if (
+        this.activeController &&
+        !this.activeWaveProduced &&
+        this.activeSnapshot &&
+        snapshot.targetBlock !== null &&
+        this.activeSnapshot.targetBlock !== null &&
+        snapshot.targetBlock > this.activeSnapshot.targetBlock
+      ) {
+        this.activeController.abort(new Error("superseded_by_newer_public_quote_block"));
+      }
+      return;
+    }
+    this.startDrain(snapshot);
+  }
+
+  notifyCanonicalHeadReady(): void {
+    if (this.stopped || !this.deferred) return;
+    const head = this.opts.victimRuntime.currentHead();
+    if (!head || this.opts.victimRuntime.graph.currentSourceBlock !== head.number) return;
+    const snap = this.deferred;
+    if (snap.targetBlock !== null && snap.targetBlock <= head.number) {
+      this.deferred = null;
+      return;
+    }
+    if (snap.targetBlock !== null && snap.targetBlock > head.number + 1) {
+      return;
+    }
+    this.deferred = null;
+    const now = Date.now();
+    const deadlines = computeStateStreamEffectiveDeadlineMs({
+      earliestExpiresAtMs: snap.earliestExpiresAtMs,
+      headTimestampSec: head.timestamp,
+      slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
+    });
+    if (now >= deadlines.effectiveDeadlineMs) return;
+    if (this.inFlight) {
+      if (this.pending !== null) this.coalescedReplaced++;
+      this.pending = snap;
+      return;
+    }
+    this.startDrain(snap);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.pending = null;
+    this.deferred = null;
+    this.activeController?.abort(new Error("public_quote_scheduler_stopped"));
+  }
+
+  metrics(): Record<string, unknown> {
+    return {
+      inFlight: this.inFlight,
+      hasPending: this.pending !== null,
+      hasDeferred: this.deferred !== null,
+      snapshotsReceived: this.snapshotsReceived,
+      coalescedReplaced: this.coalescedReplaced,
+      evaluatedCount: this.evaluatedCount,
+      wavesDispatched: this.wavesDispatched,
+    };
+  }
+
+  private startDrain(initial: PublicQuoteSnapshot): void {
+    if (this.inFlight || this.stopped) return;
+    this.inFlight = true;
+    queueMicrotask(() => {
+      void this.drainLoop(initial);
+    });
+  }
+
+  private async drainLoop(initial: PublicQuoteSnapshot): Promise<void> {
+    let snapshot: PublicQuoteSnapshot | null = initial;
+    try {
+      while (!this.stopped && snapshot) {
+        const head = this.opts.victimRuntime.currentHead();
+        if (!head) {
+          this.deferred = snapshot;
+          snapshot = this.pending;
+          this.pending = null;
+          continue;
+        }
+        const expectedTarget = head.number + 1;
+        if (snapshot.targetBlock === null || snapshot.targetBlock < expectedTarget) {
+          snapshot = this.pending;
+          this.pending = null;
+          continue;
+        }
+        if (
+          this.opts.victimRuntime.graph.currentSourceBlock !== head.number ||
+          snapshot.targetBlock > expectedTarget
+        ) {
+          this.deferred = snapshot;
+          snapshot = this.pending;
+          this.pending = null;
+          continue;
+        }
+        const drainStartMs = Date.now();
+        const deadlines = computeStateStreamEffectiveDeadlineMs({
+          earliestExpiresAtMs: snapshot.earliestExpiresAtMs,
+          headTimestampSec: head.timestamp,
+          slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
+        });
+        const anchorMs =
+          Number.isFinite(snapshot.receivedAtMs) && snapshot.receivedAtMs <= drainStartMs
+            ? snapshot.receivedAtMs
+            : drainStartMs;
+        const effectiveHardDeadlineMs = Math.min(
+          deadlines.effectiveDeadlineMs,
+          anchorMs + this.opts.evalTimeoutMs,
+        );
+        if (drainStartMs >= effectiveHardDeadlineMs) {
+          snapshot = this.pending;
+          this.pending = null;
+          continue;
+        }
+
+        const evalBudgetMs = Math.max(1, Math.floor(effectiveHardDeadlineMs - drainStartMs));
+        const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
+        const controller = new AbortController();
+        this.activeController = controller;
+        this.activeSnapshot = snapshot;
+        this.activeWaveProduced = false;
+        const outerTimeoutMs = Math.min(
+          Number.isFinite(deadlines.effectiveDeadlineMs)
+            ? Math.max(1, deadlines.effectiveDeadlineMs - drainStartMs)
+            : Number.POSITIVE_INFINITY,
+          evalBudgetMs + 15,
+        );
+        const timer = setTimeout(() => {
+          controller.abort(new Error("public_quote_eval_timeout"));
+        }, outerTimeoutMs);
+        timer.unref?.();
+
+        const currentSnap = snapshot;
+        const checkStillValid = (wave: BackrunEvaluatedWave): string | null => {
+          if (this.stopped) return "scheduler_stopped";
+          if (controller.signal.aborted) return "frame_aborted";
+          const curNow = Date.now();
+          if (curNow >= deadlines.slotDeadlineMs) return "slot_deadline_exceeded";
+          if (curNow >= deadlines.quoteDeadlineMs) return "quote_expired";
+          if (curNow >= effectiveHardDeadlineMs) return "frame_deadline_exceeded";
+          const curHead = this.opts.victimRuntime.currentHead();
+          if (
+            !curHead ||
+            curHead.number !== head.number ||
+            curHead.hash.toLowerCase() !== head.hash.toLowerCase()
+          ) {
+            return "stale_canonical_head";
+          }
+          const curGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? curHead.number;
+          if (curGen !== (wave.sourceGeneration ?? expectedGraphGen)) {
+            return "stale_graph_generation";
+          }
+          return null;
+        };
+
+        try {
+          this.evaluatedCount++;
+          await this.opts.victimRuntime.evaluateStateOverride({
+            head,
+            streamName: "public-atomic",
+            snapshotSeq: currentSnap.seq,
+            stateDiff: {},
+            pricedEdgeIds: [],
+            publicQuotes: currentSnap.publicQuotes,
+            evalBudgetMs,
+            signal: controller.signal,
+            onWaveReady: async (wave) => {
+              if (this.stopped) return;
+              const guard = () => checkStillValid(wave);
+              if (guard() !== null) return;
+              this.activeWaveProduced = true;
+              this.wavesDispatched++;
+              await this.opts.onWave(wave, { snapshot: currentSnap, checkStillValid: guard });
+            },
+          });
+        } catch (err) {
+          this.opts.onLog?.(
+            `public-quote eval error seq=${currentSnap.seq}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } finally {
+          clearTimeout(timer);
+          if (this.activeController === controller) {
+            this.activeController = null;
+            this.activeSnapshot = null;
+          }
+        }
+
+        snapshot = this.pending;
+        this.pending = null;
+      }
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
 
 /** Public orderflow shares the canonical head, victim overlay and signing reader.
  * Its zero-prefix waves have an independent replacement domain and no regional state. */
@@ -19,15 +256,15 @@ export function startPublicQuoteStream(
   const regionalDefaults = getDefaultBuilderEndpoints(parseBuilderRegion(env.SEARCHER_BUILDER_REGION));
   const builders = (options.builders ?? regionalDefaults).filter(b =>
     regionalDefaults.some(d => b.name === d.name && b.url === d.url) ||
-    DEFAULT_BUILDER_ENDPOINTS.some(d => b.name === d.name && b.url === d.url));
+    DEFAULT_BUILDER_ENDPOINTS.some(d => d.name === d.name && d.url === d.url));
   if (!builders.length) return;
   const executor = new BuilderBundleExecutor({
     ...options, builders, bundleMode: "public-atomic", allowOurTxRevert: false, targetBlockSpan: 1,
     ...(options.shadowLogPath ? { shadowLogPath: options.shadowLogPath + ".atomic" } : {}),
   });
   const { graph } = runtime;
-  const runner = new LatestWinsStateStreamRunner<PublicQuoteSnapshot>({
-    victimRuntime: runtime, evalTimeoutMs: DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS, maxProbeEdges: 0,
+  const runner = new PublicQuoteLatestWinsScheduler({
+    victimRuntime: runtime, evalTimeoutMs: DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
     slotCutoffGraceMs: DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
     onWave: async (wave, ctx) => {
       await executor.enqueueStateStreamWave(wave, {

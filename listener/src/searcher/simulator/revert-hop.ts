@@ -1,5 +1,7 @@
-import { Interface } from "ethers";
-import { runtimeProgramMatchesCall } from "./runtime-program-match.js";
+import {
+  decodeSolidityRevertHex,
+  revertedRuntimeHopNative,
+} from "./rust-revm-state-bridge.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 
@@ -24,10 +26,17 @@ export interface RevertTraceEvidence {
   };
 }
 
-const ERROR = new Interface(["error Error(string)"]);
+/**
+ * Pure-Rust Solidity `Error(string)` (`0x08c379a0`) revert decoder (`G10-2`, zero `ethers` `Interface`).
+ */
+export function decodeStandardErrorString(rawOutput: string | undefined): string | null {
+  if (typeof rawOutput !== "string" || rawOutput.trim().length === 0) return null;
+  const decoded = decodeSolidityRevertHex(rawOutput);
+  return decoded && decoded.kind === "error" ? decoded.message : null;
+}
 
-/** Attribute a failed runtime-amount hop only when the same failed call frame
- * uniquely matches one Family-emitted leg and its execution target. */
+/** Attribute a failed runtime-amount hop via pure Rust `deadline_grid_abi::reverted_runtime_hop`
+ * (`G10-2`, zero `ethers` `Interface` dependency). */
 export function revertedRuntimeHop(
   plan: ResolvedPlan,
   edges: readonly TokenEdge[],
@@ -36,37 +45,7 @@ export function revertedRuntimeHop(
 ): number | null {
   try {
     if (!trace.error) return null;
-    let flow: ResolvedPlan["root"] | undefined;
-    let flows = 0;
-    const visit = (node: ResolvedPlan["root"]): void => {
-      if (node.adapterId === "runtime-amount-flow") {
-        flow = node;
-        flows++;
-      }
-      node.children.forEach(visit);
-    };
-    visit(plan.root);
-    if (flows !== 1 || !flow || typeof flow.params.legs !== "string" || flow.amount !== plan.flashAmount) return null;
-    const legs = JSON.parse(flow.params.legs) as { tokenIn: string; tokenOut: string; program: string }[];
-    if (!Array.isArray(legs) || legs.length === 0 || legs.length !== edges.length ||
-        legs.some((leg, i) => leg.tokenIn.toLowerCase() !== edges[i]!.tokenIn.toLowerCase() ||
-          leg.tokenOut.toLowerCase() !== edges[i]!.tokenOut.toLowerCase())) return null;
-
-    let frame: RevertCallFrame | undefined = trace;
-    let executionFrame: RevertCallFrame | undefined;
-    while (frame?.error) {
-      if (frame.to?.toLowerCase() === executor.toLowerCase()) executionFrame = frame;
-      frame = frame.calls?.at(-1);
-    }
-    if (!executionFrame) return null;
-    const revert = ERROR.parseError(executionFrame.output ?? "0x");
-    if (revert?.args[0] !== "runtime external call") return null;
-    const failed = executionFrame.calls?.at(-1);
-    if (failed?.error !== "execution reverted" || failed.from?.toLowerCase() !== executor.toLowerCase()) return null;
-    const matches = legs.flatMap((leg, i) =>
-      failed.to?.toLowerCase() === edges[i]!.target.toLowerCase() &&
-        runtimeProgramMatchesCall(leg.program, failed) ? [i] : []);
-    return matches.length === 1 ? matches[0]! : null;
+    return revertedRuntimeHopNative({ plan, edges, trace, executor });
   } catch {
     return null;
   }

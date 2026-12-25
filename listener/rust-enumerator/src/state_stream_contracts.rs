@@ -28,6 +28,14 @@ use serde::{Deserialize, Serialize};
 use crate::exec_facts::{FeeRecipientSpec, ProbeProtocol};
 use crate::state_stream_journal::core::RecordedEvaluationFacts;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn de_u64_default_on_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
+}
+
 /// Maximum per-frame inter-arrival gap honored by `RebasedWall1xClock` (12 seconds = 1 slot).
 pub const REBASED_WALL_1X_MAX_GAP_MS: u64 = 12_000;
 
@@ -257,6 +265,8 @@ pub struct WarmProfitableCandidatePayload {
     pub amount_in_weth: String,
     pub amount_in_raw: String,
     pub gross_profit_weth: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_profit_raw: Option<String>,
     pub est_net_wei: String,
     pub gas_used: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +372,11 @@ pub struct ColdCompileEvent {
     pub graph_generation: u64,
     pub callback_emitted_at_ms: u64,
     pub routes: Vec<RfqOrColdRouteHandoff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_probe_edge_ids: Vec<String>,
+    /// Static edges lacking pre-registered single-leg self-heal probes (`P0-03C`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_static_self_heal_edge_ids: Vec<String>,
 }
 
 /// 1-way bundle revocation event emitted on withdrawal, TTL expiry, disconnect, or block advance (`P0-B8`).
@@ -479,6 +494,9 @@ pub struct InvalidateExecutionContextRequest {
     pub new_head_hash: String,
     pub new_head_timestamp_sec: u64,
     pub now_ms: u64,
+    /// Monotonic execution epoch incremented on every observed head/reorg (`P0-01`).
+    #[serde(default)]
+    pub execution_epoch: u64,
 }
 
 /// Step 1 result: old `H-1` execution context is immediately invalidated and its accumulated
@@ -523,6 +541,10 @@ pub struct PropAmmR2ProbeSpec {
     pub diagnostic_flow_hashes: Vec<String>,
     #[serde(default)]
     pub is_standby: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_resources: Vec<String>,
 }
 
 /// Mandatory registration audit for `prop_amm_r2_probes` in `commitBlockState` (`ARCH-05`).
@@ -561,6 +583,29 @@ pub struct RefreshedBaseQuoteEntry {
     pub state_resource_keys: Vec<String>,
 }
 
+/// Internal REVM account override wire entry (`P0-05`), supporting explicit separation of
+/// R2-only probe overrides (e.g. BatchProbe owner code, hop-diagnostic slots) from R3a overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotInternalAccountOverrideWire {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_bundle_id: Option<String>,
+    #[serde(default)]
+    pub state_clear: bool,
+    #[serde(default)]
+    pub state_diff: Vec<(String, String)>,
+    /// Marks this override as strictly R2/probe-only so it is NEVER injected into R3a (`P0-05`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_r2_probe_only: bool,
+}
+
 /// Step 4 of `P0-01`: single atomic commit publishing the complete block `H` execution context
 /// and unlocking `H+1` frame evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +622,12 @@ pub struct CommitBlockStateRequest {
     pub gas_used: u64,
     pub target_block: u64,
     pub graph_generation: u64,
+    /// Monotonic execution epoch captured when block `H` pricing started (`P0-01`).
+    #[serde(default)]
+    pub execution_epoch: u64,
+    /// True when refreshing compiler authority on the SAME committed head hash (`P0-03B`).
+    #[serde(default)]
+    pub is_authority_refresh: bool,
     pub weth_address: String,
     pub executor_address: String,
     pub owner_address: String,
@@ -601,6 +652,9 @@ pub struct CommitBlockStateRequest {
     pub r2_harness_addresses: Vec<String>,
     #[serde(default)]
     pub base_probe_required_code_bundle_ids: Vec<String>,
+    /// Dedicated R2-only probe overrides (BatchProbe owner code, diagnostic slots) never leaked into R3a (`P0-05`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r2_only_probe_overrides: Vec<HotInternalAccountOverrideWire>,
     /// Pre-commit TS probe compilation failures so Rust audits `target = succeeded + failed` honestly.
     #[serde(default)]
     pub pre_commit_failed_probes: Vec<(String, String)>,
@@ -625,6 +679,52 @@ pub struct SwapJointSessionRequest {
     pub head_hash: String,
     pub graph_generation: u64,
     pub reason: String,
+}
+
+// ============================================================================
+// 5b. Active Submission State (`P0-10`)
+// ============================================================================
+
+/// Active submitted bundle snapshot synced from TS into Rust revocation & Seat #1 tracking (`P0-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordSubmittedSnapshotRequest {
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub seq: u64,
+    pub target_block: u64,
+    pub parent_block: u64,
+    pub parent_block_hash: String,
+    pub logical_replacement_uuid: String,
+    #[serde(default)]
+    pub cancel_gen: u32,
+    /// Monotonic builder replacement revision (`P0-10`).
+    #[serde(default, deserialize_with = "de_u64_default_on_null")]
+    pub revision: u64,
+    pub quote_expiry_ms: u64,
+    #[serde(default)]
+    pub pinned_venue_keys: Vec<String>,
+    #[serde(default)]
+    pub pinned_venue_versions: Vec<(String, u64)>,
+    #[serde(default)]
+    pub shared_state_versions: Vec<(String, u64)>,
+    #[serde(default)]
+    pub edge_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave: Option<u32>,
+}
+
+/// Restores or clears Rust's active submitted bundle when a replacement fails asynchronously (`P0-10`).
+/// `active = None` clears active submitted; `active = Some(prev)` restores the prior incumbent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreActiveSubmittedRequest {
+    pub stream_name: String,
+    pub target_block: u64,
+    #[serde(default)]
+    pub active: Option<RecordSubmittedSnapshotRequest>,
 }
 
 // ============================================================================
@@ -747,5 +847,43 @@ mod tests {
             let decoded: Option<QuoteDependencyCheckResult> = serde_json::from_str(&j).ok();
             assert_eq!(decoded, Some(bad));
         }
+    }
+
+    #[test]
+    fn r1a_contract_extensions_roundtrip_and_backwards_compat() {
+        // P0-01 / P0-03B / P0-05: InvalidateExecutionContextRequest + HotInternalAccountOverrideWire
+        let inv: InvalidateExecutionContextRequest = serde_json::from_str(
+            r#"{"newHeadNumber":100,"newHeadHash":"0xaa","newHeadTimestampSec":1700000000,"nowMs":1700000000000,"executionEpoch":9}"#,
+        )
+        .expect("decode invalidate");
+        assert_eq!(inv.execution_epoch, 9);
+        let ov: HotInternalAccountOverrideWire = serde_json::from_str(
+            r#"{"address":"0x1111111111111111111111111111111111111111","isR2ProbeOnly":true}"#,
+        )
+        .expect("decode r2-only override");
+        assert!(ov.is_r2_probe_only);
+
+        // P0-03C: ColdCompileEvent.missingStaticSelfHealEdgeIds
+        let cold: ColdCompileEvent = serde_json::from_str(
+            r#"{"streamName":"bombora","connectionEpoch":1,"snapshotSeq":2,"targetBlock":101,"headHash":"0xaa","graphGeneration":1,"callbackEmittedAtMs":1000,"routes":[],"missingStaticSelfHealEdgeIds":["e-static"]}"#,
+        )
+        .expect("decode cold compile");
+        assert_eq!(cold.missing_static_self_heal_edge_ids, vec!["e-static".to_string()]);
+
+        // P0-10: RecordSubmittedSnapshotRequest (null revision -> 0) + RestoreActiveSubmittedRequest
+        let sub_null_rev: RecordSubmittedSnapshotRequest = serde_json::from_str(
+            r#"{"streamName":"bombora","connectionEpoch":1,"seq":5,"targetBlock":101,"parentBlock":100,"parentBlockHash":"0xaa","logicalReplacementUuid":"state-stream:bombora:101","cancelGen":1,"revision":null,"quoteExpiryMs":2000}"#,
+        )
+        .expect("decode null revision");
+        assert_eq!(sub_null_rev.revision, 0);
+        let restore_clear = RestoreActiveSubmittedRequest {
+            stream_name: "bombora".to_string(),
+            target_block: 101,
+            active: None,
+        };
+        let restore_rt: RestoreActiveSubmittedRequest =
+            serde_json::from_str(&serde_json::to_string(&restore_clear).expect("encode"))
+                .expect("decode");
+        assert_eq!(restore_rt, restore_clear);
     }
 }

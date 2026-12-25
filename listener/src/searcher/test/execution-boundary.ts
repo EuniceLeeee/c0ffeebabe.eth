@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 
 export const GUARDED_ACCEPTANCE_HOSTS = new Set([
@@ -424,7 +424,6 @@ export function executionBoundaryViolations(file: string, text: string): string[
       "replayHistoricalStateStream",
     ],
     "backrun/state-stream-historical-replay.ts": [
-      "LatestWinsStateStreamRunner",
       "BuilderBundleExecutor",
     ],
     "live-dryrun-replay-cli.ts": [
@@ -1401,14 +1400,591 @@ function detectHandRolledCallTreeFoldingViolations(relFromRepo: string, text: st
   return violations;
 }
 
+const RUNTIME_HOP_FAILED_OWNER = "listener/rust-enumerator/src/r2_receipt_decode.rs";
+const RUNTIME_HOP_FAILED_RECEIPT_CONSUMERS = new Set<string>([
+  "listener/src/searcher/simulator/startup-prefix-program.ts",
+  "listener/src/searcher/simulator/node-program-quote.ts",
+  "listener/src/searcher/simulator/direct-revert-hop.ts",
+  "listener/src/searcher/simulator/revert-hop.ts",
+]);
+
+function detectHandRolledRuntimeHopFailedDecoderViolations(relFromRepo: string, text: string): string[] {
+  const isConsumer = RUNTIME_HOP_FAILED_RECEIPT_CONSUMERS.has(relFromRepo);
+  if (
+    !isConsumer &&
+    !text.includes("parseError") &&
+    !text.includes("0x219f5d17") &&
+    !text.includes("FAILURE_SELECTOR")
+  ) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  let hasRuntimeHopFailedRef = false;
+  let hasParseErrorCall = false;
+  let hasFailureSelectorRef = false;
+  let hasSubarrayCall = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node)) {
+      if (node.text === "RuntimeHopFailed") hasRuntimeHopFailedRef = true;
+      if (node.text === "FAILURE_SELECTOR") hasFailureSelectorRef = true;
+    } else if (ts.isStringLiteralLike(node)) {
+      if (node.text.includes("RuntimeHopFailed")) hasRuntimeHopFailedRef = true;
+      if (node.text.toLowerCase().includes("0x219f5d17")) hasFailureSelectorRef = true;
+    } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const m = node.expression.name.text;
+      if (m === "parseError") hasParseErrorCall = true;
+      if (m === "subarray") hasSubarrayCall = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  const out: string[] = [];
+  if (hasParseErrorCall && (isConsumer || hasRuntimeHopFailedRef)) {
+    out.push(
+      `[shared-capability-owner:runtime-hop-failed-decoder] ${relFromRepo}: hand-rolled RuntimeHopFailed/revert .parseError(...) decoding is forbidden; call decodeRuntimeHopFailedNative / revertedRuntimeHopNative from ${RUNTIME_HOP_FAILED_OWNER}`,
+    );
+  }
+  if (hasFailureSelectorRef && hasSubarrayCall) {
+    out.push(
+      `[shared-capability-owner:runtime-hop-failed-decoder] ${relFromRepo}: hand-rolled 0x219f5d17/FAILURE_SELECTOR .subarray(...) decoding is forbidden; call decodeRuntimeHopFailedNative from ${RUNTIME_HOP_FAILED_OWNER}`,
+    );
+  }
+  return out;
+}
+
+const R3A_SEAT_SELECTOR_OWNER = "listener/rust-enumerator/src/closure.rs";
+
+function detectHandRolledR3aSeatSelectorViolations(relFromRepo: string, text: string): string[] {
+  if (
+    !text.includes("selectShortProtectedR3aCycles") &&
+    !text.includes("protectedShort") &&
+    !text.includes("protectedCycle") &&
+    !text.includes("shortCycleSlots")
+  ) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "selectShortProtectedR3aCycles" && node.body) {
+      let hasLocalRankingLogic = false;
+      const scanWrapper = (n: ts.Node): void => {
+        if (
+          ts.isForStatement(n) ||
+          ts.isForOfStatement(n) ||
+          ts.isForInStatement(n) ||
+          ts.isWhileStatement(n) ||
+          ts.isDoStatement(n)
+        ) {
+          hasLocalRankingLogic = true;
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          /^(?:sort|reduce|forEach)$/.test(n.expression.name.text)
+        ) {
+          hasLocalRankingLogic = true;
+        }
+        ts.forEachChild(n, scanWrapper);
+      };
+      scanWrapper(node.body);
+      if (hasLocalRankingLogic) {
+        out.push(
+          `[shared-capability-owner:r3a-seat-selector] ${relFromRepo}: selectShortProtectedR3aCycles must delegate to selectR3aSeatsNative from ${R3A_SEAT_SELECTOR_OWNER} without JS loops or ranking`,
+        );
+      }
+    }
+    if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) || ts.isWhileStatement(node)) {
+      const loopText = node.getText(ast);
+      if (
+        loopText.length < 7000 &&
+        /\.push\s*\(/.test(loopText) &&
+        /\b(?:protectedShort|protectedCycle|shortCycleSlots)\b/.test(loopText)
+      ) {
+        out.push(
+          `[shared-capability-owner:r3a-seat-selector] ${relFromRepo}: hand-rolled JS short-protected seat ranking loop is forbidden; call selectR3aSeatsNative from ${R3A_SEAT_SELECTOR_OWNER}`,
+        );
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return out;
+}
+
+const STATE_STREAM_WS_HOT_ENGINE_OWNER =
+  "listener/rust-enumerator/src/state_stream_codec.rs, listener/rust-enumerator/src/ws_stream.rs, listener/rust-enumerator/src/hot_pipeline.rs";
+const FORBIDDEN_STATE_STREAM_CLASS_NAMES = new Set<string>([
+  "LatestWinsStateStreamRunner",
+  "BuilderStateStreamSource",
+  "BuilderStateStreamCollector",
+  "BuilderStateStreamAccumulator",
+  "PropAmmBlockQuoteCache",
+  "RuntimeSingleLegSelfHealController",
+]);
+const FORBIDDEN_STATE_STREAM_FN_NAMES = new Set<string>([
+  "buildSlotReadWitness",
+  "mockDrainLoop",
+]);
+const FORBIDDEN_STATE_STREAM_SWITCH_TOKENS = new Set<string>([
+  "SEARCHER_STATE_STREAM_HOT_PIPELINE",
+  "SEARCHER_STATE_STREAM_NATIVE_WS",
+  "SEARCHER_STATE_STREAM_ENGINE",
+]);
+const STATE_STREAM_DUAL_ENGINE_SWITCH_CONTEXT_RE =
+  /(?:stateStreamHot|state_stream_hot|stateStreamPipeline|hotPipelineMode|stateStreamEngine|state_stream_engine)/i;
+
+function detectStateStreamWsAndHotEngineViolations(relFromRepo: string, text: string): string[] {
+  if (
+    !/(?:LatestWinsStateStreamRunner|BuilderStateStream(?:Source|Collector|Accumulator)|PropAmmBlockQuoteCache|RuntimeSingleLegSelfHealController|buildSlotReadWitness|mockDrainLoop|dynamic_rfq_executions|SEARCHER_STATE_STREAM_HOT_PIPELINE|SEARCHER_STATE_STREAM_NATIVE_WS|SEARCHER_STATE_STREAM_ENGINE|stateStreamHot|state_stream_hot|stateStreamPipeline|hotPipelineMode|stateStreamEngine|state_stream_engine)/i.test(
+      text,
+    )
+  ) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  const out = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && node.name && FORBIDDEN_STATE_STREAM_CLASS_NAMES.has(node.name.text)) {
+      out.add(
+        `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: class ${node.name.text} is forbidden in TS; use single-line Rust NativeStateStreamRuntime (${STATE_STREAM_WS_HOT_ENGINE_OWNER})`,
+      );
+    }
+    if (ts.isFunctionDeclaration(node) && node.name && FORBIDDEN_STATE_STREAM_FN_NAMES.has(node.name.text)) {
+      out.add(
+        `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: function ${node.name.text} is forbidden in TS; owned by ${STATE_STREAM_WS_HOT_ENGINE_OWNER}`,
+      );
+    }
+    if (ts.isMethodDeclaration(node) && node.body && ts.isIdentifier(node.name) && FORBIDDEN_STATE_STREAM_FN_NAMES.has(node.name.text)) {
+      out.add(
+        `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: method ${node.name.text} is forbidden in TS; owned by ${STATE_STREAM_WS_HOT_ENGINE_OWNER}`,
+      );
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      (FORBIDDEN_STATE_STREAM_FN_NAMES.has(node.name.text) || FORBIDDEN_STATE_STREAM_CLASS_NAMES.has(node.name.text)) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer) || ts.isClassExpression(node.initializer))
+    ) {
+      out.add(
+        `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: local ${node.name.text} implementation is forbidden in TS; use ${STATE_STREAM_WS_HOT_ENGINE_OWNER}`,
+      );
+    }
+    if (ts.isIdentifier(node) && FORBIDDEN_STATE_STREAM_SWITCH_TOKENS.has(node.text)) {
+      out.add(
+        `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: dual-line switch ${node.text} is forbidden; Rust hot/WS engine is single-line (${STATE_STREAM_WS_HOT_ENGINE_OWNER})`,
+      );
+    }
+    if (ts.isStringLiteralLike(node)) {
+      for (const tok of FORBIDDEN_STATE_STREAM_SWITCH_TOKENS) {
+        if (node.text.includes(tok)) {
+          out.add(
+            `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: dual-line switch literal "${tok}" is forbidden; Rust hot/WS engine is single-line (${STATE_STREAM_WS_HOT_ENGINE_OWNER})`,
+          );
+        }
+      }
+      if (node.text === "dynamic_rfq_executions") {
+        out.add(
+          `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: illegal record type "dynamic_rfq_executions" is forbidden; merge RFQ executions into frame_lifecycle.recordingFacts.cycleExecutions`,
+        );
+      }
+      if (/^(?:shadow|off)$/i.test(node.text)) {
+        let anchor: ts.Node | undefined = node;
+        while (anchor && !ts.isStatement(anchor) && !ts.isTypeAliasDeclaration(anchor)) {
+          anchor = anchor.parent;
+        }
+        if (anchor && STATE_STREAM_DUAL_ENGINE_SWITCH_CONTEXT_RE.test(anchor.getText(ast).slice(0, 800))) {
+          out.add(
+            `[shared-capability-owner:state-stream-ws-and-hot-engine] ${relFromRepo}: TS dual-engine "${node.text}" switch is forbidden; single-line Rust runtime is mandatory (${STATE_STREAM_WS_HOT_ENGINE_OWNER})`,
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return [...out];
+}
+
+const STATE_STREAM_JOURNAL_OWNER = "listener/rust-enumerator/src/state_stream_journal.rs";
+const STATE_STREAM_FRAMES_JSONL_RE = /state-stream-frames.*\.jsonl/i;
+const FORBIDDEN_RECORDER_IO_CALLS = new Set<string>([
+  "openSync",
+  "writeFile",
+  "writeFileSync",
+  "writeSync",
+  "createWriteStream",
+  "appendFile",
+  "appendFileSync",
+]);
+
+function detectHandRolledStateStreamJournalViolations(relFromRepo: string, text: string): string[] {
+  if (!text.includes("state-stream-frames") && !text.includes("LiveStateStreamFrameRecorder")) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  const out = new Set<string>();
+  const framesPathVars = new Set<string>();
+  const writeFdVars = new Set<string>();
+
+  const exprTargetsFramesJsonl = (expr: ts.Expression): boolean => {
+    const raw = expr.getText(ast);
+    if (STATE_STREAM_FRAMES_JSONL_RE.test(raw)) return true;
+    if (ts.isIdentifier(expr) && framesPathVars.has(expr.text)) return true;
+    return false;
+  };
+
+  const isReadOnlyOpenMode = (arg: ts.Expression | undefined): boolean => {
+    if (!arg) return true;
+    if (ts.isStringLiteralLike(arg)) {
+      return arg.text === "r" || arg.text === "rs";
+    }
+    return false;
+  };
+
+  const collectVars = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      if (STATE_STREAM_FRAMES_JSONL_RE.test(node.initializer.getText(ast))) {
+        framesPathVars.add(node.name.text);
+      }
+      if (ts.isCallExpression(node.initializer)) {
+        const callee = ts.isIdentifier(node.initializer.expression)
+          ? node.initializer.expression.text
+          : ts.isPropertyAccessExpression(node.initializer.expression)
+            ? node.initializer.expression.name.text
+            : "";
+        if (
+          callee === "openSync" &&
+          node.initializer.arguments.length >= 1 &&
+          exprTargetsFramesJsonl(node.initializer.arguments[0]!) &&
+          !isReadOnlyOpenMode(node.initializer.arguments[1])
+        ) {
+          writeFdVars.add(node.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, collectVars);
+  };
+  collectVars(ast);
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && node.name?.text === "LiveStateStreamFrameRecorder") {
+      out.add(
+        `[shared-capability-owner:state-stream-journal] ${relFromRepo}: class LiveStateStreamFrameRecorder is physically deleted in single-line Wave C; Rust ${STATE_STREAM_JOURNAL_OWNER} is sole journal writer`,
+      );
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "LiveStateStreamFrameRecorder" &&
+      node.initializer &&
+      (ts.isClassExpression(node.initializer) || ts.isFunctionExpression(node.initializer) || ts.isArrowFunction(node.initializer))
+    ) {
+      out.add(
+        `[shared-capability-owner:state-stream-journal] ${relFromRepo}: local LiveStateStreamFrameRecorder implementation is forbidden; Rust ${STATE_STREAM_JOURNAL_OWNER} is sole journal writer`,
+      );
+    }
+    if (ts.isCallExpression(node)) {
+      const leaf = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name.text
+          : "";
+      const arg0 = node.arguments[0];
+      if (arg0) {
+        if (
+          (leaf === "createWriteStream" ||
+            leaf === "appendFileSync" ||
+            leaf === "appendFile" ||
+            leaf === "writeFileSync" ||
+            leaf === "writeFile") &&
+          exprTargetsFramesJsonl(arg0)
+        ) {
+          out.add(
+            `[shared-capability-owner:state-stream-journal] ${relFromRepo}: direct ${leaf} to state-stream-frames*.jsonl is forbidden; use ${STATE_STREAM_JOURNAL_OWNER}`,
+          );
+        } else if (leaf === "openSync" && exprTargetsFramesJsonl(arg0) && !isReadOnlyOpenMode(node.arguments[1])) {
+          out.add(
+            `[shared-capability-owner:state-stream-journal] ${relFromRepo}: direct write-mode openSync to state-stream-frames*.jsonl is forbidden; use ${STATE_STREAM_JOURNAL_OWNER}`,
+          );
+        } else if (
+          leaf === "writeSync" &&
+          (exprTargetsFramesJsonl(arg0) || (ts.isIdentifier(arg0) && writeFdVars.has(arg0.text)))
+        ) {
+          out.add(
+            `[shared-capability-owner:state-stream-journal] ${relFromRepo}: direct writeSync to state-stream-frames*.jsonl is forbidden; use ${STATE_STREAM_JOURNAL_OWNER}`,
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return [...out];
+}
+
+const BACKRUN_ROUTE_TEMPLATE_COMPILER_OWNER = "listener/src/searcher/backrun/backrun-route-compiler.ts";
+
+function detectHandRolledBackrunRouteTemplateCompilerViolations(relFromRepo: string, text: string): string[] {
+  if (!text.includes("compileCycleTemplateOnly") && !(text.includes("amountOffsets16") && text.includes("minReturnOffsets"))) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  const out = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.body && node.name?.text === "compileCycleTemplateOnly") {
+      out.add(
+        `[shared-capability-owner:backrun-route-template-compiler] ${relFromRepo}: local function compileCycleTemplateOnly is forbidden; ${BACKRUN_ROUTE_TEMPLATE_COMPILER_OWNER} is sole template compiler`,
+      );
+    }
+    if (
+      ts.isMethodDeclaration(node) &&
+      node.body &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) &&
+      node.name.text === "compileCycleTemplateOnly"
+    ) {
+      out.add(
+        `[shared-capability-owner:backrun-route-template-compiler] ${relFromRepo}: local method compileCycleTemplateOnly is forbidden; ${BACKRUN_ROUTE_TEMPLATE_COMPILER_OWNER} is sole template compiler`,
+      );
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "compileCycleTemplateOnly" &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      out.add(
+        `[shared-capability-owner:backrun-route-template-compiler] ${relFromRepo}: local compileCycleTemplateOnly implementation is forbidden; ${BACKRUN_ROUTE_TEMPLATE_COMPILER_OWNER} is sole template compiler`,
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return [...out];
+}
+
+export const PURE_RUST_ZERO_NAPI_MODULES = Object.freeze([
+  "closure.rs",
+  "flight_recorder.rs",
+  "r2_receipt_decode.rs",
+  "state_stream_codec.rs",
+  "deadline_grid_abi.rs",
+  "state_stream_journal.rs",
+  "exec_facts.rs",
+  "econ_rules.rs",
+  "state_stream_contracts.rs",
+  "hot_pipeline.rs",
+  "ws_stream.rs",
+] as const);
+
+export const PURE_RUST_ZERO_JSON_VALUE_MODULES = Object.freeze([
+  "state_stream_codec.rs",
+  "deadline_grid_abi.rs",
+  "state_stream_journal.rs",
+  "exec_facts.rs",
+  "econ_rules.rs",
+  "state_stream_contracts.rs",
+  "hot_pipeline.rs",
+  "ws_stream.rs",
+] as const);
+
+export const RUST_MODULE_LINE_BUDGETS: Readonly<Record<string, number>> = Object.freeze({
+  "hot_pipeline.rs": 4_000,
+  "ws_stream.rs": 2_500,
+});
+
+const FORBIDDEN_RUST_NAPI_RE =
+  /\b(?:napi(?:_derive|_sys)?|ThreadsafeFunction|ThreadSafeFunction|JsBuffer|JsObject|JsFunction|JsUnknown)\b|#\s*\[\s*napi\b/i;
+
+export function stripRustLiteralsAndComments(raw: string): string {
+  return raw.replace(/r(#+)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+}
+
+export function stripRustCfgTestSection(stripped: string): string {
+  const m = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.exec(stripped);
+  return m ? stripped.slice(0, m.index) : stripped;
+}
+
+export function checkPureRustSourceText(
+  fileName: string,
+  raw: string,
+  opts: {
+    readonly forbidNapi?: boolean;
+    readonly forbidSerdeJsonValue?: boolean;
+    readonly maxLines?: number;
+  },
+): string[] {
+  const out: string[] = [];
+  const stripped = stripRustLiteralsAndComments(raw);
+  if (!stripped.trim()) {
+    out.push(`[pure-rust-core] ${fileName}: module is empty`);
+    return out;
+  }
+  if (opts.forbidNapi) {
+    const m = FORBIDDEN_RUST_NAPI_RE.exec(stripped);
+    if (m) {
+      out.push(
+        `[pure-rust-core:zero-napi] ${fileName}: forbidden Node/N-API binding token "${m[0]}" in pure-Rust core module`,
+      );
+    }
+  }
+  if (opts.forbidSerdeJsonValue) {
+    const domainOnly = stripRustCfgTestSection(stripped);
+    if (/\bserde_json\s*::\s*Value\b/.test(domainOnly)) {
+      out.push(
+        `[pure-rust-core:zero-json-value] ${fileName}: forbidden serde_json::Value in core domain structs/logic`,
+      );
+    }
+  }
+  if (opts.maxLines !== undefined) {
+    const lineCount = raw.split(/\r?\n/).length;
+    if (lineCount > opts.maxLines) {
+      out.push(
+        `[pure-rust-core:line-budget] ${fileName}: ${lineCount} lines exceeds Wave C clean budget (${opts.maxLines} lines)`,
+      );
+    }
+  }
+  return out;
+}
+
+export function pureRustCoreViolations(rustSrcDir: string): string[] {
+  const out: string[] = [];
+  const zeroJsonSet = new Set<string>(PURE_RUST_ZERO_JSON_VALUE_MODULES);
+  const walkRust = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const p = join(dir, e.name);
+      return e.isDirectory() ? walkRust(p) : e.isFile() && e.name.endsWith(".rs") ? [p] : [];
+    });
+
+  for (const fileName of PURE_RUST_ZERO_NAPI_MODULES) {
+    const fullPath = join(rustSrcDir, fileName);
+    if (!existsSync(fullPath)) {
+      out.push(`[pure-rust-core] missing required pure-Rust core module ${fileName}`);
+      continue;
+    }
+    const raw = readFileSync(fullPath, "utf8");
+    out.push(
+      ...checkPureRustSourceText(fileName, raw, {
+        forbidNapi: true,
+        forbidSerdeJsonValue: zeroJsonSet.has(fileName),
+        maxLines: RUST_MODULE_LINE_BUDGETS[fileName],
+      }),
+    );
+    const modDir = join(rustSrcDir, fileName.replace(/\.rs$/, ""));
+    if (existsSync(modDir)) {
+      for (const subFile of walkRust(modDir)) {
+        const subRel = relative(rustSrcDir, subFile).replaceAll("\\", "/");
+        out.push(
+          ...checkPureRustSourceText(subRel, readFileSync(subFile, "utf8"), {
+            forbidNapi: true,
+            forbidSerdeJsonValue: zeroJsonSet.has(fileName),
+          }),
+        );
+      }
+    }
+  }
+  return out;
+}
+
+export function builderStateStreamSourceFacadeViolations(relFromRepo: string, raw: string): string[] {
+  const ast = ts.createSourceFile(relFromRepo, raw, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const checkConstInit = (declText: string, node: ts.Node): boolean => {
+    let ok = true;
+    const walk = (n: ts.Node): void => {
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isClassExpression(n)
+      ) {
+        ok = false;
+      }
+      if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+        const callee = n.expression.getText(ast);
+        if (!/^(?:Object\.freeze|BigInt|RegExp)$/.test(callee)) {
+          ok = false;
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(node);
+    return ok && !/=>|\bfunction\b|\bclass\b/.test(declText);
+  };
+
+  for (const stmt of ast.statements) {
+    if (
+      ts.isTypeAliasDeclaration(stmt) ||
+      ts.isInterfaceDeclaration(stmt) ||
+      ts.isEnumDeclaration(stmt) ||
+      ts.isEmptyStatement(stmt)
+    ) {
+      continue;
+    }
+    if (ts.isImportDeclaration(stmt) && stmt.importClause?.isTypeOnly) {
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.isTypeOnly) continue;
+      if (
+        stmt.exportClause &&
+        ts.isNamedExports(stmt.exportClause) &&
+        stmt.exportClause.elements.every((e) => e.isTypeOnly || /^[A-Z][A-Z0-9_]+$/.test(e.name.text))
+      ) {
+        continue;
+      }
+    }
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const d of stmt.declarationList.declarations) {
+        const declText = d.getText(ast);
+        if (!d.initializer || !checkConstInit(declText, d)) {
+          out.push(
+            `[single-line-teardown:facade] ${relFromRepo}: executable declaration forbidden in pure types/constants facade (${declText.slice(0, 70)})`,
+          );
+        }
+      }
+      continue;
+    }
+    out.push(
+      `[single-line-teardown:facade] ${relFromRepo}: non-type/non-constant statement forbidden in pure facade (${stmt.getText(ast).slice(0, 70)})`,
+    );
+  }
+  return out;
+}
+
+export function singleLineTeardownViolations(
+  files: ReadonlyArray<{ readonly relFromRepo: string; readonly text: string }>,
+): string[] {
+  const out: string[] = [];
+  for (const { relFromRepo, text } of files) {
+    const norm = relFromRepo.replaceAll("\\", "/");
+    if (!norm.startsWith("listener/src/searcher/")) continue;
+    if (/(?:^|\/)(?:test|tests|fixtures)\//.test(norm) || /\.test\.(?:ts|mts|mjs|js)$/.test(norm)) continue;
+    out.push(...detectStateStreamWsAndHotEngineViolations(norm, text));
+    out.push(...detectHandRolledStateStreamJournalViolations(norm, text));
+    if (norm === "listener/src/searcher/orderflow/builder-state-stream-source.ts") {
+      out.push(...builderStateStreamSourceFacadeViolations(norm, text));
+    }
+  }
+  return out;
+}
+
 /**
- * Minimal owner checks for shared capabilities consolidated in V3. Each capability may only be
- * hand-implemented inside its owner file; everyone else must call the owner's API.
+ * Minimal owner checks for shared capabilities consolidated in V3 & Wave A-C. Each capability may
+ * only be hand-implemented inside its owner file; everyone else must call the owner's API.
  */
 export const SHARED_CAPABILITY_OWNERS: ReadonlyArray<{
   readonly id: string;
   readonly owner: string;
   readonly api: string;
+  /** Optional thin-bridge or contract files exempt from the non-owner pattern check. */
+  readonly exemptFiles?: readonly string[];
   /** Hand-rolled implementations forbidden outside the owner. */
   readonly patterns: readonly RegExp[];
   /** If a file matches `when`, it must also reference `token` (i.e. go through the owner). */
@@ -1438,6 +2014,70 @@ export const SHARED_CAPABILITY_OWNERS: ReadonlyArray<{
     patterns: [/\bfunction\s+(?:collectSubtreeHelpers|findFirstDescendantKnownPool)\b/],
     astCheck: detectHandRolledCallTreeFoldingViolations,
   },
+  {
+    id: "runtime-hop-failed-decoder",
+    owner: RUNTIME_HOP_FAILED_OWNER,
+    api: "decodeRuntimeHopFailedNative / decodeSolidityRevertHex / revertedRuntimeHopNative",
+    exemptFiles: ["listener/src/searcher/simulator/rust-revm-state-bridge.ts"],
+    patterns: [
+      /\bRuntimeHopFailed\b[\s\S]{0,400}\.parseError\s*\(/,
+      /\b0x219f5d17\b[\s\S]{0,400}\.subarray\s*\(/,
+      /\bFAILURE_SELECTOR\b[\s\S]{0,400}\.subarray\s*\(/,
+    ],
+    astCheck: detectHandRolledRuntimeHopFailedDecoderViolations,
+  },
+  {
+    id: "r3a-seat-selector",
+    owner: R3A_SEAT_SELECTOR_OWNER,
+    api: "selectR3aSeatsNative / select_r3a_seats",
+    exemptFiles: ["listener/src/searcher/simulator/rust-revm-state-bridge.ts"],
+    patterns: [
+      /\b(?:for|while)\s*\([\s\S]{0,600}(?:protectedShort|protectedCycle|shortCycleSlots)[\s\S]{0,400}\.push\s*\(/,
+      /\bfunction\s+selectShortProtectedR3aCycles\b[\s\S]{0,600}\b(?:for|while)\s*\(/,
+    ],
+    astCheck: detectHandRolledR3aSeatSelectorViolations,
+  },
+  {
+    id: "state-stream-ws-and-hot-engine",
+    owner: STATE_STREAM_WS_HOT_ENGINE_OWNER,
+    api: "NativeStateStreamRuntime / StateStreamRuntimeCore / HotPipelineEngine",
+    patterns: [
+      /\bclass\s+LatestWinsStateStreamRunner\b/,
+      /\bclass\s+BuilderStateStreamSource\b/,
+      /\bclass\s+BuilderStateStreamCollector\b/,
+      /\bclass\s+BuilderStateStreamAccumulator\b/,
+      /\bclass\s+PropAmmBlockQuoteCache\b/,
+      /\bclass\s+RuntimeSingleLegSelfHealController\b/,
+      /\bfunction\s+buildSlotReadWitness\b/,
+      /\bfunction\s+mockDrainLoop\b/,
+      /\bdynamic_rfq_executions\b/,
+      /\bSEARCHER_STATE_STREAM_HOT_PIPELINE\b/,
+      /\bSEARCHER_STATE_STREAM_NATIVE_WS\b/,
+      /\bSEARCHER_STATE_STREAM_ENGINE\b/,
+    ],
+    astCheck: detectStateStreamWsAndHotEngineViolations,
+  },
+  {
+    id: "state-stream-journal",
+    owner: STATE_STREAM_JOURNAL_OWNER,
+    api: "state_stream_journal::disk_writer / readStateStreamJournalSegments",
+    patterns: [
+      /\b(?:createWriteStream|writeSync|appendFileSync|openSync)\s*\([^)]*state-stream-frames[^)]*\.jsonl/,
+      /\bclass\s+LiveStateStreamFrameRecorder\b/,
+    ],
+    astCheck: detectHandRolledStateStreamJournalViolations,
+  },
+  {
+    id: "backrun-route-template-compiler",
+    owner: BACKRUN_ROUTE_TEMPLATE_COMPILER_OWNER,
+    api: "BackrunRouteCompilerImpl.{prewarmActiveLegs,getActiveLegVersions,resolveTokenToWethRatio,compileCycleTemplateOnly}",
+    exemptFiles: [
+      "listener/src/searcher/simulator/rust-revm-state-bridge.ts",
+      "listener/src/searcher/simulator/state-stream-contracts.ts",
+    ],
+    patterns: [/\bfunction\s+compileCycleTemplateOnly\b/],
+    astCheck: detectHandRolledBackrunRouteTemplateCompilerViolations,
+  },
 ]);
 
 export function sharedCapabilityOwnerViolations(files: ReadonlyArray<{ readonly relFromRepo: string; readonly text: string }>): string[] {
@@ -1447,6 +2087,7 @@ export function sharedCapabilityOwnerViolations(files: ReadonlyArray<{ readonly 
     if (relFromRepo.endsWith("/test/execution-boundary.ts") || relFromRepo.endsWith("/test/boundary.ts")) continue;
     for (const cap of SHARED_CAPABILITY_OWNERS) {
       if (relFromRepo === cap.owner) continue;
+      if (cap.exemptFiles?.includes(relFromRepo)) continue;
       if (cap.astCheck) {
         const astHits = cap.astCheck(relFromRepo, text);
         if (astHits.length > 0) {

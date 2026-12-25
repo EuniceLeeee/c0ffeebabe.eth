@@ -4374,7 +4374,8 @@ export class EthSimulateV1Simulator {
   /**
    * Simulates a pre-compiled BotVM script (such as C4 `0x16` multi-cycle packed script),
    * executing 1 in-process direct REVM envelope (`0` RPCs) when `prefixCalls` is empty and
-   * `localR2Runner.r3aMode === "on"`, or falling back to 1 `eth_simulateV1` RPC otherwise.
+   * `activeMdbxBridge?.available` (or legacy `localR2Runner.r3aMode === "on"`), or falling back
+   * to 1 `eth_simulateV1` RPC otherwise.
    */
   async simulateScriptExecution(
     input: { readonly profitToken: string; readonly scriptHex: string },
@@ -4411,8 +4412,223 @@ export class EthSimulateV1Simulator {
       ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}),
     });
 
-    const activeLocalRunner = context.localR2Runner ?? this.localR2Runner;
     const hasPrefix = Boolean(context.prefixCalls && context.prefixCalls.length > 0);
+    const activeMdbxBridge = this.#getActiveMdbxBridge();
+    if (
+      !hasPrefix &&
+      activeMdbxBridge?.available &&
+      input.profitToken.toLowerCase() !== ZERO_ADDRESS &&
+      !signal.aborted &&
+      Date.now() < deadlineAtMs
+    ) {
+      const botvmBundleId = this.executorRuntimeCode
+        ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
+        : null;
+      if (!this.executorRuntimeCode || botvmBundleId) {
+        const callGasPrice = Number(BigInt(targetOverrides.baseFeePerGas));
+        const diagKey = "diagnosticKey" in saved ? saved.diagnosticKey : undefined;
+        const validatedExtra = validateSanitizedStateDiffOverrides(
+          context.extraStateDiffOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+        );
+        const sharedStateOverrides: MdbxAccountOverride[] = [
+          { address: this.owner, balance: hex(OWNER_GAS_BALANCE) },
+          ...(botvmBundleId || diagKey
+            ? [
+                {
+                  address: this.executor,
+                  ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
+                  ...(diagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, diagKey] as const] } : {}),
+                },
+              ]
+            : []),
+        ];
+        if (validatedExtra) {
+          for (const entry of toLocalStateDiffAccountOverrides(validatedExtra)) {
+            sharedStateOverrides.push({
+              address: entry.address,
+              stateDiff: entry.stateDiff,
+            });
+          }
+        }
+        const remainMs = Math.trunc(deadlineAtMs - Date.now());
+        if (signal.aborted) {
+          throw new StateCallAbortedError("final simulation signal aborted", "signal");
+        }
+        if (remainMs <= 0) {
+          throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+        }
+        const balCalldata = ERC20.encodeFunctionData("balanceOf", [this.executor]);
+        const mdbxRes = await this.#raceMdbxPromise(
+          activeMdbxBridge.tryExecuteR2Envelopes({
+            chainId: 1,
+            parentNumber: header.number,
+            parentHash: header.hash,
+            targetEnv: {
+              number: Number(BigInt(targetOverrides.number)),
+              timestamp: Number(BigInt(targetOverrides.time)),
+              gasLimit: Number(BigInt(targetOverrides.gasLimit)),
+              baseFeePerGas: callGasPrice,
+              feeRecipient: (context.blockFeeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+              excessBlobGas: 0,
+            },
+            requiredCodeBundleIds: botvmBundleId ? [botvmBundleId] : [],
+            sharedStateOverrides,
+            envelopes: [
+              {
+                id: "script-exec-joint",
+                stateOverrides: [],
+                calls: [
+                  {
+                    from: this.owner,
+                    to: input.profitToken,
+                    data: balCalldata,
+                    value: "0x0",
+                    gasLimit: 200_000,
+                    gasPrice: callGasPrice,
+                  },
+                  {
+                    from: this.owner,
+                    to: this.executor,
+                    data: saved.calldata,
+                    value: "0x0",
+                    gasLimit: Number(TX_GAS),
+                    gasPrice: callGasPrice,
+                  },
+                  {
+                    from: this.owner,
+                    to: input.profitToken,
+                    data: balCalldata,
+                    value: "0x0",
+                    gasLimit: 200_000,
+                    gasPrice: callGasPrice,
+                  },
+                ],
+              },
+            ],
+            maxThreads: 1,
+            deadlineMsFromNow: Math.max(1, remainMs),
+            signal,
+          }),
+          signal,
+          deadlineAtMs,
+          "final simulation signal aborted",
+          "final simulation deadline aborted",
+        );
+        const envOut =
+          mdbxRes.kind === "executed" && mdbxRes.outcomes.length === 1
+            ? mdbxRes.outcomes[0]
+            : undefined;
+        if (
+          envOut?.ok &&
+          !envOut.timedOut &&
+          !envOut.evmError &&
+          envOut.calls.length === 3
+        ) {
+          const [preCall, mainCall, postCall] = envOut.calls;
+          const codeEvidence =
+            this.executorRuntimeCode === undefined
+              ? {}
+              : {
+                  counterfactualExecutorCode: {
+                    address: this.executor.toLowerCase(),
+                    keccak256: this.executorRuntimeCode.keccak256,
+                  },
+                };
+          const parseHexQuantity = (raw: unknown): bigint | null => {
+            if (typeof raw !== "string" || !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(raw)) {
+              return null;
+            }
+            return BigInt(raw);
+          };
+          if (
+            preCall?.status === "0x1" &&
+            /^0x[0-9a-fA-F]{64}$/.test(preCall.returnData) &&
+            mainCall?.status === "0x0" &&
+            mainCall.error === "revert" &&
+            typeof mainCall.returnData === "string" &&
+            HEX_DATA_RE.test(mainCall.returnData)
+          ) {
+            const mainGasUsed = parseHexQuantity(mainCall.gasUsed);
+            if (mainGasUsed !== null && mainGasUsed > 0n && mainGasUsed <= TX_GAS) {
+              const mainCallRecord = {
+                gasUsed: hex(mainGasUsed),
+                returnData: mainCall.returnData,
+                error: { code: 3, data: mainCall.returnData },
+              };
+              this.recordRevert(saved, mainCallRecord);
+              const revCause = Object.assign(new Error("final simulation transaction reverted"), {
+                kind: "revert",
+                code: "TRANSACTION_REVERTED",
+              });
+              const revResult: EthSimulateV1SimulationResult = {
+                ...codeEvidence,
+                success: false,
+                profitToken: input.profitToken,
+                grossProfit: 0n,
+                gasUsed: 0n,
+                netProfit: 0n,
+                calldata: saved.calldata,
+                scriptHex: saved.scriptHex,
+                revertReason: revCause.message,
+                failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+              };
+              let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
+              Object.defineProperty(revResult, "revertEvidence", {
+                get: () => {
+                  lazyEvidence ??= Object.freeze({
+                    executionInput: saved,
+                    returnData: mainCall.returnData,
+                    ...(mainCall.returnData !== "0x" ? { errorData: mainCall.returnData } : {}),
+                    gasUsed: mainGasUsed.toString(),
+                  });
+                  return lazyEvidence;
+                },
+              });
+              Object.defineProperty(revResult, "traceRevert", {
+                value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+                  this.traceRevert(saved, mainCallRecord, work),
+              });
+              return revResult;
+            }
+          }
+          if (
+            preCall?.status === "0x1" &&
+            mainCall?.status === "0x1" &&
+            postCall?.status === "0x1" &&
+            /^0x[0-9a-fA-F]{64}$/.test(preCall.returnData) &&
+            /^0x[0-9a-fA-F]{64}$/.test(postCall.returnData)
+          ) {
+            const gasUsed = parseHexQuantity(mainCall.gasUsed);
+            if (gasUsed !== null && gasUsed > 0n && gasUsed <= TX_GAS) {
+              const preBal = BigInt(preCall.returnData);
+              const postBal = BigInt(postCall.returnData);
+              const grossProfit = postBal > preBal ? postBal - preBal : 0n;
+              const preRefundInner =
+                mainCall.preRefundInnerGasUsed !== undefined
+                  ? (parseHexQuantity(mainCall.preRefundInnerGasUsed) ?? undefined)
+                  : undefined;
+              return createMeasuredSimResult({
+                success: grossProfit > 0n,
+                profitToken: input.profitToken,
+                preProfitTokenBalance: preBal,
+                preRefundInnerGasUsed: grossProfit > 0n ? preRefundInner : undefined,
+                standaloneTxGasMeasured: grossProfit > 0n,
+                grossProfit,
+                gasUsed: grossProfit > 0n ? gasUsed : 0n,
+                netProfit: grossProfit,
+                calldata: saved.calldata,
+                scriptHex: saved.scriptHex,
+                codeEvidence,
+                freezeResult: grossProfit > 0n && context.captureAmountEvidence === true,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const activeLocalRunner = context.localR2Runner ?? this.localR2Runner;
     if (
       !hasPrefix &&
       activeLocalRunner &&

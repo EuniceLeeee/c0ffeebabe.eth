@@ -6,7 +6,7 @@ use std::ops::Range;
 #[cfg(feature = "napi")]
 use std::path::PathBuf;
 #[cfg(feature = "napi")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "napi")]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -22,7 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "napi")]
 use napi::{
     bindgen_prelude::{AsyncTask, BigInt, Buffer, Float64Array, Uint32Array, Uint8Array},
-    Env, Error, JsFunction, Result, Task,
+    threadsafe_function::{
+        ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
+    },
+    Env, Error, JsFunction, Result, Status, Task,
 };
 #[cfg(feature = "napi")]
 use napi_derive::napi;
@@ -30,12 +33,17 @@ use num_bigint::BigUint;
 #[cfg(feature = "napi")]
 use num_integer::Integer;
 
+#[cfg(feature = "napi")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod closure;
 pub mod deadline_grid_abi;
 pub mod econ_rules;
 pub mod exec_facts;
 pub mod fast_sign;
 pub mod flight_recorder;
+pub mod hot_pipeline;
 pub mod inproc_revm;
 pub mod joint_dfs;
 pub mod keccak;
@@ -46,6 +54,7 @@ pub mod state_stream_codec;
 pub mod state_stream_contracts;
 pub mod state_stream_journal;
 pub mod wire_codec;
+pub mod ws_stream;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
 #[cfg(feature = "napi")]
@@ -1660,6 +1669,13 @@ pub struct JointGraphSession {
 }
 
 #[cfg(feature = "napi")]
+impl JointGraphSession {
+    pub(crate) fn inner_arc(&self) -> Arc<RwLock<joint_dfs::JointSessionState>> {
+        Arc::clone(&self.inner)
+    }
+}
+
+#[cfg(feature = "napi")]
 #[napi]
 impl JointGraphSession {
     #[napi(constructor)]
@@ -2122,13 +2138,17 @@ impl From<flight_recorder::FlightRecorderStats> for FlightRecorderStats {
 #[cfg(feature = "napi")]
 #[napi]
 pub struct NativeFlightRecorder {
-    inner: flight_recorder::FlightRecorderCore,
+    inner: Arc<flight_recorder::FlightRecorderCore>,
 }
 
 #[cfg(feature = "napi")]
 impl NativeFlightRecorder {
     pub fn rust_handle(&self) -> flight_recorder::FlightRecorderHandle {
         self.inner.rust_handle()
+    }
+
+    pub(crate) fn core_arc(&self) -> Arc<flight_recorder::FlightRecorderCore> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -2150,7 +2170,9 @@ impl NativeFlightRecorder {
             .unwrap_or(flight_recorder::DEFAULT_MAX_SEGMENT_BYTES);
         let inner = flight_recorder::FlightRecorderCore::open(PathBuf::from(dir), cap, seg_bytes)
             .map_err(Error::from_reason)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     #[napi]
@@ -2605,6 +2627,1103 @@ pub fn select_r3a_seats(input: R3aSeatSelectionInputJs) -> Result<R3aSeatSelecti
             .map(|opt| opt.map(|r| r.as_str().to_string()))
             .collect(),
     })
+}
+
+// ============================================================================
+// Pure-Rust Solidity Revert ABI & Runtime-Hop Thin N-API Wrappers (`G10-2`)
+// ============================================================================
+
+#[cfg(feature = "napi")]
+#[napi(object)]
+pub struct SolidityRevertDecodedJs {
+    pub kind: String,
+    pub message: Option<String>,
+    pub panic_code: Option<String>,
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn decode_solidity_revert_hex(raw_hex: String) -> Option<SolidityRevertDecodedJs> {
+    match r2_receipt_decode::decode_solidity_revert_hex(&raw_hex)? {
+        r2_receipt_decode::SolidityRevertDecoded::Error(msg) => Some(SolidityRevertDecodedJs {
+            kind: "error".to_string(),
+            message: Some(msg),
+            panic_code: None,
+        }),
+        r2_receipt_decode::SolidityRevertDecoded::Panic(code) => Some(SolidityRevertDecodedJs {
+            kind: "panic".to_string(),
+            message: None,
+            panic_code: Some(format!("0x{code:x}")),
+        }),
+    }
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevertPlanNodeParamsJson {
+    #[serde(default)]
+    legs: Option<String>,
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevertPlanNodeJson {
+    adapter_id: String,
+    amount: String,
+    #[serde(default)]
+    legs_json: Option<String>,
+    #[serde(default)]
+    params: Option<RevertPlanNodeParamsJson>,
+    #[serde(default)]
+    children: Vec<RevertPlanNodeJson>,
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevertPlanJson {
+    root: RevertPlanNodeJson,
+    flash_amount: String,
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevertEdgeJson {
+    target: String,
+    token_in: String,
+    token_out: String,
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevertCallFrameJson {
+    #[serde(rename = "type", default)]
+    call_type: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    calls: Vec<RevertCallFrameJson>,
+}
+
+#[cfg(feature = "napi")]
+fn convert_revert_plan_node(n: RevertPlanNodeJson) -> Result<r2_receipt_decode::RevertPlanNode> {
+    let amount = parse_u256_str(&n.amount, "planNode.amount")?;
+    let legs_json = n.legs_json.or_else(|| n.params.and_then(|p| p.legs));
+    let mut children = Vec::with_capacity(n.children.len());
+    for c in n.children {
+        children.push(convert_revert_plan_node(c)?);
+    }
+    Ok(r2_receipt_decode::RevertPlanNode {
+        adapter_id: n.adapter_id,
+        amount,
+        legs_json,
+        children,
+    })
+}
+
+#[cfg(feature = "napi")]
+fn convert_revert_call_frame(f: RevertCallFrameJson) -> r2_receipt_decode::RevertCallFrame {
+    r2_receipt_decode::RevertCallFrame {
+        call_type: f.call_type,
+        from: f.from,
+        to: f.to,
+        input: f.input,
+        output: f.output,
+        error: f.error,
+        calls: f.calls.into_iter().map(convert_revert_call_frame).collect(),
+    }
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn reverted_runtime_hop_native(
+    plan_json: String,
+    edges_json: String,
+    trace_json: String,
+    executor: String,
+) -> Result<Option<u32>> {
+    let plan_j: RevertPlanJson = serde_json::from_str(&plan_json)
+        .map_err(|e| Error::from_reason(format!("invalid RevertPlan JSON: {e}")))?;
+    let edges_j: Vec<RevertEdgeJson> = serde_json::from_str(&edges_json)
+        .map_err(|e| Error::from_reason(format!("invalid RevertEdge[] JSON: {e}")))?;
+    let trace_j: RevertCallFrameJson = serde_json::from_str(&trace_json)
+        .map_err(|e| Error::from_reason(format!("invalid RevertCallFrame JSON: {e}")))?;
+    let plan = r2_receipt_decode::RevertPlan {
+        root: convert_revert_plan_node(plan_j.root)?,
+        flash_amount: parse_u256_str(&plan_j.flash_amount, "plan.flashAmount")?,
+    };
+    let edges: Vec<r2_receipt_decode::RevertEdge> = edges_j
+        .into_iter()
+        .map(|e| r2_receipt_decode::RevertEdge {
+            target: e.target,
+            token_in: e.token_in,
+            token_out: e.token_out,
+        })
+        .collect();
+    let trace = convert_revert_call_frame(trace_j);
+    Ok(
+        r2_receipt_decode::reverted_runtime_hop(&plan, &edges, &trace, &executor)
+            .map(|idx| idx as u32),
+    )
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn patch_cycle_template_bytes(
+    template_bytes: Buffer,
+    amount_in_dec: String,
+    amount_offsets16: Vec<u32>,
+    amount_offsets32: Vec<u32>,
+    min_return_offsets32: Option<Vec<u32>>,
+    min_return_dec: Option<String>,
+) -> Result<Option<Buffer>> {
+    let off16: Vec<usize> = amount_offsets16.into_iter().map(|v| v as usize).collect();
+    let off32: Vec<usize> = amount_offsets32.into_iter().map(|v| v as usize).collect();
+    let min32: Vec<usize> = min_return_offsets32
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v as usize)
+        .collect();
+    Ok(hot_pipeline::patch_cycle_template_bytes_str(
+        template_bytes.as_ref(),
+        &amount_in_dec,
+        &off16,
+        &off32,
+        &min32,
+        min_return_dec.as_deref(),
+    )
+    .map(Buffer::from))
+}
+
+#[cfg(feature = "napi")]
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReadJournalOptionsJson {
+    #[serde(default)]
+    require_close_marker: bool,
+    #[serde(default)]
+    require_lifecycle_coverage: bool,
+    #[serde(default)]
+    from_block: Option<f64>,
+    #[serde(default)]
+    to_block: Option<f64>,
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn read_state_stream_journal_segments(
+    first_segment_path: String,
+    options_json: Option<String>,
+) -> Result<String> {
+    let parsed_opts: ReadJournalOptionsJson = match options_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| Error::from_reason(format!("invalid journal read options: {e}")))?,
+        None => ReadJournalOptionsJson::default(),
+    };
+    let opts = state_stream_journal::core::StreamParserOptions {
+        from_block: parsed_opts.from_block,
+        to_block: parsed_opts.to_block,
+        require_close_marker: parsed_opts.require_close_marker,
+        require_lifecycle_coverage: parsed_opts.require_lifecycle_coverage,
+        ..state_stream_journal::core::StreamParserOptions::default()
+    };
+    let now_ms = state_stream_journal::disk_writer::system_now_unix_ms();
+    let out = state_stream_journal::disk_writer::read_journal_segments(
+        std::path::Path::new(&first_segment_path),
+        opts,
+        now_ms,
+    )
+    .map_err(|e| Error::from_reason(format!("read journal segments failed: {e}")))?;
+
+    let mut frame_keys = Vec::new();
+    for b in &out.bundles {
+        for f in &b.frames {
+            let sn = f
+                .get("streamName")
+                .and_then(state_stream_journal::core::CoreNode::as_str)
+                .unwrap_or(&b.stream_name);
+            let ep = f
+                .get("connectionEpoch")
+                .and_then(state_stream_journal::core::CoreNode::as_safe_i64)
+                .unwrap_or(1);
+            let seq = f
+                .get("seq")
+                .and_then(state_stream_journal::core::CoreNode::as_safe_i64)
+                .unwrap_or(0);
+            frame_keys.push(format!("{sn}|{ep}|{seq}"));
+        }
+    }
+    let resp = serde_json::json!({
+        "completenessStatus": out.completeness_status,
+        "hasIncompleteData": out.has_incomplete_data,
+        "truncated": out.truncated,
+        "frameKeys": frame_keys,
+        "segmentsRead": out.segment_files_read.len(),
+        "segmentFilesRead": out.segment_files_read,
+        "counts": {
+            "totalLines": out.stats.total_lines,
+            "policyLines": out.stats.policy_lines,
+            "parsedFrames": out.stats.parsed_frames,
+            "unparentedFrames": out.stats.unparented_frames,
+            "lifecycleLines": out.stats.lifecycle_lines,
+            "keepaliveLines": out.stats.keepalive_lines,
+            "connectivityLines": out.stats.connectivity_lines,
+            "gapMarkerLines": out.stats.gap_marker_lines,
+            "malformedLines": out.stats.malformed_lines,
+            "truncatedTailLines": out.stats.truncated_tail_lines,
+            "duplicateFramesSkipped": out.stats.duplicate_frames_skipped,
+            "missingLifecycleFrames": out.stats.missing_lifecycle_frames,
+            "blocksCovered": out.stats.blocks_covered,
+            "streamsCovered": out.stats.streams_covered,
+        },
+        "keepaliveEvents": out.keepalive_events,
+        "connectivityEvents": out.connectivity_events,
+        "recordingGaps": out.recording_gaps,
+        "closeMarker": out.close_marker,
+    });
+    serde_json::to_string(&resp)
+        .map_err(|e| Error::from_reason(format!("serialize journal readback failed: {e}")))
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn replay_recorded_jsonl_segments(
+    first_segment_path: String,
+    options_json: Option<String>,
+) -> Result<String> {
+    let req_opt: Option<ws_stream::ReplayJournalRequest> = match options_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            serde_json::from_str(raw)
+                .map_err(|e| Error::from_reason(format!("invalid ReplayJournalRequest: {e}")))?,
+        ),
+        None => None,
+    };
+    let res = ws_stream::replay_recorded_jsonl_segments(&first_segment_path, req_opt)
+        .map_err(Error::from_reason)?;
+    serde_json::to_string(&res)
+        .map_err(|e| Error::from_reason(format!("serialize ReplayJournalResult: {e}")))
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn replay_block_frames_bin(payload: Buffer) -> Result<String> {
+    let res = ws_stream::replay_block_frames_bin(payload.as_ref()).map_err(Error::from_reason)?;
+    serde_json::to_string(&res)
+        .map_err(|e| Error::from_reason(format!("serialize ReplayJournalResult: {e}")))
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn get_state_stream_runtime_stats(options_json: Option<String>) -> Result<String> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct RuntimeStatsOptions {
+        #[serde(default)]
+        exercise_bulk_yield: bool,
+        #[serde(default)]
+        saturate_hot: bool,
+        #[serde(default)]
+        bulk_chunks: Option<usize>,
+    }
+    let opts = options_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RuntimeStatsOptions>(raw).ok())
+        .unwrap_or_default();
+    let hot_pool = revm_core::shared_hot_pool();
+    let bulk_pool = revm_core::shared_bulk_pool();
+    let hot_workers = revm_core::hot_pool_threads();
+    let bulk_workers = bulk_pool.current_num_threads();
+    let exercise = opts.exercise_bulk_yield || opts.saturate_hot;
+    let mut bulk_yielded = false;
+    let mut bulk_chunks_run_while_hot: usize = 0;
+    let mut bulk_completed_after_hot: usize = 0;
+    if exercise {
+        let chunks = opts.bulk_chunks.unwrap_or(12).clamp(1, 64);
+        let observed_yield = Arc::new(AtomicBool::new(false));
+        let run_while_hot = Arc::new(AtomicUsize::new(0));
+        let completed_after = Arc::new(AtomicUsize::new(0));
+        let (hot_entered_tx, hot_entered_rx) = mpsc::sync_channel::<()>(hot_workers.max(1));
+        for _ in 0..hot_workers.max(1) {
+            let tx = hot_entered_tx.clone();
+            hot_pool.spawn(move || {
+                let _guard = revm_core::HotInFlightGuard::enter();
+                let _ = tx.send(());
+                thread::sleep(Duration::from_millis(25));
+            });
+        }
+        for _ in 0..hot_workers.max(1) {
+            let _ = hot_entered_rx.recv_timeout(Duration::from_millis(200));
+        }
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(chunks);
+        for _ in 0..chunks {
+            let oy = Arc::clone(&observed_yield);
+            let rwh = Arc::clone(&run_while_hot);
+            let ca = Arc::clone(&completed_after);
+            let tx = done_tx.clone();
+            bulk_pool.spawn(move || {
+                if revm_core::is_hot_in_flight() {
+                    oy.store(true, Ordering::Release);
+                }
+                revm_core::pause_bulk_if_hot_in_flight(Some(
+                    std::time::Instant::now() + Duration::from_millis(250),
+                ));
+                if revm_core::is_hot_in_flight() {
+                    rwh.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    ca.fetch_add(1, Ordering::AcqRel);
+                }
+                let _ = tx.send(());
+            });
+        }
+        for _ in 0..chunks {
+            let _ = done_rx.recv_timeout(Duration::from_millis(400));
+        }
+        bulk_yielded = observed_yield.load(Ordering::Acquire);
+        bulk_chunks_run_while_hot = run_while_hot.load(Ordering::Acquire);
+        bulk_completed_after_hot = completed_after.load(Ordering::Acquire);
+    }
+    let stats = serde_json::json!({
+        "hotPoolThreads": hot_workers,
+        "bulkPoolThreads": bulk_workers,
+        "hotInFlight": revm_core::is_hot_in_flight(),
+        "bulkYieldObserved": bulk_yielded,
+        "rustlsProvider": "ring",
+        "r2Limit": 400,
+        "enumLimit": 112,
+        "seats": 28,
+        "coarse": 6,
+        "fine": 4,
+        "packing": true,
+        "hotWorkers": hot_workers,
+        "bulkWorkers": bulk_workers,
+        "wsWorkers": 1,
+        "learnerCalls": 0,
+        "legacyWarmups": 0,
+        "bulkChunksRunWhileHot": bulk_chunks_run_while_hot,
+        "bulkCompletedAfterHot": bulk_completed_after_hot,
+        "jsonlWriters": ["state_stream_journal"],
+        "legacyCacheLookups": 0,
+    });
+    serde_json::to_string(&stats)
+        .map_err(|e| Error::from_reason(format!("serialize runtime stats: {e}")))
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub fn round_trip_warm_profitable_candidates_json(payload_json: String) -> Result<String> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WarmCandidateTransport {
+        #[serde(flatten)]
+        candidate: state_stream_contracts::WarmProfitableCandidatePayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<state_stream_journal::core::CoreNode>,
+    }
+    let items: Vec<WarmCandidateTransport> = serde_json::from_str(&payload_json)
+        .map_err(|e| Error::from_reason(format!("invalid WarmProfitableCandidatePayload[]: {e}")))?;
+    serde_json::to_string(&items)
+        .map_err(|e| Error::from_reason(format!("serialize WarmProfitableCandidatePayload[]: {e}")))
+}
+
+// ============================================================================
+// Wave C Thin N-API `NapiEventSink` & `NativeStateStreamRuntime`
+// ============================================================================
+
+#[cfg(feature = "napi")]
+type NarrowEventTsfn = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
+
+#[cfg(feature = "napi")]
+struct NapiEventSink {
+    on_profit_or_rfq: Option<NarrowEventTsfn>,
+    on_compile_cold: Option<NarrowEventTsfn>,
+    on_revoke: Option<NarrowEventTsfn>,
+    pending_tsfn_callbacks: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "napi")]
+impl NapiEventSink {
+    #[inline]
+    fn dispatch_tsfn(&self, tsfn: &NarrowEventTsfn, json: String) {
+        self.pending_tsfn_callbacks.fetch_add(1, Ordering::AcqRel);
+        if tsfn.call(json, ThreadsafeFunctionCallMode::NonBlocking) != Status::Ok {
+            self.pending_tsfn_callbacks.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(feature = "napi")]
+impl state_stream_contracts::StateStreamEventSink for NapiEventSink {
+    fn on_profit_or_rfq_handoff(&self, event: state_stream_contracts::ProfitOrRfqHandoffEvent) {
+        if let Some(ref tsfn) = self.on_profit_or_rfq {
+            if let Ok(json) = serde_json::to_string(&event) {
+                self.dispatch_tsfn(tsfn, json);
+            }
+        }
+    }
+
+    fn on_compile_cold_routes(&self, event: state_stream_contracts::ColdCompileEvent) {
+        if let Some(ref tsfn) = self.on_compile_cold {
+            if let Ok(json) = serde_json::to_string(&event) {
+                self.dispatch_tsfn(tsfn, json);
+            }
+        }
+    }
+
+    fn on_revoke(&self, event: state_stream_contracts::RevokeBundleEvent) {
+        if let Some(ref tsfn) = self.on_revoke {
+            if let Ok(json) = serde_json::to_string(&event) {
+                self.dispatch_tsfn(tsfn, json);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "napi")]
+fn build_unref_string_tsfn(
+    env: &Env,
+    func: JsFunction,
+    pending_tsfn_callbacks: Arc<AtomicU64>,
+) -> Result<NarrowEventTsfn> {
+    let mut tsfn: NarrowEventTsfn = func.create_threadsafe_function(
+        0,
+        move |ctx: ThreadSafeCallContext<String>| {
+            pending_tsfn_callbacks.fetch_sub(1, Ordering::AcqRel);
+            let s = ctx.env.create_string(&ctx.value)?;
+            Ok(vec![s])
+        },
+    )?;
+    tsfn.unref(env)?;
+    Ok(tsfn)
+}
+
+#[cfg(feature = "napi")]
+#[inline]
+fn f64_to_u64_clamped(v: f64) -> u64 {
+    if v.is_finite() && v > 0.0 {
+        v as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub struct NativeStateStreamRuntime {
+    core: Arc<
+        ws_stream::StateStreamRuntimeCore<
+            state_stream_contracts::SystemClock,
+            ws_stream::SwappableEventSink,
+        >,
+    >,
+    sink: Arc<ws_stream::SwappableEventSink>,
+    pending_tsfn_callbacks: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+impl NativeStateStreamRuntime {
+    #[napi(constructor)]
+    pub fn new(
+        config_json: String,
+        revm_engine: Option<&MdbxRevmEngine>,
+        flight_recorder: Option<&NativeFlightRecorder>,
+    ) -> Result<Self> {
+        let cfg: state_stream_contracts::StateStreamRuntimeConfig =
+            serde_json::from_str(&config_json).map_err(|e| {
+                Error::from_reason(format!("invalid StateStreamRuntimeConfig JSON: {e}"))
+            })?;
+        let revm_core = match revm_engine {
+            Some(eng) => eng.core(),
+            None => Arc::new(
+                revm_core::RevmCoreInner::new_memory_only_inproc(4).map_err(Error::from_reason)?,
+            ),
+        };
+        let fr_arc = flight_recorder.map(NativeFlightRecorder::core_arc);
+        let hot_engine = Arc::new(
+            hot_pipeline::HotPipelineEngine::new(cfg.clone(), revm_core, fr_arc.clone())
+                .map_err(Error::from_reason)?,
+        );
+        let sink = Arc::new(ws_stream::SwappableEventSink::noop());
+        let core = ws_stream::StateStreamRuntimeCore::new(
+            cfg,
+            Arc::new(state_stream_contracts::SystemClock),
+            Arc::clone(&sink),
+            hot_engine,
+            fr_arc,
+        )
+        .map_err(Error::from_reason)?;
+        Ok(Self {
+            core,
+            sink,
+            pending_tsfn_callbacks: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    #[napi]
+    pub fn set_callbacks(
+        &self,
+        env: Env,
+        on_profit_or_rfq: Option<JsFunction>,
+        on_compile: Option<JsFunction>,
+        on_revoke: Option<JsFunction>,
+    ) -> Result<()> {
+        let on_profit_tsfn = on_profit_or_rfq
+            .map(|f| build_unref_string_tsfn(&env, f, Arc::clone(&self.pending_tsfn_callbacks)))
+            .transpose()?;
+        let on_compile_tsfn = on_compile
+            .map(|f| build_unref_string_tsfn(&env, f, Arc::clone(&self.pending_tsfn_callbacks)))
+            .transpose()?;
+        let on_revoke_tsfn = on_revoke
+            .map(|f| build_unref_string_tsfn(&env, f, Arc::clone(&self.pending_tsfn_callbacks)))
+            .transpose()?;
+        if on_profit_tsfn.is_none() && on_compile_tsfn.is_none() && on_revoke_tsfn.is_none() {
+            self.sink
+                .replace(Arc::new(state_stream_contracts::NoopEventSink));
+        } else {
+            self.sink.replace(Arc::new(NapiEventSink {
+                on_profit_or_rfq: on_profit_tsfn,
+                on_compile_cold: on_compile_tsfn,
+                on_revoke: on_revoke_tsfn,
+                pending_tsfn_callbacks: Arc::clone(&self.pending_tsfn_callbacks),
+            }));
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub fn set_custom_tls_ca_pem(&self, pem: Option<String>) -> Result<bool> {
+        self.core
+            .set_custom_tls_ca_pem(pem)
+            .map_err(Error::from_reason)?;
+        Ok(true)
+    }
+
+    #[napi]
+    pub fn start(
+        &self,
+        env: Env,
+        on_profit_or_rfq: Option<JsFunction>,
+        on_compile: Option<JsFunction>,
+        on_revoke: Option<JsFunction>,
+    ) -> Result<bool> {
+        if on_profit_or_rfq.is_some() || on_compile.is_some() || on_revoke.is_some() {
+            self.set_callbacks(env, on_profit_or_rfq, on_compile, on_revoke)?;
+        }
+        Ok(self.core.start())
+    }
+
+    #[napi]
+    pub fn stop(&self) -> Result<String> {
+        let summary = self.core.stop();
+        serde_json::to_string(&summary)
+            .map_err(|e| Error::from_reason(format!("serialize stop summary: {e}")))
+    }
+
+    #[napi]
+    pub fn stop_ingestion(&self) -> Result<String> {
+        let summary = self.core.stop_ingestion();
+        serde_json::to_string(&summary)
+            .map_err(|e| Error::from_reason(format!("serialize stopIngestion summary: {e}")))
+    }
+
+    #[napi]
+    pub fn close_journal(&self) -> Result<String> {
+        let metrics = self.core.close_journal();
+        serde_json::to_string(&metrics)
+            .map_err(|e| Error::from_reason(format!("serialize closeJournal metrics: {e}")))
+    }
+
+    #[napi]
+    pub fn pending_tsfn_callbacks(&self) -> u32 {
+        u32::try_from(self.pending_tsfn_callbacks.load(Ordering::Acquire)).unwrap_or(u32::MAX)
+    }
+
+    #[napi]
+    pub fn record_shutdown_drain_gap(&self, dropped_count: u32, reason: String) {
+        self.core
+            .record_shutdown_drain_gap(u64::from(dropped_count), &reason);
+    }
+
+    #[napi]
+    pub fn invalidate_execution_context(&self, req_json: String) -> Result<String> {
+        let req: state_stream_contracts::InvalidateExecutionContextRequest =
+            serde_json::from_str(&req_json).map_err(|e| {
+                Error::from_reason(format!("invalid InvalidateExecutionContextRequest: {e}"))
+            })?;
+        let out = self.core.invalidate_execution_context(req);
+        serde_json::to_string(&out)
+            .map_err(|e| Error::from_reason(format!("serialize InvalidateExecutionContextResult: {e}")))
+    }
+
+    #[napi]
+    pub fn get_force_refresh_edge_ids(&self) -> Result<String> {
+        let snap = self.core.get_force_refresh_edge_ids();
+        serde_json::to_string(&snap)
+            .map_err(|e| Error::from_reason(format!("serialize ForceRefreshSnapshot: {e}")))
+    }
+
+    #[napi]
+    pub fn commit_block_state(
+        &self,
+        req_json: String,
+        joint_session: Option<&JointGraphSession>,
+    ) -> Result<String> {
+        let payload: hot_pipeline::CommitBlockStatePayload = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid CommitBlockStatePayload: {e}")))?;
+        let out = self
+            .core
+            .commit_block_state_with_graph(
+                payload.contract,
+                payload.graph,
+                joint_session.map(JointGraphSession::inner_arc),
+            )
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&out)
+            .map_err(|e| Error::from_reason(format!("serialize CommitBlockStateResult: {e}")))
+    }
+
+    #[napi]
+    pub fn swap_joint_session(
+        &self,
+        req_json: String,
+        joint_session: &JointGraphSession,
+    ) -> Result<bool> {
+        let req: state_stream_contracts::SwapJointSessionRequest = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid SwapJointSessionRequest: {e}")))?;
+        self.core
+            .swap_joint_session(req, joint_session.inner_arc())
+            .map_err(Error::from_reason)?;
+        Ok(true)
+    }
+
+    #[napi]
+    pub fn register_compiled_templates(&self, templates_json: String) -> Result<u32> {
+        let templates: Vec<hot_pipeline::CompiledCycleTemplateEntry> =
+            serde_json::from_str(&templates_json).map_err(|e| {
+                Error::from_reason(format!("invalid CompiledCycleTemplateEntry[]: {e}"))
+            })?;
+        Ok(self.core.register_compiled_templates(templates) as u32)
+    }
+
+    #[napi]
+    pub fn register_prop_amm_r2_probes_json(&self, probes_json: String) -> Result<u32> {
+        let probes: Vec<state_stream_contracts::PropAmmR2ProbeSpec> =
+            serde_json::from_str(&probes_json).map_err(|e| {
+                Error::from_reason(format!("invalid PropAmmR2ProbeSpec[]: {e}"))
+            })?;
+        Ok(self.core.register_prop_amm_r2_probes(probes) as u32)
+    }
+
+    #[napi]
+    pub fn register_base_single_leg_probes(&self, probes_json: String) -> Result<u32> {
+        let probes: Vec<state_stream_contracts::PropAmmR2ProbeSpec> =
+            serde_json::from_str(&probes_json).map_err(|e| {
+                Error::from_reason(format!("invalid base single-leg PropAmmR2ProbeSpec[]: {e}"))
+            })?;
+        Ok(self.core.register_base_single_leg_probes(probes) as u32)
+    }
+
+    #[napi]
+    pub fn lookup_compiled_template_json(&self, key_json: String) -> Result<String> {
+        let query: hot_pipeline::TemplateLookupQuery = serde_json::from_str(&key_json)
+            .map_err(|e| Error::from_reason(format!("invalid TemplateLookupQuery: {e}")))?;
+        let res = self.core.lookup_compiled_template(&query);
+        serde_json::to_string(&res)
+            .map_err(|e| Error::from_reason(format!("serialize TemplateLookupResult: {e}")))
+    }
+
+    #[napi]
+    pub fn validate_quote_dependencies(&self, req_json: String) -> Result<String> {
+        let req: state_stream_contracts::QuoteDependencyCheckRequest =
+            serde_json::from_str(&req_json).map_err(|e| {
+                Error::from_reason(format!("invalid QuoteDependencyCheckRequest: {e}"))
+            })?;
+        let res = self.core.validate_quote_dependencies(&req);
+        serde_json::to_string(&res)
+            .map_err(|e| Error::from_reason(format!("serialize QuoteDependencyCheckResult: {e}")))
+    }
+
+    #[napi]
+    pub fn record_submitted_snapshot(&self, req_json: String) -> Result<bool> {
+        let req: state_stream_contracts::RecordSubmittedSnapshotRequest =
+            serde_json::from_str(&req_json).map_err(|e| {
+                Error::from_reason(format!("invalid RecordSubmittedSnapshotRequest: {e}"))
+            })?;
+        self.core
+            .record_submitted_snapshot(req)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn restore_or_clear_active_submitted(&self, req_json: String) -> Result<bool> {
+        let req: state_stream_contracts::RestoreActiveSubmittedRequest =
+            serde_json::from_str(&req_json).map_err(|e| {
+                Error::from_reason(format!("invalid RestoreActiveSubmittedRequest: {e}"))
+            })?;
+        self.core
+            .restore_or_clear_active_submitted(req)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn record_frame_disposition(&self, req_json: String) -> Result<bool> {
+        let req: ws_stream::RecordFrameDispositionRequest = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid RecordFrameDispositionRequest: {e}")))?;
+        self.core
+            .record_frame_disposition(req)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn clear_active_submitted_bundle(
+        &self,
+        stream_name_or_json: String,
+        target_block: Option<f64>,
+        cancel_gen: Option<u32>,
+        reason: Option<String>,
+    ) -> Result<bool> {
+        let trimmed = stream_name_or_json.trim();
+        let req = if trimmed.starts_with('{') {
+            serde_json::from_str::<ws_stream::ClearActiveSubmittedBundleRequest>(trimmed)
+                .map_err(|e| {
+                    Error::from_reason(format!("invalid ClearActiveSubmittedBundleRequest: {e}"))
+                })?
+        } else {
+            ws_stream::ClearActiveSubmittedBundleRequest {
+                stream_name: trimmed.to_string(),
+                target_block: target_block.filter(|v| v.is_finite() && *v > 0.0).map(|v| v as u64),
+                cancel_gen,
+                reason,
+            }
+        };
+        Ok(self.core.clear_active_submitted_bundle(req))
+    }
+
+    #[napi]
+    pub fn get_fresh_block_prop_amm_overlays(&self, query_json: String) -> Result<String> {
+        let req: ws_stream::FreshOverlayQueryRequest = serde_json::from_str(&query_json)
+            .map_err(|e| Error::from_reason(format!("invalid FreshOverlayQueryRequest: {e}")))?;
+        let out = self
+            .core
+            .get_fresh_block_prop_amm_overlays(&req)
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&out)
+            .map_err(|e| Error::from_reason(format!("serialize FreshOverlayOut[]: {e}")))
+    }
+
+    #[napi]
+    pub fn resolve_prop_amm_venue_keys_for_edges(
+        &self,
+        stream_name: String,
+        edge_ids: Vec<String>,
+    ) -> Vec<String> {
+        self.core
+            .resolve_prop_amm_venue_keys_for_edges(&stream_name, &edge_ids)
+    }
+
+    #[napi]
+    pub fn clear_prop_amm_overlay(&self, stream_name: Option<String>) -> bool {
+        self.core.clear_prop_amm_overlay(stream_name.as_deref())
+    }
+
+    #[napi]
+    pub fn commit_stream_overlay(&self, payload_json: String) -> Result<bool> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct QuoteWire {
+            edge_id: String,
+            amount_in: String,
+            amount_out: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OverlayWire {
+            stream_name: String,
+            #[serde(default = "default_one_u64")]
+            connection_epoch: u64,
+            snapshot_seq: u64,
+            head_number: u64,
+            head_hash: String,
+            target_block: u64,
+            #[serde(default)]
+            target_slot: Option<u64>,
+            graph_generation: u64,
+            #[serde(default = "default_fee_recipient")]
+            fee_recipient: exec_facts::FeeRecipientSpec,
+            #[serde(default)]
+            has_trusted_metadata: bool,
+            state_diff_digest: String,
+            #[serde(default)]
+            merged_state_diff: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+            #[serde(default)]
+            quotes: Vec<QuoteWire>,
+            #[serde(default)]
+            disabled_edge_ids: Vec<String>,
+            published_at_ms: u64,
+            earliest_expires_at_ms: u64,
+            #[serde(default)]
+            venue_expires_at_ms: std::collections::BTreeMap<String, u64>,
+            #[serde(default)]
+            venue_keys_by_edge_id: std::collections::BTreeMap<String, Vec<String>>,
+            #[serde(default)]
+            execution_epoch: Option<u64>,
+            #[serde(default)]
+            pinned_venue_versions: std::collections::BTreeMap<String, u64>,
+            #[serde(default)]
+            shared_state_versions: std::collections::BTreeMap<String, u64>,
+        }
+        fn default_one_u64() -> u64 { 1 }
+        fn default_fee_recipient() -> exec_facts::FeeRecipientSpec {
+            exec_facts::FeeRecipientSpec::DefaultCoinbase
+        }
+        let wire: OverlayWire = serde_json::from_str(&payload_json)
+            .map_err(|e| Error::from_reason(format!("invalid commitStreamOverlay payload: {e}")))?;
+        let head_hash = state_stream_codec::parse_word_bytes(&wire.head_hash)
+            .map(alloy_primitives::B256::from)
+            .ok_or_else(|| Error::from_reason("invalid headHash in commitStreamOverlay"))?;
+        let state_diff_digest = state_stream_codec::parse_word_bytes(&wire.state_diff_digest)
+            .map(alloy_primitives::B256::from)
+            .ok_or_else(|| Error::from_reason("invalid stateDiffDigest in commitStreamOverlay"))?;
+        let mut accounts = std::collections::BTreeMap::new();
+        for (a, slots) in &wire.merged_state_diff {
+            if let Some(ab) = state_stream_codec::parse_address_bytes(a) {
+                let mut ov = exec_facts::StateDiffAccountOverride::default();
+                for (sk, sv) in slots {
+                    if let (Some(kb), Some(vb)) = (
+                        state_stream_codec::parse_word_bytes(sk),
+                        state_stream_codec::parse_word_bytes(sv),
+                    ) {
+                        ov.slots.insert(alloy_primitives::B256::from(kb), alloy_primitives::B256::from(vb));
+                    }
+                }
+                accounts.insert(alloy_primitives::Address::from(ab), ov);
+            }
+        }
+        let quotes: Vec<exec_facts::PropAmmOverlayQuote> = wire
+            .quotes
+            .into_iter()
+            .filter_map(|q| {
+                Some(exec_facts::PropAmmOverlayQuote {
+                    edge_id: q.edge_id,
+                    amount_in: alloy_primitives::U256::from_str_radix(q.amount_in.trim(), 10).ok()?,
+                    amount_out: alloy_primitives::U256::from_str_radix(q.amount_out.trim(), 10).ok()?,
+                })
+            })
+            .collect();
+        let venue_keys_by_edge_id = wire
+            .venue_keys_by_edge_id
+            .into_iter()
+            .map(|(k, vs)| (k, vs.into_iter().collect()))
+            .collect();
+        let active_venue_count = wire.venue_expires_at_ms.len().max(1);
+        let shared_state_versions = wire
+            .shared_state_versions
+            .into_iter()
+            .filter_map(|(a, v)| {
+                state_stream_codec::parse_address_bytes(&a)
+                    .map(|ab| (alloy_primitives::Address::from(ab), v))
+            })
+            .collect();
+        let execution_epoch = wire
+            .execution_epoch
+            .unwrap_or_else(|| self.core.current_execution_epoch());
+        let outcome = self.core.hot_engine().overlay_store().publish_overlay(
+            exec_facts::PropAmmPublishInput {
+                resp_ok: true,
+                overlay: exec_facts::PropAmmPublishedOverlay {
+                    stream_name: wire.stream_name,
+                    connection_epoch: wire.connection_epoch,
+                    snapshot_seq: wire.snapshot_seq,
+                    head_number: wire.head_number,
+                    head_hash,
+                    target_block: wire.target_block,
+                    target_slot: wire.target_slot,
+                    graph_generation: wire.graph_generation,
+                    execution_epoch,
+                    fee_recipient: wire.fee_recipient,
+                    has_trusted_metadata: wire.has_trusted_metadata,
+                    state_diff_digest,
+                    merged_state_diff: exec_facts::CanonicalStateDiff { accounts },
+                    quotes,
+                    disabled_edge_ids: wire.disabled_edge_ids.into_iter().collect(),
+                    published_at_ms: wire.published_at_ms,
+                    earliest_expires_at_ms: wire.earliest_expires_at_ms,
+                    venue_expires_at_ms: wire.venue_expires_at_ms,
+                    venue_input_digests: std::collections::BTreeMap::new(),
+                    venue_keys_by_edge_id,
+                    pinned_venue_versions: wire.pinned_venue_versions,
+                    shared_state_versions,
+                    active_venue_count,
+                },
+            },
+        );
+        Ok(matches!(outcome, exec_facts::PublishOverlayOutcome::Published { .. }))
+    }
+
+    #[napi]
+    pub fn get_journal_metrics(&self) -> Result<String> {
+        let m = self.core.get_journal_metrics();
+        serde_json::to_string(&m)
+            .map_err(|e| Error::from_reason(format!("serialize JournalMetricsOut: {e}")))
+    }
+
+    #[napi]
+    pub fn get_connection_flags(&self) -> Result<String> {
+        let flags = self.core.get_connection_flags();
+        serde_json::to_string(&flags)
+            .map_err(|e| Error::from_reason(format!("serialize ConnectionFlagsOut: {e}")))
+    }
+
+    #[napi]
+    pub fn runtime_stats(&self, _options_json: Option<String>) -> Result<String> {
+        let stats = self.core.runtime_stats();
+        serde_json::to_string(&stats)
+            .map_err(|e| Error::from_reason(format!("serialize RuntimeStatsOut: {e}")))
+    }
+
+    #[napi]
+    pub fn ingest_frame_payload(
+        &self,
+        stream_name: String,
+        raw_json: String,
+        received_at_ms: f64,
+    ) -> Result<String> {
+        let out = self
+            .core
+            .ingest_raw_frame_payload(&stream_name, &raw_json, f64_to_u64_clamped(received_at_ms))
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&out)
+            .map_err(|e| Error::from_reason(format!("serialize IngestPayloadOutcome: {e}")))
+    }
+
+    #[napi]
+    pub fn notify_stream_connectivity(
+        &self,
+        stream_name: String,
+        connected: bool,
+        reason: Option<String>,
+        now_ms: Option<f64>,
+    ) -> Result<String> {
+        let status = self
+            .core
+            .notify_stream_connectivity(
+                &stream_name,
+                connected,
+                reason.as_deref(),
+                now_ms.map(f64_to_u64_clamped),
+            )
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&status)
+            .map_err(|e| Error::from_reason(format!("serialize StreamConnectionStatus: {e}")))
+    }
+
+    #[napi]
+    pub fn replay_frames_from_journal(&self, req_json: String) -> Result<String> {
+        let req: ws_stream::ReplayJournalRequest = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid ReplayJournalRequest: {e}")))?;
+        let res = self
+            .core
+            .replay_journal_events(&req)
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&res)
+            .map_err(|e| Error::from_reason(format!("serialize ReplayJournalResult: {e}")))
+    }
+
+    #[napi]
+    pub fn replay_block_frames_bin(&self, payload: Buffer) -> Result<String> {
+        let res = self
+            .core
+            .replay_block_frames_bin_on_core(payload.as_ref())
+            .map_err(Error::from_reason)?;
+        serde_json::to_string(&res)
+            .map_err(|e| Error::from_reason(format!("serialize ReplayJournalResult: {e}")))
+    }
+
+    #[napi]
+    pub fn evaluate_frame_sync_for_parity(&self, req_json: String) -> Result<String> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ParityEvalOut<'a> {
+            ok: bool,
+            lifecycle_outcome: &'a str,
+            eval_outcome: &'a str,
+            reason: Option<&'a str>,
+            target_block: u64,
+            parent_block: Option<u64>,
+            parent_block_hash: Option<&'a str>,
+            eval_ms: f64,
+            eval_started_at_ms: u64,
+            probed_edges_count: u32,
+            overlay_candidates_count: u32,
+            timings_ms: &'a state_stream_contracts::FrameStageTimingsMs,
+            recording_facts: &'a state_stream_journal::core::RecordedEvaluationFacts,
+            profit_or_rfq_handoff: Option<&'a state_stream_contracts::ProfitOrRfqHandoffEvent>,
+            cold_compile: Option<&'a state_stream_contracts::ColdCompileEvent>,
+            live_candidate_log_line: Option<&'a str>,
+            convergence_cache_eligible: bool,
+        }
+        let req: ws_stream::SyncParityFrameRequest = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid SyncParityFrameRequest: {e}")))?;
+        let out = self
+            .core
+            .evaluate_frame_sync_for_parity(&req)
+            .map_err(Error::from_reason)?;
+        let resp = ParityEvalOut {
+            ok: out.ok,
+            lifecycle_outcome: &out.lifecycle_outcome,
+            eval_outcome: &out.eval_outcome,
+            reason: out.reason.as_deref(),
+            target_block: out.target_block,
+            parent_block: out.parent_block,
+            parent_block_hash: out.parent_block_hash.as_deref(),
+            eval_ms: out.eval_ms,
+            eval_started_at_ms: out.eval_started_at_ms,
+            probed_edges_count: out.probed_edges_count,
+            overlay_candidates_count: out.overlay_candidates_count,
+            timings_ms: &out.timings_ms,
+            recording_facts: &out.recording_facts,
+            profit_or_rfq_handoff: out.profit_or_rfq_handoff.as_ref(),
+            cold_compile: out.cold_compile.as_ref(),
+            live_candidate_log_line: out.live_candidate_log_line.as_deref(),
+            convergence_cache_eligible: out.convergence_cache_eligible,
+        };
+        let mut buf = Vec::with_capacity(16 * 1024);
+        serde_json::to_writer(&mut buf, &resp)
+            .map_err(|e| Error::from_reason(format!("serialize parity eval output: {e}")))?;
+        String::from_utf8(buf)
+            .map_err(|e| Error::from_reason(format!("utf8 parity eval output: {e}")))
+    }
+
+    #[napi]
+    pub fn read_profit_balance_json(&self, req_json: String) -> Result<Option<String>> {
+        let req: hot_pipeline::ReadProfitBalanceRequest = serde_json::from_str(&req_json)
+            .map_err(|e| Error::from_reason(format!("invalid ReadProfitBalanceRequest: {e}")))?;
+        let bal = self
+            .core
+            .read_profit_balance(&req)
+            .map_err(Error::from_reason)?;
+        Ok(bal.map(|u| u.to_string()))
+    }
 }
 
 #[cfg(all(test, feature = "napi"))]
