@@ -1,0 +1,3251 @@
+//! Pure, strongly-typed, zero-JSON Rust economic rules for R2 edge expansion/dedup,
+//! bidirectional transient `extraMarks` valuation, R3a seat-selection input prep / post-processing
+//! (feeding INTO and consuming FROM existing `closure::select_r3a_seats` without duplicating it),
+//! and `0x16` multi-cycle packing with Curve `extraResourcePools` conflict checks & `P0-02`
+//! `(pinned_venue_versions, shared_state_versions)` union.
+//!
+//! Covers v1.5 checklist invariants:
+//! - `P0-C2`: `expand_related_edge_ids` preserving fresh positive quotes, passive physical-resource
+//!   exclusion, and `(instanceKey, tokenIn, tokenOut)` dedup BEFORE `maxProbeEdges` cap
+//! - `P0-C5`: Bidirectional transient `extraMarks` derivation (BANNED `val_float = 1.0`,
+//!   `DroppedUnvalued` exclusion), non-WETH `decimals`-accurate WETH conversion,
+//!   `min(in_weth) * min(depth_score)` skipping missing `depth_score`, Curve `extraResourcePools`
+//! - `P0-B2` / `P0-B7` / `P0-C7`: Unified `pool_set_key` (`instanceKey`), independent 4-hop
+//!   `in_bucket_rank` bucket, post-dedup Seat #1 incumbent lock, `fine_top_k = 28` when
+//!   `multi_cycle_packing_enabled == true`
+//! - `P0-02`: Exact union of `(pinned_venue_versions, shared_state_versions)` across packed cycles
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+
+use alloy_primitives::{Address, U256, U512};
+use num_bigint::BigUint;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+/// Default `fine_top_k` when `multi_cycle_packing_enabled == true` (`P0-B2`: NEVER degrade to `3`).
+pub const MULTI_CYCLE_FINE_TOP_K: usize = 28;
+
+/// Default `fine_top_k` when `multi_cycle_packing_enabled == false`.
+pub const COMPACT_FINE_TOP_K: usize = 3;
+
+/// Maximum disjoint cycles packed into one `0x16 TRY_SUBSCRIPT` payload (`disjoint-cycle-packer.ts:L31`).
+pub const MAX_PACKED_DISJOINT_CYCLES: usize = 4;
+
+/// Maximum total estimated inner gas across packed cycles (`disjoint-cycle-packer.ts:L32`).
+pub const MAX_PACKED_TOTAL_INNER_GAS: u64 = 8_000_000;
+
+/// Maximum gas cap per child subscript (`disjoint-cycle-packer.ts:L33`).
+pub const MAX_SUBSCRIPT_GAS_CAP: u64 = 15_000_000;
+
+/// Minimum primary child subscript gas cap (`disjoint-cycle-packer.ts:L34`).
+pub const MIN_PRIMARY_SUBSCRIPT_GAS_CAP: u64 = 100_000;
+
+/// Minimum secondary child subscript gas cap (`disjoint-cycle-packer.ts:L35`).
+pub const MIN_SECONDARY_SUBSCRIPT_GAS_CAP: u64 = 80_000;
+
+/// Worst-case `0x17` post-hook pre-refund gas reserve (`disjoint-cycle-packer.ts:L37`).
+pub const WORST_CASE_0X17_POST_HOOK_GAS: u64 = 68_000;
+
+/// Cold-vs-warm inner gas allowance when `pre_refund_inner_gas_used` came from batch probe (`L39`).
+pub const BATCH_PROBE_COLD_INNER_ALLOWANCE: u64 = 20_000;
+
+/// Per-child `0x16 TRY_SUBSCRIPT` dispatch + calldata copy overhead (`L41`).
+pub const PER_SUBSCRIPT_DISPATCH_OVERHEAD: u64 = 8_000;
+
+/// Dynamic WETH `0x17` sweep gas overhead (`coinbase-bribe.ts`).
+pub const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD: u64 = 65_000;
+
+/// Maximum depth multiplier clamp (`victim-evaluator.ts:L2900`).
+pub const MAX_DEPTH_SCORE_MULTIPLIER: u64 = 100_000;
+
+/// Prefix identifying read-only execution resources skipped when `include_execution_resources == false`.
+pub const EXECUTION_RESOURCE_PREFIX: &str = "execution-resource:";
+
+// ============================================================================
+// Core Numeric & Topology Primitives
+// ============================================================================
+
+#[inline]
+fn u256_to_biguint(v: U256) -> BigUint {
+    BigUint::from_bytes_be(&v.to_be_bytes::<32>())
+}
+
+#[inline]
+fn biguint_to_u256_checked(v: &BigUint) -> Option<U256> {
+    let bytes = v.to_bytes_be();
+    if bytes.len() > 32 {
+        return None;
+    }
+    let mut padded = [0u8; 32];
+    padded[32 - bytes.len()..].copy_from_slice(&bytes);
+    Some(U256::from_be_bytes(padded))
+}
+
+/// Exact arbitrary-precision positive `BigUint` ratio (`num / den`) converted to `f64`
+/// without `u64`/`u128` overflow (`backrun-overlay-graph.ts` `fastPositiveRatioFloat` parity).
+pub fn biguint_ratio_f64(num: &BigUint, den: &BigUint) -> f64 {
+    if num.bits() == 0 || den.bits() == 0 {
+        return 0.0;
+    }
+    let n_bits = num.bits() as i64;
+    let d_bits = den.bits() as i64;
+    let exp = n_bits - d_bits;
+    if exp > 1020 {
+        return f64::INFINITY;
+    }
+    if exp < -1070 {
+        return 0.0;
+    }
+    const KEEP_BITS: i64 = 64;
+    let n_shift = (n_bits - KEEP_BITS).max(0) as usize;
+    let d_shift = (d_bits - KEEP_BITS).max(0) as usize;
+    let n_top = (num >> n_shift).to_u64_digits();
+    let d_top = (den >> d_shift).to_u64_digits();
+    let n_val = if n_top.is_empty() {
+        0.0
+    } else if n_top.len() == 1 {
+        n_top[0] as f64
+    } else {
+        (n_top[0] as f64) + (n_top[1] as f64) * 18_446_744_073_709_551_616.0
+    };
+    let d_val = if d_top.is_empty() {
+        0.0
+    } else if d_top.len() == 1 {
+        d_top[0] as f64
+    } else {
+        (d_top[0] as f64) + (d_top[1] as f64) * 18_446_744_073_709_551_616.0
+    };
+    if d_val == 0.0 {
+        return 0.0;
+    }
+    let shift_diff = (n_shift as i32) - (d_shift as i32);
+    (n_val / d_val) * 2.0_f64.powi(shift_diff)
+}
+
+/// Exact positive rational `num / den` giving WETH wei per 1 raw unit of a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenMarkRate {
+    pub num: BigUint,
+    pub den: BigUint,
+}
+
+impl TokenMarkRate {
+    pub fn from_u256(num: U256, den: U256) -> Option<Self> {
+        if num.is_zero() || den.is_zero() {
+            return None;
+        }
+        Some(Self {
+            num: u256_to_biguint(num),
+            den: u256_to_biguint(den),
+        })
+    }
+
+    pub fn from_u128(num: u128, den: u128) -> Option<Self> {
+        if num == 0 || den == 0 {
+            return None;
+        }
+        Some(Self {
+            num: BigUint::from(num),
+            den: BigUint::from(den),
+        })
+    }
+
+    pub fn one() -> Self {
+        Self {
+            num: BigUint::from(1u32),
+            den: BigUint::from(1u32),
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.num.bits() > 0 && self.den.bits() > 0
+    }
+}
+
+/// Positive directional edge quote `(amount_in -> amount_out)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeQuote {
+    pub edge_id: String,
+    pub amount_in: U256,
+    pub amount_out: U256,
+}
+
+impl EdgeQuote {
+    pub fn new(edge_id: impl Into<String>, amount_in: U256, amount_out: U256) -> Self {
+        Self {
+            edge_id: edge_id.into(),
+            amount_in,
+            amount_out,
+        }
+    }
+
+    #[inline]
+    pub fn is_positive(&self) -> bool {
+        !self.amount_in.is_zero() && !self.amount_out.is_zero()
+    }
+}
+
+/// Strongly-typed edge topology record matching `BackrunEdgeRecord` in `backrun-overlay-graph.ts`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgeTopologyRecord {
+    pub edge_id: String,
+    /// Unified physical pool instance key (exact match to TS `edge.instanceKey`).
+    pub instance_key: String,
+    pub token_in: Address,
+    pub token_out: Address,
+    /// Shared physical/vault/oracle resource keys (may include `execution-resource:...`).
+    pub resources: Vec<String>,
+    /// Complete conflict resource set including primary pool + Curve `extraResourcePools`.
+    pub conflict_resources: Vec<String>,
+    /// Optional liquidity/activity score (`tokenEdge.score`).
+    pub depth_score: Option<f64>,
+    /// Whether this edge leaves a standing position (excluded from transient mark derivation).
+    pub leaves_standing_position: bool,
+    /// Whether this edge is a valid conversion edge.
+    pub conversion: bool,
+}
+
+/// Read-optimized edge & resource topology index.
+#[derive(Debug, Default, Clone)]
+pub struct EdgeTopologyIndex {
+    edges_by_id: HashMap<String, EdgeTopologyRecord>,
+    edges_by_resource: HashMap<String, Vec<String>>,
+}
+
+impl EdgeTopologyIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_records(records: Vec<EdgeTopologyRecord>) -> Self {
+        let mut idx = Self::new();
+        for rec in records {
+            idx.insert(rec);
+        }
+        idx
+    }
+
+    pub fn insert(&mut self, rec: EdgeTopologyRecord) {
+        let eid = rec.edge_id.clone();
+        let inst = rec.instance_key.clone();
+        self.edges_by_resource
+            .entry(inst.clone())
+            .or_default()
+            .push(eid.clone());
+        for res in &rec.resources {
+            if res != &inst {
+                self.edges_by_resource
+                    .entry(res.clone())
+                    .or_default()
+                    .push(eid.clone());
+            }
+        }
+        self.edges_by_id.insert(eid, rec);
+    }
+
+    pub fn get_edge(&self, edge_id: &str) -> Option<&EdgeTopologyRecord> {
+        self.edges_by_id.get(edge_id)
+    }
+
+    pub fn edges_for_resource(&self, resource_key: &str) -> &[String] {
+        self.edges_by_resource
+            .get(resource_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn len(&self) -> usize {
+        self.edges_by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edges_by_id.is_empty()
+    }
+}
+
+// ============================================================================
+// 1. R2 Related-Edge Expansion, Passive Exclusion & `(pool,dir)` Dedup (`P0-C2`)
+// ============================================================================
+
+/// Expands `seed_edge_ids` to all sibling edges sharing the same `instance_key` or declared
+/// `resources` (`backrun-overlay-graph.ts:L1572-L1613`).
+///
+/// When `include_execution_resources == false`, read-only `execution-resource:` oracle keys
+/// are skipped so a failed/capped edge on one pool cannot cross-disable unrelated pools.
+pub fn expand_related_edge_ids(
+    index: &EdgeTopologyIndex,
+    seed_edge_ids: &[String],
+    include_execution_resources: bool,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut visited_resources = HashSet::new();
+
+    for raw_id in seed_edge_ids {
+        let Some(rec) = index.get_edge(raw_id) else {
+            out.insert(raw_id.clone());
+            continue;
+        };
+        out.insert(rec.edge_id.clone());
+        if visited_resources.insert(rec.instance_key.as_str()) {
+            for sib in index.edges_for_resource(&rec.instance_key) {
+                out.insert(sib.clone());
+            }
+        }
+        for res_key in &rec.resources {
+            if res_key == &rec.instance_key {
+                continue;
+            }
+            if !include_execution_resources && res_key.starts_with(EXECUTION_RESOURCE_PREFIX) {
+                continue;
+            }
+            if visited_resources.insert(res_key.as_str()) {
+                for sib in index.edges_for_resource(res_key) {
+                    out.insert(sib.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Expands R2 disabled edges across sibling physical pools/resources while **preserving** any
+/// sibling edge that received a fresh positive quote (`amount_in > 0 && amount_out > 0`) in
+/// the current frame — UNLESS that exact `edge_id` itself was explicitly in `raw_disabled`
+/// (`backrun-overlay-graph.ts:L3950-L3972`, `P0-C2`).
+pub fn expand_disabled_edges_preserving_fresh_quotes(
+    index: &EdgeTopologyIndex,
+    raw_disabled: &BTreeSet<String>,
+    fresh_positive_quotes: &[EdgeQuote],
+    include_execution_resources: bool,
+) -> BTreeSet<String> {
+    if raw_disabled.is_empty() {
+        return BTreeSet::new();
+    }
+    let seeds: Vec<String> = raw_disabled.iter().cloned().collect();
+    let mut expanded = expand_related_edge_ids(index, &seeds, include_execution_resources);
+    for q in fresh_positive_quotes {
+        if q.is_positive() && !raw_disabled.contains(&q.edge_id) {
+            expanded.remove(&q.edge_id);
+        }
+    }
+    expanded
+}
+
+/// Returns `true` iff `edge_a` and `edge_b` share the same `instance_key` or any physical
+/// resource in `resources` (`backrun-overlay-graph.ts:L3149-L3156`).
+pub fn shares_physical_resource(index: &EdgeTopologyIndex, edge_a: &str, edge_b: &str) -> bool {
+    let (Some(ea), Some(eb)) = (index.get_edge(edge_a), index.get_edge(edge_b)) else {
+        return false;
+    };
+    if ea.instance_key == eb.instance_key {
+        return true;
+    }
+    for r in &ea.resources {
+        if eb.resources.iter().any(|rb| rb == r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Result of filtering passive PropAMM quotes against active victim/frame edges (`P0-C2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassiveEdgeFilterResult {
+    /// Passive quotes admitted (disjoint from active physical resources and non-disabled).
+    pub admitted: Vec<EdgeQuote>,
+    /// Passive edge IDs dropped because they shared a physical resource with an active edge.
+    pub dropped_conflict_active: Vec<String>,
+    /// Passive edge IDs dropped because they were already in `disabled_edges`.
+    pub dropped_disabled: Vec<String>,
+    /// Passive edge IDs dropped because `amount_in == 0 || amount_out == 0`.
+    pub dropped_zero_quote: Vec<String>,
+    /// Updated disabled set including conflict-dropped passive edges (never disabling active edges).
+    pub disabled_after_passive: BTreeSet<String>,
+}
+
+/// Filters passive overlay quotes against active edges:
+/// - Measured active quote always overrides passive for the same `edge_id`
+/// - Any passive edge sharing a physical resource with an active edge is excluded
+///   (`dropped_conflict_active`) and added to `disabled_after_passive` (`backrun-overlay-graph.ts:L4199-L4226`).
+pub fn filter_passive_edges_against_active(
+    index: &EdgeTopologyIndex,
+    active_edge_ids: &BTreeSet<String>,
+    passive_quotes: &[EdgeQuote],
+    initial_disabled: &BTreeSet<String>,
+) -> PassiveEdgeFilterResult {
+    let mut admitted = Vec::new();
+    let mut dropped_conflict_active = Vec::new();
+    let mut dropped_disabled = Vec::new();
+    let mut dropped_zero_quote = Vec::new();
+    let mut disabled_after_passive = initial_disabled.clone();
+
+    for pq in passive_quotes {
+        if !pq.is_positive() {
+            dropped_zero_quote.push(pq.edge_id.clone());
+            continue;
+        }
+        if active_edge_ids.contains(&pq.edge_id) {
+            continue;
+        }
+        if disabled_after_passive.contains(&pq.edge_id) {
+            dropped_disabled.push(pq.edge_id.clone());
+            continue;
+        }
+        let conflicts = active_edge_ids
+            .iter()
+            .any(|act_id| shares_physical_resource(index, &pq.edge_id, act_id));
+        if conflicts {
+            dropped_conflict_active.push(pq.edge_id.clone());
+            disabled_after_passive.insert(pq.edge_id.clone());
+            continue;
+        }
+        admitted.push(pq.clone());
+    }
+
+    PassiveEdgeFilterResult {
+        admitted,
+        dropped_conflict_active,
+        dropped_disabled,
+        dropped_zero_quote,
+        disabled_after_passive,
+    }
+}
+
+/// Deduplicates R2 probe candidate edges by `(instance_key, token_in, token_out)` BEFORE
+/// applying `max_probe_edges` cap (`victim-evaluator.ts:L1961-L1986`, `P0-C2`).
+///
+/// Preserves first-seen key order; within each `(instance_key, token_in, token_out)` bucket,
+/// prefers call-target edges over non-call-target edges and higher base quote rate
+/// (`cand_out * prev_in > prev_out * cand_in`) via exact `U512` cross-multiplication.
+pub fn dedup_r2_probe_edges_by_pool_dir(
+    index: &EdgeTopologyIndex,
+    edge_ids: &[String],
+    base_quotes: &HashMap<String, (U256, U256)>,
+    call_target_ids: &HashSet<String>,
+) -> Vec<String> {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum DedupKey {
+        PoolDir(String, Address, Address),
+        RawEdge(String),
+    }
+
+    struct BestEntry {
+        eid: String,
+        out: U256,
+        inp: U256,
+    }
+
+    let mut best_by_key: HashMap<DedupKey, BestEntry> = HashMap::with_capacity(edge_ids.len());
+    let mut order: Vec<DedupKey> = Vec::with_capacity(edge_ids.len());
+
+    for eid in edge_ids {
+        let Some(rec) = index.get_edge(eid) else {
+            let key = DedupKey::RawEdge(eid.clone());
+            if let std::collections::hash_map::Entry::Vacant(slot) = best_by_key.entry(key.clone())
+            {
+                slot.insert(BestEntry {
+                    eid: eid.clone(),
+                    out: U256::from(1u64),
+                    inp: U256::from(1u64),
+                });
+                order.push(key);
+            }
+            continue;
+        };
+
+        let key = DedupKey::PoolDir(rec.instance_key.clone(), rec.token_in, rec.token_out);
+        let (inp, out) = base_quotes
+            .get(eid)
+            .copied()
+            .filter(|(i, o)| !i.is_zero() && !o.is_zero())
+            .unwrap_or((U256::from(1u64), U256::from(1u64)));
+
+        match best_by_key.get_mut(&key) {
+            None => {
+                best_by_key.insert(
+                    key.clone(),
+                    BestEntry {
+                        eid: eid.clone(),
+                        out,
+                        inp,
+                    },
+                );
+                order.push(key);
+            }
+            Some(prev) => {
+                let prev_is_ct = call_target_ids.contains(&prev.eid);
+                let cand_is_ct = call_target_ids.contains(eid);
+                let better_rate =
+                    U512::from(out) * U512::from(prev.inp) > U512::from(prev.out) * U512::from(inp);
+                if (!prev_is_ct || cand_is_ct) && better_rate {
+                    prev.eid = eid.clone();
+                    prev.out = out;
+                    prev.inp = inp;
+                }
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(order.len());
+    for k in order {
+        if let Some(entry) = best_by_key.remove(&k) {
+            result.push(entry.eid);
+        }
+    }
+    result
+}
+
+/// Output of [`select_r2_probe_slice`] (`P0-C2`): deduped BEFORE `max_probe_edges` cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct R2ProbeSlicePlan {
+    pub deduplicated_count: usize,
+    pub target_slice: Vec<String>,
+    pub capped_edge_ids: Vec<String>,
+    pub deferred_cold_edge_ids: Vec<String>,
+}
+
+/// Applies `(instance_key, token_in, token_out)` dedup FIRST, then enforces `max_probe_edges` cap
+/// (`victim-evaluator.ts:L1988-L2035`, `P0-C2`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_r2_probe_slice<F>(
+    index: &EdgeTopologyIndex,
+    base_quotes: &HashMap<String, (U256, U256)>,
+    direct_physical_ids: &[String],
+    call_target_ids: &[String],
+    dependency_ids: &[String],
+    max_probe_edges: usize,
+    allow_full_dependency_probe: bool,
+    mut is_fast_ready: F,
+) -> R2ProbeSlicePlan
+where
+    F: FnMut(&str) -> bool,
+{
+    let call_target_set: HashSet<String> = call_target_ids.iter().cloned().collect();
+    let direct_physical =
+        dedup_r2_probe_edges_by_pool_dir(index, direct_physical_ids, base_quotes, &call_target_set);
+    let direct_set: HashSet<&str> = direct_physical.iter().map(String::as_str).collect();
+
+    let mut indirect_raw = Vec::with_capacity(call_target_ids.len() + dependency_ids.len());
+    indirect_raw.extend(call_target_ids.iter().cloned());
+    for dep in dependency_ids {
+        if !direct_set.contains(dep.as_str()) && !call_target_set.contains(dep) {
+            indirect_raw.push(dep.clone());
+        }
+    }
+    let indirect =
+        dedup_r2_probe_edges_by_pool_dir(index, &indirect_raw, base_quotes, &call_target_set);
+    let deduplicated_count = direct_physical.len() + indirect.len();
+
+    let mut fast_target = Vec::new();
+    let mut deferred_cold = Vec::new();
+    let mut capped = Vec::new();
+
+    for eid in &direct_physical {
+        if fast_target.len() >= max_probe_edges {
+            capped.push(eid.clone());
+        } else {
+            fast_target.push(eid.clone());
+        }
+    }
+
+    let indirect_cap = if allow_full_dependency_probe {
+        max_probe_edges
+    } else {
+        max_probe_edges.min(fast_target.len().saturating_add(12))
+    };
+
+    for eid in &indirect {
+        if fast_target.len() >= indirect_cap {
+            capped.push(eid.clone());
+            continue;
+        }
+        if call_target_set.contains(eid) || allow_full_dependency_probe || is_fast_ready(eid) {
+            fast_target.push(eid.clone());
+        } else {
+            if deferred_cold.len() < 8 {
+                deferred_cold.push(eid.clone());
+            }
+            capped.push(eid.clone());
+        }
+    }
+
+    let target_slice = if !fast_target.is_empty() {
+        fast_target
+    } else {
+        let fallback_cap = max_probe_edges.min(8);
+        let mut all_dedup = Vec::with_capacity(deduplicated_count);
+        all_dedup.extend(direct_physical);
+        all_dedup.extend(indirect);
+        let chosen: Vec<String> = all_dedup.into_iter().take(fallback_cap).collect();
+        let chosen_set: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+        deferred_cold.retain(|id| !chosen_set.contains(id.as_str()));
+        capped.retain(|id| !chosen_set.contains(id.as_str()));
+        chosen
+    };
+
+    R2ProbeSlicePlan {
+        deduplicated_count,
+        target_slice,
+        capped_edge_ids: capped,
+        deferred_cold_edge_ids: deferred_cold,
+    }
+}
+
+// ============================================================================
+// 2. Bidirectional Transient `extraMarks` Derivation & Valuation (`P0-C5`)
+// ============================================================================
+
+/// Derives transient `extraMarks` for unmarked tokens touched by overlay quotes
+/// (`backrun-overlay-graph.ts:L4027-L4145`, `P0-C5`).
+///
+/// Strictly requires **bidirectional** liquidity (`marked -> T` AND `T -> marked`) over up to
+/// 2 fixpoint passes so 1-sided unmarked tokens stay unvalued and are never fabricated.
+/// When multiple outgoing edges `T -> marked` exist, selects the highest rational rate
+/// `amount_out * m_out.num / (amount_in * m_out.den)`.
+pub fn derive_bidirectional_extra_marks(
+    index: &EdgeTopologyIndex,
+    base_marks: &BTreeMap<Address, TokenMarkRate>,
+    overlay_quotes: &[EdgeQuote],
+    base_quotes: &[EdgeQuote],
+    disabled_edge_ids: &BTreeSet<String>,
+    public_quote_edge_ids: &BTreeSet<String>,
+) -> BTreeMap<Address, TokenMarkRate> {
+    let mut overlay_by_id: HashMap<&str, (&EdgeTopologyRecord, &EdgeQuote)> = HashMap::new();
+    let mut unmarked_tokens: BTreeSet<Address> = BTreeSet::new();
+
+    for q in overlay_quotes {
+        if !q.is_positive() || disabled_edge_ids.contains(&q.edge_id) {
+            continue;
+        }
+        let Some(edge) = index.get_edge(&q.edge_id) else {
+            continue;
+        };
+        if !edge.conversion {
+            continue;
+        }
+        overlay_by_id.insert(q.edge_id.as_str(), (edge, q));
+        if !base_marks.contains_key(&edge.token_in) {
+            unmarked_tokens.insert(edge.token_in);
+        }
+        if !base_marks.contains_key(&edge.token_out) {
+            unmarked_tokens.insert(edge.token_out);
+        }
+    }
+
+    if unmarked_tokens.is_empty() {
+        return BTreeMap::new();
+    }
+
+    // Build combined eligible quote pool (overlay overrides base for same edge_id;
+    // excludes disabled edges, public quotes, and standing-position edges).
+    let mut in_by_tok: HashMap<Address, Vec<(&EdgeTopologyRecord, U256, U256)>> = HashMap::new();
+    let mut out_by_tok: HashMap<Address, Vec<(&EdgeTopologyRecord, U256, U256)>> = HashMap::new();
+
+    for (eid, &(edge, q)) in &overlay_by_id {
+        if public_quote_edge_ids.contains(*eid) || edge.leaves_standing_position {
+            continue;
+        }
+        if unmarked_tokens.contains(&edge.token_out) {
+            in_by_tok
+                .entry(edge.token_out)
+                .or_default()
+                .push((edge, q.amount_in, q.amount_out));
+        }
+        if unmarked_tokens.contains(&edge.token_in) {
+            out_by_tok
+                .entry(edge.token_in)
+                .or_default()
+                .push((edge, q.amount_in, q.amount_out));
+        }
+    }
+
+    for bq in base_quotes {
+        if !bq.is_positive()
+            || disabled_edge_ids.contains(&bq.edge_id)
+            || public_quote_edge_ids.contains(&bq.edge_id)
+            || overlay_by_id.contains_key(bq.edge_id.as_str())
+        {
+            continue;
+        }
+        let Some(edge) = index.get_edge(&bq.edge_id) else {
+            continue;
+        };
+        if !edge.conversion || edge.leaves_standing_position {
+            continue;
+        }
+        if unmarked_tokens.contains(&edge.token_out) {
+            in_by_tok
+                .entry(edge.token_out)
+                .or_default()
+                .push((edge, bq.amount_in, bq.amount_out));
+        }
+        if unmarked_tokens.contains(&edge.token_in) {
+            out_by_tok
+                .entry(edge.token_in)
+                .or_default()
+                .push((edge, bq.amount_in, bq.amount_out));
+        }
+    }
+
+    let mut extra_marks: BTreeMap<Address, TokenMarkRate> = BTreeMap::new();
+    for _pass in 0..2 {
+        if unmarked_tokens.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        let pending: Vec<Address> = unmarked_tokens.iter().copied().collect();
+        for tok in pending {
+            let has_in_from_marked = in_by_tok.get(&tok).is_some_and(|edges| {
+                edges.iter().any(|(e, _, _)| {
+                    base_marks.contains_key(&e.token_in) || extra_marks.contains_key(&e.token_in)
+                })
+            });
+            if !has_in_from_marked {
+                continue;
+            }
+
+            let mut best_mark: Option<TokenMarkRate> = None;
+            if let Some(edges) = out_by_tok.get(&tok) {
+                for &(e, amt_in, amt_out) in edges {
+                    let m_out = base_marks
+                        .get(&e.token_out)
+                        .or_else(|| extra_marks.get(&e.token_out));
+                    let Some(m_out) = m_out else {
+                        continue;
+                    };
+                    if !m_out.is_valid() {
+                        continue;
+                    }
+                    let num = u256_to_biguint(amt_out) * &m_out.num;
+                    let den = u256_to_biguint(amt_in) * &m_out.den;
+                    if num.bits() == 0 || den.bits() == 0 {
+                        continue;
+                    }
+                    let is_better = match &best_mark {
+                        None => true,
+                        Some(best) => (&num * &best.den) > (&best.num * &den),
+                    };
+                    if is_better {
+                        best_mark = Some(TokenMarkRate { num, den });
+                    }
+                }
+            }
+
+            if let Some(mark) = best_mark {
+                extra_marks.insert(tok, mark);
+                unmarked_tokens.remove(&tok);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    extra_marks
+}
+
+/// Overlay edge admission status for enumeration (`backrun-overlay-graph.ts:L4147-L4260`, `P0-C5`, `P0-D2`).
+///
+/// Any edge whose input or output token lacks a mark in `base_marks ∪ extra_marks` MUST be
+/// classified as `DroppedUnvalued` and excluded from enumeration (**BANNED** fabricating `val_float = 1.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EdgeValuationStatus {
+    Admitted {
+        val_num: BigUint,
+        val_den: BigUint,
+        val_float: f64,
+        quote_float: f64,
+        improved: bool,
+    },
+    DroppedZeroQuote,
+    DroppedDisabled,
+    DroppedNoSlot,
+    DroppedConflictActive,
+    /// Strictly excluded from enumeration — NEVER fabricates `val_float = 1.0`!
+    DroppedUnvalued {
+        improved: bool,
+    },
+}
+
+impl EdgeValuationStatus {
+    pub fn is_admitted(&self) -> bool {
+        matches!(self, Self::Admitted { .. })
+    }
+
+    pub const fn status_str(&self) -> &'static str {
+        match self {
+            Self::Admitted { .. } => "admitted",
+            Self::DroppedZeroQuote => "dropped_zero_quote",
+            Self::DroppedDisabled => "dropped_disabled",
+            Self::DroppedNoSlot => "dropped_no_slot",
+            Self::DroppedConflictActive => "dropped_conflict_active",
+            Self::DroppedUnvalued { .. } => "dropped_unvalued",
+        }
+    }
+}
+
+/// Evaluates a single overlay edge quote against `base_marks ∪ extra_marks` (`P0-C5`).
+///
+/// Strictly refuses to admit unvalued edges (`DroppedUnvalued`); NEVER sets `val_float = 1.0`
+/// for missing marks!
+pub fn evaluate_overlay_edge_valuation(
+    index: &EdgeTopologyIndex,
+    quote: &EdgeQuote,
+    has_slot: bool,
+    disabled_edge_ids: &BTreeSet<String>,
+    base_quote: Option<(U256, U256)>,
+    base_marks: &BTreeMap<Address, TokenMarkRate>,
+    extra_marks: &BTreeMap<Address, TokenMarkRate>,
+) -> EdgeValuationStatus {
+    if !quote.is_positive() {
+        return EdgeValuationStatus::DroppedZeroQuote;
+    }
+    if disabled_edge_ids.contains(&quote.edge_id) {
+        return EdgeValuationStatus::DroppedDisabled;
+    }
+    let Some(edge) = index.get_edge(&quote.edge_id) else {
+        return EdgeValuationStatus::DroppedNoSlot;
+    };
+    if !has_slot || !edge.conversion {
+        return EdgeValuationStatus::DroppedNoSlot;
+    }
+
+    let improved = match base_quote {
+        Some((b_in, b_out)) if !b_in.is_zero() && !b_out.is_zero() => {
+            U512::from(quote.amount_out) * U512::from(b_in)
+                > U512::from(b_out) * U512::from(quote.amount_in)
+        }
+        _ => true,
+    };
+
+    let m_in = base_marks
+        .get(&edge.token_in)
+        .or_else(|| extra_marks.get(&edge.token_in));
+    let m_out = base_marks
+        .get(&edge.token_out)
+        .or_else(|| extra_marks.get(&edge.token_out));
+
+    let (Some(m_in), Some(m_out)) = (m_in, m_out) else {
+        return EdgeValuationStatus::DroppedUnvalued { improved };
+    };
+    if !m_in.is_valid() || !m_out.is_valid() {
+        return EdgeValuationStatus::DroppedUnvalued { improved };
+    }
+
+    let num_bu = u256_to_biguint(quote.amount_out);
+    let den_bu = u256_to_biguint(quote.amount_in);
+    let quote_float = biguint_ratio_f64(&num_bu, &den_bu);
+    let val_num = &num_bu * &m_out.num * &m_in.den;
+    let val_den = &den_bu * &m_out.den * &m_in.num;
+    let val_float = biguint_ratio_f64(&val_num, &val_den);
+    if !val_float.is_finite() || val_float <= 0.0 || !quote_float.is_finite() || quote_float <= 0.0
+    {
+        return EdgeValuationStatus::DroppedUnvalued { improved };
+    }
+
+    EdgeValuationStatus::Admitted {
+        val_num,
+        val_den,
+        val_float,
+        quote_float,
+        improved,
+    }
+}
+
+// ============================================================================
+// 3. Decimals-Accurate WETH Conversion, Capacity Scoring & Seat Prep (`P0-B2/B7/C5/C7`)
+//    (Feeds INTO and consumes FROM existing `closure::select_r3a_seats` — ZERO duplication!)
+// ============================================================================
+
+/// Constructs an exact [`TokenMarkRate`] from a human 1-token WETH price (`weth_wei_per_one_token`)
+/// and exact ERC-20 `token_decimals` (e.g., `6` for USDC/USDT, `8` for WBTC, `18` for DAI/WETH).
+pub fn token_rate_from_weth_price_with_decimals(
+    weth_wei_per_one_token: U256,
+    token_decimals: u8,
+) -> Option<TokenMarkRate> {
+    if weth_wei_per_one_token.is_zero() {
+        return None;
+    }
+    let scale = BigUint::from(10u32).pow(u32::from(token_decimals));
+    Some(TokenMarkRate {
+        num: u256_to_biguint(weth_wei_per_one_token),
+        den: scale,
+    })
+}
+
+/// Converts `raw_amount` of an ERC-20 token with `token_decimals` into exact WETH wei
+/// using `floor(raw_amount * weth_wei_per_one_token / 10^token_decimals)` (`P0-C5`).
+pub fn convert_token_amount_to_weth_wei_with_decimals(
+    raw_amount: U256,
+    weth_wei_per_one_token: U256,
+    token_decimals: u8,
+) -> Option<U256> {
+    if raw_amount.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let rate = token_rate_from_weth_price_with_decimals(weth_wei_per_one_token, token_decimals)?;
+    let val = (u256_to_biguint(raw_amount) * &rate.num) / &rate.den;
+    biguint_to_u256_checked(&val)
+}
+
+/// Converts `raw_amount` of `token` into WETH wei via conservative floor division
+/// `floor(raw_amount * rate.num / rate.den)` (`backrun-overlay-graph.ts:L4877-L4886`, `P0-C5`).
+pub fn convert_token_amount_to_weth_wei(
+    token: Address,
+    raw_amount: U256,
+    rate: Option<&TokenMarkRate>,
+    weth_address: Address,
+) -> Option<U256> {
+    if raw_amount.is_zero() {
+        return Some(U256::ZERO);
+    }
+    if token == weth_address || token == Address::ZERO {
+        return Some(raw_amount);
+    }
+    let r = rate.filter(|m| m.is_valid())?;
+    let val = (u256_to_biguint(raw_amount) * &r.num) / &r.den;
+    biguint_to_u256_checked(&val)
+}
+
+/// Converts WETH wei notional into raw units of `token` via floor division
+/// `floor(weth_wei * rate.den / rate.num)` (`backrun-overlay-graph.ts:L4889-L4897`).
+pub fn convert_weth_wei_to_token_amount(
+    token: Address,
+    weth_wei: U256,
+    rate: Option<&TokenMarkRate>,
+    weth_address: Address,
+) -> Option<U256> {
+    if weth_wei.is_zero() {
+        return Some(U256::ZERO);
+    }
+    if token == weth_address {
+        return Some(weth_wei);
+    }
+    let r = rate.filter(|m| m.is_valid())?;
+    let raw = (u256_to_biguint(weth_wei) * &r.den) / &r.num;
+    if raw.bits() == 0 {
+        return None;
+    }
+    biguint_to_u256_checked(&raw)
+}
+
+/// Hop-by-hop conservative floor valuation along a 1-hop or 2-hop quote path to WETH
+/// (`backrun-overlay-graph.ts:L4883-L4885`).
+pub fn value_token_via_path_to_weth(
+    raw_amount: U256,
+    hops_in_out: &[(U256, U256)],
+) -> Option<U256> {
+    if raw_amount.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let mut cur = u256_to_biguint(raw_amount);
+    for &(amt_in, amt_out) in hops_in_out {
+        if amt_in.is_zero() || amt_out.is_zero() {
+            return None;
+        }
+        cur = (cur * u256_to_biguint(amt_out)) / u256_to_biguint(amt_in);
+    }
+    biguint_to_u256_checked(&cur)
+}
+
+/// Exact `min(in_weth) * min(depth_score)` cycle capacity scoring (`victim-evaluator.ts:L2874-L2902`, `P0-C5`).
+///
+/// Key invariants:
+/// 1. Prefers current-frame active/overlay quote over base quote per leg.
+/// 2. Reduces `bottleneck_in_weth` ONLY across legs with positive WETH valuation (`in_weth > 0`).
+/// 3. Folds `min_positive_depth` ONLY across legs with positive `in_weth` AND `Some(score)` where
+///    `score.is_finite() && score > 0.0` — **SKIPS** missing (`None`), `NaN`, or `<= 0` scores
+///    (NEVER defaulting a missing leg's score to `0` or `1` when another leg carries a real score!).
+/// 4. Multiplies `bottleneck_in_weth * clamp(trunc(min_positive_depth), 1, 100_000)` (or `* 1`
+///    only when NO leg in the cycle had a positive `depth_score`).
+pub fn estimate_cycle_capacity_weth(
+    edge_ids: &[String],
+    index: &EdgeTopologyIndex,
+    active_quotes: &HashMap<String, (U256, U256)>,
+    base_quotes: &HashMap<String, (U256, U256)>,
+    token_marks: &BTreeMap<Address, TokenMarkRate>,
+    weth_address: Address,
+) -> BigUint {
+    let mut bottleneck: Option<U256> = None;
+    let mut min_positive_score: Option<f64> = None;
+
+    for eid in edge_ids {
+        let Some(edge_rec) = index.get_edge(eid) else {
+            continue;
+        };
+        let quote = active_quotes
+            .get(eid)
+            .or_else(|| base_quotes.get(eid))
+            .copied();
+        let Some((amt_in, _)) = quote else {
+            continue;
+        };
+        if amt_in.is_zero() {
+            continue;
+        }
+        let in_weth = convert_token_amount_to_weth_wei(
+            edge_rec.token_in,
+            amt_in,
+            token_marks.get(&edge_rec.token_in),
+            weth_address,
+        )
+        .unwrap_or(U256::ZERO);
+        if in_weth.is_zero() {
+            continue;
+        }
+        bottleneck = Some(match bottleneck {
+            None => in_weth,
+            Some(cur) => cur.min(in_weth),
+        });
+        if let Some(score) = edge_rec.depth_score {
+            if score.is_finite() && score > 0.0 {
+                min_positive_score = Some(match min_positive_score {
+                    None => score,
+                    Some(cur) => cur.min(score),
+                });
+            }
+        }
+    }
+
+    let Some(bn) = bottleneck else {
+        return BigUint::from(0u32);
+    };
+    let depth_multiplier = match min_positive_score {
+        Some(s) => {
+            let truncated = s.trunc();
+            if truncated >= MAX_DEPTH_SCORE_MULTIPLIER as f64 {
+                MAX_DEPTH_SCORE_MULTIPLIER
+            } else if truncated <= 1.0 {
+                1u64
+            } else {
+                truncated as u64
+            }
+        }
+        None => 1u64,
+    };
+    u256_to_biguint(bn) * BigUint::from(depth_multiplier)
+}
+
+/// Computes the unified `pool_set_key` matching TS `instanceKey` (`victim-evaluator.ts:L2792-L2795`, `P0-C7`).
+pub fn compute_pool_set_key(edge_ids: &[String], index: &EdgeTopologyIndex) -> String {
+    let mut keys: Vec<&str> = edge_ids
+        .iter()
+        .map(|eid| {
+            index
+                .get_edge(eid)
+                .map(|e| e.instance_key.as_str())
+                .unwrap_or(eid.as_str())
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.join("|")
+}
+
+/// Rotation-invariant canonical cycle route key (`[a, b, c] == [b, c, a] == [c, a, b]`),
+/// identical to `closure::canonical_cycle_route_key`.
+pub fn canonical_cycle_route_key_compat(edge_ids: &[String]) -> String {
+    let n = edge_ids.len();
+    if n == 0 {
+        return String::new();
+    }
+    if n == 1 {
+        return edge_ids[0].clone();
+    }
+    let mut best = edge_ids.join("->");
+    let mut cur = String::with_capacity(best.len());
+    for start in 1..n {
+        cur.clear();
+        cur.push_str(&edge_ids[start]);
+        for k in 1..n {
+            cur.push_str("->");
+            cur.push_str(&edge_ids[(start + k) % n]);
+        }
+        if cur < best {
+            best.clear();
+            best.push_str(&cur);
+        }
+    }
+    best
+}
+
+/// Maps cycle hop count to its independent bucket index (`P0-C7`):
+/// - `<= 2` -> `0` (2-hop)
+/// - `3` -> `1` (3-hop)
+/// - `4` -> `2` (4-hop — **strictly independent!**)
+/// - `>= 5` -> `3` (5..=6-hop — NEVER mixed into 4-hop bucket!)
+#[inline]
+pub const fn hop_bucket_index(hops: usize) -> usize {
+    if hops <= 2 {
+        0
+    } else if hops == 3 {
+        1
+    } else if hops == 4 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Raw enumerated cycle before hop-bucket ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumeratedCycleCandidate {
+    pub edge_ids: Vec<String>,
+    pub spread_num: BigUint,
+    pub spread_den: BigUint,
+    pub spread_bps: f64,
+    pub hops: usize,
+}
+
+/// Ranked enumerated cycle carrying exact 1-based `in_bucket_rank` (with independent 4-hop bucket)
+/// and `merged_rank` (`backrun-overlay-graph.ts:L3678-L3730`, `P0-C7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedCycleCandidate {
+    pub edge_ids: Vec<String>,
+    pub spread_num: BigUint,
+    pub spread_den: BigUint,
+    pub spread_bps: f64,
+    pub hops: usize,
+    pub hop_bucket: usize,
+    pub in_bucket_rank: usize,
+    pub merged_rank: usize,
+}
+
+fn cmp_enumerated_spread_desc(
+    a: &EnumeratedCycleCandidate,
+    b: &EnumeratedCycleCandidate,
+) -> Ordering {
+    let sa = a.spread_bps;
+    let sb = b.spread_bps;
+    if sa > 0.0 && sb > 0.0 && sa.is_finite() && sb.is_finite() {
+        let diff_f = sb - sa;
+        let tol = (sa + sb + 10_000.0) * 1e-9;
+        if diff_f > tol {
+            return Ordering::Greater;
+        }
+        if diff_f < -tol {
+            return Ordering::Less;
+        }
+    }
+    let lhs = &b.spread_num * &a.spread_den;
+    let rhs = &a.spread_num * &b.spread_den;
+    lhs.cmp(&rhs).then_with(|| a.hops.cmp(&b.hops))
+}
+
+fn cmp_ranked_spread_desc(a: &RankedCycleCandidate, b: &RankedCycleCandidate) -> Ordering {
+    let sa = a.spread_bps;
+    let sb = b.spread_bps;
+    if sa > 0.0 && sb > 0.0 && sa.is_finite() && sb.is_finite() {
+        let diff_f = sb - sa;
+        let tol = (sa + sb + 10_000.0) * 1e-9;
+        if diff_f > tol {
+            return Ordering::Greater;
+        }
+        if diff_f < -tol {
+            return Ordering::Less;
+        }
+    }
+    let lhs = &b.spread_num * &a.spread_den;
+    let rhs = &a.spread_num * &b.spread_den;
+    lhs.cmp(&rhs).then_with(|| a.hops.cmp(&b.hops))
+}
+
+/// Buckets enumerated cycles into 4 independent hop buckets (`<=2`, `3`, `4`, `>=5`),
+/// assigns exact 1-based `in_bucket_rank` inside each bucket (preserving an independent 4-hop
+/// bucket so 5–6 hop cycles NEVER mix into 4-hop `in_bucket_rank`), applies round-robin capping
+/// at `max_candidates`, and assigns 1-based `merged_rank` (`P0-C7`).
+pub fn bucket_and_rank_enumerated_cycles(
+    raw_candidates: Vec<EnumeratedCycleCandidate>,
+    max_candidates: usize,
+) -> Vec<RankedCycleCandidate> {
+    if raw_candidates.is_empty() || max_candidates == 0 {
+        return Vec::new();
+    }
+    let total = raw_candidates.len();
+    let mut buckets: [Vec<EnumeratedCycleCandidate>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for cand in raw_candidates {
+        let bi = hop_bucket_index(cand.hops);
+        buckets[bi].push(cand);
+    }
+
+    let mut ranked_buckets: [Vec<RankedCycleCandidate>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (bi, mut b) in buckets.into_iter().enumerate() {
+        if b.len() > 1 {
+            b.sort_by(cmp_enumerated_spread_desc);
+        }
+        ranked_buckets[bi] = b
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| RankedCycleCandidate {
+                edge_ids: c.edge_ids,
+                spread_num: c.spread_num,
+                spread_den: c.spread_den,
+                spread_bps: c.spread_bps,
+                hops: c.hops,
+                hop_bucket: bi,
+                in_bucket_rank: idx + 1,
+                merged_rank: 0,
+            })
+            .collect();
+    }
+
+    let mut selected: Vec<RankedCycleCandidate> = Vec::with_capacity(total.min(max_candidates));
+    if total <= max_candidates {
+        for b in ranked_buckets {
+            selected.extend(b);
+        }
+    } else {
+        let mut rank = 0usize;
+        while selected.len() < max_candidates {
+            let mut progressed = false;
+            for b in &ranked_buckets {
+                if let Some(item) = b.get(rank) {
+                    selected.push(item.clone());
+                    progressed = true;
+                    if selected.len() >= max_candidates {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+            rank += 1;
+        }
+    }
+
+    if selected.len() > 1 {
+        selected.sort_by(cmp_ranked_spread_desc);
+    }
+    for (idx, item) in selected.iter_mut().enumerate() {
+        item.merged_rank = idx + 1;
+    }
+    selected
+}
+
+/// Resolves R3a `fine_top_k` (`P0-B2`):
+/// when `multi_cycle_packing_enabled == true`, ALWAYS returns at least `28` (`MULTI_CYCLE_FINE_TOP_K`)
+/// so seats #4–28 receive fine sizing for disjoint multi-cycle packing — NEVER degrades to `3`!
+pub fn resolve_r3a_fine_top_k(
+    multi_cycle_packing_enabled: bool,
+    requested_fine_top_k: Option<usize>,
+) -> usize {
+    if multi_cycle_packing_enabled {
+        requested_fine_top_k.map_or(MULTI_CYCLE_FINE_TOP_K, |k| k.max(MULTI_CYCLE_FINE_TOP_K))
+    } else {
+        requested_fine_top_k
+            .filter(|&k| k > 0)
+            .unwrap_or(COMPACT_FINE_TOP_K)
+    }
+}
+
+/// Mirror of `closure::R3aFilterReason` for standalone prep/post-processing without duplicating
+/// `closure::select_r3a_seats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeatFilterReason {
+    ScanCap,
+    DuplicatePoolSet,
+    RejectCachePool,
+    RejectCacheOverlayWatermark,
+    RejectCacheRoute,
+    SeatCap,
+    DeadlineExpired,
+}
+
+impl SeatFilterReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ScanCap => "scan_cap",
+            Self::DuplicatePoolSet => "duplicate_pool_set",
+            Self::RejectCachePool => "reject_cache_pool",
+            Self::RejectCacheOverlayWatermark => "reject_cache_overlay_watermark",
+            Self::RejectCacheRoute => "reject_cache_route",
+            Self::SeatCap => "seat_cap",
+            Self::DeadlineExpired => "deadline_expired",
+        }
+    }
+}
+
+/// Prepared R3a candidate ready to convert 1:1 into `closure::R3aSeatCandidateInput`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedSeatCandidate {
+    pub edge_ids: Vec<String>,
+    pub pool_set_key: String,
+    pub spread_bps: f64,
+    pub capacity_weth: BigUint,
+    pub pre_filter_reason: Option<SeatFilterReason>,
+    pub hops: usize,
+    pub in_bucket_rank: usize,
+    pub merged_rank: usize,
+}
+
+/// Inputs to [`prepare_r3a_seat_selection`].
+pub struct R3aSeatPrepInput<'a> {
+    pub ranked_candidates: &'a [RankedCycleCandidate],
+    /// Optional per-candidate pre-filter reason (same length as `ranked_candidates`, or empty).
+    pub pre_filter_reasons: &'a [Option<SeatFilterReason>],
+    pub index: &'a EdgeTopologyIndex,
+    pub active_quotes: &'a HashMap<String, (U256, U256)>,
+    pub base_quotes: &'a HashMap<String, (U256, U256)>,
+    pub token_marks: &'a BTreeMap<Address, TokenMarkRate>,
+    pub weth_address: Address,
+    pub disabled_edge_ids: &'a BTreeSet<String>,
+    pub rejected_pool_instance_keys: &'a HashSet<String>,
+    pub touched_instance_keys: &'a HashSet<String>,
+    pub incumbent_route_edge_ids: Option<&'a [String]>,
+    pub max_cycles: usize,
+    pub distinct_scan_cap: usize,
+    pub multi_cycle_packing_enabled: bool,
+    pub requested_fine_top_k: Option<usize>,
+}
+
+/// Complete prepared payload feeding directly INTO `closure::select_r3a_seats` (`P0-B2`, `P0-B7`, `P0-C5`, `P0-C7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedR3aSeatSelection {
+    pub candidates: Vec<PreparedSeatCandidate>,
+    pub max_cycles: usize,
+    pub distinct_scan_cap: usize,
+    pub has_capacity: bool,
+    pub fine_top_k: usize,
+    pub incumbent_route_keys: Vec<String>,
+    pub synthesized_incumbent: Option<PreparedSeatCandidate>,
+    pub incumbent_explicitly_invalidated: bool,
+    pub post_dedup_distinct_count: usize,
+}
+
+/// Prepares ranked candidates, unified `pool_set_key`s, `min(in_weth) * min(depth_score)` capacities,
+/// `fine_top_k`, and **post-dedup** Seat #1 incumbent synthesis to feed directly INTO
+/// `closure::select_r3a_seats` (ZERO duplication of `select_r3a_seats`!).
+///
+/// Key `P0-B7` guarantee: checks whether `incumbent_route_edge_ids` survived same-pool dedup
+/// **AFTER** `pool_set_key` deduplication and pre-filter checks. If the incumbent was absent OR
+/// shadowed by another route sharing the same `pool_set_key`, synthesizes `synthesized_incumbent`
+/// so `closure::select_r3a_seats` pins it directly to Seat #1 (`-1` sentinel)!
+pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSeatSelection {
+    let scan_cap = if input.distinct_scan_cap == 0 {
+        usize::MAX
+    } else {
+        input.distinct_scan_cap
+    };
+
+    let mut prepared = Vec::with_capacity(input.ranked_candidates.len());
+    let mut seen_pool_sets: HashSet<String> = HashSet::with_capacity(input.ranked_candidates.len());
+    let mut post_dedup_route_keys: HashSet<String> = HashSet::new();
+    let mut post_dedup_distinct_count = 0usize;
+
+    for (idx, cand) in input.ranked_candidates.iter().enumerate() {
+        let pool_set_key = compute_pool_set_key(&cand.edge_ids, input.index);
+        let capacity_weth = estimate_cycle_capacity_weth(
+            &cand.edge_ids,
+            input.index,
+            input.active_quotes,
+            input.base_quotes,
+            input.token_marks,
+            input.weth_address,
+        );
+        let pre_filter_reason = input.pre_filter_reasons.get(idx).copied().flatten();
+
+        // Mirror the exact same-pool dedup + scan-cap + pre-filter survival condition of
+        // `closure::select_r3a_seats` so we know with 100% accuracy whether the incumbent
+        // survived into `distinct` POST-DEDUP!
+        if post_dedup_distinct_count < scan_cap
+            && seen_pool_sets.insert(pool_set_key.clone())
+            && pre_filter_reason.is_none()
+        {
+            post_dedup_distinct_count += 1;
+            post_dedup_route_keys.insert(canonical_cycle_route_key_compat(&cand.edge_ids));
+        }
+
+        prepared.push(PreparedSeatCandidate {
+            edge_ids: cand.edge_ids.clone(),
+            pool_set_key,
+            spread_bps: cand.spread_bps,
+            capacity_weth,
+            pre_filter_reason,
+            hops: cand.hops,
+            in_bucket_rank: cand.in_bucket_rank,
+            merged_rank: cand.merged_rank,
+        });
+    }
+
+    // Post-dedup incumbent validation & synthesis (`victim-evaluator.ts:L2904-L2953`, `P0-B7`).
+    let mut incumbent_route_keys = Vec::new();
+    let mut synthesized_incumbent = None;
+    let mut incumbent_explicitly_invalidated = false;
+
+    if let Some(inc_edges) = input.incumbent_route_edge_ids.filter(|e| e.len() >= 2) {
+        let inc_route_key = canonical_cycle_route_key_compat(inc_edges);
+        let mut can_synthesize = true;
+        let mut prod_num = BigUint::from(1u32);
+        let mut prod_den = BigUint::from(1u32);
+
+        for eid in inc_edges {
+            let Some(edge_rec) = input.index.get_edge(eid) else {
+                incumbent_explicitly_invalidated = true;
+                can_synthesize = false;
+                break;
+            };
+            if input.disabled_edge_ids.contains(eid) {
+                incumbent_explicitly_invalidated = true;
+                can_synthesize = false;
+                break;
+            }
+            let is_untouched_rejected_pool = !input.active_quotes.contains_key(eid)
+                && !input.touched_instance_keys.contains(&edge_rec.instance_key)
+                && !input.touched_instance_keys.contains(eid)
+                && input
+                    .rejected_pool_instance_keys
+                    .contains(&edge_rec.instance_key);
+            if is_untouched_rejected_pool {
+                incumbent_explicitly_invalidated = true;
+                can_synthesize = false;
+                break;
+            }
+            let q = input
+                .active_quotes
+                .get(eid)
+                .or_else(|| input.base_quotes.get(eid))
+                .copied();
+            let Some((amt_in, amt_out)) = q.filter(|(i, o)| !i.is_zero() && !o.is_zero()) else {
+                can_synthesize = false;
+                break;
+            };
+            prod_num *= u256_to_biguint(amt_out);
+            prod_den *= u256_to_biguint(amt_in);
+        }
+
+        if !incumbent_explicitly_invalidated {
+            incumbent_route_keys.push(inc_route_key.clone());
+            let already_in_post_dedup = post_dedup_route_keys.contains(&inc_route_key);
+            if can_synthesize && !already_in_post_dedup && prod_den.bits() > 0 {
+                let spot_bps = if prod_num > prod_den {
+                    let diff = (&prod_num - &prod_den) * BigUint::from(10_000u32);
+                    let bps = biguint_ratio_f64(&diff, &prod_den).trunc();
+                    if bps.is_finite() && bps > 0.0 {
+                        bps
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                let inc_vec = inc_edges.to_vec();
+                let inc_pool_set_key = compute_pool_set_key(&inc_vec, input.index);
+                let inc_capacity = estimate_cycle_capacity_weth(
+                    &inc_vec,
+                    input.index,
+                    input.active_quotes,
+                    input.base_quotes,
+                    input.token_marks,
+                    input.weth_address,
+                );
+                synthesized_incumbent = Some(PreparedSeatCandidate {
+                    edge_ids: inc_vec,
+                    pool_set_key: inc_pool_set_key,
+                    spread_bps: spot_bps,
+                    capacity_weth: inc_capacity,
+                    pre_filter_reason: None,
+                    hops: inc_edges.len(),
+                    in_bucket_rank: 1,
+                    merged_rank: 1,
+                });
+            }
+        }
+    }
+
+    let fine_top_k = resolve_r3a_fine_top_k(
+        input.multi_cycle_packing_enabled,
+        input.requested_fine_top_k,
+    );
+
+    PreparedR3aSeatSelection {
+        candidates: prepared,
+        max_cycles: input.max_cycles,
+        distinct_scan_cap: input.distinct_scan_cap,
+        has_capacity: true,
+        fine_top_k,
+        incumbent_route_keys,
+        synthesized_incumbent,
+        incumbent_explicitly_invalidated,
+        post_dedup_distinct_count,
+    }
+}
+
+/// Per-candidate fact emitted after consuming `closure::select_r3a_seats` output (`P0-D2`, `P0-C7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedEnumCandidateFact {
+    pub edge_ids: Vec<String>,
+    pub hops: usize,
+    pub in_bucket_rank: usize,
+    pub merged_rank: usize,
+    pub spread_bps: f64,
+    pub selected: bool,
+    pub filter_reason: Option<SeatFilterReason>,
+}
+
+/// Finalized R3a seat list consumed FROM `closure::select_r3a_seats` (`P0-B2`, `P0-B7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedR3aSeats {
+    pub selected_seats: Vec<PreparedSeatCandidate>,
+    pub fine_top_k: usize,
+    pub prior_incumbent_reevaluated: bool,
+    pub incumbent_seat_index: Option<usize>,
+    pub enum_candidate_facts: Vec<FinalizedEnumCandidateFact>,
+}
+
+/// Post-processes the exact `(selected_indices, filter_reasons)` output returned by
+/// `closure::select_r3a_seats` (`-1` denotes `prep.synthesized_incumbent`).
+pub fn post_process_r3a_seats(
+    prep: &PreparedR3aSeatSelection,
+    selected_indices: &[i32],
+    filter_reasons: &[Option<SeatFilterReason>],
+) -> FinalizedR3aSeats {
+    let mut selected_seats = Vec::with_capacity(selected_indices.len());
+    let mut selected_orig_set: HashSet<usize> = HashSet::with_capacity(selected_indices.len());
+
+    for &raw_idx in selected_indices {
+        if raw_idx == -1 {
+            if let Some(ref synth) = prep.synthesized_incumbent {
+                selected_seats.push(synth.clone());
+            }
+        } else if raw_idx >= 0 {
+            let idx = raw_idx as usize;
+            if let Some(cand) = prep.candidates.get(idx) {
+                selected_orig_set.insert(idx);
+                selected_seats.push(cand.clone());
+            }
+        }
+    }
+
+    let incumbent_key_set: HashSet<&str> = prep
+        .incumbent_route_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let incumbent_seat_index = if incumbent_key_set.is_empty() {
+        None
+    } else {
+        selected_seats.iter().position(|seat| {
+            let rkey = canonical_cycle_route_key_compat(&seat.edge_ids);
+            incumbent_key_set.contains(rkey.as_str())
+        })
+    };
+    let prior_incumbent_reevaluated = incumbent_seat_index.is_some();
+
+    let enum_candidate_facts = prep
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let selected = selected_orig_set.contains(&idx);
+            let reason = if selected {
+                None
+            } else {
+                filter_reasons.get(idx).copied().flatten()
+            };
+            FinalizedEnumCandidateFact {
+                edge_ids: c.edge_ids.clone(),
+                hops: c.hops,
+                in_bucket_rank: c.in_bucket_rank,
+                merged_rank: c.merged_rank,
+                spread_bps: c.spread_bps,
+                selected,
+                filter_reason: reason,
+            }
+        })
+        .collect();
+
+    FinalizedR3aSeats {
+        selected_seats,
+        fine_top_k: prep.fine_top_k,
+        prior_incumbent_reevaluated,
+        incumbent_seat_index,
+        enum_candidate_facts,
+    }
+}
+
+// ============================================================================
+// 4. Multi-Cycle `0x16` Packing + Curve `extraResourcePools` + `P0-02` Version Union
+// ============================================================================
+
+/// Per-opportunity quote dependency versions carried by single cycles and unioned across
+/// packed `0x16` multi-cycle bundles (`P0-02`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuoteDependencyVersions {
+    /// `venue_key -> monotonic venueQuoteVersion` ONLY for venues actually used by this opportunity.
+    pub pinned_venue_versions: BTreeMap<String, u64>,
+    /// `shared_contract_address -> monotonic sharedStateVersion` ONLY for shared contracts actually used.
+    pub shared_state_versions: BTreeMap<Address, u64>,
+}
+
+/// Fail-closed conflict error when attempting to union incompatible dependency versions across
+/// packed cycles (`P0-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuoteVersionConflict {
+    VenueVersionMismatch {
+        venue_key: String,
+        existing_version: u64,
+        incoming_version: u64,
+    },
+    SharedStateVersionMismatch {
+        contract: Address,
+        existing_version: u64,
+        incoming_version: u64,
+    },
+}
+
+impl fmt::Display for QuoteVersionConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VenueVersionMismatch {
+                venue_key,
+                existing_version,
+                incoming_version,
+            } => write!(
+                f,
+                "venue version conflict for {venue_key}: {existing_version} != {incoming_version}"
+            ),
+            Self::SharedStateVersionMismatch {
+                contract,
+                existing_version,
+                incoming_version,
+            } => write!(
+                f,
+                "shared state version conflict for {contract:#x}: {existing_version} != {incoming_version}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QuoteVersionConflict {}
+
+impl QuoteDependencyVersions {
+    /// Computes the exact union of `(pinned_venue_versions, shared_state_versions)` across
+    /// all packed cycles (`P0-02`). Fails closed on any conflicting version for the same key.
+    pub fn union_all(items: &[&Self]) -> Result<Self, QuoteVersionConflict> {
+        let mut merged = Self::default();
+        for item in items {
+            for (vk, &ver) in &item.pinned_venue_versions {
+                match merged.pinned_venue_versions.get(vk) {
+                    Some(&existing) if existing != ver => {
+                        return Err(QuoteVersionConflict::VenueVersionMismatch {
+                            venue_key: vk.clone(),
+                            existing_version: existing,
+                            incoming_version: ver,
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        merged.pinned_venue_versions.insert(vk.clone(), ver);
+                    }
+                }
+            }
+            for (&addr, &ver) in &item.shared_state_versions {
+                match merged.shared_state_versions.get(&addr) {
+                    Some(&existing) if existing != ver => {
+                        return Err(QuoteVersionConflict::SharedStateVersionMismatch {
+                            contract: addr,
+                            existing_version: existing,
+                            incoming_version: ver,
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        merged.shared_state_versions.insert(addr, ver);
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+}
+
+/// Candidate WETH cycle eligible for `0x16 TRY_SUBSCRIPT` multi-cycle packing (`P0-B2`, `P0-C5`, `P0-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackableCycleCandidate {
+    pub cycle_index: usize,
+    pub edge_ids: Vec<String>,
+    /// Primary pool keys (`instance_key`s of edges in this cycle).
+    pub primary_pools: Vec<String>,
+    /// Additional conflict resources (e.g. Curve `extraResourcePools`, underlying basepools, shared vaults).
+    pub extra_resource_pools: Vec<String>,
+    pub profit_token: Address,
+    pub amount_in_weth: U256,
+    pub gross_profit_weth: U256,
+    pub est_net_wei: U256,
+    pub gas_used: u64,
+    pub pre_refund_inner_gas_used: Option<u64>,
+    pub standalone_tx_gas_measured: bool,
+    /// Exact count of zero bytes in `execute_calldata` (for intrinsic gas math).
+    pub calldata_zero_bytes: usize,
+    /// Exact count of non-zero bytes in `execute_calldata` (for intrinsic gas math).
+    pub calldata_nonzero_bytes: usize,
+    /// Authoritative per-cycle quote dependency versions (`P0-02`).
+    pub quote_dependencies: QuoteDependencyVersions,
+}
+
+impl PackableCycleCandidate {
+    /// Collects the complete normalized conflict resource set (`primary_pools ∪ extra_resource_pools`).
+    pub fn all_conflict_resources(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        for p in &self.primary_pools {
+            if !p.is_empty() {
+                set.insert(p.clone());
+            }
+        }
+        for ep in &self.extra_resource_pools {
+            if !ep.is_empty() {
+                set.insert(ep.clone());
+            }
+        }
+        set
+    }
+}
+
+/// Collects the complete conflict resource set (`instance_key ∪ resources ∪ conflict_resources`)
+/// for a cycle's edges (including any tail conversion edge), matching `victim-evaluator.ts:L4829-L4839`.
+pub fn collect_cycle_conflict_resources(
+    edge_ids: &[String],
+    index: &EdgeTopologyIndex,
+) -> (Vec<String>, Vec<String>) {
+    let mut primary = BTreeSet::new();
+    let mut extra = BTreeSet::new();
+    for eid in edge_ids {
+        if let Some(rec) = index.get_edge(eid) {
+            primary.insert(rec.instance_key.clone());
+            for r in &rec.resources {
+                if r != &rec.instance_key {
+                    extra.insert(r.clone());
+                }
+            }
+            for cr in &rec.conflict_resources {
+                if cr != &rec.instance_key {
+                    extra.insert(cr.clone());
+                }
+            }
+        } else {
+            primary.insert(eid.clone());
+        }
+    }
+    (primary.into_iter().collect(), extra.into_iter().collect())
+}
+
+/// Returns `true` iff two packable cycles share ANY pool or Curve `extraResourcePools` resource (`P0-C5`).
+pub fn cycles_share_conflict_resource(
+    a: &PackableCycleCandidate,
+    b: &PackableCycleCandidate,
+) -> bool {
+    let a_res = a.all_conflict_resources();
+    if a_res.is_empty() {
+        return true;
+    }
+    for p in &b.primary_pools {
+        if a_res.contains(p) {
+            return true;
+        }
+    }
+    for ep in &b.extra_resource_pools {
+        if a_res.contains(ep) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact Ethereum tx intrinsic gas (`21_000 + 4 * zero_bytes + 16 * nonzero_bytes`).
+#[inline]
+pub fn compute_tx_intrinsic_gas(zero_bytes: usize, nonzero_bytes: usize) -> u64 {
+    21_000u64
+        .saturating_add((zero_bytes as u64).saturating_mul(4))
+        .saturating_add((nonzero_bytes as u64).saturating_mul(16))
+}
+
+/// Estimates candidate inner execution gas (`disjoint-cycle-packer.ts:L110-L122`).
+pub fn estimate_candidate_inner_gas(cand: &PackableCycleCandidate) -> u64 {
+    if let Some(pre_refund) = cand.pre_refund_inner_gas_used.filter(|&g| g > 0) {
+        return if cand.standalone_tx_gas_measured {
+            pre_refund
+        } else {
+            pre_refund.saturating_add(BATCH_PROBE_COLD_INNER_ALLOWANCE)
+        };
+    }
+    let intrinsic = compute_tx_intrinsic_gas(cand.calldata_zero_bytes, cand.calldata_nonzero_bytes);
+    if cand.standalone_tx_gas_measured {
+        let net_exec = if cand.gas_used > intrinsic {
+            cand.gas_used - intrinsic
+        } else {
+            cand.gas_used
+        };
+        (net_exec.saturating_mul(5).saturating_add(3)) / 4
+    } else if cand.gas_used > 21_000 {
+        cand.gas_used - 21_000
+    } else {
+        cand.gas_used
+    }
+}
+
+/// Computes per-child `0x16 TRY_SUBSCRIPT` gas cap (`disjoint-cycle-packer.ts:L124-L133`).
+pub fn compute_child_subscript_gas_limit(inner_gas: u64, is_primary: bool) -> u64 {
+    let safe_inner = if inner_gas > 0 {
+        inner_gas
+    } else {
+        MIN_SECONDARY_SUBSCRIPT_GAS_CAP
+    };
+    let padded = if is_primary {
+        (safe_inner.saturating_mul(125) / 100).saturating_add(35_000)
+    } else {
+        (safe_inner.saturating_mul(120) / 100).saturating_add(25_000)
+    };
+    let floor = if is_primary {
+        MIN_PRIMARY_SUBSCRIPT_GAS_CAP
+    } else {
+        MIN_SECONDARY_SUBSCRIPT_GAS_CAP
+    };
+    padded.clamp(floor, MAX_SUBSCRIPT_GAS_CAP)
+}
+
+/// Configuration for [`select_disjoint_weth_cycles_for_packing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiCyclePackConfig {
+    pub multi_cycle_packing_enabled: bool,
+    pub v5_dynamic_sweep: bool,
+    pub v4_try_subscripts: bool,
+    pub weth_address: Address,
+    pub primary_cycle_index: Option<usize>,
+    pub max_packed_cycles: usize,
+    pub max_total_inner_gas: u64,
+}
+
+impl MultiCyclePackConfig {
+    pub fn production_default(
+        multi_cycle_packing_enabled: bool,
+        v5_dynamic_sweep: bool,
+        v4_try_subscripts: bool,
+        weth_address: Address,
+        primary_cycle_index: Option<usize>,
+    ) -> Self {
+        Self {
+            multi_cycle_packing_enabled,
+            v5_dynamic_sweep,
+            v4_try_subscripts,
+            weth_address,
+            primary_cycle_index,
+            max_packed_cycles: MAX_PACKED_DISJOINT_CYCLES,
+            max_total_inner_gas: MAX_PACKED_TOTAL_INNER_GAS,
+        }
+    }
+}
+
+/// Per-child gas plan inside a selected multi-cycle `0x16` pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedChildGasPlan {
+    pub cycle_index: usize,
+    pub estimated_inner_gas: u64,
+    pub gas_limit: u64,
+}
+
+/// Selected disjoint multi-cycle pack (`A+B`, `A+B+C`, up to 4 cycles) with unioned `P0-02`
+/// `(pinned_venue_versions, shared_state_versions)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedMultiCyclePack {
+    pub selected: Vec<PackableCycleCandidate>,
+    pub child_plans: Vec<PackedChildGasPlan>,
+    pub merged_edge_ids: Vec<String>,
+    pub total_amount_in_weth: U256,
+    pub total_estimated_inner_gas: u64,
+    pub secondary_extra_oog_burn: u64,
+    /// Exact union of `(pinned_venue_versions, shared_state_versions)` across all packed cycles (`P0-02`).
+    pub merged_quote_dependencies: QuoteDependencyVersions,
+}
+
+fn finalize_selected_pack(selected: Vec<PackableCycleCandidate>) -> Option<SelectedMultiCyclePack> {
+    if selected.len() < 2 {
+        return None;
+    }
+    let dep_refs: Vec<&QuoteDependencyVersions> =
+        selected.iter().map(|c| &c.quote_dependencies).collect();
+    let merged_quote_dependencies = QuoteDependencyVersions::union_all(&dep_refs).ok()?;
+
+    let mut child_plans = Vec::with_capacity(selected.len());
+    let mut merged_edge_ids = Vec::new();
+    let mut seen_edges = HashSet::new();
+    let mut total_amount_in_weth = U256::ZERO;
+    let mut total_estimated_inner_gas = 0u64;
+    let mut secondary_extra_oog_burn = 0u64;
+
+    for (idx, cand) in selected.iter().enumerate() {
+        let est_inner = estimate_candidate_inner_gas(cand);
+        let gas_limit = compute_child_subscript_gas_limit(est_inner, idx == 0);
+        child_plans.push(PackedChildGasPlan {
+            cycle_index: cand.cycle_index,
+            estimated_inner_gas: est_inner,
+            gas_limit,
+        });
+        total_amount_in_weth = total_amount_in_weth.saturating_add(cand.amount_in_weth);
+        total_estimated_inner_gas = total_estimated_inner_gas.saturating_add(est_inner);
+        if idx > 0 && gas_limit > est_inner {
+            secondary_extra_oog_burn =
+                secondary_extra_oog_burn.saturating_add(gas_limit - est_inner);
+        }
+        for eid in &cand.edge_ids {
+            if seen_edges.insert(eid.clone()) {
+                merged_edge_ids.push(eid.clone());
+            }
+        }
+    }
+
+    Some(SelectedMultiCyclePack {
+        selected,
+        child_plans,
+        merged_edge_ids,
+        total_amount_in_weth,
+        total_estimated_inner_gas,
+        secondary_extra_oog_burn,
+        merged_quote_dependencies,
+    })
+}
+
+/// Greedy disjoint multi-cycle selection (`A+B`, `A+B+C`, up to `max_packed_cycles`) enforcing:
+/// - `multi_cycle_packing_enabled && v5_dynamic_sweep && v4_try_subscripts`
+/// - WETH profit token, strictly positive gross & estNet, non-empty conflict resources
+/// - Disjoint primary pools AND Curve `extraResourcePools` (`P0-C5`)
+/// - Bounded total inner gas (`<= max_total_inner_gas`)
+/// - Compatible union of `(pinned_venue_versions, shared_state_versions)` (`P0-02`)
+pub fn select_disjoint_weth_cycles_for_packing(
+    cfg: &MultiCyclePackConfig,
+    candidates: &[PackableCycleCandidate],
+) -> Option<SelectedMultiCyclePack> {
+    if !cfg.multi_cycle_packing_enabled
+        || !cfg.v5_dynamic_sweep
+        || !cfg.v4_try_subscripts
+        || candidates.len() < 2
+        || cfg.max_packed_cycles < 2
+    {
+        return None;
+    }
+
+    // Deduplicate by cycle_index keeping highest (est_net_wei, gross_profit_weth).
+    let mut best_by_cycle: HashMap<usize, &PackableCycleCandidate> = HashMap::new();
+    for cand in candidates {
+        if cand.profit_token != cfg.weth_address
+            || cand.gross_profit_weth.is_zero()
+            || cand.est_net_wei.is_zero()
+            || cand.all_conflict_resources().is_empty()
+        {
+            continue;
+        }
+        match best_by_cycle.get(&cand.cycle_index) {
+            None => {
+                best_by_cycle.insert(cand.cycle_index, cand);
+            }
+            Some(prev) => {
+                if cand.est_net_wei > prev.est_net_wei
+                    || (cand.est_net_wei == prev.est_net_wei
+                        && cand.gross_profit_weth > prev.gross_profit_weth)
+                {
+                    best_by_cycle.insert(cand.cycle_index, cand);
+                }
+            }
+        }
+    }
+    if best_by_cycle.len() < 2 {
+        return None;
+    }
+
+    let mut sorted: Vec<&PackableCycleCandidate> = best_by_cycle.into_values().collect();
+    sorted.sort_by(|a, b| {
+        if let Some(p_idx) = cfg.primary_cycle_index {
+            let a_prim = a.cycle_index == p_idx;
+            let b_prim = b.cycle_index == p_idx;
+            if a_prim != b_prim {
+                return if a_prim {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+        }
+        b.est_net_wei
+            .cmp(&a.est_net_wei)
+            .then_with(|| b.gross_profit_weth.cmp(&a.gross_profit_weth))
+            .then_with(|| a.cycle_index.cmp(&b.cycle_index))
+    });
+
+    let primary = *sorted.first()?;
+    if let Some(p_idx) = cfg.primary_cycle_index {
+        if primary.cycle_index != p_idx {
+            return None;
+        }
+    }
+    let mut total_inner_gas = estimate_candidate_inner_gas(primary);
+    if total_inner_gas == 0 || total_inner_gas > cfg.max_total_inner_gas {
+        return None;
+    }
+
+    let mut selected: Vec<PackableCycleCandidate> = vec![primary.clone()];
+    let mut claimed_resources: BTreeSet<String> = primary.all_conflict_resources();
+    let mut merged_deps = primary.quote_dependencies.clone();
+
+    let max_cycles = cfg.max_packed_cycles.min(MAX_PACKED_DISJOINT_CYCLES);
+    for &cand in sorted.iter().skip(1) {
+        if selected.len() >= max_cycles {
+            break;
+        }
+        let cand_res = cand.all_conflict_resources();
+        if cand_res.iter().any(|r| claimed_resources.contains(r)) {
+            continue;
+        }
+        let cand_inner_gas = estimate_candidate_inner_gas(cand);
+        if cand_inner_gas == 0
+            || total_inner_gas.saturating_add(cand_inner_gas) > cfg.max_total_inner_gas
+        {
+            continue;
+        }
+        // Fail-closed: skip candidate if its quote dependency versions conflict with already-selected cycles.
+        let Ok(next_deps) =
+            QuoteDependencyVersions::union_all(&[&merged_deps, &cand.quote_dependencies])
+        else {
+            continue;
+        };
+        selected.push(cand.clone());
+        claimed_resources.extend(cand_res);
+        total_inner_gas = total_inner_gas.saturating_add(cand_inner_gas);
+        merged_deps = next_deps;
+    }
+
+    finalize_selected_pack(selected)
+}
+
+/// Joint simulation & settlement observation used to verify Gates 1–3 of multi-cycle packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedSimulationEvaluation {
+    pub packed_gross_weth: U256,
+    pub packed_billed_tx_gas: u64,
+    pub packed_pre_refund_inner_gas: Option<u64>,
+    pub packed_calldata_zero_bytes: usize,
+    pub packed_calldata_nonzero_bytes: usize,
+    pub packed_coinbase_bid_wei: U256,
+    pub packed_expected_net_wei: U256,
+    pub primary_single_bid_wei: U256,
+    pub primary_single_net_wei: U256,
+    pub next_base_fee_wei: U256,
+    pub min_net_profit_wei: U256,
+}
+
+/// Verified survival & Pareto settlement metrics for a packed `0x16` multi-cycle bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedSurvivalAndParetoMetrics {
+    pub safe_packed_raw_swap_gas: u64,
+    pub secondary_evaporable_refund: u64,
+    pub resolved_pre_refund_inner_gas: u64,
+    pub worst_primary_alone_gas_units: u64,
+    pub min_primary_required_gross_wei: U256,
+    pub packed_gross_weth: U256,
+    pub packed_coinbase_bid_wei: U256,
+    pub packed_expected_net_wei: U256,
+}
+
+/// Evaluates all 3 `0x16` multi-cycle packing safety gates (`disjoint-cycle-packer.ts:L336-L480`):
+/// 1. `safe_packed_raw_swap_gas`: covers secondary EIP-3529 refund evaporation + 1.3x outer gasLimit OOG headroom.
+/// 2. Primary cycle standalone survival: primary gross profit covers full secondary OOG burn + `0x17` sweep + `min_net_profit_wei + 1`.
+/// 3. Strict Pareto gain: `packed_gross > primary.gross`, `packed_bid > primary_single_bid`, `packed_net >= primary_single_net`.
+pub fn evaluate_packed_pareto_and_survival(
+    pack: &SelectedMultiCyclePack,
+    eval: &PackedSimulationEvaluation,
+) -> Option<PackedSurvivalAndParetoMetrics> {
+    if pack.selected.len() < 2
+        || eval.packed_gross_weth.is_zero()
+        || eval.packed_billed_tx_gas == 0
+        || eval.next_base_fee_wei.is_zero()
+    {
+        return None;
+    }
+    let primary = pack.selected.first()?;
+    let primary_plan = pack.child_plans.first()?;
+
+    // Gate 3a: Strict gross improvement over primary alone.
+    if eval.packed_gross_weth <= primary.gross_profit_weth {
+        return None;
+    }
+
+    let packed_intrinsic_gas = compute_tx_intrinsic_gas(
+        eval.packed_calldata_zero_bytes,
+        eval.packed_calldata_nonzero_bytes,
+    );
+    let fallback_child_inner_sum = pack
+        .child_plans
+        .iter()
+        .fold(0u64, |acc, ch| acc.saturating_add(ch.estimated_inner_gas))
+        .saturating_add(
+            (pack.child_plans.len() as u64).saturating_mul(PER_SUBSCRIPT_DISPATCH_OVERHEAD),
+        );
+    let eip3529_upper_tx_gas = (eval
+        .packed_billed_tx_gas
+        .saturating_mul(5)
+        .saturating_add(3))
+        / 4;
+    let max_exec_from_billed = eip3529_upper_tx_gas.saturating_sub(packed_intrinsic_gas);
+    let resolved_pre_refund_inner_gas = match eval.packed_pre_refund_inner_gas.filter(|&g| g > 0) {
+        Some(g) => g,
+        None => fallback_child_inner_sum.max(max_exec_from_billed),
+    };
+
+    let packed_pre_refund_tx_gas =
+        packed_intrinsic_gas.saturating_add(resolved_pre_refund_inner_gas);
+    let joint_realized_refund = packed_pre_refund_tx_gas.saturating_sub(eval.packed_billed_tx_gas);
+
+    let primary_refund = if primary.standalone_tx_gas_measured {
+        if let Some(p_pre) = primary.pre_refund_inner_gas_used.filter(|&g| g > 0) {
+            let p_intrinsic = compute_tx_intrinsic_gas(
+                primary.calldata_zero_bytes,
+                primary.calldata_nonzero_bytes,
+            );
+            p_intrinsic
+                .saturating_add(p_pre)
+                .saturating_sub(primary.gas_used)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    // Gate 1: Secondary evaporable refund + 1.3x outer gasLimit OOG headroom.
+    let secondary_evaporable_refund = joint_realized_refund.saturating_sub(primary_refund);
+    let base_safe_raw_swap_gas = eval
+        .packed_billed_tx_gas
+        .saturating_add(secondary_evaporable_refund);
+    let primary_peak_inner = primary_plan
+        .estimated_inner_gas
+        .saturating_add(PER_SUBSCRIPT_DISPATCH_OVERHEAD);
+    let secondary_caps_sum = pack.child_plans.iter().skip(1).fold(0u64, |acc, ch| {
+        acc.saturating_add(ch.gas_limit)
+            .saturating_add(PER_SUBSCRIPT_DISPATCH_OVERHEAD)
+    });
+    let worst_oog_by_delta = packed_pre_refund_tx_gas
+        .saturating_add(pack.secondary_extra_oog_burn)
+        .saturating_add(WORST_CASE_0X17_POST_HOOK_GAS);
+    let worst_oog_by_caps = packed_intrinsic_gas
+        .saturating_add(primary_peak_inner)
+        .saturating_add(secondary_caps_sum)
+        .saturating_add(WORST_CASE_0X17_POST_HOOK_GAS);
+    let worst_oog_outer_gas_needed = worst_oog_by_caps.max(worst_oog_by_delta);
+    let oog_safe_total_floor = (worst_oog_outer_gas_needed
+        .saturating_mul(10)
+        .saturating_add(12))
+        / 13;
+    let min_raw_swap_for_oog_headroom =
+        oog_safe_total_floor.saturating_sub(DYNAMIC_WETH_SWEEP_GAS_OVERHEAD);
+    let safe_packed_raw_swap_gas = base_safe_raw_swap_gas.max(min_raw_swap_for_oog_headroom);
+
+    // Gate 2: Primary standalone gross survival under worst-case secondary OOG burn.
+    let effective_min_net_wei = if eval.min_net_profit_wei.is_zero() {
+        U256::from(1u64)
+    } else {
+        eval.min_net_profit_wei
+    };
+    let worst_extra_inner_in_oog = primary_peak_inner
+        .saturating_add(secondary_caps_sum)
+        .saturating_sub(resolved_pre_refund_inner_gas);
+    let effective_extra_oog_burn = worst_extra_inner_in_oog.max(pack.secondary_extra_oog_burn);
+    let worst_primary_alone_gas_units = safe_packed_raw_swap_gas
+        .saturating_add(DYNAMIC_WETH_SWEEP_GAS_OVERHEAD)
+        .saturating_add(effective_extra_oog_burn);
+    let min_primary_required_gross_wei = U256::from(worst_primary_alone_gas_units)
+        .checked_mul(eval.next_base_fee_wei)?
+        .checked_add(effective_min_net_wei)?
+        .checked_add(U256::from(1u64))?;
+    if primary.gross_profit_weth < min_primary_required_gross_wei {
+        return None;
+    }
+
+    // Gate 3b: Strict Pareto bid + non-decreasing net profit.
+    if eval.packed_coinbase_bid_wei <= eval.primary_single_bid_wei
+        || eval.packed_expected_net_wei < eval.primary_single_net_wei
+    {
+        return None;
+    }
+
+    Some(PackedSurvivalAndParetoMetrics {
+        safe_packed_raw_swap_gas,
+        secondary_evaporable_refund,
+        resolved_pre_refund_inner_gas,
+        worst_primary_alone_gas_units,
+        min_primary_required_gross_wei,
+        packed_gross_weth: eval.packed_gross_weth,
+        packed_coinbase_bid_wei: eval.packed_coinbase_bid_wei,
+        packed_expected_net_wei: eval.packed_expected_net_wei,
+    })
+}
+
+/// Winning progressively accumulated multi-cycle pack (`A+B` or `A+B+C` or `A+B+C+D`)
+/// along with its verified survival/Pareto metrics and unioned `P0-02` quote dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccumulatedMultiCyclePack {
+    pub pack: SelectedMultiCyclePack,
+    pub metrics: PackedSurvivalAndParetoMetrics,
+}
+
+/// Progressive greedy/Pareto multi-cycle accumulation (`A+B` -> `A+B+C` -> `A+B+C+D`) (`P0-B2`, `P0-02`):
+///
+/// Starting from the maximal disjoint greedy selection (up to 4 cycles), evaluates prefixes
+/// `2..=N` in ascending order (`[A, B]`, `[A, B, C]`, ...):
+/// - Accepts `[A, B]` if it passes Gates 1–3 vs primary `A` alone.
+/// - Advances to `[A, B, C]` if it passes Gates 1–3 AND strictly Pareto-improves over `[A, B]`
+///   (`gross > prev_gross && bid > prev_bid && net >= prev_net`), retaining the exact union of
+///   `(pinned_venue_versions, shared_state_versions)` across ALL packed cycles (`A ∪ B ∪ C`)!
+/// - If adding `C` degrades or fails survival, cleanly preserves `[A, B]` with `A ∪ B` versions.
+pub fn select_best_pareto_accumulated_pack<F>(
+    cfg: &MultiCyclePackConfig,
+    candidates: &[PackableCycleCandidate],
+    mut eval_prefix: F,
+) -> Option<AccumulatedMultiCyclePack>
+where
+    F: FnMut(&SelectedMultiCyclePack) -> Option<PackedSimulationEvaluation>,
+{
+    let full = select_disjoint_weth_cycles_for_packing(cfg, candidates)?;
+    let mut best: Option<AccumulatedMultiCyclePack> = None;
+
+    for prefix_len in 2..=full.selected.len() {
+        let Some(prefix_pack) = finalize_selected_pack(full.selected[..prefix_len].to_vec()) else {
+            continue;
+        };
+        let Some(sim_eval) = eval_prefix(&prefix_pack) else {
+            continue;
+        };
+        let Some(metrics) = evaluate_packed_pareto_and_survival(&prefix_pack, &sim_eval) else {
+            continue;
+        };
+
+        let dominates_prev = match &best {
+            None => true,
+            Some(prev) => {
+                metrics.packed_gross_weth > prev.metrics.packed_gross_weth
+                    && metrics.packed_coinbase_bid_wei > prev.metrics.packed_coinbase_bid_wei
+                    && metrics.packed_expected_net_wei >= prev.metrics.packed_expected_net_wei
+            }
+        };
+        if dominates_prev {
+            best = Some(AccumulatedMultiCyclePack {
+                pack: prefix_pack,
+                metrics,
+            });
+        }
+    }
+
+    best
+}
+
+// ============================================================================
+// Unit & Regression Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(n: u8) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0x11;
+        bytes[19] = n;
+        Address::from(bytes)
+    }
+
+    fn weth() -> Address {
+        addr(0x01)
+    }
+
+    fn usdc() -> Address {
+        addr(0x02)
+    }
+
+    fn token_x() -> Address {
+        addr(0x03)
+    }
+
+    fn token_y() -> Address {
+        addr(0x04)
+    }
+
+    fn mk_edge(
+        id: &str,
+        instance_key: &str,
+        token_in: Address,
+        token_out: Address,
+        resources: Vec<&str>,
+        conflict_resources: Vec<&str>,
+        depth_score: Option<f64>,
+    ) -> EdgeTopologyRecord {
+        EdgeTopologyRecord {
+            edge_id: id.to_string(),
+            instance_key: instance_key.to_string(),
+            token_in,
+            token_out,
+            resources: resources.into_iter().map(str::to_string).collect(),
+            conflict_resources: conflict_resources.into_iter().map(str::to_string).collect(),
+            depth_score,
+            leaves_standing_position: false,
+            conversion: true,
+        }
+    }
+
+    #[test]
+    fn p0_c2_expand_related_edges_preserves_fresh_quotes_and_dedups_before_cap() {
+        let index = EdgeTopologyIndex::from_records(vec![
+            mk_edge(
+                "e_pool1_fwd",
+                "pool1",
+                weth(),
+                usdc(),
+                vec!["pool1", "vaultA", "execution-resource:oracle1"],
+                vec!["pool1"],
+                Some(500.0),
+            ),
+            mk_edge(
+                "e_pool1_rev",
+                "pool1",
+                usdc(),
+                weth(),
+                vec!["pool1", "vaultA"],
+                vec!["pool1"],
+                Some(500.0),
+            ),
+            mk_edge(
+                "e_pool2_shared_vault",
+                "pool2",
+                weth(),
+                token_x(),
+                vec!["pool2", "vaultA"],
+                vec!["pool2"],
+                Some(300.0),
+            ),
+            mk_edge(
+                "e_pool3_oracle_only",
+                "pool3",
+                weth(),
+                token_y(),
+                vec!["pool3", "execution-resource:oracle1"],
+                vec!["pool3"],
+                Some(300.0),
+            ),
+            // Multi-selector duplicates on same (pool4, WETH -> USDC)
+            mk_edge(
+                "curve_sel1",
+                "pool4",
+                weth(),
+                usdc(),
+                vec!["pool4"],
+                vec!["pool4"],
+                None,
+            ),
+            mk_edge(
+                "curve_sel2",
+                "pool4",
+                weth(),
+                usdc(),
+                vec!["pool4"],
+                vec!["pool4"],
+                None,
+            ),
+            mk_edge(
+                "curve_sel3",
+                "pool4",
+                weth(),
+                usdc(),
+                vec!["pool4"],
+                vec!["pool4"],
+                None,
+            ),
+            mk_edge(
+                "pool5_edge",
+                "pool5",
+                weth(),
+                token_x(),
+                vec!["pool5"],
+                vec!["pool5"],
+                None,
+            ),
+        ]);
+
+        // 1. Expand disabled `e_pool1_fwd` (include_execution_resources = false):
+        //    - expands to `e_pool1_rev` (same pool1) and `e_pool2_shared_vault` (shared vaultA)
+        //    - does NOT cross-disable `e_pool3_oracle_only` (execution-resource:)
+        //    - preserves `e_pool1_rev` because it got a fresh positive quote in the current frame!
+        let raw_disabled = BTreeSet::from(["e_pool1_fwd".to_string()]);
+        let fresh = vec![EdgeQuote::new(
+            "e_pool1_rev",
+            U256::from(1_000u64),
+            U256::from(2_000u64),
+        )];
+        let expanded =
+            expand_disabled_edges_preserving_fresh_quotes(&index, &raw_disabled, &fresh, false);
+        assert!(expanded.contains("e_pool1_fwd"));
+        assert!(
+            !expanded.contains("e_pool1_rev"),
+            "fresh positive quote sibling MUST be preserved!"
+        );
+        assert!(expanded.contains("e_pool2_shared_vault"));
+        assert!(
+            !expanded.contains("e_pool3_oracle_only"),
+            "execution-resource: oracle key MUST NOT cross-disable unrelated pool3!"
+        );
+
+        // 2. Passive-edge physical resource exclusion
+        let active_ids = BTreeSet::from(["e_pool1_fwd".to_string()]);
+        let passive = vec![
+            EdgeQuote::new(
+                "e_pool2_shared_vault",
+                U256::from(100u64),
+                U256::from(200u64),
+            ),
+            EdgeQuote::new("pool5_edge", U256::from(100u64), U256::from(200u64)),
+        ];
+        let pass_res =
+            filter_passive_edges_against_active(&index, &active_ids, &passive, &BTreeSet::new());
+        assert_eq!(
+            pass_res.dropped_conflict_active,
+            vec!["e_pool2_shared_vault".to_string()]
+        );
+        assert_eq!(pass_res.admitted.len(), 1);
+        assert_eq!(pass_res.admitted[0].edge_id, "pool5_edge");
+
+        // 3. Dedup by (instanceKey, tokenIn, tokenOut) BEFORE maxProbeEdges cap = 2:
+        //    3 Curve selectors on pool4 collapse into the single best selector (`curve_sel2`) FIRST,
+        //    leaving room for `pool5_edge` within `max_probe_edges = 2`!
+        let mut base_quotes = HashMap::new();
+        base_quotes.insert(
+            "curve_sel1".to_string(),
+            (U256::from(100u64), U256::from(100u64)),
+        );
+        base_quotes.insert(
+            "curve_sel2".to_string(),
+            (U256::from(100u64), U256::from(150u64)),
+        );
+        base_quotes.insert(
+            "curve_sel3".to_string(),
+            (U256::from(100u64), U256::from(120u64)),
+        );
+        base_quotes.insert(
+            "pool5_edge".to_string(),
+            (U256::from(100u64), U256::from(100u64)),
+        );
+
+        let plan = select_r2_probe_slice(
+            &index,
+            &base_quotes,
+            &[
+                "curve_sel1".to_string(),
+                "curve_sel2".to_string(),
+                "curve_sel3".to_string(),
+                "pool5_edge".to_string(),
+            ],
+            &[],
+            &[],
+            2,
+            true,
+            |_| true,
+        );
+        assert_eq!(plan.deduplicated_count, 2);
+        assert_eq!(
+            plan.target_slice,
+            vec!["curve_sel2".to_string(), "pool5_edge".to_string()]
+        );
+        assert!(plan.capped_edge_ids.is_empty());
+    }
+
+    #[test]
+    fn p0_c5_extra_marks_bidirectional_and_val_float_1_banned() {
+        let index = EdgeTopologyIndex::from_records(vec![
+            // Bidirectional token_x: WETH -> X and X -> WETH
+            mk_edge(
+                "weth_to_x",
+                "p_wx",
+                weth(),
+                token_x(),
+                vec!["p_wx"],
+                vec!["p_wx"],
+                None,
+            ),
+            mk_edge(
+                "x_to_weth",
+                "p_xw",
+                token_x(),
+                weth(),
+                vec!["p_xw"],
+                vec!["p_xw"],
+                None,
+            ),
+            // One-sided token_y: ONLY Y -> WETH (no WETH -> Y incoming from marked!)
+            mk_edge(
+                "y_to_weth",
+                "p_yw",
+                token_y(),
+                weth(),
+                vec!["p_yw"],
+                vec!["p_yw"],
+                None,
+            ),
+        ]);
+
+        let mut base_marks = BTreeMap::new();
+        base_marks.insert(weth(), TokenMarkRate::one());
+
+        let overlay = vec![
+            EdgeQuote::new("weth_to_x", U256::from(1_000u64), U256::from(2_000u64)),
+            EdgeQuote::new("x_to_weth", U256::from(2_000u64), U256::from(1_050u64)),
+            EdgeQuote::new("y_to_weth", U256::from(1_000u64), U256::from(500u64)),
+        ];
+
+        let extra = derive_bidirectional_extra_marks(
+            &index,
+            &base_marks,
+            &overlay,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        // token_x has bidirectional liquidity -> derived rate = 1050 / 2000
+        let mark_x = extra
+            .get(&token_x())
+            .expect("bidirectional token_x must be marked");
+        assert_eq!(mark_x.num, BigUint::from(1_050u64));
+        assert_eq!(mark_x.den, BigUint::from(2_000u64));
+        // token_y is 1-sided -> MUST NOT be marked!
+        assert!(!extra.contains_key(&token_y()));
+
+        // Admitted edge on token_x gets real valuation (NOT fabricated 1.0)
+        let status_x = evaluate_overlay_edge_valuation(
+            &index,
+            &overlay[0],
+            true,
+            &BTreeSet::new(),
+            None,
+            &base_marks,
+            &extra,
+        );
+        match status_x {
+            EdgeValuationStatus::Admitted { val_float, .. } => {
+                assert!(
+                    (val_float - 1.05).abs() < 1e-9,
+                    "expected exact 1.05, got {val_float}"
+                );
+            }
+            other => panic!("expected Admitted for bidirectional token_x, got {other:?}"),
+        }
+
+        // Unvalued 1-sided token_y edge MUST return DroppedUnvalued (BANNED val_float = 1.0!)
+        let status_y = evaluate_overlay_edge_valuation(
+            &index,
+            &overlay[2],
+            true,
+            &BTreeSet::new(),
+            None,
+            &base_marks,
+            &extra,
+        );
+        assert!(
+            matches!(status_y, EdgeValuationStatus::DroppedUnvalued { .. }),
+            "unvalued edge MUST be DroppedUnvalued, NEVER admitted with val_float=1.0; got {status_y:?}"
+        );
+        assert!(!status_y.is_admitted());
+    }
+
+    #[test]
+    fn p0_c5_c7_b2_b7_decimals_capacity_missing_depth_4hop_bucket_and_post_dedup_seat1() {
+        // 1. Non-WETH 6-decimal USDC conversion: 2500 USDC (2_500_000_000 raw) at 0.0004 ETH/USDC = 1 WETH
+        let usdc_price_in_weth = U256::from(400_000_000_000_000u64); // 4e14 wei per 1 USDC
+        let usdc_rate = token_rate_from_weth_price_with_decimals(usdc_price_in_weth, 6)
+            .expect("valid 6-decimal rate");
+        let raw_2500_usdc = U256::from(2_500_000_000u64); // 2500 * 10^6
+        let valued_weth =
+            convert_token_amount_to_weth_wei(usdc(), raw_2500_usdc, Some(&usdc_rate), weth())
+                .expect("exact conversion");
+        assert_eq!(valued_weth, U256::from(1_000_000_000_000_000_000u128));
+        assert_eq!(
+            convert_token_amount_to_weth_wei_with_decimals(raw_2500_usdc, usdc_price_in_weth, 6),
+            Some(U256::from(1_000_000_000_000_000_000u128))
+        );
+
+        // 2. min(in_weth) * min(depth_score) SKIPS missing depth_score (never defaulting missing to 0 or 1!)
+        let index = EdgeTopologyIndex::from_records(vec![
+            // Leg A: WETH -> USDC, missing depth_score (None!), 2 WETH input
+            mk_edge(
+                "e_a",
+                "pool_a",
+                weth(),
+                usdc(),
+                vec!["pool_a"],
+                vec!["pool_a"],
+                None,
+            ),
+            // Leg B: USDC -> WETH, depth_score = 400.0, 2500 USDC (= 1 WETH) input
+            mk_edge(
+                "e_b",
+                "pool_b",
+                usdc(),
+                weth(),
+                vec!["pool_b"],
+                vec!["pool_b"],
+                Some(400.0),
+            ),
+            // Alt route on SAME pool_set_key ("pool_a|pool_b") to test post-dedup incumbent synthesis!
+            mk_edge(
+                "e_a_alt",
+                "pool_a",
+                weth(),
+                usdc(),
+                vec!["pool_a"],
+                vec!["pool_a"],
+                Some(100.0),
+            ),
+            mk_edge(
+                "e_b_alt",
+                "pool_b",
+                usdc(),
+                weth(),
+                vec!["pool_b"],
+                vec!["pool_b"],
+                Some(100.0),
+            ),
+        ]);
+        let mut marks = BTreeMap::new();
+        marks.insert(weth(), TokenMarkRate::one());
+        marks.insert(usdc(), usdc_rate);
+        let mut quotes = HashMap::new();
+        quotes.insert(
+            "e_a".to_string(),
+            (
+                U256::from(2_000_000_000_000_000_000u128),
+                U256::from(5_000_000_000u64),
+            ),
+        );
+        quotes.insert(
+            "e_b".to_string(),
+            (raw_2500_usdc, U256::from(1_050_000_000_000_000_000u128)),
+        );
+        quotes.insert(
+            "e_a_alt".to_string(),
+            (
+                U256::from(1_000_000_000_000_000_000u128),
+                U256::from(2_500_000_000u64),
+            ),
+        );
+        quotes.insert(
+            "e_b_alt".to_string(),
+            (raw_2500_usdc, U256::from(1_010_000_000_000_000_000u128)),
+        );
+
+        let cap = estimate_cycle_capacity_weth(
+            &["e_a".to_string(), "e_b".to_string()],
+            &index,
+            &quotes,
+            &HashMap::new(),
+            &marks,
+            weth(),
+        );
+        // min(2 WETH, 1 WETH) = 1 WETH; min(skipped None, 400) = 400 -> 400 WETH!
+        assert_eq!(cap, BigUint::from(400_000_000_000_000_000_000u128));
+
+        // 3. Independent 4-hop in_bucket_rank bucket (NEVER mixes 5-6 hops into 4-hop bucket!)
+        let ranked = bucket_and_rank_enumerated_cycles(
+            vec![
+                EnumeratedCycleCandidate {
+                    edge_ids: vec![
+                        "h5_1".into(),
+                        "h5_2".into(),
+                        "h5_3".into(),
+                        "h5_4".into(),
+                        "h5_5".into(),
+                    ],
+                    spread_num: BigUint::from(120u32),
+                    spread_den: BigUint::from(100u32),
+                    spread_bps: 2000.0,
+                    hops: 5,
+                },
+                EnumeratedCycleCandidate {
+                    edge_ids: vec!["h4_1".into(), "h4_2".into(), "h4_3".into(), "h4_4".into()],
+                    spread_num: BigUint::from(110u32),
+                    spread_den: BigUint::from(100u32),
+                    spread_bps: 1000.0,
+                    hops: 4,
+                },
+                EnumeratedCycleCandidate {
+                    edge_ids: vec![
+                        "h6_1".into(),
+                        "h6_2".into(),
+                        "h6_3".into(),
+                        "h6_4".into(),
+                        "h6_5".into(),
+                        "h6_6".into(),
+                    ],
+                    spread_num: BigUint::from(115u32),
+                    spread_den: BigUint::from(100u32),
+                    spread_bps: 1500.0,
+                    hops: 6,
+                },
+            ],
+            10,
+        );
+        let h4 = ranked.iter().find(|c| c.hops == 4).expect("4-hop present");
+        let h5 = ranked.iter().find(|c| c.hops == 5).expect("5-hop present");
+        let h6 = ranked.iter().find(|c| c.hops == 6).expect("6-hop present");
+        assert_eq!(h4.hop_bucket, 2);
+        assert_eq!(
+            h4.in_bucket_rank, 1,
+            "4-hop bucket MUST be independent of higher-spread 5-6 hop cycles!"
+        );
+        assert_eq!(h5.hop_bucket, 3);
+        assert_eq!(h5.in_bucket_rank, 1);
+        assert_eq!(h6.hop_bucket, 3);
+        assert_eq!(h6.in_bucket_rank, 2);
+
+        // 4. Post-dedup Seat #1 incumbent lock + fine_top_k = 28 when multi_cycle_packing_enabled == true!
+        //    Candidate 0 (`e_a_alt -> e_b_alt`) has SAME pool_set_key (`pool_a|pool_b`) as incumbent (`e_a -> e_b`),
+        //    so Candidate 1 (`e_a -> e_b`) gets deduped out during pool_set_key dedup.
+        //    Post-dedup check MUST detect incumbent is missing from surviving distinct pool and synthesize it!
+        let ranked_for_seat = vec![
+            RankedCycleCandidate {
+                edge_ids: vec!["e_a_alt".into(), "e_b_alt".into()],
+                spread_num: BigUint::from(105u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 500.0,
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 1,
+                merged_rank: 1,
+            },
+            RankedCycleCandidate {
+                edge_ids: vec!["e_a".into(), "e_b".into()],
+                spread_num: BigUint::from(104u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 400.0,
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 2,
+                merged_rank: 2,
+            },
+        ];
+        let incumbent_edges = vec!["e_b".to_string(), "e_a".to_string()]; // rotated!
+        let prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
+            ranked_candidates: &ranked_for_seat,
+            pre_filter_reasons: &[],
+            index: &index,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            weth_address: weth(),
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: Some(&incumbent_edges),
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: Some(3), // MUST NOT degrade to 3!
+        });
+        assert_eq!(
+            prep.fine_top_k, 28,
+            "multi_cycle_packing_enabled=true MUST keep fine_top_k=28!"
+        );
+        assert_eq!(resolve_r3a_fine_top_k(false, None), 3);
+        assert!(
+            prep.synthesized_incumbent.is_some(),
+            "incumbent shadowed by same-pool dedup MUST be synthesized post-dedup!"
+        );
+        assert_eq!(prep.candidates[0].pool_set_key, "pool_a|pool_b");
+
+        // Post-processing closure::select_r3a_seats output `[-1, 0]` puts synthesized incumbent at Seat #1!
+        let finalized = post_process_r3a_seats(
+            &prep,
+            &[-1, 0],
+            &[None, Some(SeatFilterReason::DuplicatePoolSet)],
+        );
+        assert!(finalized.prior_incumbent_reevaluated);
+        assert_eq!(finalized.incumbent_seat_index, Some(0));
+        assert_eq!(finalized.selected_seats.len(), 2);
+        assert_eq!(
+            canonical_cycle_route_key_compat(&finalized.selected_seats[0].edge_ids),
+            "e_a->e_b"
+        );
+    }
+
+    #[test]
+    fn p0_b2_c5_02_multi_cycle_packing_curve_extra_resources_and_3cycle_version_union() {
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let mk_cand = |idx: usize,
+                       edges: Vec<&str>,
+                       primary_pools: Vec<&str>,
+                       extra_pools: Vec<&str>,
+                       gross_finney: u128,
+                       net_finney: u128,
+                       venues: Vec<(&str, u64)>,
+                       shared: Vec<(Address, u64)>| {
+            let mut deps = QuoteDependencyVersions::default();
+            for (vk, v) in venues {
+                deps.pinned_venue_versions.insert(vk.to_string(), v);
+            }
+            for (a, v) in shared {
+                deps.shared_state_versions.insert(a, v);
+            }
+            PackableCycleCandidate {
+                cycle_index: idx,
+                edge_ids: edges.into_iter().map(str::to_string).collect(),
+                primary_pools: primary_pools.into_iter().map(str::to_string).collect(),
+                extra_resource_pools: extra_pools.into_iter().map(str::to_string).collect(),
+                profit_token: weth(),
+                amount_in_weth: one_eth,
+                gross_profit_weth: U256::from(gross_finney * 1_000_000_000_000_000u128),
+                est_net_wei: U256::from(net_finney * 1_000_000_000_000_000u128),
+                gas_used: 200_000,
+                pre_refund_inner_gas_used: Some(160_000),
+                standalone_tx_gas_measured: true,
+                calldata_zero_bytes: 64,
+                calldata_nonzero_bytes: 128,
+                quote_dependencies: deps,
+            }
+        };
+
+        let shared_a = addr(0x51);
+        let shared_b = addr(0x52);
+        let shared_c = addr(0x53);
+
+        // Cycle A: uses Curve metapool `curve_meta` whose `extraResourcePools` includes `curve_3pool`!
+        let cyc_a = mk_cand(
+            0,
+            vec!["a1", "a2"],
+            vec!["curve_meta", "univ3_a"],
+            vec!["curve_3pool"],
+            50, // 0.05 ETH gross
+            45,
+            vec![("venue-a", 11)],
+            vec![(shared_a, 101)],
+        );
+        // Cycle Conflict: primary pool is `curve_3pool` directly — MUST conflict with Cycle A via extraResourcePools!
+        let cyc_curve_conflict = mk_cand(
+            1,
+            vec!["x1", "x2"],
+            vec!["curve_3pool", "univ3_x"],
+            vec![],
+            40,
+            38,
+            vec![("venue-x", 99)],
+            vec![],
+        );
+        // Cycle B: completely disjoint
+        let cyc_b = mk_cand(
+            2,
+            vec!["b1", "b2"],
+            vec!["univ3_b", "pamm_b"],
+            vec![],
+            30,
+            26,
+            vec![("venue-b", 22)],
+            vec![(shared_b, 202)],
+        );
+        // Cycle C: completely disjoint from A and B
+        let cyc_c = mk_cand(
+            3,
+            vec!["c1", "c2"],
+            vec!["univ4_c", "pamm_c"],
+            vec![],
+            20,
+            17,
+            vec![("venue-c", 33)],
+            vec![(shared_c, 303)],
+        );
+
+        assert!(cycles_share_conflict_resource(&cyc_a, &cyc_curve_conflict));
+        assert!(!cycles_share_conflict_resource(&cyc_a, &cyc_b));
+        assert!(!cycles_share_conflict_resource(&cyc_b, &cyc_c));
+
+        let cfg = MultiCyclePackConfig::production_default(true, true, true, weth(), Some(0));
+        let all = vec![cyc_a, cyc_curve_conflict, cyc_b, cyc_c];
+
+        // 3-cycle A + B + C accumulation (skipping cyc_curve_conflict!) + exact P0-02 version union!
+        let accumulated = select_best_pareto_accumulated_pack(&cfg, &all, |prefix| {
+            let n = prefix.selected.len() as u128;
+            let gross_sum: U256 = prefix
+                .selected
+                .iter()
+                .fold(U256::ZERO, |acc, c| acc + c.gross_profit_weth);
+            let bid = gross_sum * U256::from(80u64) / U256::from(100u64);
+            let net = gross_sum * U256::from(15u64) / U256::from(100u64);
+            Some(PackedSimulationEvaluation {
+                packed_gross_weth: gross_sum,
+                packed_billed_tx_gas: (180_000 * n) as u64,
+                packed_pre_refund_inner_gas: Some((160_000 * n) as u64),
+                packed_calldata_zero_bytes: 120,
+                packed_calldata_nonzero_bytes: 350,
+                packed_coinbase_bid_wei: bid,
+                packed_expected_net_wei: net,
+                primary_single_bid_wei: U256::from(35_000_000_000_000_000u128),
+                primary_single_net_wei: U256::from(5_000_000_000_000_000u128),
+                next_base_fee_wei: U256::from(10_000_000_000u64), // 10 gwei
+                min_net_profit_wei: U256::from(1_000_000_000_000_000u64),
+            })
+        })
+        .expect("3-cycle A+B+C pack must succeed");
+
+        let chosen_indices: Vec<usize> = accumulated
+            .pack
+            .selected
+            .iter()
+            .map(|c| c.cycle_index)
+            .collect();
+        assert_eq!(
+            chosen_indices,
+            vec![0, 2, 3],
+            "must select A+B+C and exclude Curve extraResourcePools conflict cycle 1!"
+        );
+        assert_eq!(
+            accumulated.pack.merged_edge_ids,
+            vec!["a1", "a2", "b1", "b2", "c1", "c2"]
+        );
+
+        // Verify exact P0-02 union of (pinned_venue_versions, shared_state_versions) across A + B + C!
+        let deps = &accumulated.pack.merged_quote_dependencies;
+        assert_eq!(deps.pinned_venue_versions.len(), 3);
+        assert_eq!(deps.pinned_venue_versions.get("venue-a"), Some(&11));
+        assert_eq!(deps.pinned_venue_versions.get("venue-b"), Some(&22));
+        assert_eq!(deps.pinned_venue_versions.get("venue-c"), Some(&33));
+        assert!(!deps.pinned_venue_versions.contains_key("venue-x"));
+        assert_eq!(deps.shared_state_versions.len(), 3);
+        assert_eq!(deps.shared_state_versions.get(&shared_a), Some(&101));
+        assert_eq!(deps.shared_state_versions.get(&shared_b), Some(&202));
+        assert_eq!(deps.shared_state_versions.get(&shared_c), Some(&303));
+
+        // Verify conflicting venue version across packed cycles fails closed!
+        let mut d1 = QuoteDependencyVersions::default();
+        d1.pinned_venue_versions
+            .insert("venue-shared".to_string(), 5);
+        let mut d2 = QuoteDependencyVersions::default();
+        d2.pinned_venue_versions
+            .insert("venue-shared".to_string(), 6);
+        assert_eq!(
+            QuoteDependencyVersions::union_all(&[&d1, &d2]),
+            Err(QuoteVersionConflict::VenueVersionMismatch {
+                venue_key: "venue-shared".to_string(),
+                existing_version: 5,
+                incoming_version: 6,
+            })
+        );
+
+        // Verify progressive fallback: if adding C fails Pareto bid, cleanly keeps A+B
+        // with ONLY A U B venue/shared versions (never leaking C's versions)!
+        let fallback_ab = select_best_pareto_accumulated_pack(&cfg, &all, |prefix| {
+            let n = prefix.selected.len();
+            if n == 2 {
+                Some(PackedSimulationEvaluation {
+                    packed_gross_weth: U256::from(80_000_000_000_000_000u128),
+                    packed_billed_tx_gas: 360_000,
+                    packed_pre_refund_inner_gas: Some(320_000),
+                    packed_calldata_zero_bytes: 100,
+                    packed_calldata_nonzero_bytes: 250,
+                    packed_coinbase_bid_wei: U256::from(60_000_000_000_000_000u128),
+                    packed_expected_net_wei: U256::from(10_000_000_000_000_000u128),
+                    primary_single_bid_wei: U256::from(35_000_000_000_000_000u128),
+                    primary_single_net_wei: U256::from(5_000_000_000_000_000u128),
+                    next_base_fee_wei: U256::from(10_000_000_000u64),
+                    min_net_profit_wei: U256::from(1_000_000_000_000_000u64),
+                })
+            } else {
+                // 3-cycle C degrades bid below A+B -> rejected!
+                Some(PackedSimulationEvaluation {
+                    packed_gross_weth: U256::from(85_000_000_000_000_000u128),
+                    packed_billed_tx_gas: 540_000,
+                    packed_pre_refund_inner_gas: Some(480_000),
+                    packed_calldata_zero_bytes: 120,
+                    packed_calldata_nonzero_bytes: 350,
+                    packed_coinbase_bid_wei: U256::from(55_000_000_000_000_000u128),
+                    packed_expected_net_wei: U256::from(10_000_000_000_000_000u128),
+                    primary_single_bid_wei: U256::from(35_000_000_000_000_000u128),
+                    primary_single_net_wei: U256::from(5_000_000_000_000_000u128),
+                    next_base_fee_wei: U256::from(10_000_000_000u64),
+                    min_net_profit_wei: U256::from(1_000_000_000_000_000u64),
+                })
+            }
+        })
+        .expect("fallback A+B must survive when C degrades Pareto bid");
+        assert_eq!(fallback_ab.pack.selected.len(), 2);
+        assert!(fallback_ab
+            .pack
+            .merged_quote_dependencies
+            .pinned_venue_versions
+            .contains_key("venue-a"));
+        assert!(fallback_ab
+            .pack
+            .merged_quote_dependencies
+            .pinned_venue_versions
+            .contains_key("venue-b"));
+        assert!(!fallback_ab
+            .pack
+            .merged_quote_dependencies
+            .pinned_venue_versions
+            .contains_key("venue-c"));
+
+        // Disabled packing immediately returns None
+        let cfg_off = MultiCyclePackConfig::production_default(false, true, true, weth(), Some(0));
+        assert!(select_disjoint_weth_cycles_for_packing(&cfg_off, &all).is_none());
+    }
+
+    #[test]
+    fn p0_c5_two_pass_bidirectional_extra_marks_and_depth_score_edge_cases() {
+        let t1 = addr(0x21);
+        let t2 = addr(0x22);
+        let t3_one_sided = addr(0x23);
+
+        let index = EdgeTopologyIndex::from_records(vec![
+            mk_edge(
+                "w_t1",
+                "p1",
+                weth(),
+                t1,
+                vec!["p1"],
+                vec!["p1"],
+                Some(f64::NAN),
+            ),
+            mk_edge("t1_w", "p2", t1, weth(), vec!["p2"], vec!["p2"], Some(0.0)),
+            mk_edge("t1_t2", "p3", t1, t2, vec!["p3"], vec!["p3"], Some(250.9)),
+            mk_edge(
+                "t2_t1",
+                "p4",
+                t2,
+                t1,
+                vec!["p4"],
+                vec!["p4"],
+                Some(999_999.0),
+            ),
+            // One-sided t1 -> t3 only (no t3 -> marked return path!)
+            mk_edge(
+                "t1_t3",
+                "p5",
+                t1,
+                t3_one_sided,
+                vec!["p5"],
+                vec!["p5"],
+                None,
+            ),
+        ]);
+
+        let mut base_marks = BTreeMap::new();
+        base_marks.insert(weth(), TokenMarkRate::one());
+
+        let overlay = vec![
+            EdgeQuote::new("w_t1", U256::from(100u64), U256::from(200u64)),
+            EdgeQuote::new("t1_w", U256::from(200u64), U256::from(100u64)), // T1 = 1/2 WETH
+            EdgeQuote::new("t1_t2", U256::from(100u64), U256::from(400u64)),
+            EdgeQuote::new("t2_t1", U256::from(400u64), U256::from(100u64)), // T2 = 1/4 T1 = 1/8 WETH
+            EdgeQuote::new("t1_t3", U256::from(100u64), U256::from(100u64)),
+        ];
+
+        let extra = derive_bidirectional_extra_marks(
+            &index,
+            &base_marks,
+            &overlay,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(extra.contains_key(&t1));
+        assert!(
+            extra.contains_key(&t2),
+            "2nd pass must derive bidirectional T2 from T1"
+        );
+        assert!(
+            !extra.contains_key(&t3_one_sided),
+            "1-sided T3 must stay unvalued"
+        );
+
+        // Edge on T3 MUST be DroppedUnvalued
+        let t3_val = evaluate_overlay_edge_valuation(
+            &index,
+            &overlay[4],
+            true,
+            &BTreeSet::new(),
+            None,
+            &base_marks,
+            &extra,
+        );
+        assert!(matches!(
+            t3_val,
+            EdgeValuationStatus::DroppedUnvalued { .. }
+        ));
+
+        // Depth score edge cases: skips NaN and 0.0, uses trunc(250.9) = 250, and clamps 999_999 to 100_000
+        let mut all_marks = base_marks;
+        all_marks.extend(extra);
+        let mut qmap = HashMap::new();
+        qmap.insert(
+            "w_t1".to_string(),
+            (U256::from(1_000u64), U256::from(2_000u64)),
+        );
+        qmap.insert(
+            "t1_w".to_string(),
+            (U256::from(2_000u64), U256::from(1_000u64)),
+        );
+        qmap.insert(
+            "t1_t2".to_string(),
+            (U256::from(2_000u64), U256::from(8_000u64)),
+        );
+        qmap.insert(
+            "t2_t1".to_string(),
+            (U256::from(8_000u64), U256::from(2_000u64)),
+        );
+
+        let cap_skip = estimate_cycle_capacity_weth(
+            &["w_t1".into(), "t1_t2".into(), "t2_t1".into(), "t1_w".into()],
+            &index,
+            &qmap,
+            &HashMap::new(),
+            &all_marks,
+            weth(),
+        );
+        // Every leg has in_weth = 1000; valid depth scores are [250.9, 999_999.0] -> min = 250!
+        assert_eq!(cap_skip, BigUint::from(250_000u64));
+
+        // Only clamped score 999_999.0 -> clamped to 100_000!
+        let cap_clamped = estimate_cycle_capacity_weth(
+            &["t2_t1".into()],
+            &index,
+            &qmap,
+            &HashMap::new(),
+            &all_marks,
+            weth(),
+        );
+        assert_eq!(cap_clamped, BigUint::from(100_000_000u64));
+
+        // 8-decimal WBTC and hop-by-hop valuation floor division
+        let wbtc_rate = token_rate_from_weth_price_with_decimals(
+            U256::from(30_000_000_000_000_000_000u128), // 30 WETH per 1 WBTC
+            8,
+        )
+        .expect("8-decimal rate");
+        let half_wbtc = U256::from(50_000_000u64); // 0.5 WBTC
+        assert_eq!(
+            convert_token_amount_to_weth_wei(addr(0x88), half_wbtc, Some(&wbtc_rate), weth()),
+            Some(U256::from(15_000_000_000_000_000_000u128))
+        );
+        assert_eq!(
+            convert_weth_wei_to_token_amount(
+                addr(0x88),
+                U256::from(15_000_000_000_000_000_000u128),
+                Some(&wbtc_rate),
+                weth()
+            ),
+            Some(half_wbtc)
+        );
+        assert_eq!(
+            value_token_via_path_to_weth(
+                U256::from(1_000u64),
+                &[
+                    (U256::from(3u64), U256::from(2u64)), // floor(1000 * 2 / 3) = 666
+                    (U256::from(10u64), U256::from(3u64)), // floor(666 * 3 / 10) = 199
+                ]
+            ),
+            Some(U256::from(199u64))
+        );
+    }
+
+    #[test]
+    fn p0_b7_incumbent_present_post_dedup_vs_explicitly_invalidated() {
+        let index = EdgeTopologyIndex::from_records(vec![
+            mk_edge(
+                "e1",
+                "p1",
+                weth(),
+                usdc(),
+                vec!["p1"],
+                vec!["p1"],
+                Some(200.0),
+            ),
+            mk_edge(
+                "e2",
+                "p2",
+                usdc(),
+                weth(),
+                vec!["p2"],
+                vec!["p2"],
+                Some(200.0),
+            ),
+        ]);
+        let mut quotes = HashMap::new();
+        quotes.insert(
+            "e1".to_string(),
+            (U256::from(1_000u64), U256::from(2_000u64)),
+        );
+        quotes.insert(
+            "e2".to_string(),
+            (U256::from(2_000u64), U256::from(1_050u64)),
+        );
+        let mut marks = BTreeMap::new();
+        marks.insert(weth(), TokenMarkRate::one());
+        marks.insert(usdc(), TokenMarkRate::from_u128(1, 2).expect("mark"));
+
+        let ranked = vec![RankedCycleCandidate {
+            edge_ids: vec!["e1".into(), "e2".into()],
+            spread_num: BigUint::from(105u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 500.0,
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 1,
+            merged_rank: 1,
+        }];
+
+        // Case A: Incumbent ALREADY survived post-dedup (rotated order [e2, e1]) -> no duplicate synthesis!
+        let inc_rot = vec!["e2".to_string(), "e1".to_string()];
+        let prep_present = prepare_r3a_seat_selection(&R3aSeatPrepInput {
+            ranked_candidates: &ranked,
+            pre_filter_reasons: &[],
+            index: &index,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            weth_address: weth(),
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: Some(&inc_rot),
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+        });
+        assert!(prep_present.synthesized_incumbent.is_none());
+        assert_eq!(
+            prep_present.incumbent_route_keys,
+            vec!["e1->e2".to_string()]
+        );
+        assert!(!prep_present.incumbent_explicitly_invalidated);
+
+        // Case C: Incumbent has a disabled edge -> explicitly invalidated, NOT synthesized, NOT pinned!
+        let disabled = BTreeSet::from(["e2".to_string()]);
+        let prep_invalid = prepare_r3a_seat_selection(&R3aSeatPrepInput {
+            ranked_candidates: &ranked,
+            pre_filter_reasons: &[],
+            index: &index,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            weth_address: weth(),
+            disabled_edge_ids: &disabled,
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: Some(&inc_rot),
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+        });
+        assert!(prep_invalid.incumbent_explicitly_invalidated);
+        assert!(prep_invalid.synthesized_incumbent.is_none());
+        assert!(prep_invalid.incumbent_route_keys.is_empty());
+    }
+}

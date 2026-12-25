@@ -578,6 +578,20 @@ pub fn decode_node_program_quote_receipt(
     decode_node_program_quote_reason_bytes(&env.reason, &expected_tag, observation_count, output_words)
 }
 
+// ---------------------------------------------------------------------------
+// Solidity Standard Revert Decoders & Runtime Hop Attribution (G10-2)
+// Re-exported from `/rust-anything`-gated `deadline_grid_abi` so TS `revert-hop.ts`
+// delegates 100% to Rust without `ethers` `Interface`.
+// ---------------------------------------------------------------------------
+
+pub use crate::deadline_grid_abi::{
+    decode_revert_summary, decode_solidity_error_string_bytes, decode_solidity_error_string_hex,
+    decode_solidity_panic_code_bytes, decode_solidity_revert_bytes, decode_solidity_revert_hex,
+    reverted_runtime_hop, runtime_program_matches_call, RevertCallFrame, RevertEdge, RevertPlan,
+    RevertPlanNode, RevertSummary, SolidityRevertDecoded, ERROR_STRING_SELECTOR,
+    PANIC_UINT256_SELECTOR,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

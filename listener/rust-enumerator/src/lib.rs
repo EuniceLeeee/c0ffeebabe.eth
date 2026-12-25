@@ -31,6 +31,9 @@ use num_bigint::BigUint;
 use num_integer::Integer;
 
 pub mod closure;
+pub mod deadline_grid_abi;
+pub mod econ_rules;
+pub mod exec_facts;
 pub mod fast_sign;
 pub mod flight_recorder;
 pub mod inproc_revm;
@@ -39,6 +42,9 @@ pub mod keccak;
 pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod state_db;
+pub mod state_stream_codec;
+pub mod state_stream_contracts;
+pub mod state_stream_journal;
 pub mod wire_codec;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};

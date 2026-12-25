@@ -28,6 +28,12 @@ hex = "0.4"
 libc = "0.2"
 rayon = "1.12"
 signet-libmdbx = "0.8.3"
+url = "2"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = "0.3"
+arc-swap = "1.7"
 
 [build-dependencies]
 napi-build = { version = "2", optional = true }

@@ -1963,82 +1963,35 @@ const R3A_TWO_STAGE_DEFAULT_FINE_TOP_K: usize = 3;
 const R3A_TWO_STAGE_DEFAULT_FINE_COUNT: usize = 4;
 const R3A_TWO_STAGE_MAX_FINE_COUNT: usize = 8;
 const R3A_PARABOLIC_SCALE: u128 = 1_000_000_000_000;
-const MIN_WHALE_TOP_COARSE_WETH: u128 = 32_000_000_000_000_000_000;
+const WETH_CANONICAL_HEX_LOWER: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const NON_WETH_PLACEHOLDER_HEX: &str = "0x0000000000000000000000000000000000000000";
 
-/// Replicates TS `eth-simulate-v1.ts::buildWhaleExtrapolationGrid` (P0-B1):
-/// when a full-range coarse grid saturates near its top point (`best_amount >= 0.9 * top_coarse`)
-/// and `max_amount_in > 1.25 * top_coarse`, returns `(top_coarse, eff_cap, whale_grid)` spanning
-/// `[top, 4x, 16x, min(cap, 32x)]` (up to `2048 WETH` for a `64 WETH` top coarse grid).
+/// Delegates to `/rust-anything`-gated `deadline_grid_abi::build_whale_extrapolation_grid` (`P0-B1`),
+/// preserving 100% parity with `eth-simulate-v1.ts:L442` (`amountToken == WETH && top >= 32 WETH`,
+/// non-WETH `top >= seed * 500`, `[top, 4x, 16x, min(cap, 32x)]` up to `2048 WETH`).
 fn build_whale_extrapolation_grid(
     is_weth_profit: bool,
     coarse_amounts: &[U256],
     max_amount_in: Option<U256>,
-    has_p16: bool,
+    _has_p16: bool,
     best_amount: U256,
 ) -> Option<(U256, U256, Vec<U256>)> {
-    if coarse_amounts.len() < 2 {
-        return None;
-    }
-    let seed_coarse = *coarse_amounts.first()?;
     let top_coarse = *coarse_amounts.last()?;
-    if seed_coarse.is_zero() || top_coarse <= seed_coarse {
-        return None;
-    }
-    // Full-range whale grid guard: topCoarse >= 32 WETH (WETH borrow) or >= 500x seedCoarse
-    // (covers non-WETH borrow grids scaled from DEFAULT_COARSE_GRID_WETH even with WETH profit tail).
-    let is_whale_grid = if is_weth_profit {
-        top_coarse >= U256::from(MIN_WHALE_TOP_COARSE_WETH)
-            || top_coarse >= seed_coarse.saturating_mul(U256::from(500u64))
+    let token_tag = if is_weth_profit {
+        WETH_CANONICAL_HEX_LOWER
     } else {
-        top_coarse >= seed_coarse.saturating_mul(U256::from(500u64))
+        NON_WETH_PLACEHOLDER_HEX
     };
-    if !is_whale_grid {
-        return None;
-    }
-    let max_param = if has_p16 {
-        U256::from(u128::MAX)
-    } else {
-        U256::MAX
-    };
-    let cap = max_amount_in.filter(|m| !m.is_zero())?.min(max_param);
-    // Trigger only when credit/flash cap exceeds 1.25x topCoarse and Stage 1 winner is >= 0.9x topCoarse.
-    let min_cap = mul_floor_div_u256(top_coarse, U256::from(5u64), U256::from(4u64))?;
-    if cap <= min_cap {
-        return None;
-    }
-    let sat_floor = mul_floor_div_u256(top_coarse, U256::from(9u64), U256::from(10u64))?;
-    if best_amount < sat_floor {
-        return None;
-    }
-
-    let ceiling = top_coarse.saturating_mul(U256::from(32u64)).min(max_param);
-    let eff_cap = cap.min(ceiling);
-    if eff_cap <= top_coarse {
-        return None;
-    }
-
-    let mut whale_grid: Vec<U256> = Vec::with_capacity(4);
-    for cand in [
-        top_coarse,
-        top_coarse.saturating_mul(U256::from(4u64)),
-        top_coarse.saturating_mul(U256::from(16u64)),
-    ] {
-        if !cand.is_zero()
-            && cand < eff_cap
-            && cand <= max_param
-            && !whale_grid.contains(&cand)
-        {
-            whale_grid.push(cand);
-        }
-    }
-    if !whale_grid.contains(&eff_cap) {
-        whale_grid.push(eff_cap);
-    }
-    whale_grid.sort();
-    if whale_grid.len() < 2 {
-        return None;
-    }
-    Some((top_coarse, eff_cap, whale_grid))
+    let grid = crate::deadline_grid_abi::build_whale_extrapolation_grid(
+        token_tag,
+        coarse_amounts,
+        max_amount_in,
+        true,
+        U256::ZERO,
+        U256::from(1u64),
+        best_amount,
+    )?;
+    Some((top_coarse, grid.eff_cap, grid.whale_grid))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
