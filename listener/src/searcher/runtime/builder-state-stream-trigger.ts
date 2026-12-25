@@ -2463,6 +2463,11 @@ export async function startBuilderStateStreamTrigger(input: {
     }
   };
 
+  // Prewarm passive-address topology asynchronously in chunked ticks BEFORE initial commit so sibling
+  // WS listeners (e.g. SERVO 5s handshake timer) never experience event-loop starvation on cold start.
+  await activeRuntime.prewarmStateStreamTopology?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
   // Attach native runtime to `BackrunVictimRuntime` (`P0-01` unified cut-block + Bucket B overlay).
   const detachVictimAttachment = activeRuntime.attachStateStreamRuntime(nativeRuntime, {
     onObservedAddresses: (records) => {

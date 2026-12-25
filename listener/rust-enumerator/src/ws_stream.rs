@@ -591,7 +591,7 @@ pub struct StateStreamRuntimeCore<C: RuntimeClock + 'static, S: StateStreamEvent
     config: StateStreamRuntimeConfig, clock: Arc<C>, sink: Arc<S>, hot_engine: Arc<HotPipelineEngine>,
     flight_recorder: Option<Arc<FlightRecorderCore>>, head_state: ArcSwapOption<HeadSnapshot>,
     current_execution_epoch: AtomicU64,
-    streams: RwLock<BTreeMap<String, Arc<RwLock<PerStreamSlot>>>>, committed_edge_maps: RwLock<HashMap<String, Vec<String>>>,
+    streams: RwLock<BTreeMap<String, Arc<RwLock<PerStreamSlot>>>>, committed_edge_maps: RwLock<Arc<HashMap<String, Vec<String>>>>,
     observed_addresses: Mutex<ObservedAddressAccumulator>, journal: Option<Arc<JournalActor>>,
     stdout_logger: Option<Arc<BoundedStdoutLogger>>, custom_tls_ca_pem: ArcSwapOption<String>,
     io_handle: Mutex<Option<RuntimeIoHandle>>, started: AtomicBool, stopped: AtomicBool, counters: RuntimeCounters,
@@ -634,7 +634,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         let rt = Arc::new(Self {
             config, clock, sink, hot_engine, flight_recorder,
             head_state: ArcSwapOption::empty(), current_execution_epoch: AtomicU64::new(0),
-            streams: RwLock::new(streams_map), committed_edge_maps: RwLock::new(HashMap::new()),
+            streams: RwLock::new(streams_map), committed_edge_maps: RwLock::new(Arc::new(HashMap::new())),
             observed_addresses: Mutex::new(ObservedAddressAccumulator::default()),
             journal, stdout_logger, custom_tls_ca_pem: ArcSwapOption::empty(),
             io_handle: Mutex::new(None), started: AtomicBool::new(false), stopped: AtomicBool::new(false),
@@ -760,7 +760,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             graph_generation: prev_gen, execution_epoch: eff_ep, is_block_committed: false,
         })));
         self.hot_engine.invalidate_execution_context(&req);
-        write_ok(&self.committed_edge_maps).clear();
+        *write_ok(&self.committed_edge_maps) = Arc::new(HashMap::new());
 
         let now_ms = if req.now_ms > 0 { req.now_ms } else { self.clock.now_unix_ms() };
         let slots: Vec<Arc<RwLock<PerStreamSlot>>> = read_ok(&self.streams).values().cloned().collect();
@@ -827,16 +827,9 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         }
         let eff_ep = req.execution_epoch.max(cur_ep);
         let (hn, hh, hts, gg) = (req.head_number, req.head_hash.clone(), req.head_timestamp_sec, req.graph_generation);
-        let mut edge_map: HashMap<String, Vec<String>> = HashMap::new();
-        for src in [&req.prop_amm_priced_edges_by_address, &req.prop_amm_state_diff_edges_by_address] {
-            for (addr, eids) in src {
-                let e = edge_map.entry(addr.to_ascii_lowercase()).or_default();
-                for eid in eids { if !e.contains(eid) { e.push(eid.clone()); } }
-            }
-        }
         let res = self.hot_engine.commit_block_state_with_graph(req, graph, js)?;
         if eff_ep > cur_ep { self.current_execution_epoch.store(eff_ep, Ordering::Release); }
-        *write_ok(&self.committed_edge_maps) = edge_map;
+        *write_ok(&self.committed_edge_maps) = self.hot_engine.active_combined_edge_map().unwrap_or_default();
         let hash_bytes = parse_word_bytes(&hh);
         let new_head = Arc::new(HeadSnapshot {
             head_number: hn, head_hash: hh.clone(), head_hash_bytes: hash_bytes, head_timestamp_sec: hts,

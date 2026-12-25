@@ -138,18 +138,10 @@ pub struct CycleTemplateCompileResult {
 }
 
 /// Pure-Rust traits required by C2 `G8` (zero N-API).
-pub trait CycleTemplateProvider: Send + Sync {
-    fn request_compile(&self, req: CycleTemplateCompileRequest) -> Result<CycleTemplateCompileResult, String>;
-}
-pub trait WinningCandidateSink: Send + Sync {
-    fn on_winning_batch(&self, event: ProfitOrRfqHandoffEvent);
-}
-pub trait OrderflowAddressSink: Send + Sync {
-    fn on_observed_addresses(&self, records: Vec<ObservedAddressRecord>);
-}
-pub trait BundleCancelSink: Send + Sync {
-    fn on_bundle_cancel(&self, event: RevokeBundleEvent);
-}
+pub trait CycleTemplateProvider: Send + Sync { fn request_compile(&self, req: CycleTemplateCompileRequest) -> Result<CycleTemplateCompileResult, String>; }
+pub trait WinningCandidateSink: Send + Sync { fn on_winning_batch(&self, event: ProfitOrRfqHandoffEvent); }
+pub trait OrderflowAddressSink: Send + Sync { fn on_observed_addresses(&self, records: Vec<ObservedAddressRecord>); }
+pub trait BundleCancelSink: Send + Sync { fn on_bundle_cancel(&self, event: RevokeBundleEvent); }
 
 /// Strict unsigned `U256` parser (decimal or `0x`/`0X`-hex, `P0-C9`).
 pub fn parse_u256_strict(raw: &str) -> Option<U256> {
@@ -213,13 +205,8 @@ pub fn patch_cycle_template_bytes(
     let total = amount_offsets_16.len() + amount_offsets_32.len() + min_return_offsets_32.len();
     if template_bytes.is_empty() || total == 0 { return None; }
     if !amount_offsets_16.is_empty() && amount_in > U256::from(u128::MAX) { return None; }
-    let min_return = if !min_return_offsets_32.is_empty() {
-        Some(match min_return_override {
-            Some(v) => v,
-            None => amount_in.checked_add(U256::from(1u64))?,
-        })
-    } else {
-        None
+    let min_return = if min_return_offsets_32.is_empty() { None } else {
+        Some(match min_return_override { Some(v) => v, None => amount_in.checked_add(U256::from(1u64))? })
     };
     let len = template_bytes.len();
     let mut intervals = Vec::with_capacity(total);
@@ -802,12 +789,8 @@ impl SingleLegSelfHealer {
     }
 
     pub fn on_commit_block(
-        &self,
-        new_head_number: u64,
-        new_head_hash: B256,
-        refreshed_quotes: &[RefreshedBaseQuoteEntry],
-        block_touched_state_keys: &[String],
-        is_authority_refresh: bool,
+        &self, new_head_number: u64, new_head_hash: B256, refreshed_quotes: &[RefreshedBaseQuoteEntry],
+        block_touched_state_keys: &[String], is_authority_refresh: bool, incremental_quotes: bool,
     ) -> (PriorBlockSelfHealSummary, u64) {
         let mut g = lock_unpoisoned(&self.state);
         // P0-03B: same-block authority refresh preserves per-block self-heal state & epoch.
@@ -885,7 +868,8 @@ impl SingleLegSelfHealer {
         g.bulk_probes_inconclusive = 0;
         g.triggered_edges_this_block.clear();
         g.missing_probe_edges_this_block.clear();
-        if !next_quotes.is_empty() { g.prior_base_quotes = next_quotes; }
+        if incremental_quotes { for (eid, rec) in next_quotes { g.prior_base_quotes.insert(eid, rec); } }
+        else if !next_quotes.is_empty() { g.prior_base_quotes = next_quotes; }
         g.current_block_number = new_head_number;
         g.current_block_hash = new_head_hash;
         g.block_epoch = g.block_epoch.saturating_add(1);
@@ -1049,12 +1033,12 @@ struct ActiveBlockContext {
     execution_adapter_tag: String, block_scope_digest: B256, joint_session: Option<Arc<JointDfsSessionHandle>>,
     r2_probes: Arc<RwLock<HashMap<String, RegisteredR2Probe>>>, standby_edge_ids: Arc<RwLock<HashSet<String>>>,
     single_leg_probes: Arc<RwLock<HashMap<String, RegisteredR2Probe>>>,
-    priced_edges_by_addr: HashMap<String, Vec<String>>, state_diff_edges_by_addr: HashMap<String, Vec<String>>,
+    priced_edges_by_addr: Arc<HashMap<String, Vec<String>>>, state_diff_edges_by_addr: Arc<HashMap<String, Vec<String>>>,
     active_leg_versions: Arc<RwLock<BTreeMap<String, String>>>, token_marks: BTreeMap<Address, TokenMarkRate>,
     topology: Arc<RwLock<EdgeTopologyIndex>>, edge_slot_map: Arc<RwLock<HashMap<String, u32>>>,
     slot_to_edge_id: Arc<RwLock<HashMap<u32, String>>>, base_quotes: HashMap<String, (U256, U256)>,
     base_quotes_vec: Vec<EdgeQuote>, base_quotes_by_token: HashMap<Address, Vec<usize>>,
-    dynamic_rfq_edge_ids: HashSet<String>, public_quote_edge_ids: BTreeSet<String>,
+    dynamic_rfq_edge_ids: Arc<HashSet<String>>, public_quote_edge_ids: Arc<BTreeSet<String>>,
     initial_disabled_edge_ids: BTreeSet<String>, funding_tokens: Vec<u32>,
     max_hops: usize, min_spread_bps: f64, allow_repeated_pools: bool, allow_repeated_tokens: bool,
     allow_protocol_repeats: bool, prefix_pruning_enabled: bool, max_prefix_drawdown_bps: f64, hop_tokens_per_step: f64,
@@ -1125,12 +1109,20 @@ struct R3aStageResult {
 #[derive(Default)]
 struct ExecutionEpochGuard { current_epoch: u64, pending_invalidated_head: Option<(u64, B256)> }
 
+struct RetainedBlockStaticState {
+    topology: Arc<RwLock<EdgeTopologyIndex>>, edge_slot_map: Arc<RwLock<HashMap<String, u32>>>,
+    slot_to_edge_id: Arc<RwLock<HashMap<u32, String>>>, base_quotes: HashMap<String, (U256, U256)>,
+    dynamic_rfq_edge_ids: Arc<HashSet<String>>, public_quote_edge_ids: Arc<BTreeSet<String>>,
+    priced_edges_by_addr: Arc<HashMap<String, Vec<String>>>, state_diff_edges_by_addr: Arc<HashMap<String, Vec<String>>>,
+    combined_edge_map: Arc<HashMap<String, Vec<String>>>,
+}
+
 /// Pure-Rust Fused State-Stream Hot Pipeline Engine (`Send + Sync`, zero N-API, zero JSON trees).
 pub struct HotPipelineEngine {
     config: StateStreamRuntimeConfig, min_net_profit_wei: U256, coarse_grid_weth: Vec<U256>,
     protected_addresses: HashSet<Address>, revm_core: Arc<RevmCoreInner>, flight_recorder: Option<Arc<FlightRecorderCore>>,
-    active_ctx: ArcSwapOption<ActiveBlockContext>, exec_guard: Mutex<ExecutionEpochGuard>,
-    current_execution_epoch: AtomicU64, overlay_store: NativePropAmmOverlayStore,
+    active_ctx: ArcSwapOption<ActiveBlockContext>, retained_static: RwLock<Option<RetainedBlockStaticState>>,
+    exec_guard: Mutex<ExecutionEpochGuard>, current_execution_epoch: AtomicU64, overlay_store: NativePropAmmOverlayStore,
     witness_caches: Mutex<HashMap<String, NativeWitnessQuoteCache>>, ownership_trackers: Mutex<HashMap<String, EdgeOwnershipTracker>>,
     sim_reject_cache: Mutex<R2SimRejectCache>, watermark_cache: Mutex<OverlayBasePathWatermarkCache>,
     template_cache: Arc<CycleTemplateCache>, self_healer: Arc<SingleLegSelfHealer>,
@@ -1139,50 +1131,28 @@ pub struct HotPipelineEngine {
 }
 
 impl HotPipelineEngine {
-    pub(crate) fn new(
-        config: StateStreamRuntimeConfig,
-        revm_core: Arc<RevmCoreInner>,
-        flight_recorder: Option<Arc<FlightRecorderCore>>,
-    ) -> Result<Self, String> {
-        let min_net_profit_wei = parse_u256_strict(&config.min_net_profit_wei)
-            .ok_or_else(|| "invalid config.minNetProfitWei".to_string())?;
-        let mut coarse_grid_weth: Vec<U256> = config
-            .coarse_grid_weth
-            .iter()
-            .filter_map(|s| parse_u256_strict(s))
-            .filter(|v| !v.is_zero())
-            .collect();
-        if coarse_grid_weth.is_empty() {
-            coarse_grid_weth = DEFAULT_COARSE_GRID_WETH.iter().map(|&v| U256::from(v)).collect();
-        }
-        coarse_grid_weth.sort();
-        coarse_grid_weth.dedup();
+    pub(crate) fn new(config: StateStreamRuntimeConfig, revm_core: Arc<RevmCoreInner>, flight_recorder: Option<Arc<FlightRecorderCore>>) -> Result<Self, String> {
+        let min_net_profit_wei = parse_u256_strict(&config.min_net_profit_wei).ok_or_else(|| "invalid config.minNetProfitWei".to_string())?;
+        let mut coarse_grid_weth: Vec<U256> = config.coarse_grid_weth.iter().filter_map(|s| parse_u256_strict(s)).filter(|v| !v.is_zero()).collect();
+        if coarse_grid_weth.is_empty() { coarse_grid_weth = DEFAULT_COARSE_GRID_WETH.iter().map(|&v| U256::from(v)).collect(); }
+        coarse_grid_weth.sort(); coarse_grid_weth.dedup();
         let protected_addresses = config.protected_addresses.iter().filter_map(|s| parse_address_strict(s)).collect();
         Ok(Self {
-            config,
-            min_net_profit_wei,
-            coarse_grid_weth,
-            protected_addresses,
-            revm_core,
-            flight_recorder,
-            active_ctx: ArcSwapOption::empty(),
-            exec_guard: Mutex::new(ExecutionEpochGuard::default()),
-            current_execution_epoch: AtomicU64::new(0),
-            overlay_store: NativePropAmmOverlayStore::new(),
-            witness_caches: Mutex::new(HashMap::new()),
-            ownership_trackers: Mutex::new(HashMap::new()),
-            sim_reject_cache: Mutex::new(R2SimRejectCache::default()),
+            config, min_net_profit_wei, coarse_grid_weth, protected_addresses, revm_core, flight_recorder,
+            active_ctx: ArcSwapOption::empty(), retained_static: RwLock::new(None),
+            exec_guard: Mutex::new(ExecutionEpochGuard::default()), current_execution_epoch: AtomicU64::new(0),
+            overlay_store: NativePropAmmOverlayStore::new(), witness_caches: Mutex::new(HashMap::new()),
+            ownership_trackers: Mutex::new(HashMap::new()), sim_reject_cache: Mutex::new(R2SimRejectCache::default()),
             watermark_cache: Mutex::new(OverlayBasePathWatermarkCache::new(4_096)),
             template_cache: Arc::new(CycleTemplateCache::new(DEFAULT_TEMPLATE_CACHE_CAPACITY)),
-            self_healer: Arc::new(SingleLegSelfHealer::with_defaults()),
-            incumbents: Mutex::new(HashMap::new()),
-            active_cancels: Mutex::new(Vec::new()),
-            counters: HotPipelineCounters::default(),
+            self_healer: Arc::new(SingleLegSelfHealer::with_defaults()), incumbents: Mutex::new(HashMap::new()),
+            active_cancels: Mutex::new(Vec::new()), counters: HotPipelineCounters::default(),
         })
     }
 
-    pub fn current_execution_epoch(&self) -> u64 {
-        self.current_execution_epoch.load(Ordering::Acquire)
+    pub fn current_execution_epoch(&self) -> u64 { self.current_execution_epoch.load(Ordering::Acquire) }
+    pub(crate) fn active_combined_edge_map(&self) -> Option<Arc<HashMap<String, Vec<String>>>> {
+        read_unpoisoned(&self.retained_static).as_ref().map(|r| Arc::clone(&r.combined_edge_map))
     }
 
     pub fn invalidate_execution_context(&self, req: &InvalidateExecutionContextRequest) {
@@ -1263,32 +1233,65 @@ impl HotPipelineEngine {
         let mut single_leg_probes: HashMap<String, RegisteredR2Probe> = graph.base_single_leg_probes.iter()
             .filter_map(|s| parse_registered_probe(s).ok().map(|r| (s.edge_id.clone(), r))).collect();
         let token_marks = build_token_marks(weth_address, &req.token_to_weth_ratios);
-        let (topology, edge_slot_map, slot_to_edge_id, base_quotes, dynamic_rfq_edge_ids) =
-            build_topology_and_quotes(&req.refreshed_quotes, &graph, &r2_probes);
-        let base_quotes_vec: Vec<EdgeQuote> = base_quotes.iter().map(|(e, &(i, o))| EdgeQuote::new(e.clone(), i, o)).collect();
-        let mut base_quotes_by_token: HashMap<Address, Vec<usize>> = HashMap::with_capacity(token_marks.len().max(64));
-        for (idx, q) in base_quotes_vec.iter().enumerate() {
-            if let Some(rec) = topology.get_edge(&q.edge_id) {
-                base_quotes_by_token.entry(rec.token_in).or_default().push(idx);
-                if rec.token_out != rec.token_in { base_quotes_by_token.entry(rec.token_out).or_default().push(idx); }
-            }
-        }
-
-        let priced_edges_by_addr = req.prop_amm_priced_edges_by_address.iter().map(|(a, v)| (normalize_key_lower(a), v.clone())).collect();
-        let state_diff_edges_by_addr = req.prop_amm_state_diff_edges_by_address.iter().map(|(a, v)| {
-            (normalize_key_lower(a), v.iter().filter(|e| !standby_edge_ids.contains(*e)).cloned().collect())
-        }).collect();
         let r2_harness_addresses: Vec<Address> = req.r2_harness_addresses.iter().filter_map(|s| parse_address_strict(s)).collect();
         let (base_r2_overrides, base_r3a_overrides, r3a_required_code_bundle_ids) = split_r2_and_r3a_overrides(
             owner_address, executor_address, &r2_harness_addresses, &graph.base_probe_shared_overrides, &req.r2_only_probe_overrides,
         );
-
         let head_hash_hex = format!("{head_hash:#x}");
         let allow_repeated_tokens = graph.allow_repeated_tokens.unwrap_or(false);
         let prior_block_self_heal_summary = {
             let mut g = lock_unpoisoned(&self.exec_guard);
             let prev_ctx = self.active_ctx.load_full();
             validate_commit_guard(&g, prev_ctx.as_deref(), req.execution_epoch, req.head_number, head_hash, req.is_authority_refresh)?;
+            let mut ret_guard = write_unpoisoned(&self.retained_static);
+            let is_inc = graph.edge_topology.is_empty() && graph.edge_slot_map.is_empty()
+                && req.prop_amm_priced_edges_by_address.is_empty() && req.prop_amm_state_diff_edges_by_address.is_empty()
+                && ret_guard.is_some();
+            let (topology, edge_slot_map, slot_to_edge_id, base_quotes, dynamic_rfq_edge_ids, public_quote_edge_ids, priced_edges_by_addr, state_diff_edges_by_addr) = if let Some(ref mut ret) = ret_guard.as_mut().filter(|_| is_inc) {
+                {
+                    let (mut t, mut esm, mut ste) = (write_unpoisoned(&ret.topology), write_unpoisoned(&ret.edge_slot_map), write_unpoisoned(&ret.slot_to_edge_id));
+                    for (eid, reg) in &r2_probes {
+                        if t.get_edge(eid).is_none() { t.insert(probe_to_topology_record(eid, reg)); }
+                        if let Some(s) = reg.slot_index { esm.entry(eid.clone()).or_insert(s); ste.entry(s).or_insert_with(|| eid.clone()); }
+                    }
+                }
+                for rq in &req.refreshed_quotes {
+                    if let (Some(ai), Some(ao)) = (parse_u256_strict(&rq.amount_in_raw), parse_u256_strict(&rq.amount_out_raw)) {
+                        if !ai.is_zero() && !ao.is_zero() { ret.base_quotes.insert(rq.edge_id.clone(), (ai, ao)); }
+                    }
+                }
+                (Arc::clone(&ret.topology), Arc::clone(&ret.edge_slot_map), Arc::clone(&ret.slot_to_edge_id), ret.base_quotes.clone(),
+                 Arc::clone(&ret.dynamic_rfq_edge_ids), Arc::clone(&ret.public_quote_edge_ids), Arc::clone(&ret.priced_edges_by_addr), Arc::clone(&ret.state_diff_edges_by_addr))
+            } else {
+                let (topo, esm, ste, bq, dyn_rfq) = build_topology_and_quotes(&req.refreshed_quotes, &graph, &r2_probes);
+                let priced_map: HashMap<String, Vec<String>> = req.prop_amm_priced_edges_by_address.iter().map(|(a, v)| (normalize_key_lower(a), v.clone())).collect();
+                let diff_map: HashMap<String, Vec<String>> = req.prop_amm_state_diff_edges_by_address.iter().map(|(a, v)| (normalize_key_lower(a), v.iter().filter(|e| !standby_edge_ids.contains(*e)).cloned().collect())).collect();
+                let mut combined: HashMap<String, Vec<String>> = HashMap::with_capacity(priced_map.len().max(diff_map.len()));
+                for src in [&priced_map, &diff_map] {
+                    for (a, eids) in src { let e = combined.entry(a.clone()).or_default(); for eid in eids { if !e.contains(eid) { e.push(eid.clone()); } } }
+                }
+                let (t_arc, esm_arc, ste_arc) = (Arc::new(RwLock::new(topo)), Arc::new(RwLock::new(esm)), Arc::new(RwLock::new(ste)));
+                let (dr_arc, pq_arc) = (Arc::new(dyn_rfq), Arc::new(graph.public_quote_edge_ids.iter().cloned().collect::<BTreeSet<String>>()));
+                let (pm_arc, dm_arc, cb_arc) = (Arc::new(priced_map), Arc::new(diff_map), Arc::new(combined));
+                *ret_guard = Some(RetainedBlockStaticState {
+                    topology: Arc::clone(&t_arc), edge_slot_map: Arc::clone(&esm_arc), slot_to_edge_id: Arc::clone(&ste_arc),
+                    base_quotes: bq.clone(), dynamic_rfq_edge_ids: Arc::clone(&dr_arc), public_quote_edge_ids: Arc::clone(&pq_arc),
+                    priced_edges_by_addr: Arc::clone(&pm_arc), state_diff_edges_by_addr: Arc::clone(&dm_arc), combined_edge_map: cb_arc,
+                });
+                (t_arc, esm_arc, ste_arc, bq, dr_arc, pq_arc, pm_arc, dm_arc)
+            };
+            drop(ret_guard);
+            let base_quotes_vec: Vec<EdgeQuote> = base_quotes.iter().map(|(e, &(i, o))| EdgeQuote::new(e.clone(), i, o)).collect();
+            let mut base_quotes_by_token: HashMap<Address, Vec<usize>> = HashMap::with_capacity(token_marks.len().max(64));
+            {
+                let t_rd = read_unpoisoned(&topology);
+                for (idx, q) in base_quotes_vec.iter().enumerate() {
+                    if let Some(rec) = t_rd.get_edge(&q.edge_id) {
+                        base_quotes_by_token.entry(rec.token_in).or_default().push(idx);
+                        if rec.token_out != rec.token_in { base_quotes_by_token.entry(rec.token_out).or_default().push(idx); }
+                    }
+                }
+            }
             if req.is_authority_refresh {
                 if let Some(ref prev) = prev_ctx {
                     for (eid, reg) in read_unpoisoned(&prev.single_leg_probes).iter() {
@@ -1298,7 +1301,7 @@ impl HotPipelineEngine {
             }
             if let Some(n) = graph.clean_blocks_to_evict { self.self_healer.set_clean_blocks_to_evict(n); }
             let (sh_summary, self_heal_epoch) = self.self_healer.on_commit_block(
-                req.head_number, head_hash, &req.refreshed_quotes, &req.block_touched_state_keys, req.is_authority_refresh,
+                req.head_number, head_hash, &req.refreshed_quotes, &req.block_touched_state_keys, req.is_authority_refresh, is_inc,
             );
             let _ = self.template_cache.on_commit_block(
                 &req.execution_adapter_tag, graph.compiler_authority_epoch, &req.active_leg_versions, &token_marks, weth_address,
@@ -1325,23 +1328,18 @@ impl HotPipelineEngine {
                 weth_address, executor_address, owner_address, owner_eth_balance_wei,
                 execution_adapter_tag: normalize_key_lower(&req.execution_adapter_tag),
                 block_scope_digest: compute_block_scope_digest(head_hash, req.graph_generation, context_epoch),
-                joint_session,
-                r2_probes: Arc::new(RwLock::new(r2_probes)),
+                joint_session, r2_probes: Arc::new(RwLock::new(r2_probes)),
                 standby_edge_ids: Arc::new(RwLock::new(standby_edge_ids)),
                 single_leg_probes: Arc::new(RwLock::new(single_leg_probes)),
                 priced_edges_by_addr, state_diff_edges_by_addr,
                 active_leg_versions: Arc::new(RwLock::new(req.active_leg_versions)),
-                token_marks, topology: Arc::new(RwLock::new(topology)),
-                edge_slot_map: Arc::new(RwLock::new(edge_slot_map)), slot_to_edge_id: Arc::new(RwLock::new(slot_to_edge_id)),
+                token_marks, topology, edge_slot_map, slot_to_edge_id,
                 base_quotes, base_quotes_vec, base_quotes_by_token,
-                dynamic_rfq_edge_ids,
-                public_quote_edge_ids: graph.public_quote_edge_ids.into_iter().collect(),
+                dynamic_rfq_edge_ids, public_quote_edge_ids,
                 initial_disabled_edge_ids: graph.initial_disabled_edge_ids.into_iter().collect(),
-                funding_tokens: graph.funding_tokens,
-                max_hops: graph.max_hops.unwrap_or(4).clamp(2, 6),
+                funding_tokens: graph.funding_tokens, max_hops: graph.max_hops.unwrap_or(4).clamp(2, 6),
                 min_spread_bps: graph.min_spread_bps.unwrap_or(1.0),
-                allow_repeated_pools: graph.allow_repeated_pools.unwrap_or(false),
-                allow_repeated_tokens,
+                allow_repeated_pools: graph.allow_repeated_pools.unwrap_or(false), allow_repeated_tokens,
                 allow_protocol_repeats: graph.allow_protocol_repeats.unwrap_or(!allow_repeated_tokens),
                 prefix_pruning_enabled: graph.prefix_pruning_enabled.unwrap_or(true),
                 max_prefix_drawdown_bps: graph.max_prefix_drawdown_bps.unwrap_or(100.0),
@@ -1351,9 +1349,7 @@ impl HotPipelineEngine {
                 r2_harness_addresses,
                 base_probe_required_code_bundle_ids: req.base_probe_required_code_bundle_ids.iter()
                     .filter(|s| !s.trim().is_empty()).map(|s| WireBundleId::Text(normalize_key_lower(s))).collect(),
-                r3a_required_code_bundle_ids,
-                base_r2_overrides,
-                base_r3a_overrides,
+                r3a_required_code_bundle_ids, base_r2_overrides, base_r3a_overrides,
             });
             self.active_ctx.store(Some(ctx));
             sh_summary
@@ -1542,27 +1538,17 @@ impl HotPipelineEngine {
     pub fn runtime_stats_snapshot(&self) -> HotPipelineStatsSnapshot {
         let (th, tm, te, tlen) = self.template_cache.stats();
         let (is_committed, head_num, graph_gen) = self.active_ctx.load_full().map_or((false, 0, 0), |c| (true, c.head_number, c.graph_generation));
+        let c = &self.counters;
         HotPipelineStatsSnapshot {
-            is_block_committed: is_committed,
-            active_head_number: head_num,
-            active_graph_generation: graph_gen,
-            context_epoch: self.counters.context_epoch.load(Ordering::Acquire),
-            frames_evaluated: self.counters.frames_evaluated.load(Ordering::Relaxed),
-            frames_profitable: self.counters.frames_profitable.load(Ordering::Relaxed),
-            frames_cold_compile_emitted: self.counters.frames_cold_compile_emitted.load(Ordering::Relaxed),
-            frames_preempted: self.counters.frames_preempted.load(Ordering::Relaxed),
-            frames_expired_pre_eval: self.counters.frames_expired_pre_eval.load(Ordering::Relaxed),
-            frames_rejected_uncommitted: self.counters.frames_rejected_uncommitted.load(Ordering::Relaxed),
-            frames_untrusted_blocked: self.counters.frames_untrusted_blocked.load(Ordering::Relaxed),
-            template_cache_hits: th,
-            template_cache_misses: tm,
-            template_cache_evictions: te,
-            template_cache_size: tlen,
+            is_block_committed: is_committed, active_head_number: head_num, active_graph_generation: graph_gen,
+            context_epoch: c.context_epoch.load(Ordering::Acquire), frames_evaluated: c.frames_evaluated.load(Ordering::Relaxed),
+            frames_profitable: c.frames_profitable.load(Ordering::Relaxed), frames_cold_compile_emitted: c.frames_cold_compile_emitted.load(Ordering::Relaxed),
+            frames_preempted: c.frames_preempted.load(Ordering::Relaxed), frames_expired_pre_eval: c.frames_expired_pre_eval.load(Ordering::Relaxed),
+            frames_rejected_uncommitted: c.frames_rejected_uncommitted.load(Ordering::Relaxed), frames_untrusted_blocked: c.frames_untrusted_blocked.load(Ordering::Relaxed),
+            template_cache_hits: th, template_cache_misses: tm, template_cache_evictions: te, template_cache_size: tlen,
             force_refresh_count: self.self_healer.get_force_refresh_snapshot().edge_ids.len(),
-            hot_pool_threads: hot_pool_threads(),
-            bulk_pool_threads: BULK_POOL_THREADS,
-            overlay_keepalive_renewals: self.overlay_store.keepalive_renewals(),
-            sim_reject_entries: lock_unpoisoned(&self.sim_reject_cache).len(),
+            hot_pool_threads: hot_pool_threads(), bulk_pool_threads: BULK_POOL_THREADS,
+            overlay_keepalive_renewals: self.overlay_store.keepalive_renewals(), sim_reject_entries: lock_unpoisoned(&self.sim_reject_cache).len(),
         }
     }
 
@@ -3538,13 +3524,13 @@ mod tests {
             RefreshedBaseQuoteEntry { edge_id: "e-silent".into(), pool_address: POOL_A_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10000".into(), state_resource_keys: vec![POOL_A_HEX.into()] },
             RefreshedBaseQuoteEntry { edge_id: "e-touched".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10000".into(), state_resource_keys: vec![POOL_B_HEX.into()] },
         ];
-        let (s100, _) = healer.on_commit_block(100, parse_b256_strict(HASH_100).unwrap(), &q100, &[], false);
+        let (s100, _) = healer.on_commit_block(100, parse_b256_strict(HASH_100).unwrap(), &q100, &[], false, false);
         assert_eq!(s100.silent_drift_edges_flagged, 0);
         let q101 = vec![
             RefreshedBaseQuoteEntry { edge_id: "e-silent".into(), pool_address: POOL_A_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10100".into(), state_resource_keys: vec![POOL_A_HEX.into()] },
             RefreshedBaseQuoteEntry { edge_id: "e-touched".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10100".into(), state_resource_keys: vec![POOL_B_HEX.into()] },
         ];
-        let (s101, ep) = healer.on_commit_block(101, parse_b256_strict(HASH_101).unwrap(), &q101, &[POOL_B_HEX.into()], false);
+        let (s101, ep) = healer.on_commit_block(101, parse_b256_strict(HASH_101).unwrap(), &q101, &[POOL_B_HEX.into()], false, false);
         assert_eq!(s101.silent_drift_edges_flagged, 1);
         assert_eq!(healer.get_force_refresh_snapshot().edge_ids, vec!["e-silent".to_string()]);
         healer.apply_probe_outcome("e-healthy", ep, SingleLegProbeOutcome::InconclusiveOrHealthy { reason: "matches".into() });
@@ -3555,11 +3541,11 @@ mod tests {
         healer.apply_probe_outcome("e-broken", ep, SingleLegProbeOutcome::ConfirmedSelfRevert { reason: "revert".into() });
         assert!(healer.current_block_disabled_edges().contains("e-broken"));
         assert!(healer.get_force_refresh_snapshot().edge_ids.contains(&"e-broken".to_string()));
-        let (_, ep_ref) = healer.on_commit_block(101, parse_b256_strict(HASH_101).unwrap(), &q101, &[], true);
+        let (_, ep_ref) = healer.on_commit_block(101, parse_b256_strict(HASH_101).unwrap(), &q101, &[], true, false);
         assert!(ep_ref == ep && healer.current_block_disabled_edges().contains("e-broken"));
-        let (s102, _) = healer.on_commit_block(102, parse_b256_strict(HASH_099).unwrap(), &q101, &[], false);
+        let (s102, _) = healer.on_commit_block(102, parse_b256_strict(HASH_099).unwrap(), &q101, &[], false, false);
         assert!(healer.current_block_disabled_edges().is_empty() && s102.bulk_probes_confirmed_revert == 1);
-        let (_s103, ep_cap) = healer.on_commit_block(103, parse_b256_strict(HASH_100).unwrap(), &q101, &[], false);
+        let (_s103, ep_cap) = healer.on_commit_block(103, parse_b256_strict(HASH_100).unwrap(), &q101, &[], false, false);
         assert!(!healer.get_force_refresh_snapshot().edge_ids.contains(&"e-silent".to_string()));
         for i in 0..(FORCE_REFRESH_LIST_CAP + 12) {
             healer.apply_probe_outcome(&format!("cap-edge-{i:04}"), ep_cap, SingleLegProbeOutcome::LiveDrifted { amount_in: U256::from(1u64), amount_out: U256::from(2u64), deviation_bps: 50 });
@@ -3794,56 +3780,32 @@ mod tests {
         }
     }
 
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct D04Evidence {
-        compile_calls: usize,
-        executed: BTreeMap<String, Vec<String>>,
-        warm_before_refill: Vec<String>,
-    }
+    #[derive(Serialize)] #[serde(rename_all = "camelCase")]
+    struct D04Evidence { compile_calls: usize, executed: BTreeMap<String, Vec<String>>, warm_before_refill: Vec<String> }
 
     #[test]
     fn d04_live_cold_coalesce_warm_runs_before_refill() {
         let cache = Arc::new(CycleTemplateCache::new(64));
         cache.register_entry(&mk_template_entry(&["warm-1", "warm-2"], "botvm-v4", 1, false)).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let paused = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider {
-            calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0,
-        });
-        let barrier = Arc::new(Barrier::new(2));
-        let warm_done = Arc::new(Mutex::new(Vec::<String>::new()));
-        let exec_map = Arc::new(Mutex::new(BTreeMap::<String, Vec<String>>::new()));
+        let (calls, paused, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new((Mutex::new(false), Condvar::new())));
+        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider { calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0 });
+        let (barrier, warm_done, exec_map) = (Arc::new(Barrier::new(2)), Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(BTreeMap::<String, Vec<String>>::new())));
         let legs = BTreeMap::from([("warm-1".into(), "v1".into()), ("warm-2".into(), "v1".into())]);
 
         let mut handles = Vec::new();
         for stream in ["titan-eu", "bombora"] {
-            let (c, p, b, wd, em, g, lg) = (
-                Arc::clone(&cache), Arc::clone(&provider), Arc::clone(&barrier),
-                Arc::clone(&warm_done), Arc::clone(&exec_map), Arc::clone(&gate), legs.clone(),
-            );
+            let (c, p, b, wd, em, g, lg) = (Arc::clone(&cache), Arc::clone(&provider), Arc::clone(&barrier), Arc::clone(&warm_done), Arc::clone(&exec_map), Arc::clone(&gate), legs.clone());
             handles.push(std::thread::spawn(move || {
                 b.wait();
                 let ticket = c.start_or_join_cold_compile(mk_cold_compile_req(&["cold-1", "cold-2"]), p).unwrap();
                 // Warm route runs immediately BEFORE cold compile refills!
                 assert!(c.lookup_for_route(&TemplateLookupFilter {
-                    edge_ids: &["warm-1".into(), "warm-2".into()], execution_adapter: "botvm-v4",
-                    funding_source: Some("flash"), funding_id: None, action_adapter_id: None,
-                    block_identity: Some("block-100"), compiler_authority_epoch: 1,
-                    active_leg_versions: &lg, disabled_edge_ids: &BTreeSet::new(),
-                    expected_max_amount_in: None, requested_amount_in: None,
+                    edge_ids: &["warm-1".into(), "warm-2".into()], execution_adapter: "botvm-v4", funding_source: Some("flash"), funding_id: None, action_adapter_id: None,
+                    block_identity: Some("block-100"), compiler_authority_epoch: 1, active_leg_versions: &lg, disabled_edge_ids: &BTreeSet::new(), expected_max_amount_in: None, requested_amount_in: None,
                 }).is_ok());
                 lock_unpoisoned(&em).entry(stream.into()).or_default().push("warm".into());
-                let release_now = {
-                    let mut v = lock_unpoisoned(&wd);
-                    v.push(stream.into());
-                    v.len() == 2
-                };
-                if release_now {
-                    *lock_unpoisoned(&g.0) = true;
-                    g.1.notify_all();
-                }
+                let release_now = { let mut v = lock_unpoisoned(&wd); v.push(stream.into()); v.len() == 2 };
+                if release_now { *lock_unpoisoned(&g.0) = true; g.1.notify_all(); }
                 match ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_secs(3) }) {
                     ColdWaitOutcome::Refilled(_) => lock_unpoisoned(&em).entry(stream.into()).or_default().push("cold".into()),
                     other => panic!("d04 expected Refilled, got {other:?}"),
@@ -3854,53 +3816,32 @@ mod tests {
 
         let mut warm_before = lock_unpoisoned(&warm_done).clone();
         warm_before.sort();
-        let ev = D04Evidence {
-            compile_calls: calls.load(Ordering::SeqCst),
-            executed: lock_unpoisoned(&exec_map).clone(),
-            warm_before_refill: warm_before,
-        };
+        let ev = D04Evidence { compile_calls: calls.load(Ordering::SeqCst), executed: lock_unpoisoned(&exec_map).clone(), warm_before_refill: warm_before };
         assert_eq!(ev.compile_calls, 1);
         println!("ABC_EVIDENCE d04 {}", serde_json::to_string(&ev).unwrap());
     }
 
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct D05Evidence {
-        expired_while_blocked: bool,
-        recorded: RecordedCycleAmountFact,
-        dispatches: Vec<String>,
-    }
+    #[derive(Serialize)] #[serde(rename_all = "camelCase")]
+    struct D05Evidence { expired_while_blocked: bool, recorded: RecordedCycleAmountFact, dispatches: Vec<String> }
 
     #[test]
     fn d05_live_cold_deadline_expiry_truthful_not_run_no_dispatch() {
         let cache = Arc::new(CycleTemplateCache::new(64));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let paused = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider {
-            calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0,
-        });
+        let (calls, paused, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new((Mutex::new(false), Condvar::new())));
+        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider { calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0 });
         let ticket = cache.start_or_join_cold_compile(mk_cold_compile_req(&["d05-1", "d05-2"]), provider).unwrap();
-        let outcome = ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_millis(25) });
-        let expired = matches!(outcome, ColdWaitOutcome::Expired);
+        let expired = matches!(ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_millis(25) }), ColdWaitOutcome::Expired);
         assert!(expired);
         // Release provider thread cleanly so no background thread lingers.
-        *lock_unpoisoned(&gate.0) = true;
-        gate.1.notify_all();
+        *lock_unpoisoned(&gate.0) = true; gate.1.notify_all();
         let _ = ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_secs(2) });
 
         let ev = D05Evidence {
-            expired_while_blocked: expired,
+            expired_while_blocked: expired, dispatches: Vec::new(),
             recorded: RecordedCycleAmountFact {
-                amount_in_raw: "1000000000000000000".into(),
-                status: RecordedAmountExecutionStatus::NotRun,
-                gross_profit_weth: None,
-                gas_used: None,
-                est_net_wei: None,
-                phase: Some(RecordedAmountPhase::Coarse),
-                reason: Some("deadline_exceeded".into()),
+                amount_in_raw: "1000000000000000000".into(), status: RecordedAmountExecutionStatus::NotRun,
+                gross_profit_weth: None, gas_used: None, est_net_wei: None, phase: Some(RecordedAmountPhase::Coarse), reason: Some("deadline_exceeded".into()),
             },
-            dispatches: Vec::new(),
         };
         let encoded = serde_json::to_string(&ev).unwrap();
         assert!(!encoded.contains("grossProfitWeth") && !encoded.contains("gasUsed") && !encoded.contains("estNetWei"));
@@ -3979,5 +3920,37 @@ mod tests {
         };
         assert_eq!((ev.paused, ev.head_while_paused, ev.finished, ev.resources.occupied_hot_slots), (4, 101, 4, 0));
         println!("ABC_EVIDENCE c05 {}", serde_json::to_string(&ev).unwrap());
+    }
+
+    #[test]
+    fn incremental_commit_reuses_retained_static_and_updates_delta_quotes() {
+        let eng = mk_engine(false, None);
+        let mut r1 = mk_commit_req(100, HASH_100, 1);
+        r1.execution_epoch = 1;
+        r1.prop_amm_priced_edges_by_address.insert(POOL_A_HEX.into(), vec!["e-stay".into(), "e-chg".into()]);
+        r1.prop_amm_state_diff_edges_by_address.insert(POOL_B_HEX.into(), vec!["e-stay".into()]);
+        r1.refreshed_quotes = vec![
+            RefreshedBaseQuoteEntry { edge_id: "e-stay".into(), pool_address: POOL_A_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "20000".into(), state_resource_keys: vec![POOL_A_HEX.into()] },
+            RefreshedBaseQuoteEntry { edge_id: "e-chg".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10000".into(), state_resource_keys: vec![POOL_B_HEX.into()] },
+        ];
+        let mut g1 = BlockGraphMetadata::default();
+        g1.edge_slot_map.insert("e-stay".into(), 0); g1.edge_slot_map.insert("e-chg".into(), 1);
+        g1.edge_topology = vec![
+            BlockEdgeTopologyEntry { edge_id: "e-stay".into(), instance_key: "v2:a".into(), token_in: WETH_HEX.into(), token_out: USDC_HEX.into(), resources: vec![POOL_A_HEX.into()], conflict_resources: vec![POOL_A_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(0), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("20000".into()) },
+            BlockEdgeTopologyEntry { edge_id: "e-chg".into(), instance_key: "v2:b".into(), token_in: USDC_HEX.into(), token_out: WETH_HEX.into(), resources: vec![POOL_B_HEX.into()], conflict_resources: vec![POOL_B_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(1), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("10000".into()) },
+        ];
+        eng.commit_block_state_with_graph(r1, g1, None).unwrap();
+        eng.invalidate_execution_context(&InvalidateExecutionContextRequest { new_head_number: 101, new_head_hash: HASH_101.into(), new_head_timestamp_sec: 1_700_000_012, now_ms: 1_700_000_012_000, execution_epoch: 2 });
+        let mut r2 = mk_commit_req(101, HASH_101, 2);
+        r2.execution_epoch = 2;
+        r2.refreshed_quotes = vec![RefreshedBaseQuoteEntry { edge_id: "e-chg".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10500".into(), state_resource_keys: vec![POOL_B_HEX.into()] }];
+        let res2 = eng.commit_block_state_with_graph(r2, BlockGraphMetadata::default(), None).unwrap();
+        let ctx2 = eng.active_ctx.load_full().unwrap();
+        assert_eq!(read_unpoisoned(&ctx2.edge_slot_map).get("e-stay").copied(), Some(0));
+        assert_eq!(ctx2.base_quotes.get("e-stay").copied(), Some((U256::from(10_000u64), U256::from(20_000u64))));
+        assert_eq!(ctx2.base_quotes.get("e-chg").copied(), Some((U256::from(10_000u64), U256::from(10_500u64))));
+        assert_eq!(ctx2.priced_edges_by_addr.get(&POOL_A_HEX.to_ascii_lowercase()).map(Vec::len), Some(2));
+        assert_eq!(res2.prior_block_self_heal_summary.silent_drift_edges_flagged, 1);
+        assert!(eng.active_combined_edge_map().is_some_and(|m| m.contains_key(&POOL_A_HEX.to_ascii_lowercase())));
     }
 }

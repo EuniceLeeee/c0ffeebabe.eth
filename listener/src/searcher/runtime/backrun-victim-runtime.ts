@@ -474,6 +474,8 @@ export interface BackrunVictimRuntime {
   ready(): Promise<BackrunBlockHeader>;
   /** Resolves once the in-flight authority refresh and endpoint prewarm (if any) have finished. */
   settled(): Promise<void>;
+  /** Asynchronously builds cached passive-address maps in chunked event-loop ticks before WS listener startup. */
+  prewarmStateStreamTopology?(): Promise<void>;
   /**
    * Attaches the single-line Rust `NativeStateStreamRuntimeHandle` (`P0-01`, `P0-02`, Bucket B).
    * Wires pre-pricing `getForceRefreshEdgeIds()`, `invalidateExecutionContext(H)` -> 3-role
@@ -1231,8 +1233,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       }
     }) ?? (() => {});
 
+  let publicQuotesVersion = 0;
   // `P0-D6` / `ARCH-05`: mid-block `replacePublicQuotes` notifies Rust via lightweight `swapJointSession`.
   const unsubscribePublicQuotesSwapped = graph.onPublicQuotesReplaced((ev) => {
+    publicQuotesVersion++;
     if (stopped || !attachedStateStreamRuntime || !ev.session || ev.headNumber <= 0) return;
     try {
       attachedStateStreamRuntime.swapJointSession(
@@ -1252,20 +1256,178 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     }
   });
 
-  let cachedPassiveIndex:
-    | {
-        readonly pricedEdgesByAddress: Record<string, string[]>;
-        readonly stateDiffEdgesByAddress: Record<string, string[]>;
+  type CachedPassiveIndex = {
+    readonly pricedEdgesByAddress: Record<string, string[]>;
+    readonly stateDiffEdgesByAddress: Record<string, string[]>;
+    readonly allEdgeIds: ReadonlySet<string>;
+    readonly uniqueTokens: readonly string[];
+  };
+  let cachedPassiveIndex: CachedPassiveIndex | undefined;
+  let passiveIndexPrewarmPromise: Promise<void> | undefined;
+  let lastCommittedRuntimeHandle: NativeStateStreamRuntimeHandle | null = null;
+  let lastCommittedTopologyKey = "";
+  const lastCommittedQuoteSigByEdge = new Map<string, string>();
+
+  const collectPassiveSetup = (): {
+    readonly wethLowerLocal: string;
+    readonly candidateAddrs: readonly string[];
+    readonly uniqueTokens: readonly string[];
+  } => {
+    const wethLowerLocal = ADDR.WETH.toLowerCase();
+    const candidateAddrs = new Set<string>();
+    const uniqueTokens = new Set<string>();
+    const addCandidateAddr = (raw: string | undefined): void => {
+      if (typeof raw !== "string") return;
+      const lower = raw.toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(lower) || lower === wethLowerLocal || isPrecompileOrZeroAddress(lower)) return;
+      candidateAddrs.add(lower);
+    };
+    for (const addr of runtime.strictRuntimeRoot?.()?.blockTouchedDependencyAddresses?.() ?? []) {
+      addCandidateAddr(addr);
+    }
+    for (const addr of verifiedCallTargetEdgesByAddr.keys()) addCandidateAddr(addr);
+    for (const sqlEdge of runtime.sqlProducer.sqlEdges ?? []) addCandidateAddr(sqlEdge.poolAddress);
+    for (const touches of runtime.sqlProducer.touchBindings?.sqlExtraPoolTouches?.values() ?? []) {
+      for (const t of touches) addCandidateAddr(t.poolAddress);
+    }
+    for (const eid of tokenEdgeById.keys()) {
+      const edge = graph.getEdge(eid);
+      if (!edge || !edge.conversion) continue;
+      if (edge.tokenIn !== wethLowerLocal) uniqueTokens.add(edge.tokenIn);
+      if (edge.tokenOut !== wethLowerLocal) uniqueTokens.add(edge.tokenOut);
+      addCandidateAddr(edge.tokenEdge.target);
+      addCandidateAddr(edge.tokenEdge.observationTarget);
+      addCandidateAddr(edge.tokenEdge.stateResourceKey);
+      if (edge.tokenEdge.stateResourceKeys) {
+        for (const k of edge.tokenEdge.stateResourceKeys) addCandidateAddr(k);
       }
-    | undefined;
+      for (const r of edge.resources) addCandidateAddr(r);
+    }
+    return { wethLowerLocal, candidateAddrs: [...candidateAddrs], uniqueTokens: [...uniqueTokens] };
+  };
+
+  const finalizePassiveIndex = (
+    pricedMap: Map<string, Set<string>>,
+    diffMap: Map<string, Set<string>>,
+    uniqueTokens: readonly string[],
+    isSyncCandidate: (eid: string) => boolean,
+    usedPassive: boolean,
+    hasPassive: boolean,
+  ): CachedPassiveIndex => {
+    const wethLowerLocal = ADDR.WETH.toLowerCase();
+    const addMapping = (map: Map<string, Set<string>>, rawAddr: string, eid: string): void => {
+      const addr = rawAddr.toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === wethLowerLocal || isPrecompileOrZeroAddress(addr)) return;
+      let set = map.get(addr);
+      if (!set) map.set(addr, (set = new Set<string>()));
+      set.add(eid);
+    };
+    if (!usedPassive) {
+      for (const [addr, ids] of verifiedCallTargetEdgesByAddr.entries()) {
+        for (const id of ids) {
+          if (!isSyncCandidate(id)) continue;
+          addMapping(pricedMap, addr, id);
+          if (!standbyOnlyEdgeIdSet.has(id)) addMapping(diffMap, addr, id);
+        }
+      }
+    }
+    for (const [addr, ids] of stateStreamStandbyEdgesByPoolAddr.entries()) {
+      for (const id of ids) {
+        if (!isSyncCandidate(id)) continue;
+        addMapping(pricedMap, addr, id);
+      }
+    }
+    const pricedEdgesByAddress: Record<string, string[]> = {};
+    const allEdgeIds = new Set<string>();
+    for (const [addr, set] of pricedMap.entries()) {
+      const arr = [...set];
+      pricedEdgesByAddress[addr] = arr;
+      for (const id of arr) allEdgeIds.add(id);
+    }
+    const stateDiffEdgesByAddress: Record<string, string[]> = {};
+    for (const [addr, set] of diffMap.entries()) {
+      const arr = [...set];
+      stateDiffEdgesByAddress[addr] = arr;
+      for (const id of arr) allEdgeIds.add(id);
+    }
+    graph.ensureStandbySlots([...allEdgeIds], { registerClosureHubs: false });
+    const built: CachedPassiveIndex = { pricedEdgesByAddress, stateDiffEdgesByAddress, allEdgeIds, uniqueTokens };
+    if (usedPassive || !hasPassive) {
+      cachedPassiveIndex = built;
+    }
+    return built;
+  };
+
+  const prewarmStateStreamTopologyInternal = async (): Promise<void> => {
+    if (cachedPassiveIndex) return;
+    if (passiveIndexPrewarmPromise) return passiveIndexPrewarmPromise;
+    passiveIndexPrewarmPromise = (async () => {
+      const resolvedHead = head;
+      if (!resolvedHead || !graph.ready || stopped) return;
+      const wethLowerLocal = ADDR.WETH.toLowerCase();
+      const isSyncCandidate = (eid: string): boolean => {
+        const e = graph.getEdge(eid);
+        return e !== undefined && e.conversion && e.tokenEdge.target.toLowerCase() !== wethLowerLocal;
+      };
+      const pricedMap = new Map<string, Set<string>>();
+      const diffMap = new Map<string, Set<string>>();
+      const addMapping = (map: Map<string, Set<string>>, rawAddr: string, eid: string): void => {
+        const addr = rawAddr.toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === wethLowerLocal || isPrecompileOrZeroAddress(addr)) return;
+        let set = map.get(addr);
+        if (!set) map.set(addr, (set = new Set<string>()));
+        set.add(eid);
+      };
+      const { candidateAddrs, uniqueTokens } = collectPassiveSetup();
+      const passive = runtime.strictRuntimeRoot?.()?.resolveBlockTouchedStateKeys?.passiveStateKeys;
+      let usedPassive = false;
+      if (passive) {
+        const block = { number: resolvedHead.number, hash: resolvedHead.hash.toLowerCase() };
+        let passiveOk = true;
+        const CHUNK = 1_000;
+        for (let i = 0; i < candidateAddrs.length; i++) {
+          if (stopped) return;
+          if (i > 0 && i % CHUNK === 0) {
+            await new Promise<void>((r) => setImmediate(r));
+          }
+          const addr = candidateAddrs[i]!;
+          try {
+            let fallbackOnly: Set<string> | undefined;
+            const keys = passive([addr], block, (poolObs) => {
+              if (poolObs.fallbackLegIds.length > 0) {
+                const directSet = new Set(poolObs.directLegIds);
+                for (const fid of poolObs.fallbackLegIds) {
+                  if (!directSet.has(fid)) (fallbackOnly ??= new Set()).add(fid);
+                }
+              }
+            });
+            for (const id of keys) {
+              if (fallbackOnly?.has(id) || !isSyncCandidate(id)) continue;
+              addMapping(pricedMap, addr, id);
+              if (!standbyOnlyEdgeIdSet.has(id)) addMapping(diffMap, addr, id);
+            }
+          } catch {
+            passiveOk = false;
+            break;
+          }
+        }
+        usedPassive = passiveOk;
+      }
+      if (stopped) return;
+      await new Promise<void>((r) => setImmediate(r));
+      if (!cachedPassiveIndex && !stopped) {
+        finalizePassiveIndex(pricedMap, diffMap, uniqueTokens, isSyncCandidate, usedPassive, Boolean(passive));
+      }
+    })().finally(() => {
+      passiveIndexPrewarmPromise = undefined;
+    });
+    return passiveIndexPrewarmPromise;
+  };
 
   const getCachedPassiveAddressEdgeMaps = (
     resolvedHead: BackrunBlockHeader,
     isSyncCandidate: (eid: string) => boolean,
-  ): {
-    readonly pricedEdgesByAddress: Record<string, string[]>;
-    readonly stateDiffEdgesByAddress: Record<string, string[]>;
-  } => {
+  ): CachedPassiveIndex => {
     if (cachedPassiveIndex) {
       return cachedPassiveIndex;
     }
@@ -1279,41 +1441,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       if (!set) map.set(addr, (set = new Set<string>()));
       set.add(eid);
     };
-
-    // Match `resolveStateStreamEdgesInternal` (`passiveStateKeys` with `excludeFallback: true`):
-    // resolves direct pools, non-manager `sqlExtraPoolTouches` (e.g. UniV4 hooks/oracles like
-    // `0xda7afeed...` -> `03cd4308`), and family pricing dependencies, while strictly excluding
-    // `fallbackOnly` singleton-manager legs and keeping standby edges `pricedMap`-only (`P0-C1`/`P0-C4`).
+    const { candidateAddrs, uniqueTokens } = collectPassiveSetup();
     const passive = runtime.strictRuntimeRoot?.()?.resolveBlockTouchedStateKeys?.passiveStateKeys;
     let usedPassive = false;
     if (passive) {
-      const candidateAddrs = new Set<string>();
-      const addCandidateAddr = (raw: string | undefined): void => {
-        if (typeof raw !== "string") return;
-        const lower = raw.toLowerCase();
-        if (!/^0x[0-9a-f]{40}$/.test(lower) || lower === wethLowerLocal || isPrecompileOrZeroAddress(lower)) return;
-        candidateAddrs.add(lower);
-      };
-      for (const addr of runtime.strictRuntimeRoot?.()?.blockTouchedDependencyAddresses?.() ?? []) {
-        addCandidateAddr(addr);
-      }
-      for (const addr of verifiedCallTargetEdgesByAddr.keys()) addCandidateAddr(addr);
-      for (const sqlEdge of runtime.sqlProducer.sqlEdges ?? []) addCandidateAddr(sqlEdge.poolAddress);
-      for (const touches of runtime.sqlProducer.touchBindings?.sqlExtraPoolTouches?.values() ?? []) {
-        for (const t of touches) addCandidateAddr(t.poolAddress);
-      }
-      for (const eid of tokenEdgeById.keys()) {
-        const edge = graph.getEdge(eid);
-        if (!edge || !edge.conversion) continue;
-        addCandidateAddr(edge.tokenEdge.target);
-        addCandidateAddr(edge.tokenEdge.observationTarget);
-        addCandidateAddr(edge.tokenEdge.stateResourceKey);
-        if (edge.tokenEdge.stateResourceKeys) {
-          for (const k of edge.tokenEdge.stateResourceKeys) addCandidateAddr(k);
-        }
-        for (const r of edge.resources) addCandidateAddr(r);
-      }
-
       const block = { number: resolvedHead.number, hash: resolvedHead.hash.toLowerCase() };
       let passiveOk = true;
       for (const addr of candidateAddrs) {
@@ -1323,19 +1454,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
             if (poolObs.fallbackLegIds.length > 0) {
               const directSet = new Set(poolObs.directLegIds);
               for (const fid of poolObs.fallbackLegIds) {
-                if (!directSet.has(fid)) {
-                  (fallbackOnly ??= new Set()).add(fid);
-                }
+                if (!directSet.has(fid)) (fallbackOnly ??= new Set()).add(fid);
               }
             }
           });
           for (const id of keys) {
-            if (fallbackOnly?.has(id)) continue;
-            if (!isSyncCandidate(id)) continue;
+            if (fallbackOnly?.has(id) || !isSyncCandidate(id)) continue;
             addMapping(pricedMap, addr, id);
-            if (!standbyOnlyEdgeIdSet.has(id)) {
-              addMapping(diffMap, addr, id);
-            }
+            if (!standbyOnlyEdgeIdSet.has(id)) addMapping(diffMap, addr, id);
           }
         } catch {
           passiveOk = false;
@@ -1344,47 +1470,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       }
       usedPassive = passiveOk;
     }
-
-    if (!usedPassive) {
-      for (const [addr, ids] of verifiedCallTargetEdgesByAddr.entries()) {
-        for (const id of ids) {
-          if (!isSyncCandidate(id)) continue;
-          addMapping(pricedMap, addr, id);
-          if (!standbyOnlyEdgeIdSet.has(id)) {
-            addMapping(diffMap, addr, id);
-          }
-        }
-      }
-    }
-
-    // Standby edges are strictly `pricedMap`-only (NEVER wakeable from `stateDiffAddresses` alone).
-    for (const [addr, ids] of stateStreamStandbyEdgesByPoolAddr.entries()) {
-      for (const id of ids) {
-        if (!isSyncCandidate(id)) continue;
-        addMapping(pricedMap, addr, id);
-      }
-    }
-
-    const pricedEdgesByAddress: Record<string, string[]> = {};
-    for (const [addr, set] of pricedMap.entries()) {
-      pricedEdgesByAddress[addr] = [...set];
-    }
-    const stateDiffEdgesByAddress: Record<string, string[]> = {};
-    for (const [addr, set] of diffMap.entries()) {
-      stateDiffEdgesByAddress[addr] = [...set];
-    }
-    // Resolve the topology once, independently of this block's quoted subset.
-    // A cold probe can later add a price, but reserving dormant unpriced slots upfront
-    // guarantees Frame 1 already has slots for every dependency-reactive edge without
-    // adding any price or hub priority.
-    const reactive = new Set<string>();
-    for (const ids of pricedMap.values()) for (const id of ids) reactive.add(id);
-    for (const ids of diffMap.values()) for (const id of ids) reactive.add(id);
-    graph.ensureStandbySlots([...reactive], { registerClosureHubs: false });
-    if (usedPassive || !passive) {
-      cachedPassiveIndex = { pricedEdgesByAddress, stateDiffEdgesByAddress };
-    }
-    return { pricedEdgesByAddress, stateDiffEdgesByAddress };
+    return finalizePassiveIndex(pricedMap, diffMap, uniqueTokens, isSyncCandidate, usedPassive, Boolean(passive));
   };
 
   const commitBlockStateToNative = (
@@ -1421,10 +1507,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
     // Build active + passive + standby address -> edge indexes matching `resolveStateStreamEdgesInternal`
     // (standby NEVER wakeable by stateDiff alone, fallbackOnly singleton managers strictly excluded).
-    const {
-      pricedEdgesByAddress: propAmmPricedEdgesByAddress,
-      stateDiffEdgesByAddress: propAmmStateDiffEdgesByAddress,
-    } = getCachedPassiveAddressEdgeMaps(resolvedHead, isSyncCandidate);
+    const cachedPassive = getCachedPassiveAddressEdgeMaps(resolvedHead, isSyncCandidate);
     const edgeSlotMap = graph.getEdgeSlotMap();
 
     // Collect full active + standby + dynamically observed + already-prepared passive target edges
@@ -1446,13 +1529,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         if (isSyncCandidate(eid)) targetProbeEdgeIds.add(eid);
       }
     }
-    for (const ids of Object.values(propAmmPricedEdgesByAddress)) {
-      for (const eid of ids) {
-        if (compiler.isEdgePrepared(eid)) targetProbeEdgeIds.add(eid);
+    if (legSessions) {
+      for (const eid of legSessions.preparedEdgeIds()) {
+        if (cachedPassive.allEdgeIds.has(eid) && isSyncCandidate(eid) && compiler.isEdgePrepared(eid)) {
+          targetProbeEdgeIds.add(eid);
+        }
       }
-    }
-    for (const ids of Object.values(propAmmStateDiffEdgesByAddress)) {
-      for (const eid of ids) {
+    } else if (cachedPassive.allEdgeIds.size <= 4_096) {
+      for (const eid of cachedPassive.allEdgeIds) {
         if (compiler.isEdgePrepared(eid)) targetProbeEdgeIds.add(eid);
       }
     }
@@ -1468,68 +1552,39 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       maxProbes: Math.max(4_096, targetProbeEdgeIds.size),
     });
 
-    // Gather non-WETH token -> WETH exact ratios + compact refreshed quotes + Rust `BlockGraphMetadata`.
+    const slotEdgeIds = Object.keys(edgeSlotMap);
+    const topologyKey = `${slotEdgeIds.length}:${publicQuotesVersion}:${cachedPassive.allEdgeIds.size}`;
+    const isIncrementalCommit =
+      lastCommittedRuntimeHandle === activeNative &&
+      lastCommittedTopologyKey === topologyKey &&
+      slotEdgeIds.length > 0;
+
+    // Gather non-WETH token -> WETH exact ratios + refreshed quotes (+ full topology on first/rebuilt commit).
     const tokenToWethRatios: Record<string, readonly [string, string]> = {};
-    const seenTokens = new Set<string>([wethLowerLocal]);
     const refreshedQuotes: RefreshedBaseQuoteEntry[] = [];
     const edgeTopology: BlockEdgeTopologyEntryWire[] = [];
     const dynamicRfqEdgeIds: string[] = [];
     const publicQuoteEdgeIds: string[] = [];
+    const nextQuoteSigUpdates: Array<readonly [string, string]> = [];
 
-    for (const [eid, slotIndex] of Object.entries(edgeSlotMap)) {
-      const edge = graph.getEdge(eid);
-      if (!edge || !edge.conversion) continue;
-      const conflictRes =
-        edge.conflictResources.length > 0 ? edge.conflictResources : [edge.instanceKey, ...edge.resources];
-      const poolAddr = edge.tokenEdge.target.toLowerCase();
-      const isPublicQuote = graph.getPublicQuote(eid) !== undefined;
-      const adapterLower =
-        typeof edge.tokenEdge.adapterId === "string" ? edge.tokenEdge.adapterId.toLowerCase() : "";
-      const actionLower =
-        typeof edge.tokenEdge.protocolAction === "string" ? edge.tokenEdge.protocolAction.toLowerCase() : "";
-      const kindLower =
-        typeof edge.tokenEdge.edgeKind === "string" ? edge.tokenEdge.edgeKind.toLowerCase() : "";
-      const isDynamicRfq =
-        isPublicQuote ||
-        kindLower === "rfq" ||
-        kindLower.includes("rfq") ||
-        actionLower === "rfq" ||
-        adapterLower.includes("rfq") ||
-        adapterLower.includes("signed");
-      if (isPublicQuote) publicQuoteEdgeIds.push(eid);
-      if (isDynamicRfq) dynamicRfqEdgeIds.push(eid);
-      for (const tok of [edge.tokenIn, edge.tokenOut]) {
-        if (!seenTokens.has(tok)) {
-          seenTokens.add(tok);
-          const ratio = compiler.resolveTokenToWethRatio(tok);
-          if (ratio && ratio.num > 0n && ratio.den > 0n) {
-            tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
-          }
+    if (isIncrementalCommit) {
+      for (const tok of cachedPassive.uniqueTokens) {
+        const ratio = compiler.resolveTokenToWethRatio(tok);
+        if (ratio && ratio.num > 0n && ratio.den > 0n) {
+          tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
         }
       }
-      const q = graph.getQuote(eid);
-      edgeTopology.push({
-        edgeId: eid,
-        instanceKey: edge.instanceKey.toLowerCase(),
-        tokenIn: edge.tokenIn,
-        tokenOut: edge.tokenOut,
-        resources: edge.resources,
-        conflictResources: conflictRes,
-        ...(typeof edge.tokenEdge.score === "number" && Number.isFinite(edge.tokenEdge.score)
-          ? { depthScore: edge.tokenEdge.score }
-          : {}),
-        leavesStandingPosition: edge.leavesStandingPosition,
-        conversion: edge.conversion,
-        isDynamicRfq,
-        slotIndex,
-        ...(q && q.amountIn > 0n && q.amountOut > 0n
-          ? { baseAmountInRaw: q.amountIn.toString(), baseAmountOutRaw: q.amountOut.toString() }
-          : {}),
-      });
-      if (q && q.amountIn > 0n && q.amountOut > 0n && !q.historical) {
+      for (const eid of slotEdgeIds) {
+        const q = graph.getQuote(eid);
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n || q.historical) continue;
+        const sig = `${q.amountIn}:${q.amountOut}`;
+        if (lastCommittedQuoteSigByEdge.get(eid) === sig) continue;
+        const edge = graph.getEdge(eid);
+        if (!edge || !edge.conversion) continue;
+        nextQuoteSigUpdates.push([eid, sig]);
         refreshedQuotes.push({
           edgeId: eid,
-          poolAddress: poolAddr,
+          poolAddress: edge.tokenEdge.target.toLowerCase(),
           amountInRaw: q.amountIn.toString(),
           amountOutRaw: q.amountOut.toString(),
           stateResourceKeys: [
@@ -1537,6 +1592,75 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
             ...edge.resources,
           ],
         });
+      }
+    } else {
+      const seenTokens = new Set<string>([wethLowerLocal]);
+      for (const eid of slotEdgeIds) {
+        const slotIndex = edgeSlotMap[eid]!;
+        const edge = graph.getEdge(eid);
+        if (!edge || !edge.conversion) continue;
+        const conflictRes =
+          edge.conflictResources.length > 0 ? edge.conflictResources : [edge.instanceKey, ...edge.resources];
+        const poolAddr = edge.tokenEdge.target.toLowerCase();
+        const isPublicQuote = graph.getPublicQuote(eid) !== undefined;
+        const adapterLower =
+          typeof edge.tokenEdge.adapterId === "string" ? edge.tokenEdge.adapterId.toLowerCase() : "";
+        const actionLower =
+          typeof edge.tokenEdge.protocolAction === "string" ? edge.tokenEdge.protocolAction.toLowerCase() : "";
+        const kindLower =
+          typeof edge.tokenEdge.edgeKind === "string" ? edge.tokenEdge.edgeKind.toLowerCase() : "";
+        const isDynamicRfq =
+          isPublicQuote ||
+          kindLower === "rfq" ||
+          kindLower.includes("rfq") ||
+          actionLower === "rfq" ||
+          adapterLower.includes("rfq") ||
+          adapterLower.includes("signed");
+        if (isPublicQuote) publicQuoteEdgeIds.push(eid);
+        if (isDynamicRfq) dynamicRfqEdgeIds.push(eid);
+        for (const tok of [edge.tokenIn, edge.tokenOut]) {
+          if (!seenTokens.has(tok)) {
+            seenTokens.add(tok);
+            const ratio = compiler.resolveTokenToWethRatio(tok);
+            if (ratio && ratio.num > 0n && ratio.den > 0n) {
+              tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
+            }
+          }
+        }
+        const q = graph.getQuote(eid);
+        edgeTopology.push({
+          edgeId: eid,
+          instanceKey: edge.instanceKey.toLowerCase(),
+          tokenIn: edge.tokenIn,
+          tokenOut: edge.tokenOut,
+          resources: edge.resources,
+          conflictResources: conflictRes,
+          ...(typeof edge.tokenEdge.score === "number" && Number.isFinite(edge.tokenEdge.score)
+            ? { depthScore: edge.tokenEdge.score }
+            : {}),
+          leavesStandingPosition: edge.leavesStandingPosition,
+          conversion: edge.conversion,
+          isDynamicRfq,
+          slotIndex,
+          ...(q && q.amountIn > 0n && q.amountOut > 0n
+            ? { baseAmountInRaw: q.amountIn.toString(), baseAmountOutRaw: q.amountOut.toString() }
+            : {}),
+        });
+        if (q && q.amountIn > 0n && q.amountOut > 0n) {
+          nextQuoteSigUpdates.push([eid, `${q.amountIn}:${q.amountOut}`]);
+          if (!q.historical) {
+            refreshedQuotes.push({
+              edgeId: eid,
+              poolAddress: poolAddr,
+              amountInRaw: q.amountIn.toString(),
+              amountOutRaw: q.amountOut.toString(),
+              stateResourceKeys: [
+                (edge.tokenEdge.stateResourceKey ?? edge.tokenEdge.target).toLowerCase(),
+                ...edge.resources,
+              ],
+            });
+          }
+        }
       }
     }
 
@@ -1563,8 +1687,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       executionAdapterTag: compiler.getExecutionAdapterTag(),
       compilerAuthorityEpoch: compiler.getCompilerAuthorityEpoch(),
       propAmmR2Probes: probeBuild.probes,
-      propAmmPricedEdgesByAddress,
-      propAmmStateDiffEdgesByAddress,
+      propAmmPricedEdgesByAddress: isIncrementalCommit ? {} : cachedPassive.pricedEdgesByAddress,
+      propAmmStateDiffEdgesByAddress: isIncrementalCommit ? {} : cachedPassive.stateDiffEdgesByAddress,
       activeLegVersions: compiler.getActiveLegVersions(),
       tokenToWethRatios,
       refreshedQuotes,
@@ -1579,7 +1703,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       ...(probeBuild.audit.failedReasons.length > 0
         ? { preCommitFailedProbes: probeBuild.audit.failedReasons }
         : {}),
-      edgeSlotMap,
+      edgeSlotMap: isIncrementalCommit ? {} : edgeSlotMap,
       edgeTopology,
       ...(fundingTokenIds.length > 0 ? { fundingTokens: fundingTokenIds } : {}),
       ...(dynamicRfqEdgeIds.length > 0 ? { dynamicRfqEdgeIds } : {}),
@@ -1602,6 +1726,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
     try {
       const commitRes = activeNative.commitBlockState(req, graph.getNativeSession());
+      if (!isIncrementalCommit) {
+        lastCommittedQuoteSigByEdge.clear();
+        lastCommittedRuntimeHandle = activeNative;
+        lastCommittedTopologyKey = topologyKey;
+      }
+      for (const [eid, sig] of nextQuoteSigUpdates) {
+        lastCommittedQuoteSigByEdge.set(eid, sig);
+      }
       attachedStateStreamOpts?.onCommitBlockState?.(commitRes);
       return commitRes;
     } catch (err) {
@@ -2652,10 +2784,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         await pending.catch(() => {});
       }
     },
+    prewarmStateStreamTopology: prewarmStateStreamTopologyInternal,
     attachStateStreamRuntime(handle, opts) {
       attachedStateStreamRuntime = handle;
       attachedStateStreamOpts = opts;
       lastInvalidatedHeadKey = "";
+      lastCommittedRuntimeHandle = null;
+      lastCommittedTopologyKey = "";
+      lastCommittedQuoteSigByEdge.clear();
       // `P0-01` Step 2: wire read-only Rust `getForceRefreshEdgeIds()` directly into
       // `live-blockscan-runtime.ts` pre-pricing scan (cap 2,048, ZERO TS mutable mirror!).
       runtime.setDynamicForceRefreshEdgeIdsProvider?.(() => handle.getForceRefreshEdgeIds().edgeIds);
@@ -2671,6 +2807,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         if (attachedStateStreamRuntime === handle) {
           attachedStateStreamRuntime = null;
           attachedStateStreamOpts = undefined;
+          lastCommittedRuntimeHandle = null;
+          lastCommittedTopologyKey = "";
+          lastCommittedQuoteSigByEdge.clear();
           runtime.setDynamicForceRefreshEdgeIdsProvider?.(undefined);
         }
       };
