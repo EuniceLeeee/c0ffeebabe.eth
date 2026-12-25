@@ -6,11 +6,15 @@ publish = false
 
 [lib]
 name = "blockscan_enumerator"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["napi"]
+napi = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 
 [dependencies]
-napi = { version = "2", default-features = false, features = ["napi6"] }
-napi-derive = "2"
+napi = { version = "2", default-features = false, features = ["napi6"], optional = true }
+napi-derive = { version = "2", optional = true }
 num-bigint = "0.4"
 num-integer = "0.1"
 revm = { version = "40.0.3", features = ["optional_eip3607", "optional_balance_check", "optional_block_gas_limit", "optional_no_base_fee"] }
@@ -26,7 +30,7 @@ rayon = "1.12"
 signet-libmdbx = "0.8.3"
 
 [build-dependencies]
-napi-build = "2"
+napi-build = { version = "2", optional = true }
 
 [profile.release]
 opt-level = 3

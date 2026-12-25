@@ -1,50 +1,71 @@
+#[cfg(feature = "napi")]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
+#[cfg(feature = "napi")]
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "napi")]
+use std::path::PathBuf;
+#[cfg(feature = "napi")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "napi")]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(feature = "napi")]
+use std::sync::RwLock;
+#[cfg(feature = "napi")]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "napi")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "napi")]
 use napi::{
-    bindgen_prelude::{AsyncTask, BigInt, Float64Array, Uint32Array, Uint8Array},
+    bindgen_prelude::{AsyncTask, BigInt, Buffer, Float64Array, Uint32Array, Uint8Array},
     Env, Error, JsFunction, Result, Task,
 };
+#[cfg(feature = "napi")]
 use napi_derive::napi;
 use num_bigint::BigUint;
+#[cfg(feature = "napi")]
 use num_integer::Integer;
 
 pub mod closure;
-mod fast_sign;
+pub mod fast_sign;
 pub mod flight_recorder;
-mod inproc_revm;
-mod joint_dfs;
-mod keccak;
+pub mod inproc_revm;
+pub mod joint_dfs;
+pub mod keccak;
 pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod state_db;
 pub mod wire_codec;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
-pub use flight_recorder::{FlightRecorderStats, NativeFlightRecorder};
+#[cfg(feature = "napi")]
 pub use inproc_revm::InProcessRevmEngine;
+#[cfg(feature = "napi")]
 pub use revm_core::MdbxRevmEngine;
 
+#[cfg(feature = "napi")]
 const NONE: u32 = u32::MAX;
+#[cfg(feature = "napi")]
 const CHUNK: usize = 65_536;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+#[cfg(feature = "napi")]
 const CYCLE_BATCH_SIZE: usize = 16;
 const CYCLE_BATCH_BYTES: usize = 64 * 1024;
 const SCRATCH_ERROR: &str = "blockscan Rust enumeration scratch memory limit exceeded";
 const CANCELLED_ERROR: &str = "blockscan Rust parallel enumeration cancelled";
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct QuoteValue {
     pub num: BigInt,
     pub den: BigInt,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct DfsQuote {
     pub id: String,
@@ -56,6 +77,7 @@ pub struct DfsQuote {
     pub value: Option<QuoteValue>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct DirectedPriceSignal {
     pub token: String,
@@ -65,6 +87,7 @@ pub struct DirectedPriceSignal {
     pub den: BigInt,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct EnumerationInput {
     pub quotes: Vec<DfsQuote>,
@@ -83,6 +106,7 @@ pub struct EnumerationInput {
     pub hop_tokens_per_step: Option<f64>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct CompactJointInput {
     pub from: Uint32Array,
@@ -115,6 +139,7 @@ pub struct CompactJointInput {
     pub is_protocol: Option<Uint8Array>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct CompactJointDeltaInput {
     pub indices: Uint32Array,
@@ -152,6 +177,7 @@ pub struct CompactJointDeltaInput {
     pub is_protocol: Option<Uint8Array>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct CompactJointOverlayInput {
     pub indices: Uint32Array,
@@ -182,7 +208,7 @@ pub struct CompactJointOverlayInput {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[napi(object)]
+#[cfg_attr(feature = "napi", napi(object))]
 pub struct EnumerationStats {
     pub expanded: f64,
     pub completed_signal_tokens: f64,
@@ -214,6 +240,7 @@ pub struct EnumerationStats {
 }
 
 impl EnumerationStats {
+    #[cfg(feature = "napi")]
     fn new(input: &EnumerationInput) -> Self {
         Self {
             expanded: 0.0,
@@ -283,6 +310,7 @@ impl EnumerationStats {
         }
     }
 
+    #[cfg(feature = "napi")]
     fn new_joint(input: &EnumerationInput, allow_repeated_tokens: bool, hop_tokens_per_step: f64) -> Self {
         Self::new_joint_fields(
             input.prefix_pruning_enabled,
@@ -292,6 +320,7 @@ impl EnumerationStats {
         )
     }
 
+    #[cfg(feature = "napi")]
     fn add_work(&mut self, other: &Self) {
         self.expanded += other.expanded;
         self.half_paths += other.half_paths;
@@ -318,7 +347,7 @@ struct ScratchLease {
 }
 
 impl ScratchBudget {
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<ScratchLease> {
+    fn reserve(self: &Arc<Self>, bytes: usize) -> std::result::Result<ScratchLease, String> {
         let mut lease = ScratchLease {
             budget: Arc::clone(self),
             bytes: 0,
@@ -329,14 +358,14 @@ impl ScratchBudget {
 }
 
 impl ScratchLease {
-    fn grow(&mut self, bytes: usize) -> Result<()> {
+    fn grow(&mut self, bytes: usize) -> std::result::Result<(), String> {
         self.budget
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
                     .filter(|next| *next <= self.budget.limit)
             })
-            .map_err(|_| Error::from_reason(SCRATCH_ERROR))?;
+            .map_err(|_| SCRATCH_ERROR.to_string())?;
         self.bytes += bytes;
         Ok(())
     }
@@ -361,12 +390,14 @@ fn route_key_bytes(length: usize) -> usize {
     2 * (size_of::<Vec<usize>>() + length * size_of::<usize>()) + 128
 }
 
+#[cfg(feature = "napi")]
 #[derive(Clone)]
 struct Rate {
     n: BigUint,
     d: BigUint,
 }
 
+#[cfg(feature = "napi")]
 impl Rate {
     fn one() -> Self {
         Self {
@@ -384,6 +415,7 @@ impl Rate {
     }
 }
 
+#[cfg(feature = "napi")]
 struct IndexedQuote {
     from: usize,
     to: usize,
@@ -394,6 +426,7 @@ struct IndexedQuote {
     value: Option<Rate>,
 }
 
+#[cfg(feature = "napi")]
 struct Anchor {
     token: usize,
     buys: HashSet<usize>,
@@ -401,6 +434,7 @@ struct Anchor {
 }
 
 /// The same chunked, prepend-linked storage as the TypeScript reference.
+#[cfg(feature = "napi")]
 struct HalfLayer {
     head: Vec<u32>,
     chunks: Vec<Vec<u32>>,
@@ -409,9 +443,12 @@ struct HalfLayer {
     memory: ScratchLease,
 }
 
+#[cfg(feature = "napi")]
 impl HalfLayer {
     fn new(tokens: usize, hops: usize, memory: &Arc<ScratchBudget>) -> Result<Self> {
-        let lease = memory.reserve(tokens * size_of::<u32>() + size_of::<Self>() + 128)?;
+        let lease = memory
+            .reserve(tokens * size_of::<u32>() + size_of::<Self>() + 128)
+            .map_err(Error::from_reason)?;
         Ok(Self {
             head: vec![NONE; tokens],
             chunks: Vec::new(),
@@ -432,7 +469,8 @@ impl HalfLayer {
         let offset = (index % CHUNK) * stride;
         if chunk == self.chunks.len() {
             self.memory
-                .grow(CHUNK * stride * size_of::<u32>() + 2 * size_of::<Vec<u32>>() + 128)?;
+                .grow(CHUNK * stride * size_of::<u32>() + 2 * size_of::<Vec<u32>>() + 128)
+                .map_err(Error::from_reason)?;
             self.chunks.push(vec![0; CHUNK * stride]);
         }
         let values = &mut self.chunks[chunk];
@@ -456,12 +494,14 @@ impl HalfLayer {
     }
 }
 
+#[cfg(feature = "napi")]
 struct SortedHalf {
     index: u32,
     rate: Rate,
     min_prefix: Option<Rate>,
 }
 
+#[cfg(feature = "napi")]
 #[derive(Clone)]
 struct Enumerator {
     edges: Arc<Vec<IndexedQuote>>,
@@ -482,9 +522,10 @@ struct Enumerator {
     cancelled: Option<Arc<AtomicBool>>,
 }
 
-fn positive(value: &BigInt, message: &'static str) -> Result<BigUint> {
+#[cfg(feature = "napi")]
+fn positive(value: &BigInt, message: &'static str) -> std::result::Result<BigUint, String> {
     if value.sign_bit || value.words.iter().all(|word| *word == 0) {
-        return Err(Error::from_reason(message));
+        return Err(message.to_string());
     }
     Ok(BigUint::new(
         value
@@ -495,6 +536,7 @@ fn positive(value: &BigInt, message: &'static str) -> Result<BigUint> {
     ))
 }
 
+#[cfg(feature = "napi")]
 fn intern(map: &mut HashMap<String, usize>, key: &str) -> usize {
     if let Some(id) = map.get(key) {
         return *id;
@@ -504,6 +546,7 @@ fn intern(map: &mut HashMap<String, usize>, key: &str) -> usize {
     id
 }
 
+#[cfg(feature = "napi")]
 fn expired(stats: &mut EnumerationStats, deadline_at_ms: f64) -> bool {
     if !stats.deadline_hit {
         stats.deadline_hit = deadline_expired(deadline_at_ms);
@@ -526,6 +569,7 @@ fn above_spread(n: &BigUint, d: &BigUint, threshold: &BigUint) -> bool {
     n * 10_000u32 > d * threshold
 }
 
+#[cfg(feature = "napi")]
 impl Enumerator {
     fn expired(&mut self) -> bool {
         if self
@@ -762,7 +806,7 @@ impl Enumerator {
         if self.funding.is_empty() {
             return Ok(());
         }
-        let mut emitted_memory = self.memory.reserve(0)?;
+        let mut emitted_memory = self.memory.reserve(0).map_err(Error::from_reason)?;
         let mut emitted = HashSet::<Vec<usize>>::new();
         for anchor_index in anchor_range {
             if self.expired() {
@@ -791,7 +835,7 @@ impl Enumerator {
                     if b.head[token] == NONE {
                         continue;
                     }
-                    let mut sorted_memory = self.memory.reserve(0)?;
+                    let mut sorted_memory = self.memory.reserve(0).map_err(Error::from_reason)?;
                     let mut sorted = Vec::new();
                     let mut qi = b.head[token];
                     while qi != NONE {
@@ -800,7 +844,9 @@ impl Enumerator {
                         }
                         let index = qi;
                         qi = b.read(qi, &mut q);
-                        sorted_memory.grow(self.sorted_half_bytes(&q))?;
+                        sorted_memory
+                            .grow(self.sorted_half_bytes(&q))
+                            .map_err(Error::from_reason)?;
                         sorted.push(SortedHalf {
                             index,
                             rate: self.rate(&q, false),
@@ -898,7 +944,9 @@ impl Enumerator {
                                     if emitted.contains(&rotated) {
                                         continue;
                                     }
-                                    emitted_memory.grow(route_key_bytes(rotated.len()))?;
+                                    emitted_memory
+                                        .grow(route_key_bytes(rotated.len()))
+                                        .map_err(Error::from_reason)?;
                                     emitted.insert(rotated.clone());
                                     self.stats.closed += 1.0;
                                     emit(&rotated, &n, &d)?;
@@ -937,17 +985,20 @@ enum WorkerStatus {
     Failed(String),
 }
 
+#[cfg(feature = "napi")]
 struct WorkerOutcome {
     stats: EnumerationStats,
     status: WorkerStatus,
 }
 
+#[cfg(feature = "napi")]
 struct Worker {
     receiver: Option<Receiver<Vec<Cycle>>>,
     handle: Option<JoinHandle<WorkerOutcome>>,
     cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "napi")]
 impl Worker {
     fn finish(&mut self) -> std::result::Result<WorkerOutcome, String> {
         self.receiver.take();
@@ -959,6 +1010,7 @@ impl Worker {
     }
 }
 
+#[cfg(feature = "napi")]
 impl Drop for Worker {
     fn drop(&mut self) {
         // Also cover unwinding: no worker may outlive its synchronous caller.
@@ -970,6 +1022,7 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(feature = "napi")]
 fn send_batch(
     sender: &SyncSender<Vec<Cycle>>,
     mut batch: Vec<Cycle>,
@@ -990,6 +1043,7 @@ fn send_batch(
     }
 }
 
+#[cfg(feature = "napi")]
 fn spawn_worker(
     template: &Enumerator,
     anchor: usize,
@@ -1029,7 +1083,7 @@ fn spawn_worker(
                     }
                     batch_bytes = 0;
                 }
-                let lease = memory.reserve(bytes)?;
+                let lease = memory.reserve(bytes).map_err(Error::from_reason)?;
                 batch.push(Cycle {
                     path: path.to_vec(),
                     n: n.clone(),
@@ -1087,6 +1141,7 @@ fn spawn_worker(
     })
 }
 
+#[cfg(feature = "napi")]
 impl Enumerator {
     fn run_parallel<F>(&mut self, threads: usize, emit: &mut F) -> Result<()>
     where
@@ -1101,7 +1156,7 @@ impl Enumerator {
         let mut next_anchor = 0usize;
         let mut error = None;
         let mut timed_out = false;
-        let mut emitted_memory = self.memory.reserve(0)?;
+        let mut emitted_memory = self.memory.reserve(0).map_err(Error::from_reason)?;
         let mut emitted = HashSet::<Vec<usize>>::new();
         while next_anchor < self.anchors.len() && workers.len() < threads {
             match spawn_worker(&template, next_anchor, &cancelled) {
@@ -1145,7 +1200,7 @@ impl Enumerator {
                         }
                         if let Err(failure) = emitted_memory.grow(route_key_bytes(cycle.path.len()))
                         {
-                            error = Some(failure);
+                            error = Some(Error::from_reason(failure));
                             break 'drain;
                         }
                         emitted.insert(cycle.path.clone());
@@ -1231,12 +1286,16 @@ impl Enumerator {
     }
 }
 
+#[cfg(feature = "napi")]
 fn enumerate_inner<F>(input: EnumerationInput, mut emit: F) -> Result<EnumerationStats>
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
 {
     if input.traversal == "joint-dfs" {
-        return joint_dfs::enumerate_joint_inner(input, emit);
+        return joint_dfs::enumerate_joint_inner(input, |indices, n, d| {
+            emit(indices, n, d).map_err(|e| e.reason)
+        })
+        .map_err(Error::from_reason);
     }
     let safe_integer =
         |value: f64| value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER;
@@ -1287,16 +1346,16 @@ where
             return Err(Error::from_reason("duplicate directed quote id"));
         }
         let rate = Rate {
-            n: positive(&quote.num, "invalid directed quote amount")?,
-            d: positive(&quote.den, "invalid directed quote amount")?,
+            n: positive(&quote.num, "invalid directed quote amount").map_err(Error::from_reason)?,
+            d: positive(&quote.den, "invalid directed quote amount").map_err(Error::from_reason)?,
         };
         by_id.insert(quote.id, edges.len());
         let value = quote
             .value
             .map(|value| -> Result<Rate> {
                 let rate = Rate {
-                    n: positive(&value.num, "invalid quote value")?,
-                    d: positive(&value.den, "invalid quote value")?,
+                    n: positive(&value.num, "invalid quote value").map_err(Error::from_reason)?,
+                    d: positive(&value.den, "invalid quote value").map_err(Error::from_reason)?,
                 };
                 // Reference values only feed exact prefix comparisons. Reduce
                 // once at ingestion; raw quote/callback products stay untouched.
@@ -1343,8 +1402,8 @@ where
         {
             return Err(Error::from_reason("invalid directed price signal"));
         }
-        let den = positive(&signal.den, "invalid directed price signal")?;
-        let num = positive(&signal.num, "invalid directed price signal")?;
+        let den = positive(&signal.den, "invalid directed price signal").map_err(Error::from_reason)?;
+        let num = positive(&signal.num, "invalid directed price signal").map_err(Error::from_reason)?;
         if !above_spread(&num, &den, &threshold) {
             continue;
         }
@@ -1400,6 +1459,7 @@ where
     Ok(engine.stats)
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn enumerate(
     env: Env,
@@ -1429,6 +1489,7 @@ pub fn enumerate(
     })
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn enumerate_joint_compact(
     env: Env,
@@ -1436,10 +1497,12 @@ pub fn enumerate_joint_compact(
     on_cycle: JsFunction,
 ) -> Result<EnumerationStats> {
     joint_dfs::enumerate_joint_compact_inner(input, |indices, n, d| {
-        emit_js_cycle(&env, &on_cycle, indices, n, d)
+        emit_js_cycle(&env, &on_cycle, indices, n, d).map_err(|e| e.reason)
     })
+    .map_err(Error::from_reason)
 }
 
+#[cfg(feature = "napi")]
 fn emit_js_cycle(
     env: &Env,
     on_cycle: &JsFunction,
@@ -1466,6 +1529,7 @@ fn emit_js_cycle(
     })
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct AsyncOverlayCycle {
     pub indices: Vec<u32>,
@@ -1473,12 +1537,14 @@ pub struct AsyncOverlayCycle {
     pub den: BigInt,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct AsyncOverlayResult {
     pub stats: EnumerationStats,
     pub cycles: Vec<AsyncOverlayCycle>,
 }
 
+#[cfg(feature = "napi")]
 pub struct OverlayEnumerateTask {
     session: Arc<RwLock<joint_dfs::JointSessionState>>,
     indices: Vec<u32>,
@@ -1508,6 +1574,7 @@ pub struct OverlayEnumerateTask {
     required_role_mask: u8,
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 impl Task for OverlayEnumerateTask {
     type Output = (EnumerationStats, Vec<(Vec<u32>, BigUint, BigUint)>);
@@ -1519,43 +1586,45 @@ impl Task for OverlayEnumerateTask {
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
         let mut cycles: Vec<(Vec<u32>, BigUint, BigUint)> = Vec::new();
-        let stats = guard.enumerate_with_overlay_slices(
-            joint_dfs::CompactJointOverlaySlices {
-                indices: &self.indices,
-                has_value: &self.has_value,
-                val_float: &self.val_float,
-                quote_float: &self.quote_float,
-                bigint_words: &self.bigint_words,
-                bigint_offsets: &self.bigint_offsets,
-                signal_buys: &self.signal_buys,
-                signal_sells: &self.signal_sells,
-                funding_tokens: &self.funding_tokens,
-                funding_empty: self.funding_empty,
-                min_spread_bps: self.min_spread_bps,
-                max_hops: self.max_hops,
-                allow_repeated_pools: self.allow_repeated_pools,
-                allow_repeated_tokens: self.allow_repeated_tokens,
-                allow_protocol_repeats: self.allow_protocol_repeats,
-                prefix_pruning_enabled: self.prefix_pruning_enabled,
-                max_prefix_drawdown_bps: self.max_prefix_drawdown_bps,
-                hop_tokens_per_step: self.hop_tokens_per_step,
-                deadline_at_ms: self.deadline_at_ms,
-                threads: self.threads,
-                memory_limit_bytes: self.memory_limit_bytes,
-                max_results: self.max_results,
-                require_overlay_edge: self.require_overlay_edge,
-                overlay_role_mask: self.overlay_role_mask.as_deref(),
-                required_role_mask: self.required_role_mask,
-            },
-            |path, n, d| {
-                cycles.push((
-                    path.iter().map(|&idx| idx as u32).collect(),
-                    n.clone(),
-                    d.clone(),
-                ));
-                Ok(())
-            },
-        )?;
+        let stats = guard
+            .enumerate_with_overlay_slices(
+                joint_dfs::CompactJointOverlaySlices {
+                    indices: &self.indices,
+                    has_value: &self.has_value,
+                    val_float: &self.val_float,
+                    quote_float: &self.quote_float,
+                    bigint_words: &self.bigint_words,
+                    bigint_offsets: &self.bigint_offsets,
+                    signal_buys: &self.signal_buys,
+                    signal_sells: &self.signal_sells,
+                    funding_tokens: &self.funding_tokens,
+                    funding_empty: self.funding_empty,
+                    min_spread_bps: self.min_spread_bps,
+                    max_hops: self.max_hops,
+                    allow_repeated_pools: self.allow_repeated_pools,
+                    allow_repeated_tokens: self.allow_repeated_tokens,
+                    allow_protocol_repeats: self.allow_protocol_repeats,
+                    prefix_pruning_enabled: self.prefix_pruning_enabled,
+                    max_prefix_drawdown_bps: self.max_prefix_drawdown_bps,
+                    hop_tokens_per_step: self.hop_tokens_per_step,
+                    deadline_at_ms: self.deadline_at_ms,
+                    threads: self.threads,
+                    memory_limit_bytes: self.memory_limit_bytes,
+                    max_results: self.max_results,
+                    require_overlay_edge: self.require_overlay_edge,
+                    overlay_role_mask: self.overlay_role_mask.as_deref(),
+                    required_role_mask: self.required_role_mask,
+                },
+                |path, n, d| {
+                    cycles.push((
+                        path.iter().map(|&idx| idx as u32).collect(),
+                        n.clone(),
+                        d.clone(),
+                    ));
+                    Ok(())
+                },
+            )
+            .map_err(Error::from_reason)?;
         Ok((stats, cycles))
     }
 
@@ -1578,11 +1647,13 @@ impl Task for OverlayEnumerateTask {
     }
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub struct JointGraphSession {
     inner: Arc<RwLock<joint_dfs::JointSessionState>>,
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 impl JointGraphSession {
     #[napi(constructor)]
@@ -1598,7 +1669,7 @@ impl JointGraphSession {
             .inner
             .write()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.reset_slots(input)
+        guard.reset_slots(input).map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1607,7 +1678,7 @@ impl JointGraphSession {
             .inner
             .write()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.update_slots(delta)
+        guard.update_slots(delta).map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1621,9 +1692,11 @@ impl JointGraphSession {
             .inner
             .write()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.reset_and_enumerate(input, |indices, n, d| {
-            emit_js_cycle(&env, &on_cycle, indices, n, d)
-        })
+        guard
+            .reset_and_enumerate(input, |indices, n, d| {
+                emit_js_cycle(&env, &on_cycle, indices, n, d).map_err(|e| e.reason)
+            })
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1637,9 +1710,11 @@ impl JointGraphSession {
             .inner
             .write()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.update_and_enumerate(delta, |indices, n, d| {
-            emit_js_cycle(&env, &on_cycle, indices, n, d)
-        })
+        guard
+            .update_and_enumerate(delta, |indices, n, d| {
+                emit_js_cycle(&env, &on_cycle, indices, n, d).map_err(|e| e.reason)
+            })
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1653,9 +1728,11 @@ impl JointGraphSession {
             .inner
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.enumerate_with_overlay(overlay, |indices, n, d| {
-            emit_js_cycle(&env, &on_cycle, indices, n, d)
-        })
+        guard
+            .enumerate_with_overlay(overlay, |indices, n, d| {
+                emit_js_cycle(&env, &on_cycle, indices, n, d).map_err(|e| e.reason)
+            })
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1712,6 +1789,7 @@ impl JointGraphSession {
                 hops,
             )
             .map(Into::into)
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1762,6 +1840,7 @@ impl JointGraphSession {
                 max_pairs_per_token.unwrap_or(0) as usize,
             )
             .map(Into::into)
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1792,9 +1871,11 @@ impl JointGraphSession {
             .inner
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
-        guard.enumerate_with_frozen_closure(overlay, |indices, n, d| {
-            emit_js_cycle(&env, &on_cycle, indices, n, d)
-        })
+        guard
+            .enumerate_with_frozen_closure(overlay, |indices, n, d| {
+                emit_js_cycle(&env, &on_cycle, indices, n, d).map_err(|e| e.reason)
+            })
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -1835,6 +1916,7 @@ impl JointGraphSession {
     }
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct FrozenClosureBuildStats {
     pub base_revision: f64,
@@ -1844,6 +1926,7 @@ pub struct FrozenClosureBuildStats {
     pub build_ms: f64,
 }
 
+#[cfg(feature = "napi")]
 impl From<closure::FrozenClosureStats> for FrozenClosureBuildStats {
     fn from(s: closure::FrozenClosureStats) -> Self {
         Self {
@@ -1856,6 +1939,7 @@ impl From<closure::FrozenClosureStats> for FrozenClosureBuildStats {
     }
 }
 
+#[cfg(feature = "napi")]
 pub struct BuildFrozenClosureTask {
     session: Arc<RwLock<joint_dfs::JointSessionState>>,
     hub_tokens: Vec<u32>,
@@ -1863,6 +1947,7 @@ pub struct BuildFrozenClosureTask {
     max_base_hops: u8,
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 impl Task for BuildFrozenClosureTask {
     type Output = FrozenClosureBuildStats;
@@ -1880,6 +1965,7 @@ impl Task for BuildFrozenClosureTask {
                 self.max_base_hops,
             )
             .map(Into::into)
+            .map_err(Error::from_reason)
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -1887,10 +1973,12 @@ impl Task for BuildFrozenClosureTask {
     }
 }
 
+#[cfg(feature = "napi")]
 pub struct FrozenClosureEnumerateTask {
     inner: OverlayEnumerateTask,
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 impl Task for FrozenClosureEnumerateTask {
     type Output = (EnumerationStats, Vec<(Vec<u32>, BigUint, BigUint)>);
@@ -1903,43 +1991,45 @@ impl Task for FrozenClosureEnumerateTask {
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
         let mut cycles: Vec<(Vec<u32>, BigUint, BigUint)> = Vec::new();
-        let stats = guard.enumerate_with_frozen_closure_slices(
-            joint_dfs::CompactJointOverlaySlices {
-                indices: &self.inner.indices,
-                has_value: &self.inner.has_value,
-                val_float: &self.inner.val_float,
-                quote_float: &self.inner.quote_float,
-                bigint_words: &self.inner.bigint_words,
-                bigint_offsets: &self.inner.bigint_offsets,
-                signal_buys: &self.inner.signal_buys,
-                signal_sells: &self.inner.signal_sells,
-                funding_tokens: &self.inner.funding_tokens,
-                funding_empty: self.inner.funding_empty,
-                min_spread_bps: self.inner.min_spread_bps,
-                max_hops: self.inner.max_hops,
-                allow_repeated_pools: self.inner.allow_repeated_pools,
-                allow_repeated_tokens: self.inner.allow_repeated_tokens,
-                allow_protocol_repeats: self.inner.allow_protocol_repeats,
-                prefix_pruning_enabled: self.inner.prefix_pruning_enabled,
-                max_prefix_drawdown_bps: self.inner.max_prefix_drawdown_bps,
-                hop_tokens_per_step: self.inner.hop_tokens_per_step,
-                deadline_at_ms: self.inner.deadline_at_ms,
-                threads: self.inner.threads,
-                memory_limit_bytes: self.inner.memory_limit_bytes,
-                max_results: self.inner.max_results,
-                require_overlay_edge: self.inner.require_overlay_edge,
-                overlay_role_mask: self.inner.overlay_role_mask.as_deref(),
-                required_role_mask: self.inner.required_role_mask,
-            },
-            |path, n, d| {
-                cycles.push((
-                    path.iter().map(|&idx| idx as u32).collect(),
-                    n.clone(),
-                    d.clone(),
-                ));
-                Ok(())
-            },
-        )?;
+        let stats = guard
+            .enumerate_with_frozen_closure_slices(
+                joint_dfs::CompactJointOverlaySlices {
+                    indices: &self.inner.indices,
+                    has_value: &self.inner.has_value,
+                    val_float: &self.inner.val_float,
+                    quote_float: &self.inner.quote_float,
+                    bigint_words: &self.inner.bigint_words,
+                    bigint_offsets: &self.inner.bigint_offsets,
+                    signal_buys: &self.inner.signal_buys,
+                    signal_sells: &self.inner.signal_sells,
+                    funding_tokens: &self.inner.funding_tokens,
+                    funding_empty: self.inner.funding_empty,
+                    min_spread_bps: self.inner.min_spread_bps,
+                    max_hops: self.inner.max_hops,
+                    allow_repeated_pools: self.inner.allow_repeated_pools,
+                    allow_repeated_tokens: self.inner.allow_repeated_tokens,
+                    allow_protocol_repeats: self.inner.allow_protocol_repeats,
+                    prefix_pruning_enabled: self.inner.prefix_pruning_enabled,
+                    max_prefix_drawdown_bps: self.inner.max_prefix_drawdown_bps,
+                    hop_tokens_per_step: self.inner.hop_tokens_per_step,
+                    deadline_at_ms: self.inner.deadline_at_ms,
+                    threads: self.inner.threads,
+                    memory_limit_bytes: self.inner.memory_limit_bytes,
+                    max_results: self.inner.max_results,
+                    require_overlay_edge: self.inner.require_overlay_edge,
+                    overlay_role_mask: self.inner.overlay_role_mask.as_deref(),
+                    required_role_mask: self.inner.required_role_mask,
+                },
+                |path, n, d| {
+                    cycles.push((
+                        path.iter().map(|&idx| idx as u32).collect(),
+                        n.clone(),
+                        d.clone(),
+                    ));
+                    Ok(())
+                },
+            )
+            .map_err(Error::from_reason)?;
         Ok((stats, cycles))
     }
 
@@ -1948,41 +2038,215 @@ impl Task for FrozenClosureEnumerateTask {
     }
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn api_version() -> u32 {
     2
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn wire_codec_version() -> u32 {
     u32::from(wire_codec::WIRE_VERSION)
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn keccak256_utf8(input: String) -> String {
     keccak::keccak256_to_prefixed_hex(input.as_bytes())
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn keccak256_hex(hex: String) -> Result<String> {
-    keccak::keccak256_hex_str(&hex)
+    keccak::keccak256_hex_str(&hex).map_err(Error::from_reason)
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn keccak256_bytes(bytes: Uint8Array) -> String {
     keccak::keccak256_to_prefixed_hex(bytes.as_ref())
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn fast_sign_eip1559_tx(input: FastSignEip1559Input) -> Result<FastSignEip1559Output> {
-    fast_sign::fast_sign_eip1559_tx_impl(input)
+    fast_sign::fast_sign_eip1559_tx_impl(input).map_err(Error::from_reason)
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn fast_sign_flashbots_header(private_key_hex: String, body_utf8: String) -> Result<String> {
     fast_sign::fast_sign_flashbots_header_impl(private_key_hex, body_utf8)
+        .map_err(Error::from_reason)
 }
 
+// ============================================================================
+// Flight Recorder N-API wrapper (pure Rust core lives in `flight_recorder.rs`)
+// ============================================================================
+
+#[cfg(feature = "napi")]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct FlightRecorderStats {
+    pub accepted_events: f64,
+    pub written_events: f64,
+    pub dropped_events: f64,
+    pub bytes_written: f64,
+    pub segments_rotated: u32,
+    pub write_errors: u32,
+    pub closed: bool,
+}
+
+#[cfg(feature = "napi")]
+impl From<flight_recorder::FlightRecorderStats> for FlightRecorderStats {
+    fn from(s: flight_recorder::FlightRecorderStats) -> Self {
+        Self {
+            accepted_events: s.accepted_events as f64,
+            written_events: s.written_events as f64,
+            dropped_events: s.dropped_events as f64,
+            bytes_written: s.bytes_written as f64,
+            segments_rotated: s.segments_rotated,
+            write_errors: s.write_errors,
+            closed: s.closed,
+        }
+    }
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+pub struct NativeFlightRecorder {
+    inner: flight_recorder::FlightRecorderCore,
+}
+
+#[cfg(feature = "napi")]
+impl NativeFlightRecorder {
+    pub fn rust_handle(&self) -> flight_recorder::FlightRecorderHandle {
+        self.inner.rust_handle()
+    }
+}
+
+#[cfg(feature = "napi")]
+#[napi]
+impl NativeFlightRecorder {
+    #[napi(constructor)]
+    pub fn new(
+        dir: String,
+        queue_capacity: Option<u32>,
+        max_segment_bytes: Option<f64>,
+    ) -> Result<Self> {
+        let cap = queue_capacity
+            .map(|v| v as usize)
+            .unwrap_or(flight_recorder::DEFAULT_QUEUE_CAPACITY);
+        let seg_bytes = max_segment_bytes
+            .filter(|v| v.is_finite() && *v >= flight_recorder::MIN_SEGMENT_BYTES as f64)
+            .map(|v| v as u64)
+            .unwrap_or(flight_recorder::DEFAULT_MAX_SEGMENT_BYTES);
+        let inner = flight_recorder::FlightRecorderCore::open(PathBuf::from(dir), cap, seg_bytes)
+            .map_err(Error::from_reason)?;
+        Ok(Self { inner })
+    }
+
+    #[napi]
+    pub fn allocate_trace_id(&self) -> f64 {
+        self.inner.allocate_trace_id() as f64
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event(
+        &self,
+        trace_id: f64,
+        timestamp_ns: Option<BigInt>,
+        elapsed_us: u32,
+        target_block: f64,
+        stage_id: u32,
+        source_kind: u32,
+        stall_code: u32,
+        flags: u32,
+        victim_key: String,
+        payload_utf8: Option<String>,
+    ) -> bool {
+        let handle = self.inner.rust_handle();
+        if !trace_id.is_finite() || trace_id < 0.0 || !target_block.is_finite() || target_block < 0.0
+        {
+            handle.record_dropped();
+            return false;
+        }
+        let ts_ns = timestamp_ns.map(|bi| {
+            let (_, val, _) = bi.get_u64();
+            val
+        });
+        handle.record_utf8_payload(
+            trace_id as u64,
+            ts_ns,
+            elapsed_us,
+            target_block as u64,
+            (stage_id & 0xFF) as u8,
+            (source_kind & 0xFF) as u8,
+            (stall_code & 0xFFFF) as u16,
+            (flags & 0xFFFF) as u16,
+            &victim_key,
+            payload_utf8.as_deref(),
+        )
+    }
+
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_raw_payload(
+        &self,
+        trace_id: f64,
+        timestamp_ns: Option<BigInt>,
+        elapsed_us: u32,
+        target_block: f64,
+        stage_id: u32,
+        source_kind: u32,
+        stall_code: u32,
+        flags: u32,
+        victim_key: String,
+        payload: Buffer,
+    ) -> bool {
+        let handle = self.inner.rust_handle();
+        if !trace_id.is_finite() || trace_id < 0.0 || !target_block.is_finite() || target_block < 0.0
+        {
+            handle.record_dropped();
+            return false;
+        }
+        let ts_ns = timestamp_ns.map(|bi| {
+            let (_, val, _) = bi.get_u64();
+            val
+        });
+        handle.record_raw_bytes(
+            trace_id as u64,
+            ts_ns,
+            elapsed_us,
+            target_block as u64,
+            (stage_id & 0xFF) as u8,
+            (source_kind & 0xFF) as u8,
+            (stall_code & 0xFFFF) as u16,
+            (flags & 0xFFFF) as u16,
+            &victim_key,
+            payload.as_ref(),
+        )
+    }
+
+    #[napi]
+    pub fn stats(&self) -> FlightRecorderStats {
+        self.inner.snapshot_stats().into()
+    }
+
+    #[napi]
+    pub fn flush(&self) -> bool {
+        self.inner.flush(Duration::from_secs(5))
+    }
+
+    #[napi]
+    pub fn close(&self) -> FlightRecorderStats {
+        self.inner.close().into()
+    }
+}
+
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct WarmedTokenEndpointPairsOut {
     pub token: u32,
@@ -1991,6 +2255,7 @@ pub struct WarmedTokenEndpointPairsOut {
     pub spreads: Vec<f64>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct EndpointPrewarmOut {
     pub base_revision: f64,
@@ -2000,6 +2265,7 @@ pub struct EndpointPrewarmOut {
     pub elapsed_ms: f64,
 }
 
+#[cfg(feature = "napi")]
 impl From<joint_dfs::EndpointPrewarmResult> for EndpointPrewarmOut {
     fn from(res: joint_dfs::EndpointPrewarmResult) -> Self {
         Self {
@@ -2021,6 +2287,7 @@ impl From<joint_dfs::EndpointPrewarmResult> for EndpointPrewarmOut {
     }
 }
 
+#[cfg(feature = "napi")]
 pub struct PrewarmEndpointSignalsTask {
     session: Arc<RwLock<joint_dfs::JointSessionState>>,
     max_tokens: usize,
@@ -2028,6 +2295,7 @@ pub struct PrewarmEndpointSignalsTask {
     max_pairs_per_token: usize,
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 impl Task for PrewarmEndpointSignalsTask {
     type Output = EndpointPrewarmOut;
@@ -2045,6 +2313,7 @@ impl Task for PrewarmEndpointSignalsTask {
                 self.max_pairs_per_token,
             )
             .map(Into::into)
+            .map_err(Error::from_reason)
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -2056,6 +2325,7 @@ impl Task for PrewarmEndpointSignalsTask {
 // Pure Rust R2 receipt & RuntimeHopFailed thin synchronous N-API wrappers
 // ============================================================================
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct RuntimeHopFailedDecoded {
     pub hop: String,
@@ -2064,6 +2334,7 @@ pub struct RuntimeHopFailedDecoded {
     pub reason: String,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct StartupPrefixFailureOut {
     pub hop: i32,
@@ -2071,6 +2342,7 @@ pub struct StartupPrefixFailureOut {
     pub reason: String,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct RawReceiptLogInput {
     pub address: String,
@@ -2078,6 +2350,7 @@ pub struct RawReceiptLogInput {
     pub data: String,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct StartupPrefixReceiptOut {
     pub hop: i32,
@@ -2086,6 +2359,7 @@ pub struct StartupPrefixReceiptOut {
     pub amount_out: String,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct NodeProgramQuoteReceiptOut {
     pub before: Vec<String>,
@@ -2093,6 +2367,7 @@ pub struct NodeProgramQuoteReceiptOut {
     pub output: Option<String>,
 }
 
+#[cfg(feature = "napi")]
 fn parse_u256_str(raw: &str, label: &str) -> Result<alloy_primitives::U256> {
     let trimmed = raw.trim();
     if let Some(hex_part) = trimmed
@@ -2107,6 +2382,7 @@ fn parse_u256_str(raw: &str, label: &str) -> Result<alloy_primitives::U256> {
     }
 }
 
+#[cfg(feature = "napi")]
 fn parse_biguint_str(raw: &str, label: &str) -> Result<BigUint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2124,6 +2400,7 @@ fn parse_biguint_str(raw: &str, label: &str) -> Result<BigUint> {
     }
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn decode_runtime_hop_failed(
     raw_hex: String,
@@ -2143,6 +2420,7 @@ pub fn decode_runtime_hop_failed(
     })
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn decode_startup_prefix_failure(
     raw_hex: String,
@@ -2165,6 +2443,7 @@ pub fn decode_startup_prefix_failure(
     })
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn decode_startup_prefix_receipts(
     logs: Vec<RawReceiptLogInput>,
@@ -2201,6 +2480,7 @@ pub fn decode_startup_prefix_receipts(
         .collect())
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn decode_node_program_quote_receipt(
     data_hex: String,
@@ -2234,6 +2514,7 @@ pub fn decode_node_program_quote_receipt(
 // Pure Rust authoritative R3a seat selector thin synchronous N-API wrappers
 // ============================================================================
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct R3aSeatCandidateJs {
     pub edge_ids: Vec<String>,
@@ -2243,6 +2524,7 @@ pub struct R3aSeatCandidateJs {
     pub pre_filter_reason: Option<String>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct R3aSeatSelectionInputJs {
     pub candidates: Vec<R3aSeatCandidateJs>,
@@ -2253,6 +2535,7 @@ pub struct R3aSeatSelectionInputJs {
     pub synthesized_incumbent: Option<R3aSeatCandidateJs>,
 }
 
+#[cfg(feature = "napi")]
 #[napi(object)]
 pub struct R3aSeatSelectionOutputJs {
     pub selected_indices: Vec<i32>,
@@ -2260,6 +2543,7 @@ pub struct R3aSeatSelectionOutputJs {
     pub filter_reasons: Vec<Option<String>>,
 }
 
+#[cfg(feature = "napi")]
 fn convert_seat_candidate(c: R3aSeatCandidateJs) -> Result<closure::R3aSeatCandidateInput> {
     let capacity_weth = match c.capacity_weth.as_deref() {
         Some(raw) => parse_biguint_str(raw, "capacity_weth")?,
@@ -2281,11 +2565,13 @@ fn convert_seat_candidate(c: R3aSeatCandidateJs) -> Result<closure::R3aSeatCandi
     })
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn canonical_cycle_route_key(edge_ids: Vec<String>) -> String {
     closure::canonical_cycle_route_key(&edge_ids)
 }
 
+#[cfg(feature = "napi")]
 #[napi]
 pub fn select_r3a_seats(input: R3aSeatSelectionInputJs) -> Result<R3aSeatSelectionOutputJs> {
     let mut candidates = Vec::with_capacity(input.candidates.len());
@@ -2315,7 +2601,7 @@ pub fn select_r3a_seats(input: R3aSeatSelectionInputJs) -> Result<R3aSeatSelecti
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "napi"))]
 mod tests {
     use super::*;
 

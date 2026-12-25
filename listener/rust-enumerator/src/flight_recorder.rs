@@ -18,9 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use napi::bindgen_prelude::{BigInt, Buffer};
-use napi::{Error, Result};
-use napi_derive::napi;
+use serde::{Deserialize, Serialize};
 
 pub const FLIGHT_RECORDER_MAGIC: &[u8; 4] = b"MFR1";
 pub const FLIGHT_RECORDER_VERSION: u16 = 1;
@@ -182,8 +180,225 @@ pub enum StallCode {
     LossSizingRoute = 1204,
     LossFalseNegative = 1205,
     NoOnchainArb = 1206,
+    LossQuarantinedPool = 1207,
     // Generic RPC / internal error
     OtherRpcError = 1900,
+}
+
+pub const LOSS_QUARANTINED_POOL: u16 = StallCode::LossQuarantinedPool as u16;
+
+impl StallCode {
+    #[inline]
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ok),
+            100 => Some(Self::DropMalformedFrame),
+            101 => Some(Self::DropDuplicateSeen),
+            102 => Some(Self::DropStaleTargetBlock),
+            103 => Some(Self::DropNoHead),
+            200 => Some(Self::DropAdmitUnmatchedTo),
+            201 => Some(Self::DropAdmitZeroCalldata),
+            202 => Some(Self::DropAdmitKnownNonDex),
+            203 => Some(Self::DropNonceTooHigh),
+            204 => Some(Self::DropMaxFeeBelowBase),
+            205 => Some(Self::DropQueuedNonceDeferred),
+            206 => Some(Self::DropAlreadyMinedOrReplaced),
+            300 => Some(Self::DropQueueFull),
+            301 => Some(Self::DropPreemptedInQueue),
+            302 => Some(Self::DropSlotDeadlineBeforeStart),
+            303 => Some(Self::DropPreEvalExpired),
+            304 => Some(Self::DropQuoteWithdrawn),
+            400 => Some(Self::DropR1VictimReverted),
+            401 => Some(Self::DropR1CachedRevert),
+            402 => Some(Self::DropR1NoImpactedPools),
+            403 => Some(Self::DropR1Deadline),
+            404 => Some(Self::DropR1PrefixIncomplete),
+            405 => Some(Self::DropR1PrefixDiverged),
+            500 => Some(Self::DropR2NoProbeableEdges),
+            501 => Some(Self::DropR2AllProbesFailed),
+            502 => Some(Self::StallR2SlowEdge),
+            503 => Some(Self::DropR2Preempted),
+            600 => Some(Self::DropEnumNoCycle),
+            601 => Some(Self::DropEnumBudgetHit),
+            700 => Some(Self::DropR3aNoProfitableAmount),
+            701 => Some(Self::DropR3aAllCyclesRevert),
+            702 => Some(Self::DropR3aPreempted),
+            703 => Some(Self::StallR3aSlowCycle),
+            704 => Some(Self::DropFinalVerificationFailed),
+            800 => Some(Self::DropNetProfitBelowThreshold),
+            801 => Some(Self::DropPermitInactive),
+            802 => Some(Self::DropPermitOutsideWindow),
+            803 => Some(Self::DropBalanceBelowMin),
+            804 => Some(Self::DropBribeExceedsGross),
+            805 => Some(Self::DropStandingUnauthorized),
+            900 => Some(Self::AbortPreemptedByNewerFrame),
+            901 => Some(Self::AbortSlotDeadline),
+            902 => Some(Self::AbortNewHeadArrived),
+            903 => Some(Self::AbortEvalDeadline),
+            1000 => Some(Self::FailSignError),
+            1001 => Some(Self::FailBuilderConnReset),
+            1002 => Some(Self::FailBuilderTimeout),
+            1003 => Some(Self::RejectBuilderSimFailed),
+            1004 => Some(Self::DropWavePreEnqueue),
+            1010 => Some(Self::SubmittedToBuilder),
+            1100 => Some(Self::LostBuilderOutbid),
+            1101 => Some(Self::LostBuilderLateArrival),
+            1102 => Some(Self::LostBuilderSimRevert),
+            1110 => Some(Self::WonIncludedOnchain),
+            1200 => Some(Self::WinOurTx),
+            1201 => Some(Self::LossLatency),
+            1202 => Some(Self::LossBribe),
+            1203 => Some(Self::LossCoverage),
+            1204 => Some(Self::LossSizingRoute),
+            1205 => Some(Self::LossFalseNegative),
+            1206 => Some(Self::NoOnchainArb),
+            1207 => Some(Self::LossQuarantinedPool),
+            1900 => Some(Self::OtherRpcError),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::DropMalformedFrame => "DROP_MALFORMED_FRAME",
+            Self::DropDuplicateSeen => "DROP_DUPLICATE_SEEN",
+            Self::DropStaleTargetBlock => "DROP_STALE_TARGET_BLOCK",
+            Self::DropNoHead => "DROP_NO_HEAD",
+            Self::DropAdmitUnmatchedTo => "DROP_ADMIT_UNMATCHED_TO",
+            Self::DropAdmitZeroCalldata => "DROP_ADMIT_ZERO_CALLDATA",
+            Self::DropAdmitKnownNonDex => "DROP_ADMIT_KNOWN_NON_DEX",
+            Self::DropNonceTooHigh => "DROP_NONCE_TOO_HIGH",
+            Self::DropMaxFeeBelowBase => "DROP_MAX_FEE_BELOW_BASE",
+            Self::DropQueuedNonceDeferred => "DROP_QUEUED_NONCE_DEFERRED",
+            Self::DropAlreadyMinedOrReplaced => "DROP_ALREADY_MINED_OR_REPLACED",
+            Self::DropQueueFull => "DROP_QUEUE_FULL",
+            Self::DropPreemptedInQueue => "DROP_PREEMPTED_IN_QUEUE",
+            Self::DropSlotDeadlineBeforeStart => "DROP_SLOT_DEADLINE_BEFORE_START",
+            Self::DropPreEvalExpired => "DROP_PRE_EVAL_EXPIRED",
+            Self::DropQuoteWithdrawn => "DROP_QUOTE_WITHDRAWN",
+            Self::DropR1VictimReverted => "DROP_R1_VICTIM_REVERTED",
+            Self::DropR1CachedRevert => "DROP_R1_CACHED_REVERT",
+            Self::DropR1NoImpactedPools => "DROP_R1_NO_IMPACTED_POOLS",
+            Self::DropR1Deadline => "DROP_R1_DEADLINE",
+            Self::DropR1PrefixIncomplete => "DROP_R1_PREFIX_INCOMPLETE",
+            Self::DropR1PrefixDiverged => "DROP_R1_PREFIX_DIVERGED",
+            Self::DropR2NoProbeableEdges => "DROP_R2_NO_PROBEABLE_EDGES",
+            Self::DropR2AllProbesFailed => "DROP_R2_ALL_PROBES_FAILED",
+            Self::StallR2SlowEdge => "STALL_R2_SLOW_EDGE",
+            Self::DropR2Preempted => "DROP_R2_PREEMPTED",
+            Self::DropEnumNoCycle => "DROP_ENUM_NO_CYCLE",
+            Self::DropEnumBudgetHit => "DROP_ENUM_BUDGET_HIT",
+            Self::DropR3aNoProfitableAmount => "DROP_R3A_NO_PROFITABLE_AMOUNT",
+            Self::DropR3aAllCyclesRevert => "DROP_R3A_ALL_CYCLES_REVERT",
+            Self::DropR3aPreempted => "DROP_R3A_PREEMPTED",
+            Self::StallR3aSlowCycle => "STALL_R3A_SLOW_CYCLE",
+            Self::DropFinalVerificationFailed => "DROP_FINAL_VERIFICATION_FAILED",
+            Self::DropNetProfitBelowThreshold => "DROP_NET_PROFIT_BELOW_THRESHOLD",
+            Self::DropPermitInactive => "DROP_PERMIT_INACTIVE",
+            Self::DropPermitOutsideWindow => "DROP_PERMIT_OUTSIDE_WINDOW",
+            Self::DropBalanceBelowMin => "DROP_BALANCE_BELOW_MIN",
+            Self::DropBribeExceedsGross => "DROP_BRIBE_EXCEEDS_GROSS",
+            Self::DropStandingUnauthorized => "DROP_STANDING_UNAUTHORIZED",
+            Self::AbortPreemptedByNewerFrame => "ABORT_PREEMPTED_BY_NEWER_FRAME",
+            Self::AbortSlotDeadline => "ABORT_SLOT_DEADLINE",
+            Self::AbortNewHeadArrived => "ABORT_NEW_HEAD_ARRIVED",
+            Self::AbortEvalDeadline => "ABORT_EVAL_DEADLINE",
+            Self::FailSignError => "FAIL_SIGN_ERROR",
+            Self::FailBuilderConnReset => "FAIL_BUILDER_CONN_RESET",
+            Self::FailBuilderTimeout => "FAIL_BUILDER_TIMEOUT",
+            Self::RejectBuilderSimFailed => "REJECT_BUILDER_SIM_FAILED",
+            Self::DropWavePreEnqueue => "DROP_WAVE_PRE_ENQUEUE",
+            Self::SubmittedToBuilder => "SUBMITTED_TO_BUILDER",
+            Self::LostBuilderOutbid => "LOST_BUILDER_OUTBID",
+            Self::LostBuilderLateArrival => "LOST_BUILDER_LATE_ARRIVAL",
+            Self::LostBuilderSimRevert => "LOST_BUILDER_SIM_REVERT",
+            Self::WonIncludedOnchain => "WON_INCLUDED_ONCHAIN",
+            Self::WinOurTx => "WIN_OUR_TX",
+            Self::LossLatency => "LOSS_LATENCY",
+            Self::LossBribe => "LOSS_BRIBE",
+            Self::LossCoverage => "LOSS_COVERAGE",
+            Self::LossSizingRoute => "LOSS_SIZING_ROUTE",
+            Self::LossFalseNegative => "LOSS_FALSE_NEGATIVE",
+            Self::NoOnchainArb => "NO_ONCHAIN_ARB",
+            Self::LossQuarantinedPool => "LOSS_QUARANTINED_POOL",
+            Self::OtherRpcError => "OTHER_RPC_ERROR",
+        }
+    }
+}
+
+/// Strongly-typed Round 2 funnel counters matching TS `BackrunRound2FunnelStats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightRound2Funnel {
+    pub resolved: u32,
+    pub eligible: u32,
+    pub deduplicated: u32,
+    pub cached: u32,
+    pub capped: u32,
+    pub compiled: u32,
+    pub simulated: u32,
+    pub positive: u32,
+    pub enumerated: u32,
+    pub final_sim: u32,
+    pub submitted: u32,
+}
+
+/// Strongly-typed evaluation diagnostics payload matching `.frbin` JSON contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightEvalDiagnostics {
+    pub cycles_tested: u32,
+    pub trials_simulated: u32,
+    pub best_gross_weth: String,
+    pub best_gas_used: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coarse_winner_enum_rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round2_funnel: Option<FlightRound2Funnel>,
+}
+
+/// Strongly-typed winning wave payload matching `.frbin` JSON contract (`winningWave`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightEvalWinningWave {
+    pub wave: u32,
+    pub replacement_uuid: String,
+    pub amount_in_weth: String,
+    pub gross_profit_wei: String,
+    pub base_gas_cost_wei: String,
+    pub coinbase_bid_wei: String,
+    pub expected_net_profit_wei: String,
+    pub gas_used: String,
+    pub edge_ids: Vec<String>,
+}
+
+/// Strongly-typed `.frbin` evaluation payload supporting `outcome`, `winningWave`, and `diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightEvalPayload {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub victim_tx_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    pub outcome: String,
+    pub target_block: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probed_edges_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_candidates_count: Option<u32>,
+    pub diagnostics: Option<FlightEvalDiagnostics>,
+    pub winning_wave: Option<FlightEvalWinningWave>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onchain_winner_tx: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postmortem_verdict: Option<String>,
 }
 
 /// Fixed-layout event transmitted from hot threads to the background IO writer.
@@ -649,28 +864,153 @@ impl FlightRecorderHandle {
         }
         ack_rx.recv_timeout(timeout).is_ok()
     }
+
+    #[inline]
+    pub fn record_dropped(&self) {
+        self.counters.dropped_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_utf8_payload(
+        &self,
+        trace_id: u64,
+        timestamp_ns: Option<u64>,
+        elapsed_us: u32,
+        target_block: u64,
+        stage_id: u8,
+        source_kind: u8,
+        stall_code: u16,
+        flags: u16,
+        victim_key: &str,
+        payload_utf8: Option<&str>,
+    ) -> bool {
+        let mut effective_flags = flags;
+        let mut payload = payload_utf8
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_default();
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            payload.truncate(MAX_PAYLOAD_BYTES);
+            // Clear JSON flag when truncated mid-buffer so decoders never treat cut UTF-8 as valid JSON.
+            effective_flags &= !FLAG_PAYLOAD_JSON;
+        }
+        self.record(FlightEvent {
+            trace_id,
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            elapsed_us,
+            target_block,
+            stage_id,
+            source_kind,
+            stall_code,
+            flags: effective_flags,
+            victim_key_prefix: encode_victim_key_prefix(victim_key),
+            payload,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_raw_bytes(
+        &self,
+        trace_id: u64,
+        timestamp_ns: Option<u64>,
+        elapsed_us: u32,
+        target_block: u64,
+        stage_id: u8,
+        source_kind: u8,
+        stall_code: u16,
+        flags: u16,
+        victim_key: &str,
+        payload: &[u8],
+    ) -> bool {
+        let len = payload.len().min(MAX_PAYLOAD_BYTES);
+        self.record(FlightEvent {
+            trace_id,
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            elapsed_us,
+            target_block,
+            stage_id,
+            source_kind,
+            stall_code,
+            flags,
+            victim_key_prefix: encode_victim_key_prefix(victim_key),
+            payload: payload[..len].to_vec(),
+        })
+    }
+
+    /// Encode and push a strongly-typed evaluation event (`.frbin` JSON payload with `outcome`,
+    /// `winningWave`, and `diagnostics`). Never blocks hot paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_eval_event(
+        &self,
+        trace_id: u64,
+        timestamp_ns: Option<u64>,
+        elapsed_us: u32,
+        stage_id: StageId,
+        source_kind: SourceKind,
+        stall_code: StallCode,
+        terminal: bool,
+        victim_key: &str,
+        payload: &FlightEvalPayload,
+    ) -> bool {
+        let mut effective_flags = FLAG_PAYLOAD_JSON | if terminal { FLAG_TERMINAL } else { 0 };
+        let mut payload_bytes = match serde_json::to_vec(payload) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.record_dropped();
+                return false;
+            }
+        };
+        if payload_bytes.len() > MAX_PAYLOAD_BYTES {
+            payload_bytes.truncate(MAX_PAYLOAD_BYTES);
+            effective_flags &= !FLAG_PAYLOAD_JSON;
+        }
+        self.record(FlightEvent {
+            trace_id,
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            elapsed_us,
+            target_block: payload.target_block,
+            stage_id: stage_id as u8,
+            source_kind: source_kind as u8,
+            stall_code: stall_code as u16,
+            flags: effective_flags,
+            victim_key_prefix: encode_victim_key_prefix(victim_key),
+            payload: payload_bytes,
+        })
+    }
+
+    pub fn snapshot_stats(&self) -> FlightRecorderStats {
+        let c = &self.counters;
+        FlightRecorderStats {
+            accepted_events: c.accepted_events.load(Ordering::Acquire),
+            written_events: c.written_events.load(Ordering::Acquire),
+            dropped_events: c.dropped_events.load(Ordering::Acquire),
+            bytes_written: c.bytes_written.load(Ordering::Acquire),
+            segments_rotated: c.segments_rotated.load(Ordering::Acquire) as u32,
+            write_errors: c.write_errors.load(Ordering::Acquire) as u32,
+            closed: c.closed.load(Ordering::Acquire),
+        }
+    }
 }
 
-#[napi(object)]
-#[derive(Debug, Clone)]
+/// Pure-Rust flight recorder statistics snapshot (converted to JS N-API object in `lib.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlightRecorderStats {
-    pub accepted_events: f64,
-    pub written_events: f64,
-    pub dropped_events: f64,
-    pub bytes_written: f64,
+    pub accepted_events: u64,
+    pub written_events: u64,
+    pub dropped_events: u64,
+    pub bytes_written: u64,
     pub segments_rotated: u32,
     pub write_errors: u32,
     pub closed: bool,
 }
 
-#[napi]
-pub struct NativeFlightRecorder {
+/// Pure-Rust Flight Recorder owning the background IO writer thread (zero N-API dependency).
+pub struct FlightRecorderCore {
     handle: FlightRecorderHandle,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl NativeFlightRecorder {
-    pub fn open_internal(
+impl FlightRecorderCore {
+    pub fn open(
         dir: PathBuf,
         queue_capacity: usize,
         max_segment_bytes: u64,
@@ -697,20 +1037,20 @@ impl NativeFlightRecorder {
         self.handle.clone()
     }
 
-    fn snapshot_stats(&self) -> FlightRecorderStats {
-        let c = &self.handle.counters;
-        FlightRecorderStats {
-            accepted_events: c.accepted_events.load(Ordering::Acquire) as f64,
-            written_events: c.written_events.load(Ordering::Acquire) as f64,
-            dropped_events: c.dropped_events.load(Ordering::Acquire) as f64,
-            bytes_written: c.bytes_written.load(Ordering::Acquire) as f64,
-            segments_rotated: c.segments_rotated.load(Ordering::Acquire) as u32,
-            write_errors: c.write_errors.load(Ordering::Acquire) as u32,
-            closed: c.closed.load(Ordering::Acquire),
-        }
+    #[inline]
+    pub fn allocate_trace_id(&self) -> u64 {
+        self.handle.allocate_trace_id()
     }
 
-    fn close_internal(&self) -> FlightRecorderStats {
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.handle.flush(timeout)
+    }
+
+    pub fn snapshot_stats(&self) -> FlightRecorderStats {
+        self.handle.snapshot_stats()
+    }
+
+    pub fn close(&self) -> FlightRecorderStats {
         let was_closed = self.handle.counters.closed.swap(true, Ordering::AcqRel);
         if !was_closed {
             // Blocking send is safe only during graceful shutdown; if queue is totally full
@@ -726,144 +1066,9 @@ impl NativeFlightRecorder {
     }
 }
 
-impl Drop for NativeFlightRecorder {
+impl Drop for FlightRecorderCore {
     fn drop(&mut self) {
-        let _ = self.close_internal();
-    }
-}
-
-#[napi]
-impl NativeFlightRecorder {
-    #[napi(constructor)]
-    pub fn new(
-        dir: String,
-        queue_capacity: Option<u32>,
-        max_segment_bytes: Option<f64>,
-    ) -> Result<Self> {
-        let cap = queue_capacity
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_QUEUE_CAPACITY);
-        let seg_bytes = max_segment_bytes
-            .filter(|v| v.is_finite() && *v >= MIN_SEGMENT_BYTES as f64)
-            .map(|v| v as u64)
-            .unwrap_or(DEFAULT_MAX_SEGMENT_BYTES);
-        Self::open_internal(PathBuf::from(dir), cap, seg_bytes).map_err(Error::from_reason)
-    }
-
-    #[napi]
-    pub fn allocate_trace_id(&self) -> f64 {
-        self.handle.allocate_trace_id() as f64
-    }
-
-    #[napi]
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_event(
-        &self,
-        trace_id: f64,
-        timestamp_ns: Option<BigInt>,
-        elapsed_us: u32,
-        target_block: f64,
-        stage_id: u32,
-        source_kind: u32,
-        stall_code: u32,
-        flags: u32,
-        victim_key: String,
-        payload_utf8: Option<String>,
-    ) -> bool {
-        if !trace_id.is_finite() || trace_id < 0.0 || !target_block.is_finite() || target_block < 0.0 {
-            self.handle
-                .counters
-                .dropped_events
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let ts_ns = match timestamp_ns {
-            Some(bi) => {
-                let (_, val, _) = bi.get_u64();
-                val
-            }
-            None => now_unix_ns(),
-        };
-        let mut effective_flags = (flags & 0xFFFF) as u16;
-        let mut payload = payload_utf8.map(|s| s.into_bytes()).unwrap_or_default();
-        if payload.len() > MAX_PAYLOAD_BYTES {
-            payload.truncate(MAX_PAYLOAD_BYTES);
-            // Clear JSON flag when truncated mid-buffer so decoders never treat cut UTF-8 as valid JSON.
-            effective_flags &= !FLAG_PAYLOAD_JSON;
-        }
-        self.handle.record(FlightEvent {
-            trace_id: trace_id as u64,
-            timestamp_ns: ts_ns,
-            elapsed_us,
-            target_block: target_block as u64,
-            stage_id: (stage_id & 0xFF) as u8,
-            source_kind: (source_kind & 0xFF) as u8,
-            stall_code: (stall_code & 0xFFFF) as u16,
-            flags: effective_flags,
-            victim_key_prefix: encode_victim_key_prefix(&victim_key),
-            payload,
-        })
-    }
-
-    /// Zero-JSON binary batch ingestion: buffer contains concatenated records in canonical
-    /// `[u32 body_len][60B fixed header][payload][u32 crc32]` or raw header+payload format.
-    #[napi]
-    pub fn record_raw_payload(
-        &self,
-        trace_id: f64,
-        timestamp_ns: Option<BigInt>,
-        elapsed_us: u32,
-        target_block: f64,
-        stage_id: u32,
-        source_kind: u32,
-        stall_code: u32,
-        flags: u32,
-        victim_key: String,
-        payload: Buffer,
-    ) -> bool {
-        if !trace_id.is_finite() || trace_id < 0.0 || !target_block.is_finite() || target_block < 0.0 {
-            self.handle
-                .counters
-                .dropped_events
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let ts_ns = match timestamp_ns {
-            Some(bi) => {
-                let (_, val, _) = bi.get_u64();
-                val
-            }
-            None => now_unix_ns(),
-        };
-        let slice: &[u8] = payload.as_ref();
-        let len = slice.len().min(MAX_PAYLOAD_BYTES);
-        self.handle.record(FlightEvent {
-            trace_id: trace_id as u64,
-            timestamp_ns: ts_ns,
-            elapsed_us,
-            target_block: target_block as u64,
-            stage_id: (stage_id & 0xFF) as u8,
-            source_kind: (source_kind & 0xFF) as u8,
-            stall_code: (stall_code & 0xFFFF) as u16,
-            flags: (flags & 0xFFFF) as u16,
-            victim_key_prefix: encode_victim_key_prefix(&victim_key),
-            payload: slice[..len].to_vec(),
-        })
-    }
-
-    #[napi]
-    pub fn stats(&self) -> FlightRecorderStats {
-        self.snapshot_stats()
-    }
-
-    #[napi]
-    pub fn flush(&self) -> bool {
-        self.handle.flush(Duration::from_secs(5))
-    }
-
-    #[napi]
-    pub fn close(&self) -> FlightRecorderStats {
-        self.close_internal()
+        let _ = self.close();
     }
 }
 
@@ -886,7 +1091,7 @@ mod tests {
     #[test]
     fn roundtrip_encode_decode_and_crc_tamper_detection() {
         let dir = temp_dir("roundtrip");
-        let rec = NativeFlightRecorder::open_internal(dir.clone(), 1024, 128 * 1024).unwrap();
+        let rec = FlightRecorderCore::open(dir.clone(), 1024, 128 * 1024).unwrap();
         let h = rec.rust_handle();
         let tid = h.allocate_trace_id();
         assert!(tid > 0);
@@ -905,10 +1110,10 @@ mod tests {
             payload: br#"{"uncoveredPools":["0x1111111111111111111111111111111111111111"]}"#
                 .to_vec(),
         }));
-        let stats = rec.close_internal();
-        assert_eq!(stats.accepted_events as u64, 1);
-        assert_eq!(stats.written_events as u64, 1);
-        assert_eq!(stats.dropped_events as u64, 0);
+        let stats = rec.close();
+        assert_eq!(stats.accepted_events, 1);
+        assert_eq!(stats.written_events, 1);
+        assert_eq!(stats.dropped_events, 0);
         assert_eq!(stats.write_errors, 0);
         assert_eq!(stats.segments_rotated, 1);
 
@@ -936,7 +1141,7 @@ mod tests {
     #[test]
     fn segment_rotation_and_concurrent_hot_writes_never_block() {
         let dir = temp_dir("rotation");
-        let rec = NativeFlightRecorder::open_internal(dir.clone(), 4096, MIN_SEGMENT_BYTES).unwrap();
+        let rec = FlightRecorderCore::open(dir.clone(), 4096, MIN_SEGMENT_BYTES).unwrap();
         let t0 = Instant::now();
         let mut threads = Vec::new();
         for w in 0..4u8 {
@@ -967,9 +1172,9 @@ mod tests {
             hot_elapsed < Duration::from_secs(2),
             "hot path took unexpectedly long: {hot_elapsed:?}"
         );
-        let stats = rec.close_internal();
-        assert_eq!(stats.accepted_events as u64 + stats.dropped_events as u64, 1600);
-        assert_eq!(stats.written_events as u64, stats.accepted_events as u64);
+        let stats = rec.close();
+        assert_eq!(stats.accepted_events + stats.dropped_events, 1600);
+        assert_eq!(stats.written_events, stats.accepted_events);
         assert!(stats.segments_rotated >= 5, "expected segment rotation, got {}", stats.segments_rotated);
         assert_eq!(stats.write_errors, 0);
 
@@ -978,7 +1183,7 @@ mod tests {
             let bytes = fs::read(dir.join(format!("traces-{idx:06}.frbin"))).unwrap();
             total_decoded += decode_segment(&bytes).unwrap().len();
         }
-        assert_eq!(total_decoded as u64, stats.written_events as u64);
+        assert_eq!(total_decoded as u64, stats.written_events);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -986,7 +1191,7 @@ mod tests {
     fn overflow_drops_without_blocking() {
         let dir = temp_dir("overflow");
         // Tiny queue capacity (64) flooded with 5000 events must never deadlock or block.
-        let rec = NativeFlightRecorder::open_internal(dir.clone(), 64, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
+        let rec = FlightRecorderCore::open(dir.clone(), 64, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
         let h = rec.rust_handle();
         let t0 = Instant::now();
         for i in 0..5000u64 {
@@ -1004,9 +1209,9 @@ mod tests {
             });
         }
         assert!(t0.elapsed() < Duration::from_millis(500));
-        let stats = rec.close_internal();
-        assert_eq!(stats.accepted_events as u64 + stats.dropped_events as u64, 5000);
-        assert_eq!(stats.written_events as u64, stats.accepted_events as u64);
+        let stats = rec.close();
+        assert_eq!(stats.accepted_events + stats.dropped_events, 5000);
+        assert_eq!(stats.written_events, stats.accepted_events);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1014,7 +1219,7 @@ mod tests {
     fn restart_preserves_prior_segments_and_never_truncates() {
         let dir = temp_dir("restart");
         {
-            let rec1 = NativeFlightRecorder::open_internal(dir.clone(), 128, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
+            let rec1 = FlightRecorderCore::open(dir.clone(), 128, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
             let h1 = rec1.rust_handle();
             assert!(h1.record(FlightEvent {
                 trace_id: h1.allocate_trace_id(),
@@ -1028,10 +1233,10 @@ mod tests {
                 victim_key_prefix: [1u8; 20],
                 payload: b"first".to_vec(),
             }));
-            rec1.close_internal();
+            rec1.close();
         }
         {
-            let rec2 = NativeFlightRecorder::open_internal(dir.clone(), 128, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
+            let rec2 = FlightRecorderCore::open(dir.clone(), 128, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
             let h2 = rec2.rust_handle();
             assert!(h2.record(FlightEvent {
                 trace_id: h2.allocate_trace_id(),
@@ -1045,7 +1250,7 @@ mod tests {
                 victim_key_prefix: [2u8; 20],
                 payload: b"second".to_vec(),
             }));
-            rec2.close_internal();
+            rec2.close();
         }
         let d1 = decode_segment(&fs::read(dir.join("traces-000001.frbin")).unwrap()).unwrap();
         let d2 = decode_segment(&fs::read(dir.join("traces-000002.frbin")).unwrap()).unwrap();
@@ -1059,6 +1264,94 @@ mod tests {
         );
         assert!(d1[0].trace_id < (1u64 << 53));
         assert!(d2[0].trace_id < (1u64 << 53));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_d4_loss_quarantined_pool_and_eval_payload_roundtrip() {
+        assert_eq!(StallCode::LossQuarantinedPool as u16, 1207);
+        assert_eq!(LOSS_QUARANTINED_POOL, 1207);
+        assert_eq!(StallCode::from_u16(1207), Some(StallCode::LossQuarantinedPool));
+        assert_eq!(StallCode::LossQuarantinedPool.as_str(), "LOSS_QUARANTINED_POOL");
+
+        let dir = temp_dir("p0-d4-eval");
+        let rec = FlightRecorderCore::open(dir.clone(), 256, DEFAULT_MAX_SEGMENT_BYTES).unwrap();
+        let h = rec.rust_handle();
+        let tid = h.allocate_trace_id();
+        let eval_payload = FlightEvalPayload {
+            kind: "victim_eval".to_string(),
+            victim_tx_hash: Some(
+                "0xd61f4f4bffc752e8584923e42f3f4ab1740a312a46084bf472d154ed413ffd85".to_string(),
+            ),
+            stream_name: None,
+            seq: None,
+            outcome: "profitable_opportunity".to_string(),
+            target_block: 26_700_001,
+            probed_edges_count: Some(4),
+            overlay_candidates_count: Some(12),
+            diagnostics: Some(FlightEvalDiagnostics {
+                cycles_tested: 8,
+                trials_simulated: 40,
+                best_gross_weth: "250000000000000000".to_string(),
+                best_gas_used: "285000".to_string(),
+                coarse_winner_enum_rank: Some(1),
+                round2_funnel: Some(FlightRound2Funnel {
+                    resolved: 6,
+                    eligible: 5,
+                    deduplicated: 4,
+                    cached: 1,
+                    capped: 4,
+                    compiled: 4,
+                    simulated: 4,
+                    positive: 4,
+                    enumerated: 12,
+                    final_sim: 1,
+                    submitted: 1,
+                }),
+            }),
+            winning_wave: Some(FlightEvalWinningWave {
+                wave: 1,
+                replacement_uuid: "uuid-wave-1".to_string(),
+                amount_in_weth: "10000000000000000000".to_string(),
+                gross_profit_wei: "250000000000000000".to_string(),
+                base_gas_cost_wei: "12000000000000000".to_string(),
+                coinbase_bid_wei: "210000000000000000".to_string(),
+                expected_net_profit_wei: "28000000000000000".to_string(),
+                gas_used: "285000".to_string(),
+                edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
+            }),
+            error_message: None,
+            onchain_winner_tx: None,
+            postmortem_verdict: Some("LOSS_QUARANTINED_POOL".to_string()),
+        };
+
+        assert!(h.record_eval_event(
+            tid,
+            Some(1_700_000_000_000_000_123),
+            321,
+            StageId::S11Postmortem,
+            SourceKind::TitanEuStateStream,
+            StallCode::LossQuarantinedPool,
+            true,
+            "0xd61f4f4bffc752e8584923e42f3f4ab1740a312a46084bf472d154ed413ffd85",
+            &eval_payload,
+        ));
+        let stats = rec.close();
+        assert_eq!(stats.written_events, 1);
+        assert_eq!(stats.write_errors, 0);
+
+        let seg = fs::read(dir.join("traces-000001.frbin")).unwrap();
+        let events = decode_segment(&seg).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stall_code, 1207);
+        assert_eq!(events[0].flags, FLAG_PAYLOAD_JSON | FLAG_TERMINAL);
+        let json_str = std::str::from_utf8(&events[0].payload).unwrap();
+        assert!(json_str.contains("winningWave"));
+        assert!(json_str.contains("diagnostics"));
+        assert!(json_str.contains("round2Funnel"));
+        assert!(json_str.contains("LOSS_QUARANTINED_POOL"));
+        let roundtripped: FlightEvalPayload = serde_json::from_slice(&events[0].payload).unwrap();
+        assert_eq!(roundtripped, eval_payload);
         let _ = fs::remove_dir_all(&dir);
     }
 }

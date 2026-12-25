@@ -7,9 +7,6 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use napi::bindgen_prelude::{AsyncTask, Buffer};
-use napi::{Env, Error, Result, Task};
-use napi_derive::napi;
 use revm::bytecode::Bytecode;
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{BlockEnv, TxEnv};
@@ -68,8 +65,10 @@ fn default_r3a_gas_limit() -> u64 {
     DEFAULT_R3A_GAS_LIMIT
 }
 
-fn err_msg(msg: impl Into<String>) -> Error {
-    Error::from_reason(msg.into())
+type Result<T> = std::result::Result<T, String>;
+
+fn err_msg(msg: impl Into<String>) -> String {
+    msg.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -5297,93 +5296,8 @@ impl EngineCore {
         }
         Ok(existed)
     }
-}
 
-pub struct ExecuteEnvelopesTask {
-    core: Arc<EngineCore>,
-    payload_json: String,
-}
-
-#[napi]
-impl Task for ExecuteEnvelopesTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_envelopes(&self.payload_json)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-pub struct ExecuteEnvelopesBinTask {
-    core: Arc<EngineCore>,
-    payload: Vec<u8>,
-}
-
-#[napi]
-impl Task for ExecuteEnvelopesBinTask {
-    type Output = Vec<u8>;
-    type JsValue = Buffer;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_envelopes_bin(&self.payload)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Buffer::from(output))
-    }
-}
-
-pub struct ExecuteR3aBatchTask {
-    core: Arc<EngineCore>,
-    payload_json: String,
-}
-
-#[napi]
-impl Task for ExecuteR3aBatchTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_r3a_batch(&self.payload_json)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-pub struct ExecuteR3aBatchBinTask {
-    core: Arc<EngineCore>,
-    payload: Vec<u8>,
-}
-
-#[napi]
-impl Task for ExecuteR3aBatchBinTask {
-    type Output = Vec<u8>;
-    type JsValue = Buffer;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_r3a_batch_bin(&self.payload)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Buffer::from(output))
-    }
-}
-
-#[napi]
-pub struct InProcessRevmEngine {
-    core: Arc<EngineCore>,
-}
-
-#[napi]
-impl InProcessRevmEngine {
-    #[napi(constructor)]
-    pub fn new(max_threads: Option<u32>, max_witness_entries: Option<u32>) -> Self {
+    fn new_core(max_threads: Option<u32>, max_witness_entries: Option<u32>) -> Self {
         let clamped_threads = max_threads
             .map(|t| t as usize)
             .unwrap_or(DEFAULT_INPROC_COMPUTE_THREADS)
@@ -5392,22 +5306,19 @@ impl InProcessRevmEngine {
             .map(|w| (w as usize).min(HARD_MAX_WITNESS_ENTRIES))
             .unwrap_or(DEFAULT_MAX_WITNESS_ENTRIES);
         Self {
-            core: Arc::new(EngineCore {
-                state: RwLock::new(EngineState::default()),
-                witness_cache: Arc::new(RwLock::new(ProbeWitnessLru::new(clamped_witness))),
-                pool: ComputePool::new(clamped_threads),
-                max_threads: clamped_threads,
-            }),
+            state: RwLock::new(EngineState::default()),
+            witness_cache: Arc::new(RwLock::new(ProbeWitnessLru::new(clamped_witness))),
+            pool: ComputePool::new(clamped_threads),
+            max_threads: clamped_threads,
         }
     }
 
-    #[napi]
-    pub fn register_code_bundle(&self, bundle_id: String, code_hex: String) -> Result<bool> {
+    fn register_code_bundle(&self, bundle_id: &str, code_hex: &str) -> Result<bool> {
         let norm_id = bundle_id.trim().to_ascii_lowercase();
         if norm_id.is_empty() {
             return Err(err_msg("registerCodeBundle: empty bundle_id"));
         }
-        let bytes = parse_hex_bytes(&code_hex)?;
+        let bytes = parse_hex_bytes(code_hex)?;
         let actual = keccak256(&bytes);
         // Enforce strict keccak256 content-hash integrity when bundle_id is a 32-byte hash (P0-10).
         if norm_id.starts_with("0x") && norm_id.len() == 66 {
@@ -5420,7 +5331,6 @@ impl InProcessRevmEngine {
         }
         let bc = build_bytecode(bytes)?;
         let mut guard = self
-            .core
             .state
             .write()
             .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
@@ -5428,42 +5338,8 @@ impl InProcessRevmEngine {
         Ok(true)
     }
 
-    #[napi]
-    pub fn register_probe_templates_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .register_probe_templates_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi(js_name = "registerR3aTemplatesBin")]
-    pub fn register_r3a_templates_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .register_r3a_templates_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi]
-    pub fn reset_stream_session(&self, session_id: u32) -> Result<bool> {
-        self.core.reset_stream_session(session_id)
-    }
-
-    #[napi]
-    pub fn apply_base_block_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .apply_base_block_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi]
-    pub fn merge_learned_patch_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .merge_learned_patch_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi]
-    pub fn apply_base_block(&self, payload_json: String) -> Result<String> {
-        let req: StreamSetBlockRequest = serde_json::from_str(&payload_json)
+    fn apply_base_block(&self, payload_json: &str) -> Result<String> {
+        let req: StreamSetBlockRequest = serde_json::from_str(payload_json)
             .map_err(|e| err_msg(format!("invalid applyBaseBlock payload: {e}")))?;
         if req.chain_id != MAINNET_CHAIN_ID {
             return Err(err_msg(format!(
@@ -5490,7 +5366,6 @@ impl InProcessRevmEngine {
         }
 
         let mut guard = self
-            .core
             .state
             .write()
             .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
@@ -5550,7 +5425,6 @@ impl InProcessRevmEngine {
             guard.sessions.clear();
             // Reset per-block ProbeWitness LRU whenever parentHash changes or on reorg!
             let mut w = self
-                .core
                 .witness_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
@@ -5582,14 +5456,12 @@ impl InProcessRevmEngine {
         serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize response failed: {e}")))
     }
 
-    #[napi]
-    pub fn merge_learned_patch(&self, payload_json: String) -> Result<String> {
-        let req: StreamPatchBaseRequest = serde_json::from_str(&payload_json)
+    fn merge_learned_patch(&self, payload_json: &str) -> Result<String> {
+        let req: StreamPatchBaseRequest = serde_json::from_str(payload_json)
             .map_err(|e| err_msg(format!("invalid mergeLearnedPatch payload: {e}")))?;
         let parent_hash = parse_b256(&req.parent_hash)?;
 
         let mut guard = self
-            .core
             .state
             .write()
             .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
@@ -5667,80 +5539,345 @@ impl InProcessRevmEngine {
         serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize response failed: {e}")))
     }
 
-    #[napi]
-    pub fn execute_envelopes(&self, payload_json: String) -> Result<String> {
-        self.core.execute_envelopes(&payload_json)
-    }
-
-    #[napi]
-    pub fn execute_envelopes_async(&self, payload_json: String) -> AsyncTask<ExecuteEnvelopesTask> {
-        AsyncTask::new(ExecuteEnvelopesTask {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    #[napi]
-    pub fn execute_envelopes_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .execute_envelopes_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi]
-    pub fn execute_envelopes_bin_async(
-        &self,
-        payload: Buffer,
-    ) -> AsyncTask<ExecuteEnvelopesBinTask> {
-        AsyncTask::new(ExecuteEnvelopesBinTask {
-            core: Arc::clone(&self.core),
-            payload: payload.as_ref().to_vec(),
-        })
-    }
-
-    #[napi]
-    pub fn execute_r3a_batch_async(&self, payload_json: String) -> AsyncTask<ExecuteR3aBatchTask> {
-        AsyncTask::new(ExecuteR3aBatchTask {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    #[napi(js_name = "executeR3aBatchBin")]
-    pub fn execute_r3a_batch_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .execute_r3a_batch_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    #[napi(js_name = "executeR3aBatchBinAsync")]
-    pub fn execute_r3a_batch_bin_async(
-        &self,
-        payload: Buffer,
-    ) -> AsyncTask<ExecuteR3aBatchBinTask> {
-        AsyncTask::new(ExecuteR3aBatchBinTask {
-            core: Arc::clone(&self.core),
-            payload: payload.as_ref().to_vec(),
-        })
-    }
-
-    #[napi]
-    pub fn witness_stats(&self) -> String {
+    fn witness_stats(&self) -> String {
         let stats = self
-            .core
             .witness_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .stats_snapshot();
         serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string())
     }
+}
+
+#[cfg(feature = "napi")]
+mod napi_bindings {
+    use super::*;
+    use napi::bindgen_prelude::{AsyncTask, Buffer};
+    use napi::{Env, Error, Task};
+    use napi_derive::napi;
+
+    #[inline]
+    fn to_napi_err(msg: String) -> Error {
+        Error::from_reason(msg)
+    }
+
+    pub struct ExecuteEnvelopesTask {
+        core: Arc<EngineCore>,
+        payload_json: String,
+    }
 
     #[napi]
+    impl Task for ExecuteEnvelopesTask {
+        type Output = String;
+        type JsValue = String;
+
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            self.core
+                .execute_envelopes(&self.payload_json)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(output)
+        }
+    }
+
+    pub struct ExecuteEnvelopesBinTask {
+        core: Arc<EngineCore>,
+        payload: Vec<u8>,
+    }
+
+    #[napi]
+    impl Task for ExecuteEnvelopesBinTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            self.core
+                .execute_envelopes_bin(&self.payload)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(Buffer::from(output))
+        }
+    }
+
+    pub struct ExecuteR3aBatchTask {
+        core: Arc<EngineCore>,
+        payload_json: String,
+    }
+
+    #[napi]
+    impl Task for ExecuteR3aBatchTask {
+        type Output = String;
+        type JsValue = String;
+
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            self.core
+                .execute_r3a_batch(&self.payload_json)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(output)
+        }
+    }
+
+    pub struct ExecuteR3aBatchBinTask {
+        core: Arc<EngineCore>,
+        payload: Vec<u8>,
+    }
+
+    #[napi]
+    impl Task for ExecuteR3aBatchBinTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+
+        fn compute(&mut self) -> napi::Result<Self::Output> {
+            self.core
+                .execute_r3a_batch_bin(&self.payload)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+            Ok(Buffer::from(output))
+        }
+    }
+
+    #[napi]
+    pub struct InProcessRevmEngine {
+        pub(super) core: Arc<EngineCore>,
+    }
+
+    #[napi]
+    impl InProcessRevmEngine {
+        #[napi(constructor)]
+        pub fn new(max_threads: Option<u32>, max_witness_entries: Option<u32>) -> Self {
+            Self {
+                core: Arc::new(EngineCore::new_core(max_threads, max_witness_entries)),
+            }
+        }
+
+        #[napi]
+        pub fn register_code_bundle(&self, bundle_id: String, code_hex: String) -> napi::Result<bool> {
+            self.core
+                .register_code_bundle(&bundle_id, &code_hex)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn register_probe_templates_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .register_probe_templates_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi(js_name = "registerR3aTemplatesBin")]
+        pub fn register_r3a_templates_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .register_r3a_templates_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn reset_stream_session(&self, session_id: u32) -> napi::Result<bool> {
+            self.core
+                .reset_stream_session(session_id)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn apply_base_block_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .apply_base_block_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn merge_learned_patch_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .merge_learned_patch_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn apply_base_block(&self, payload_json: String) -> napi::Result<String> {
+            self.core
+                .apply_base_block(&payload_json)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn merge_learned_patch(&self, payload_json: String) -> napi::Result<String> {
+            self.core
+                .merge_learned_patch(&payload_json)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn execute_envelopes(&self, payload_json: String) -> napi::Result<String> {
+            self.core
+                .execute_envelopes(&payload_json)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn execute_envelopes_async(
+            &self,
+            payload_json: String,
+        ) -> AsyncTask<ExecuteEnvelopesTask> {
+            AsyncTask::new(ExecuteEnvelopesTask {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        #[napi]
+        pub fn execute_envelopes_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .execute_envelopes_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi]
+        pub fn execute_envelopes_bin_async(
+            &self,
+            payload: Buffer,
+        ) -> AsyncTask<ExecuteEnvelopesBinTask> {
+            AsyncTask::new(ExecuteEnvelopesBinTask {
+                core: Arc::clone(&self.core),
+                payload: payload.as_ref().to_vec(),
+            })
+        }
+
+        #[napi]
+        pub fn execute_r3a_batch_async(
+            &self,
+            payload_json: String,
+        ) -> AsyncTask<ExecuteR3aBatchTask> {
+            AsyncTask::new(ExecuteR3aBatchTask {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        #[napi(js_name = "executeR3aBatchBin")]
+        pub fn execute_r3a_batch_bin(&self, payload: Buffer) -> napi::Result<Buffer> {
+            self.core
+                .execute_r3a_batch_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        #[napi(js_name = "executeR3aBatchBinAsync")]
+        pub fn execute_r3a_batch_bin_async(
+            &self,
+            payload: Buffer,
+        ) -> AsyncTask<ExecuteR3aBatchBinTask> {
+            AsyncTask::new(ExecuteR3aBatchBinTask {
+                core: Arc::clone(&self.core),
+                payload: payload.as_ref().to_vec(),
+            })
+        }
+
+        #[napi]
+        pub fn witness_stats(&self) -> String {
+            self.core.witness_stats()
+        }
+
+        #[napi]
+        pub fn supports_skip_witness(&self) -> bool {
+            true
+        }
+
+        #[napi]
+        pub fn supports_binary_wire(&self) -> bool {
+            true
+        }
+    }
+}
+
+#[cfg(feature = "napi")]
+pub use napi_bindings::{
+    ExecuteEnvelopesBinTask, ExecuteEnvelopesTask, ExecuteR3aBatchBinTask, ExecuteR3aBatchTask,
+    InProcessRevmEngine,
+};
+
+#[cfg(not(feature = "napi"))]
+pub struct InProcessRevmEngine {
+    core: Arc<EngineCore>,
+}
+
+#[cfg(not(feature = "napi"))]
+impl InProcessRevmEngine {
+    pub fn new(max_threads: Option<u32>, max_witness_entries: Option<u32>) -> Self {
+        Self {
+            core: Arc::new(EngineCore::new_core(max_threads, max_witness_entries)),
+        }
+    }
+
+    pub fn register_code_bundle(&self, bundle_id: String, code_hex: String) -> Result<bool> {
+        self.core.register_code_bundle(&bundle_id, &code_hex)
+    }
+
+    pub fn register_probe_templates_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.register_probe_templates_bin(payload)
+    }
+
+    pub fn register_r3a_templates_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.register_r3a_templates_bin(payload)
+    }
+
+    pub fn reset_stream_session(&self, session_id: u32) -> Result<bool> {
+        self.core.reset_stream_session(session_id)
+    }
+
+    pub fn apply_base_block_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.apply_base_block_bin(payload)
+    }
+
+    pub fn merge_learned_patch_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.merge_learned_patch_bin(payload)
+    }
+
+    pub fn apply_base_block(&self, payload_json: String) -> Result<String> {
+        self.core.apply_base_block(&payload_json)
+    }
+
+    pub fn merge_learned_patch(&self, payload_json: String) -> Result<String> {
+        self.core.merge_learned_patch(&payload_json)
+    }
+
+    pub fn execute_envelopes(&self, payload_json: String) -> Result<String> {
+        self.core.execute_envelopes(&payload_json)
+    }
+
+    pub fn execute_envelopes_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.execute_envelopes_bin(payload)
+    }
+
+    pub fn execute_r3a_batch(&self, payload_json: String) -> Result<String> {
+        self.core.execute_r3a_batch(&payload_json)
+    }
+
+    pub fn execute_r3a_batch_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.core.execute_r3a_batch_bin(payload)
+    }
+
+    pub fn witness_stats(&self) -> String {
+        self.core.witness_stats()
+    }
+
     pub fn supports_skip_witness(&self) -> bool {
         true
     }
 
-    #[napi]
     pub fn supports_binary_wire(&self) -> bool {
         true
     }

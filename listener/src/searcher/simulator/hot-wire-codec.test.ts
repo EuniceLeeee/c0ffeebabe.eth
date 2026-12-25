@@ -32,7 +32,10 @@ import {
   encodeRunR2RequestBin,
   encodeRunR3aRequestBin,
   MAX_WITNESSED_SLOTS,
+  MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32,
+  MDBX_REQ_FLAG_HAS_DEADLINE,
   MSG_MDBX_DIRTY_EDGE_RESP,
+  MSG_MDBX_R3A_REQ,
   StreamFrameDiffTracker,
   WIRE_VERSION,
 } from "./hot-wire-codec.js";
@@ -1249,4 +1252,123 @@ test("MVW1 msgs 11..16 (MdbxRevmEngine DirtyEdge, R2, R3a) round-trip, bounds re
       }
     }
   }
+});
+
+test("P0-C8 MVW1 MSG 15 minReturnOffsets32 and explicit Option<deadline> (None vs Some(0) vs Some(N) + legacy decode compat)", () => {
+  assert.equal(MDBX_REQ_FLAG_HAS_DEADLINE, 1 << 7);
+  assert.equal(MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32, 1 << 6);
+
+  const parentHash = `0x${"ab".repeat(32)}`;
+  const targetEnv = {
+    number: 26_730_001,
+    timestamp: 1_798_900_012,
+    gasLimit: 60_000_000,
+    baseFeePerGas: 1_000_000_000,
+    feeRecipient: "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97",
+    excessBlobGas: 0,
+  };
+  const baseCycle = {
+    id: "c-minret",
+    profitToken: ADDR.WETH.toLowerCase(),
+    executor: EXECUTOR.toLowerCase(),
+    owner: OWNER.toLowerCase(),
+    preBalanceSlot: wordHex(5n),
+    gasLimit: 1_500_000,
+    gasPrice: 1_000_000_000,
+    value: "0x0",
+    stateOverrides: [],
+    templateCalldataHex: `0x11111111${"00".repeat(96)}`,
+    patchOffsets16: [4],
+    patchOffsets32: [20],
+    minReturnOffsets32: [52, 84],
+    amountsHex: ["0xfa", "0x28"],
+  };
+
+  // 1. deadlineMsFromNow: 0 MUST set MDBX_REQ_FLAG_HAS_DEADLINE and decode back as 0 (NEVER undefined!)
+  const reqZero = {
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    stateOverrides: [],
+    cycles: [baseCycle],
+    maxThreads: 4,
+    deadlineMsFromNow: 0,
+  };
+  const bufZero = encodeMdbxR3aReqBin(reqZero);
+  assert.equal(bufZero[6], MSG_MDBX_R3A_REQ);
+  assert.equal((bufZero[7]! & MDBX_REQ_FLAG_HAS_DEADLINE) !== 0, true);
+  const decZero = decodeMdbxR3aReqBin(bufZero);
+  assert.deepEqual(decZero, reqZero);
+  assert.equal(decZero.deadlineMsFromNow, 0);
+  assert.deepEqual(decZero.cycles[0]!.minReturnOffsets32, [52, 84]);
+
+  // 2. Negative finite deadline clamps to 0 with HAS_DEADLINE set (expired immediately, never infinite)
+  const decNeg = decodeMdbxR3aReqBin(
+    encodeMdbxR3aReqBin({ ...reqZero, deadlineMsFromNow: -10 }),
+  );
+  assert.equal(decNeg.deadlineMsFromNow, 0);
+
+  // 3. deadlineMsFromNow: undefined clears MDBX_REQ_FLAG_HAS_DEADLINE and decodes as undefined
+  const reqNone = {
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    stateOverrides: [],
+    cycles: [{ ...baseCycle, minReturnOffsets32: undefined }],
+    maxThreads: 4,
+  };
+  const bufNone = encodeMdbxR3aReqBin(reqNone);
+  assert.equal(bufNone[7]! & MDBX_REQ_FLAG_HAS_DEADLINE, 0);
+  const decNone = decodeMdbxR3aReqBin(bufNone);
+  assert.equal(decNone.deadlineMsFromNow, undefined);
+  assert.equal(decNone.cycles[0]!.minReturnOffsets32, undefined);
+
+  // 4. Positive deadline sets HAS_DEADLINE; legacy buffer (bit 7 cleared, u32 > 0) also decodes compatibly
+  const bufPos = encodeMdbxR3aReqBin({ ...reqZero, deadlineMsFromNow: 120 });
+  assert.equal((bufPos[7]! & MDBX_REQ_FLAG_HAS_DEADLINE) !== 0, true);
+  assert.equal(decodeMdbxR3aReqBin(bufPos).deadlineMsFromNow, 120);
+  const legacyPosBuf = Buffer.from(bufPos);
+  legacyPosBuf[7] = legacyPosBuf[7]! & ~MDBX_REQ_FLAG_HAS_DEADLINE;
+  assert.equal(decodeMdbxR3aReqBin(legacyPosBuf).deadlineMsFromNow, 120);
+
+  // 5. Reject reserved MSG 15 header flags
+  for (const badBit of [0x02, 0x04, 0x10, 0x20, 0x40]) {
+    const bad = Buffer.from(bufZero);
+    bad[7] = bad[7]! | badBit;
+    assert.throws(() => decodeMdbxR3aReqBin(bad), /invalid mdbx_r3a_req_flags/);
+  }
+
+  // 6. Reject cycle flag MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32 (0x40) without INLINE_TEMPLATE (0x10)
+  const bufNoTpl = encodeMdbxR3aReqBin({
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    stateOverrides: [],
+    cycles: [
+      {
+        id: "c-empty",
+        profitToken: ADDR.WETH.toLowerCase(),
+        executor: EXECUTOR.toLowerCase(),
+        owner: OWNER.toLowerCase(),
+        gasLimit: 500_000,
+      },
+    ],
+  });
+  // Locate cycle flags byte: right after [id:u16+7, profitToken:20, executor:20, owner:20] from cycles section.
+  // With empty reqBundles & empty stateOverrides, cycle count u32 is right before id u16.
+  const idIdx = bufNoTpl.indexOf(Buffer.from("c-empty", "utf8"));
+  assert.ok(idIdx > 0);
+  const cfOffset = idIdx + "c-empty".length + 20 + 20 + 20;
+  const badCyc = Buffer.from(bufNoTpl);
+  badCyc[cfOffset] = badCyc[cfOffset]! | MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32;
+  assert.throws(() => decodeMdbxR3aReqBin(badCyc), /invalid mdbx_r3a_cycle_flags/);
+
+  // 7. Truncation + trailing byte rejection on bufZero
+  for (let cut = 0; cut < bufZero.length; cut++) {
+    assert.throws(() => decodeMdbxR3aReqBin(bufZero.subarray(0, cut)));
+  }
+  assert.throws(() => decodeMdbxR3aReqBin(Buffer.concat([bufZero, Buffer.from([0])])), /trailing bytes/);
 });

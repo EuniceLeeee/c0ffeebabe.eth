@@ -1,5 +1,3 @@
-use napi::{Error, Result};
-
 const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -171,34 +169,31 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-pub fn keccak256_hex_str(hex: &str) -> Result<String> {
+pub fn keccak256_hex_str(hex: &str) -> std::result::Result<String, String> {
     let raw = hex.as_bytes();
     let body = if raw.len() >= 2 && raw[0] == b'0' && (raw[1] == b'x' || raw[1] == b'X') {
         &raw[2..]
     } else {
-        return Err(Error::from_reason("keccak256Hex requires 0x-prefixed hex"));
+        return Err("keccak256Hex requires 0x-prefixed hex".to_string());
     };
     if body.len() % 2 != 0 {
-        return Err(Error::from_reason("keccak256Hex requires even-length hex"));
+        return Err("keccak256Hex requires even-length hex".to_string());
     }
     let byte_len = body.len() / 2;
     if byte_len <= 256 {
         let mut stack = [0u8; 256];
         for i in 0..byte_len {
-            let hi = hex_nibble(body[i * 2])
-                .ok_or_else(|| Error::from_reason("invalid hex character"))?;
-            let lo = hex_nibble(body[i * 2 + 1])
-                .ok_or_else(|| Error::from_reason("invalid hex character"))?;
+            let hi = hex_nibble(body[i * 2]).ok_or_else(|| "invalid hex character".to_string())?;
+            let lo =
+                hex_nibble(body[i * 2 + 1]).ok_or_else(|| "invalid hex character".to_string())?;
             stack[i] = (hi << 4) | lo;
         }
         return Ok(keccak256_to_prefixed_hex(&stack[..byte_len]));
     }
     let mut buf = Vec::with_capacity(byte_len);
     for i in 0..byte_len {
-        let hi =
-            hex_nibble(body[i * 2]).ok_or_else(|| Error::from_reason("invalid hex character"))?;
-        let lo = hex_nibble(body[i * 2 + 1])
-            .ok_or_else(|| Error::from_reason("invalid hex character"))?;
+        let hi = hex_nibble(body[i * 2]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = hex_nibble(body[i * 2 + 1]).ok_or_else(|| "invalid hex character".to_string())?;
         buf.push((hi << 4) | lo);
     }
     Ok(keccak256_to_prefixed_hex(&buf))

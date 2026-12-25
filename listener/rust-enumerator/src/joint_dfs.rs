@@ -8,15 +8,24 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use napi::{Error, Result};
 use num_bigint::BigUint;
 
+#[cfg(feature = "napi")]
 use super::{
-    above_spread, deadline_expired, integer_bytes, positive, route_key_bytes,
-    CompactJointDeltaInput, CompactJointInput, CompactJointOverlayInput, Cycle, EnumerationInput,
-    EnumerationStats, ScratchBudget, WorkerStatus, CANCELLED_ERROR, CYCLE_BATCH_BYTES,
-    MAX_SAFE_INTEGER,
+    positive, CompactJointDeltaInput, CompactJointInput, CompactJointOverlayInput,
+    EnumerationInput,
 };
+use super::{
+    above_spread, deadline_expired, integer_bytes, route_key_bytes, Cycle, EnumerationStats,
+    ScratchBudget, WorkerStatus, CANCELLED_ERROR, CYCLE_BATCH_BYTES, MAX_SAFE_INTEGER,
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[inline]
+fn err_reason(msg: impl Into<String>) -> String {
+    msg.into()
+}
 
 const NUM_MEMO_MAX_ENTRIES: usize = 131_072;
 const MEMO_MAX_ENTRIES: usize = 16_384;
@@ -1815,7 +1824,7 @@ where
     }
 
     let mut hot_stats = HotStats::default();
-    let mut error: Option<Error> = None;
+    let mut error: Option<String> = None;
     let mut timed_out = false;
     let mut emitted_memory = memory.reserve(0)?;
     let mut global_emitted = FxHashSet::<RouteKey>::default();
@@ -1874,7 +1883,7 @@ where
                                 if cancel_ref.load(Ordering::Acquire) || deadline_expired(deadline)
                                 {
                                     send_cancelled = true;
-                                    return Err(Error::from_reason(CANCELLED_ERROR));
+                                    return Err(err_reason(CANCELLED_ERROR));
                                 }
                                 let bytes = 2 * size_of::<Cycle>()
                                     + route_key_bytes(path.len())
@@ -1891,7 +1900,7 @@ where
                                         cancel_ref,
                                     ) {
                                         send_cancelled = true;
-                                        return Err(Error::from_reason(CANCELLED_ERROR));
+                                        return Err(err_reason(CANCELLED_ERROR));
                                     }
                                     batch_bytes = 0;
                                 }
@@ -1913,7 +1922,7 @@ where
                                         cancel_ref,
                                     ) {
                                         send_cancelled = true;
-                                        return Err(Error::from_reason(CANCELLED_ERROR));
+                                        return Err(err_reason(CANCELLED_ERROR));
                                     }
                                     batch_bytes = 0;
                                 }
@@ -1925,7 +1934,7 @@ where
                         let status = match result {
                             Err(err) if !send_cancelled => {
                                 cancel_ref.store(true, Ordering::Release);
-                                WorkerStatus::Failed(err.reason)
+                                WorkerStatus::Failed(err)
                             }
                             _ if send_cancelled
                                 || chunk_stats.deadline_hit
@@ -1982,7 +1991,7 @@ where
                 })
                 .map_err(|err| {
                     cancelled.store(true, Ordering::Release);
-                    Error::from_reason(format!(
+                    err_reason(format!(
                         "blockscan Rust joint enumeration worker spawn failed: {err}"
                     ))
                 })?;
@@ -2076,7 +2085,7 @@ where
                             break 'drain;
                         }
                         WorkerStatus::Failed(reason) => {
-                            error = Some(Error::from_reason(reason));
+                            error = Some(err_reason(reason));
                             break 'drain;
                         }
                     }
@@ -2100,13 +2109,13 @@ where
                     hot_stats.add_work(&worker_final.unsent_stats);
                     if let Some(reason) = worker_final.failed_reason {
                         if error.is_none() {
-                            error = Some(Error::from_reason(reason));
+                            error = Some(err_reason(reason));
                         }
                     }
                 }
                 Err(_) => {
                     if error.is_none() {
-                        error = Some(Error::from_reason(
+                        error = Some(err_reason(
                             "blockscan Rust enumeration worker panicked",
                         ));
                     }
@@ -2121,7 +2130,7 @@ where
     }
     timed_out |= deadline_expired(graph.deadline_at_ms);
     if !timed_out && hot_stats.completed_signal_tokens != anchor_count as u64 {
-        return Err(Error::from_reason(CANCELLED_ERROR));
+        return Err(err_reason(CANCELLED_ERROR));
     }
     hot_stats.deadline_hit = timed_out;
     hot_stats.apply_to(base_stats);
@@ -2140,7 +2149,7 @@ pub(crate) fn validate_joint_options(
     let safe_integer =
         |value: f64| value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER;
     if !safe_integer(hop_tokens_raw) || hop_tokens_raw < 0.0 {
-        return Err(Error::from_reason(
+        return Err(err_reason(
             "hopTokensPerStep must be a nonnegative safe integer",
         ));
     }
@@ -2149,7 +2158,7 @@ pub(crate) fn validate_joint_options(
         || !safe_integer(max_hops)
         || max_hops < 2.0
     {
-        return Err(Error::from_reason(
+        return Err(err_reason(
             "paired enumeration requires integer spread bps and maxHops >= 2",
         ));
     }
@@ -2157,19 +2166,19 @@ pub(crate) fn validate_joint_options(
         || max_prefix_drawdown_bps < 0.0
         || max_prefix_drawdown_bps > 10_000.0
     {
-        return Err(Error::from_reason(
+        return Err(err_reason(
             "maxPrefixDrawdownBps must be a safe integer from 0 to 10000",
         ));
     }
     if !(1..=8).contains(&threads) {
-        return Err(Error::from_reason(
+        return Err(err_reason(
             "Rust enumeration threads must be an integer from 1 to 8",
         ));
     }
     if !safe_integer(memory_limit_bytes)
         || !(1.0..=2_147_483_648.0).contains(&memory_limit_bytes)
     {
-        return Err(Error::from_reason(
+        return Err(err_reason(
             "Rust enumeration memoryLimitBytes must be an integer from 1 to 2147483648",
         ));
     }
@@ -2370,7 +2379,7 @@ fn parse_extra_resources(
                 return Ok((Vec::new(), 0));
             }
             if offsets.len() != count + 1 {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "malformed compact joint extra resource offsets",
                 ));
             }
@@ -2381,7 +2390,7 @@ fn parse_extra_resources(
                 let start = offsets[i] as usize;
                 let end = offsets[i + 1] as usize;
                 if start > end || end > total_pools {
-                    return Err(Error::from_reason(
+                    return Err(err_reason(
                         "compact joint extra resource offsets out of bounds",
                     ));
                 }
@@ -2393,7 +2402,7 @@ fn parse_extra_resources(
                 let mut list = Vec::with_capacity(end - start);
                 for &r in &pools[start..end] {
                     if (r as usize) >= pools_len {
-                        return Err(Error::from_reason(
+                        return Err(err_reason(
                             "compact joint extra resource pool out of bounds",
                         ));
                     }
@@ -2414,7 +2423,7 @@ fn parse_extra_resources(
                 Ok((out, non_empty))
             }
         }
-        _ => Err(Error::from_reason(
+        _ => Err(err_reason(
             "malformed compact joint extra resource input",
         )),
     }
@@ -2435,7 +2444,7 @@ fn parse_delta_extra_resources(
                 return Ok((None, false));
             }
             if offsets.len() != delta_count + 1 {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "malformed compact joint delta extra resource offsets",
                 ));
             }
@@ -2446,7 +2455,7 @@ fn parse_delta_extra_resources(
                 let start = offsets[i] as usize;
                 let end = offsets[i + 1] as usize;
                 if start > end || end > total_pools {
-                    return Err(Error::from_reason(
+                    return Err(err_reason(
                         "compact joint delta extra resource offsets out of bounds",
                     ));
                 }
@@ -2458,7 +2467,7 @@ fn parse_delta_extra_resources(
                 let mut list = Vec::with_capacity(end - start);
                 for &r in &pools[start..end] {
                     if (r as usize) >= pools_len {
-                        return Err(Error::from_reason(
+                        return Err(err_reason(
                             "compact joint delta extra resource pool out of bounds",
                         ));
                     }
@@ -2475,12 +2484,13 @@ fn parse_delta_extra_resources(
             }
             Ok((Some(out), has_any))
         }
-        _ => Err(Error::from_reason(
+        _ => Err(err_reason(
             "malformed compact joint delta extra resource input",
         )),
     }
 }
 
+#[cfg(feature = "napi")]
 pub(super) fn enumerate_joint_compact_inner<F>(
     input: CompactJointInput,
     emit: F,
@@ -2575,7 +2585,7 @@ where
         || bigint_offsets.len() != quote_count * 4 + 1
         || signal_buys.len() != signal_sells.len()
     {
-        return Err(Error::from_reason("malformed compact joint enumeration input"));
+        return Err(err_reason("malformed compact joint enumeration input"));
     }
     let (extra_resources, extra_non_empty) = parse_extra_resources(
         quote_count,
@@ -2600,7 +2610,7 @@ where
             || (to as usize) >= tokens_len
             || (pool as usize) >= pools_len
         {
-            return Err(Error::from_reason("compact joint edge index out of bounds"));
+            return Err(err_reason("compact joint edge index out of bounds"));
         }
         let base = i * 4;
         let o0 = bigint_offsets[base];
@@ -2609,7 +2619,7 @@ where
         let o3 = bigint_offsets[base + 3];
         let o4 = bigint_offsets[base + 4];
         if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
-            return Err(Error::from_reason("compact joint bigint offsets out of bounds"));
+            return Err(err_reason("compact joint bigint offsets out of bounds"));
         }
         let has_value = has_value_slice[i] != 0;
         let vf = if has_value { val_float_slice[i] } else { 1.0 };
@@ -2659,7 +2669,7 @@ where
         let b = signal_buys[i] as usize;
         let s = signal_sells[i] as usize;
         if b >= quote_count || s >= quote_count {
-            return Err(Error::from_reason("compact joint signal index out of bounds"));
+            return Err(err_reason("compact joint signal index out of bounds"));
         }
         let (buy, sell) = (&edges[b], &edges[s]);
         if !allow_repeated_tokens && (sell.from == sell.to || buy.from == buy.to) {
@@ -2734,6 +2744,7 @@ where
     Ok(stats)
 }
 
+#[cfg(feature = "napi")]
 pub(super) fn enumerate_joint_inner<F>(
     input: EnumerationInput,
     emit: F,
@@ -2778,7 +2789,7 @@ where
             return Ok(stats);
         }
         if by_id.contains_key(&quote.id) {
-            return Err(Error::from_reason("duplicate directed quote id"));
+            return Err(err_reason("duplicate directed quote id"));
         }
         let rate_n_big = positive(&quote.num, "invalid directed quote amount")?;
         let rate_d_big = positive(&quote.den, "invalid directed quote amount")?;
@@ -2860,7 +2871,7 @@ where
             || token_names[sell.from as usize] != signal.token
             || (!input.allow_repeated_pools && buy.pool == sell.pool)
         {
-            return Err(Error::from_reason("invalid directed price signal"));
+            return Err(err_reason("invalid directed price signal"));
         }
         let den = positive(&signal.den, "invalid directed price signal")?;
         let num = positive(&signal.num, "invalid directed price signal")?;
@@ -3329,7 +3340,7 @@ impl JointSessionState {
             let s = signal_sells[i] as usize;
             if b >= quote_count || s >= quote_count || !self.slot_active[b] || !self.slot_active[s]
             {
-                return Err(Error::from_reason("compact joint signal index out of bounds"));
+                return Err(err_reason("compact joint signal index out of bounds"));
             }
             let (buy, sell) = (&self.edges[b], &self.edges[s]);
             if !allow_repeated_tokens && (sell.from == sell.to || buy.from == buy.to) {
@@ -3404,6 +3415,7 @@ impl JointSessionState {
         Ok(stats)
     }
 
+    #[cfg(feature = "napi")]
     pub(super) fn reset_slots(&mut self, input: CompactJointInput) -> Result<()> {
         self.reset_slots_slices(CompactJointSlices {
             from: input.from.as_ref(),
@@ -3436,6 +3448,7 @@ impl JointSessionState {
         })
     }
 
+    #[cfg(feature = "napi")]
     pub(super) fn reset_and_enumerate<F>(
         &mut self,
         input: CompactJointInput,
@@ -3511,7 +3524,7 @@ impl JointSessionState {
             || bigint_offsets.len() != quote_count * 4 + 1
             || signal_buys.len() != signal_sells.len()
         {
-            return Err(Error::from_reason("malformed compact joint enumeration input"));
+            return Err(err_reason("malformed compact joint enumeration input"));
         }
         let (new_extra_resources, new_extra_non_empty) = parse_extra_resources(
             quote_count,
@@ -3532,7 +3545,7 @@ impl JointSessionState {
                 || (to as usize) >= tokens_len
                 || (pool as usize) >= pools_len
             {
-                return Err(Error::from_reason("compact joint edge index out of bounds"));
+                return Err(err_reason("compact joint edge index out of bounds"));
             }
             let base = i * 4;
             let o0 = bigint_offsets[base];
@@ -3541,7 +3554,7 @@ impl JointSessionState {
             let o3 = bigint_offsets[base + 3];
             let o4 = bigint_offsets[base + 4];
             if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
-                return Err(Error::from_reason("compact joint bigint offsets out of bounds"));
+                return Err(err_reason("compact joint bigint offsets out of bounds"));
             }
             let has_value = has_value_slice[i] != 0;
             let vf = if has_value { val_float_slice[i] } else { 1.0 };
@@ -3708,6 +3721,7 @@ impl JointSessionState {
         )
     }
 
+    #[cfg(feature = "napi")]
     pub(super) fn update_slots(&mut self, delta: CompactJointDeltaInput) -> Result<bool> {
         self.update_slots_slices(CompactJointDeltaSlices {
             indices: delta.indices.as_ref(),
@@ -3745,6 +3759,7 @@ impl JointSessionState {
         })
     }
 
+    #[cfg(feature = "napi")]
     pub(super) fn update_and_enumerate<F>(
         &mut self,
         delta: CompactJointDeltaInput,
@@ -3794,7 +3809,7 @@ impl JointSessionState {
 
     fn update_slots_slices(&mut self, delta: CompactJointDeltaSlices<'_>) -> Result<bool> {
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized with reset before update",
             ));
         }
@@ -3839,14 +3854,14 @@ impl JointSessionState {
             || value_only_slice.is_some_and(|s| s.len() != delta_count)
             || slot_orders_slice.is_some_and(|s| s.len() != delta_count)
         {
-            return Err(Error::from_reason("malformed compact joint delta input"));
+            return Err(err_reason("malformed compact joint delta input"));
         }
 
         let mut removed_set: FxHashSet<usize> = FxHashSet::default();
         for &r in removed_indices {
             let idx = r as usize;
             if idx >= old_slots_len {
-                return Err(Error::from_reason("compact joint delta removed index out of bounds"));
+                return Err(err_reason("compact joint delta removed index out of bounds"));
             }
             removed_set.insert(idx);
         }
@@ -3856,26 +3871,26 @@ impl JointSessionState {
             let idx = indices[i] as usize;
             let is_val_only = value_only_slice.is_some_and(|s| s[i] != 0);
             if idx >= new_slots_len {
-                return Err(Error::from_reason("compact joint delta index out of bounds"));
+                return Err(err_reason("compact joint delta index out of bounds"));
             }
             if is_val_only {
                 if idx >= old_slots_len || !self.slot_active[idx] || removed_set.contains(&idx) {
-                    return Err(Error::from_reason("compact joint value-only delta targets inactive slot"));
+                    return Err(err_reason("compact joint value-only delta targets inactive slot"));
                 }
             } else {
                 let from = from_slice[i] as usize;
                 let to = to_slice[i] as usize;
                 let pool = pool_slice[i] as usize;
                 if from >= new_tokens_len || to >= new_tokens_len || pool >= new_pools_len {
-                    return Err(Error::from_reason("compact joint delta index out of bounds"));
+                    return Err(err_reason("compact joint delta index out of bounds"));
                 }
                 if let Some(orders) = slot_orders_slice {
                     let ord = orders[i];
                     if !ord.is_finite() || ord < 1.0 || ord > MAX_SAFE_INTEGER || ord.fract() != 0.0 {
-                        return Err(Error::from_reason("compact joint delta invalid slot order"));
+                        return Err(err_reason("compact joint delta invalid slot order"));
                     }
                 } else if idx >= old_slots_len || !self.slot_active[idx] || removed_set.contains(&idx) {
-                    return Err(Error::from_reason("compact joint delta missing slot order for new slot"));
+                    return Err(err_reason("compact joint delta missing slot order for new slot"));
                 }
             }
             let base = i * 4;
@@ -3885,7 +3900,7 @@ impl JointSessionState {
             let o3 = bigint_offsets[base + 3];
             let o4 = bigint_offsets[base + 4];
             if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "compact joint delta bigint offsets out of bounds",
                 ));
             }
@@ -4185,7 +4200,7 @@ impl JointSessionState {
         F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
     {
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized with reset before update",
             ));
         }
@@ -4482,6 +4497,7 @@ impl JointSessionState {
         })
     }
 
+    #[cfg(feature = "napi")]
     pub(super) fn enumerate_with_overlay<F>(
         &self,
         overlay: CompactJointOverlayInput,
@@ -4531,7 +4547,7 @@ impl JointSessionState {
         F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
     {
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized with reset before overlay enumeration",
             ));
         }
@@ -4545,7 +4561,7 @@ impl JointSessionState {
         )?;
         let hop_tokens_per_step = overlay.hop_tokens_per_step as usize;
         if hop_tokens_per_step != self.hop_tokens_per_step {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "compact joint overlay hop_tokens_per_step must match initialized session",
             ));
         }
@@ -4571,7 +4587,7 @@ impl JointSessionState {
             || overlay.signal_buys.len() != overlay.signal_sells.len()
             || overlay.overlay_role_mask.is_some_and(|m| m.len() != ov_count)
         {
-            return Err(Error::from_reason("malformed compact joint overlay input"));
+            return Err(err_reason("malformed compact joint overlay input"));
         }
 
         let quote_count = self.edges.len();
@@ -4588,7 +4604,7 @@ impl JointSessionState {
         for i in 0..ov_count {
             let idx = overlay.indices[i] as usize;
             if idx >= quote_count || !self.slot_active[idx] {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "compact joint overlay targets inactive or out-of-bounds slot",
                 ));
             }
@@ -4599,7 +4615,7 @@ impl JointSessionState {
             let o3 = overlay.bigint_offsets[base + 3];
             let o4 = overlay.bigint_offsets[base + 4];
             if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "compact joint overlay bigint offsets out of bounds",
                 ));
             }
@@ -4800,7 +4816,7 @@ impl JointSessionState {
             let s = overlay.signal_sells[i] as usize;
             if b >= quote_count || s >= quote_count || !self.slot_active[b] || !self.slot_active[s]
             {
-                return Err(Error::from_reason(
+                return Err(err_reason(
                     "compact joint overlay signal index out of bounds",
                 ));
             }
@@ -5227,7 +5243,7 @@ impl JointSessionState {
     ) -> Result<crate::closure::FrozenClosureStats> {
         let clamped_hops = max_base_hops.clamp(1, 5);
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized before building frozen closure",
             ));
         }
@@ -5251,7 +5267,7 @@ impl JointSessionState {
         let mut guard = self
             .frozen_closure
             .write()
-            .map_err(|_| Error::from_reason("frozen closure lock poisoned"))?;
+            .map_err(|_| err_reason("frozen closure lock poisoned"))?;
         *guard = Some(Arc::new(table));
         Ok(stats)
     }
@@ -5275,6 +5291,7 @@ impl JointSessionState {
     }
 
     /// Enumerate overlay-anchored cycles via the frozen base-graph closure table (sync N-API).
+    #[cfg(feature = "napi")]
     pub(crate) fn enumerate_with_frozen_closure<F>(
         &self,
         overlay: CompactJointOverlayInput,
@@ -5327,26 +5344,9 @@ impl JointSessionState {
         F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
     {
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized with reset before closure enumeration",
             ));
-        }
-
-        // Collect all endpoint tokens touched by active overlay edges so we verify hub coverage.
-        let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
-        let ov_count = overlay.indices.len();
-        if overlay.has_value.len() == ov_count {
-            for i in 0..ov_count {
-                if overlay.has_value[i] == 0 {
-                    continue;
-                }
-                let idx = overlay.indices[i] as usize;
-                if idx < self.edges.len() && self.slot_active[idx] {
-                    let e = &self.edges[idx];
-                    required_hubs.push(e.from);
-                    required_hubs.push(e.to);
-                }
-            }
         }
 
         let req_max_hops = if overlay.max_hops.is_finite() && overlay.max_hops >= 2.0 {
@@ -5356,12 +5356,14 @@ impl JointSessionState {
         };
         let needed_base_hops = (req_max_hops.saturating_sub(1) as u8).clamp(1, 5);
 
+        // ARCH-07: Do NOT trigger a wasted ~11ms full FrozenClosureTable rebuild via
+        // `covers_all_hubs` when a hot overlay touches a long-tail token — `FrozenClosureTable`
+        // is already lossless for non-hub endpoints via `OwnedSparse`!
         let cached = self.frozen_closure();
         let needs_rebuild = match cached.as_ref() {
             Some(table) => {
                 (overlay.allow_protocol_repeats && !table.allow_protocol_repeats())
                     || table.max_base_hops() < needed_base_hops
-                    || !table.covers_all_hubs(&required_hubs, self.token_names.len())
             }
             None => true,
         };
@@ -5369,6 +5371,23 @@ impl JointSessionState {
         let table: Arc<crate::closure::FrozenClosureTable> = if !needs_rebuild {
             cached.unwrap()
         } else {
+            // Collect endpoint tokens touched by active overlay edges only when building a fresh
+            // or upgraded table (cold start, `allow_protocol_repeats` upgrade, or `max_base_hops` growth).
+            let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
+            let ov_count = overlay.indices.len();
+            if overlay.has_value.len() == ov_count {
+                for i in 0..ov_count {
+                    if overlay.has_value[i] == 0 {
+                        continue;
+                    }
+                    let idx = overlay.indices[i] as usize;
+                    if idx < self.edges.len() && self.slot_active[idx] {
+                        let e = &self.edges[idx];
+                        required_hubs.push(e.from);
+                        required_hubs.push(e.to);
+                    }
+                }
+            }
             // NO 64-hub or 128-hub hard cap: strictly preserve EVERY active previously cached hub
             // AND EVERY intra-block new overlay endpoint hub (A12), adding up to 16 funding hubs
             // for fast funding coverage without exploding H x H on 200+ cold flash tokens.
@@ -5425,7 +5444,7 @@ impl JointSessionState {
         max_pairs_per_token: usize,
     ) -> Result<EndpointPrewarmResult> {
         if !self.valid {
-            return Err(Error::from_reason(
+            return Err(err_reason(
                 "joint graph session must be initialized before prewarming endpoint signals",
             ));
         }
@@ -7318,7 +7337,9 @@ mod tests {
         assert_eq!(session.outgoing_csr.offsets.len(), 82, "CSR offsets must extend cleanly for new dormant tokens");
         assert_eq!(session.incoming_csr.offsets.len(), 82);
 
-        // Wake `standby_slot` (`79 -> 0` at +500 bps): lazy closure expansion must retain ALL 80 hubs (never truncate to 64!)
+        // Wake `standby_slot` (`79 -> 0` at +500 bps): ARCH-07 guarantees NO wasted full table
+        // rebuild on long-tail hub 79 — `FrozenClosureTable` covers it losslessly via `OwnedSparse`!
+        let cached_before = session.frozen_closure().unwrap();
         let mut emitted = Vec::new();
         session
             .enumerate_with_frozen_closure_slices(
@@ -7356,12 +7377,12 @@ mod tests {
             )
             .unwrap();
         assert!(!emitted.is_empty(), "woken dormant standby slot must emit profitable cycle");
-        let expanded = session.frozen_closure().unwrap();
-        assert_eq!(
-            expanded.hub_tokens().len(),
-            80,
-            "lazy closure expansion must preserve all 79 prior hubs + new hub 79 without truncating to 64"
+        let cached_after = session.frozen_closure().unwrap();
+        assert!(
+            Arc::ptr_eq(&cached_before, &cached_after),
+            "ARCH-07: waking a long-tail standby slot must NOT rebuild FrozenClosureTable"
         );
+        assert_eq!(cached_after.hub_tokens().len(), 79);
     }
 
     #[test]

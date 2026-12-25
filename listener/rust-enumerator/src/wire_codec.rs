@@ -71,6 +71,7 @@ pub const MDBX_REQ_FLAG_HAS_TWO_STAGE: u8 = 1 << 3; // msg 15
 pub const MDBX_REQ_FLAG_SKIP_WITNESS: u8 = 1 << 4; // msg 11
 // Bit 5 (0x20) stays reserved for backward compatibility with legacy reserved-bit guards.
 pub const MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE: u8 = 1 << 6; // msg 11
+pub const MDBX_REQ_FLAG_HAS_DEADLINE: u8 = 1 << 7; // msg 15 (P0-C8: explicit Some(0) vs None)
 
 // MDBX common response header flags (msgs 12, 14, 16)
 pub const MDBX_RESP_FLAG_OK: u8 = 1 << 0;
@@ -104,6 +105,7 @@ pub const MDBX_R2_ENV_HAS_ID: u8 = 1 << 3;
 // MDBX R3a request cycle body flag extension (msg 15)
 pub const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE: u8 = 1 << 4;
 pub const MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN: u8 = 1 << 5;
+pub const MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32: u8 = 1 << 6;
 
 // MDBX R3a two-stage request config flags (msg 15)
 pub const MDBX_R3A_TS_CFG_ENABLED: u8 = 1 << 0;
@@ -2561,6 +2563,7 @@ pub enum WireMdbxR3aCycleBody {
     InlineTemplate {
         patch_offsets16: Vec<u32>,
         patch_offsets32: Vec<u32>,
+        min_return_offsets32: Vec<u32>,
         template_calldata: Vec<u8>,
         amounts: Vec<U256>,
     },
@@ -3536,6 +3539,9 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
     if req.two_stage.is_some() {
         flags |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
     }
+    if req.deadline_ms_from_now.is_some() {
+        flags |= MDBX_REQ_FLAG_HAS_DEADLINE;
+    }
     w.write_header(MSG_MDBX_R3A_REQ, flags);
     w.write_u64(req.chain_id);
     w.write_b256(&req.parent_hash);
@@ -3605,7 +3611,15 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
         match &cyc.body {
             WireMdbxR3aCycleBody::Empty => {}
             WireMdbxR3aCycleBody::ExplicitCalls(_) => cf |= R3A_CYC_EXPLICIT_CALLS,
-            WireMdbxR3aCycleBody::InlineTemplate { .. } => cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE,
+            WireMdbxR3aCycleBody::InlineTemplate {
+                min_return_offsets32,
+                ..
+            } => {
+                cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE;
+                if !min_return_offsets32.is_empty() {
+                    cf |= MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32;
+                }
+            }
         }
         if cyc.max_amount_in.is_some() {
             cf |= MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN;
@@ -3669,6 +3683,7 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
             WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16,
                 patch_offsets32,
+                min_return_offsets32,
                 template_calldata,
                 amounts,
             } => {
@@ -3679,6 +3694,12 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
                 w.write_u16(patch_offsets32.len() as u16);
                 for &o in patch_offsets32 {
                     w.write_u32(o);
+                }
+                if !min_return_offsets32.is_empty() {
+                    w.write_u16(min_return_offsets32.len() as u16);
+                    for &o in min_return_offsets32 {
+                        w.write_u32(o);
+                    }
                 }
                 w.write_bytes_u32(template_calldata);
                 w.write_u16(amounts.len() as u16);
@@ -3694,7 +3715,10 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
 pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
     let mut r = WireReader::new(buf)?;
     let flags = r.read_header(MSG_MDBX_R3A_REQ)?;
-    if (flags & !(MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE | MDBX_REQ_FLAG_HAS_TWO_STAGE)) != 0 {
+    let allowed_flags = MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
+        | MDBX_REQ_FLAG_HAS_TWO_STAGE
+        | MDBX_REQ_FLAG_HAS_DEADLINE;
+    if (flags & !allowed_flags) != 0 {
         return Err(WireError::InvalidEnumTag {
             label: "mdbx_r3a_req_flags",
             tag: flags,
@@ -3715,7 +3739,9 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
         Some(max_threads_raw as usize)
     };
     let deadline_raw = r.read_u32()?;
-    let deadline_ms_from_now = if deadline_raw == 0 {
+    let deadline_ms_from_now = if (flags & MDBX_REQ_FLAG_HAS_DEADLINE) != 0 {
+        Some(u64::from(deadline_raw))
+    } else if deadline_raw == 0 {
         None
     } else {
         Some(u64::from(deadline_raw))
@@ -3778,8 +3804,10 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
         let executor = r.read_address()?;
         let owner = r.read_address()?;
         let cf = r.read_u8()?;
-        if (cf & !0x3f) != 0
+        if (cf & !0x7f) != 0
             || ((cf & R3A_CYC_EXPLICIT_CALLS) != 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) != 0)
+            || ((cf & MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32) != 0
+                && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) == 0)
         {
             return Err(WireError::InvalidEnumTag {
                 label: "mdbx_r3a_cycle_flags",
@@ -3869,6 +3897,16 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
             for _ in 0..p32_n {
                 patch_offsets32.push(r.read_u32()?);
             }
+            let min_return_offsets32 = if (cf & MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32) != 0 {
+                let min32_n = r.read_u16()? as usize;
+                let mut v = Vec::with_capacity(bounded_cap(min32_n, r.remaining(), 4));
+                for _ in 0..min32_n {
+                    v.push(r.read_u32()?);
+                }
+                v
+            } else {
+                Vec::new()
+            };
             let template_calldata = r.read_vec(MAX_CALLDATA_BYTES, "mdbx_r3a_inline_template")?;
             let amt_count = r.read_u16()? as usize;
             let mut amounts = Vec::with_capacity(bounded_cap(amt_count, r.remaining(), 32));
@@ -3878,6 +3916,7 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
             WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16,
                 patch_offsets32,
+                min_return_offsets32,
                 template_calldata,
                 amounts,
             }
@@ -4939,6 +4978,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![4],
+                        min_return_offsets32: vec![],
                         template_calldata: vec![0xaa; 40],
                         amounts: vec![U256::from(1_000u64), U256::from(5_000u64)],
                     },
@@ -5320,7 +5360,10 @@ mod tests {
 
         let d15 = decode_mdbx_r3a_req(&m15_ts).unwrap();
         assert_eq!(d15.cycles[0].id.as_deref(), Some("c0"));
-        assert_eq!(encode_mdbx_r3a_req(&d15), m15_ts);
+        assert_eq!(d15.deadline_ms_from_now, Some(80));
+        let mut expected_m15_reencoded = m15_ts.clone();
+        expected_m15_reencoded[7] |= MDBX_REQ_FLAG_HAS_DEADLINE;
+        assert_eq!(encode_mdbx_r3a_req(&d15), expected_m15_reencoded);
 
         let d16 = decode_mdbx_r3a_resp(&m16_ts).unwrap();
         assert!(d16.ok);
@@ -5357,6 +5400,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: vec![0x11; 36],
                         amounts: vec![U256::from(10_000u64), U256::from(60_000u64)],
                     },
@@ -5588,7 +5632,10 @@ mod tests {
         assert_eq!(d15_ts2.two_stage.as_ref().unwrap().fine_top_k, Some(3));
         assert_eq!(d15_ts2.two_stage.as_ref().unwrap().fine_count, Some(4));
         assert_eq!(d15_ts2.cycles[0].max_amount_in, Some(U256::from(0x100000u64)));
-        assert_eq!(encode_mdbx_r3a_req(&d15_ts2), m15_ts2);
+        assert_eq!(d15_ts2.deadline_ms_from_now, Some(120));
+        let mut expected_m15_ts2_reencoded = m15_ts2.clone();
+        expected_m15_ts2_reencoded[7] |= MDBX_REQ_FLAG_HAS_DEADLINE;
+        assert_eq!(encode_mdbx_r3a_req(&d15_ts2), expected_m15_ts2_reencoded);
 
         let d16_ts2 = decode_mdbx_r3a_resp(&m16_ts2).unwrap();
         assert_eq!(d16_ts2.cycles.len(), 2);
@@ -5640,6 +5687,98 @@ mod tests {
             decode_mdbx_r3a_resp(&bad_res.into_vec()),
             Err(WireError::InvalidEnumTag {
                 label: "mdbx_r3a_trial_flags",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn p0_c8_msg15_min_return_offsets32_and_explicit_deadline_roundtrip() {
+        let weth = Address::repeat_byte(0xc0);
+        let make_req = |deadline: Option<u64>, min_ret: Vec<u32>| WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0xcd),
+            target_env: sample_env(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![WireMdbxR3aCycleInput {
+                id: Some("c-minret".to_string()),
+                profit_token: weth,
+                executor: Address::repeat_byte(0x20),
+                owner: Address::repeat_byte(0x10),
+                pre_balance_slot: None,
+                gas_limit: 1_200_000,
+                gas_price: None,
+                value: U256::ZERO,
+                max_amount_in: Some(U256::from(2_048_000_000_000_000_000_000u128)),
+                state_overrides: vec![],
+                body: WireMdbxR3aCycleBody::InlineTemplate {
+                    patch_offsets16: vec![20],
+                    patch_offsets32: vec![36],
+                    min_return_offsets32: min_ret,
+                    template_calldata: vec![0x55; 164],
+                    amounts: vec![U256::from(10_000u64), U256::from(64_000_000u64)],
+                },
+            }],
+            max_threads: Some(4),
+            deadline_ms_from_now: deadline,
+            two_stage: None,
+        };
+
+        // 1. Distinguish `None` vs `Some(0)` vs `Some(150)`: `Some(0)` MUST NEVER become `None`!
+        let req_none = make_req(None, vec![]);
+        let enc_none = encode_mdbx_r3a_req(&req_none);
+        assert_eq!(enc_none[7] & MDBX_REQ_FLAG_HAS_DEADLINE, 0);
+        assert_eq!(decode_mdbx_r3a_req(&enc_none).unwrap(), req_none);
+
+        let req_zero = make_req(Some(0), vec![]);
+        let enc_zero = encode_mdbx_r3a_req(&req_zero);
+        assert_ne!(enc_zero[7] & MDBX_REQ_FLAG_HAS_DEADLINE, 0);
+        assert_eq!(enc_zero.len(), enc_none.len());
+        let dec_zero = decode_mdbx_r3a_req(&enc_zero).unwrap();
+        assert_eq!(dec_zero.deadline_ms_from_now, Some(0));
+        assert_eq!(dec_zero, req_zero);
+
+        let req_pos = make_req(Some(250), vec![]);
+        let enc_pos = encode_mdbx_r3a_req(&req_pos);
+        assert_ne!(enc_pos[7] & MDBX_REQ_FLAG_HAS_DEADLINE, 0);
+        assert_eq!(decode_mdbx_r3a_req(&enc_pos).unwrap(), req_pos);
+
+        // Legacy compatibility: clearing HAS_DEADLINE on a non-zero deadline still decodes Some(250).
+        let mut legacy_pos = enc_pos.clone();
+        legacy_pos[7] &= !MDBX_REQ_FLAG_HAS_DEADLINE;
+        assert_eq!(
+            decode_mdbx_r3a_req(&legacy_pos).unwrap().deadline_ms_from_now,
+            Some(250)
+        );
+
+        // 2. `min_return_offsets32` explicit round-trip + truncation rejection!
+        let req_minret = make_req(Some(0), vec![68, 132]);
+        let enc_minret = encode_mdbx_r3a_req(&req_minret);
+        assert_eq!(enc_minret.len(), enc_zero.len() + 2 + 2 * 4);
+        let dec_minret = decode_mdbx_r3a_req(&enc_minret).unwrap();
+        assert_eq!(dec_minret, req_minret);
+        for cut in 0..enc_minret.len() {
+            assert!(
+                decode_mdbx_r3a_req(&enc_minret[..cut]).is_err(),
+                "truncated MSG 15 with min_return_offsets32 at byte {cut} must fail"
+            );
+        }
+
+        // 3. Invalid cycle flag: `MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32` without `HAS_INLINE_TEMPLATE` rejected!
+        let mut req_empty = make_req(None, vec![]);
+        req_empty.cycles[0].body = WireMdbxR3aCycleBody::Empty;
+        let mut bad_cf = encode_mdbx_r3a_req(&req_empty);
+        // Locate `cf` right after: header(8) + chainId(8) + parent(32) + env(93) + maxThreads(4)
+        // + deadline(4) + reqBundles(2) + sharedOv(4) + cycCount(4) + id(2+8) + 3*addr(60) = 229.
+        let cf_off = 8 + 8 + 32 + 93 + 4 + 4 + 2 + 4 + 4 + (2 + 8) + 60;
+        assert_eq!(bad_cf[cf_off], MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN);
+        bad_cf[cf_off] |= MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32;
+        assert!(matches!(
+            decode_mdbx_r3a_req(&bad_cf),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_cycle_flags",
                 ..
             })
         ));

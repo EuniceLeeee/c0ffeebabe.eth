@@ -15,35 +15,43 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "napi")]
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "napi")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::U512;
-use napi::bindgen_prelude::{AsyncTask, Buffer};
-use napi::{Env, Error, Result, Task};
-use napi_derive::napi;
 use revm::bytecode::Bytecode;
-use revm::context::result::{EVMError, ExecutionResult};
+use revm::context::result::{EVMError, ExecutionResult, HaltReason, ResultAndState};
 use revm::context::{BlockEnv, TxEnv};
 use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::context_interface::either::Either;
 use revm::context_interface::transaction::{
     AccessList, AccessListItem, Authorization, SignedAuthorization,
 };
+use revm::context_interface::{ContextSetters, ContextTr, JournalTr};
 use revm::database::{CacheDB, Database, DatabaseRef};
+use revm::handler::{EvmTr, EvmTrError, FrameResult, FrameTr, Handler};
+use revm::interpreter::interpreter_action::FrameInit;
 use revm::primitives::hardfork::SpecId;
 use revm::primitives::{Address, Bytes, TxKind, B256, KECCAK_EMPTY, U256};
-use revm::state::AccountInfo;
+use revm::state::{AccountInfo, EvmState};
 use revm::{Context, DatabaseCommit, ExecuteEvm, MainBuilder, MainContext};
 use serde::{Deserialize, Serialize};
 
+type Result<T> = std::result::Result<T, String>;
+
+#[cfg(feature = "napi")]
+use crate::state_db::{TipDeltaOverlay, VerifiedBlockDelta};
+#[cfg(any(feature = "napi", test))]
+use crate::state_db::{MdbxOpenMode, StateDbConfig};
 use crate::state_db::{
-    BlockPrestateUnwind, L0Overlay, MdbxBatchTx, MdbxOpenMode, PreAccountPatch, StateDb,
-    StateDbConfig, StateDbError, StateDbView, TipDeltaOverlay, VerifiedBlockDelta,
-    VerifiedReadMode,
+    BlockPrestateUnwind, L0Overlay, MdbxBatchTx, PreAccountPatch, StateDb, StateDbError,
+    StateDbView, VerifiedReadMode,
 };
 use crate::wire_codec::{
     self, WireBundleId, WireCallOutcome, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput,
@@ -122,28 +130,39 @@ pub(crate) fn yield_if_hot_in_flight() {
     }
 }
 
-/// Park a background bulk worker briefly on `HOT_IDLE_CV` while a real-time hot frame is running.
+/// Park a background bulk worker on `HOT_IDLE_CV` for the full duration of any active hot frame.
 /// Zero lock overhead when `HOT_IN_FLIGHT == 0`; wakes immediately when the last `HotInFlightGuard`
-/// drops, and bounds each wait slice by `BULK_PAUSE_SLICE` (and `deadline`) so single-threaded
-/// callers can never self-deadlock.
+/// drops, and re-checks `HOT_IN_FLIGHT` in a `while` loop with a bounded `BULK_PAUSE_SLICE` safety
+/// poll (and `deadline`) so bulk workers truly yield across multi-millisecond hot frames without
+/// ever risking a missed wakeup or deadlock.
 pub(crate) fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
     if !is_hot_in_flight() {
         return;
     }
-    let wait_dur = match deadline {
-        Some(d) => match d.checked_duration_since(Instant::now()) {
-            Some(rem) if !rem.is_zero() => rem.min(BULK_PAUSE_SLICE),
-            _ => return,
-        },
-        None => BULK_PAUSE_SLICE,
-    };
-    let (lock, cv) = hot_idle_cv();
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    BULK_WAITERS.fetch_add(1, Ordering::SeqCst);
-    if HOT_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
-        let _ = cv.wait_timeout(guard, wait_dur);
+    struct BulkWaiterGuard;
+    impl Drop for BulkWaiterGuard {
+        #[inline]
+        fn drop(&mut self) {
+            BULK_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
-    BULK_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    let (lock, cv) = hot_idle_cv();
+    BULK_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _waiter_guard = BulkWaiterGuard;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while HOT_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        let wait_dur = match deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => rem.min(BULK_PAUSE_SLICE),
+                _ => break,
+            },
+            None => BULK_PAUSE_SLICE,
+        };
+        let (next_guard, _) = cv
+            .wait_timeout(guard, wait_dur)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+    }
 }
 
 pub(crate) fn shared_hot_pool() -> &'static rayon::ThreadPool {
@@ -590,8 +609,8 @@ fn default_call_gas_limit() -> u64 {
     DEFAULT_CALL_GAS_LIMIT
 }
 
-fn err_msg(msg: impl Into<String>) -> Error {
-    Error::from_reason(msg.into())
+fn err_msg(msg: impl Into<String>) -> String {
+    msg.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,6 +1062,8 @@ pub struct R3aCycleSizingInput {
     pub patch_offsets16: Vec<usize>,
     #[serde(default)]
     pub patch_offsets32: Vec<usize>,
+    #[serde(default, alias = "minReturnOffsets32")]
+    pub min_return_offsets: Vec<usize>,
     #[serde(default)]
     pub amounts_hex: Vec<String>,
     #[serde(default)]
@@ -1859,6 +1880,53 @@ fn read_profit_token_balance_generic<DB: DatabaseRef<Error = StateDbError>>(
     }
 }
 
+fn patch_u128_u256_and_min_return(
+    template: &[u8],
+    offsets16: &[usize],
+    offsets32: &[usize],
+    min_return_offsets32: &[usize],
+    amount: U256,
+) -> Result<Bytes> {
+    if min_return_offsets32.is_empty() {
+        return patch_u128_and_u256_amounts(template, offsets16, offsets32, amount);
+    }
+    if !offsets16.is_empty() && amount > U256::from(u128::MAX) {
+        return Err(err_msg(format!(
+            "r3a patch_offsets16 amount overflow: {amount:#x} exceeds u128::MAX"
+        )));
+    }
+    let min_ret = amount.checked_add(U256::from(1u64)).ok_or_else(|| {
+        err_msg(format!(
+            "r3a min_return_offsets32 overflow: {amount:#x} + 1 exceeds U256::MAX"
+        ))
+    })?;
+    let mut buf = template.to_vec();
+    let be32 = amount.to_be_bytes::<32>();
+    let min_be32 = min_ret.to_be_bytes::<32>();
+    for &off in offsets16 {
+        if off + 16 > buf.len() {
+            return Err(err_msg(format!("patch_offsets16 OOB: {off}+16 > {}", buf.len())));
+        }
+        buf[off..off + 16].copy_from_slice(&be32[16..32]);
+    }
+    for &off in offsets32 {
+        if off + 32 > buf.len() {
+            return Err(err_msg(format!("patch_offsets32 OOB: {off}+32 > {}", buf.len())));
+        }
+        buf[off..off + 32].copy_from_slice(&be32);
+    }
+    for &off in min_return_offsets32 {
+        if off + 32 > buf.len() {
+            return Err(err_msg(format!(
+                "min_return_offsets32 OOB: {off}+32 > {}",
+                buf.len()
+            )));
+        }
+        buf[off..off + 32].copy_from_slice(&min_be32);
+    }
+    Ok(Bytes::from(buf))
+}
+
 fn patch_u128_and_u256_amounts(
     template: &[u8],
     offsets16: &[usize],
@@ -1895,6 +1963,83 @@ const R3A_TWO_STAGE_DEFAULT_FINE_TOP_K: usize = 3;
 const R3A_TWO_STAGE_DEFAULT_FINE_COUNT: usize = 4;
 const R3A_TWO_STAGE_MAX_FINE_COUNT: usize = 8;
 const R3A_PARABOLIC_SCALE: u128 = 1_000_000_000_000;
+const MIN_WHALE_TOP_COARSE_WETH: u128 = 32_000_000_000_000_000_000;
+
+/// Replicates TS `eth-simulate-v1.ts::buildWhaleExtrapolationGrid` (P0-B1):
+/// when a full-range coarse grid saturates near its top point (`best_amount >= 0.9 * top_coarse`)
+/// and `max_amount_in > 1.25 * top_coarse`, returns `(top_coarse, eff_cap, whale_grid)` spanning
+/// `[top, 4x, 16x, min(cap, 32x)]` (up to `2048 WETH` for a `64 WETH` top coarse grid).
+fn build_whale_extrapolation_grid(
+    is_weth_profit: bool,
+    coarse_amounts: &[U256],
+    max_amount_in: Option<U256>,
+    has_p16: bool,
+    best_amount: U256,
+) -> Option<(U256, U256, Vec<U256>)> {
+    if coarse_amounts.len() < 2 {
+        return None;
+    }
+    let seed_coarse = *coarse_amounts.first()?;
+    let top_coarse = *coarse_amounts.last()?;
+    if seed_coarse.is_zero() || top_coarse <= seed_coarse {
+        return None;
+    }
+    // Full-range whale grid guard: topCoarse >= 32 WETH (WETH borrow) or >= 500x seedCoarse
+    // (covers non-WETH borrow grids scaled from DEFAULT_COARSE_GRID_WETH even with WETH profit tail).
+    let is_whale_grid = if is_weth_profit {
+        top_coarse >= U256::from(MIN_WHALE_TOP_COARSE_WETH)
+            || top_coarse >= seed_coarse.saturating_mul(U256::from(500u64))
+    } else {
+        top_coarse >= seed_coarse.saturating_mul(U256::from(500u64))
+    };
+    if !is_whale_grid {
+        return None;
+    }
+    let max_param = if has_p16 {
+        U256::from(u128::MAX)
+    } else {
+        U256::MAX
+    };
+    let cap = max_amount_in.filter(|m| !m.is_zero())?.min(max_param);
+    // Trigger only when credit/flash cap exceeds 1.25x topCoarse and Stage 1 winner is >= 0.9x topCoarse.
+    let min_cap = mul_floor_div_u256(top_coarse, U256::from(5u64), U256::from(4u64))?;
+    if cap <= min_cap {
+        return None;
+    }
+    let sat_floor = mul_floor_div_u256(top_coarse, U256::from(9u64), U256::from(10u64))?;
+    if best_amount < sat_floor {
+        return None;
+    }
+
+    let ceiling = top_coarse.saturating_mul(U256::from(32u64)).min(max_param);
+    let eff_cap = cap.min(ceiling);
+    if eff_cap <= top_coarse {
+        return None;
+    }
+
+    let mut whale_grid: Vec<U256> = Vec::with_capacity(4);
+    for cand in [
+        top_coarse,
+        top_coarse.saturating_mul(U256::from(4u64)),
+        top_coarse.saturating_mul(U256::from(16u64)),
+    ] {
+        if !cand.is_zero()
+            && cand < eff_cap
+            && cand <= max_param
+            && !whale_grid.contains(&cand)
+        {
+            whale_grid.push(cand);
+        }
+    }
+    if !whale_grid.contains(&eff_cap) {
+        whale_grid.push(eff_cap);
+    }
+    whale_grid.sort();
+    if whale_grid.len() < 2 {
+        return None;
+    }
+    Some((top_coarse, eff_cap, whale_grid))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum R3aTrialClass {
@@ -2572,7 +2717,10 @@ where
 }
 
 /// Chunked background bulk runner executing on `shared_bulk_pool()` (max 2 threads) that checks
-/// `HOT_IN_FLIGHT` at chunk boundaries and parks cleanly on `HOT_IDLE_CV` while a hot frame runs.
+/// `HOT_IN_FLIGHT` at chunk and probe boundaries, parks cleanly on `HOT_IDLE_CV` while any hot
+/// frame runs, and drops/releases its per-chunk `init()` state (short-lived MDBX RO txn) BEFORE
+/// every yield wait and at the end of every small chunk so MDBX readers are NEVER held across
+/// sleeps or whole bulk batches (ARCH-07).
 fn run_bulk_parallel_with_init<S, T, Init, F>(
     pool: &rayon::ThreadPool,
     len: usize,
@@ -2596,7 +2744,6 @@ where
         rayon::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|_| {
-                    let state = init();
                     loop {
                         pause_bulk_if_hot_in_flight(deadline);
                         let start = next_idx.fetch_add(BULK_YIELD_CHUNK_SIZE, Ordering::Relaxed);
@@ -2604,13 +2751,19 @@ where
                             break;
                         }
                         let end = (start + BULK_YIELD_CHUNK_SIZE).min(len);
-                        for idx in start..end {
-                            if idx > start && is_hot_in_flight() {
+                        let mut state_opt: Option<S> = None;
+                        for (offset, slot) in slots[start..end].iter().enumerate() {
+                            let idx = start + offset;
+                            if is_hot_in_flight() {
+                                // Release MDBX RO txn BEFORE parking on HOT_IDLE_CV!
+                                state_opt = None;
                                 pause_bulk_if_hot_in_flight(deadline);
                             }
-                            let val = f(&state, idx);
-                            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+                            let state = state_opt.get_or_insert_with(&init);
+                            let val = f(state, idx);
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
                         }
+                        // `state_opt` drops at the end of every small chunk (<= 4 probes).
                     }
                 });
             }
@@ -2826,6 +2979,46 @@ fn precompute_shared_pre_balances(
     out
 }
 
+/// Mainnet handler for read-only witness-tracked R2 probes (ARCH-07):
+/// executes 100% standard Mainnet EVM validation, caller deduction, bytecode execution, and
+/// caller reimbursement, while skipping ONLY post-execution `reward_beneficiary` (which runs
+/// strictly after all bytecode has completed). This prevents REVM from unconditionally calling
+/// `TrackingDb::basic_ref(fee_recipient)` on every probe and busting the witness cache whenever
+/// a Builder pre-tx tips coinbase, while still recording `fee_recipient` in `touched_accounts`
+/// (and failing closed on overrides) whenever contract bytecode actually reads `COINBASE`/`BALANCE`.
+struct WitnessSafeMainnetHandler<EVM, ERROR, FRAME> {
+    _phantom: std::marker::PhantomData<(EVM, ERROR, FRAME)>,
+}
+
+impl<EVM, ERROR, FRAME> Default for WitnessSafeMainnetHandler<EVM, ERROR, FRAME> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<EVM, ERROR, FRAME> Handler for WitnessSafeMainnetHandler<EVM, ERROR, FRAME>
+where
+    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
+    ERROR: EvmTrError<EVM>,
+    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
+{
+    type Evm = EVM;
+    type Error = ERROR;
+    type HaltReason = HaltReason;
+
+    #[inline]
+    fn reward_beneficiary(
+        &self,
+        _evm: &mut Self::Evm,
+        _exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
+    ) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_dirty_edge_tx<DB: DatabaseRef<Error = StateDbError>>(
     db: &mut CacheDB<DB>,
@@ -2835,7 +3028,7 @@ fn execute_dirty_edge_tx<DB: DatabaseRef<Error = StateDbError>>(
     chain_id: u64,
     block_env: &BlockEnv,
     profile: MainnetProfile,
-) -> std::result::Result<revm::context::result::ResultAndState, EVMError<StateDbError>> {
+) -> std::result::Result<ResultAndState, EVMError<StateDbError>> {
     // Inject counterfactual recorder directly into CacheDB without cloning shared_l0 or re-hashing!
     if let Some((rec_addr, ch, rec_bc)) = recorder_code {
         db.insert_account_info(
@@ -2873,7 +3066,12 @@ fn execute_dirty_edge_tx<DB: DatabaseRef<Error = StateDbError>>(
         .with_block(block_env.clone())
         .with_db(db);
     let mut evm = ctx.build_mainnet();
-    evm.transact(tx)
+    evm.ctx.set_tx(tx);
+    let result_or_err: std::result::Result<ExecutionResult, EVMError<StateDbError>> =
+        WitnessSafeMainnetHandler::default().run(&mut evm);
+    let state = evm.finalize();
+    let result = result_or_err?;
+    Ok(ResultAndState::new(result, state))
 }
 
 #[inline]
@@ -2914,7 +3112,7 @@ fn classify_verify_err(err: StateDbError) -> (Option<bool>, Option<bool>, String
 
 type CodeBundleMap = HashMap<String, (B256, Bytecode)>;
 
-struct RevmCoreInner {
+pub(crate) struct RevmCoreInner {
     state_db: Arc<StateDb>,
     code_bundles: RwLock<Arc<CodeBundleMap>>,
     hot_threads: usize,
@@ -3675,6 +3873,11 @@ impl RevmCoreInner {
                 WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: cyc.patch_offsets16.iter().map(|&o| o as u32).collect(),
                     patch_offsets32: cyc.patch_offsets32.iter().map(|&o| o as u32).collect(),
+                    min_return_offsets32: cyc
+                        .min_return_offsets
+                        .iter()
+                        .map(|&o| o as u32)
+                        .collect(),
                     template_calldata,
                     amounts,
                 }
@@ -4265,14 +4468,22 @@ impl RevmCoreInner {
                 WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16,
                     patch_offsets32,
+                    min_return_offsets32,
                     template_calldata,
                     amounts,
                 } => {
                     let p16: Vec<usize> = patch_offsets16.iter().map(|&o| o as usize).collect();
                     let p32: Vec<usize> = patch_offsets32.iter().map(|&o| o as usize).collect();
+                    let min32: Vec<usize> =
+                        min_return_offsets32.iter().map(|&o| o as usize).collect();
                     for (t_idx, &amt) in amounts.iter().enumerate() {
-                        let cd =
-                            patch_u128_and_u256_amounts(template_calldata, &p16, &p32, amt)?;
+                        let cd = patch_u128_u256_and_min_return(
+                            template_calldata,
+                            &p16,
+                            &p32,
+                            &min32,
+                            amt,
+                        )?;
                         flat_trials.push(PreparedTrial {
                             cycle_idx: c_idx,
                             trial_idx: t_idx,
@@ -4525,6 +4736,7 @@ impl RevmCoreInner {
             Template {
                 p16: Vec<usize>,
                 p32: Vec<usize>,
+                min32: Vec<usize>,
                 template: Vec<u8>,
                 amounts: Vec<U256>,
                 default_val: U256,
@@ -4557,6 +4769,7 @@ impl RevmCoreInner {
                     Self::Template {
                         p16,
                         p32,
+                        min32,
                         template,
                         amounts,
                         default_val,
@@ -4564,7 +4777,7 @@ impl RevmCoreInner {
                         default_gp,
                     } => {
                         let amt = amounts[t_idx];
-                        let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                        let cd = patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
                         Ok((
                             WireR3aAmount::U256(amt),
                             cd,
@@ -4621,11 +4834,14 @@ impl RevmCoreInner {
                 WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16,
                     patch_offsets32,
+                    min_return_offsets32,
                     template_calldata,
                     amounts,
                 } => {
                     let p16: Vec<usize> = patch_offsets16.iter().map(|&o| o as usize).collect();
                     let p32: Vec<usize> = patch_offsets32.iter().map(|&o| o as usize).collect();
+                    let min32: Vec<usize> =
+                        min_return_offsets32.iter().map(|&o| o as usize).collect();
                     for &off in &p16 {
                         if off + 16 > template_calldata.len() {
                             return Err(err_msg(format!(
@@ -4642,6 +4858,14 @@ impl RevmCoreInner {
                             )));
                         }
                     }
+                    for &off in &min32 {
+                        if off + 32 > template_calldata.len() {
+                            return Err(err_msg(format!(
+                                "min_return_offsets32 OOB: {off}+32 > {}",
+                                template_calldata.len()
+                            )));
+                        }
+                    }
                     if !p16.is_empty() {
                         for &amt in amounts {
                             if amt > U256::from(u128::MAX) {
@@ -4654,6 +4878,7 @@ impl RevmCoreInner {
                     PreparedCycleBody::Template {
                         p16,
                         p32,
+                        min32,
                         template: template_calldata.clone(),
                         amounts: amounts.clone(),
                         default_val,
@@ -5281,6 +5506,7 @@ impl RevmCoreInner {
                 let PreparedCycleBody::Template {
                     ref p16,
                     ref p32,
+                    ref min32,
                     ref template,
                     default_val,
                     default_gl,
@@ -5305,7 +5531,7 @@ impl RevmCoreInner {
                 results[c_idx].x_vertex = x_vertex;
                 results[c_idx].fine_probes = probes.clone();
                 for (f_idx, amt) in probes.into_iter().enumerate() {
-                    let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                    let cd = patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
                     flat_fine.push((
                         c_idx,
                         f_idx,
@@ -5463,6 +5689,486 @@ impl RevmCoreInner {
             }
         }
 
+        // -------------------------------------------------------------------
+        // Step B-4 (P0-B1): `> 64 WETH` 2-Stage Whale Extrapolation
+        // `[top, 4x, 16x, min(cap, 32x)]` (up to 2048 WETH / `max_amount_in`)
+        // + Parabolic Refinement whenever the top coarse point saturates.
+        // -------------------------------------------------------------------
+        if !deadline.is_some_and(|d| Instant::now() >= d) {
+            let mut whale_targets: Vec<(usize, U256, U256, Vec<U256>)> = Vec::new();
+            let mut flat_whale_coarse: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
+                Vec::new();
+            for (c_idx, st) in results.iter().enumerate() {
+                if !st.ok || st.pruned_stage.is_some() {
+                    continue;
+                }
+                let Some(ref best) = st.best else {
+                    continue;
+                };
+                if best.best_gross_negative || best.best_gross_abs.is_zero() {
+                    continue;
+                }
+                let PreparedCycleBody::Template {
+                    ref p16,
+                    ref p32,
+                    ref min32,
+                    ref template,
+                    ref amounts,
+                    default_val,
+                    default_gl,
+                    default_gp,
+                } = prepared_cycles[c_idx].body
+                else {
+                    continue;
+                };
+                let cyc = &req.cycles[c_idx];
+                let Some((top_coarse, eff_cap, whale_grid)) = build_whale_extrapolation_grid(
+                    cyc.profit_token == weth_address,
+                    amounts,
+                    cyc.max_amount_in,
+                    !p16.is_empty(),
+                    best.best_amount,
+                ) else {
+                    continue;
+                };
+                let evaluated_so_far: HashSet<U256> = st
+                    .trials
+                    .iter()
+                    .filter(|t| !t.not_run)
+                    .filter_map(|t| match t.amount {
+                        WireR3aAmount::U256(a) => Some(a),
+                        WireR3aAmount::Text(_) => None,
+                    })
+                    .collect();
+                let mut added_any = false;
+                for (w_idx, &amt) in whale_grid.iter().enumerate() {
+                    if evaluated_so_far.contains(&amt) {
+                        continue;
+                    }
+                    let cd = patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
+                    flat_whale_coarse.push((
+                        c_idx,
+                        w_idx,
+                        WireR3aAmount::U256(amt),
+                        cd,
+                        default_val,
+                        default_gl,
+                        default_gp,
+                    ));
+                    added_any = true;
+                }
+                if added_any {
+                    whale_targets.push((c_idx, top_coarse, eff_cap, whale_grid));
+                }
+            }
+
+            if !flat_whale_coarse.is_empty() {
+                let whale_coarse_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
+                    run_bounded_parallel_with_init(
+                        shared_hot_pool(),
+                        flat_whale_coarse.len(),
+                        threads_used,
+                        || state_db.open_batch_tx(&mode),
+                        |batch_tx_res, idx| {
+                            let (c_idx, w_idx, ref amt, ref cd, val, gl, gp) =
+                                flat_whale_coarse[idx];
+                            let batch_tx = match batch_tx_res {
+                                Ok(opt) => opt.as_ref(),
+                                Err(err) => {
+                                    if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                        concurrent_mutation.store(true, Ordering::Relaxed);
+                                    }
+                                    return (
+                                        c_idx,
+                                        w_idx,
+                                        WireMdbxR3aTrialOutcome {
+                                            amount: amt.clone(),
+                                            ok: false,
+                                            timed_out: false,
+                                            not_run: true,
+                                            evm_error: Some(format_state_db_err(err)),
+                                            exec: None,
+                                        },
+                                    );
+                                }
+                            };
+                            let cyc = &req.cycles[c_idx];
+                            let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                            let pre_bal = results[c_idx]
+                                .best
+                                .as_ref()
+                                .map(|b| b.best_pre_balance)
+                                .or_else(|| {
+                                    if cycle_l0s[c_idx].is_none() {
+                                        precomputed_pre_balances
+                                            .get(&(
+                                                cyc.profit_token,
+                                                cyc.executor,
+                                                cyc.owner,
+                                                cyc.pre_balance_slot,
+                                            ))
+                                            .copied()
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let view = state_db.view_with_verified_mode_and_tx(
+                                parent_hash,
+                                mode.clone(),
+                                base_l0,
+                                batch_tx,
+                            );
+                            let out = if let Some(ref snap) = results[c_idx].read_snapshot {
+                                Self::run_single_r3a_trial_on_db(
+                                    SnapshotBackedView {
+                                        snapshot: snap.as_ref(),
+                                        fallback: view,
+                                    },
+                                    pre_bal,
+                                    chain_id,
+                                    &block_env,
+                                    profile,
+                                    deadline,
+                                    &concurrent_mutation,
+                                    amt,
+                                    cyc.profit_token,
+                                    cyc.executor,
+                                    cyc.owner,
+                                    cyc.pre_balance_slot,
+                                    cd,
+                                    val,
+                                    gl,
+                                    gp,
+                                )
+                            } else {
+                                Self::run_single_r3a_trial_on_db(
+                                    view,
+                                    pre_bal,
+                                    chain_id,
+                                    &block_env,
+                                    profile,
+                                    deadline,
+                                    &concurrent_mutation,
+                                    amt,
+                                    cyc.profit_token,
+                                    cyc.executor,
+                                    cyc.owner,
+                                    cyc.pre_balance_slot,
+                                    cd,
+                                    val,
+                                    gl,
+                                    gp,
+                                )
+                            };
+                            (c_idx, w_idx, out)
+                        },
+                    );
+
+                if concurrent_mutation.load(Ordering::Relaxed) {
+                    return Ok(make_concurrent_abort());
+                }
+
+                let mut per_cyc_whale: HashMap<usize, Vec<(usize, WireMdbxR3aTrialOutcome)>> =
+                    HashMap::new();
+                for (c_idx, w_idx, out) in whale_coarse_outcomes {
+                    per_cyc_whale.entry(c_idx).or_default().push((w_idx, out));
+                }
+                for (c_idx, mut list) in per_cyc_whale {
+                    list.sort_by_key(|(w_idx, _)| *w_idx);
+                    let st = &mut results[c_idx];
+                    for (_, out) in list {
+                        match classify_r3a_trial(&out) {
+                            R3aTrialClass::InfraOrHaltError => {
+                                st.ok = false;
+                            }
+                            R3aTrialClass::Positive(g) => {
+                                if let Some(ref mut best) = st.best {
+                                    if g > best.best_gross_abs {
+                                        let ex = out.exec.as_ref().expect("positive has exec");
+                                        let best_amt = match &out.amount {
+                                            WireR3aAmount::U256(a) => *a,
+                                            WireR3aAmount::Text(_) => U256::ZERO,
+                                        };
+                                        *best = WireMdbxR3aBestSummary {
+                                            best_amount: best_amt,
+                                            best_gross_negative: false,
+                                            best_gross_abs: g,
+                                            best_gas_used: ex.gas_used,
+                                            best_pre_balance: ex.pre_balance,
+                                            best_post_balance: ex.post_balance,
+                                        };
+                                    }
+                                }
+                            }
+                            R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {}
+                        }
+                        st.trials.push(out);
+                    }
+                }
+
+                // Whale parabolic refinement around the whale winner inside `[top_coarse, eff_cap]`.
+                if fine_count > 0 && !deadline.is_some_and(|d| Instant::now() >= d) {
+                    let mut flat_whale_fine: Vec<(
+                        usize,
+                        usize,
+                        WireR3aAmount,
+                        Bytes,
+                        U256,
+                        u64,
+                        u128,
+                    )> = Vec::new();
+                    for &(c_idx, top_coarse, eff_cap, ref whale_grid) in &whale_targets {
+                        let st = &mut results[c_idx];
+                        if !st.ok {
+                            continue;
+                        }
+                        let Some(ref best) = st.best else {
+                            continue;
+                        };
+                        let cur_best = best.best_amount;
+                        if cur_best <= top_coarse {
+                            continue;
+                        }
+                        let rem_fine_cap =
+                            wire_codec::MAX_R3A_FINE_PROBES.saturating_sub(st.fine_probes.len());
+                        let whale_fine_count = fine_count.min(rem_fine_cap);
+                        if whale_fine_count == 0 {
+                            continue;
+                        }
+                        let PreparedCycleBody::Template {
+                            ref p16,
+                            ref p32,
+                            ref min32,
+                            ref template,
+                            default_val,
+                            default_gl,
+                            default_gp,
+                            ..
+                        } = prepared_cycles[c_idx].body
+                        else {
+                            continue;
+                        };
+
+                        let mut evaluated: HashSet<U256> = HashSet::with_capacity(st.trials.len());
+                        let mut by_amt: BTreeMap<U256, U256> = BTreeMap::new();
+                        for t in &st.trials {
+                            if t.not_run {
+                                continue;
+                            }
+                            if let WireR3aAmount::U256(a) = t.amount {
+                                evaluated.insert(a);
+                                if !a.is_zero() {
+                                    if let R3aTrialClass::Positive(p) = classify_r3a_trial(t) {
+                                        by_amt
+                                            .entry(a)
+                                            .and_modify(|prev| {
+                                                if p > *prev {
+                                                    *prev = p;
+                                                }
+                                            })
+                                            .or_insert(p);
+                                    }
+                                }
+                            }
+                        }
+                        let mut grid_pts: Vec<U256> = whale_grid.clone();
+                        if !grid_pts.contains(&cur_best) {
+                            grid_pts.push(cur_best);
+                            grid_pts.sort();
+                        }
+                        let cur_lo = grid_pts
+                            .iter()
+                            .copied()
+                            .filter(|&a| a < cur_best)
+                            .max()
+                            .unwrap_or(top_coarse);
+                        let cur_hi = grid_pts
+                            .iter()
+                            .copied()
+                            .filter(|&a| a > cur_best)
+                            .min()
+                            .unwrap_or(eff_cap);
+                        let positives: Vec<(U256, U256)> = by_amt.into_iter().collect();
+                        let (whale_x_vertex, whale_probes) = select_parabolic_guided_probes_u256(
+                            &positives,
+                            &evaluated,
+                            cur_lo,
+                            cur_hi,
+                            cur_best,
+                            whale_fine_count,
+                            None,
+                        );
+                        if whale_x_vertex.is_some() {
+                            st.x_vertex = whale_x_vertex;
+                        }
+                        st.fine_probes.extend_from_slice(&whale_probes);
+                        for (f_idx, amt) in whale_probes.into_iter().enumerate() {
+                            let cd =
+                                patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
+                            flat_whale_fine.push((
+                                c_idx,
+                                f_idx,
+                                WireR3aAmount::U256(amt),
+                                cd,
+                                default_val,
+                                default_gl,
+                                default_gp,
+                            ));
+                        }
+                    }
+
+                    if !flat_whale_fine.is_empty() {
+                        let whale_fine_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
+                            run_bounded_parallel_with_init(
+                                shared_hot_pool(),
+                                flat_whale_fine.len(),
+                                threads_used,
+                                || state_db.open_batch_tx(&mode),
+                                |batch_tx_res, idx| {
+                                    let (c_idx, f_idx, ref amt, ref cd, val, gl, gp) =
+                                        flat_whale_fine[idx];
+                                    let batch_tx = match batch_tx_res {
+                                        Ok(opt) => opt.as_ref(),
+                                        Err(err) => {
+                                            if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                                concurrent_mutation.store(true, Ordering::Relaxed);
+                                            }
+                                            return (
+                                                c_idx,
+                                                f_idx,
+                                                WireMdbxR3aTrialOutcome {
+                                                    amount: amt.clone(),
+                                                    ok: false,
+                                                    timed_out: false,
+                                                    not_run: true,
+                                                    evm_error: Some(format_state_db_err(err)),
+                                                    exec: None,
+                                                },
+                                            );
+                                        }
+                                    };
+                                    let cyc = &req.cycles[c_idx];
+                                    let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                                    let pre_bal = results[c_idx]
+                                        .best
+                                        .as_ref()
+                                        .map(|b| b.best_pre_balance)
+                                        .or_else(|| {
+                                            if cycle_l0s[c_idx].is_none() {
+                                                precomputed_pre_balances
+                                                    .get(&(
+                                                        cyc.profit_token,
+                                                        cyc.executor,
+                                                        cyc.owner,
+                                                        cyc.pre_balance_slot,
+                                                    ))
+                                                    .copied()
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    let view = state_db.view_with_verified_mode_and_tx(
+                                        parent_hash,
+                                        mode.clone(),
+                                        base_l0,
+                                        batch_tx,
+                                    );
+                                    let out = if let Some(ref snap) = results[c_idx].read_snapshot {
+                                        Self::run_single_r3a_trial_on_db(
+                                            SnapshotBackedView {
+                                                snapshot: snap.as_ref(),
+                                                fallback: view,
+                                            },
+                                            pre_bal,
+                                            chain_id,
+                                            &block_env,
+                                            profile,
+                                            deadline,
+                                            &concurrent_mutation,
+                                            amt,
+                                            cyc.profit_token,
+                                            cyc.executor,
+                                            cyc.owner,
+                                            cyc.pre_balance_slot,
+                                            cd,
+                                            val,
+                                            gl,
+                                            gp,
+                                        )
+                                    } else {
+                                        Self::run_single_r3a_trial_on_db(
+                                            view,
+                                            pre_bal,
+                                            chain_id,
+                                            &block_env,
+                                            profile,
+                                            deadline,
+                                            &concurrent_mutation,
+                                            amt,
+                                            cyc.profit_token,
+                                            cyc.executor,
+                                            cyc.owner,
+                                            cyc.pre_balance_slot,
+                                            cd,
+                                            val,
+                                            gl,
+                                            gp,
+                                        )
+                                    };
+                                    (c_idx, f_idx, out)
+                                },
+                            );
+
+                        if concurrent_mutation.load(Ordering::Relaxed) {
+                            return Ok(make_concurrent_abort());
+                        }
+
+                        let mut per_cyc_wf: HashMap<
+                            usize,
+                            Vec<(usize, WireMdbxR3aTrialOutcome)>,
+                        > = HashMap::new();
+                        for (c_idx, f_idx, out) in whale_fine_outcomes {
+                            per_cyc_wf.entry(c_idx).or_default().push((f_idx, out));
+                        }
+                        for (c_idx, mut list) in per_cyc_wf {
+                            list.sort_by_key(|(f_idx, _)| *f_idx);
+                            let st = &mut results[c_idx];
+                            for (_, out) in list {
+                                match classify_r3a_trial(&out) {
+                                    R3aTrialClass::InfraOrHaltError => {
+                                        st.ok = false;
+                                    }
+                                    R3aTrialClass::Positive(g) => {
+                                        if let Some(ref mut best) = st.best {
+                                            if g > best.best_gross_abs {
+                                                let ex =
+                                                    out.exec.as_ref().expect("positive has exec");
+                                                let best_amt = match &out.amount {
+                                                    WireR3aAmount::U256(a) => *a,
+                                                    WireR3aAmount::Text(_) => U256::ZERO,
+                                                };
+                                                *best = WireMdbxR3aBestSummary {
+                                                    best_amount: best_amt,
+                                                    best_gross_negative: false,
+                                                    best_gross_abs: g,
+                                                    best_gas_used: ex.gas_used,
+                                                    best_pre_balance: ex.pre_balance,
+                                                    best_post_balance: ex.post_balance,
+                                                };
+                                            }
+                                        }
+                                    }
+                                    R3aTrialClass::AuthenticRevert
+                                    | R3aTrialClass::NonPositive => {}
+                                }
+                                st.trials.push(out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let l2_reads = self
             .state_db
             .metrics
@@ -5557,6 +6263,7 @@ impl RevmCoreInner {
             Template {
                 p16: Vec<usize>,
                 p32: Vec<usize>,
+                min32: Vec<usize>,
                 template: Vec<u8>,
                 amounts: Vec<U256>,
                 default_val: U256,
@@ -5589,6 +6296,7 @@ impl RevmCoreInner {
                     Self::Template {
                         p16,
                         p32,
+                        min32,
                         template,
                         amounts,
                         default_val,
@@ -5596,7 +6304,7 @@ impl RevmCoreInner {
                         default_gp,
                     } => {
                         let amt = amounts[t_idx];
-                        let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                        let cd = patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
                         Ok((
                             WireR3aAmount::U256(amt),
                             cd,
@@ -5653,11 +6361,14 @@ impl RevmCoreInner {
                 WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16,
                     patch_offsets32,
+                    min_return_offsets32,
                     template_calldata,
                     amounts,
                 } => {
                     let p16: Vec<usize> = patch_offsets16.iter().map(|&o| o as usize).collect();
                     let p32: Vec<usize> = patch_offsets32.iter().map(|&o| o as usize).collect();
+                    let min32: Vec<usize> =
+                        min_return_offsets32.iter().map(|&o| o as usize).collect();
                     // Validate patch offsets & coarse amounts upfront for deterministic error Parity.
                     for &off in &p16 {
                         if off + 16 > template_calldata.len() {
@@ -5675,6 +6386,14 @@ impl RevmCoreInner {
                             )));
                         }
                     }
+                    for &off in &min32 {
+                        if off + 32 > template_calldata.len() {
+                            return Err(err_msg(format!(
+                                "min_return_offsets32 OOB: {off}+32 > {}",
+                                template_calldata.len()
+                            )));
+                        }
+                    }
                     if !p16.is_empty() {
                         for &amt in amounts {
                             if amt > U256::from(u128::MAX) {
@@ -5687,6 +6406,7 @@ impl RevmCoreInner {
                     PreparedCycleBody::Template {
                         p16,
                         p32,
+                        min32,
                         template: template_calldata.clone(),
                         amounts: amounts.clone(),
                         default_val,
@@ -6606,6 +7326,7 @@ impl RevmCoreInner {
                 let PreparedCycleBody::Template {
                     ref p16,
                     ref p32,
+                    ref min32,
                     ref template,
                     default_val,
                     default_gl,
@@ -6635,7 +7356,7 @@ impl RevmCoreInner {
                 st.fine_probes = probes.clone();
 
                 for (f_idx, amt) in probes.into_iter().enumerate() {
-                    let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                    let cd = patch_u128_u256_and_min_return(template, p16, p32, min32, amt)?;
                     flat_fine.push((
                         c_idx,
                         f_idx,
@@ -7300,320 +8021,443 @@ impl RevmCoreInner {
 // N-API AsyncTasks & Exported `MdbxRevmEngine`
 // ---------------------------------------------------------------------------
 
-pub struct SimulateR1Task {
-    core: Arc<RevmCoreInner>,
-    payload_json: String,
-}
+#[cfg(feature = "napi")]
+mod napi_bindings {
+    use super::*;
+    use napi::bindgen_prelude::{AsyncTask, Buffer};
+    use napi::{Env, Error, Result, Task};
+    use napi_derive::napi;
 
-#[napi]
-impl Task for SimulateR1Task {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let req: R1SimulateRequest = serde_json::from_str(&self.payload_json)
-            .map_err(|e| err_msg(format!("invalid R1SimulateRequest: {e}")))?;
-        let resp = self.core.simulate_victim_r1(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R1 response: {e}")))
+    #[inline]
+    fn to_napi_err(msg: String) -> Error {
+        Error::from_reason(msg)
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-pub struct ExecuteR2ProbesTask {
-    core: Arc<RevmCoreInner>,
-    payload_json: String,
-}
-
-#[napi]
-impl Task for ExecuteR2ProbesTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let req: R2ProbesRequest = serde_json::from_str(&self.payload_json)
-            .map_err(|e| err_msg(format!("invalid R2ProbesRequest: {e}")))?;
-        let resp = self.core.execute_r2_probes(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R2 response: {e}")))
+    pub struct SimulateR1Task {
+        core: Arc<RevmCoreInner>,
+        payload_json: String,
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
+    #[napi]
+    impl Task for SimulateR1Task {
+        type Output = String;
+        type JsValue = String;
 
-pub struct ExecuteR3aSizingTask {
-    core: Arc<RevmCoreInner>,
-    payload_json: String,
-}
-
-#[napi]
-impl Task for ExecuteR3aSizingTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let req: R3aSizingRequest = serde_json::from_str(&self.payload_json)
-            .map_err(|e| err_msg(format!("invalid R3aSizingRequest: {e}")))?;
-        let resp = self.core.execute_r3a_sizing(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R3a response: {e}")))
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-pub struct PriceDirtyEdgesTask {
-    core: Arc<RevmCoreInner>,
-    payload_json: String,
-}
-
-#[napi]
-impl Task for PriceDirtyEdgesTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let req: DirtyEdgeBatchRequest = serde_json::from_str(&self.payload_json)
-            .map_err(|e| err_msg(format!("invalid DirtyEdgeBatchRequest: {e}")))?;
-        let resp = self.core.price_dirty_edges_parallel(&req)?;
-        serde_json::to_string(&resp)
-            .map_err(|e| err_msg(format!("serialize DirtyEdge response: {e}")))
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-pub struct ExecuteR2ProbesBinTask {
-    core: Arc<RevmCoreInner>,
-    payload: Vec<u8>,
-}
-
-#[napi]
-impl Task for ExecuteR2ProbesBinTask {
-    type Output = Vec<u8>;
-    type JsValue = Buffer;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_r2_probes_bin(&self.payload)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Buffer::from(output))
-    }
-}
-
-pub struct ExecuteR3aSizingBinTask {
-    core: Arc<RevmCoreInner>,
-    payload: Vec<u8>,
-}
-
-#[napi]
-impl Task for ExecuteR3aSizingBinTask {
-    type Output = Vec<u8>;
-    type JsValue = Buffer;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.execute_r3a_sizing_bin(&self.payload)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Buffer::from(output))
-    }
-}
-
-pub struct PriceDirtyEdgesBinTask {
-    core: Arc<RevmCoreInner>,
-    payload: Vec<u8>,
-}
-
-#[napi]
-impl Task for PriceDirtyEdgesBinTask {
-    type Output = Vec<u8>;
-    type JsValue = Buffer;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.core.price_dirty_edges_parallel_bin(&self.payload)
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(Buffer::from(output))
-    }
-}
-#[napi]
-pub struct MdbxRevmEngine {
-    core: Arc<RevmCoreInner>,
-}
-
-#[napi]
-impl MdbxRevmEngine {
-    /// Open `MdbxRevmEngine`. Pass `mdbx_path = None` (or `""`) for memory-only / seeded L1 mode.
-    #[napi(constructor)]
-    pub fn new(mdbx_path: Option<String>, options_json: Option<String>) -> Result<Self> {
-        let opts: MdbxEngineOptions = match options_json {
-            Some(ref j) if !j.trim().is_empty() => serde_json::from_str(j)
-                .map_err(|e| err_msg(format!("invalid MdbxEngineOptions: {e}")))?,
-            _ => MdbxEngineOptions::default(),
-        };
-        let mut cfg = StateDbConfig::default();
-        if let Some(v) = opts.l1_max_accounts {
-            cfg.l1_max_accounts = v.max(256);
+        fn compute(&mut self) -> Result<Self::Output> {
+            let req: R1SimulateRequest = serde_json::from_str(&self.payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R1SimulateRequest: {e}")))?;
+            let resp = self.core.simulate_victim_r1(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R1 response: {e}")))
         }
-        if let Some(v) = opts.l1_max_slots {
-            cfg.l1_max_slots = v.max(1024);
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(output)
         }
-        if let Some(v) = opts.l1_max_bytecode_bytes {
-            cfg.l1_max_bytecode_bytes = v.max(1024 * 1024);
+    }
+
+    pub struct ExecuteR2ProbesTask {
+        core: Arc<RevmCoreInner>,
+        payload_json: String,
+    }
+
+    #[napi]
+    impl Task for ExecuteR2ProbesTask {
+        type Output = String;
+        type JsValue = String;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            let req: R2ProbesRequest = serde_json::from_str(&self.payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R2ProbesRequest: {e}")))?;
+            let resp = self.core.execute_r2_probes(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R2 response: {e}")))
         }
-        let open_mode = match opts.open_mode.as_deref().unwrap_or("auto") {
-            "mmap" | "nolock" | "nolock-mmap" => MdbxOpenMode::ReadOnlyMmap,
-            "libmdbx" | "cooperative" => MdbxOpenMode::CooperativeLibMdbx,
-            _ => MdbxOpenMode::Auto,
-        };
-        let state_db = match mdbx_path {
-            Some(ref p) if !p.trim().is_empty() => {
-                Arc::new(StateDb::open_mdbx(Path::new(p.trim()), open_mode, cfg).map_err(|e| err_msg(e.to_string()))?)
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(output)
+        }
+    }
+
+    pub struct ExecuteR3aSizingTask {
+        core: Arc<RevmCoreInner>,
+        payload_json: String,
+    }
+
+    #[napi]
+    impl Task for ExecuteR3aSizingTask {
+        type Output = String;
+        type JsValue = String;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            let req: R3aSizingRequest = serde_json::from_str(&self.payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R3aSizingRequest: {e}")))?;
+            let resp = self.core.execute_r3a_sizing(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R3a response: {e}")))
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(output)
+        }
+    }
+
+    pub struct PriceDirtyEdgesTask {
+        core: Arc<RevmCoreInner>,
+        payload_json: String,
+    }
+
+    #[napi]
+    impl Task for PriceDirtyEdgesTask {
+        type Output = String;
+        type JsValue = String;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            let req: DirtyEdgeBatchRequest = serde_json::from_str(&self.payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid DirtyEdgeBatchRequest: {e}")))?;
+            let resp = self
+                .core
+                .price_dirty_edges_parallel(&req)
+                .map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize DirtyEdge response: {e}")))
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(output)
+        }
+    }
+
+    pub struct ExecuteR2ProbesBinTask {
+        core: Arc<RevmCoreInner>,
+        payload: Vec<u8>,
+    }
+
+    #[napi]
+    impl Task for ExecuteR2ProbesBinTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            self.core
+                .execute_r2_probes_bin(&self.payload)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(Buffer::from(output))
+        }
+    }
+
+    pub struct ExecuteR3aSizingBinTask {
+        core: Arc<RevmCoreInner>,
+        payload: Vec<u8>,
+    }
+
+    #[napi]
+    impl Task for ExecuteR3aSizingBinTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            self.core
+                .execute_r3a_sizing_bin(&self.payload)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(Buffer::from(output))
+        }
+    }
+
+    pub struct PriceDirtyEdgesBinTask {
+        core: Arc<RevmCoreInner>,
+        payload: Vec<u8>,
+    }
+
+    #[napi]
+    impl Task for PriceDirtyEdgesBinTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+
+        fn compute(&mut self) -> Result<Self::Output> {
+            self.core
+                .price_dirty_edges_parallel_bin(&self.payload)
+                .map_err(to_napi_err)
+        }
+
+        fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+            Ok(Buffer::from(output))
+        }
+    }
+
+    #[napi]
+    pub struct MdbxRevmEngine {
+        core: Arc<RevmCoreInner>,
+    }
+
+    #[napi]
+    impl MdbxRevmEngine {
+        /// Open `MdbxRevmEngine`. Pass `mdbx_path = None` (or `""`) for memory-only / seeded L1 mode.
+        #[napi(constructor)]
+        pub fn new(mdbx_path: Option<String>, options_json: Option<String>) -> Result<Self> {
+            let opts: MdbxEngineOptions = match options_json {
+                Some(ref j) if !j.trim().is_empty() => serde_json::from_str(j)
+                    .map_err(|e| Error::from_reason(format!("invalid MdbxEngineOptions: {e}")))?,
+                _ => MdbxEngineOptions::default(),
+            };
+            let mut cfg = StateDbConfig::default();
+            if let Some(v) = opts.l1_max_accounts {
+                cfg.l1_max_accounts = v.max(256);
             }
-            _ => Arc::new(StateDb::new_memory_only(cfg)),
-        };
-        let max_threads = opts.max_threads.unwrap_or(MAX_SAFE_THREADS);
-        let core = Arc::new(RevmCoreInner::new(state_db, max_threads)?);
-        Ok(Self { core })
-    }
-
-    #[napi]
-    pub fn tip_status(&self) -> Result<String> {
-        match self.core.state_db.tip_status().map_err(|e| err_msg(e.to_string()))? {
-            Some(st) => Ok(serde_json::json!({
-                "hasMdbx": true,
-                "layout": st.layout.as_str(),
-                "backendKind": st.backend_kind.as_str(),
-                "metaTxnid": st.meta_txnid,
-                "persistedBlock": st.persisted_block,
-                "finalizedBlock": st.finalized_block,
-                "stateMaskingActive": st.state_masking_active,
-                "unmaskedBlock": st.unmasked_block,
-                "tipBlockHash": st.tip_block_hash.map(|h| format!("{h:#x}")),
-            })
-            .to_string()),
-            None => Ok(serde_json::json!({ "hasMdbx": false }).to_string()),
+            if let Some(v) = opts.l1_max_slots {
+                cfg.l1_max_slots = v.max(1024);
+            }
+            if let Some(v) = opts.l1_max_bytecode_bytes {
+                cfg.l1_max_bytecode_bytes = v.max(1024 * 1024);
+            }
+            let open_mode = match opts.open_mode.as_deref().unwrap_or("auto") {
+                "mmap" | "nolock" | "nolock-mmap" => MdbxOpenMode::ReadOnlyMmap,
+                "libmdbx" | "cooperative" => MdbxOpenMode::CooperativeLibMdbx,
+                _ => MdbxOpenMode::Auto,
+            };
+            let state_db = match mdbx_path {
+                Some(ref p) if !p.trim().is_empty() => Arc::new(
+                    StateDb::open_mdbx(Path::new(p.trim()), open_mode, cfg)
+                        .map_err(|e| Error::from_reason(e.to_string()))?,
+                ),
+                _ => Arc::new(StateDb::new_memory_only(cfg)),
+            };
+            let max_threads = opts.max_threads.unwrap_or(MAX_SAFE_THREADS);
+            let core = Arc::new(RevmCoreInner::new(state_db, max_threads).map_err(to_napi_err)?);
+            Ok(Self { core })
         }
-    }
 
-    #[napi]
-    pub fn check_block_hash(&self, block_hash_hex: String) -> Result<Option<f64>> {
-        let bh = parse_b256(&block_hash_hex)?;
-        let Some(mdbx) = self.core.state_db.mdbx_reader() else {
-            return Ok(None);
-        };
-        let bn = mdbx
-            .block_number_by_hash(bh)
-            .map_err(|e| err_msg(e.to_string()))?;
-        Ok(bn.map(|n| n as f64))
-    }
-
-    #[napi]
-    pub fn verify_tip(&self, parent_hash_hex: String) -> Result<String> {
-        let ph = parse_b256(&parent_hash_hex)?;
-        match self.core.state_db.verify_tip_for_parent(ph) {
-            Ok(mode) => Ok(serde_json::json!({
-                "ok": true,
-                "mode": mode_label(&mode),
-            })
-            .to_string()),
-            Err(e) => {
-                let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
-                Ok(serde_json::json!({
-                    "ok": false,
-                    "staleTip": stale_tip.unwrap_or(false),
-                    "stateMaskingActive": state_masking_active.unwrap_or(false),
-                    "reason": reason,
+        #[napi]
+        pub fn tip_status(&self) -> Result<String> {
+            match self
+                .core
+                .state_db
+                .tip_status()
+                .map_err(|e| Error::from_reason(e.to_string()))?
+            {
+                Some(st) => Ok(serde_json::json!({
+                    "hasMdbx": true,
+                    "layout": st.layout.as_str(),
+                    "backendKind": st.backend_kind.as_str(),
+                    "metaTxnid": st.meta_txnid,
+                    "persistedBlock": st.persisted_block,
+                    "finalizedBlock": st.finalized_block,
+                    "stateMaskingActive": st.state_masking_active,
+                    "unmaskedBlock": st.unmasked_block,
+                    "tipBlockHash": st.tip_block_hash.map(|h| format!("{h:#x}")),
                 })
-                .to_string())
+                .to_string()),
+                None => Ok(serde_json::json!({ "hasMdbx": false }).to_string()),
             }
         }
-    }
 
-    #[napi]
-    pub fn register_code_bundle(&self, bundle_id: String, code_hex: String) -> Result<bool> {
-        let norm = bundle_id.trim().to_ascii_lowercase();
-        let bytes = parse_hex_bytes(&code_hex)?;
-        let bc = build_bytecode(bytes)?;
-        let h = self.core.state_db.cache_bytecode(bc.clone());
-        let mut bundles = self
-            .core
-            .code_bundles
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut *bundles).insert(norm, (h, bc));
-        Ok(true)
-    }
-
-    #[napi]
-    pub fn set_block_head(&self, payload_json: String) -> Result<bool> {
-        let req: SetBlockHeadInput = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid SetBlockHeadInput: {e}")))?;
-        let ph = parse_b256(&req.parent_hash)?;
-        let mut recent = Vec::with_capacity(req.recent_block_hashes.len());
-        for (bn, bh) in &req.recent_block_hashes {
-            recent.push((*bn, parse_b256(bh)?));
+        #[napi]
+        pub fn check_block_hash(&self, block_hash_hex: String) -> Result<Option<f64>> {
+            let bh = parse_b256(&block_hash_hex).map_err(to_napi_err)?;
+            let Some(mdbx) = self.core.state_db.mdbx_reader() else {
+                return Ok(None);
+            };
+            let bn = mdbx
+                .block_number_by_hash(bh)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(bn.map(|n| n as f64))
         }
-        self.core
-            .state_db
-            .set_block_head(req.parent_number, ph, &recent);
-        Ok(true)
-    }
 
-    #[napi]
-    pub fn push_block_prestate_unwind(&self, payload_json: String) -> Result<bool> {
-        let unwind = parse_block_prestate_unwind_json(&payload_json)?;
-        self.core.state_db.push_block_prestate_unwind(unwind);
-        Ok(true)
-    }
+        #[napi]
+        pub fn verify_tip(&self, parent_hash_hex: String) -> Result<String> {
+            let ph = parse_b256(&parent_hash_hex).map_err(to_napi_err)?;
+            match self.core.state_db.verify_tip_for_parent(ph) {
+                Ok(mode) => Ok(serde_json::json!({
+                    "ok": true,
+                    "mode": mode_label(&mode),
+                })
+                .to_string()),
+                Err(e) => {
+                    let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
+                    Ok(serde_json::json!({
+                        "ok": false,
+                        "staleTip": stale_tip.unwrap_or(false),
+                        "stateMaskingActive": state_masking_active.unwrap_or(false),
+                        "reason": reason,
+                    })
+                    .to_string())
+                }
+            }
+        }
 
-    #[napi]
-    pub fn apply_verified_tip_delta(&self, payload_json: String) -> Result<String> {
-        let req: ApplyTipDeltaInput = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid ApplyTipDeltaInput: {e}")))?;
-        let base_hash = parse_b256(&req.base_block_hash)?;
-        let mut deltas = Vec::with_capacity(req.blocks.len());
-        for blk in &req.blocks {
-            let mut accounts = HashMap::new();
-            let mut bytecodes = HashMap::new();
-            for acc in &blk.accounts {
-                let addr = parse_address(&acc.address)?;
+        #[napi]
+        pub fn register_code_bundle(&self, bundle_id: String, code_hex: String) -> Result<bool> {
+            let norm = bundle_id.trim().to_ascii_lowercase();
+            let bytes = parse_hex_bytes(&code_hex).map_err(to_napi_err)?;
+            let bc = build_bytecode(bytes).map_err(to_napi_err)?;
+            let h = self.core.state_db.cache_bytecode(bc.clone());
+            let mut bundles = self
+                .core
+                .code_bundles
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::make_mut(&mut *bundles).insert(norm, (h, bc));
+            Ok(true)
+        }
+
+        #[napi]
+        pub fn set_block_head(&self, payload_json: String) -> Result<bool> {
+            let req: SetBlockHeadInput = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid SetBlockHeadInput: {e}")))?;
+            let ph = parse_b256(&req.parent_hash).map_err(to_napi_err)?;
+            let mut recent = Vec::with_capacity(req.recent_block_hashes.len());
+            for (bn, bh) in &req.recent_block_hashes {
+                recent.push((*bn, parse_b256(bh).map_err(to_napi_err)?));
+            }
+            self.core
+                .state_db
+                .set_block_head(req.parent_number, ph, &recent);
+            Ok(true)
+        }
+
+        #[napi]
+        pub fn push_block_prestate_unwind(&self, payload_json: String) -> Result<bool> {
+            let unwind = parse_block_prestate_unwind_json(&payload_json).map_err(to_napi_err)?;
+            self.core.state_db.push_block_prestate_unwind(unwind);
+            Ok(true)
+        }
+
+        #[napi]
+        pub fn apply_verified_tip_delta(&self, payload_json: String) -> Result<String> {
+            let req: ApplyTipDeltaInput = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid ApplyTipDeltaInput: {e}")))?;
+            let base_hash = parse_b256(&req.base_block_hash).map_err(to_napi_err)?;
+            let mut deltas = Vec::with_capacity(req.blocks.len());
+            for blk in &req.blocks {
+                let mut accounts = HashMap::new();
+                let mut bytecodes = HashMap::new();
+                for acc in &blk.accounts {
+                    let addr = parse_address(&acc.address).map_err(to_napi_err)?;
+                    if acc.exists == Some(false) {
+                        accounts.insert(addr, None);
+                        continue;
+                    }
+                    let balance = acc
+                        .balance
+                        .as_deref()
+                        .map(parse_u256)
+                        .transpose()
+                        .map_err(to_napi_err)?
+                        .unwrap_or(U256::ZERO);
+                    let nonce = acc.nonce.unwrap_or(0);
+                    let (code_hash, code) = if let Some(ref ch_hex) = acc.code {
+                        let bytes = parse_hex_bytes(ch_hex).map_err(to_napi_err)?;
+                        if bytes.is_empty() {
+                            (KECCAK_EMPTY, None)
+                        } else {
+                            let bc = build_bytecode(bytes).map_err(to_napi_err)?;
+                            let h = bc.hash_slow();
+                            bytecodes.insert(h, bc.clone());
+                            (h, Some(bc))
+                        }
+                    } else if let Some(ref ch) = acc.code_hash {
+                        (parse_b256(ch).map_err(to_napi_err)?, None)
+                    } else {
+                        (KECCAK_EMPTY, None)
+                    };
+                    accounts.insert(
+                        addr,
+                        Some(AccountInfo {
+                            balance,
+                            nonce,
+                            code_hash,
+                            code,
+                            account_id: None,
+                        }),
+                    );
+                }
+                let mut storages = HashMap::new();
+                for (addr_s, slot_s, val_s) in &blk.storages {
+                    storages.insert(
+                        (
+                            parse_address(addr_s).map_err(to_napi_err)?,
+                            parse_u256(slot_s).map_err(to_napi_err)?,
+                        ),
+                        parse_u256(val_s).map_err(to_napi_err)?,
+                    );
+                }
+                deltas.push(VerifiedBlockDelta {
+                    block_number: blk.block_number,
+                    block_hash: parse_b256(&blk.block_hash).map_err(to_napi_err)?,
+                    parent_hash: parse_b256(&blk.parent_hash).map_err(to_napi_err)?,
+                    accounts,
+                    storages,
+                    bytecodes,
+                });
+            }
+            let overlay =
+                TipDeltaOverlay::from_verified_chain(req.base_block_number, base_hash, &deltas)
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+            let head_num = overlay.head_block_number;
+            let head_hash = overlay.head_block_hash;
+            match self.core.state_db.apply_verified_tip_delta(overlay) {
+                Ok(()) => Ok(serde_json::json!({
+                    "ok": true,
+                    "headBlockNumber": head_num,
+                    "headBlockHash": format!("{head_hash:#x}"),
+                })
+                .to_string()),
+                Err(e) => {
+                    let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
+                    Ok(serde_json::json!({
+                        "ok": false,
+                        "staleTip": stale_tip.unwrap_or(false),
+                        "stateMaskingActive": state_masking_active.unwrap_or(false),
+                        "reason": reason,
+                    })
+                    .to_string())
+                }
+            }
+        }
+
+        #[napi]
+        pub fn seed_block_state(&self, payload_json: String) -> Result<bool> {
+            let req: SeedBlockStateInput = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid SeedBlockStateInput: {e}")))?;
+            let parent_hash = parse_b256(&req.parent_hash).map_err(to_napi_err)?;
+            let mut accounts = Vec::with_capacity(req.accounts.len());
+            let mut bytecodes = Vec::new();
+            for acc in &req.accounts {
+                let addr = parse_address(&acc.address).map_err(to_napi_err)?;
                 if acc.exists == Some(false) {
-                    accounts.insert(addr, None);
+                    accounts.push((addr, None));
                     continue;
                 }
                 let balance = acc
                     .balance
                     .as_deref()
                     .map(parse_u256)
-                    .transpose()?
+                    .transpose()
+                    .map_err(to_napi_err)?
                     .unwrap_or(U256::ZERO);
                 let nonce = acc.nonce.unwrap_or(0);
-                let (code_hash, code) = if let Some(ref ch_hex) = acc.code {
-                    let bytes = parse_hex_bytes(ch_hex)?;
+                let (code_hash, code) = if let Some(ref c_hex) = acc.code {
+                    let bytes = parse_hex_bytes(c_hex).map_err(to_napi_err)?;
                     if bytes.is_empty() {
                         (KECCAK_EMPTY, None)
                     } else {
-                        let bc = build_bytecode(bytes)?;
+                        let bc = build_bytecode(bytes).map_err(to_napi_err)?;
                         let h = bc.hash_slow();
-                        bytecodes.insert(h, bc.clone());
+                        bytecodes.push((h, bc.clone()));
                         (h, Some(bc))
                     }
                 } else if let Some(ref ch) = acc.code_hash {
-                    (parse_b256(ch)?, None)
+                    (parse_b256(ch).map_err(to_napi_err)?, None)
                 } else {
                     (KECCAK_EMPTY, None)
                 };
-                accounts.insert(
+                accounts.push((
                     addr,
                     Some(AccountInfo {
                         balance,
@@ -7622,438 +8466,390 @@ impl MdbxRevmEngine {
                         code,
                         account_id: None,
                     }),
-                );
+                ));
             }
-            let mut storages = HashMap::new();
-            for (addr_s, slot_s, val_s) in &blk.storages {
-                storages.insert(
-                    (parse_address(addr_s)?, parse_u256(slot_s)?),
-                    parse_u256(val_s)?,
-                );
+            let mut storages = Vec::with_capacity(req.storages.len());
+            for (a, s, v) in &req.storages {
+                storages.push((
+                    (
+                        parse_address(a).map_err(to_napi_err)?,
+                        parse_u256(s).map_err(to_napi_err)?,
+                    ),
+                    parse_u256(v).map_err(to_napi_err)?,
+                ));
             }
-            deltas.push(VerifiedBlockDelta {
-                block_number: blk.block_number,
-                block_hash: parse_b256(&blk.block_hash)?,
-                parent_hash: parse_b256(&blk.parent_hash)?,
+            let mut bhs = Vec::with_capacity(req.block_hashes.len());
+            for (bn, bh) in &req.block_hashes {
+                bhs.push((*bn, parse_b256(bh).map_err(to_napi_err)?));
+            }
+            self.core.state_db.seed_verified_block_state(
+                req.parent_number,
+                parent_hash,
                 accounts,
                 storages,
                 bytecodes,
-            });
+                &bhs,
+            );
+            Ok(true)
         }
-        let overlay = TipDeltaOverlay::from_verified_chain(req.base_block_number, base_hash, &deltas)
-            .map_err(|e| err_msg(e.to_string()))?;
-        let head_num = overlay.head_block_number;
-        let head_hash = overlay.head_block_hash;
-        match self.core.state_db.apply_verified_tip_delta(overlay) {
-            Ok(()) => Ok(serde_json::json!({
-                "ok": true,
-                "headBlockNumber": head_num,
-                "headBlockHash": format!("{head_hash:#x}"),
-            })
-            .to_string()),
-            Err(e) => {
-                let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
-                Ok(serde_json::json!({
-                    "ok": false,
-                    "staleTip": stale_tip.unwrap_or(false),
-                    "stateMaskingActive": state_masking_active.unwrap_or(false),
-                    "reason": reason,
-                })
-                .to_string())
-            }
-        }
-    }
 
-    #[napi]
-    pub fn seed_block_state(&self, payload_json: String) -> Result<bool> {
-        let req: SeedBlockStateInput = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid SeedBlockStateInput: {e}")))?;
-        let parent_hash = parse_b256(&req.parent_hash)?;
-        let mut accounts = Vec::with_capacity(req.accounts.len());
-        let mut bytecodes = Vec::new();
-        for acc in &req.accounts {
-            let addr = parse_address(&acc.address)?;
-            if acc.exists == Some(false) {
-                accounts.push((addr, None));
-                continue;
-            }
-            let balance = acc
-                .balance
-                .as_deref()
-                .map(parse_u256)
-                .transpose()?
-                .unwrap_or(U256::ZERO);
-            let nonce = acc.nonce.unwrap_or(0);
-            let (code_hash, code) = if let Some(ref c_hex) = acc.code {
-                let bytes = parse_hex_bytes(c_hex)?;
-                if bytes.is_empty() {
-                    (KECCAK_EMPTY, None)
-                } else {
-                    let bc = build_bytecode(bytes)?;
-                    let h = bc.hash_slow();
-                    bytecodes.push((h, bc.clone()));
-                    (h, Some(bc))
-                }
-            } else if let Some(ref ch) = acc.code_hash {
-                (parse_b256(ch)?, None)
-            } else {
-                (KECCAK_EMPTY, None)
+        /// Diagnostic / parity-proof direct read of raw MDBX `HashedAccounts` / `PlainAccountState`.
+        #[napi]
+        pub fn read_mdbx_account_raw(&self, address_hex: String) -> Result<String> {
+            let addr = parse_address(&address_hex).map_err(to_napi_err)?;
+            let Some(mdbx) = self.core.state_db.mdbx_reader() else {
+                return Err(Error::from_reason("no mdbx attached"));
             };
-            accounts.push((
-                addr,
-                Some(AccountInfo {
-                    balance,
-                    nonce,
-                    code_hash,
-                    code,
-                    account_id: None,
-                }),
-            ));
-        }
-        let mut storages = Vec::with_capacity(req.storages.len());
-        for (a, s, v) in &req.storages {
-            storages.push(((parse_address(a)?, parse_u256(s)?), parse_u256(v)?));
-        }
-        let mut bhs = Vec::with_capacity(req.block_hashes.len());
-        for (bn, bh) in &req.block_hashes {
-            bhs.push((*bn, parse_b256(bh)?));
-        }
-        self.core.state_db.seed_verified_block_state(
-            req.parent_number,
-            parent_hash,
-            accounts,
-            storages,
-            bytecodes,
-            &bhs,
-        );
-        Ok(true)
-    }
-
-    /// Diagnostic / parity-proof direct read of raw MDBX `HashedAccounts` / `PlainAccountState`.
-    #[napi]
-    pub fn read_mdbx_account_raw(&self, address_hex: String) -> Result<String> {
-        let addr = parse_address(&address_hex)?;
-        let Some(mdbx) = self.core.state_db.mdbx_reader() else {
-            return Err(err_msg("no mdbx attached"));
-        };
-        let acct = mdbx
-            .read_account_unchecked(addr)
-            .map_err(|e| err_msg(e.to_string()))?;
-        Ok(match acct {
-            Some(a) => serde_json::json!({
-                "exists": true,
-                "nonce": a.nonce,
-                "balance": format!("{:#x}", a.balance),
-                "codeHash": format!("{:#x}", a.code_hash),
+            let acct = mdbx
+                .read_account_unchecked(addr)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(match acct {
+                Some(a) => serde_json::json!({
+                    "exists": true,
+                    "nonce": a.nonce,
+                    "balance": format!("{:#x}", a.balance),
+                    "codeHash": format!("{:#x}", a.code_hash),
+                })
+                .to_string(),
+                None => serde_json::json!({ "exists": false }).to_string(),
             })
-            .to_string(),
-            None => serde_json::json!({ "exists": false }).to_string(),
-        })
-    }
-
-    /// Diagnostic / parity-proof direct read of raw MDBX `HashedStorages` / `PlainStorageState`.
-    #[napi]
-    pub fn read_mdbx_storage_raw(&self, address_hex: String, slot_hex: String) -> Result<String> {
-        let addr = parse_address(&address_hex)?;
-        let slot = parse_u256(&slot_hex)?;
-        let Some(mdbx) = self.core.state_db.mdbx_reader() else {
-            return Err(err_msg("no mdbx attached"));
-        };
-        let val = mdbx
-            .read_storage_unchecked(addr, slot)
-            .map_err(|e| err_msg(e.to_string()))?;
-        Ok(format!("{val:#066x}"))
-    }
-
-    /// Diagnostic / parity-proof direct read of immutable content-addressed `Bytecodes`.
-    #[napi]
-    pub fn read_mdbx_bytecode_raw(&self, code_hash_hex: String) -> Result<Option<String>> {
-        let ch = parse_b256(&code_hash_hex)?;
-        let Some(mdbx) = self.core.state_db.mdbx_reader() else {
-            return Err(err_msg("no mdbx attached"));
-        };
-        let raw = mdbx
-            .read_raw_bytecode_by_hash(ch)
-            .map_err(|e| err_msg(e.to_string()))?;
-        Ok(raw.map(|b| format!("0x{}", hex::encode(b))))
-    }
-
-    /// Execute R1 victim simulation synchronously.
-    #[napi]
-    pub fn simulate_victim_r1(&self, payload_json: String) -> Result<String> {
-        let req: R1SimulateRequest = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid R1SimulateRequest: {e}")))?;
-        let resp = self.core.simulate_victim_r1(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R1 response: {e}")))
-    }
-
-    /// Execute R1 victim simulation off the Node.js event loop.
-    #[napi]
-    pub fn simulate_victim_r1_async(&self, payload_json: String) -> AsyncTask<SimulateR1Task> {
-        AsyncTask::new(SimulateR1Task {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    /// Execute R2 probe envelopes synchronously.
-    #[napi]
-    pub fn execute_r2_probes(&self, payload_json: String) -> Result<String> {
-        let req: R2ProbesRequest = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid R2ProbesRequest: {e}")))?;
-        let resp = self.core.execute_r2_probes(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R2 response: {e}")))
-    }
-
-    /// Execute R2 probe envelopes off the Node.js event loop.
-    #[napi]
-    pub fn execute_r2_probes_async(&self, payload_json: String) -> AsyncTask<ExecuteR2ProbesTask> {
-        AsyncTask::new(ExecuteR2ProbesTask {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    /// Execute R3a parametric sizing synchronously.
-    #[napi]
-    pub fn execute_r3a_sizing(&self, payload_json: String) -> Result<String> {
-        let req: R3aSizingRequest = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid R3aSizingRequest: {e}")))?;
-        let resp = self.core.execute_r3a_sizing(&req)?;
-        serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize R3a response: {e}")))
-    }
-
-    /// Execute R3a parametric sizing off the Node.js event loop.
-    #[napi]
-    pub fn execute_r3a_sizing_async(&self, payload_json: String) -> AsyncTask<ExecuteR3aSizingTask> {
-        AsyncTask::new(ExecuteR3aSizingTask {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    /// Execute 8-core parallel new-block dirty-edge pricing synchronously.
-    #[napi]
-    pub fn price_dirty_edges_parallel(&self, payload_json: String) -> Result<String> {
-        let req: DirtyEdgeBatchRequest = serde_json::from_str(&payload_json)
-            .map_err(|e| err_msg(format!("invalid DirtyEdgeBatchRequest: {e}")))?;
-        let resp = self.core.price_dirty_edges_parallel(&req)?;
-        serde_json::to_string(&resp)
-            .map_err(|e| err_msg(format!("serialize DirtyEdge response: {e}")))
-    }
-
-    /// Execute 8-core parallel new-block dirty-edge pricing off the Node.js event loop.
-    #[napi]
-    pub fn price_dirty_edges_parallel_async(
-        &self,
-        payload_json: String,
-    ) -> AsyncTask<PriceDirtyEdgesTask> {
-        AsyncTask::new(PriceDirtyEdgesTask {
-            core: Arc::clone(&self.core),
-            payload_json,
-        })
-    }
-
-    /// Execute R2 probe envelopes synchronously via `MVW1` binary wire protocol (msg 13 -> 14).
-    #[napi(js_name = "executeR2ProbesBin")]
-    pub fn execute_r2_probes_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .execute_r2_probes_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    /// Execute R2 probe envelopes off the Node.js event loop via `MVW1` binary wire protocol (msg 13 -> 14).
-    #[napi(js_name = "executeR2ProbesBinAsync")]
-    pub fn execute_r2_probes_bin_async(
-        &self,
-        payload: Buffer,
-    ) -> AsyncTask<ExecuteR2ProbesBinTask> {
-        AsyncTask::new(ExecuteR2ProbesBinTask {
-            core: Arc::clone(&self.core),
-            payload: payload.as_ref().to_vec(),
-        })
-    }
-
-    /// Execute R3a parametric sizing synchronously via `MVW1` binary wire protocol (msg 15 -> 16).
-    #[napi(js_name = "executeR3aSizingBin")]
-    pub fn execute_r3a_sizing_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .execute_r3a_sizing_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    /// Execute R3a parametric sizing off the Node.js event loop via `MVW1` binary wire protocol (msg 15 -> 16).
-    #[napi(js_name = "executeR3aSizingBinAsync")]
-    pub fn execute_r3a_sizing_bin_async(
-        &self,
-        payload: Buffer,
-    ) -> AsyncTask<ExecuteR3aSizingBinTask> {
-        AsyncTask::new(ExecuteR3aSizingBinTask {
-            core: Arc::clone(&self.core),
-            payload: payload.as_ref().to_vec(),
-        })
-    }
-
-    /// Execute 8-core parallel dirty-edge pricing synchronously via `MVW1` binary wire protocol (msg 11 -> 12).
-    #[napi(js_name = "priceDirtyEdgesParallelBin")]
-    pub fn price_dirty_edges_parallel_bin(&self, payload: Buffer) -> Result<Buffer> {
-        self.core
-            .price_dirty_edges_parallel_bin(payload.as_ref())
-            .map(Buffer::from)
-    }
-
-    /// Execute 8-core parallel dirty-edge pricing off the Node.js event loop via `MVW1` binary wire protocol (msg 11 -> 12).
-    #[napi(js_name = "priceDirtyEdgesParallelBinAsync")]
-    pub fn price_dirty_edges_parallel_bin_async(
-        &self,
-        payload: Buffer,
-    ) -> AsyncTask<PriceDirtyEdgesBinTask> {
-        AsyncTask::new(PriceDirtyEdgesBinTask {
-            core: Arc::clone(&self.core),
-            payload: payload.as_ref().to_vec(),
-        })
-    }
-
-    /// Multi-threaded random MDBX read stress harness (directly hits L2 MDBX, bypassing L1!)
-    /// for empirical 32 GiB RAM page-cache contention validation on live Reth.
-    #[napi]
-    pub fn stress_read_random_mdbx(
-        &self,
-        targets_json: String,
-        threads: u32,
-        duration_ms: u32,
-    ) -> Result<String> {
-        let raw_targets: Vec<(String, String)> = serde_json::from_str(&targets_json)
-            .map_err(|e| err_msg(format!("invalid targets_json: {e}")))?;
-        if raw_targets.is_empty() {
-            return Err(err_msg("targets_json must be non-empty"));
-        }
-        let mut targets = Vec::with_capacity(raw_targets.len());
-        for (a, s) in raw_targets {
-            targets.push((parse_address(&a)?, parse_u256(&s)?));
-        }
-        if self.core.state_db.mdbx_reader().is_none() {
-            return Err(err_msg("no mdbx attached"));
         }
 
-        let num_threads = (threads as usize).clamp(1, MAX_SAFE_THREADS);
-        let dur = Duration::from_millis(u64::from(duration_ms.max(100)));
-        let total_reads = Arc::new(AtomicU64::new(0));
-        let total_errors = Arc::new(AtomicU64::new(0));
-        let seqlock_before = self.core.state_db.metrics.seqlock_retries.load(Ordering::Relaxed);
-        let targets = Arc::new(targets);
+        /// Diagnostic / parity-proof direct read of raw MDBX `HashedStorages` / `PlainStorageState`.
+        #[napi]
+        pub fn read_mdbx_storage_raw(&self, address_hex: String, slot_hex: String) -> Result<String> {
+            let addr = parse_address(&address_hex).map_err(to_napi_err)?;
+            let slot = parse_u256(&slot_hex).map_err(to_napi_err)?;
+            let Some(mdbx) = self.core.state_db.mdbx_reader() else {
+                return Err(Error::from_reason("no mdbx attached"));
+            };
+            let val = mdbx
+                .read_storage_unchecked(addr, slot)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(format!("{val:#066x}"))
+        }
 
-        let started = Instant::now();
-        let mut handles = Vec::with_capacity(num_threads);
-        for tid in 0..num_threads {
-            let db = Arc::clone(&self.core.state_db);
-            let targets = Arc::clone(&targets);
-            let total_reads = Arc::clone(&total_reads);
-            let total_errors = Arc::clone(&total_errors);
-            handles.push(std::thread::spawn(move || {
-                let mdbx = db.mdbx_reader().unwrap();
-                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((tid as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
-                let mut local_reads = 0u64;
-                let mut local_errs = 0u64;
-                let mut sample_lat_ns: Vec<u64> = Vec::with_capacity(4096);
-                let deadline = Instant::now() + dur;
-                while Instant::now() < deadline {
-                    // xorshift64*
-                    state ^= state >> 12;
-                    state ^= state << 25;
-                    state ^= state >> 27;
-                    let idx = ((state.wrapping_mul(0x2545_f491_4f6c_dd1d)) as usize) % targets.len();
-                    let (addr, slot) = targets[idx];
-                    let sample = (local_reads & 63) == 0 && sample_lat_ns.len() < 4096;
-                    let t0 = if sample { Some(Instant::now()) } else { None };
-                    if mdbx.read_account_unchecked(addr).is_err() {
-                        local_errs += 1;
+        /// Diagnostic / parity-proof direct read of immutable content-addressed `Bytecodes`.
+        #[napi]
+        pub fn read_mdbx_bytecode_raw(&self, code_hash_hex: String) -> Result<Option<String>> {
+            let ch = parse_b256(&code_hash_hex).map_err(to_napi_err)?;
+            let Some(mdbx) = self.core.state_db.mdbx_reader() else {
+                return Err(Error::from_reason("no mdbx attached"));
+            };
+            let raw = mdbx
+                .read_raw_bytecode_by_hash(ch)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(raw.map(|b| format!("0x{}", hex::encode(b))))
+        }
+
+        /// Execute R1 victim simulation synchronously.
+        #[napi]
+        pub fn simulate_victim_r1(&self, payload_json: String) -> Result<String> {
+            let req: R1SimulateRequest = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R1SimulateRequest: {e}")))?;
+            let resp = self.core.simulate_victim_r1(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R1 response: {e}")))
+        }
+
+        /// Execute R1 victim simulation off the Node.js event loop.
+        #[napi]
+        pub fn simulate_victim_r1_async(&self, payload_json: String) -> AsyncTask<SimulateR1Task> {
+            AsyncTask::new(SimulateR1Task {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        /// Execute R2 probe envelopes synchronously.
+        #[napi]
+        pub fn execute_r2_probes(&self, payload_json: String) -> Result<String> {
+            let req: R2ProbesRequest = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R2ProbesRequest: {e}")))?;
+            let resp = self.core.execute_r2_probes(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R2 response: {e}")))
+        }
+
+        /// Execute R2 probe envelopes off the Node.js event loop.
+        #[napi]
+        pub fn execute_r2_probes_async(
+            &self,
+            payload_json: String,
+        ) -> AsyncTask<ExecuteR2ProbesTask> {
+            AsyncTask::new(ExecuteR2ProbesTask {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        /// Execute R3a parametric sizing synchronously.
+        #[napi]
+        pub fn execute_r3a_sizing(&self, payload_json: String) -> Result<String> {
+            let req: R3aSizingRequest = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid R3aSizingRequest: {e}")))?;
+            let resp = self.core.execute_r3a_sizing(&req).map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize R3a response: {e}")))
+        }
+
+        /// Execute R3a parametric sizing off the Node.js event loop.
+        #[napi]
+        pub fn execute_r3a_sizing_async(
+            &self,
+            payload_json: String,
+        ) -> AsyncTask<ExecuteR3aSizingTask> {
+            AsyncTask::new(ExecuteR3aSizingTask {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        /// Execute 8-core parallel new-block dirty-edge pricing synchronously.
+        #[napi]
+        pub fn price_dirty_edges_parallel(&self, payload_json: String) -> Result<String> {
+            let req: DirtyEdgeBatchRequest = serde_json::from_str(&payload_json)
+                .map_err(|e| Error::from_reason(format!("invalid DirtyEdgeBatchRequest: {e}")))?;
+            let resp = self
+                .core
+                .price_dirty_edges_parallel(&req)
+                .map_err(to_napi_err)?;
+            serde_json::to_string(&resp)
+                .map_err(|e| Error::from_reason(format!("serialize DirtyEdge response: {e}")))
+        }
+
+        /// Execute 8-core parallel new-block dirty-edge pricing off the Node.js event loop.
+        #[napi]
+        pub fn price_dirty_edges_parallel_async(
+            &self,
+            payload_json: String,
+        ) -> AsyncTask<PriceDirtyEdgesTask> {
+            AsyncTask::new(PriceDirtyEdgesTask {
+                core: Arc::clone(&self.core),
+                payload_json,
+            })
+        }
+
+        /// Execute R2 probe envelopes synchronously via `MVW1` binary wire protocol (msg 13 -> 14).
+        #[napi(js_name = "executeR2ProbesBin")]
+        pub fn execute_r2_probes_bin(&self, payload: Buffer) -> Result<Buffer> {
+            self.core
+                .execute_r2_probes_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        /// Execute R2 probe envelopes off the Node.js event loop via `MVW1` binary wire protocol (msg 13 -> 14).
+        #[napi(js_name = "executeR2ProbesBinAsync")]
+        pub fn execute_r2_probes_bin_async(
+            &self,
+            payload: Buffer,
+        ) -> AsyncTask<ExecuteR2ProbesBinTask> {
+            AsyncTask::new(ExecuteR2ProbesBinTask {
+                core: Arc::clone(&self.core),
+                payload: payload.as_ref().to_vec(),
+            })
+        }
+
+        /// Execute R3a parametric sizing synchronously via `MVW1` binary wire protocol (msg 15 -> 16).
+        #[napi(js_name = "executeR3aSizingBin")]
+        pub fn execute_r3a_sizing_bin(&self, payload: Buffer) -> Result<Buffer> {
+            self.core
+                .execute_r3a_sizing_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        /// Execute R3a parametric sizing off the Node.js event loop via `MVW1` binary wire protocol (msg 15 -> 16).
+        #[napi(js_name = "executeR3aSizingBinAsync")]
+        pub fn execute_r3a_sizing_bin_async(
+            &self,
+            payload: Buffer,
+        ) -> AsyncTask<ExecuteR3aSizingBinTask> {
+            AsyncTask::new(ExecuteR3aSizingBinTask {
+                core: Arc::clone(&self.core),
+                payload: payload.as_ref().to_vec(),
+            })
+        }
+
+        /// Execute 8-core parallel dirty-edge pricing synchronously via `MVW1` binary wire protocol (msg 11 -> 12).
+        #[napi(js_name = "priceDirtyEdgesParallelBin")]
+        pub fn price_dirty_edges_parallel_bin(&self, payload: Buffer) -> Result<Buffer> {
+            self.core
+                .price_dirty_edges_parallel_bin(payload.as_ref())
+                .map(Buffer::from)
+                .map_err(to_napi_err)
+        }
+
+        /// Execute 8-core parallel dirty-edge pricing off the Node.js event loop via `MVW1` binary wire protocol (msg 11 -> 12).
+        #[napi(js_name = "priceDirtyEdgesParallelBinAsync")]
+        pub fn price_dirty_edges_parallel_bin_async(
+            &self,
+            payload: Buffer,
+        ) -> AsyncTask<PriceDirtyEdgesBinTask> {
+            AsyncTask::new(PriceDirtyEdgesBinTask {
+                core: Arc::clone(&self.core),
+                payload: payload.as_ref().to_vec(),
+            })
+        }
+
+        /// Multi-threaded random MDBX read stress harness (directly hits L2 MDBX, bypassing L1!)
+        /// for empirical 32 GiB RAM page-cache contention validation on live Reth.
+        #[napi]
+        pub fn stress_read_random_mdbx(
+            &self,
+            targets_json: String,
+            threads: u32,
+            duration_ms: u32,
+        ) -> Result<String> {
+            let raw_targets: Vec<(String, String)> = serde_json::from_str(&targets_json)
+                .map_err(|e| Error::from_reason(format!("invalid targets_json: {e}")))?;
+            if raw_targets.is_empty() {
+                return Err(Error::from_reason("targets_json must be non-empty"));
+            }
+            let mut targets = Vec::with_capacity(raw_targets.len());
+            for (a, s) in raw_targets {
+                targets.push((
+                    parse_address(&a).map_err(to_napi_err)?,
+                    parse_u256(&s).map_err(to_napi_err)?,
+                ));
+            }
+            if self.core.state_db.mdbx_reader().is_none() {
+                return Err(Error::from_reason("no mdbx attached"));
+            }
+
+            let num_threads = (threads as usize).clamp(1, MAX_SAFE_THREADS);
+            let dur = Duration::from_millis(u64::from(duration_ms.max(100)));
+            let total_reads = Arc::new(AtomicU64::new(0));
+            let total_errors = Arc::new(AtomicU64::new(0));
+            let seqlock_before = self
+                .core
+                .state_db
+                .metrics
+                .seqlock_retries
+                .load(Ordering::Relaxed);
+            let targets = Arc::new(targets);
+
+            let started = Instant::now();
+            let mut handles = Vec::with_capacity(num_threads);
+            for tid in 0..num_threads {
+                let db = Arc::clone(&self.core.state_db);
+                let targets = Arc::clone(&targets);
+                let total_reads = Arc::clone(&total_reads);
+                let total_errors = Arc::clone(&total_errors);
+                handles.push(std::thread::spawn(move || {
+                    let mdbx = db.mdbx_reader().unwrap();
+                    let mut state =
+                        0x9e37_79b9_7f4a_7c15u64 ^ ((tid as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
+                    let mut local_reads = 0u64;
+                    let mut local_errs = 0u64;
+                    let mut sample_lat_ns: Vec<u64> = Vec::with_capacity(4096);
+                    let deadline = Instant::now() + dur;
+                    while Instant::now() < deadline {
+                        // xorshift64*
+                        state ^= state >> 12;
+                        state ^= state << 25;
+                        state ^= state >> 27;
+                        let idx =
+                            ((state.wrapping_mul(0x2545_f491_4f6c_dd1d)) as usize) % targets.len();
+                        let (addr, slot) = targets[idx];
+                        let sample = (local_reads & 63) == 0 && sample_lat_ns.len() < 4096;
+                        let t0 = if sample { Some(Instant::now()) } else { None };
+                        if mdbx.read_account_unchecked(addr).is_err() {
+                            local_errs += 1;
+                        }
+                        if mdbx.read_storage_unchecked(addr, slot).is_err() {
+                            local_errs += 1;
+                        }
+                        local_reads += 2;
+                        if let Some(t) = t0 {
+                            sample_lat_ns.push(t.elapsed().as_nanos() as u64 / 2);
+                        }
                     }
-                    if mdbx.read_storage_unchecked(addr, slot).is_err() {
-                        local_errs += 1;
-                    }
-                    local_reads += 2;
-                    if let Some(t) = t0 {
-                        sample_lat_ns.push(t.elapsed().as_nanos() as u64 / 2);
-                    }
+                    total_reads.fetch_add(local_reads, Ordering::Relaxed);
+                    total_errors.fetch_add(local_errs, Ordering::Relaxed);
+                    sample_lat_ns
+                }));
+            }
+
+            let mut all_samples = Vec::new();
+            for h in handles {
+                if let Ok(mut s) = h.join() {
+                    all_samples.append(&mut s);
                 }
-                total_reads.fetch_add(local_reads, Ordering::Relaxed);
-                total_errors.fetch_add(local_errs, Ordering::Relaxed);
-                sample_lat_ns
-            }));
+            }
+            let elapsed_s = started.elapsed().as_secs_f64();
+            all_samples.sort_unstable();
+            let pct = |p: f64| -> f64 {
+                if all_samples.is_empty() {
+                    return 0.0;
+                }
+                let idx = ((all_samples.len() as f64 - 1.0) * p).round() as usize;
+                all_samples[idx.min(all_samples.len() - 1)] as f64 / 1000.0
+            };
+            let reads = total_reads.load(Ordering::Relaxed);
+            let errs = total_errors.load(Ordering::Relaxed);
+            let seqlock_delta = self
+                .core
+                .state_db
+                .metrics
+                .seqlock_retries
+                .load(Ordering::Relaxed)
+                .saturating_sub(seqlock_before);
+
+            Ok(serde_json::json!({
+                "threads": num_threads,
+                "uniqueTargets": targets.len(),
+                "elapsedSec": elapsed_s,
+                "totalReads": reads,
+                "readsPerSec": reads as f64 / elapsed_s.max(0.001),
+                "errors": errs,
+                "seqlockRetries": seqlock_delta,
+                "p50Us": pct(0.50),
+                "p95Us": pct(0.95),
+                "p99Us": pct(0.99),
+            })
+            .to_string())
         }
 
-        let mut all_samples = Vec::new();
-        for h in handles {
-            if let Ok(mut s) = h.join() {
-                all_samples.append(&mut s);
-            }
+        #[napi]
+        pub fn stats(&self) -> Result<String> {
+            let m = self.core.state_db.metrics_snapshot();
+            let bundles = self
+                .core
+                .code_bundles
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            Ok(serde_json::json!({
+                "hasMdbx": self.core.state_db.has_mdbx(),
+                "maxThreads": self.core.max_threads,
+                "hotPoolThreads": self.core.hot_threads,
+                "bulkPoolThreads": self.core.bulk_threads,
+                "hotInFlight": HOT_IN_FLIGHT.load(Ordering::Relaxed),
+                "registeredCodeBundles": bundles,
+                "l0Hits": m.l0_hits,
+                "l1Hits": m.l1_hits,
+                "tipDeltaHits": m.tip_delta_hits,
+                "unwindHits": m.unwind_hits,
+                "unwindChainLen": self.core.state_db.unwind_chain_len(),
+                "l2MdbxReads": m.l2_mdbx_reads,
+                "l2BytecodeReads": m.l2_bytecode_reads,
+                "staleTipRejects": m.stale_tip_rejects,
+                "maskingRejects": m.masking_rejects,
+                "seqlockRetries": m.seqlock_retries,
+                "l1Invalidations": m.l1_invalidations,
+            })
+            .to_string())
         }
-        let elapsed_s = started.elapsed().as_secs_f64();
-        all_samples.sort_unstable();
-        let pct = |p: f64| -> f64 {
-            if all_samples.is_empty() {
-                return 0.0;
-            }
-            let idx = ((all_samples.len() as f64 - 1.0) * p).round() as usize;
-            all_samples[idx.min(all_samples.len() - 1)] as f64 / 1000.0
-        };
-        let reads = total_reads.load(Ordering::Relaxed);
-        let errs = total_errors.load(Ordering::Relaxed);
-        let seqlock_delta = self
-            .core
-            .state_db
-            .metrics
-            .seqlock_retries
-            .load(Ordering::Relaxed)
-            .saturating_sub(seqlock_before);
-
-        Ok(serde_json::json!({
-            "threads": num_threads,
-            "uniqueTargets": targets.len(),
-            "elapsedSec": elapsed_s,
-            "totalReads": reads,
-            "readsPerSec": reads as f64 / elapsed_s.max(0.001),
-            "errors": errs,
-            "seqlockRetries": seqlock_delta,
-            "p50Us": pct(0.50),
-            "p95Us": pct(0.95),
-            "p99Us": pct(0.99),
-        })
-        .to_string())
-    }
-
-    #[napi]
-    pub fn stats(&self) -> Result<String> {
-        let m = self.core.state_db.metrics_snapshot();
-        let bundles = self
-            .core
-            .code_bundles
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        Ok(serde_json::json!({
-            "hasMdbx": self.core.state_db.has_mdbx(),
-            "maxThreads": self.core.max_threads,
-            "hotPoolThreads": self.core.hot_threads,
-            "bulkPoolThreads": self.core.bulk_threads,
-            "hotInFlight": HOT_IN_FLIGHT.load(Ordering::Relaxed),
-            "registeredCodeBundles": bundles,
-            "l0Hits": m.l0_hits,
-            "l1Hits": m.l1_hits,
-            "tipDeltaHits": m.tip_delta_hits,
-            "unwindHits": m.unwind_hits,
-            "unwindChainLen": self.core.state_db.unwind_chain_len(),
-            "l2MdbxReads": m.l2_mdbx_reads,
-            "l2BytecodeReads": m.l2_bytecode_reads,
-            "staleTipRejects": m.stale_tip_rejects,
-            "maskingRejects": m.masking_rejects,
-            "seqlockRetries": m.seqlock_retries,
-            "l1Invalidations": m.l1_invalidations,
-        })
-        .to_string())
     }
 }
+
+#[cfg(feature = "napi")]
+pub use napi_bindings::{
+    ExecuteR2ProbesBinTask, ExecuteR2ProbesTask, ExecuteR3aSizingBinTask, ExecuteR3aSizingTask,
+    MdbxRevmEngine, PriceDirtyEdgesBinTask, PriceDirtyEdgesTask, SimulateR1Task,
+};
 
 // ---------------------------------------------------------------------------
 // Unit Tests (End-to-End R1 -> R2 -> R3a & 8-Core Parallel Pricing on Real MDBX)
@@ -9117,6 +9913,7 @@ mod tests {
                     template_calldata_hex: Some(format!("0x{}", hex::encode(&tmpl))),
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
+                    min_return_offsets: vec![],
                     amounts_hex: vec!["0xfa".to_string(), "0x28".to_string()], // 250 (+150), 40 (-60)
                     max_amount_in: None,
                     calls: vec![],
@@ -9153,6 +9950,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl,
                         amounts: vec![U256::from(250u64), U256::from(40u64)],
                     },
@@ -9604,6 +10402,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl.clone(),
                         amounts: vec![
                             U256::from(10_000_000_000_000_000u128), // 0.01 WETH -> +13.32 uETH
@@ -9687,6 +10486,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl,
                         amounts: vec![U256::from(200u64), U256::from(500u64), U256::from(800u64)],
                     },
@@ -9877,6 +10677,7 @@ mod tests {
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
+                    min_return_offsets32: vec![],
                     template_calldata: tmpl.clone(),
                     amounts: amounts.iter().copied().map(U256::from).collect(),
                 },
@@ -10053,6 +10854,7 @@ mod tests {
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
+                    min_return_offsets32: vec![],
                     template_calldata: tmpl.clone(),
                     amounts: amounts.iter().copied().map(U256::from).collect(),
                 },
@@ -10197,6 +10999,7 @@ mod tests {
                             template_calldata_hex: Some(format!("0x{}", hex::encode(template_calldata))),
                             patch_offsets16: patch_offsets16.iter().map(|&o| o as usize).collect(),
                             patch_offsets32: vec![],
+                            min_return_offsets: vec![],
                             amounts_hex: amounts.iter().map(|a| format!("{a:#x}")).collect(),
                             max_amount_in: c.max_amount_in.map(|m| format!("{m:#x}")),
                             calls: vec![],
@@ -10436,6 +11239,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl.clone(),
                         amounts: vec![U256::from(50u64), U256::from(120u64)],
                     },
@@ -10454,6 +11258,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl.clone(),
                         amounts: vec![U256::from(75u64), U256::from(200u64)],
                     },
@@ -10480,6 +11285,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl.clone(),
                         amounts: vec![U256::from(30u64), U256::from(90u64)],
                     },
@@ -10498,6 +11304,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl.clone(),
                         amounts: vec![U256::from(10u64)],
                     },
@@ -11064,6 +11871,7 @@ mod tests {
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
+                    min_return_offsets32: vec![],
                     template_calldata: tmpl.clone(),
                     amounts: amounts.iter().copied().map(U256::from).collect(),
                 },
@@ -11314,6 +12122,7 @@ mod tests {
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
                 patch_offsets32: vec![],
+                min_return_offsets32: vec![],
                 template_calldata: tmpl.clone(),
                 amounts: amounts.iter().copied().map(U256::from).collect(),
             },
@@ -11526,6 +12335,7 @@ mod tests {
                 body: WireMdbxR3aCycleBody::InlineTemplate {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
+                    min_return_offsets32: vec![],
                     template_calldata: tmpl.clone(),
                     amounts: amounts.iter().copied().map(U256::from).collect(),
                 },
@@ -11668,6 +12478,7 @@ mod tests {
                         template_calldata_hex: Some(format!("0x{}", hex::encode(template_calldata))),
                         patch_offsets16: patch_offsets16.iter().map(|&o| o as usize).collect(),
                         patch_offsets32: vec![],
+                        min_return_offsets: vec![],
                         amounts_hex: amounts.iter().map(|a| format!("{a:#x}")).collect(),
                         max_amount_in: None,
                         calls: vec![],
@@ -11910,6 +12721,7 @@ mod tests {
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
                         patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
                         template_calldata: tmpl,
                         amounts: [10u64, 20, 30, 40, 50, 60]
                             .into_iter()
@@ -12024,6 +12836,7 @@ mod tests {
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
                 patch_offsets32: vec![],
+                min_return_offsets32: vec![],
                 template_calldata: tmpl.clone(),
                 amounts: [10u64, 20, 30, 40, 50, 60]
                     .into_iter()
@@ -13262,6 +14075,7 @@ mod tests {
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
                 patch_offsets32: vec![],
+                min_return_offsets32: vec![],
                 template_calldata: tmpl.clone(),
                 amounts: [10u64, 20, 30, 40, 50, 60]
                     .into_iter()
@@ -13299,6 +14113,7 @@ mod tests {
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
                 patch_offsets32: vec![],
+                min_return_offsets32: vec![],
                 template_calldata: tmpl.clone(),
                 amounts: amounts.iter().copied().map(U256::from).collect(),
             },
@@ -13317,6 +14132,7 @@ mod tests {
             body: WireMdbxR3aCycleBody::InlineTemplate {
                 patch_offsets16: vec![20],
                 patch_offsets32: vec![],
+                min_return_offsets32: vec![],
                 template_calldata: tmpl.clone(),
                 amounts: [100u64, 200, 300, 400, 500, 600]
                     .into_iter()
@@ -14063,6 +14879,7 @@ mod tests {
                                 template_calldata: vec![0u8; 36],
                                 patch_offsets16: vec![4],
                                 patch_offsets32: vec![],
+                                min_return_offsets32: vec![],
                                 amounts: vec![U256::from(100u64)],
                             },
                         }],
@@ -14144,5 +14961,556 @@ mod tests {
 
         caller_handle.join().unwrap();
         bg_closure.join().unwrap();
+    }
+
+    #[test]
+    fn arch07_r2_reward_beneficiary_isolated_from_tracking_db() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_720_000u64;
+        let tip_hash = B256::repeat_byte(0xc1);
+        let caller = Address::repeat_byte(0x11);
+        let plain_pool = Address::repeat_byte(0x44);
+        let coinbase_pool = Address::repeat_byte(0x55);
+        let fee_recipient = Address::repeat_byte(0xfe);
+
+        // Plain pool: SLOAD(0) -> RETURN(32). Never touches COINBASE/fee_recipient.
+        let plain_code = vec![0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        // Coinbase-reading pool: COINBASE; BALANCE; POP; SLOAD(0) -> RETURN(32).
+        let coinbase_code = vec![
+            0x41, 0x31, 0x50, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let plain_bc = build_bytecode(plain_code).unwrap();
+        let coinbase_bc = build_bytecode(coinbase_code).unwrap();
+        let plain_h = plain_bc.hash_slow();
+        let coinbase_h = coinbase_bc.hash_slow();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![
+                (
+                    caller,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    plain_pool,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: plain_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    coinbase_pool,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: coinbase_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    fee_recipient,
+                    Some(AccountInfo {
+                        balance: U256::from(1_000u64),
+                        nonce: 0,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![
+                ((plain_pool, U256::ZERO), U256::from(777u64)),
+                ((coinbase_pool, U256::ZERO), U256::from(888u64)),
+            ],
+            vec![(plain_h, plain_bc), (coinbase_h, coinbase_bc)],
+            &[(tip_num, tip_hash)],
+        );
+
+        let core = RevmCoreInner::new(state_db, 2).unwrap();
+        let env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_600_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let make_req = |shared_overrides: Vec<WireMdbxAccountOverride>| WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            shared_state_overrides: shared_overrides,
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![caller],
+            edges: vec![
+                WireMdbxDirtyEdgeInput {
+                    id: Some("plain-pool".into()),
+                    from: caller,
+                    to: plain_pool,
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    gas_limit: 200_000,
+                    // Non-zero priority fee so standard REVM reward_beneficiary would credit coinbase!
+                    gas_price: Some(3_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![],
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("coinbase-pool".into()),
+                    from: caller,
+                    to: coinbase_pool,
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    gas_limit: 200_000,
+                    gas_price: Some(3_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![],
+                },
+            ],
+            max_threads: Some(2),
+            deadline_ms_from_now: Some(5_000),
+            skip_witness: false,
+            touched_accounts_aware: true,
+        };
+
+        // 1. Without fee_recipient override: plain_pool must NOT touch fee_recipient, while
+        //    coinbase_pool (which executed `COINBASE; BALANCE`) MUST record fee_recipient!
+        let resp1 = wire_codec::decode_mdbx_dirty_edge_resp(
+            &core
+                .price_dirty_edges_parallel_bin(&wire_codec::encode_mdbx_dirty_edge_req(
+                    &make_req(vec![]),
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp1.ok && resp1.results.len() == 2);
+        let r_plain = &resp1.results[0];
+        let r_cb = &resp1.results[1];
+        assert!(r_plain.ok && r_plain.status_ok && !r_plain.unwitnessed_account_read);
+        assert!(r_plain.touched_accounts.contains(&plain_pool));
+        assert!(
+            !r_plain.touched_accounts.contains(&fee_recipient),
+            "ARCH-07: probe without COINBASE/BALANCE must NOT pollute touched_accounts with fee_recipient: {:?}",
+            r_plain.touched_accounts
+        );
+        assert!(r_cb.ok && r_cb.status_ok && !r_cb.unwitnessed_account_read);
+        assert!(r_cb.touched_accounts.contains(&coinbase_pool));
+        assert!(
+            r_cb.touched_accounts.contains(&fee_recipient),
+            "ARCH-07: probe executing COINBASE; BALANCE MUST record fee_recipient in touched_accounts: {:?}",
+            r_cb.touched_accounts
+        );
+
+        // 2. With a Builder pre-tx balance override on fee_recipient:
+        //    plain_pool stays 100% cacheable (no witness cache busting!), while coinbase_pool
+        //    fails closed because it genuinely read the overridden fee_recipient!
+        let resp2 = wire_codec::decode_mdbx_dirty_edge_resp(
+            &core
+                .price_dirty_edges_parallel_bin(&wire_codec::encode_mdbx_dirty_edge_req(
+                    &make_req(vec![WireMdbxAccountOverride {
+                        address: fee_recipient,
+                        balance: Some(U256::from(999_999_999u64)),
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![],
+                    }]),
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp2.ok && resp2.results.len() == 2);
+        assert!(
+            !resp2.results[0].unwitnessed_account_read
+                && !resp2.results[0].witnessed_slots.is_empty()
+                && !resp2.results[0].touched_accounts.contains(&fee_recipient),
+            "ARCH-07: Builder coinbase balance override must NOT bust witness on plain pool probe"
+        );
+        assert!(
+            resp2.results[1].unwitnessed_account_read
+                && resp2.results[1].witnessed_slots.is_empty(),
+            "ARCH-07: coinbase-reading probe MUST fail closed when fee_recipient has a balance override"
+        );
+    }
+
+    #[test]
+    fn arch07_bulk_pool_true_yield_across_long_hot_frame_and_drops_mdbx_tx() {
+        // 1. `pause_bulk_if_hot_in_flight` MUST truly yield across a >20ms hot frame (> 4x 5ms slice)
+        //    rather than waking early after one 5ms timeout!
+        let hot_guard = HotInFlightGuard::enter();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_clone = Arc::clone(&woke);
+        let waiter = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            pause_bulk_if_hot_in_flight(None);
+            woke_clone.store(true, Ordering::SeqCst);
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(22));
+        assert!(
+            !woke.load(Ordering::SeqCst),
+            "ARCH-07: bulk worker must NOT resume while HOT_IN_FLIGHT > 0 even after >20ms"
+        );
+        let drop_time = Instant::now();
+        drop(hot_guard);
+        let parked_dur = waiter.join().unwrap();
+        let wake_lag = drop_time.elapsed();
+        assert!(
+            parked_dur >= Duration::from_millis(20),
+            "expected bulk worker to stay parked >= 20ms, got {parked_dur:?}"
+        );
+        assert!(
+            wake_lag < Duration::from_millis(50),
+            "expected prompt wakeup on HotInFlightGuard drop, lag={wake_lag:?}"
+        );
+
+        // 2. `run_bulk_parallel_with_init` MUST drop its MDBX RO txn (`init()` guard) BEFORE parking
+        //    on HOT_IDLE_CV AND at the end of every small chunk (never held across sleep or whole batch!).
+        struct FakeRoTxn {
+            live: Arc<AtomicUsize>,
+        }
+        impl Drop for FakeRoTxn {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let live_txns = Arc::new(AtomicUsize::new(0));
+        let opened_txns = Arc::new(AtomicUsize::new(0));
+        let saw_zero_live_during_hot = Arc::new(AtomicBool::new(false));
+        let hot_holder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        let live_for_init = Arc::clone(&live_txns);
+        let opened_for_init = Arc::clone(&opened_txns);
+        let live_for_f = Arc::clone(&live_txns);
+        let saw_zero_for_f = Arc::clone(&saw_zero_live_during_hot);
+        let holder_for_f = Arc::clone(&hot_holder_handle);
+
+        let out = run_bulk_parallel_with_init(
+            shared_bulk_pool(),
+            16,
+            1,
+            Some(Instant::now() + Duration::from_secs(2)),
+            || {
+                opened_for_init.fetch_add(1, Ordering::SeqCst);
+                live_for_init.fetch_add(1, Ordering::SeqCst);
+                FakeRoTxn {
+                    live: Arc::clone(&live_for_init),
+                }
+            },
+            |_tx, idx| {
+                if idx == 1 {
+                    // Enter hot frame right before idx == 2 forces a mid-chunk yield!
+                    let g = HotInFlightGuard::enter();
+                    let live_check = Arc::clone(&live_for_f);
+                    let saw_zero = Arc::clone(&saw_zero_for_f);
+                    let h = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(12));
+                        if live_check.load(Ordering::SeqCst) == 0 {
+                            saw_zero.store(true, Ordering::SeqCst);
+                        }
+                        drop(g);
+                    });
+                    *holder_for_f.lock().unwrap() = Some(h);
+                }
+                idx * 2
+            },
+        );
+        if let Some(h) = hot_holder_handle.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+        assert_eq!(out, (0..16).map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(
+            live_txns.load(Ordering::SeqCst),
+            0,
+            "all MDBX RO txns must be dropped upon exit"
+        );
+        assert!(
+            saw_zero_live_during_hot.load(Ordering::SeqCst),
+            "ARCH-07: bulk worker MUST drop its MDBX RO txn BEFORE sleeping on HOT_IDLE_CV"
+        );
+        assert!(
+            opened_txns.load(Ordering::SeqCst) >= 5,
+            "ARCH-07: 16 bulk probes with chunk=4 + 1 mid-chunk yield must open >= 5 short-lived RO txns, got {}",
+            opened_txns.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn p0_b1_two_stage_r3a_whale_extrapolation_beyond_192_weth_and_min_return_patching() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_720_100u64;
+        let tip_hash = B256::repeat_byte(0xc2);
+        let owner = Address::repeat_byte(0x10);
+        let weth = Address::repeat_byte(0xc0);
+        let exec_mono = Address::repeat_byte(0x21);
+        let exec_concave = Address::repeat_byte(0x22);
+        let one_weth = 1_000_000_000_000_000_000u128;
+
+        // Shared bytecode helper:
+        // Calldata layout (68 bytes):
+        //   [0..4]   selector
+        //   [4..36]  word0 = amountIn (patched via patch_offsets16=[20])
+        //   [36..68] word1 = minReturn (patched via min_return_offsets32=[36] = amountIn + 1)
+        // Verifies word1 == word0 + 1 (reverts otherwise!), then writes `pre + profit(x)` to slot 0
+        // of `profit_token` (using `self` as both executor & profit_token with pre_balance_slot=0).
+        //
+        // exec_mono: linear monotonic profit `x / 100` (1% return all the way up to 2048 WETH!).
+        //   CALLDATALOAD(4) [x]
+        //   DUP1 PUSH1 1 ADD CALLDATALOAD(36) EQ PUSH2 ok_pc JUMPI PUSH1 0 PUSH1 0 REVERT
+        //   JUMPDEST [x] PUSH1 100 SWAP1 DIV  // x / 100
+        //   PUSH1 0 SLOAD ADD PUSH1 0 SSTORE STOP
+        let mut mono_code: Vec<u8> = vec![
+            0x60, 0x04, 0x35, // x = calldataload(4)
+            0x80, 0x60, 0x01, 0x01, // x, x + 1
+            0x60, 0x24, 0x35, // x, x + 1, calldataload(36)
+            0x14, // x, eq
+            0x61, 0x00, 0x00, 0x57, // JUMPI ok
+            0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT
+        ];
+        let mono_ok_pc = mono_code.len() as u16;
+        mono_code[12] = (mono_ok_pc >> 8) as u8;
+        mono_code[13] = (mono_ok_pc & 0xff) as u8;
+        mono_code.extend_from_slice(&[
+            0x5b, // JUMPDEST [x]
+            0x60, 0x64, 0x90, 0x04, // x / 100
+            0x60, 0x00, 0x54, 0x01, // sload(0) + x / 100
+            0x60, 0x00, 0x55, // sstore(0, ...)
+            0x00, // STOP
+        ]);
+
+        // exec_concave: concave parabola peaking at 500 WETH!
+        //   if x >= 1000 WETH -> profit = 0
+        //   else profit = (1000 WETH - x) * x / (1000 WETH * 100)
+        //   (at x=64 -> 0.599 WETH; x=192 -> 1.551 WETH; x=256 -> 1.905 WETH; x=500 -> 2.500 WETH; x=1024 -> 0!)
+        let cap_1000 = U256::from(1_000u128 * one_weth).to_be_bytes::<32>();
+        let denom_100k = U256::from(100_000u128 * one_weth).to_be_bytes::<32>();
+        let mut concave_code: Vec<u8> = vec![
+            0x60, 0x04, 0x35, // [x]
+            0x80, // [x, x]
+            0x7f, // PUSH32 1000 WETH
+        ];
+        concave_code.extend_from_slice(&cap_1000);
+        concave_code.extend_from_slice(&[
+            0x11, // [x, x < 1000 WETH ?]  (GT(1000 WETH, x) -> 1000 WETH > x)
+            0x61, 0x00, 0x00, 0x57, // JUMPI pos_pc
+            0x50, 0x00, // POP; STOP (profit = 0)
+        ]);
+        let j_pos_idx = concave_code.len() - 5;
+        let pos_pc = concave_code.len() as u16;
+        concave_code[j_pos_idx] = (pos_pc >> 8) as u8;
+        concave_code[j_pos_idx + 1] = (pos_pc & 0xff) as u8;
+        concave_code.extend_from_slice(&[
+            0x5b, // JUMPDEST [x]
+            0x80, // [x, x]
+            0x7f, // PUSH32 1000 WETH
+        ]);
+        concave_code.extend_from_slice(&cap_1000);
+        concave_code.extend_from_slice(&[
+            0x03, // [x, 1000 WETH - x]
+            0x02, // [(1000 WETH - x) * x]
+            0x7f, // PUSH32 100_000 WETH
+        ]);
+        concave_code.extend_from_slice(&denom_100k);
+        concave_code.extend_from_slice(&[
+            0x90, 0x04, // profit = ((1000 WETH - x) * x) / (100_000 WETH)
+            0x60, 0x00, 0x54, 0x01, // sload(0) + profit
+            0x60, 0x00, 0x55, // sstore(0, ...)
+            0x00, // STOP
+        ]);
+
+        let mono_bc = build_bytecode(mono_code).unwrap();
+        let concave_bc = build_bytecode(concave_code).unwrap();
+        let mono_h = mono_bc.hash_slow();
+        let concave_h = concave_bc.hash_slow();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![
+                (
+                    owner,
+                    Some(AccountInfo {
+                        balance: U256::from(100u128 * one_weth),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    exec_mono,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: mono_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    exec_concave,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: concave_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![
+                ((exec_mono, U256::ZERO), U256::from(one_weth)),
+                ((exec_concave, U256::ZERO), U256::from(one_weth)),
+            ],
+            vec![(mono_h, mono_bc), (concave_h, concave_bc)],
+            &[(tip_num, tip_hash)],
+        );
+
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let coarse_grid: Vec<U256> = [
+            10_000_000_000_000_000u128,      // 0.01 WETH
+            60_000_000_000_000_000u128,      // 0.06 WETH
+            350_000_000_000_000_000u128,     // 0.35 WETH
+            2_000_000_000_000_000_000u128,   // 2 WETH
+            11_000_000_000_000_000_000u128,  // 11 WETH
+            64_000_000_000_000_000_000u128,  // 64 WETH
+        ]
+        .into_iter()
+        .map(U256::from)
+        .collect();
+        let cap_2048 = U256::from(2_048u128 * one_weth);
+
+        let req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: WireTargetEnv {
+                number: tip_num + 1,
+                timestamp: 1_798_600_000,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 1_000_000_000,
+                fee_recipient: Address::repeat_byte(0xfe),
+                prevrandao: None,
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                // Cycle 0: Monotonic whale up to 2048 WETH + requires min_return_offsets32=[36] == amount + 1!
+                WireMdbxR3aCycleInput {
+                    id: Some("whale-mono-2048".into()),
+                    profit_token: exec_mono,
+                    executor: exec_mono,
+                    owner,
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 400_000,
+                    gas_price: Some(1_000_000_000),
+                    value: U256::ZERO,
+                    max_amount_in: Some(cap_2048),
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![],
+                        min_return_offsets32: vec![36],
+                        template_calldata: vec![0u8; 68],
+                        amounts: coarse_grid.clone(),
+                    },
+                },
+                // Cycle 1: Concave whale peaking at 500 WETH (between 256 and 1024 WETH)!
+                WireMdbxR3aCycleInput {
+                    id: Some("whale-concave-500".into()),
+                    profit_token: exec_concave,
+                    executor: exec_concave,
+                    owner,
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 400_000,
+                    gas_price: Some(1_000_000_000),
+                    value: U256::ZERO,
+                    max_amount_in: Some(cap_2048),
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![],
+                        min_return_offsets32: vec![],
+                        template_calldata: vec![0u8; 68],
+                        amounts: coarse_grid,
+                    },
+                },
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::ZERO),
+                fine_top_k: Some(4),
+                fine_count: Some(4),
+            }),
+        };
+
+        // Round-trip through binary MSG 15 -> execute_r3a_sizing_bin -> MSG 16!
+        let req_bytes = wire_codec::encode_mdbx_r3a_req(&req);
+        let resp_bytes = core.execute_r3a_sizing_bin(&req_bytes).unwrap();
+        let resp = wire_codec::decode_mdbx_r3a_resp(&resp_bytes).unwrap();
+        assert!(resp.ok && resp.cycles.len() == 2);
+
+        // Cycle 0: Monotonic whale MUST extrapolate past 192 WETH (3x) all the way to 2048 WETH (32x)
+        // AND every single trial succeeded (proving min_return_offsets32=[36] patched `amount + 1`)!
+        let c0 = &resp.cycles[0];
+        assert!(c0.ok);
+        let b0 = c0
+            .two_stage
+            .as_ref()
+            .and_then(|ts| ts.best.as_ref())
+            .expect("whale-mono-2048 must find positive whale best");
+        assert!(
+            b0.best_amount > U256::from(192u128 * one_weth),
+            "P0-B1: monotonic whale must extrapolate beyond 192 WETH, got {}",
+            b0.best_amount
+        );
+        assert_eq!(
+            b0.best_amount, cap_2048,
+            "P0-B1: monotonic whale with cap=2048 WETH must reach 2048 WETH"
+        );
+        assert_eq!(b0.best_gross_abs, cap_2048 / U256::from(100u64));
+
+        // Cycle 1: Concave whale peaking at 500 WETH MUST extrapolate beyond 192 WETH & 256 WETH
+        // and parabolic-refine close to 500 WETH!
+        let c1 = &resp.cycles[1];
+        assert!(c1.ok);
+        let b1 = c1
+            .two_stage
+            .as_ref()
+            .and_then(|ts| ts.best.as_ref())
+            .expect("whale-concave-500 must find positive whale best");
+        assert!(
+            b1.best_amount >= U256::from(400u128 * one_weth)
+                && b1.best_amount <= U256::from(600u128 * one_weth),
+            "P0-B1: concave whale peak at 500 WETH must refine into [400, 600] WETH, got {}",
+            b1.best_amount
+        );
+        assert!(
+            b1.best_gross_abs > U256::from(2_300_000_000_000_000_000u128),
+            "expected > 2.3 WETH gross near 500 WETH peak, got {}",
+            b1.best_gross_abs
+        );
     }
 }

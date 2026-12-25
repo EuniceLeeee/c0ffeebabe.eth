@@ -4034,6 +4034,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
         return true;
       }
+      pendingDeferredRadar = undefined;
       applyRadarFullRebuild(snapshot, edges);
       return false;
     } catch {

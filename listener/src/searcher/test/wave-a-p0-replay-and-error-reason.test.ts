@@ -6,7 +6,7 @@ import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   appendChildOrderflowEvidenceArgs,
@@ -18,10 +18,16 @@ import {
 } from "../live-dryrun-replay-cli.js";
 import {
   loadLiveRunOrderflowIndex,
+  readLiveRunFlightRecorder,
   readLiveRunOrderflowFunnelRecords,
+  resolveLiveRunSelection,
   resolveOrderflowJournalDirForRun,
   type ResolvedLiveRunInfo,
 } from "../live-run-victim-selector.js";
+import {
+  loadStateStreamFramesPricedByBlock,
+  loadStateStreamPipelineFactsForRun,
+} from "../live-run-gap-report.js";
 import {
   ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED,
   ORDERFLOW_HEAD_FLAG_STATE_STREAM_TITAN_EU_CONNECTED,
@@ -43,7 +49,7 @@ import {
   type SelectorNativeFundingDefinition,
 } from "../venues/selector-native-funding-definition.js";
 import { selectorAssetOfferKey } from "../venues/selector-execution-keys.js";
-import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import { BackrunOverlayGraph, type NativeJointGraphSession } from "../backrun/backrun-overlay-graph.js";
 import {
   VictimOverlayEvaluator,
   formatStructuredEvalError,
@@ -1845,4 +1851,353 @@ test("P0-06: empty fault message and recorder safety net always emit non-empty s
   const parsed = JSON.parse(readFileSync(fp, "utf8").trim().split(/\r?\n/)[0]!) as Record<string, unknown>;
   assert.equal(parsed.lifecycleOutcome, "eval_error");
   assert.equal(parsed.reason, "eval:rpc_error_unspecified");
+});
+
+// ============================================================================
+// Wave A+ Hardening: ARCH-07 covers_all_hubs, P0-D4/D5 selector/gap-report/launcher
+// ============================================================================
+
+test("Wave A+ ARCH-07: BackrunOverlayGraph keeps warm frozen closure ready on long-tail overlay tokens without triggering rebuild", async () => {
+  const LONG_TAIL_TOK = "0x9999999999999999999999999999999999999999";
+  let buildSyncCalls = 0;
+  let buildAsyncCalls = 0;
+  let enumClosureAsyncCalls = 0;
+
+  const mockSession: NativeJointGraphSession = {
+    resetAndEnumerate: () => ({}),
+    updateAndEnumerate: () => ({}),
+    enumerateWithOverlay: () => ({}),
+    buildFrozenClosure: (hubs) => {
+      buildSyncCalls++;
+      return { baseRevision: 1, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.1 };
+    },
+    buildFrozenClosureAsync: async (hubs) => {
+      buildAsyncCalls++;
+      return { baseRevision: 1, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.1 };
+    },
+    enumerateWithFrozenClosure: () => ({}),
+    enumerateWithFrozenClosureAsync: async () => {
+      enumClosureAsyncCalls++;
+      return { stats: {}, cycles: [] };
+    },
+  };
+
+  const graph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+  const refIn = 20_000_000_000_000_000n;
+  const edgeA = makeTestEdge("edge-weth-usdc", POOL_A, WETH, USDC);
+  const edgeB = makeTestEdge("edge-usdc-weth", POOL_B, USDC, WETH);
+  const edgeTail = makeTestEdge(
+    "edge-weth-longtail",
+    "0x5555555555555555555555555555555555555555",
+    WETH,
+    LONG_TAIL_TOK,
+  );
+  const edgeTailReturn = makeTestEdge(
+    "edge-longtail-weth",
+    "0x6666666666666666666666666666666666666666",
+    LONG_TAIL_TOK,
+    WETH,
+  );
+
+  graph.applyPricing({
+    graph: { edges: [edgeA, edgeB, edgeTail, edgeTailReturn] },
+    sourceBlock: 26_700_000,
+    sourceBlockHash: "0x" + "11".repeat(32),
+    generation: 1,
+    effectiveMids: {
+      source: { number: 26_700_000, hash: "0x" + "11".repeat(32), generation: 1 },
+      reference: "default",
+      complete: true,
+      referenceWethInput: refIn,
+      wallMs: 0,
+      rows: new Map([
+        [
+          "edge-weth-usdc",
+          {
+            edgeId: "edge-weth-usdc",
+            status: "quoted",
+            amountIn: refIn,
+            amountOut: 50n * E6,
+            effectiveMid: Number(50n * E6) / Number(refIn),
+            instanceKey: POOL_A,
+            tokenIn: WETH,
+            tokenOut: USDC,
+          },
+        ],
+        [
+          "edge-usdc-weth",
+          {
+            edgeId: "edge-usdc-weth",
+            status: "quoted",
+            amountIn: 50n * E6,
+            amountOut: refIn,
+            effectiveMid: Number(refIn) / Number(50n * E6),
+            instanceKey: POOL_B,
+            tokenIn: USDC,
+            tokenOut: WETH,
+          },
+        ],
+        [
+          "edge-weth-longtail",
+          {
+            edgeId: "edge-weth-longtail",
+            status: "quoted",
+            amountIn: refIn,
+            amountOut: 100n * E18,
+            effectiveMid: Number(100n * E18) / Number(refIn),
+            instanceKey: "0x5555555555555555555555555555555555555555",
+            tokenIn: WETH,
+            tokenOut: LONG_TAIL_TOK,
+          },
+        ],
+        [
+          "edge-longtail-weth",
+          {
+            edgeId: "edge-longtail-weth",
+            status: "quoted",
+            amountIn: 100n * E18,
+            amountOut: refIn + 10n ** 15n,
+            effectiveMid: Number(refIn + 10n ** 15n) / Number(100n * E18),
+            instanceKey: "0x6666666666666666666666666666666666666666",
+            tokenIn: LONG_TAIL_TOK,
+            tokenOut: WETH,
+          },
+        ],
+      ]),
+    },
+  } as never);
+
+  // Build initial closure once over core hubs (WETH, USDC) — LONG_TAIL_TOK is NOT a hub!
+  graph.registerClosureHubTokens([WETH, USDC]);
+  await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+  assert.equal(buildAsyncCalls, 1);
+  assert.equal(buildSyncCalls, 0);
+
+  // Long-tail overlay token MUST still see closure as warm and NOT trigger any rebuild!
+  assert.equal(graph.hasReadyClosure([WETH, LONG_TAIL_TOK], true, 4), true);
+  await graph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: "edge-weth-longtail", amountIn: refIn, amountOut: 105n * E18 }],
+    { fundingTokens: [WETH], maxHops: 4, useFrozenClosure: true },
+  );
+  assert.equal(buildAsyncCalls, 1, "long-tail overlay token must NOT trigger full closure rebuild");
+  assert.equal(buildSyncCalls, 0);
+  assert.equal(enumClosureAsyncCalls, 1);
+});
+
+test("Wave A+ P0-D4/D5: run-contract.json releaseSha256/releaseDir, FlightRecorder 0700 sudo fallback, mergedStateDiff, and gap-report sudo streaming", async (t) => {
+  const base = makeTempDir(t, "wave-a-plus-d4d5-");
+  const runsRoot = join(base, "runs");
+  const fakeRelDir = join(base, "release-contract-only");
+  mkdirSync(fakeRelDir, { recursive: true });
+  const expectedSha = "a".repeat(64);
+
+  // 1. resolveLiveRunSelection reads releaseSha256 & releaseDir from run-contract.json cleanly
+  const runDir = createFakeLiveRun(runsRoot, "live-20261225-010000-contract", {
+    permitStatus: "stopped",
+    windowActivated: true,
+    request: { runId: "live-20261225-010000-contract" },
+  });
+  writeFileSync(
+    join(runDir, "run-contract.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      runId: "live-20261225-010000-contract",
+      releaseDir: fakeRelDir,
+      releaseSha256: expectedSha.toUpperCase(),
+    }) + "\n",
+    "utf8",
+  );
+  const resolved = resolveLiveRunSelection({ spec: runDir, runsRoot });
+  assert.equal(resolved.releaseSha256, expectedSha);
+  assert.equal(resolved.releaseDir, fakeRelDir);
+
+  // 2. readLiveRunFlightRecorder falls back to sudoReader on unreadable 0700 dir & reads mergedStateDiff
+  const MERGED_POOL = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const LEGACY_POOL = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  let sudoFrCalled = 0;
+  const frLoaded = readLiveRunFlightRecorder(runDir, {
+    isDirReadableDirectly: () => false,
+    sudoReader: (dir) => {
+      sudoFrCalled++;
+      assert.equal(dir, resolve(runDir));
+      return {
+        dbPath: join(dir, "flight-recorder", "index.sqlite"),
+        rows: [
+          {
+            trace_id: 1,
+            timestamp_ns: "1700000000000000000",
+            elapsed_us: 1200,
+            target_block: 205,
+            stage_id: 0,
+            stage_name: "S0_INGRESS",
+            source_name: "bombora",
+            stall_code: 0,
+            stall_name: "OK",
+            is_terminal: 1,
+            victim_key: "bombora:1",
+            victim_tx_hash: null,
+            stream_name: "bombora",
+            stream_seq: 1,
+            outcome: "no_cycle",
+            gross_wei: null,
+            net_wei: null,
+            payload_json: JSON.stringify({
+              streamName: "bombora",
+              seq: 1,
+              pricedAddresses: [POOL_A],
+              mergedStateDiff: { [MERGED_POOL]: { "0x0": "0x1" } },
+              stateDiff: { [LEGACY_POOL]: { "0x0": "0x1" } },
+            }),
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(sudoFrCalled, 1);
+  assert.equal(frLoaded.available, true);
+  assert.equal(frLoaded.sourceMode, "flight-recorder");
+  const frPriced205 = frLoaded.stateStreamPricedAddressesByBlock.get(205);
+  assert.ok(frPriced205?.has(POOL_A));
+  assert.ok(frPriced205?.has(MERGED_POOL), "FlightRecorder must read mergedStateDiff keys");
+  assert.equal(frPriced205?.has(LEGACY_POOL), false, "mergedStateDiff takes precedence over legacy stateDiff");
+
+  // 3. loadStateStreamPipelineFactsForRun supports usedSudoReader=true via sudoLineStreamer (never early-returns empty)
+  const sudoRunInfo: ResolvedLiveRunInfo = {
+    ...resolved,
+    usedSudoReader: true,
+  };
+  const facts = await loadStateStreamPipelineFactsForRun(sudoRunInfo, new Set([205]), {
+    sudoLineStreamer: async ({ target, filter, onLine }) => {
+      if (target === "events" && filter === "block_scan_result") {
+        onLine(JSON.stringify({ type: "block_scan_result", source_block: 204, stages: { enumeration: { status: "not-run" } } }));
+        return true;
+      }
+      if (target === "state-stream-frames" && filter === "frame_lifecycle_facts") {
+        onLine(
+          JSON.stringify({
+            type: "frame_lifecycle",
+            targetBlock: 205,
+            recordingFacts: {
+              r2Quotes: [{ edgeId: "e-sudo-1", source: "probed" }],
+              enumTable: [{ edgeId: "e-sudo-1", status: "admitted" }],
+            },
+          }),
+        );
+        return true;
+      }
+      return false;
+    },
+  });
+  assert.equal(facts.available, true, "0700 sudo run must load pipeline facts instead of returning empty");
+  assert.equal(facts.blockScanNotRunBlocks.has(205), true);
+  assert.equal(facts.globalEdgeStats.get("e-sudo-1")?.r2Probed, 1);
+  assert.equal(facts.globalEdgeStats.get("e-sudo-1")?.enumTableAdmitted, 1);
+
+  // 4. loadStateStreamFramesPricedByBlock extracts mergedStateDiff (and legacy stateDiff fallback) on direct + sudo paths
+  const directFramesPath = join(runDir, "state-stream-frames.jsonl");
+  writeFileSync(
+    directFramesPath,
+    [
+      JSON.stringify({
+        type: "frame",
+        frame: {
+          targetBlock: 205,
+          pricedAddresses: [POOL_A],
+          mergedStateDiff: { [MERGED_POOL]: { "0x0": "0x1" } },
+          stateDiff: { [LEGACY_POOL]: { "0x0": "0x1" } },
+        },
+      }),
+      JSON.stringify({
+        type: "frame",
+        frame: {
+          targetBlock: 206,
+          pricedAddresses: [],
+          stateDiff: { [LEGACY_POOL]: { "0x0": "0x2" } },
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const directPriced = await loadStateStreamFramesPricedByBlock(
+    { ...resolved, usedSudoReader: false },
+    new Set([205, 206]),
+  );
+  assert.ok(directPriced.get(205)?.has(POOL_A));
+  assert.ok(directPriced.get(205)?.has(MERGED_POOL), "must extract mergedStateDiff addresses");
+  assert.equal(directPriced.get(205)?.has(LEGACY_POOL), false, "must prefer mergedStateDiff over legacy stateDiff");
+  assert.ok(directPriced.get(206)?.has(LEGACY_POOL), "must fallback to legacy stateDiff when mergedStateDiff absent");
+
+  const sudoPriced = await loadStateStreamFramesPricedByBlock(sudoRunInfo, new Set([205]), {
+    sudoLineStreamer: async ({ target, filter, onLine }) => {
+      assert.equal(target, "state-stream-frames");
+      assert.equal(filter, "priced_or_diff");
+      onLine(
+        JSON.stringify({
+          type: "frame",
+          frame: {
+            targetBlock: 205,
+            pricedAddresses: [POOL_B],
+            mergedStateDiff: { [MERGED_POOL]: { "0x0": "0x3" } },
+          },
+        }),
+      );
+      return true;
+    },
+  });
+  assert.ok(sudoPriced.get(205)?.has(POOL_B));
+  assert.ok(sudoPriced.get(205)?.has(MERGED_POOL));
+
+  // 5. bounded-live-launcher.mjs helpers: SEARCHER_AUTHORIZED_RUN_DIR, releaseDir/releaseSha256, live mdbx default, offline exit sqlite
+  const launcherUrl = pathToFileURL(resolve(LISTENER_DIR, "../scripts/bounded-live-launcher.mjs")).href;
+  const launcher = (await import(launcherUrl)) as {
+    resolveLiveHotEngineMode: (cfg?: Record<string, string>, chk?: Record<string, string>) => string | undefined;
+    buildRunContractRecord: (arg: Record<string, unknown>) => Record<string, unknown>;
+    buildLaunchedSearcherEnv: (arg: Record<string, unknown>) => Record<string, string>;
+    materializeFlightRecorderSqliteOnExit: (arg: Record<string, unknown>) => Record<string, unknown>;
+  };
+
+  assert.equal(launcher.resolveLiveHotEngineMode({}, { mdbxStateDb: "/mnt/reth/mainnet/db" }), "mdbx");
+  assert.equal(launcher.resolveLiveHotEngineMode({}, { mdbxStateDb: "1" }), "mdbx");
+  assert.equal(launcher.resolveLiveHotEngineMode({}, { mdbxStateDb: "0" }), undefined);
+  assert.equal(
+    launcher.resolveLiveHotEngineMode(
+      { SEARCHER_HOT_ENGINE_MODE: "mdbx" },
+      { hotEngineMode: "phase1-bin", mdbxStateDb: "/mnt/reth/mainnet/db" },
+    ),
+    "phase1-bin",
+  );
+
+  const launchedEnv = launcher.buildLaunchedSearcherEnv({
+    run: runDir,
+    config: { SEARCHER_AUTHORIZED_RUN_DIR: "/evil/override" },
+    check: { endpoint: "http://127.0.0.1:8545", mdbxStateDb: "/mnt/reth/mainnet/db" },
+    secret: "0x" + "1".repeat(64),
+    credentialEnv: { SEARCHER_AUTHORIZED_RUN_DIR: "/evil/cred" },
+    release: { head: "a".repeat(40) },
+    isSql: true,
+    runReady: null,
+  });
+  assert.equal(launchedEnv.SEARCHER_AUTHORIZED_RUN_DIR, runDir);
+  assert.equal(launchedEnv.SEARCHER_HOT_ENGINE_MODE, "mdbx");
+
+  const contractRec = launcher.buildRunContractRecord({
+    isSql: true,
+    request: { runId: "live-test", blocks: 10 },
+    profile: { wallet: OWNER, executor: EXECUTOR, release: fakeRelDir, releaseSha256: expectedSha },
+    release: { sourceBundleSha256: "b".repeat(64), ready24: { rows: 1 }, priceSource: "native-fresh" },
+    window: { permit: { mode: "backrun", minimumBalanceWei: "1" } },
+    config: {},
+    check: { balance: 10n },
+    strategy: "backrun",
+    resumePrices: "0",
+    runReady: null,
+    now: 1_700_000_000_000,
+  });
+  assert.equal(contractRec.releaseDir, fakeRelDir);
+  assert.equal(contractRec.releaseSha256, expectedSha);
+
+  // Offline sqlite materializer skips cleanly when flight-recorder dir or segments are absent
+  const skipRes = launcher.materializeFlightRecorderSqliteOnExit({ runDir });
+  assert.equal(skipRes.status, "skipped");
+  assert.equal(skipRes.indexed, false);
 });

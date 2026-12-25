@@ -27,6 +27,8 @@ import {
   HexBytesLruCache,
   MAX_TOUCHED_ACCOUNTS,
   MAX_WITNESSED_SLOTS,
+  MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32,
+  MDBX_REQ_FLAG_HAS_DEADLINE,
   MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE,
   MSG_MDBX_DIRTY_EDGE_REQ,
   MSG_MDBX_DIRTY_EDGE_RESP,
@@ -1435,6 +1437,96 @@ test("R2 P0-04 EthSimulateV1Simulator.simulateStartupPrefixBatch Case A (inner B
     assert.equal(bridge.getMetrics().jsonWireHits, 0, "all 5 batches executed over binary wire");
   } finally {
     if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    if (prevEnv === undefined) delete process.env.SEARCHER_MDBX_BIN_WIRE;
+    else process.env.SEARCHER_MDBX_BIN_WIRE = prevEnv;
+  }
+});
+
+test("P0-C8 MSG 15 bridge forwards minReturnOffsets32 on binary wire and never turns deadlineMsFromNow=0 into infinite timeout", async () => {
+  const prevEnv = process.env.SEARCHER_MDBX_BIN_WIRE;
+  delete process.env.SEARCHER_MDBX_BIN_WIRE;
+  try {
+    const mock = createMockEngineCtor({ supportBin: true });
+    const bridge = new RustRevmStateBridge({ mdbxPath: null, engineCtor: mock.ctor });
+
+    const res = await bridge.tryExecuteR3aBatch({
+      parentNumber: 26_691_000,
+      parentHash: PARENT_HASH,
+      targetEnv: SAMPLE_ENV,
+      deadlineMsFromNow: 120,
+      cycles: [
+        {
+          id: "cyc-minret",
+          profitToken: POOL,
+          executor: EXECUTOR,
+          owner: OWNER,
+          templateCalldataHex: `0x11111111${"00".repeat(96)}`,
+          patchOffsets16: [4],
+          patchOffsets32: [20],
+          minReturnOffsets32: [52, 84],
+          amountsHex: ["0xfa"],
+          preBalanceSlot: slotHex(0n),
+          gasLimit: 500_000,
+        },
+      ],
+    });
+    assert.equal(res.kind, "executed");
+    assert.equal(mock.counts.r3aBin, 1);
+    assert.deepEqual(mock.lastR3aReq.value?.cycles[0]?.minReturnOffsets32, [52, 84]);
+    assert.ok(
+      typeof mock.lastR3aReq.value?.deadlineMsFromNow === "number" &&
+        mock.lastR3aReq.value.deadlineMsFromNow > 0 &&
+        mock.lastR3aReq.value.deadlineMsFromNow <= 120,
+    );
+
+    // Direct wire check: deadlineMsFromNow=0 MUST encode HAS_DEADLINE=1 & decode back as 0 (not undefined)
+    const encodedZero = encodeMdbxR3aReqBin({
+      chainId: 1,
+      parentHash: PARENT_HASH,
+      targetEnv: SAMPLE_ENV,
+      deadlineMsFromNow: 0,
+      cycles: [
+        {
+          id: "cyc-zero-dl",
+          profitToken: POOL,
+          executor: EXECUTOR,
+          owner: OWNER,
+          templateCalldataHex: `0x11111111${"00".repeat(96)}`,
+          patchOffsets16: [4],
+          patchOffsets32: [20],
+          minReturnOffsets32: [52],
+          amountsHex: ["0xfa"],
+        },
+      ],
+    });
+    assert.equal((encodedZero[7]! & MDBX_REQ_FLAG_HAS_DEADLINE) !== 0, true);
+    assert.equal(MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32, 1 << 6);
+    const decodedZero = decodeMdbxR3aReqBin(encodedZero);
+    assert.equal(decodedZero.deadlineMsFromNow, 0);
+    assert.deepEqual(decodedZero.cycles[0]!.minReturnOffsets32, [52]);
+
+    // Bridge dispatch check: deadlineMsFromNow=0 MUST fail closed immediately with deadline-expired
+    const expired = await bridge.tryExecuteR3aBatch({
+      parentNumber: 26_691_000,
+      parentHash: PARENT_HASH,
+      targetEnv: SAMPLE_ENV,
+      deadlineMsFromNow: 0,
+      cycles: [
+        {
+          id: "cyc-expired",
+          profitToken: POOL,
+          executor: EXECUTOR,
+          owner: OWNER,
+          templateCalldataHex: `0x11111111${"00".repeat(32)}`,
+          patchOffsets16: [4],
+          amountsHex: ["0xfa"],
+        },
+      ],
+    });
+    assert.equal(expired.kind, "fallback");
+    assert.equal(expired.reason, "deadline-expired");
+    assert.equal(mock.counts.r3aBin, 1, "expired deadlineMsFromNow=0 must not dispatch to engine");
+  } finally {
     if (prevEnv === undefined) delete process.env.SEARCHER_MDBX_BIN_WIRE;
     else process.env.SEARCHER_MDBX_BIN_WIRE = prevEnv;
   }

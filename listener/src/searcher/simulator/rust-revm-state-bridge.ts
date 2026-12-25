@@ -14,12 +14,16 @@ import {
   encodeMdbxR3aReqBin,
   EncodedMdbxOverridesCache,
   HexBytesLruCache,
+  MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32,
+  MDBX_REQ_FLAG_HAS_DEADLINE,
   type MdbxR3aPrunedStage,
   type MdbxR3aTwoStageConfig,
   type MdbxWireR3aCycleInput,
   type MdbxWireR3aCycleOutcome,
   type MdbxWireR3aTrialOutcome,
 } from "./hot-wire-codec.js";
+
+export { MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32, MDBX_REQ_FLAG_HAS_DEADLINE };
 
 export type {
   MdbxR3aPrunedStage,

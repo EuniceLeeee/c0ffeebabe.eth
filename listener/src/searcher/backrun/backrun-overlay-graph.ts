@@ -3191,7 +3191,7 @@ export class BackrunOverlayGraph {
    * that does not depend on the victim is never returned to the backrun stage.
    */
   private closureCoversOverlayTokens(
-    overlayHubTokens: readonly string[],
+    _overlayHubTokens: readonly string[],
     allowProtocolRepeats: boolean,
     neededBaseHops: number,
   ): boolean {
@@ -3199,10 +3199,8 @@ export class BackrunOverlayGraph {
     if (this.closureBuiltRevision !== this.closureBaseRevision) return false;
     if (allowProtocolRepeats && !this.closureBuiltAllowProtocolRepeats) return false;
     if (this.closureBuiltMaxBaseHops < neededBaseHops) return false;
-    for (const tok of overlayHubTokens) {
-      const tid = this.tokenIdByAddr.get(tok.toLowerCase());
-      if (tid !== undefined && !this.closureBuiltHubTokenIds.has(tid)) return false;
-    }
+    // ARCH-07: Lossless Factored B&B queries any token endpoint directly against the base graph
+    // without requiring every long-tail overlay token to be pre-materialized in `closureBuiltHubTokenIds`.
     return true;
   }
 
@@ -3314,7 +3312,7 @@ export class BackrunOverlayGraph {
    * libuv worker thread with 0ms Node.js main-thread blocking.
    */
   private hasReadyClosureLower(
-    overlayHubTokensLower: readonly string[],
+    _overlayHubTokensLower: readonly string[],
     allowProtocolRepeats: boolean,
     maxHops: number,
   ): boolean {
@@ -3323,10 +3321,7 @@ export class BackrunOverlayGraph {
     if (allowProtocolRepeats && !this.closureBuiltAllowProtocolRepeats) return false;
     const neededBaseHops = Math.max(1, Math.min(5, Math.trunc(maxHops) - 1));
     if (this.closureBuiltMaxBaseHops < neededBaseHops) return false;
-    for (let i = 0; i < overlayHubTokensLower.length; i++) {
-      const tid = this.tokenIdByAddr.get(overlayHubTokensLower[i]!);
-      if (tid !== undefined && !this.closureBuiltHubTokenIds.has(tid)) return false;
-    }
+    // ARCH-07: Obsolete hub-membership check removed — avoids ~11ms full closure rebuilds on long-tail tokens.
     return true;
   }
 

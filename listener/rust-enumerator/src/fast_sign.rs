@@ -5,9 +5,16 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rlp::{Encodable, Header};
-use napi::{Error, Result};
+#[cfg(feature = "napi")]
 use napi_derive::napi;
 use secp256k1::{Message, Secp256k1, SecretKey, SignOnly};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[inline]
+fn err_msg(msg: impl Into<String>) -> String {
+    msg.into()
+}
 
 /// Half of the secp256k1 curve order `N / 2` for EIP-2 canonical low-S verification.
 /// `N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141`
@@ -35,14 +42,14 @@ fn zeroize_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-#[napi(object)]
+#[cfg_attr(feature = "napi", napi(object))]
 #[derive(Clone, Debug)]
 pub struct AccessListItemInput {
     pub address: String,
     pub storage_keys: Vec<String>,
 }
 
-#[napi(object)]
+#[cfg_attr(feature = "napi", napi(object))]
 #[derive(Clone, Debug)]
 pub struct FastSignEip1559Input {
     pub private_key_hex: String,
@@ -57,7 +64,7 @@ pub struct FastSignEip1559Input {
     pub access_list: Option<Vec<AccessListItemInput>>,
 }
 
-#[napi(object)]
+#[cfg_attr(feature = "napi", napi(object))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastSignEip1559Output {
     pub signed_tx_hex: String,
@@ -67,7 +74,7 @@ pub struct FastSignEip1559Output {
 fn parse_u256_dec_or_hex(raw: &str, field: &str) -> Result<U256> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::from_reason(format!("fast_sign: empty {field}")));
+        return Err(err_msg(format!("fast_sign: empty {field}")));
     }
     if let Some(hex_str) = trimmed
         .strip_prefix("0x")
@@ -84,16 +91,14 @@ fn parse_u256_dec_or_hex(raw: &str, field: &str) -> Result<U256> {
             hex_str
         };
         let bytes = hex::decode(even)
-            .map_err(|e| Error::from_reason(format!("fast_sign: invalid hex {field}: {e}")))?;
+            .map_err(|e| err_msg(format!("fast_sign: invalid hex {field}: {e}")))?;
         if bytes.len() > 32 {
-            return Err(Error::from_reason(format!(
-                "fast_sign: {field} exceeds 32 bytes"
-            )));
+            return Err(err_msg(format!("fast_sign: {field} exceeds 32 bytes")));
         }
         Ok(U256::from_be_slice(&bytes))
     } else {
         U256::from_str(trimmed)
-            .map_err(|e| Error::from_reason(format!("fast_sign: invalid decimal {field}: {e}")))
+            .map_err(|e| err_msg(format!("fast_sign: invalid decimal {field}: {e}")))
     }
 }
 
@@ -107,11 +112,9 @@ fn parse_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     if body.len() % 2 != 0 {
-        return Err(Error::from_reason(format!(
-            "fast_sign: odd-length hex in {field}"
-        )));
+        return Err(err_msg(format!("fast_sign: odd-length hex in {field}")));
     }
-    hex::decode(body).map_err(|e| Error::from_reason(format!("fast_sign: invalid hex {field}: {e}")))
+    hex::decode(body).map_err(|e| err_msg(format!("fast_sign: invalid hex {field}: {e}")))
 }
 
 fn parse_optional_to(raw: &str) -> Result<Option<Address>> {
@@ -121,7 +124,7 @@ fn parse_optional_to(raw: &str) -> Result<Option<Address>> {
     }
     Address::from_str(trimmed)
         .map(Some)
-        .map_err(|e| Error::from_reason(format!("fast_sign: invalid to address: {e}")))
+        .map_err(|e| err_msg(format!("fast_sign: invalid to address: {e}")))
 }
 
 fn parse_access_list(
@@ -133,12 +136,11 @@ fn parse_access_list(
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
         let addr = Address::from_str(item.address.trim())
-            .map_err(|e| Error::from_reason(format!("fast_sign: invalid accessList address: {e}")))?;
+            .map_err(|e| err_msg(format!("fast_sign: invalid accessList address: {e}")))?;
         let mut keys = Vec::with_capacity(item.storage_keys.len());
         for k in &item.storage_keys {
-            let key = B256::from_str(k.trim()).map_err(|e| {
-                Error::from_reason(format!("fast_sign: invalid accessList storageKey: {e}"))
-            })?;
+            let key = B256::from_str(k.trim())
+                .map_err(|e| err_msg(format!("fast_sign: invalid accessList storageKey: {e}")))?;
             keys.push(key);
         }
         parsed.push((addr, keys));
@@ -155,7 +157,7 @@ fn parse_secret_key_zeroizing(private_key_hex: &str) -> Result<SecretKey> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     if body.len() != 64 {
-        return Err(Error::from_reason(
+        return Err(err_msg(
             "fast_sign: privateKeyHex must be 32 bytes (64 hex chars)",
         ));
     }
@@ -163,13 +165,11 @@ fn parse_secret_key_zeroizing(private_key_hex: &str) -> Result<SecretKey> {
     let decode_res = hex::decode_to_slice(body, &mut sk_bytes);
     if let Err(e) = decode_res {
         zeroize_bytes(&mut sk_bytes);
-        return Err(Error::from_reason(format!(
-            "fast_sign: invalid privateKeyHex: {e}"
-        )));
+        return Err(err_msg(format!("fast_sign: invalid privateKeyHex: {e}")));
     }
     let sk_res = SecretKey::from_byte_array(sk_bytes);
     zeroize_bytes(&mut sk_bytes);
-    sk_res.map_err(|e| Error::from_reason(format!("fast_sign: invalid secp256k1 secret key: {e}")))
+    sk_res.map_err(|e| err_msg(format!("fast_sign: invalid secp256k1 secret key: {e}")))
 }
 
 /// RLP-encode a non-negative integer (`U256`) with all leading zero bytes stripped.
@@ -304,7 +304,7 @@ pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSign
     let (recid, compact) = sig.serialize_compact();
     let y_parity_i32: i32 = recid.into();
     if y_parity_i32 != 0 && y_parity_i32 != 1 {
-        return Err(Error::from_reason(format!(
+        return Err(err_msg(format!(
             "fast_sign: unexpected recovery id {y_parity_i32}"
         )));
     }
@@ -318,9 +318,7 @@ pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSign
     // Defensive EIP-2 canonical low-S check (libsecp256k1 always normalizes to low-S).
     let s_val = U256::from_be_bytes(s_bytes);
     if s_val.is_zero() || s_val > SECP256K1_HALF_ORDER {
-        return Err(Error::from_reason(
-            "fast_sign: non-canonical high-S ECDSA signature",
-        ));
+        return Err(err_msg("fast_sign: non-canonical high-S ECDSA signature"));
     }
 
     y_parity.encode(&mut fields);
@@ -360,7 +358,7 @@ pub fn fast_sign_flashbots_header_impl(
     body_hash_hex[0] = b'0';
     body_hash_hex[1] = b'x';
     hex::encode_to_slice(body_hash.as_slice(), &mut body_hash_hex[2..])
-        .map_err(|e| Error::from_reason(format!("fast_sign: hex encode failed: {e}")))?;
+        .map_err(|e| err_msg(format!("fast_sign: hex encode failed: {e}")))?;
 
     let mut prefixed = [0u8; 28 + 66];
     prefixed[..28].copy_from_slice(EIP191_PREFIX_66);
@@ -373,15 +371,13 @@ pub fn fast_sign_flashbots_header_impl(
     let (recid, compact) = sig.serialize_compact();
     let recid_i32: i32 = recid.into();
     if recid_i32 != 0 && recid_i32 != 1 {
-        return Err(Error::from_reason(format!(
+        return Err(err_msg(format!(
             "fast_sign: unexpected recovery id {recid_i32}"
         )));
     }
     let s_val = U256::from_be_slice(&compact[32..64]);
     if s_val.is_zero() || s_val > SECP256K1_HALF_ORDER {
-        return Err(Error::from_reason(
-            "fast_sign: non-canonical high-S ECDSA signature",
-        ));
+        return Err(err_msg("fast_sign: non-canonical high-S ECDSA signature"));
     }
 
     let mut out65 = [0u8; 65];

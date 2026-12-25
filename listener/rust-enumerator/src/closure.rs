@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOr
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use napi::{Error, Result};
 use num_bigint::BigUint;
 use rayon::prelude::*;
 
@@ -583,7 +582,7 @@ impl FrozenClosureTable {
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
         max_base_hops: u8,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, String> {
         shared_hot_pool().install(|| {
             #[cfg(test)]
             {
@@ -600,11 +599,12 @@ impl FrozenClosureTable {
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
         max_base_hops: u8,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, String> {
         if !session.is_valid() {
-            return Err(Error::from_reason(
-                "joint graph session must be initialized before building frozen closure",
-            ));
+            return Err(
+                "joint graph session must be initialized before building frozen closure"
+                    .to_string(),
+            );
         }
 
         let tokens_len = session.token_names().len();
@@ -4428,9 +4428,9 @@ pub(crate) fn enumerate_with_frozen_closure_slices<F>(
     table: &FrozenClosureTable,
     overlay: CompactJointOverlaySlices<'_>,
     mut emit: F,
-) -> Result<EnumerationStats>
+) -> std::result::Result<EnumerationStats, String>
 where
-    F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    F: FnMut(&[usize], &BigUint, &BigUint) -> std::result::Result<(), String>,
 {
     let _hot_guard = HotInFlightGuard::enter();
     // P0-05: Execute ALL hot closure compute (both `eff_threads == 1` and `eff_threads > 1`,
@@ -4456,11 +4456,12 @@ fn enumerate_with_frozen_closure_slices_compute(
     session: &JointSessionState,
     table: &FrozenClosureTable,
     overlay: CompactJointOverlaySlices<'_>,
-) -> Result<(EnumerationStats, Vec<(Vec<usize>, BigUint, BigUint)>)> {
+) -> std::result::Result<(EnumerationStats, Vec<(Vec<usize>, BigUint, BigUint)>), String> {
     if !session.is_valid() {
-        return Err(Error::from_reason(
-            "joint graph session must be initialized with reset before closure enumeration",
-        ));
+        return Err(
+            "joint graph session must be initialized with reset before closure enumeration"
+                .to_string(),
+        );
     }
     validate_joint_options(
         overlay.hop_tokens_per_step,
@@ -4494,7 +4495,7 @@ fn enumerate_with_frozen_closure_slices_compute(
         || overlay.signal_buys.len() != overlay.signal_sells.len()
         || overlay.overlay_role_mask.is_some_and(|m| m.len() != ov_count)
     {
-        return Err(Error::from_reason("malformed compact joint overlay input"));
+        return Err("malformed compact joint overlay input".to_string());
     }
 
     let edges = session.edges();
@@ -4513,9 +4514,9 @@ fn enumerate_with_frozen_closure_slices_compute(
         let idx_u32 = overlay.indices[i];
         let idx = idx_u32 as usize;
         if idx >= quote_count || !slot_active[idx] {
-            return Err(Error::from_reason(
-                "compact joint overlay targets inactive or out-of-bounds slot",
-            ));
+            return Err(
+                "compact joint overlay targets inactive or out-of-bounds slot".to_string(),
+            );
         }
         let base = i * 4;
         let o0 = overlay.bigint_offsets[base];
@@ -4524,9 +4525,7 @@ fn enumerate_with_frozen_closure_slices_compute(
         let o3 = overlay.bigint_offsets[base + 3];
         let o4 = overlay.bigint_offsets[base + 4];
         if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
-            return Err(Error::from_reason(
-                "compact joint overlay bigint offsets out of bounds",
-            ));
+            return Err("compact joint overlay bigint offsets out of bounds".to_string());
         }
 
         masked_base_bits[idx >> 6] |= 1u64 << (idx & 63);
@@ -5863,8 +5862,15 @@ fn prepare_4hop_group(
             }
         }
         // Cover (E1-base, T-mega): O(1) exact `ub2_base(v -> m2) * r2` skips `in_pairs(m2)` in 1ns!
-        let forbid_u_m1 = if ctx.allow_repeated_tokens
-            || (ctx.allow_protocol_repeats && g.any_proto)
+        // P0-C7: Do NOT forbid `m1 == u` when `e1` (`v -base-> u`) is a protocol edge (or when
+        // `e3` (`m2 -ov-> u`) is a protocol edge), so legitimate 4-hop ERC-4626 protocol-repeat
+        // cycles `u -> v -proto-> u -> m2 -> u` are never erroneously pruned!
+        let v_to_u_has_base_proto = ctx
+            .table
+            .pair_span(v, u)
+            .is_some_and(|span| span.has_proto);
+        let base_forbid_u_m1 = if ctx.allow_repeated_tokens
+            || (ctx.allow_protocol_repeats && (g.any_proto || v_to_u_has_base_proto))
         {
             u32::MAX
         } else {
@@ -5914,6 +5920,17 @@ fn prepare_4hop_group(
                     try_m1(ctx.pair_groups[g1_idx].from);
                 }
             }
+            let m2_to_u_has_ov_proto = ctx.allow_protocol_repeats
+                && base_forbid_u_m1 != u32::MAX
+                && ctx
+                    .group_by_pair
+                    .get(&pair_key(m2, u))
+                    .is_some_and(|&ov_idx| ctx.pair_groups[ov_idx].any_proto);
+            let forbid_u_m1 = if m2_to_u_has_ov_proto {
+                u32::MAX
+            } else {
+                base_forbid_u_m1
+            };
             // Exact O(1) skip for `(v -base-> m1 -base-> m2 -ov(r2)-> u)` using precomputed `ub2[m2][v]`!
             if let Some(ub2_vm2) =
                 ctx.table
@@ -6077,9 +6094,9 @@ fn flush_capped_buckets<F>(
     cap: usize,
     eff_threads: usize,
     emit: &mut F,
-) -> Result<usize>
+) -> std::result::Result<usize, String>
 where
-    F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    F: FnMut(&[usize], &BigUint, &BigUint) -> std::result::Result<(), String>,
 {
     let mut sorted_buckets: [Vec<KeptCycleEntry>; HOP_BUCKET_COUNT] =
         std::array::from_fn(|_| Vec::new());
@@ -6651,7 +6668,7 @@ pub(crate) fn build_frozen_closure_timed(
     hub_tokens: &[u32],
     allow_protocol_repeats: bool,
     max_base_hops: u8,
-) -> Result<(FrozenClosureTable, FrozenClosureStats)> {
+) -> std::result::Result<(FrozenClosureTable, FrozenClosureStats), String> {
     let started = Instant::now();
     let table =
         FrozenClosureTable::build(session, hub_tokens, allow_protocol_repeats, max_base_hops)?;
@@ -7553,9 +7570,10 @@ mod tests {
             .unwrap();
         assert_eq!(stats.hub_count, 96, "must NEVER cap at 64 hubs");
 
-        // Intra-block overlay touches previously unseen hubs 96 and 97!
-        // Lazy expansion must cover ALL 96 existing hubs + new hubs 96 & 97 (= 98 hubs total)
-        // and emit the profitable 3-hop cycle `0 -> 96 -> 97 -> 0`!
+        // ARCH-07: Intra-block overlay touching previously unseen long-tail tokens 96 & 97 must
+        // STILL emit the exact profitable 3-hop cycle `0 -> 96 -> 97 -> 0` via lossless
+        // `OwnedSparse` WITHOUT triggering a wasted full FrozenClosureTable rebuild!
+        let cached_before = session.frozen_closure().unwrap();
         let cycles = run_closure_overlay(
             &session,
             &[(e_96_97 as u32, true, 10_500, 10_000, 1)],
@@ -7568,10 +7586,14 @@ mod tests {
         );
         assert!(
             cycles.iter().any(|c| c.0.contains(&e_96_97) && c.0.contains(&e_97_0)),
-            "intra-block new hub cycle must be covered without 64-hub truncation"
+            "intra-block new hub cycle must be covered losslessly via OwnedSparse without 64-hub truncation"
         );
-        let expanded_hubs = session.frozen_closure().unwrap().hub_tokens().len();
-        assert_eq!(expanded_hubs, 98, "lazy rebuild must keep all 96 + 2 new hubs");
+        let cached_after = session.frozen_closure().unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_before, &cached_after),
+            "ARCH-07: long-tail overlay token must NOT trigger wasted FrozenClosureTable rebuild"
+        );
+        assert_eq!(cached_after.hub_tokens().len(), 96);
 
         // 2. Verify 520 hubs seamlessly index and query with ZERO hub cap!
         let big_n = 520usize;
@@ -8555,5 +8577,116 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn p0_c7_4hop_erc4626_protocol_repeat_survives_skip_base_scan_mega_in_ov() {
+        // Construct a graph that forces `prepare_4hop_group` into BOTH `skip_base_scan == true`
+        // (`need_proto_cover == false`) AND `ub2_u.mega_in_ov` (`in_deg(m2) > 256`):
+        // - u = 0 (WETH, funding), v = 1 (vault share, dense-out hub), m2 = 2 (mega-hub, in_deg > 256)
+        // - e0 (0 -> 1): non-protocol overlay (g.any_proto == false), base 0.90 -> overlay 1.01
+        // - e1 (1 -> 0): ERC-4626 protocol base edge (`is_protocol == true`), rate 1.01
+        // - e2 (0 -> 2): non-protocol base edge, rate 1.01
+        // - e3 (2 -> 0): non-protocol overlay in `mega_in_ov`, base 0.50 -> overlay 1.02
+        // - 270 low-rate filler tokens 3..273 with `v -> t` (0.10) and `t -> m2` (0.10) so:
+        //   * `v` is a dense-out hub, `in_deg(m2) = 271 > 256`,
+        //   * base-only `ub3_any(v -> u)` <= 1.01*1.01*0.50 = 0.51 < 1.001 (`skip_base_scan = true`, `need_proto_cover = false`),
+        //   * avoiding `m1 == u`, `base_ub2(v -> m2, forbid=u)` = 0.01 -> `1.01 * 0.01 * 1.02 = 0.0103 < 1.001`!
+        // Before P0-C7, `forbid_u_m1 = u` erroneously pruned the legitimate 4-hop ERC-4626 cycle
+        // `[e0, e1, e2, e3]` (`0 -> 1 -proto-> 0 -> 2 -> 0`, net ratio ~1.0509)!
+        let n_fillers = 270usize;
+        let n_tokens = 3 + n_fillers;
+        let token_owned: Vec<String> = (0..n_tokens).map(|i| format!("T{i}")).collect();
+        let token_refs: Vec<&str> = token_owned.iter().map(String::as_str).collect();
+
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut is_proto: Vec<u8> = Vec::new();
+        let mut pool_id = 1u32;
+
+        // e0: u(0) -> v(1), non-protocol
+        let e0 = edges.len();
+        edges.push((0, 1, pool_id, 900, 1000, Some((900, 1000))));
+        is_proto.push(0);
+        pool_id += 1;
+
+        // e1: v(1) -> u(0), ERC-4626 protocol edge!
+        let e1 = edges.len();
+        edges.push((1, 0, pool_id, 1010, 1000, Some((1010, 1000))));
+        is_proto.push(1);
+        pool_id += 1;
+
+        // e2: u(0) -> m2(2), non-protocol
+        let e2 = edges.len();
+        edges.push((0, 2, pool_id, 1010, 1000, Some((1010, 1000))));
+        is_proto.push(0);
+        pool_id += 1;
+
+        // e3: m2(2) -> u(0), non-protocol (low base rate 0.50 -> boosted to 1.02 in overlay)
+        let e3 = edges.len();
+        edges.push((2, 0, pool_id, 500, 1000, Some((500, 1000))));
+        is_proto.push(0);
+        pool_id += 1;
+
+        // Filler edges making `v` dense-out and `m2` a mega-hub (`in_deg(m2) > 256`).
+        for t in 3..(n_tokens as u32) {
+            edges.push((1, t, pool_id, 100, 1000, Some((100, 1000))));
+            is_proto.push(0);
+            pool_id += 1;
+            edges.push((t, 2, pool_id, 100, 1000, Some((100, 1000))));
+            is_proto.push(0);
+            pool_id += 1;
+        }
+
+        let session = init_session(&edges, &token_refs, pool_id + 1, Some(&is_proto));
+        session
+            .build_frozen_closure_with_hops(&[0, 1, 2], true, 3)
+            .unwrap();
+
+        let overlays = [
+            (e0 as u32, true, 1010u32, 1000u32, 1u8),
+            (e3 as u32, true, 1020u32, 1000u32, 1u8),
+        ];
+
+        // With `allow_protocol_repeats = true`, the 4-hop ERC-4626 protocol-repeat cycle MUST survive!
+        let found = run_closure_overlay(&session, &overlays, &[0], false, 10.0, 4.0, true, 1);
+        assert!(
+            found.iter().any(|(path, _, _)| {
+                path.len() == 4
+                    && path.contains(&e0)
+                    && path.contains(&e1)
+                    && path.contains(&e2)
+                    && path.contains(&e3)
+            }),
+            "P0-C7: 4-hop ERC-4626 protocol-repeat cycle [e0,e1,e2,e3] must survive skip_base_scan + mega_in_ov; got {found:?}"
+        );
+
+        // With `allow_protocol_repeats = false`, repeated token `u=0` MUST be rejected!
+        let disallowed = run_closure_overlay(&session, &overlays, &[0], false, 10.0, 4.0, false, 1);
+        assert!(
+            !disallowed
+                .iter()
+                .any(|(path, _, _)| path.len() == 4 && path.contains(&e1)),
+            "4-hop protocol-repeat cycle must be excluded when allow_protocol_repeats=false"
+        );
+
+        // Mirror case: e1 is non-protocol, e3 (`m2 -ov-> u` in mega_in_ov) IS a protocol edge ->
+        // rotated cycle `[e2, e3, e0, e1]` (entering repeated `u` via protocol `e3`) MUST ALSO survive!
+        let mut is_proto_e3 = vec![0u8; edges.len()];
+        is_proto_e3[e3] = 1;
+        let session_e3 = init_session(&edges, &token_refs, pool_id + 1, Some(&is_proto_e3));
+        session_e3
+            .build_frozen_closure_with_hops(&[0, 1, 2], true, 3)
+            .unwrap();
+        let found_e3 = run_closure_overlay(&session_e3, &overlays, &[0], false, 10.0, 4.0, true, 1);
+        assert!(
+            found_e3.iter().any(|(path, _, _)| {
+                path.len() == 4
+                    && path.contains(&e0)
+                    && path.contains(&e1)
+                    && path.contains(&e2)
+                    && path.contains(&e3)
+            }),
+            "P0-C7: 4-hop protocol-repeat cycle entered via protocol mega_in_ov edge e3 must survive; got {found_e3:?}"
+        );
     }
 }

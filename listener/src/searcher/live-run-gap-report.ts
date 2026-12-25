@@ -32,9 +32,12 @@ import {
   readStateStreamShadowCluesForRun,
   resolveLiveRunSelection,
   stageLiveRunReadyInput,
+  streamLiveRunFilteredLinesViaSudo,
   summarizeFlightRecorderStalls,
   type FlightRecorderRunTrace,
   type FlightRecorderStallSummary,
+  type LiveRunSudoFilteredTarget,
+  type LiveRunSudoLineFilter,
   type LiveRunVictimMode,
   type LoadedLiveRunFlightRecorder,
   type ResolvedLiveRunInfo,
@@ -1129,13 +1132,22 @@ function createEmptyEdgePipelineStats(): MutableEdgePipelineStats {
   };
 }
 
+export type SudoFilteredLineStreamer = (input: {
+  readonly runDir: string;
+  readonly target: LiveRunSudoFilteredTarget;
+  readonly filter: LiveRunSudoLineFilter;
+  readonly onLine: (line: string) => void;
+}) => Promise<boolean>;
+
 /**
  * Streams rotated `state-stream-frames*.jsonl` (`frame_lifecycle.recordingFacts`) and `events.jsonl`
- * (`block_scan_result`) in bounded memory without buffering raw `stateDiff` snapshot payloads.
+ * (`block_scan_result`) in bounded memory without buffering raw `mergedStateDiff`/`stateDiff`
+ * snapshot payloads. Supports strictly read-only `sudo -n` streaming for `0700` live runs (P0-D4).
  */
-async function loadStateStreamPipelineFactsForRun(
+export async function loadStateStreamPipelineFactsForRun(
   runInfo: ResolvedLiveRunInfo,
   targetBlocks: ReadonlySet<number>,
+  options?: { readonly sudoLineStreamer?: SudoFilteredLineStreamer },
 ): Promise<LoadedStateStreamPipelineFacts> {
   const blockEdgeStats = new Map<string, MutableEdgePipelineStats>();
   const globalEdgeStats = new Map<string, MutableEdgePipelineStats>();
@@ -1143,17 +1155,6 @@ async function loadStateStreamPipelineFactsForRun(
   const blockExecutionsByBlock = new Map<number, Map<string, MutableRouteExecutionStats>>();
   const blockScanNotRunBlocks = new Set<number>();
   let available = false;
-
-  if (runInfo.usedSudoReader) {
-    return {
-      available,
-      blockEdgeStats,
-      globalEdgeStats,
-      blockCandidatesByBlock,
-      blockExecutionsByBlock,
-      blockScanNotRunBlocks,
-    };
-  }
 
   const getEdgeStats = (tb: number, edgeId: string): [MutableEdgePipelineStats, MutableEdgePipelineStats] => {
     const bk = `${tb}|${edgeId}`;
@@ -1170,6 +1171,237 @@ async function loadStateStreamPipelineFactsForRun(
     return [b, g];
   };
 
+  const processEventsLine = (rawLine: string): void => {
+    if (rawLine.indexOf('"block_scan_result"') === -1) return;
+    try {
+      const obj = JSON.parse(rawLine) as Record<string, unknown>;
+      if (obj.type !== "block_scan_result") return;
+      const stages = obj.stages as Record<string, Record<string, unknown>> | undefined;
+      if (stages?.enumeration?.status === "not-run") {
+        const srcBlk = Number(obj.source_block ?? obj.state_block ?? 0);
+        if (Number.isSafeInteger(srcBlk) && srcBlk > 0) {
+          const targetBlk = srcBlk + 1;
+          if (targetBlocks.size === 0 || targetBlocks.has(targetBlk)) {
+            blockScanNotRunBlocks.add(targetBlk);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed line
+    }
+  };
+
+  const processFrameLifecycleLine = (rawLine: string): void => {
+    if (rawLine.indexOf('"frame_lifecycle"') === -1 || rawLine.indexOf('"recordingFacts"') === -1) return;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(rawLine) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (obj.type !== "frame_lifecycle") return;
+    const tb = Number(obj.targetBlock);
+    if (!Number.isSafeInteger(tb) || tb <= 0) return;
+    if (targetBlocks.size > 0 && !targetBlocks.has(tb)) return;
+    const rf = obj.recordingFacts;
+    if (!rf || typeof rf !== "object" || Array.isArray(rf)) return;
+    const facts = rf as Record<string, unknown>;
+    available = true;
+
+    if (Array.isArray(facts.r2Quotes)) {
+      for (const rawQ of facts.r2Quotes) {
+        if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) continue;
+        const q = rawQ as Record<string, unknown>;
+        if (typeof q.edgeId !== "string" || !q.edgeId) continue;
+        const [b, g] = getEdgeStats(tb, q.edgeId);
+        b.blocksPushed.add(tb);
+        g.blocksPushed.add(tb);
+        const src = q.source;
+        if (src === "probed") {
+          b.r2Probed++;
+          g.r2Probed++;
+        } else if (src === "cached") {
+          b.r2Cached++;
+          g.r2Cached++;
+        } else if (src === "failed") {
+          b.r2Failed++;
+          g.r2Failed++;
+          const reason = typeof q.reason === "string" && q.reason ? q.reason : "probe_failed";
+          b.r2FailReasons.set(reason, (b.r2FailReasons.get(reason) ?? 0) + 1);
+          g.r2FailReasons.set(reason, (g.r2FailReasons.get(reason) ?? 0) + 1);
+        } else if (src === "capped") {
+          b.r2Capped++;
+          g.r2Capped++;
+        } else if (src === "deferred") {
+          b.r2Deferred++;
+          g.r2Deferred++;
+        }
+      }
+    }
+
+    if (Array.isArray(facts.enumTable)) {
+      for (const rawE of facts.enumTable) {
+        if (!rawE || typeof rawE !== "object" || Array.isArray(rawE)) continue;
+        const e = rawE as Record<string, unknown>;
+        if (typeof e.edgeId !== "string" || !e.edgeId) continue;
+        const [b, g] = getEdgeStats(tb, e.edgeId);
+        const st = e.status;
+        if (st === "admitted") {
+          b.enumTableAdmitted++;
+          g.enumTableAdmitted++;
+        } else if (st === "dropped_disabled") {
+          b.enumTableDroppedDisabled++;
+          g.enumTableDroppedDisabled++;
+        } else if (st === "dropped_no_slot") {
+          b.enumTableDroppedNoSlot++;
+          g.enumTableDroppedNoSlot++;
+        } else if (st === "dropped_unvalued") {
+          b.enumTableDroppedUnvalued++;
+          g.enumTableDroppedUnvalued++;
+        } else {
+          b.enumTableDroppedOther++;
+          g.enumTableDroppedOther++;
+        }
+      }
+    }
+
+    if (Array.isArray(facts.enumCandidates) && facts.enumCandidates.length > 0) {
+      let blkCands = blockCandidatesByBlock.get(tb);
+      if (!blkCands) {
+        blkCands = new Map<string, MutableRouteCandidateStats>();
+        blockCandidatesByBlock.set(tb, blkCands);
+      }
+      for (const rawC of facts.enumCandidates) {
+        if (!rawC || typeof rawC !== "object" || Array.isArray(rawC)) continue;
+        const c = rawC as Record<string, unknown>;
+        if (!Array.isArray(c.edgeIds) || c.edgeIds.length === 0) continue;
+        const edgeIds = c.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
+        if (edgeIds.length === 0) continue;
+        const selected = c.selected === true;
+        const filterReason = typeof c.filterReason === "string" ? c.filterReason : undefined;
+        for (const eid of edgeIds) {
+          const [b, g] = getEdgeStats(tb, eid);
+          b.enumCandHits++;
+          g.enumCandHits++;
+          if (selected) {
+            b.enumCandSelected++;
+            g.enumCandSelected++;
+          } else if (filterReason === "seat_cap") {
+            b.enumCandSeatCap++;
+            g.enumCandSeatCap++;
+          } else {
+            b.enumCandOtherFiltered++;
+            g.enumCandOtherFiltered++;
+          }
+        }
+        const routeKey = [...edgeIds].sort().join(",");
+        let rc = blkCands.get(routeKey);
+        if (!rc) {
+          rc = { edgeIds, everSelected: false, seatCapCount: 0, otherFilterReasons: new Set<string>() };
+          blkCands.set(routeKey, rc);
+        }
+        if (selected) {
+          rc.everSelected = true;
+        } else if (filterReason === "seat_cap") {
+          rc.seatCapCount++;
+        } else if (filterReason) {
+          rc.otherFilterReasons.add(filterReason);
+        }
+      }
+    }
+
+    if (Array.isArray(facts.cycleExecutions) && facts.cycleExecutions.length > 0) {
+      let blkExecs = blockExecutionsByBlock.get(tb);
+      if (!blkExecs) {
+        blkExecs = new Map<string, MutableRouteExecutionStats>();
+        blockExecutionsByBlock.set(tb, blkExecs);
+      }
+      for (const rawEx of facts.cycleExecutions) {
+        if (!rawEx || typeof rawEx !== "object" || Array.isArray(rawEx)) continue;
+        const ex = rawEx as Record<string, unknown>;
+        if (!Array.isArray(ex.edgeIds) || ex.edgeIds.length === 0) continue;
+        const edgeIds = ex.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
+        if (edgeIds.length === 0) continue;
+        let okCount = 0;
+        let revertCount = 0;
+        let posGrossCount = 0;
+        let posEstNetCount = 0;
+        if (Array.isArray(ex.amounts)) {
+          for (const rawA of ex.amounts) {
+            if (!rawA || typeof rawA !== "object" || Array.isArray(rawA)) continue;
+            const a = rawA as Record<string, unknown>;
+            if (a.status === "ok") {
+              okCount++;
+              const gw = parseHexBigIntSafe(a.grossProfitWeth);
+              if (gw > 0n) posGrossCount++;
+              if (typeof a.estNetWei === "string" && /^-?\d+$/.test(a.estNetWei) && BigInt(a.estNetWei) > 0n) {
+                posEstNetCount++;
+              }
+            } else if (a.status === "revert") {
+              revertCount++;
+            }
+          }
+        }
+        if (okCount + revertCount === 0) continue;
+        for (const eid of edgeIds) {
+          const [b, g] = getEdgeStats(tb, eid);
+          b.r3aExecuted++;
+          g.r3aExecuted++;
+          b.r3aOk += okCount;
+          g.r3aOk += okCount;
+          b.r3aRevert += revertCount;
+          g.r3aRevert += revertCount;
+          b.r3aPosGross += posGrossCount;
+          g.r3aPosGross += posGrossCount;
+          b.r3aPosEstNet += posEstNetCount;
+          g.r3aPosEstNet += posEstNetCount;
+        }
+        const routeKey = [...edgeIds].sort().join(",");
+        let rx = blkExecs.get(routeKey);
+        if (!rx) {
+          rx = { edgeIds, okCount: 0, revertCount: 0, posGrossCount: 0, posEstNetCount: 0 };
+          blkExecs.set(routeKey, rx);
+        }
+        rx.okCount += okCount;
+        rx.revertCount += revertCount;
+        rx.posGrossCount += posGrossCount;
+        rx.posEstNetCount += posEstNetCount;
+      }
+    }
+  };
+
+  if (runInfo.usedSudoReader) {
+    const streamViaSudo = options?.sudoLineStreamer ?? streamLiveRunFilteredLinesViaSudo;
+    try {
+      await streamViaSudo({
+        runDir: runInfo.runDir,
+        target: "events",
+        filter: "block_scan_result",
+        onLine: processEventsLine,
+      });
+    } catch {
+      // non-fatal
+    }
+    try {
+      await streamViaSudo({
+        runDir: runInfo.runDir,
+        target: "state-stream-frames",
+        filter: "frame_lifecycle_facts",
+        onLine: processFrameLifecycleLine,
+      });
+    } catch {
+      // non-fatal
+    }
+    return {
+      available,
+      blockEdgeStats,
+      globalEdgeStats,
+      blockCandidatesByBlock,
+      blockExecutionsByBlock,
+      blockScanNotRunBlocks,
+    };
+  }
+
   // 1. Collect `block_scan_result` blocks where enumeration did not run.
   const eventsPath = join(runInfo.runDir, "events.jsonl");
   if (existsSync(eventsPath)) {
@@ -1179,23 +1411,7 @@ async function loadStateStreamPipelineFactsForRun(
         crlfDelay: Infinity,
       });
       for await (const rawLine of rl) {
-        if (rawLine.indexOf('"block_scan_result"') === -1) continue;
-        try {
-          const obj = JSON.parse(rawLine) as Record<string, unknown>;
-          if (obj.type !== "block_scan_result") continue;
-          const stages = obj.stages as Record<string, Record<string, unknown>> | undefined;
-          if (stages?.enumeration?.status === "not-run") {
-            const srcBlk = Number(obj.source_block ?? obj.state_block ?? 0);
-            if (Number.isSafeInteger(srcBlk) && srcBlk > 0) {
-              const targetBlk = srcBlk + 1;
-              if (targetBlocks.size === 0 || targetBlocks.has(targetBlk)) {
-                blockScanNotRunBlocks.add(targetBlk);
-              }
-            }
-          }
-        } catch {
-          // ignore malformed line
-        }
+        processEventsLine(rawLine);
       }
     } catch {
       // non-fatal
@@ -1211,182 +1427,7 @@ async function loadStateStreamPipelineFactsForRun(
         crlfDelay: Infinity,
       });
       for await (const rawLine of rl) {
-        if (rawLine.indexOf('"frame_lifecycle"') === -1 || rawLine.indexOf('"recordingFacts"') === -1) continue;
-        let obj: Record<string, unknown>;
-        try {
-          obj = JSON.parse(rawLine) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (obj.type !== "frame_lifecycle") continue;
-        const tb = Number(obj.targetBlock);
-        if (!Number.isSafeInteger(tb) || tb <= 0) continue;
-        if (targetBlocks.size > 0 && !targetBlocks.has(tb)) continue;
-        const rf = obj.recordingFacts;
-        if (!rf || typeof rf !== "object" || Array.isArray(rf)) continue;
-        const facts = rf as Record<string, unknown>;
-        available = true;
-
-        if (Array.isArray(facts.r2Quotes)) {
-          for (const rawQ of facts.r2Quotes) {
-            if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) continue;
-            const q = rawQ as Record<string, unknown>;
-            if (typeof q.edgeId !== "string" || !q.edgeId) continue;
-            const [b, g] = getEdgeStats(tb, q.edgeId);
-            b.blocksPushed.add(tb);
-            g.blocksPushed.add(tb);
-            const src = q.source;
-            if (src === "probed") {
-              b.r2Probed++;
-              g.r2Probed++;
-            } else if (src === "cached") {
-              b.r2Cached++;
-              g.r2Cached++;
-            } else if (src === "failed") {
-              b.r2Failed++;
-              g.r2Failed++;
-              const reason = typeof q.reason === "string" && q.reason ? q.reason : "probe_failed";
-              b.r2FailReasons.set(reason, (b.r2FailReasons.get(reason) ?? 0) + 1);
-              g.r2FailReasons.set(reason, (g.r2FailReasons.get(reason) ?? 0) + 1);
-            } else if (src === "capped") {
-              b.r2Capped++;
-              g.r2Capped++;
-            } else if (src === "deferred") {
-              b.r2Deferred++;
-              g.r2Deferred++;
-            }
-          }
-        }
-
-        if (Array.isArray(facts.enumTable)) {
-          for (const rawE of facts.enumTable) {
-            if (!rawE || typeof rawE !== "object" || Array.isArray(rawE)) continue;
-            const e = rawE as Record<string, unknown>;
-            if (typeof e.edgeId !== "string" || !e.edgeId) continue;
-            const [b, g] = getEdgeStats(tb, e.edgeId);
-            const st = e.status;
-            if (st === "admitted") {
-              b.enumTableAdmitted++;
-              g.enumTableAdmitted++;
-            } else if (st === "dropped_disabled") {
-              b.enumTableDroppedDisabled++;
-              g.enumTableDroppedDisabled++;
-            } else if (st === "dropped_no_slot") {
-              b.enumTableDroppedNoSlot++;
-              g.enumTableDroppedNoSlot++;
-            } else if (st === "dropped_unvalued") {
-              b.enumTableDroppedUnvalued++;
-              g.enumTableDroppedUnvalued++;
-            } else {
-              b.enumTableDroppedOther++;
-              g.enumTableDroppedOther++;
-            }
-          }
-        }
-
-        if (Array.isArray(facts.enumCandidates) && facts.enumCandidates.length > 0) {
-          let blkCands = blockCandidatesByBlock.get(tb);
-          if (!blkCands) {
-            blkCands = new Map<string, MutableRouteCandidateStats>();
-            blockCandidatesByBlock.set(tb, blkCands);
-          }
-          for (const rawC of facts.enumCandidates) {
-            if (!rawC || typeof rawC !== "object" || Array.isArray(rawC)) continue;
-            const c = rawC as Record<string, unknown>;
-            if (!Array.isArray(c.edgeIds) || c.edgeIds.length === 0) continue;
-            const edgeIds = c.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
-            if (edgeIds.length === 0) continue;
-            const selected = c.selected === true;
-            const filterReason = typeof c.filterReason === "string" ? c.filterReason : undefined;
-            for (const eid of edgeIds) {
-              const [b, g] = getEdgeStats(tb, eid);
-              b.enumCandHits++;
-              g.enumCandHits++;
-              if (selected) {
-                b.enumCandSelected++;
-                g.enumCandSelected++;
-              } else if (filterReason === "seat_cap") {
-                b.enumCandSeatCap++;
-                g.enumCandSeatCap++;
-              } else {
-                b.enumCandOtherFiltered++;
-                g.enumCandOtherFiltered++;
-              }
-            }
-            const routeKey = [...edgeIds].sort().join(",");
-            let rc = blkCands.get(routeKey);
-            if (!rc) {
-              rc = { edgeIds, everSelected: false, seatCapCount: 0, otherFilterReasons: new Set<string>() };
-              blkCands.set(routeKey, rc);
-            }
-            if (selected) {
-              rc.everSelected = true;
-            } else if (filterReason === "seat_cap") {
-              rc.seatCapCount++;
-            } else if (filterReason) {
-              rc.otherFilterReasons.add(filterReason);
-            }
-          }
-        }
-
-        if (Array.isArray(facts.cycleExecutions) && facts.cycleExecutions.length > 0) {
-          let blkExecs = blockExecutionsByBlock.get(tb);
-          if (!blkExecs) {
-            blkExecs = new Map<string, MutableRouteExecutionStats>();
-            blockExecutionsByBlock.set(tb, blkExecs);
-          }
-          for (const rawEx of facts.cycleExecutions) {
-            if (!rawEx || typeof rawEx !== "object" || Array.isArray(rawEx)) continue;
-            const ex = rawEx as Record<string, unknown>;
-            if (!Array.isArray(ex.edgeIds) || ex.edgeIds.length === 0) continue;
-            const edgeIds = ex.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
-            if (edgeIds.length === 0) continue;
-            let okCount = 0;
-            let revertCount = 0;
-            let posGrossCount = 0;
-            let posEstNetCount = 0;
-            if (Array.isArray(ex.amounts)) {
-              for (const rawA of ex.amounts) {
-                if (!rawA || typeof rawA !== "object" || Array.isArray(rawA)) continue;
-                const a = rawA as Record<string, unknown>;
-                if (a.status === "ok") {
-                  okCount++;
-                  const gw = parseHexBigIntSafe(a.grossProfitWeth);
-                  if (gw > 0n) posGrossCount++;
-                  if (typeof a.estNetWei === "string" && /^-?\d+$/.test(a.estNetWei) && BigInt(a.estNetWei) > 0n) {
-                    posEstNetCount++;
-                  }
-                } else if (a.status === "revert") {
-                  revertCount++;
-                }
-              }
-            }
-            if (okCount + revertCount === 0) continue;
-            for (const eid of edgeIds) {
-              const [b, g] = getEdgeStats(tb, eid);
-              b.r3aExecuted++;
-              g.r3aExecuted++;
-              b.r3aOk += okCount;
-              g.r3aOk += okCount;
-              b.r3aRevert += revertCount;
-              g.r3aRevert += revertCount;
-              b.r3aPosGross += posGrossCount;
-              g.r3aPosGross += posGrossCount;
-              b.r3aPosEstNet += posEstNetCount;
-              g.r3aPosEstNet += posEstNetCount;
-            }
-            const routeKey = [...edgeIds].sort().join(",");
-            let rx = blkExecs.get(routeKey);
-            if (!rx) {
-              rx = { edgeIds, okCount: 0, revertCount: 0, posGrossCount: 0, posEstNetCount: 0 };
-              blkExecs.set(routeKey, rx);
-            }
-            rx.okCount += okCount;
-            rx.revertCount += revertCount;
-            rx.posGrossCount += posGrossCount;
-            rx.posEstNetCount += posEstNetCount;
-          }
-        }
+        processFrameLifecycleLine(rawLine);
       }
     } catch {
       // non-fatal
@@ -1404,12 +1445,14 @@ async function loadStateStreamPipelineFactsForRun(
 }
 
 /**
- * Streams `state-stream-frames*.jsonl` (or falls back to scoped sudo reader for root-owned runs)
- * to collect `pricedAddresses` per target block without buffering oversized JSONL files.
+ * Streams `state-stream-frames*.jsonl` (or falls back to scoped read-only sudo reader for `0700`
+ * root-owned runs) to collect `pricedAddresses` and `mergedStateDiff` (falling back to legacy
+ * `stateDiff`) keys per target block without buffering oversized JSONL files.
  */
-async function loadStateStreamFramesPricedByBlock(
+export async function loadStateStreamFramesPricedByBlock(
   runInfo: ResolvedLiveRunInfo,
   targetBlocks: ReadonlySet<number>,
+  options?: { readonly sudoLineStreamer?: SudoFilteredLineStreamer },
 ): Promise<Map<number, Set<string>>> {
   const pricedByBlock = new Map<number, Set<string>>();
   const addAddresses = (targetBlock: number, addrs: readonly string[]): void => {
@@ -1426,6 +1469,35 @@ async function loadStateStreamFramesPricedByBlock(
     }
   };
 
+  const processFramePricedLine = (rawLine: string): void => {
+    if (
+      rawLine.indexOf('"pricedAddresses"') === -1 &&
+      rawLine.indexOf('"mergedStateDiff"') === -1 &&
+      rawLine.indexOf('"stateDiff"') === -1
+    ) {
+      return;
+    }
+    const line = rawLine.trim();
+    if (!line) return;
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      const fr = (obj.frame && typeof obj.frame === "object" ? obj.frame : obj) as Record<string, unknown>;
+      const tb = Number(fr.targetBlock);
+      if (!Number.isSafeInteger(tb) || !targetBlocks.has(tb)) return;
+      const priced = Array.isArray(fr.pricedAddresses) ? (fr.pricedAddresses as string[]) : [];
+      const diffObj =
+        fr.mergedStateDiff && typeof fr.mergedStateDiff === "object" && !Array.isArray(fr.mergedStateDiff)
+          ? (fr.mergedStateDiff as Record<string, unknown>)
+          : fr.stateDiff && typeof fr.stateDiff === "object" && !Array.isArray(fr.stateDiff)
+            ? (fr.stateDiff as Record<string, unknown>)
+            : null;
+      const diffKeys = diffObj ? Object.keys(diffObj) : [];
+      addAddresses(tb, [...priced, ...diffKeys]);
+    } catch {
+      // skip malformed line
+    }
+  };
+
   const segments = !runInfo.usedSudoReader ? listStateStreamFrameSegments(runInfo.runDir) : [];
   if (segments.length > 0) {
     for (const segPath of segments) {
@@ -1434,24 +1506,25 @@ async function loadStateStreamFramesPricedByBlock(
         crlfDelay: Infinity,
       });
       for await (const rawLine of rl) {
-        if (rawLine.indexOf('"pricedAddresses"') === -1 && rawLine.indexOf('"stateDiff"') === -1) continue;
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const obj = JSON.parse(line) as Record<string, unknown>;
-          const fr = (obj.frame && typeof obj.frame === "object" ? obj.frame : obj) as Record<string, unknown>;
-          const tb = Number(fr.targetBlock);
-          if (!Number.isSafeInteger(tb) || !targetBlocks.has(tb)) continue;
-          const priced = Array.isArray(fr.pricedAddresses) ? (fr.pricedAddresses as string[]) : [];
-          const diffKeys =
-            fr.stateDiff && typeof fr.stateDiff === "object" ? Object.keys(fr.stateDiff as Record<string, unknown>) : [];
-          addAddresses(tb, [...priced, ...diffKeys]);
-        } catch {
-          // skip malformed line
-        }
+        processFramePricedLine(rawLine);
       }
     }
     return pricedByBlock;
+  }
+
+  if (runInfo.usedSudoReader) {
+    const streamViaSudo = options?.sudoLineStreamer ?? streamLiveRunFilteredLinesViaSudo;
+    try {
+      const streamedOk = await streamViaSudo({
+        runDir: runInfo.runDir,
+        target: "state-stream-frames",
+        filter: "priced_or_diff",
+        onLine: processFramePricedLine,
+      });
+      if (streamedOk) return pricedByBlock;
+    } catch {
+      // fall through to replay bundle fallback below
+    }
   }
 
   try {
@@ -1459,9 +1532,18 @@ async function loadStateStreamFramesPricedByBlock(
     if (loaded.available) {
       for (const bundle of loaded.bundles) {
         for (const frame of bundle.frames) {
+          const frameRec = frame as unknown as Record<string, unknown>;
+          const diffObj =
+            frameRec.mergedStateDiff &&
+            typeof frameRec.mergedStateDiff === "object" &&
+            !Array.isArray(frameRec.mergedStateDiff)
+              ? (frameRec.mergedStateDiff as Record<string, unknown>)
+              : frame.stateDiff && typeof frame.stateDiff === "object" && !Array.isArray(frame.stateDiff)
+                ? (frame.stateDiff as Record<string, unknown>)
+                : null;
           addAddresses(frame.targetBlock ?? bundle.parentBlock + 1, [
             ...(frame.pricedAddresses ?? []),
-            ...Object.keys(frame.stateDiff ?? {}),
+            ...(diffObj ? Object.keys(diffObj) : []),
           ]);
         }
       }

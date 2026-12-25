@@ -1334,6 +1334,267 @@ export function persistSharedStartupCaches({
   return { persisted, skipped, scopedDir: scopedSharedDir, details };
 }
 
+const FLIGHT_RECORDER_SEGMENT_RE = /^traces-(\d+)\.frbin(?:\.zst)?$/;
+
+/**
+ * Resolves `SEARCHER_HOT_ENGINE_MODE` for live launch:
+ * - Explicit `rpcFile` override (`check.hotEngineMode`) wins.
+ * - Explicit config override (`config.SEARCHER_HOT_ENGINE_MODE`) wins next.
+ * - Otherwise, whenever MDBX is configured (`1`/`on`/`true`/`auto` or absolute path),
+ *   defaults to `"mdbx"` so live production disables legacy zombie R2 local loops while
+ *   keeping explicit `"phase1-bin"` / `"legacy"` overrides intact.
+ */
+export function resolveLiveHotEngineMode(config = {}, check = {}) {
+  if (typeof check?.hotEngineMode === 'string' && check.hotEngineMode.trim() !== '') {
+    return check.hotEngineMode.trim().toLowerCase();
+  }
+  const cfgMode = typeof config?.SEARCHER_HOT_ENGINE_MODE === 'string'
+    ? config.SEARCHER_HOT_ENGINE_MODE.trim().toLowerCase()
+    : '';
+  if (cfgMode !== '') {
+    return cfgMode;
+  }
+  const mdbxRaw = String(check?.mdbxStateDb ?? config?.SEARCHER_MDBX_STATE_DB ?? '').trim().toLowerCase();
+  if (
+    mdbxRaw === '1' ||
+    mdbxRaw === 'on' ||
+    mdbxRaw === 'true' ||
+    mdbxRaw === 'auto' ||
+    mdbxRaw.startsWith('/')
+  ) {
+    return 'mdbx';
+  }
+  return undefined;
+}
+
+/**
+ * Builds the `run-contract.json` payload written on live launch, always pinning
+ * both `releaseDir` and `releaseSha256` for fail-closed replay lock verification (P0-D5).
+ */
+export function buildRunContractRecord({
+  isSql,
+  request,
+  profile,
+  release,
+  window,
+  config,
+  check,
+  strategy,
+  resumePrices,
+  runReady,
+  now,
+}) {
+  return isSql
+    ? {
+        schemaVersion: 1, runId: request.runId, broadcast: true, signing: true, userInitiated: true,
+        blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet, executor: profile.executor,
+        strategy, permitMode: window.permit.mode, config,
+        baselineBalanceWei: check.balance.toString(), minimumBalanceWei: window.permit.minimumBalanceWei,
+        releaseDir: profile.release,
+        releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
+        ready24: release.ready24,
+        priceSource: release.priceSource,
+        resumePrices, receipt: null, createdAt: new Date(now).toISOString(),
+      }
+    : {
+        schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
+        userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
+        executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
+        minimumBalanceWei: window.permit.minimumBalanceWei,
+        releaseDir: profile.release,
+        releaseSha256: profile.releaseSha256,
+        sourceBundleSha256: release.sourceBundleSha256, readySourceSha256: release.readySha256,
+        readySha256: runReady.readySha256, readyGeneration: runReady.generation,
+        counting: 'source heights beginning after first state-ready single-transition pass; gaps count',
+        createdAt: new Date(now).toISOString(),
+      };
+}
+
+/**
+ * Builds the launched searcher process environment, always injecting
+ * `SEARCHER_AUTHORIZED_RUN_DIR: run` (fail-closed run-dir boundary, P0-D5) and
+ * defaulting `SEARCHER_HOT_ENGINE_MODE` to `"mdbx"` when MDBX is configured.
+ */
+export function buildLaunchedSearcherEnv({
+  run,
+  config,
+  check,
+  secret,
+  credentialEnv = {},
+  release,
+  isSql,
+  runReady,
+  processEnv = process.env,
+}) {
+  assert(typeof run === 'string' && isAbsolute(run), 'absolute runDir required for SEARCHER_AUTHORIZED_RUN_DIR');
+  const hotEngineMode = resolveLiveHotEngineMode(config, check);
+  return {
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    UV_THREADPOOL_SIZE: processEnv.UV_THREADPOOL_SIZE || '12',
+    ...config,
+    MAINNET_RPC_URL: check.endpoint,
+    ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
+    ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
+    ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),
+    ...(hotEngineMode ? { SEARCHER_HOT_ENGINE_MODE: hotEngineMode } : {}),
+    ...(check.mdbxStateDb ? { SEARCHER_MDBX_STATE_DB: check.mdbxStateDb } : {}),
+    ...(check.beaconSseUrl ? { SEARCHER_BEACON_SSE_URL: check.beaconSseUrl } : {}),
+    OWNER_PRIVATE_KEY: secret,
+    ...credentialEnv,
+    SEARCHER_AUTHORIZED_RUN_DIR: run,
+    SEARCHER_RUNTIME_COMMIT: release.head,
+    ...(isSql ? {} : {
+      SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
+      SEARCHER_PREPARED_READY_SHA256: runReady.readySha256,
+    }),
+  };
+}
+
+/**
+ * Offline Flight Recorder `index.sqlite` materializer invoked after searcher process exit (P0-D4).
+ * Strictly non-fatal: skips cleanly when no `.frbin(.zst)` segments exist or `index.sqlite` is
+ * already up-to-date, runs with a sanitized secret-free env, and never throws during shutdown.
+ */
+export function materializeFlightRecorderSqliteOnExit({
+  runDir,
+  flightRecorderDir,
+  nodeBin = process.execPath,
+  listenerDir,
+  timeoutMs = 30000,
+  onLog,
+} = {}) {
+  const emit = payload => {
+    try { onLog?.(JSON.stringify(payload)); } catch {}
+  };
+  try {
+    const frDir = flightRecorderDir ?? (runDir ? join(runDir, 'flight-recorder') : null);
+    if (!frDir || !existsSync(frDir)) {
+      emit({ action: 'flight-recorder-index', status: 'skipped', reason: 'no_dir' });
+      return { status: 'skipped', reason: 'no_dir', indexed: false };
+    }
+    const dirStat = lstatSync(frDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      emit({ action: 'flight-recorder-index', status: 'skipped', reason: 'not_regular_dir' });
+      return { status: 'skipped', reason: 'not_regular_dir', indexed: false };
+    }
+    const entries = readdirSync(frDir);
+    const segments = [];
+    let maxSegMtimeMs = 0;
+    for (const name of entries) {
+      if (!FLIGHT_RECORDER_SEGMENT_RE.test(name)) continue;
+      const segPath = join(frDir, name);
+      try {
+        const st = lstatSync(segPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        segments.push(name);
+        if (st.mtimeMs > maxSegMtimeMs) maxSegMtimeMs = st.mtimeMs;
+      } catch {
+        continue;
+      }
+    }
+    if (segments.length === 0) {
+      emit({ action: 'flight-recorder-index', status: 'skipped', reason: 'no_segments' });
+      return { status: 'skipped', reason: 'no_segments', indexed: false };
+    }
+    const dbPath = join(frDir, 'index.sqlite');
+    if (existsSync(dbPath)) {
+      try {
+        const dbStat = lstatSync(dbPath);
+        if (dbStat.isFile() && !dbStat.isSymbolicLink() && dbStat.size > 0 && dbStat.mtimeMs >= maxSegMtimeMs) {
+          emit({ action: 'flight-recorder-index', status: 'up-to-date', segments: segments.length });
+          return { status: 'up-to-date', dbPath, segments: segments.length, indexed: false };
+        }
+      } catch {
+        // Proceed to rebuild if stat failed.
+      }
+    }
+    if (!listenerDir || !existsSync(listenerDir)) {
+      emit({ action: 'flight-recorder-index', status: 'skipped', reason: 'no_listener_dir' });
+      return { status: 'skipped', reason: 'no_listener_dir', indexed: false };
+    }
+    const tsModule = join(listenerDir, 'src/searcher/backrun/victim-flight-recorder.ts');
+    const jsModule = join(listenerDir, 'dist/searcher/backrun/victim-flight-recorder.js');
+    const useTsx = existsSync(tsModule);
+    if (!useTsx && !existsSync(jsModule)) {
+      emit({ action: 'flight-recorder-index', status: 'skipped', reason: 'no_indexer_module' });
+      return { status: 'skipped', reason: 'no_indexer_module', indexed: false };
+    }
+    const importSpec = useTsx
+      ? './src/searcher/backrun/victim-flight-recorder.js'
+      : './dist/searcher/backrun/victim-flight-recorder.js';
+    const evalCode = [
+      `const mod = await import(${JSON.stringify(importSpec)});`,
+      'const summary = mod.buildFlightRecorderSqliteIndex(process.env.FR_INDEX_DIR);',
+      'console.log(JSON.stringify({ indexedEvents: summary.indexedEvents, distinctTraces: summary.distinctTraces }));',
+    ].join(' ');
+    const spawnArgs = useTsx
+      ? ['--import', 'tsx', '--input-type=module', '-e', evalCode]
+      : ['--input-type=module', '-e', evalCode];
+    const res = spawnSync(nodeBin, spawnArgs, {
+      cwd: listenerDir,
+      env: {
+        PATH: '/usr/local/bin:/usr/bin:/bin',
+        SEARCHER_TEST_DISABLE_DOTENV: '1',
+        FR_INDEX_DIR: frDir,
+      },
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    if (res.status !== 0) {
+      emit({
+        action: 'flight-recorder-index',
+        status: 'error',
+        segments: segments.length,
+        exitCode: res.status ?? null,
+        signal: res.signal ?? null,
+        code: res.error?.code ?? null,
+      });
+      return {
+        status: 'error',
+        indexed: false,
+        segments: segments.length,
+        exitCode: res.status ?? null,
+        signal: res.signal ?? null,
+      };
+    }
+    let indexedEvents = null;
+    let distinctTraces = null;
+    const lines = String(res.stdout ?? '').trim().split(/\r?\n/).filter(Boolean);
+    const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
+    try {
+      const parsed = JSON.parse(lastLine);
+      if (Number.isSafeInteger(parsed?.indexedEvents)) indexedEvents = parsed.indexedEvents;
+      if (Number.isSafeInteger(parsed?.distinctTraces)) distinctTraces = parsed.distinctTraces;
+    } catch {}
+    try {
+      if (existsSync(dbPath)) chmodSync(dbPath, 0o600);
+    } catch {}
+    emit({
+      action: 'flight-recorder-index',
+      status: 'materialized',
+      segments: segments.length,
+      indexedEvents,
+      distinctTraces,
+    });
+    return {
+      status: 'materialized',
+      indexed: true,
+      dbPath,
+      segments: segments.length,
+      indexedEvents,
+      distinctTraces,
+    };
+  } catch (error) {
+    emit({
+      action: 'flight-recorder-index',
+      status: 'error',
+      code: error?.code ?? error?.name ?? 'unknown',
+    });
+    return { status: 'error', indexed: false };
+  }
+}
+
 async function start(options, profile, release) {
   assert.equal(process.getuid(), 0, 'root required');
   assert.equal(profile.runs, MANUAL_RUNS, 'cleanup is limited to the manual-live runs directory');
@@ -1618,44 +1879,29 @@ async function supervise(options, profile, release) {
     armPermitExpiry();
     markerContent = JSON.stringify({ runId: request.runId, permitPath });
     writeFileSync(MARKER, markerContent, { flag: 'wx', mode: 0o600 });
-    record('run-contract', isSql
-      ? {
-          schemaVersion: 1, runId: request.runId, broadcast: true, signing: true, userInitiated: true,
-          blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet, executor: profile.executor,
-          strategy, permitMode: window.permit.mode, config,
-          baselineBalanceWei: check.balance.toString(), minimumBalanceWei: window.permit.minimumBalanceWei,
-          releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
-          ready24: release.ready24,
-          priceSource: release.priceSource,
-          resumePrices, receipt: null, createdAt: new Date(now).toISOString(),
-        }
-      : {
-          schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
-          userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
-          executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
-          minimumBalanceWei: window.permit.minimumBalanceWei, releaseSha256: profile.releaseSha256,
-          sourceBundleSha256: release.sourceBundleSha256, readySourceSha256: release.readySha256,
-          readySha256: runReady.readySha256, readyGeneration: runReady.generation,
-          counting: 'source heights beginning after first state-ready single-transition pass; gaps count',
-          createdAt: new Date(now).toISOString(),
-        });
-    const env = {
-      PATH: '/usr/local/bin:/usr/bin:/bin',
-      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '12',
-      ...config, MAINNET_RPC_URL: check.endpoint,
-      ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
-      ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
-      ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),
-      ...(check.hotEngineMode ? { SEARCHER_HOT_ENGINE_MODE: check.hotEngineMode } : {}),
-      ...(check.mdbxStateDb ? { SEARCHER_MDBX_STATE_DB: check.mdbxStateDb } : {}),
-      ...(check.beaconSseUrl ? { SEARCHER_BEACON_SSE_URL: check.beaconSseUrl } : {}),
-      OWNER_PRIVATE_KEY: secret, ...credentialEnv,
-      SEARCHER_RUNTIME_COMMIT: release.head,
-      ...(isSql ? {} : {
-        SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
-        SEARCHER_PREPARED_READY_SHA256: runReady.readySha256,
-      }),
-    };
+    record('run-contract', buildRunContractRecord({
+      isSql,
+      request,
+      profile,
+      release,
+      window,
+      config,
+      check,
+      strategy,
+      resumePrices,
+      runReady,
+      now,
+    }));
+    const env = buildLaunchedSearcherEnv({
+      run,
+      config,
+      check,
+      secret,
+      credentialEnv,
+      release,
+      isSql,
+      runReady,
+    });
     if (isSql && config.SEARCHER_SQL_LIVE_INPUT_SHA256) {
       const cacheEnv = { ...config, ...process.env };
       if (isSharedStartupCacheEnabled(cacheEnv, config)) {
@@ -1863,6 +2109,16 @@ async function supervise(options, profile, release) {
         logSharedCache('shutdown persist error: ' + (error?.code ?? error?.name ?? 'unknown'));
       }
     }
+    materializeFlightRecorderSqliteOnExit({
+      runDir: run,
+      nodeBin: profile.node,
+      listenerDir: join(profile.release, 'runtime/listener'),
+      onLog: msg => {
+        try {
+          if (fd !== undefined) writeFileSync(fd, '[launcher/flight-recorder-index] ' + msg + '\n');
+        } catch {}
+      },
+    });
     clearTimeout(timer); clearTimeout(hardTimer); clearTimeout(killTimer); clearTimeout(expiryTimer);
     check?.provider.destroy();
     if (markerContent && existsSync(MARKER) && readFileSync(MARKER, 'utf8') === markerContent) unlinkSync(MARKER);

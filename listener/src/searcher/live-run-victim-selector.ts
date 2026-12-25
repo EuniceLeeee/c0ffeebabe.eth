@@ -8,6 +8,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -17,7 +18,9 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import {
   PRODUCTION_RELEASE_ARTIFACT_SPECS,
   computeReadyTableRegistryDigest,
@@ -388,6 +391,7 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
   const permit = extractSafePermitMeta(readJsonSafe("permit.json"));
   const win = readJsonSafe("window.json");
   const req = readJsonSafe("request.json");
+  const contract = readJsonSafe("run-contract.json");
   const shadowFilesPresent = getLiveRunVictimShadowSpecs()
     .map((s) => s.file)
     .filter((f) => existsSync(join(runDir, f)));
@@ -414,9 +418,17 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
   let releaseDir: string | null = null;
   let runtimeInputDir: string | null = null;
   let runtimeInputEdgeSha256: string | null = null;
+  const candidateReleaseDirs: string[] = [];
   const profilePath = typeof req?.profilePath === "string" ? req.profilePath.trim() : "";
   if (profilePath && basename(profilePath) === "profile.json") {
-    const rel = dirname(profilePath);
+    candidateReleaseDirs.push(dirname(profilePath));
+  }
+  const contractReleaseDir = typeof contract?.releaseDir === "string" ? contract.releaseDir.trim() : "";
+  if (contractReleaseDir) candidateReleaseDirs.push(contractReleaseDir);
+  const reqReleaseDir = typeof req?.releaseDir === "string" ? req.releaseDir.trim() : "";
+  if (reqReleaseDir) candidateReleaseDirs.push(reqReleaseDir);
+
+  for (const rel of candidateReleaseDirs) {
     const ri = join(rel, "runtime-input");
     const inp = join(ri, "sql-live-input.json");
     if (existsSync(inp)) {
@@ -430,13 +442,20 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
       } catch {
         // ignore malformed sql-live-input.json
       }
+      break;
     }
   }
+  if (releaseDir === null && (contractReleaseDir || reqReleaseDir)) {
+    releaseDir = contractReleaseDir || reqReleaseDir;
+  }
 
-  const releaseSha256 =
+  const rawReleaseSha256 =
     typeof req?.releaseSha256 === "string" && /^[0-9a-f]{64}$/i.test(req.releaseSha256.trim())
       ? req.releaseSha256.trim().toLowerCase()
-      : null;
+      : typeof contract?.releaseSha256 === "string" && /^[0-9a-f]{64}$/i.test(contract.releaseSha256.trim())
+        ? contract.releaseSha256.trim().toLowerCase()
+        : null;
+  const releaseSha256 = rawReleaseSha256;
   const hasLocalOrderflowJournal = isDirectoryDirectly(join(runDir, "orderflow-journal"));
 
   return Object.freeze({
@@ -515,6 +534,7 @@ def inspect_one(d):
     perm = rj("permit.json") or {}
     win = rj("window.json") or {}
     req = rj("request.json") or {}
+    contract = rj("run-contract.json") or {}
     shadows = [f for f in shadow_names if os.path.isfile(os.path.join(d, f))]
     min_b = max_b = max_ts = None
     ev_p = os.path.join(d, "events.jsonl")
@@ -546,9 +566,17 @@ def inspect_one(d):
     twf = first_t if first_t is not None else win_tf
     twt = min(last_t, win_tt) if (last_t is not None and win_tt is not None) else (win_tt if win_tt is not None else last_t)
     rel_dir = ri_dir = edge_sha = None
+    cand_rels = []
     prof_p = req.get("profilePath")
     if isinstance(prof_p, str) and os.path.basename(prof_p) == "profile.json":
-        cand_rel = os.path.dirname(prof_p)
+        cand_rels.append(os.path.dirname(prof_p))
+    c_rel = contract.get("releaseDir")
+    if isinstance(c_rel, str) and c_rel.strip():
+        cand_rels.append(c_rel.strip())
+    r_rel = req.get("releaseDir")
+    if isinstance(r_rel, str) and r_rel.strip():
+        cand_rels.append(r_rel.strip())
+    for cand_rel in cand_rels:
         cand_ri = os.path.join(cand_rel, "runtime-input")
         cand_inp = os.path.join(cand_ri, "sql-live-input.json")
         if os.path.isfile(cand_inp):
@@ -561,8 +589,18 @@ def inspect_one(d):
                     edge_sha = es.lower()
             except Exception:
                 pass
-    rel_sha = req.get("releaseSha256")
-    rel_sha = rel_sha.strip().lower() if isinstance(rel_sha, str) and len(rel_sha.strip()) == 64 else None
+            break
+    if rel_dir is None:
+        if isinstance(c_rel, str) and c_rel.strip():
+            rel_dir = c_rel.strip()
+        elif isinstance(r_rel, str) and r_rel.strip():
+            rel_dir = r_rel.strip()
+    def norm_sha(val):
+        if not isinstance(val, str):
+            return None
+        s = val.strip().lower()
+        return s if len(s) == 64 and all(ch in "0123456789abcdef" for ch in s) else None
+    rel_sha = norm_sha(req.get("releaseSha256")) or norm_sha(contract.get("releaseSha256"))
     has_local_journal = os.path.isdir(os.path.join(d, "orderflow-journal"))
     return {
         "runId": os.path.basename(d),
@@ -728,6 +766,260 @@ for p in sys.argv[1:]:
     out[p] = os.path.isdir(p)
 print(json.dumps(out))
 `;
+
+const SUDO_FLIGHT_RECORDER_INSPECT_SCRIPT = `
+import json, os, re, sys
+run_dir = os.path.realpath(sys.argv[1])
+if not os.path.isdir(run_dir):
+    print(json.dumps({"mode": "absent"}))
+    sys.exit(0)
+seg_re = re.compile(r"^traces-(\\d+)\\.frbin(?:\\.zst)?$")
+nested_dir = os.path.join(run_dir, "flight-recorder")
+nested_db = os.path.join(nested_dir, "index.sqlite")
+flat_db = os.path.join(run_dir, "flight-recorder.sqlite")
+
+def safe_regular(path, root):
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    rp = os.path.realpath(path)
+    if not rp.startswith(root + os.sep):
+        return None
+    return rp
+
+segments = []
+max_seg_mtime = 0.0
+if os.path.isdir(nested_dir) and not os.path.islink(nested_dir):
+    real_nested = os.path.realpath(nested_dir)
+    if real_nested.startswith(run_dir + os.sep):
+        by_idx = {}
+        try:
+            for name in sorted(os.listdir(real_nested)):
+                m = seg_re.match(name)
+                if not m:
+                    continue
+                rp = safe_regular(os.path.join(real_nested, name), real_nested)
+                if not rp:
+                    continue
+                idx = int(m.group(1))
+                st = os.stat(rp)
+                if idx not in by_idx or not name.endswith(".zst"):
+                    by_idx[idx] = {"index": idx, "name": name, "size": st.st_size, "mtime": st.st_mtime}
+        except Exception:
+            pass
+        segments = [by_idx[k] for k in sorted(by_idx.keys())]
+        for s in segments:
+            if s["mtime"] > max_seg_mtime:
+                max_seg_mtime = s["mtime"]
+        rp_db = safe_regular(nested_db, real_nested)
+        if rp_db:
+            st_db = os.stat(rp_db)
+            if st_db.st_size > 0 and (len(segments) == 0 or st_db.st_mtime >= max_seg_mtime):
+                print(json.dumps({"mode": "sqlite", "dbRel": "flight-recorder/index.sqlite", "dbPath": rp_db}))
+                sys.exit(0)
+        if segments:
+            print(json.dumps({
+                "mode": "segments",
+                "dbPath": nested_db,
+                "segments": [{"name": s["name"], "size": s["size"]} for s in segments],
+            }))
+            sys.exit(0)
+
+rp_flat = safe_regular(flat_db, run_dir)
+if rp_flat and os.stat(rp_flat).st_size > 0:
+    print(json.dumps({"mode": "sqlite", "dbRel": "flight-recorder.sqlite", "dbPath": rp_flat}))
+    sys.exit(0)
+print(json.dumps({"mode": "absent"}))
+`;
+
+const SUDO_FLIGHT_RECORDER_READ_SQLITE_SCRIPT = `
+import json, os, sqlite3, sys
+run_dir = os.path.realpath(sys.argv[1])
+db_rel = sys.argv[2]
+if db_rel not in ("flight-recorder/index.sqlite", "flight-recorder.sqlite"):
+    sys.exit(2)
+p = os.path.join(run_dir, db_rel)
+if not os.path.isfile(p) or os.path.islink(p):
+    sys.exit(3)
+real_p = os.path.realpath(p)
+if not real_p.startswith(run_dir + os.sep):
+    sys.exit(4)
+conn = sqlite3.connect(f"file:{real_p}?mode=ro", uri=True)
+try:
+    cur = conn.cursor()
+    cols = [
+        "trace_id", "timestamp_ns", "elapsed_us", "target_block", "stage_id", "stage_name",
+        "source_name", "stall_code", "stall_name", "is_terminal", "victim_key",
+        "victim_tx_hash", "stream_name", "stream_seq", "outcome", "gross_wei", "net_wei", "payload_json",
+    ]
+    cur.execute(
+        "SELECT " + ", ".join(cols) + " FROM trace_events ORDER BY trace_id ASC, id ASC"
+    )
+    for row in cur:
+        obj = {cols[i]: row[i] for i in range(len(cols))}
+        sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+    sys.stdout.flush()
+finally:
+    conn.close()
+`;
+
+const SUDO_FLIGHT_RECORDER_READ_SEGMENT_CHUNK_SCRIPT = `
+import os, re, sys
+run_dir = os.path.realpath(sys.argv[1])
+seg_name = sys.argv[2]
+offset = int(sys.argv[3])
+length = int(sys.argv[4])
+if not re.match(r"^traces-\\d+\\.frbin(?:\\.zst)?$", seg_name) or "/" in seg_name or "\\\\" in seg_name or ".." in seg_name:
+    sys.exit(2)
+fr_dir = os.path.join(run_dir, "flight-recorder")
+if not os.path.isdir(fr_dir) or os.path.islink(fr_dir):
+    sys.exit(3)
+real_fr = os.path.realpath(fr_dir)
+if not real_fr.startswith(run_dir + os.sep):
+    sys.exit(4)
+p = os.path.join(real_fr, seg_name)
+if not os.path.isfile(p) or os.path.islink(p):
+    sys.exit(5)
+real_p = os.path.realpath(p)
+if not real_p.startswith(real_fr + os.sep):
+    sys.exit(6)
+with open(real_p, "rb") as fh:
+    fh.seek(max(0, offset))
+    data = fh.read(max(0, min(length, 16 * 1024 * 1024)))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+`;
+
+const SUDO_STREAM_FILTERED_LINES_SCRIPT = `
+import os, re, sys
+run_dir = os.path.realpath(sys.argv[1])
+target = sys.argv[2]
+flt = sys.argv[3]
+if not os.path.isdir(run_dir):
+    sys.exit(0)
+
+paths = []
+if target == "events":
+    p = os.path.join(run_dir, "events.jsonl")
+    if os.path.isfile(p) and not os.path.islink(p):
+        rp = os.path.realpath(p)
+        if rp.startswith(run_dir + os.sep):
+            paths.append(rp)
+elif target == "state-stream-frames":
+    seg_re = re.compile(r"^state-stream-frames\\.(\\d{4,})\\.jsonl$")
+    segs = []
+    try:
+        for entry in os.listdir(run_dir):
+            if entry == "state-stream-frames.jsonl":
+                idx = 0
+            else:
+                m = seg_re.match(entry)
+                if not m:
+                    continue
+                idx = int(m.group(1))
+            p = os.path.join(run_dir, entry)
+            if not os.path.isfile(p) or os.path.islink(p):
+                continue
+            rp = os.path.realpath(p)
+            if not rp.startswith(run_dir + os.sep):
+                continue
+            segs.append((idx, rp))
+    except Exception:
+        sys.exit(0)
+    segs.sort(key=lambda item: (item[0], item[1]))
+    paths = [rp for _, rp in segs]
+else:
+    sys.exit(2)
+
+def matches(line):
+    if flt == "block_scan_result":
+        return '"block_scan_result"' in line
+    if flt == "frame_lifecycle_facts":
+        return '"frame_lifecycle"' in line and '"recordingFacts"' in line
+    if flt == "priced_or_diff":
+        return '"pricedAddresses"' in line or '"mergedStateDiff"' in line or '"stateDiff"' in line
+    if flt == "builder_stats":
+        return "builder_stats_snapshot" in line
+    return False
+
+out = sys.stdout
+for rp in paths:
+    try:
+        with open(rp, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                if matches(raw):
+                    out.write(raw if raw.endswith("\\n") else raw + "\\n")
+    except Exception:
+        continue
+out.flush()
+`;
+
+export type LiveRunSudoFilteredTarget = "events" | "state-stream-frames";
+export type LiveRunSudoLineFilter =
+  | "block_scan_result"
+  | "frame_lifecycle_facts"
+  | "priced_or_diff"
+  | "builder_stats";
+
+/**
+ * Strictly read-only `sudo -n` streaming reader for allowlisted JSONL files inside `0700` live
+ * run directories (`events.jsonl`, `state-stream-frames*.jsonl`). Filters lines in bounded memory,
+ * rejects symlinks / path escapes, and never reads or prints credentials.
+ */
+export async function streamLiveRunFilteredLinesViaSudo(input: {
+  readonly runDir: string;
+  readonly target: LiveRunSudoFilteredTarget;
+  readonly filter: LiveRunSudoLineFilter;
+  readonly onLine: (line: string) => void;
+}): Promise<boolean> {
+  return new Promise<boolean>((resolveOk) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(
+        "sudo",
+        [
+          "-n",
+          "python3",
+          "-c",
+          SUDO_STREAM_FILTERED_LINES_SCRIPT,
+          resolve(input.runDir),
+          input.target,
+          input.filter,
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+    } catch {
+      resolveOk(false);
+      return;
+    }
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolveOk(ok);
+    };
+    const stdout = child.stdout;
+    if (!stdout) {
+      finish(false);
+      return;
+    }
+    const rl = createInterface({ input: stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      try {
+        input.onLine(line);
+      } catch {
+        // individual line errors are non-fatal
+      }
+    });
+    child.on("error", () => {
+      rl.close();
+      finish(false);
+    });
+    child.on("close", (code) => {
+      rl.close();
+      finish(code === 0);
+    });
+  });
+}
 
 function listLiveRunCatalog(runsRoot: string): { entries: readonly LiveRunCatalogEntry[]; usedSudoReader: boolean } {
   if (isReadableDirectly(runsRoot)) {
@@ -1930,12 +2222,134 @@ function percentileMs(values: readonly number[], p: number): number | null {
   return Number(sorted[idx]!.toFixed(2));
 }
 
-function resolveFlightRecorderSqlitePath(runDir: string): string | null {
+export interface ReadLiveRunFlightRecorderOptions {
+  readonly isDirReadableDirectly?: (dir: string) => boolean;
+  readonly sudoReader?: (runDir: string) => {
+    readonly dbPath: string | null;
+    readonly rows: Array<Record<string, unknown>>;
+  } | null;
+}
+
+function readFlightRecorderRowsViaSudo(runDir: string): {
+  readonly dbPath: string | null;
+  readonly rows: Array<Record<string, unknown>>;
+} | null {
+  let inspected: {
+    readonly mode: "sqlite" | "segments" | "absent";
+    readonly dbRel?: string;
+    readonly dbPath?: string;
+    readonly segments?: ReadonlyArray<{ readonly name: string; readonly size: number }>;
+  };
+  try {
+    inspected = runScopedSudoPythonJson(SUDO_FLIGHT_RECORDER_INSPECT_SCRIPT, [runDir]);
+  } catch {
+    return null;
+  }
+  if (!inspected || inspected.mode === "absent") return null;
+
+  if (inspected.mode === "sqlite" && inspected.dbRel) {
+    try {
+      const ndjson = execFileSync(
+        "sudo",
+        ["-n", "python3", "-c", SUDO_FLIGHT_RECORDER_READ_SQLITE_SCRIPT, runDir, inspected.dbRel],
+        {
+          encoding: "utf8",
+          maxBuffer: 128 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const rows: Array<Record<string, unknown>> = [];
+      for (const rawLine of ndjson.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            rows.push(parsed as Record<string, unknown>);
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+      return { dbPath: inspected.dbPath ?? join(runDir, inspected.dbRel), rows };
+    } catch {
+      return null;
+    }
+  }
+
+  if (inspected.mode === "segments" && Array.isArray(inspected.segments) && inspected.segments.length > 0) {
+    // Strictly read-only on `runDir`: stream `.frbin(.zst)` segments into a private 0700 temp
+    // directory, materialize index.sqlite locally, read rows, and clean up immediately.
+    const tmpDir = mkdtempSync(join(tmpdir(), "fr-sudo-ro-"));
+    try {
+      for (const seg of inspected.segments) {
+        if (!/^traces-\d+\.frbin(?:\.zst)?$/.test(seg.name)) continue;
+        const destPath = join(tmpDir, seg.name);
+        const chunks: Buffer[] = [];
+        let offset = 0;
+        while (offset < seg.size || (seg.size === 0 && offset === 0)) {
+          const chunkBuf = execFileSync(
+            "sudo",
+            [
+              "-n",
+              "python3",
+              "-c",
+              SUDO_FLIGHT_RECORDER_READ_SEGMENT_CHUNK_SCRIPT,
+              runDir,
+              seg.name,
+              String(offset),
+              String(SUDO_STATE_STREAM_CHUNK_BYTES),
+            ],
+            {
+              maxBuffer: SUDO_STATE_STREAM_CHUNK_BYTES * 2,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+          if (chunkBuf.length === 0) break;
+          chunks.push(chunkBuf);
+          offset += chunkBuf.length;
+          if (chunkBuf.length < SUDO_STATE_STREAM_CHUNK_BYTES) break;
+        }
+        writeFileSync(destPath, Buffer.concat(chunks), { mode: 0o600 });
+      }
+      const summary = buildFlightRecorderSqliteIndex(tmpDir);
+      const db = openNodeSqliteDatabase(summary.dbPath, { readOnly: true });
+      try {
+        const rows = db
+          .prepare(
+            `SELECT trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
+                    source_name, stall_code, stall_name, is_terminal, victim_key,
+                    victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei, payload_json
+             FROM trace_events
+             ORDER BY trace_id ASC, id ASC`,
+          )
+          .all();
+        return { dbPath: inspected.dbPath ?? join(runDir, "flight-recorder", "index.sqlite"), rows };
+      } finally {
+        db.close();
+      }
+    } catch {
+      return null;
+    } finally {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+  }
+  return null;
+}
+
+function resolveFlightRecorderSqlitePath(
+  runDir: string,
+  checkReadable: (p: string) => boolean = isReadableDirectly,
+): string | null {
   const nestedDir = join(runDir, "flight-recorder");
   const nestedDb = join(nestedDir, "index.sqlite");
   const flatDb = join(runDir, "flight-recorder.sqlite");
 
-  if (existsSync(nestedDir) && isReadableDirectly(nestedDir)) {
+  if (existsSync(nestedDir) && checkReadable(nestedDir)) {
     const segs = listFlightRecorderSegmentFiles(nestedDir);
     if (segs.length > 0) {
       let needsBuild = !existsSync(nestedDb);
@@ -1960,18 +2374,22 @@ function resolveFlightRecorderSqlitePath(runDir: string): string | null {
         }
       }
     }
-    if (existsSync(nestedDb) && isReadableDirectly(nestedDb)) return nestedDb;
+    if (existsSync(nestedDb) && checkReadable(nestedDb)) return nestedDb;
   }
-  if (existsSync(flatDb) && isReadableDirectly(flatDb)) return flatDb;
+  if (existsSync(flatDb) && checkReadable(flatDb)) return flatDb;
   return null;
 }
 
 /**
  * Reads structured Flight Recorder traces from `<runDir>/flight-recorder/index.sqlite`
- * (auto-indexing `.frbin(.zst)` segments when needed) or `<runDir>/flight-recorder.sqlite`.
+ * (auto-indexing `.frbin(.zst)` segments when needed) or `<runDir>/flight-recorder.sqlite`,
+ * with a strictly read-only `sudo -n` fallback for `0700` root-owned live run directories (P0-D4).
  * Returns `available: false` cleanly for historical runs recorded before Flight Recorder existed.
  */
-export function readLiveRunFlightRecorder(runDir: string): LoadedLiveRunFlightRecorder {
+export function readLiveRunFlightRecorder(
+  runDir: string,
+  options?: ReadLiveRunFlightRecorderOptions,
+): LoadedLiveRunFlightRecorder {
   const empty = (): LoadedLiveRunFlightRecorder =>
     Object.freeze({
       available: false,
@@ -1985,26 +2403,42 @@ export function readLiveRunFlightRecorder(runDir: string): LoadedLiveRunFlightRe
       stateStreamPricedAddressesByBlock: new Map(),
     });
   const resolvedDir = resolve(runDir);
-  if (!existsSync(resolvedDir)) return empty();
-  const dbPath = resolveFlightRecorderSqlitePath(resolvedDir);
-  if (!dbPath) return empty();
-
+  const checkReadable = options?.isDirReadableDirectly ?? isReadableDirectly;
+  const dirDirectlyReadable = existsSync(resolvedDir) && checkReadable(resolvedDir);
+  let dbPath: string | null = dirDirectlyReadable
+    ? resolveFlightRecorderSqlitePath(resolvedDir, checkReadable)
+    : null;
   let rows: Array<Record<string, unknown>> = [];
-  const db = openNodeSqliteDatabase(dbPath, { readOnly: true });
-  try {
-    rows = db
-      .prepare(
-        `SELECT trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
-                source_name, stall_code, stall_name, is_terminal, victim_key,
-                victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei, payload_json
-         FROM trace_events
-         ORDER BY trace_id ASC, id ASC`,
-      )
-      .all();
-  } catch {
-    return empty();
-  } finally {
-    db.close();
+
+  if (dbPath) {
+    const db = openNodeSqliteDatabase(dbPath, { readOnly: true });
+    try {
+      rows = db
+        .prepare(
+          `SELECT trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
+                  source_name, stall_code, stall_name, is_terminal, victim_key,
+                  victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei, payload_json
+           FROM trace_events
+           ORDER BY trace_id ASC, id ASC`,
+        )
+        .all();
+    } catch {
+      return empty();
+    } finally {
+      db.close();
+    }
+  } else {
+    const nestedDir = join(resolvedDir, "flight-recorder");
+    const needsSudoFallback =
+      !dirDirectlyReadable ||
+      (existsSync(nestedDir) && !checkReadable(nestedDir));
+    if (!needsSudoFallback) return empty();
+    const sudoResult = options?.sudoReader
+      ? options.sudoReader(resolvedDir)
+      : readFlightRecorderRowsViaSudo(resolvedDir);
+    if (!sudoResult || !sudoResult.dbPath) return empty();
+    dbPath = sudoResult.dbPath;
+    rows = sudoResult.rows;
   }
 
   const byTraceId = new Map<number, Array<Record<string, unknown>>>();
@@ -2102,11 +2536,18 @@ export function readLiveRunFlightRecorder(runDir: string): LoadedLiveRunFlightRe
               if (Array.isArray(parsedPayload.pricedAddresses)) {
                 recordFrPriced(rowTargetBlock, parsedPayload.pricedAddresses as string[]);
               }
-              if (parsedPayload.stateDiff && typeof parsedPayload.stateDiff === "object") {
-                recordFrPriced(
-                  rowTargetBlock,
-                  Object.keys(parsedPayload.stateDiff as Record<string, unknown>),
-                );
+              const frDiffObj =
+                parsedPayload.mergedStateDiff &&
+                typeof parsedPayload.mergedStateDiff === "object" &&
+                !Array.isArray(parsedPayload.mergedStateDiff)
+                  ? (parsedPayload.mergedStateDiff as Record<string, unknown>)
+                  : parsedPayload.stateDiff &&
+                      typeof parsedPayload.stateDiff === "object" &&
+                      !Array.isArray(parsedPayload.stateDiff)
+                    ? (parsedPayload.stateDiff as Record<string, unknown>)
+                    : null;
+              if (frDiffObj) {
+                recordFrPriced(rowTargetBlock, Object.keys(frDiffObj));
               }
             }
           }

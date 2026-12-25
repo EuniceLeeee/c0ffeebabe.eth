@@ -82,6 +82,7 @@ const MDBX_REQ_FLAG_HAS_TWO_STAGE = 1 << 3; // msg 15
 export const MDBX_REQ_FLAG_SKIP_WITNESS = 1 << 4; // msg 11
 // Bit 5 (0x20) stays reserved for backward compatibility with legacy reserved-bit guards.
 export const MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE = 1 << 6; // msg 11
+export const MDBX_REQ_FLAG_HAS_DEADLINE = 1 << 7; // msg 15 explicit Option<deadline> flag (distinguishes None vs Some(0))
 
 // MDBX common response header flags (msgs 12, 14, 16)
 const MDBX_RESP_FLAG_OK = 1 << 0;
@@ -115,6 +116,7 @@ const MDBX_R2_ENV_HAS_ID = 1 << 3;
 // MDBX R3a request cycle body flag extension (msg 15)
 const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE = 1 << 4;
 const MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN = 1 << 5;
+export const MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32 = 1 << 6;
 
 // MDBX R3a two-stage request config flags (msg 15)
 const MDBX_R3A_TS_CFG_ENABLED = 1 << 0;
@@ -2285,6 +2287,7 @@ export interface MdbxWireR3aCycleInput {
   readonly templateCalldataHex?: string;
   readonly patchOffsets16?: readonly number[];
   readonly patchOffsets32?: readonly number[];
+  readonly minReturnOffsets32?: readonly number[];
   readonly amountsHex?: readonly string[];
   readonly maxAmountIn?: string;
   readonly calls?: readonly MdbxWireR3aExplicitCallInput[];
@@ -2993,6 +2996,9 @@ export function encodeMdbxR3aReqBin(
   let flags = 0;
   if (req.targetEnv.blobBaseFee !== undefined) flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
   if (req.twoStage !== undefined) flags |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
+  const hasDeadline =
+    req.deadlineMsFromNow !== undefined && Number.isFinite(req.deadlineMsFromNow);
+  if (hasDeadline) flags |= MDBX_REQ_FLAG_HAS_DEADLINE;
   w.writeHeader(MSG_MDBX_R3A_REQ, flags);
   w.writeU64(req.chainId);
   w.writeB256Hex(req.parentHash);
@@ -3006,8 +3012,8 @@ export function encodeMdbxR3aReqBin(
       : 0,
   );
   w.writeU32(
-    req.deadlineMsFromNow !== undefined
-      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.deadlineMsFromNow)))
+    hasDeadline
+      ? Math.max(0, Math.min(0xffffffff, Math.trunc(req.deadlineMsFromNow!)))
       : 0,
   );
 
@@ -3045,6 +3051,8 @@ export function encodeMdbxR3aReqBin(
 
     const hasExplicitCalls = Boolean(cyc.calls && cyc.calls.length > 0);
     const hasInlineTemplate = !hasExplicitCalls && cyc.templateCalldataHex !== undefined;
+    const hasMinReturn32 =
+      hasInlineTemplate && Boolean(cyc.minReturnOffsets32 && cyc.minReturnOffsets32.length > 0);
     const hasNonZeroVal = isNonZeroU256Str(cyc.value);
     const hasMaxAmt = cyc.maxAmountIn !== undefined;
 
@@ -3055,6 +3063,7 @@ export function encodeMdbxR3aReqBin(
     if (hasExplicitCalls) cf |= R3A_CYC_EXPLICIT_CALLS;
     else if (hasInlineTemplate) cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE;
     if (hasMaxAmt) cf |= MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN;
+    if (hasMinReturn32) cf |= MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32;
     w.writeU8(cf);
 
     if (cyc.preBalanceSlot !== undefined) w.writeU256HexOrDec(cyc.preBalanceSlot);
@@ -3099,6 +3108,11 @@ export function encodeMdbxR3aReqBin(
       for (let j = 0; j < p16.length; j++) w.writeU32(p16[j]!);
       w.writeU16(p32.length);
       for (let j = 0; j < p32.length; j++) w.writeU32(p32[j]!);
+      if (hasMinReturn32) {
+        const mr32 = cyc.minReturnOffsets32!;
+        w.writeU16(mr32.length);
+        for (let j = 0; j < mr32.length; j++) w.writeU32(mr32[j]!);
+      }
       w.writeHexBytesU32Cached(cyc.templateCalldataHex!, caches?.hexBytesCache);
       const amounts = cyc.amountsHex ?? [];
       w.writeU16(amounts.length);
@@ -3111,7 +3125,11 @@ export function encodeMdbxR3aReqBin(
 export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
   const r = new WireBufReader(buf);
   const flags = r.readHeader(MSG_MDBX_R3A_REQ);
-  if ((flags & ~(MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE | MDBX_REQ_FLAG_HAS_TWO_STAGE)) !== 0) {
+  if (
+    (flags &
+      ~(MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE | MDBX_REQ_FLAG_HAS_TWO_STAGE | MDBX_REQ_FLAG_HAS_DEADLINE)) !==
+    0
+  ) {
     throw new Error(`hot-wire-codec: invalid mdbx_r3a_req_flags ${flags}`);
   }
   const chainId = Number(r.readU64BigInt());
@@ -3165,8 +3183,10 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     const owner = r.readAddressHex();
     const cf = r.readU8();
     if (
-      (cf & ~0x3f) !== 0 ||
-      ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) !== 0)
+      (cf & ~0x7f) !== 0 ||
+      ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) !== 0) ||
+      ((cf & MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32) !== 0 &&
+        (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) === 0)
     ) {
       throw new Error(`hot-wire-codec: invalid mdbx_r3a_cycle_flags ${cf}`);
     }
@@ -3184,6 +3204,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     let templateCalldataHex: string | undefined;
     let patchOffsets16: number[] | undefined;
     let patchOffsets32: number[] | undefined;
+    let minReturnOffsets32: number[] | undefined;
     let amountsHex: string[] | undefined;
 
     if ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0) {
@@ -3222,6 +3243,11 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
       const p32n = r.readU16();
       patchOffsets32 = new Array(p32n);
       for (let j = 0; j < p32n; j++) patchOffsets32[j] = r.readU32();
+      if ((cf & MDBX_R3A_CYC_HAS_MIN_RETURN_OFFSETS32) !== 0) {
+        const mr32n = r.readU16();
+        minReturnOffsets32 = new Array(mr32n);
+        for (let j = 0; j < mr32n; j++) minReturnOffsets32[j] = r.readU32();
+      }
       templateCalldataHex = r.readHexBytesU32();
       const amtCount = r.readU16();
       amountsHex = new Array(amtCount);
@@ -3243,10 +3269,18 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
       ...(templateCalldataHex !== undefined ? { templateCalldataHex } : {}),
       ...(patchOffsets16 !== undefined ? { patchOffsets16 } : {}),
       ...(patchOffsets32 !== undefined ? { patchOffsets32 } : {}),
+      ...(minReturnOffsets32 !== undefined ? { minReturnOffsets32 } : {}),
       ...(amountsHex !== undefined ? { amountsHex } : {}),
     };
   }
   r.finish();
+
+  const deadlineMsFromNow =
+    (flags & MDBX_REQ_FLAG_HAS_DEADLINE) !== 0
+      ? deadlineRaw
+      : deadlineRaw > 0
+        ? deadlineRaw
+        : undefined;
 
   return {
     chainId,
@@ -3256,7 +3290,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     stateOverrides,
     cycles,
     ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
-    ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+    ...(deadlineMsFromNow !== undefined ? { deadlineMsFromNow } : {}),
     ...(twoStage !== undefined ? { twoStage } : {}),
   };
 }
