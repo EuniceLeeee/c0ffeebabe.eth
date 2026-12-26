@@ -1,20 +1,63 @@
-//! Pure-Rust EIP-1559 signing, Keccak-256 primitives, 4-channel `WaveSink`, and Stage 6.5.1 safety guards.
+//! Pure-Rust EIP-1559 signing, Keccak-256 primitives, `/rust-anything`-verified fee/routing &
+//! 4-channel JSON-RPC wire codecs, 4-channel `WaveSink`, Stage 6.5 safety guards, and follow-up
+//! circuit-breaker (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
 
 pub mod fast_sign;
+pub mod fees_core;
+pub mod followup;
 pub mod keccak;
+pub mod nonce;
 pub mod safety;
 pub mod wave_sink;
+pub mod wire_core;
 
 pub use fast_sign::{
-    fast_sign_eip1559_tx_impl, fast_sign_flashbots_header_impl, AccessListItemInput,
-    FastSignEip1559Input, FastSignEip1559Output,
+    derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_flashbots_auth_header_value,
+    fast_sign_flashbots_header_impl, AccessListItemInput, FastSignEip1559Input,
+    FastSignEip1559Output,
+};
+pub use fees_core::{
+    can_pay_bribe_via_coinbase, capped_bribe_wei, compute_submission_fees,
+    permit_allows_profit_mode, positive_gross_profit_bid, production_economics_safety_reject,
+    resolve_bribe_gas_basis, resolve_bribe_payment_mode, resolve_dynamic_expected_inner_gas,
+    resolve_profit_mode, standing_position_safety_reject, BribeGasBasis, BribePaymentMode,
+    BundleSubmissionMode, ProductionEconomicsInput, ProfitMode, SafetyRejection,
+    SubmissionFeeInput, SubmissionFeeOutput, BRIBE_WALLET_RESERVE_WEI,
+    MAX_DYNAMIC_WETH_SWEEP_GAS_U32, MAX_SAFE_GAS_UNITS, POSITIVE_GROSS_PROFIT_BRIBE_BPS,
+    WETH_ADDRESS_LOWER,
+};
+pub use followup::{
+    parse_chrony_tracking, CircuitBreakerConfig, CircuitBreakerTripReason, ClockReading,
+    ClockSyncStatus, FollowupSnapshot, ReceiptOutcome, SettledReceiptRecord, SubmissionFollowup,
+    TrackedSubmission,
 };
 pub use keccak::{keccak256_hex_str, keccak256_raw, keccak256_to_prefixed_hex};
+pub use nonce::{ActiveSubmittedOrder, ReplacementOutcomeInput, SubmitterOrderState};
 pub use safety::{
-    assert_coinbase_tipper_deployed, assert_pending_bounded_live_session, standing_position_safety,
-    validate_live_envelope, BoundedLiveSessionMarker, LiveSafetyViolation,
+    assert_bounded_live_session_window, assert_canonical_coinbase_tipper_deployed,
+    assert_coinbase_tipper_deployed, assert_pending_bounded_live_session,
+    canonical_coinbase_tipper_codehash, standing_position_safety, validate_live_envelope,
+    validate_live_envelope_strict, validate_live_submission_guards, BoundedLiveSessionBounds,
+    BoundedLiveSessionMarker, LiveSafetyRuntimeState, LiveSafetyViolation,
+    AUTHORIZED_MAX_WALLET_WEI, COINBASE_TIPPER_RUNTIME_BYTES,
 };
-pub use wave_sink::{DryRunWaveSink, LiveMultiChannelWaveSink};
+pub use wave_sink::{
+    BuilderEndpointConfig, DryRunWaveSink, EndpointDispatchOutcome, FnQuoteDependencyValidator,
+    LiveMultiChannelWaveSink, MevBlockerWireMode, QuoteDependencyValidator,
+    TimeBoundsQuoteValidator, DEFAULT_LIVE_HTTP_TIMEOUT_MS, DEFAULT_STATE_STREAM_HTTP_TIMEOUT_MS,
+};
+pub use wire_core::{
+    assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
+    classify_submission_receipt, encode_builder_cancel_json_rpc,
+    encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
+    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
+    encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
+    encode_servo_wire_replacement_uuid, shape_builder_bundle_json_rpc,
+    sign_eip1559_and_flashbots_header, Eip1559SignedTxAndHeader, PrivateChannelEndpointKind,
+    ReceiptStatusKind, SubmissionReceiptClassification,
+};
 
 #[cfg(test)]
 mod tests {

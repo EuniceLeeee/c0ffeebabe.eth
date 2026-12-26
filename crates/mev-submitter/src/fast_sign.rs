@@ -1,12 +1,12 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::manual_is_multiple_of, clippy::needless_borrow, clippy::too_many_arguments)]
-use std::ptr;
 use std::str::FromStr;
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::OnceLock;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rlp::{Encodable, Header};
-use secp256k1::{Message, Secp256k1, SecretKey, SignOnly};
+use secp256k1::{Message, PublicKey, Secp256k1, SecretKey, SignOnly};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -34,11 +34,31 @@ fn secp_signing_ctx() -> &'static Secp256k1<SignOnly> {
 
 #[inline]
 fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable pointer to a byte owned by `buf`.
-        unsafe { ptr::write_volatile(b, 0) };
-    }
+    buf.fill(0);
+    std::hint::black_box(&*buf);
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Derives the Ethereum address for a 32-byte secp256k1 private key hex string,
+/// zeroizing intermediate key bytes without `unsafe`.
+pub fn derive_signer_address(private_key_hex: &str) -> Result<Address> {
+    let mut sk = parse_secret_key_zeroizing(private_key_hex)?;
+    let pk = PublicKey::from_secret_key(secp_signing_ctx(), &sk);
+    sk.non_secure_erase();
+    let uncompressed = pk.serialize_uncompressed();
+    let digest = keccak256(&uncompressed[1..]);
+    Ok(Address::from_slice(&digest[12..]))
+}
+
+/// Computes the full `X-Flashbots-Signature` header value `<EIP55Address>:<0x65-byte-sig>`
+/// byte-exact against `ethers` v6 (`${wallet.address}:${await wallet.signMessage(ethers.id(body))}`).
+pub fn fast_sign_flashbots_auth_header_value(
+    private_key_hex: &str,
+    body_utf8: &str,
+) -> Result<String> {
+    let addr = derive_signer_address(private_key_hex)?;
+    let sig = fast_sign_flashbots_header_impl(private_key_hex.to_string(), body_utf8.to_string())?;
+    Ok(format!("{}:{sig}", addr.to_checksum(None)))
 }
 
 #[derive(Clone, Debug)]

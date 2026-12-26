@@ -486,13 +486,13 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
                 blk.block_number
             ));
         }
-        blocks_processed = seen_blocks.len();
-        total_logs_processed += blk.logs.len();
 
         let mut parsed_logs: Vec<RawEthLog> = Vec::with_capacity(blk.logs.len());
+        let mut block_non_erc20_counts: BTreeMap<String, usize> = BTreeMap::new();
         for (log_idx, raw) in blk.logs.iter().enumerate() {
-            // P0-18: Fail closed on malformed/unparseable log address, topics, or data instead
-            // of silently skipping logs and under-counting contract activity!
+            // P0-18: Fail closed on malformed/unparseable log address, >4 topics (EVM LOG0..LOG4
+            // strictly allows at most 4 topics), invalid topic hashes, or invalid data hex instead
+            // of silently skipping logs or letting malformed blocks increment `blocks_processed`!
             let address = raw.address.parse::<Address>().map_err(|e| {
                 format!(
                     "malformed log address '{}' in logs.jsonl '{}' block {} log #{log_idx}: {e}",
@@ -501,6 +501,14 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
                     blk.block_number
                 )
             })?;
+            if raw.topics.len() > 4 {
+                return Err(format!(
+                    "invalid EVM log topic count > 4 (got {}) in logs.jsonl '{}' block {} log #{log_idx} (LOG0..LOG4 allows at most 4 topics)",
+                    raw.topics.len(),
+                    logs_jsonl_path.display(),
+                    blk.block_number
+                ));
+            }
             let mut topics = Vec::with_capacity(raw.topics.len());
             for (topic_idx, t) in raw.topics.iter().enumerate() {
                 let b = t.parse::<B256>().map_err(|e| {
@@ -516,7 +524,7 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
                 .first()
                 .is_some_and(|t0| *t0 == ERC20_TRANSFER_TOPIC || *t0 == ERC20_APPROVAL_TOPIC);
             if !is_erc20_noise {
-                *non_erc20_logs_by_addr
+                *block_non_erc20_counts
                     .entry(format_addr_lower(address))
                     .or_insert(0) += 1;
             }
@@ -534,6 +542,13 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
                 topics,
                 data,
             });
+        }
+
+        // Only advance block/log counters AFTER every log in this block passed strict EVM validation.
+        blocks_processed = seen_blocks.len();
+        total_logs_processed += blk.logs.len();
+        for (addr, count) in block_non_erc20_counts {
+            *non_erc20_logs_by_addr.entry(addr).or_insert(0) += count;
         }
 
         let res = ready_runtime

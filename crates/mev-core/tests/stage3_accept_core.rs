@@ -1500,6 +1500,79 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             err_bad_topic.contains("malformed log topic"),
             "expected malformed log topic error, got: {err_bad_topic}"
         );
+
+        // Boundary check: valid 4-topic EVM LOG4 log MUST succeed cleanly!
+        let t1 = format!("{:#x}", B256::repeat_byte(0x11));
+        let t2 = format!("{:#x}", B256::repeat_byte(0x22));
+        let t3 = format!("{:#x}", B256::repeat_byte(0x33));
+        let t4 = format!("{:#x}", B256::repeat_byte(0x44));
+        let line_log4_ok = serde_json::json!({
+            "blockNumber": 26_711_905u64,
+            "logs": [{
+                "address": high_pool_ob.contract_address,
+                "topics": [non_erc20_topic, t1, t2, t3],
+                "data": "0x"
+            }]
+        })
+        .to_string();
+        let logs_4_topics_ok = scratch.join("p018-4topics-ok.jsonl");
+        fs::write(&logs_4_topics_ok, format!("{line_log4_ok}\n"))
+            .map_err(|e| format!("write p018 4-topic logs: {e}"))?;
+        let (m_log4, _) = mev_core::accept::replay_touch_index_over_logs_jsonl_with_counts(
+            &ready_runtime,
+            &logs_4_topics_ok,
+        )?;
+        assert_eq!(m_log4.blocks_processed, 1);
+        assert_eq!(m_log4.total_logs_processed, 1);
+
+        // Astra P0-18 residual 5-topic dilution counterexample:
+        // Appending synthetic blocks containing malformed 5-topic EVM logs (> LOG4 limit) to a
+        // window with 1 genuine hit would otherwise increment `blocks_processed` and dilute the
+        // Rule 4.3 wake rate below `min_expected_wakes_per_block` (1.5). MUST fail closed!
+        let mut dilution_lines = vec![line_hit.clone()];
+        let extra_blocks = high_pool_ob.total_physical_pools.max(4) + 2;
+        for offset in 0..extra_blocks {
+            let line_5topic = serde_json::json!({
+                "blockNumber": 26_711_910u64 + offset as u64,
+                "logs": [{
+                    "address": high_pool_ob.contract_address,
+                    "topics": [non_erc20_topic, t1, t2, t3, t4],
+                    "data": "0x"
+                }]
+            })
+            .to_string();
+            dilution_lines.push(line_5topic);
+        }
+        let logs_5_topics_dilution = scratch.join("p018-5topics-dilution.jsonl");
+        fs::write(
+            &logs_5_topics_dilution,
+            format!("{}\n", dilution_lines.join("\n")),
+        )
+        .map_err(|e| format!("write p018 5-topic dilution logs: {e}"))?;
+        let err_5topics_replay = mev_core::accept::replay_touch_index_over_logs_jsonl_with_counts(
+            &ready_runtime,
+            &logs_5_topics_dilution,
+        )
+        .expect_err("P0-18: 5-topic EVM log MUST fail closed and never increment blocks_processed");
+        assert!(
+            err_5topics_replay.contains("invalid EVM log topic count > 4"),
+            "expected 'invalid EVM log topic count > 4', got: {err_5topics_replay}"
+        );
+        let err_5topics_rule4 = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_5_topics_dilution),
+            None,
+            &policy,
+        )
+        .expect_err("P0-18: 5-topic dilution window MUST fail closed in evaluate_rule4_touch_integrity");
+        assert!(
+            err_5topics_rule4.contains("invalid EVM log topic count > 4"),
+            "expected 'invalid EVM log topic count > 4', got: {err_5topics_rule4}"
+        );
     }
 
     // ── P0-19: Claim Gate 3 Strictly Separates Conservation Self-Test from Per-Program Evidence ──
