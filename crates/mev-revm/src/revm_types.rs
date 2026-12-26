@@ -763,6 +763,7 @@ pub struct WireMdbxR3aResp {
     pub ok: bool,
     pub stale_tip: bool,
     pub state_masking_active: bool,
+    pub cancelled: bool,
     pub fallback_reason: Option<String>,
     pub missing_code_bundle_ids: Vec<String>,
     pub cycles: Vec<WireMdbxR3aCycleOutcome>,
@@ -813,6 +814,19 @@ pub struct WireVictimTxLog {
     pub data: Bytes,
 }
 
+/// Provenance & EVM transaction validation level for R1 victim simulation (`P0-07`).
+///
+/// Prevents callers from ever confusing a relaxed pre-decoded `SimulatedCall` with a
+/// cryptographically recovered, strictly EVM-validated `SignedRawTx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireVictimSimKind {
+    /// Full signed EIP-2718 raw RLP transaction recovered via secp256k1 and validated with
+    /// full real EVM transaction checks (nonce, balance, basefee, block gas limit, EIP-3607).
+    SignedRawTx,
+    /// Pre-decoded `WireVictimCallInput` simulated call (not a signed EIP-2718 raw tx).
+    SimulatedCall,
+}
+
 /// Result of in-process R1 victim transaction simulation (`RevmCoreInner::simulate_victim_tx_inproc`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireVictimTxSimOutcome {
@@ -825,5 +839,7 @@ pub struct WireVictimTxSimOutcome {
     pub touched_addresses: Vec<Address>,
     pub logs: Vec<WireVictimTxLog>,
     pub tx_hash: B256,
+    pub sim_kind: WireVictimSimKind,
+    pub strict_tx_validation: bool,
 }
 

@@ -17,7 +17,8 @@ pub use revm_core::{
     HOT_POOL_THREADS,
 };
 pub use revm_types::{
-    WireVictimCallInput, WireVictimTxLog, WireVictimTxSimOutcome, WireVictimTxSimReq,
+    WireVictimCallInput, WireVictimSimKind, WireVictimTxLog, WireVictimTxSimOutcome,
+    WireVictimTxSimReq,
 };
 pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{

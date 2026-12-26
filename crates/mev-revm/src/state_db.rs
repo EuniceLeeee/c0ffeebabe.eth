@@ -4344,7 +4344,7 @@ impl<'a> DatabaseRef for StrictSeededStateDbView<'a> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use signet_libmdbx::{DatabaseFlags, WriteFlags};
 
@@ -4362,7 +4362,7 @@ mod tests {
         p
     }
 
-    fn build_synthetic_reth_v2_mdbx(
+    pub(crate) fn build_synthetic_reth_v2_mdbx(
         dir: &Path,
         tip_block: u64,
         tip_hash: B256,
