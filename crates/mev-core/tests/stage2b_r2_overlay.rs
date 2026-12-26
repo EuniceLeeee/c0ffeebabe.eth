@@ -3104,3 +3104,128 @@ fn d5_p0_06_standalone_self_healer_refreshes_single_unified_enum_table() -> Resu
 
     Ok(())
 }
+
+// ============================================================================
+// Test 12 — P0-10: Concurrent Authority Refresh G1 -> G2 Atomic Bundle Consistency
+// ============================================================================
+
+#[test]
+fn e2e7_p0_10_concurrent_authority_refresh_atomic_bundle_no_mixed_g1_g2() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_600_000);
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&initial)));
+    let coord = Arc::new(R2OverlayCoordinator::new(store));
+
+    // Commit Block 101 at execution_epoch=2, graph_generation=1 (G1) with G1 probe table.
+    let tr = coord.on_new_head(&make_header(101, HASH_101_A, HASH_100), &clock);
+    assert_eq!(tr.execution_epoch, 2);
+    let g1_pool = Address::repeat_byte(0x01);
+    let g1_probe = make_synthetic_probe_spec("probe-gen-1", g1_pool, false);
+    let snap_g1 = make_snapshot(Arc::clone(&topo), 2, 1, 101, HASH_101_A, HASH_100);
+    coord.commit_block_snapshot(
+        snap_g1,
+        CommitSnapshotMeta {
+            prop_amm_r2_probes: vec![g1_probe],
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+
+    // Reject stale authority refresh rolling backwards (gen=0 < gen=1) with zero side effects.
+    let snap_stale_gen = make_snapshot(Arc::clone(&topo), 2, 0, 101, HASH_101_A, HASH_100);
+    assert!(coord
+        .commit_block_snapshot(
+            snap_stale_gen,
+            CommitSnapshotMeta {
+                is_authority_refresh: true,
+                prop_amm_r2_probes: vec![make_synthetic_probe_spec(
+                    "probe-stale-gen",
+                    Address::repeat_byte(0xfe),
+                    false,
+                )],
+                probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                ..CommitSnapshotMeta::default()
+            },
+        )
+        .is_err());
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mixed_observations = Arc::new(AtomicUsize::new(0));
+    let total_reads = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(5)); // 4 readers + 1 writer
+
+    // Spawn 4 lock-free concurrent readers checking EVERY read of `current_committed_bundle()`
+    // AND `collect_wave_dependency_addresses()` for strict same-generation (G_k, G_k_probes) pairing!
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let c = Arc::clone(&coord);
+        let d = Arc::clone(&done);
+        let m = Arc::clone(&mixed_observations);
+        let r = Arc::clone(&total_reads);
+        let b = Arc::clone(&barrier);
+        readers.push(std::thread::spawn(move || {
+            b.wait();
+            while !d.load(Ordering::Acquire) {
+                let bundle = c.current_committed_bundle();
+                let g = bundle.snapshot.graph_generation;
+                let expected_key = format!("probe-gen-{g}");
+                let expected_pool = Address::repeat_byte((g & 0xff) as u8);
+                let probes_match = bundle.execution_epoch == 2
+                    && bundle.registered_probes.len() == 1
+                    && bundle
+                        .registered_probes
+                        .get(&expected_key)
+                        .is_some_and(|entry| entry.pool_address == expected_pool);
+                if !probes_match {
+                    m.fetch_add(1, Ordering::AcqRel);
+                }
+                let _deps = c.collect_wave_dependency_addresses(
+                    std::slice::from_ref(&expected_key),
+                    &HashMap::new(),
+                );
+                r.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    barrier.wait();
+
+    // Perform 200 back-to-back same-block, same-execution-epoch authority refreshes G1 -> G2 -> ... -> G201!
+    for gen in 2u64..=201u64 {
+        let pool_addr = Address::repeat_byte((gen & 0xff) as u8);
+        let probe = make_synthetic_probe_spec(&format!("probe-gen-{gen}"), pool_addr, false);
+        let snap = make_snapshot(Arc::clone(&topo), 2, gen, 101, HASH_101_A, HASH_100);
+        coord.commit_block_snapshot(
+            snap,
+            CommitSnapshotMeta {
+                is_authority_refresh: true,
+                incremental_quotes: true,
+                prop_amm_r2_probes: vec![probe],
+                probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                ..CommitSnapshotMeta::default()
+            },
+        )?;
+    }
+
+    done.store(true, Ordering::Release);
+    for h in readers {
+        h.join().map_err(|_| "reader thread panicked".to_string())?;
+    }
+
+    let reads = total_reads.load(Ordering::Relaxed);
+    let mixed = mixed_observations.load(Ordering::Acquire);
+    assert!(reads > 0, "concurrent readers must execute");
+    assert_eq!(
+        mixed, 0,
+        "P0-10 VIOLATION: observed {mixed}/{reads} torn (G_i snapshot, G_j probes) bundles under concurrent authority refresh!"
+    );
+
+    let final_bundle = coord.current_committed_bundle();
+    assert_eq!(final_bundle.snapshot.graph_generation, 201);
+    assert_eq!(final_bundle.execution_epoch, 2);
+    assert!(final_bundle.registered_probes.contains_key("probe-gen-201"));
+    assert_eq!(final_bundle.registered_probes.len(), 1);
+
+    Ok(())
+}

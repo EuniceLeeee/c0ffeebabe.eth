@@ -1632,3 +1632,187 @@ async fn e2e6_p0_07_full_queue_dual_source_no_loss_and_concurrent_monotonic_orde
     beacon_handle.abort();
     ws_handle.abort();
 }
+
+#[tokio::test]
+async fn n01_replay_block_feed_cancel_safe_across_all_three_timing_modes() {
+    // Astra N01 exact counterexample #1: single-block EventOverlap cancelled mid-yield_now()
+    // MUST NOT drop block H!
+    let single_h = make_header(26_708_900, 0xaa, 0xa9, Some(12_000_900));
+    let mut single_feed = ReplayBlockFeed::from_headers_with_options(
+        vec![single_h.clone()],
+        ReplayBlockFeedOptions {
+            timing_mode: ReplayTimingMode::EventOverlap,
+            event_overlap_delay_ms: 0,
+            ..ReplayBlockFeedOptions::default()
+        },
+    )
+    .expect("single-block EventOverlap feed");
+    let vclock = VirtualClock::new(1_798_950_000_000);
+    let cancelled_single = tokio::select! {
+        biased;
+        ev = single_feed.next_event(&vclock) => {
+            panic!("EventOverlap next_event should yield once before completing, got {ev:?}");
+        }
+        _ = std::future::ready(()) => true,
+    };
+    assert!(cancelled_single, "must cancel pending EventOverlap next_event mid-yield");
+    assert_eq!(
+        single_feed.remaining_headers(),
+        1,
+        "N01 VIOLATION: cancelled EventOverlap next_event consumed header H!"
+    );
+    let recovered = single_feed
+        .next_event(&vclock)
+        .await
+        .expect("H must still be delivered after mid-await cancel");
+    assert!(
+        matches!(recovered, BlockEvent::NewHead { ref header, execution_epoch: 1, .. } if header.hash == single_h.hash),
+        "expected H after cancel recovery, got {recovered:?}"
+    );
+    assert!(matches!(
+        single_feed.next_event(&vclock).await,
+        Some(BlockEvent::EndOfStream { .. })
+    ));
+
+    // Astra N01 full multi-block cancel-safety verification across ALL 3 ReplayTimingModes:
+    // Sequential, EventOverlap (yield_now + sleep), and Wall1x (sleep).
+    let h0 = make_header(26_709_100, 0x10, 0x0f, Some(12_001_100));
+    let h1 = make_header(26_709_101, 0x11, 0x10, Some(12_001_101));
+    let h2 = make_header(26_709_102, 0x12, 0x11, Some(12_001_102));
+    let expected_numbers = vec![h0.number, h1.number, h2.number];
+    let expected_hashes = vec![h0.hash, h1.hash, h2.hash];
+
+    let scenarios: Vec<(&str, ReplayBlockFeedOptions, bool)> = vec![
+        (
+            "Sequential",
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::Sequential,
+                ..ReplayBlockFeedOptions::default()
+            },
+            false,
+        ),
+        (
+            "EventOverlap-yield",
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::EventOverlap,
+                event_overlap_delay_ms: 0,
+                ..ReplayBlockFeedOptions::default()
+            },
+            true,
+        ),
+        (
+            "EventOverlap-sleep",
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::EventOverlap,
+                event_overlap_delay_ms: 15,
+                ..ReplayBlockFeedOptions::default()
+            },
+            true,
+        ),
+        (
+            "Wall1x",
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::Wall1x,
+                max_gap_ms: 25,
+                ..ReplayBlockFeedOptions::default()
+            },
+            true,
+        ),
+    ];
+
+    for (label, opts, expect_mid_await_cancel) in scenarios {
+        let mut feed = ReplayBlockFeed::from_headers_with_options(
+            vec![h0.clone(), h1.clone(), h2.clone()],
+            opts,
+        )
+        .expect("construct replay feed");
+        let wall_clock = RebasedWall1xClock::new(h0.timestamp_sec * 1_000, 25);
+        let clock: &dyn RuntimeClock = if label == "Wall1x" {
+            &wall_clock
+        } else {
+            &vclock
+        };
+
+        let mut delivered_numbers = Vec::new();
+        let mut delivered_hashes = Vec::new();
+        let mut delivered_epochs = Vec::new();
+        let mut saw_eos = false;
+        let mut cancel_hits = 0usize;
+
+        while !saw_eos {
+            // Deliberately race next_event() against an immediately-ready future BEFORE each
+            // real delivery attempt:
+            // - For Sequential: ready branch first drops the unpolled next_event future;
+            // - For EventOverlap / Wall1x: next_event branch first polls INTO yield_now/sleep
+            //   (Poll::Pending), then ready(()) wins and cancels it MID-AWAIT!
+            if label == "Sequential" {
+                tokio::select! {
+                    biased;
+                    _ = std::future::ready(()) => {
+                        cancel_hits += 1;
+                    }
+                    ev = feed.next_event(clock) => {
+                        if let Some(BlockEvent::NewHead { header, execution_epoch, .. }) = ev {
+                            delivered_numbers.push(header.number);
+                            delivered_hashes.push(header.hash);
+                            delivered_epochs.push(execution_epoch);
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    ev = feed.next_event(clock) => {
+                        match ev {
+                            Some(BlockEvent::NewHead { header, execution_epoch, .. }) => {
+                                delivered_numbers.push(header.number);
+                                delivered_hashes.push(header.hash);
+                                delivered_epochs.push(execution_epoch);
+                                continue;
+                            }
+                            Some(BlockEvent::EndOfStream { .. }) => {
+                                saw_eos = true;
+                                continue;
+                            }
+                            other => panic!("{label}: unexpected event {other:?}"),
+                        }
+                    }
+                    _ = std::future::ready(()) => {
+                        cancel_hits += 1;
+                    }
+                }
+            }
+
+            // Now actually await completion of the same head!
+            match feed.next_event(clock).await {
+                Some(BlockEvent::NewHead {
+                    header,
+                    execution_epoch,
+                    ..
+                }) => {
+                    delivered_numbers.push(header.number);
+                    delivered_hashes.push(header.hash);
+                    delivered_epochs.push(execution_epoch);
+                }
+                Some(BlockEvent::EndOfStream { .. }) => {
+                    saw_eos = true;
+                }
+                other => panic!("{label}: unexpected post-cancel event {other:?}"),
+            }
+        }
+
+        if expect_mid_await_cancel {
+            assert!(
+                cancel_hits >= 2,
+                "{label}: test must actually exercise mid-await cancellations (got {cancel_hits})"
+            );
+        }
+        assert_eq!(
+            delivered_numbers, expected_numbers,
+            "N01 VIOLATION ({label}): dropped or reordered blocks under cancellation!"
+        );
+        assert_eq!(delivered_hashes, expected_hashes);
+        assert_eq!(delivered_epochs, vec![1, 2, 3]);
+        assert!(feed.next_event(clock).await.is_none());
+    }
+}

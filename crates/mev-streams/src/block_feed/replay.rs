@@ -192,7 +192,9 @@ impl BlockFeed for ReplayBlockFeed {
 
     fn next_event<'a>(&'a mut self, clock: &'a dyn RuntimeClock) -> BoxFuture<'a, Option<BlockEvent>> {
         Box::pin(async move {
-            let Some(header) = self.headers.pop_front() else {
+            // N01 (cancel-safety): peek ONLY before any `.await` so dropping/cancelling this
+            // future mid-sleep or mid-yield NEVER consumes or drops a block header.
+            let Some(header_peek) = self.headers.front().cloned() else {
                 if !self.finished {
                     self.finished = true;
                     return Some(BlockEvent::EndOfStream {
@@ -216,7 +218,7 @@ impl BlockFeed for ReplayBlockFeed {
                     if let (Some(prev_hdr), Some(prev_clock_ms)) =
                         (&self.last_emitted_header, self.last_emitted_clock_ms)
                     {
-                        let block_delta_ms = header
+                        let block_delta_ms = header_peek
                             .timestamp_sec
                             .saturating_sub(prev_hdr.timestamp_sec)
                             .saturating_mul(1_000)
@@ -230,6 +232,9 @@ impl BlockFeed for ReplayBlockFeed {
                     }
                 }
             }
+
+            // Consume the header ONLY AFTER every `.await` completes, right as the event is emitted.
+            let header = self.headers.pop_front()?;
 
             let received_at_ms = clock.now_unix_ms();
             let epoch = self.execution_epoch.fetch_add(1, Ordering::AcqRel) + 1;

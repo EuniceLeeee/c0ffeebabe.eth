@@ -160,19 +160,33 @@ impl Drop for ActiveFrameCancelGuard<'_> {
     }
 }
 
+/// Single lock-free atomic publication bundle pairing canonical [`BlockSnapshot`],
+/// registered R2 probes, and authoritative `execution_epoch` (`P0-10`).
+///
+/// Every hot-path reader loads ONE `Arc<CommittedBlockBundle>` via
+/// [`R2OverlayCoordinator::current_committed_bundle`] so a lock-free reader can NEVER observe
+/// a mixed `(G1 snapshot, G2 probes)` pair across a block cutover or same-block authority refresh.
+#[derive(Debug, Clone)]
+pub struct CommittedBlockBundle {
+    pub snapshot: Arc<BlockSnapshot>,
+    pub registered_probes: Arc<HashMap<String, RegisteredProbeEntry>>,
+    pub execution_epoch: u64,
+}
+
 #[derive(Debug, Default)]
 struct HeadTransitionGuard {
     current_epoch: u64,
     pending_head: Option<(u64, B256)>,
 }
 
-/// Pure-Rust Stage 2B State-Stream R2 Overlay Coordinator over lock-free `ArcSwap<BlockSnapshot>`.
+/// Pure-Rust Stage 2B State-Stream R2 Overlay Coordinator over lock-free
+/// `ArcSwap<CommittedBlockBundle>` (`P0-10`).
 ///
 /// Zero 7-level `RwLock` deadlock surface (ADR-006 / R-18):
-/// - Hot readers load `Arc<BlockSnapshot>` (`current_snapshot`) and registered R2 probes
-///   (`load_registered_probes`) completely lock-free via `ArcSwap::load_full()`.
-/// - `on_new_head` and `commit_block_snapshot` serialize block transitions under a single
-///   independent transition guard that NEVER nests with hot-reader locks!
+/// - Hot readers load the atomic [`CommittedBlockBundle`] (`current_committed_bundle`,
+///   `current_snapshot`, `load_registered_probes`) completely lock-free via `ArcSwap::load_full()`.
+/// - `on_new_head`, `commit_block_snapshot`, and `register_probes` serialize bundle transitions
+///   under a single independent transition guard that NEVER nests with hot-reader locks!
 pub struct R2OverlayCoordinator {
     snapshots: Arc<BlockSnapshotStore>,
     transition_guard: Mutex<HeadTransitionGuard>,
@@ -180,9 +194,8 @@ pub struct R2OverlayCoordinator {
     context_committed: AtomicBool,
     next_cancel_id: AtomicU64,
     active_cancels: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
-    /// Lock-free hot-read probe map (R-18); writers serialize via `probe_write_lock` + copy-on-write `ArcSwap::store`.
-    registered_probes: ArcSwap<HashMap<String, RegisteredProbeEntry>>,
-    probe_write_lock: Mutex<()>,
+    /// Single atomic lock-free publication bundle `(snapshot, registered_probes, execution_epoch)` (`P0-10`).
+    committed_bundle: ArcSwap<CommittedBlockBundle>,
     /// Per-stream `EdgeOwnershipTracker` for P0-06 / R-13 `suppressed_ever_priced_diff_edge_ids`.
     ownership_trackers: Mutex<HashMap<String, EdgeOwnershipTracker>>,
     /// Stage 2B.2 R2 probe executor (`HOT_POOL` `HighPriority` + witness/reject caches).
@@ -225,6 +238,11 @@ impl R2OverlayCoordinator {
                 init_epoch,
             );
         }
+        let committed_bundle = ArcSwap::from_pointee(CommittedBlockBundle {
+            snapshot: Arc::clone(&initial),
+            registered_probes: Arc::new(HashMap::new()),
+            execution_epoch: init_epoch,
+        });
         Self {
             snapshots,
             transition_guard: Mutex::new(HeadTransitionGuard {
@@ -235,8 +253,7 @@ impl R2OverlayCoordinator {
             context_committed: AtomicBool::new(init_epoch > 0),
             next_cancel_id: AtomicU64::new(1),
             active_cancels: Mutex::new(Vec::new()),
-            registered_probes: ArcSwap::from_pointee(HashMap::new()),
-            probe_write_lock: Mutex::new(()),
+            committed_bundle,
             ownership_trackers: Mutex::new(HashMap::new()),
             probe_executor: revm_core.map(R2ProbeExecutor::new),
             overlay_store,
@@ -244,21 +261,38 @@ impl R2OverlayCoordinator {
         }
     }
 
-    /// Lock-free hot-path load of the active canonical `Arc<BlockSnapshot>` (`ArcSwap::load_full()`).
+    /// Lock-free hot-path load of the single atomic `(snapshot, registered_probes, execution_epoch)`
+    /// publication bundle (`P0-10`).
     #[inline]
-    pub fn current_snapshot(&self) -> Arc<BlockSnapshot> {
-        self.snapshots.load()
+    pub fn current_committed_bundle(&self) -> Arc<CommittedBlockBundle> {
+        self.committed_bundle.load_full()
     }
 
-    /// Low-level atomic snapshot publish (preserves Wave R0-B method signature).
+    /// Lock-free hot-path load of the active canonical `Arc<BlockSnapshot>` from the atomic bundle.
+    #[inline]
+    pub fn current_snapshot(&self) -> Arc<BlockSnapshot> {
+        Arc::clone(&self.committed_bundle.load().snapshot)
+    }
+
+    /// Low-level atomic snapshot publish (preserves Wave R0-B method signature while keeping
+    /// `CommittedBlockBundle` and `BlockSnapshotStore` synchronized atomically).
     #[inline]
     pub fn publish_snapshot(&self, next: Arc<BlockSnapshot>) -> Arc<BlockSnapshot> {
+        let mut g = lock_unpoisoned(&self.transition_guard);
+        let prev_bundle = self.committed_bundle.load_full();
         self.overlay_store.set_execution_context_all(
             next.block_hash,
             next.graph_generation,
             next.execution_epoch,
         );
+        self.committed_bundle.store(Arc::new(CommittedBlockBundle {
+            snapshot: Arc::clone(&next),
+            registered_probes: Arc::clone(&prev_bundle.registered_probes),
+            execution_epoch: next.execution_epoch,
+        }));
         let prev = self.snapshots.publish(Arc::clone(&next));
+        g.current_epoch = g.current_epoch.max(next.execution_epoch);
+        g.pending_head = None;
         self.current_execution_epoch
             .store(next.execution_epoch, Ordering::Release);
         self.context_committed.store(true, Ordering::Release);
@@ -295,10 +329,10 @@ impl R2OverlayCoordinator {
         self.probe_executor.as_ref()
     }
 
-    /// Lock-free read of the current registered R2 probe table (zero contention with writers or commits!).
+    /// Lock-free read of the current registered R2 probe table from the atomic bundle (`P0-10`).
     #[inline]
     pub fn load_registered_probes(&self) -> Arc<HashMap<String, RegisteredProbeEntry>> {
-        self.registered_probes.load_full()
+        Arc::clone(&self.committed_bundle.load().registered_probes)
     }
 
     /// Registers an in-flight frame's cancel flag so `on_new_head` preempts it in `< 0.5 ms` (R-21).
@@ -400,7 +434,8 @@ impl R2OverlayCoordinator {
         let (committed_epoch, self_heal_epoch, sh_summary, ptr_reused) = {
             let mut g = lock_unpoisoned(&self.transition_guard);
             let current_committed = self.context_committed.load(Ordering::Acquire);
-            let prev_loaded = self.snapshots.load();
+            let prev_bundle = self.committed_bundle.load_full();
+            let prev_loaded = &prev_bundle.snapshot;
 
             // Step 2 (`P0-10`): Validate ALL epoch, pending_head, hash, and authority checks
             // BEFORE mutating ANY shared state!
@@ -438,19 +473,27 @@ impl R2OverlayCoordinator {
                     next_snapshot.block_hash
                 ));
             }
-            if meta.is_authority_refresh
-                && (!current_committed
+            if meta.is_authority_refresh {
+                if !current_committed
                     || g.pending_head.is_some()
                     || prev_loaded.block_number != next_snapshot.block_number
-                    || prev_loaded.block_hash != next_snapshot.block_hash)
-            {
-                return Err(
-                    "commit_block_snapshot: authority_refresh rejected for invalidated or mismatched head"
-                        .into(),
-                );
+                    || prev_loaded.block_hash != next_snapshot.block_hash
+                {
+                    return Err(
+                        "commit_block_snapshot: authority_refresh rejected for invalidated or mismatched head"
+                            .into(),
+                    );
+                }
+                if next_snapshot.graph_generation < prev_loaded.graph_generation {
+                    return Err(format!(
+                        "commit_block_snapshot: stale authority_refresh graph_generation={} < current={}",
+                        next_snapshot.graph_generation, prev_loaded.graph_generation
+                    ));
+                }
             }
 
-            // Step 3: ALL checks passed — advance state and atomically publish probes + snapshot!
+            // Step 3: ALL checks passed — advance state and atomically publish
+            // `(snapshot, registered_probes, execution_epoch)` as ONE `CommittedBlockBundle`!
             let (sh_summary, sh_epoch) = self.self_healer.on_commit_block(
                 next_snapshot.block_number,
                 next_snapshot.block_hash,
@@ -476,27 +519,26 @@ impl R2OverlayCoordinator {
                 next_epoch,
             );
 
-            // Publish candidate `registered_probes` + `BlockSnapshot` together inside `transition_guard`.
-            {
-                let _probe_guard = lock_unpoisoned(&self.probe_write_lock);
-                match probe_policy {
-                    ProbeCommitPolicy::ReplaceAll => {
-                        self.registered_probes.store(Arc::new(candidate_probes));
+            let next_probes: Arc<HashMap<String, RegisteredProbeEntry>> = match probe_policy {
+                ProbeCommitPolicy::ReplaceAll => Arc::new(candidate_probes),
+                ProbeCommitPolicy::MergeExisting => {
+                    let mut merged = (*prev_bundle.registered_probes).clone();
+                    merged.reserve(candidate_probes.len());
+                    for (eid, entry) in candidate_probes {
+                        merged.insert(eid, entry);
                     }
-                    ProbeCommitPolicy::MergeExisting => {
-                        let cur = self.registered_probes.load_full();
-                        let mut merged = (*cur).clone();
-                        merged.reserve(candidate_probes.len());
-                        for (eid, entry) in candidate_probes {
-                            merged.insert(eid, entry);
-                        }
-                        self.registered_probes.store(Arc::new(merged));
-                    }
-                    ProbeCommitPolicy::PreserveExisting => {}
+                    Arc::new(merged)
                 }
-            }
+                ProbeCommitPolicy::PreserveExisting => Arc::clone(&prev_bundle.registered_probes),
+            };
 
-            // Single atomic lock-free ArcSwap::store!
+            // Single atomic lock-free ArcSwap::store publishing snapshot + probes + epoch together (`P0-10`)!
+            self.committed_bundle.store(Arc::new(CommittedBlockBundle {
+                snapshot: Arc::clone(&next_snapshot),
+                registered_probes: next_probes,
+                execution_epoch: next_epoch,
+            }));
+
             let prev = self.snapshots.publish(Arc::clone(&next_snapshot));
             let ptr_reused = Arc::ptr_eq(&prev.static_topology, &next_snapshot.static_topology);
 
@@ -566,18 +608,18 @@ impl R2OverlayCoordinator {
         if execution_epoch != cur_epoch {
             return Err("stale_execution_epoch");
         }
-        let snap = self.current_snapshot();
-        if snap.execution_epoch != cur_epoch {
+        let bundle = self.current_committed_bundle();
+        if bundle.execution_epoch != cur_epoch || bundle.snapshot.execution_epoch != cur_epoch {
             return Err("snapshot_epoch_superseded");
         }
-        if snap.block_number != parent_block || snap.block_hash != parent_hash {
+        if bundle.snapshot.block_number != parent_block || bundle.snapshot.block_hash != parent_hash {
             return Err("stale_or_reorged_parent_head");
         }
-        Ok(snap)
+        Ok(Arc::clone(&bundle.snapshot))
     }
 
-    /// Lock-free hot-read compatible R2 probe registration (copy-on-write `ArcSwap::store`,
-    /// zero contention with readers or block commits — R-18!).
+    /// Lock-free hot-read compatible R2 probe registration (copy-on-write `ArcSwap::store`
+    /// updating [`CommittedBlockBundle`] atomically, zero contention with hot readers — R-18!).
     pub fn register_probes(&self, specs: &[PropAmmR2ProbeSpec]) -> R2ProbeRegistrationAudit {
         self.register_probes_with_pre_failed(specs, &[], false)
     }
@@ -589,24 +631,28 @@ impl R2OverlayCoordinator {
         replace_existing: bool,
     ) -> R2ProbeRegistrationAudit {
         let (parsed, audit) = Self::parse_candidate_probes(specs, pre_failed);
-        let _write_guard = lock_unpoisoned(&self.probe_write_lock);
+        let _write_guard = lock_unpoisoned(&self.transition_guard);
+        let prev_bundle = self.committed_bundle.load_full();
         let next_map = if replace_existing {
             parsed
         } else {
-            let cur = self.registered_probes.load_full();
-            let mut cloned = (*cur).clone();
+            let mut cloned = (*prev_bundle.registered_probes).clone();
             cloned.reserve(parsed.len());
             for (eid, entry) in parsed {
                 cloned.insert(eid, entry);
             }
             cloned
         };
-        self.registered_probes.store(Arc::new(next_map));
+        self.committed_bundle.store(Arc::new(CommittedBlockBundle {
+            snapshot: Arc::clone(&prev_bundle.snapshot),
+            registered_probes: Arc::new(next_map),
+            execution_epoch: prev_bundle.execution_epoch,
+        }));
         audit
     }
 
     /// Stage 2B.1 convenience entry point expanding one frame's `pricedAddresses` / `stateDiffAddresses`
-    /// using the coordinator's per-stream `EdgeOwnershipTracker` and registered probe table.
+    /// using the coordinator's per-stream `EdgeOwnershipTracker` and atomic registered probe table.
     pub fn expand_frame_edges(
         &self,
         index: &StateStreamAddressIndex,
@@ -614,7 +660,8 @@ impl R2OverlayCoordinator {
         base_quotes: &HashMap<String, (U256, U256)>,
         max_probe_edges: usize,
     ) -> ExpandedFrameEdges {
-        let probes = self.load_registered_probes();
+        let bundle = self.current_committed_bundle();
+        let probes = &bundle.registered_probes;
         let stream_key = normalize_stream_key(&snapshot.stream_name);
         let mut trackers = lock_unpoisoned(&self.ownership_trackers);
         let tracker = trackers.entry(stream_key).or_default();
@@ -696,9 +743,10 @@ impl R2OverlayCoordinator {
         edge_ids: &[String],
         touched_accounts_by_edge: &HashMap<String, Vec<Address>>,
     ) -> BTreeSet<Address> {
-        let snap = self.current_snapshot();
-        let topo = &snap.static_topology;
-        let probes = self.load_registered_probes();
+        // P0-10: Single atomic load so topology and registered probes are ALWAYS same-generation.
+        let bundle = self.current_committed_bundle();
+        let topo = &bundle.snapshot.static_topology;
+        let probes = &bundle.registered_probes;
         let mut addrs = BTreeSet::new();
         for eid in edge_ids {
             if let Some(reg) = probes.get(eid) {

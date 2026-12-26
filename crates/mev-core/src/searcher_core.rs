@@ -9,7 +9,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -23,8 +24,69 @@ use mev_contracts::{
 };
 
 use crate::pricing::{build_next_block_snapshot, BlockPricingInput, L0EdgeQuoter, L0PricingEngine};
-use crate::r2_overlay::{CommitSnapshotMeta, R2OverlayCoordinator};
+use crate::r2_overlay::{CommitSnapshotMeta, CommitSnapshotOutcome, R2OverlayCoordinator};
 use crate::touch::BlockTouchSet;
+
+/// Explicit target-block binding validation error for orderflow normalization and dispatch (`N03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderflowTargetBindingError {
+    /// Outer `OrderflowEvent::target_block` and protocol payload `target_block` are both present
+    /// and disagree (fail-closed mismatch).
+    TargetBlockMismatch {
+        outer_target_block: u64,
+        payload_target_block: u64,
+    },
+    /// Target block `T` is at or behind the current snapshot (`snapshot.block_number >= T`);
+    /// evaluating against a future snapshot is forbidden.
+    TargetBlockInPast {
+        target_block: u64,
+        snapshot_block: u64,
+    },
+}
+
+impl OrderflowTargetBindingError {
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::TargetBlockMismatch { .. } => "target_block_mismatch",
+            Self::TargetBlockInPast { .. } => "target_block_in_past",
+        }
+    }
+}
+
+impl fmt::Display for OrderflowTargetBindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TargetBlockMismatch {
+                outer_target_block,
+                payload_target_block,
+            } => write!(
+                f,
+                "target_block_mismatch: outer={outer_target_block} payload={payload_target_block}"
+            ),
+            Self::TargetBlockInPast {
+                target_block,
+                snapshot_block,
+            } => write!(
+                f,
+                "target_block_in_past: target_block={target_block} snapshot_block={snapshot_block}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OrderflowTargetBindingError {}
+
+/// Extracts the protocol-embedded `target_block` from any [`OrderflowPayload`] variant (`N03`).
+pub fn extract_payload_target_block(payload: &OrderflowPayload) -> Option<u64> {
+    match payload {
+        OrderflowPayload::StateStream(frame) => frame.target_block,
+        OrderflowPayload::Servo { target_block, .. } => Some(*target_block),
+        OrderflowPayload::Claim { target_block, .. } => Some(*target_block),
+        OrderflowPayload::PublicMempool { .. }
+        | OrderflowPayload::MevBlocker { .. }
+        | OrderflowPayload::MevShare { .. } => None,
+    }
+}
 
 fn compute_next_base_fee_wei(header: &BlockHeaderSummary) -> u128 {
     next_block_base_fee(
@@ -270,6 +332,8 @@ pub struct SearcherRunSummary {
     pub snapshots_committed: u64,
     pub static_topology_ptr_reused_all: bool,
     pub orderflow_events_processed: u64,
+    pub stale_orderflow_events_skipped: u64,
+    pub stale_pricing_ready_rejected: u64,
     pub opportunity_tasks_dispatched: u64,
     pub dispatched_by_source: BTreeMap<OpportunitySource, u64>,
     pub final_execution_epoch: u64,
@@ -321,6 +385,8 @@ impl SearcherCore {
         let mut snapshots_committed = 0u64;
         let mut static_topology_ptr_reused_all = true;
         let mut orderflow_events_processed = 0u64;
+        let mut stale_orderflow_events_skipped = 0u64;
+        let mut stale_pricing_ready_rejected = 0u64;
         let mut opportunity_tasks_dispatched = 0u64;
         let mut dispatched_by_source: BTreeMap<OpportunitySource, u64> = BTreeMap::new();
         let mut next_task_id = 1u64;
@@ -328,158 +394,375 @@ impl SearcherCore {
         let mut block_done = false;
         let mut orderflow_done = false;
         let dry_run = self.safety_config.dry_run;
+        let mut pending_future_orderflow: VecDeque<(OrderflowEvent, Option<u64>)> = VecDeque::new();
+        const MAX_PENDING_FUTURE_ORDERFLOW: usize = 1_024;
 
-        while !block_done || !orderflow_done {
-            tokio::select! {
-                biased;
-                block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
-                    match block_ev {
-                        Some(BlockEvent::NewHead { header, .. }) => {
-                            let _ = self
-                                .block_feed
-                                .invalidate_context("new_head", self.clock.as_ref());
-                            let t0_ms = self.clock.now_unix_ms();
-                            let transition =
-                                self.r2_overlay.on_new_head(&header, self.clock.as_ref());
-                            let prev = self.r2_overlay.current_snapshot();
-                            let priced = self.block_pricer.price_block(
-                                &HeadPricingRequest {
-                                    prev_snapshot: &prev,
-                                    header: &header,
-                                    execution_epoch: transition.execution_epoch,
-                                    is_reorg: false,
-                                    replaced_hash: None,
-                                    force_refresh_keys: &transition.force_refresh_keys,
-                                },
-                                self.clock.as_ref(),
-                            )?;
-                            let committed_snap = Arc::clone(&priced.next_snapshot);
-                            let commit = self
-                                .r2_overlay
-                                .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)?;
-                            static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
-                            snapshots_committed += 1;
-                            block_events_processed += 1;
+        while !block_done || !orderflow_done || !pending_future_orderflow.is_empty() {
+            if self.entry_mode == EntryMode::Live && block_done {
+                pending_future_orderflow.clear();
+                if orderflow_done {
+                    break;
+                }
+            }
 
-                            let now_ms = self.clock.now_unix_ms();
-                            let wall_ms = now_ms.saturating_sub(t0_ms) as f64;
-                            let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
-                                phase: "publication-observer".to_string(),
-                                status: "returned".to_string(),
-                                source_block: header.number,
-                                wall_ms,
-                            });
-
-                            let task = Self::build_block_scan_task(
-                                next_task_id,
-                                committed_snap,
-                                now_ms,
-                                dry_run,
-                            );
-                            next_task_id = next_task_id.saturating_add(1);
-                            let _ = self.evaluate_opportunity_task(&task, evaluator)?;
-                            opportunity_tasks_dispatched += 1;
-                            *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+            // N03: Drain any buffered future orderflow events whose target block is now eligible
+            // for the active parent snapshot (strictly BEFORE advancing to the next block!).
+            if !pending_future_orderflow.is_empty() {
+                let current_snap = self.r2_overlay.current_snapshot();
+                let current_block = current_snap.block_number;
+                let committed = self.r2_overlay.is_context_committed();
+                let mut still_future = VecDeque::new();
+                while let Some((ev, resolved_tb)) = pending_future_orderflow.pop_front() {
+                    if Self::is_orderflow_ready_for_snapshot(
+                        resolved_tb,
+                        current_block,
+                        committed,
+                        block_done,
+                    ) {
+                        match Self::normalize_orderflow_event(
+                            next_task_id,
+                            ev,
+                            Arc::clone(&current_snap),
+                            dry_run,
+                        ) {
+                            Ok(task) => {
+                                next_task_id = next_task_id.saturating_add(1);
+                                let outcome = self.evaluate_opportunity_task(&task, evaluator)?;
+                                if outcome.reason.as_deref() == Some("target_block_in_past") {
+                                    stale_orderflow_events_skipped += 1;
+                                } else {
+                                    opportunity_tasks_dispatched += 1;
+                                    *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                                }
+                            }
+                            Err(OrderflowTargetBindingError::TargetBlockInPast { .. }) => {
+                                stale_orderflow_events_skipped += 1;
+                            }
+                            Err(err @ OrderflowTargetBindingError::TargetBlockMismatch { .. }) => {
+                                return Err(err.to_string());
+                            }
                         }
-                        Some(BlockEvent::Reorg {
-                            old_head_hash,
-                            new_head,
-                            ..
-                        }) => {
-                            let _ = self
-                                .block_feed
-                                .invalidate_context("reorg", self.clock.as_ref());
-                            let t0_ms = self.clock.now_unix_ms();
-                            let transition =
-                                self.r2_overlay.on_new_head(&new_head, self.clock.as_ref());
-                            let prev = self.r2_overlay.current_snapshot();
-                            let priced = self.block_pricer.price_block(
-                                &HeadPricingRequest {
-                                    prev_snapshot: &prev,
-                                    header: &new_head,
-                                    execution_epoch: transition.execution_epoch,
-                                    is_reorg: true,
-                                    replaced_hash: Some(old_head_hash),
-                                    force_refresh_keys: &transition.force_refresh_keys,
-                                },
-                                self.clock.as_ref(),
-                            )?;
-                            let committed_snap = Arc::clone(&priced.next_snapshot);
-                            let commit = self
-                                .r2_overlay
-                                .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)?;
-                            static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
-                            snapshots_committed += 1;
-                            reorgs_processed += 1;
-                            block_events_processed += 1;
+                    } else {
+                        still_future.push_back((ev, resolved_tb));
+                    }
+                }
+                pending_future_orderflow = still_future;
+            }
 
-                            let now_ms = self.clock.now_unix_ms();
-                            let wall_ms = now_ms.saturating_sub(t0_ms) as f64;
-                            let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
-                                phase: "publication-observer".to_string(),
-                                status: "returned".to_string(),
-                                source_block: new_head.number,
-                                wall_ms,
-                            });
-
-                            let task = Self::build_block_scan_task(
-                                next_task_id,
-                                committed_snap,
-                                now_ms,
-                                dry_run,
-                            );
-                            next_task_id = next_task_id.saturating_add(1);
-                            let _ = self.evaluate_opportunity_task(&task, evaluator)?;
-                            opportunity_tasks_dispatched += 1;
-                            *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+            // N03: In finite Replay/Accept mode, drain immediately-ready orderflow events
+            // targeting `<= current_block + 1` BEFORE reading the next block from `block_feed`,
+            // eliminating unconditional `biased;` block-branch starvation in Sequential/EventOverlap!
+            if self.entry_mode != EntryMode::Live {
+                while !orderflow_done && pending_future_orderflow.is_empty() {
+                    let ready_of = tokio::select! {
+                        biased;
+                        ev = self.orderflow_feed.next_event(self.clock.as_ref()) => Some(ev),
+                        _ = std::future::ready(()) => None,
+                    };
+                    match ready_of {
+                        None => break,
+                        Some(None) => {
+                            orderflow_done = true;
+                            break;
                         }
-                        Some(BlockEvent::PricingReady { snapshot, .. }) => {
-                            let published = Arc::clone(&snapshot);
-                            self.r2_overlay.publish_snapshot(snapshot);
-                            snapshots_committed += 1;
-                            block_events_processed += 1;
-
-                            let now_ms = self.clock.now_unix_ms();
-                            let task = Self::build_block_scan_task(
-                                next_task_id,
-                                published,
-                                now_ms,
-                                dry_run,
-                            );
-                            next_task_id = next_task_id.saturating_add(1);
-                            let _ = self.evaluate_opportunity_task(&task, evaluator)?;
-                            opportunity_tasks_dispatched += 1;
-                            *dispatched_by_source.entry(task.source).or_insert(0) += 1;
-                        }
-                        Some(BlockEvent::EndOfStream { .. }) | None => {
-                            block_done = true;
-                            if self.entry_mode == EntryMode::Live {
-                                self.orderflow_feed.stop_ingress();
+                        Some(Some(ev)) => {
+                            orderflow_events_processed += 1;
+                            let resolved_tb = Self::resolve_orderflow_target_block(&ev)
+                                .map_err(|e| e.to_string())?;
+                            let snapshot = self.r2_overlay.current_snapshot();
+                            let committed = self.r2_overlay.is_context_committed();
+                            if Self::is_orderflow_ready_for_snapshot(
+                                resolved_tb,
+                                snapshot.block_number,
+                                committed,
+                                block_done,
+                            ) {
+                                match Self::normalize_orderflow_event(
+                                    next_task_id,
+                                    ev,
+                                    snapshot,
+                                    dry_run,
+                                ) {
+                                    Ok(task) => {
+                                        next_task_id = next_task_id.saturating_add(1);
+                                        let outcome =
+                                            self.evaluate_opportunity_task(&task, evaluator)?;
+                                        if outcome.reason.as_deref()
+                                            == Some("target_block_in_past")
+                                        {
+                                            stale_orderflow_events_skipped += 1;
+                                        } else {
+                                            opportunity_tasks_dispatched += 1;
+                                            *dispatched_by_source
+                                                .entry(task.source)
+                                                .or_insert(0) += 1;
+                                        }
+                                    }
+                                    Err(OrderflowTargetBindingError::TargetBlockInPast {
+                                        ..
+                                    }) => {
+                                        stale_orderflow_events_skipped += 1;
+                                    }
+                                    Err(
+                                        err @ OrderflowTargetBindingError::TargetBlockMismatch {
+                                            ..
+                                        },
+                                    ) => {
+                                        return Err(err.to_string());
+                                    }
+                                }
+                            } else {
+                                if pending_future_orderflow.len() >= MAX_PENDING_FUTURE_ORDERFLOW {
+                                    let _ = pending_future_orderflow.pop_front();
+                                }
+                                pending_future_orderflow.push_back((ev, resolved_tb));
+                                break;
                             }
                         }
                     }
                 }
-                of_ev = self.orderflow_feed.next_event(self.clock.as_ref()), if !orderflow_done => {
-                    match of_ev {
-                        Some(ev) => {
-                            orderflow_events_processed += 1;
-                            let snapshot = self.r2_overlay.current_snapshot();
-                            let task = Self::normalize_orderflow_event(
+            }
+
+            if block_done && orderflow_done && pending_future_orderflow.is_empty() {
+                break;
+            }
+            if block_done && !pending_future_orderflow.is_empty() {
+                continue;
+            }
+
+            enum NextFeedEvent {
+                Block(Option<BlockEvent>),
+                Orderflow(Option<OrderflowEvent>),
+            }
+
+            let next_ev = if self.entry_mode == EntryMode::Live {
+                // Live mode retains strict block-head preemption priority over orderflow.
+                tokio::select! {
+                    biased;
+                    block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
+                        NextFeedEvent::Block(block_ev)
+                    }
+                    of_ev = self.orderflow_feed.next_event(self.clock.as_ref()), if !orderflow_done => {
+                        NextFeedEvent::Orderflow(of_ev)
+                    }
+                }
+            } else {
+                // Finite Replay / Accept mode polls fairly (NO `biased;` block starvation!)
+                // and pauses orderflow reads while holding a future-block lookahead event.
+                let poll_orderflow = !orderflow_done && pending_future_orderflow.is_empty();
+                tokio::select! {
+                    block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
+                        NextFeedEvent::Block(block_ev)
+                    }
+                    of_ev = self.orderflow_feed.next_event(self.clock.as_ref()), if poll_orderflow => {
+                        NextFeedEvent::Orderflow(of_ev)
+                    }
+                }
+            };
+
+            match next_ev {
+                NextFeedEvent::Block(block_ev) => match block_ev {
+                    Some(BlockEvent::NewHead { header, .. }) => {
+                        let _ = self
+                            .block_feed
+                            .invalidate_context("new_head", self.clock.as_ref());
+                        let t0_ms = self.clock.now_unix_ms();
+                        let transition =
+                            self.r2_overlay.on_new_head(&header, self.clock.as_ref());
+                        let prev = self.r2_overlay.current_snapshot();
+                        let priced = self.block_pricer.price_block(
+                            &HeadPricingRequest {
+                                prev_snapshot: &prev,
+                                header: &header,
+                                execution_epoch: transition.execution_epoch,
+                                is_reorg: false,
+                                replaced_hash: None,
+                                force_refresh_keys: &transition.force_refresh_keys,
+                            },
+                            self.clock.as_ref(),
+                        )?;
+                        let committed_snap = Arc::clone(&priced.next_snapshot);
+                        let commit = self
+                            .r2_overlay
+                            .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)?;
+                        static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
+                        snapshots_committed += 1;
+                        block_events_processed += 1;
+
+                        let now_ms = self.clock.now_unix_ms();
+                        let wall_ms = now_ms.saturating_sub(t0_ms) as f64;
+                        let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
+                            phase: "publication-observer".to_string(),
+                            status: "returned".to_string(),
+                            source_block: header.number,
+                            wall_ms,
+                        });
+
+                        let task = Self::build_block_scan_task(
+                            next_task_id,
+                            committed_snap,
+                            now_ms,
+                            dry_run,
+                        );
+                        next_task_id = next_task_id.saturating_add(1);
+                        let _ = self.evaluate_opportunity_task(&task, evaluator)?;
+                        opportunity_tasks_dispatched += 1;
+                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                    }
+                    Some(BlockEvent::Reorg {
+                        old_head_hash,
+                        new_head,
+                        ..
+                    }) => {
+                        let _ = self
+                            .block_feed
+                            .invalidate_context("reorg", self.clock.as_ref());
+                        let t0_ms = self.clock.now_unix_ms();
+                        let transition =
+                            self.r2_overlay.on_new_head(&new_head, self.clock.as_ref());
+                        let prev = self.r2_overlay.current_snapshot();
+                        let priced = self.block_pricer.price_block(
+                            &HeadPricingRequest {
+                                prev_snapshot: &prev,
+                                header: &new_head,
+                                execution_epoch: transition.execution_epoch,
+                                is_reorg: true,
+                                replaced_hash: Some(old_head_hash),
+                                force_refresh_keys: &transition.force_refresh_keys,
+                            },
+                            self.clock.as_ref(),
+                        )?;
+                        let committed_snap = Arc::clone(&priced.next_snapshot);
+                        let commit = self
+                            .r2_overlay
+                            .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)?;
+                        static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
+                        snapshots_committed += 1;
+                        reorgs_processed += 1;
+                        block_events_processed += 1;
+
+                        let now_ms = self.clock.now_unix_ms();
+                        let wall_ms = now_ms.saturating_sub(t0_ms) as f64;
+                        let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
+                            phase: "publication-observer".to_string(),
+                            status: "returned".to_string(),
+                            source_block: new_head.number,
+                            wall_ms,
+                        });
+
+                        let task = Self::build_block_scan_task(
+                            next_task_id,
+                            committed_snap,
+                            now_ms,
+                            dry_run,
+                        );
+                        next_task_id = next_task_id.saturating_add(1);
+                        let _ = self.evaluate_opportunity_task(&task, evaluator)?;
+                        opportunity_tasks_dispatched += 1;
+                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                    }
+                    Some(BlockEvent::PricingReady {
+                        snapshot,
+                        execution_epoch,
+                        observer_wall_ms,
+                        ..
+                    }) => {
+                        // P0-10: Route PricingReady strictly through validated
+                        // `R2OverlayCoordinator::commit_block_snapshot` (NEVER raw `publish_snapshot`!).
+                        let block_num = snapshot.block_number;
+                        let committed_snap = Arc::clone(&snapshot);
+                        match self.commit_pricing_ready_snapshot(snapshot, execution_epoch) {
+                            Ok(commit) => {
+                                static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
+                                snapshots_committed += 1;
+                                block_events_processed += 1;
+
+                                let now_ms = self.clock.now_unix_ms();
+                                let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
+                                    phase: "pricing-ready-commit".to_string(),
+                                    status: "returned".to_string(),
+                                    source_block: block_num,
+                                    wall_ms: observer_wall_ms,
+                                });
+                                let task = Self::build_block_scan_task(
+                                    next_task_id,
+                                    committed_snap,
+                                    now_ms,
+                                    dry_run,
+                                );
+                                next_task_id = next_task_id.saturating_add(1);
+                                let _ = self.evaluate_opportunity_task(&task, evaluator)?;
+                                opportunity_tasks_dispatched += 1;
+                                *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                            }
+                            Err(_reject_err) => {
+                                stale_pricing_ready_rejected += 1;
+                                let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
+                                    phase: "pricing-ready-commit".to_string(),
+                                    status: "rejected_stale".to_string(),
+                                    source_block: block_num,
+                                    wall_ms: observer_wall_ms,
+                                });
+                            }
+                        }
+                    }
+                    Some(BlockEvent::EndOfStream { .. }) | None => {
+                        block_done = true;
+                        if self.entry_mode == EntryMode::Live {
+                            self.orderflow_feed.stop_ingress();
+                        }
+                    }
+                },
+                NextFeedEvent::Orderflow(of_ev) => match of_ev {
+                    Some(ev) => {
+                        orderflow_events_processed += 1;
+                        let resolved_tb = Self::resolve_orderflow_target_block(&ev)
+                            .map_err(|e| e.to_string())?;
+                        let snapshot = self.r2_overlay.current_snapshot();
+                        let committed = self.r2_overlay.is_context_committed();
+                        if Self::is_orderflow_ready_for_snapshot(
+                            resolved_tb,
+                            snapshot.block_number,
+                            committed,
+                            block_done,
+                        ) {
+                            match Self::normalize_orderflow_event(
                                 next_task_id,
                                 ev,
                                 snapshot,
                                 dry_run,
-                            );
-                            next_task_id = next_task_id.saturating_add(1);
-                            let _ = self.evaluate_opportunity_task(&task, evaluator)?;
-                            opportunity_tasks_dispatched += 1;
-                            *dispatched_by_source.entry(task.source).or_insert(0) += 1;
-                        }
-                        None => {
-                            orderflow_done = true;
+                            ) {
+                                Ok(task) => {
+                                    next_task_id = next_task_id.saturating_add(1);
+                                    let outcome =
+                                        self.evaluate_opportunity_task(&task, evaluator)?;
+                                    if outcome.reason.as_deref() == Some("target_block_in_past") {
+                                        stale_orderflow_events_skipped += 1;
+                                    } else {
+                                        opportunity_tasks_dispatched += 1;
+                                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                                    }
+                                }
+                                Err(OrderflowTargetBindingError::TargetBlockInPast { .. }) => {
+                                    stale_orderflow_events_skipped += 1;
+                                }
+                                Err(
+                                    err @ OrderflowTargetBindingError::TargetBlockMismatch { .. },
+                                ) => {
+                                    return Err(err.to_string());
+                                }
+                            }
+                        } else {
+                            if pending_future_orderflow.len() >= MAX_PENDING_FUTURE_ORDERFLOW {
+                                let _ = pending_future_orderflow.pop_front();
+                            }
+                            pending_future_orderflow.push_back((ev, resolved_tb));
                         }
                     }
-                }
+                    None => {
+                        orderflow_done = true;
+                    }
+                },
             }
         }
 
@@ -493,6 +776,8 @@ impl SearcherCore {
             snapshots_committed,
             static_topology_ptr_reused_all,
             orderflow_events_processed,
+            stale_orderflow_events_skipped,
+            stale_pricing_ready_rejected,
             opportunity_tasks_dispatched,
             dispatched_by_source,
             final_execution_epoch: self
@@ -503,9 +788,76 @@ impl SearcherCore {
         })
     }
 
-    /// Single unified hot-path dispatch entry point (`D2`) invoked identically for `BlockScan`
-    /// and all 6 orderflow backrun modes (`StateStream`, `PublicMempool`, `MevBlocker`, `Servo`,
-    /// `MevShare`, `Claim`).
+    #[inline]
+    fn is_orderflow_ready_for_snapshot(
+        resolved_target_block: Option<u64>,
+        current_snapshot_block: u64,
+        context_committed: bool,
+        block_done: bool,
+    ) -> bool {
+        match resolved_target_block {
+            Some(tb) => tb <= current_snapshot_block.saturating_add(1) || block_done,
+            None => context_committed || block_done,
+        }
+    }
+
+    /// Routes `BlockEvent::PricingReady` strictly through validated
+    /// [`R2OverlayCoordinator::commit_block_snapshot`] (`P0-10`), rejecting stale or mismatched
+    /// epochs/heads fail-closed without mutating `CommittedBlockBundle`.
+    pub fn commit_pricing_ready_snapshot(
+        &self,
+        snapshot: Arc<BlockSnapshot>,
+        execution_epoch: u64,
+    ) -> Result<CommitSnapshotOutcome, String> {
+        if execution_epoch == 0
+            || snapshot.execution_epoch == 0
+            || snapshot.execution_epoch != execution_epoch
+        {
+            return Err(format!(
+                "pricing_ready: invalid or mismatched execution_epoch event={execution_epoch} snapshot={}",
+                snapshot.execution_epoch
+            ));
+        }
+        let prev = self.r2_overlay.current_snapshot();
+        let is_authority_refresh = self.r2_overlay.is_context_committed()
+            && prev.block_number == snapshot.block_number
+            && prev.block_hash == snapshot.block_hash
+            && prev.execution_epoch == snapshot.execution_epoch;
+        self.r2_overlay.commit_block_snapshot(
+            snapshot,
+            CommitSnapshotMeta {
+                incremental_quotes: true,
+                is_authority_refresh,
+                ..CommitSnapshotMeta::default()
+            },
+        )
+    }
+
+    /// Resolves the canonical target block for an [`OrderflowEvent`] (`N03`):
+    /// - Inherits protocol payload `target_block` (`Servo`, `Claim`, `StateStream`) when outer
+    ///   `event.target_block` is `None`;
+    /// - Fails closed with [`OrderflowTargetBindingError::TargetBlockMismatch`] when BOTH outer
+    ///   and payload `target_block` are present and disagree.
+    pub fn resolve_orderflow_target_block(
+        event: &OrderflowEvent,
+    ) -> Result<Option<u64>, OrderflowTargetBindingError> {
+        let payload_tb = extract_payload_target_block(&event.payload);
+        match (event.target_block, payload_tb) {
+            (Some(outer), Some(inner)) if outer != inner => {
+                Err(OrderflowTargetBindingError::TargetBlockMismatch {
+                    outer_target_block: outer,
+                    payload_target_block: inner,
+                })
+            }
+            (Some(outer), _) => Ok(Some(outer)),
+            (None, Some(inner)) => Ok(Some(inner)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Single unified hot-path dispatch entry point (`D2` + `N03`) invoked identically for
+    /// `BlockScan` and all 6 orderflow backrun modes (`StateStream`, `PublicMempool`,
+    /// `MevBlocker`, `Servo`, `MevShare`, `Claim`).
     pub fn evaluate_opportunity_task(
         &self,
         task: &OpportunityTask,
@@ -518,6 +870,33 @@ impl SearcherCore {
                 waves_submitted: 0,
                 reason: Some("task_cancelled_pre_eval".to_string()),
             });
+        }
+        // N03: Enforce outer-vs-payload target_block consistency and historical snapshot safety.
+        let payload_tb = task
+            .victim_context
+            .as_ref()
+            .and_then(extract_payload_target_block);
+        let effective_tb = match (task.target_block, payload_tb) {
+            (Some(outer), Some(inner)) if outer != inner => {
+                return Err(OrderflowTargetBindingError::TargetBlockMismatch {
+                    outer_target_block: outer,
+                    payload_target_block: inner,
+                }
+                .to_string());
+            }
+            (Some(outer), _) => Some(outer),
+            (None, Some(inner)) => Some(inner),
+            (None, None) => None,
+        };
+        if let Some(tb) = effective_tb {
+            if task.block_snapshot.block_number >= tb {
+                return Ok(OpportunityEvalOutcome {
+                    evaluated: false,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: Some("target_block_in_past".to_string()),
+                });
+            }
         }
         let ctx = OpportunityEvalContext {
             entry_mode: self.entry_mode,
@@ -567,13 +946,29 @@ impl SearcherCore {
     }
 
     /// Normalizes any [`OrderflowEvent`] across all 6 streams (including `Claim`) into the single
-    /// unified [`OpportunityTask`] referencing the current lock-free `Arc<BlockSnapshot>`.
+    /// unified [`OpportunityTask`] referencing the current lock-free `Arc<BlockSnapshot>`,
+    /// enforcing target-block inheritance, outer-vs-payload mismatch rejection, and historical
+    /// snapshot safety (`N03`).
     pub fn normalize_orderflow_event(
         task_id: u64,
         event: OrderflowEvent,
         snapshot: Arc<BlockSnapshot>,
         dry_run: bool,
-    ) -> OpportunityTask {
+    ) -> Result<OpportunityTask, OrderflowTargetBindingError> {
+        let resolved_tb = Self::resolve_orderflow_target_block(&event)?;
+        let target_block = match resolved_tb {
+            Some(tb) => {
+                if snapshot.block_number >= tb {
+                    return Err(OrderflowTargetBindingError::TargetBlockInPast {
+                        target_block: tb,
+                        snapshot_block: snapshot.block_number,
+                    });
+                }
+                Some(tb)
+            }
+            None => Some(snapshot.block_number.saturating_add(1)),
+        };
+
         let source = OpportunitySource::from(event.stream_kind);
         let mut r2_targets_set: BTreeSet<String> = BTreeSet::new();
         let mut seed_edges_set: BTreeSet<String> = BTreeSet::new();
@@ -628,11 +1023,7 @@ impl SearcherCore {
             }
         });
 
-        let target_block = event
-            .target_block
-            .or_else(|| Some(snapshot.block_number.saturating_add(1)));
-
-        OpportunityTask {
+        Ok(OpportunityTask {
             task_id,
             source,
             stream_name: event.stream_name,
@@ -646,7 +1037,7 @@ impl SearcherCore {
             target_block,
             received_at_ms: event.received_at_ms,
             cancel_token: event.cancel_token,
-        }
+        })
     }
 }
 
@@ -1430,5 +1821,549 @@ mod tests {
         assert_eq!(summary.block_events_processed, 1);
         assert_eq!(summary.opportunity_tasks_dispatched, 1);
         assert_eq!(summary.shutdown_phases.len(), 5);
+    }
+
+    struct ReadyQueueBlockFeed {
+        events: VecDeque<BlockEvent>,
+        yield_before_pop: bool,
+        epoch: AtomicU64,
+    }
+
+    impl BlockFeed for ReadyQueueBlockFeed {
+        fn source_kind(&self) -> BlockFeedSource {
+            BlockFeedSource::ReplayDisk
+        }
+
+        fn current_execution_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::Acquire)
+        }
+
+        fn invalidate_context(&self, _reason: &str, _clock: &dyn RuntimeClock) -> u64 {
+            self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+        }
+
+        fn next_event<'a>(
+            &'a mut self,
+            _clock: &'a dyn RuntimeClock,
+        ) -> BoxFuture<'a, Option<BlockEvent>> {
+            Box::pin(async move {
+                if self.events.is_empty() {
+                    return None;
+                }
+                if self.yield_before_pop {
+                    tokio::task::yield_now().await;
+                }
+                self.events.pop_front()
+            })
+        }
+    }
+
+    struct ReadyQueueOrderflowFeed {
+        events: VecDeque<OrderflowEvent>,
+        stopped: AtomicBool,
+    }
+
+    impl OrderflowFeed for ReadyQueueOrderflowFeed {
+        fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+            vec![
+                OrderflowStreamKind::StateStream,
+                OrderflowStreamKind::Servo,
+                OrderflowStreamKind::Claim,
+            ]
+        }
+
+        fn next_event<'a>(
+            &'a mut self,
+            _clock: &'a dyn RuntimeClock,
+        ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+            Box::pin(async move {
+                if self.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.events.pop_front()
+            })
+        }
+
+        fn stop_ingress(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    struct TargetBindingRecorder {
+        records: Mutex<Vec<(OpportunitySource, u64, Option<u64>)>>,
+    }
+
+    impl OpportunityEvaluator for TargetBindingRecorder {
+        fn evaluate_opportunity_task(
+            &self,
+            task: &OpportunityTask,
+            _ctx: &OpportunityEvalContext<'_>,
+        ) -> Result<OpportunityEvalOutcome, String> {
+            self.records
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((task.source, task.block_snapshot.block_number, task.target_block));
+            Ok(OpportunityEvalOutcome {
+                evaluated: true,
+                skipped_cancelled: false,
+                waves_submitted: 0,
+                reason: None,
+            })
+        }
+    }
+
+    fn mk_snap_at(topo: Arc<StaticTopology>, block_number: u64, hash_byte: u8, epoch: u64, gen: u64) -> Arc<BlockSnapshot> {
+        Arc::new(BlockSnapshot {
+            execution_epoch: epoch,
+            graph_generation: gen,
+            block_number,
+            block_hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(hash_byte.saturating_sub(1)),
+            timestamp_sec: 1_798_200_000 + block_number * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number,
+                block_hash: B256::repeat_byte(hash_byte),
+                quotes: ShardedQuoteMap::new(),
+                ..QuoteOverlay::default()
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn n03_sequential_and_event_overlap_replay_binds_orderflow_to_parent_h_not_h_plus_1() {
+        // Astra N03 exact counterexample: block queue [H=200, H+1=201, EOS] and immediately-ready
+        // orderflow event targeting target_block = H+1 = 201 -> MUST bind to snapshot.block_number == 200!
+        for yield_before_pop in [false, true] {
+            let topo = StaticTopology::build(1, "n03-fp", B256::repeat_byte(0x71), Vec::new());
+            let init = mk_snap_at(Arc::clone(&topo), 199, 0x10, 0, 0);
+            let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_200_500_000));
+            let snapshots = Arc::new(BlockSnapshotStore::new(init));
+            let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+            let h200 = mk_header(200, 0x20, 0x10);
+            let h201 = mk_header(201, 0x21, 0x20);
+            let block_feed = ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![
+                    BlockEvent::NewHead {
+                        header: h200,
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 1,
+                        received_at_ms: 1_798_200_500_000,
+                    },
+                    BlockEvent::NewHead {
+                        header: h201,
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 2,
+                        received_at_ms: 1_798_200_512_000,
+                    },
+                    BlockEvent::EndOfStream {
+                        reason: "replay_blocks_exhausted".into(),
+                    },
+                ]),
+                yield_before_pop,
+                epoch: AtomicU64::new(0),
+            };
+            let orderflow_feed = ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::Servo,
+                    stream_name: "servo".into(),
+                    tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq: 1,
+                    target_block: Some(201),
+                    received_at_ms: 1_798_200_500_100,
+                    payload: OrderflowPayload::Servo {
+                        order_id: "servo-n03".into(),
+                        target_block: 201,
+                        raw_payload: "{}".into(),
+                    },
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                }]),
+                stopped: AtomicBool::new(false),
+            };
+
+            let recorder = TargetBindingRecorder {
+                records: Mutex::new(Vec::new()),
+            };
+            let mut core = SearcherCore {
+                entry_mode: EntryMode::Replay,
+                safety_config: mk_safety_config(),
+                clock,
+                snapshots,
+                r2_overlay,
+                block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+                block_feed: Box::new(block_feed),
+                orderflow_feed: Box::new(orderflow_feed),
+                wave_sink: Arc::new(MockWaveSink {
+                    tag: AtomicUsize::new(0),
+                }),
+                telemetry: Arc::new(MockTelemetry::default()),
+            };
+
+            let summary = core
+                .run_until_complete_with_evaluator(&recorder)
+                .await
+                .expect("N03 sequential/event-overlap replay must succeed");
+            assert_eq!(summary.block_events_processed, 2);
+            assert_eq!(summary.orderflow_events_processed, 1);
+            assert_eq!(summary.stale_orderflow_events_skipped, 0);
+
+            let recs = recorder.records.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            assert_eq!(
+                recs,
+                vec![
+                    (OpportunitySource::BlockScan, 200, Some(201)),
+                    (OpportunitySource::Servo, 200, Some(201)),
+                    (OpportunitySource::BlockScan, 201, Some(202)),
+                ],
+                "N03 VIOLATION (yield={yield_before_pop}): orderflow targeting H+1=201 MUST bind to snapshot H=200 (NEVER H+1=201)!"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn n03_target_block_payload_preservation_mismatch_and_future_snapshot_rejection() {
+        let topo = StaticTopology::build(1, "n03-bind", B256::repeat_byte(0x72), Vec::new());
+        let snap_200 = mk_snap_at(Arc::clone(&topo), 200, 0x20, 1, 1);
+        let snap_205 = mk_snap_at(Arc::clone(&topo), 205, 0x25, 2, 2);
+        let snap_206 = mk_snap_at(Arc::clone(&topo), 206, 0x26, 3, 3);
+
+        // 1. Claim & Servo & StateStream with outer target_block = None MUST preserve payload target_block
+        //    (NEVER overwrite with snapshot.block_number + 1 = 201!).
+        let claim_outer_none = OrderflowEvent {
+            stream_kind: OrderflowStreamKind::Claim,
+            stream_name: "claim".into(),
+            tier: OrderflowStreamKind::Claim.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: None,
+            received_at_ms: 1_798_200_500_000,
+            payload: OrderflowPayload::Claim {
+                claim_id: "claim-205".into(),
+                target_contract: CLAIM_TARGET,
+                target_block: 205,
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let claim_task =
+            SearcherCore::normalize_orderflow_event(1, claim_outer_none.clone(), Arc::clone(&snap_200), true)
+                .expect("Claim outer=None must inherit payload target_block=205");
+        assert_eq!(claim_task.target_block, Some(205));
+        assert_eq!(claim_task.block_snapshot.block_number, 200);
+
+        let servo_outer_none = OrderflowEvent {
+            stream_kind: OrderflowStreamKind::Servo,
+            stream_name: "servo".into(),
+            tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 2,
+            target_block: None,
+            received_at_ms: 1_798_200_500_010,
+            payload: OrderflowPayload::Servo {
+                order_id: "servo-206".into(),
+                target_block: 206,
+                raw_payload: "{}".into(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let servo_task =
+            SearcherCore::normalize_orderflow_event(2, servo_outer_none.clone(), Arc::clone(&snap_200), true)
+                .expect("Servo outer=None must inherit payload target_block=206");
+        assert_eq!(servo_task.target_block, Some(206));
+
+        let ss_outer_none = OrderflowEvent {
+            stream_kind: OrderflowStreamKind::StateStream,
+            stream_name: "bombora".into(),
+            tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 3,
+            target_block: None,
+            received_at_ms: 1_798_200_500_020,
+            payload: OrderflowPayload::StateStream(Box::new(StreamFrameSnapshot {
+                stream_name: "bombora".into(),
+                ws_url: "wss://bombora.local".into(),
+                connection_epoch: 1,
+                seq: 3,
+                target_block: Some(207),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: 1_798_200_500_020.0,
+                earliest_expires_at_ms: 1_798_200_505_000.0,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: Vec::new(),
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: "0x01".into(),
+                slot_count: 0,
+                venue_input_digests: None,
+            })),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let ss_task =
+            SearcherCore::normalize_orderflow_event(3, ss_outer_none, Arc::clone(&snap_200), true)
+                .expect("StateStream outer=None must inherit payload target_block=207");
+        assert_eq!(ss_task.target_block, Some(207));
+
+        // 2. Outer vs payload target_block mismatch MUST fail closed!
+        let mut claim_mismatch = claim_outer_none.clone();
+        claim_mismatch.target_block = Some(201);
+        assert_eq!(
+            SearcherCore::normalize_orderflow_event(4, claim_mismatch.clone(), Arc::clone(&snap_200), true)
+                .expect_err("outer=201 vs payload=205 must fail closed"),
+            OrderflowTargetBindingError::TargetBlockMismatch {
+                outer_target_block: 201,
+                payload_target_block: 205,
+            }
+        );
+
+        // 3. Historical target vs future snapshot (snapshot.block_number >= T) MUST be rejected as TargetBlockInPast!
+        assert_eq!(
+            SearcherCore::normalize_orderflow_event(5, claim_outer_none.clone(), Arc::clone(&snap_205), true)
+                .expect_err("snapshot == T must be rejected as target_block_in_past"),
+            OrderflowTargetBindingError::TargetBlockInPast {
+                target_block: 205,
+                snapshot_block: 205,
+            }
+        );
+        assert_eq!(
+            SearcherCore::normalize_orderflow_event(6, claim_outer_none.clone(), Arc::clone(&snap_206), true)
+                .expect_err("snapshot > T must be rejected as target_block_in_past"),
+            OrderflowTargetBindingError::TargetBlockInPast {
+                target_block: 205,
+                snapshot_block: 206,
+            }
+        );
+
+        // 4. End-to-end SearcherCore check:
+        //    (a) Stale event targeting 205 when snapshot is already 205 is cleanly skipped (never evaluated);
+        //    (b) Valid Claim/Servo with outer=None preserve payload target_block (207/208);
+        //    (c) Direct evaluate_opportunity_task also rejects mismatch and skips future-snapshot tasks.
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_200_500_000));
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap_205)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        let recorder = TargetBindingRecorder {
+            records: Mutex::new(Vec::new()),
+        };
+
+        let mut claim_future = claim_outer_none.clone();
+        claim_future.payload = OrderflowPayload::Claim {
+            claim_id: "claim-207".into(),
+            target_contract: CLAIM_TARGET,
+            target_block: 207,
+        };
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock),
+            snapshots: Arc::clone(&snapshots),
+            r2_overlay: Arc::clone(&r2_overlay),
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![BlockEvent::EndOfStream {
+                    reason: "eos".into(),
+                }]),
+                yield_before_pop: false,
+                epoch: AtomicU64::new(2),
+            }),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![claim_outer_none, claim_future]),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+
+        // Direct evaluate_opportunity_task guards:
+        let mut stale_direct = claim_task.clone();
+        stale_direct.block_snapshot = Arc::clone(&snap_205);
+        let stale_out = core
+            .evaluate_opportunity_task(&stale_direct, &recorder)
+            .expect("stale direct eval returns skipped outcome");
+        assert!(!stale_out.evaluated);
+        assert_eq!(stale_out.reason.as_deref(), Some("target_block_in_past"));
+
+        let mut mismatch_direct = claim_task;
+        mismatch_direct.target_block = Some(201);
+        assert!(core
+            .evaluate_opportunity_task(&mismatch_direct, &recorder)
+            .is_err());
+
+        let summary = core
+            .run_until_complete_with_evaluator(&recorder)
+            .await
+            .expect("replay run with stale + valid Claim events");
+        assert_eq!(summary.orderflow_events_processed, 2);
+        assert_eq!(summary.stale_orderflow_events_skipped, 1);
+        assert_eq!(summary.opportunity_tasks_dispatched, 1);
+
+        let recs = recorder.records.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(recs, vec![(OpportunitySource::Claim, 205, Some(207))]);
+
+        // Mismatch inside run_until_complete_with_evaluator MUST fail closed with Err!
+        let mut core_bad = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock,
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![BlockEvent::EndOfStream {
+                    reason: "eos".into(),
+                }]),
+                yield_before_pop: false,
+                epoch: AtomicU64::new(2),
+            }),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![claim_mismatch]),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let err = core_bad
+            .run_until_complete_with_evaluator(&NoopOpportunityEvaluator)
+            .await
+            .expect_err("outer vs payload mismatch must fail closed");
+        assert!(err.contains("target_block_mismatch"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn p0_10_pricing_ready_routes_through_validated_commit_and_rejects_stale() {
+        let topo = StaticTopology::build(1, "p0-10-pr", B256::repeat_byte(0x88), Vec::new());
+        let init = mk_snap_at(Arc::clone(&topo), 100, 0x10, 0, 0);
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_200_500_000));
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        let h101 = mk_header(101, 0x20, 0x10);
+        let snap_101_stale_ep0 = mk_snap_at(Arc::clone(&topo), 101, 0x20, 0, 1);
+        let snap_101_wrong_hash = mk_snap_at(Arc::clone(&topo), 101, 0x2f, 1, 2);
+        let snap_101_auth_g2 = mk_snap_at(Arc::clone(&topo), 101, 0x20, 1, 2);
+        let snap_101_stale_g1 = mk_snap_at(Arc::clone(&topo), 101, 0x20, 1, 1);
+        let snap_102_valid = mk_snap_at(Arc::clone(&topo), 102, 0x30, 2, 3);
+        let snap_101_late_ep1 = mk_snap_at(Arc::clone(&topo), 101, 0x20, 1, 4);
+
+        let block_feed = ReadyQueueBlockFeed {
+            events: VecDeque::from(vec![
+                // Commit Block 101 via NewHead -> epoch=1, graph_generation=1
+                BlockEvent::NewHead {
+                    header: h101,
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 1,
+                    received_at_ms: 1_798_200_500_000,
+                },
+                // 1. Stale epoch=0 PricingReady -> REJECTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_101_stale_ep0,
+                    execution_epoch: 0,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                // 2. Conflicting hash PricingReady at same epoch=1 -> REJECTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_101_wrong_hash,
+                    execution_epoch: 1,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                // 3. Valid same-block authority refresh G1 -> G2 at epoch=1 -> ACCEPTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_101_auth_g2,
+                    execution_epoch: 1,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                // 4. Stale authority refresh rolling back G2 -> G1 -> REJECTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_101_stale_g1,
+                    execution_epoch: 1,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                // 5. Valid new block 102 at epoch=2 -> ACCEPTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_102_valid,
+                    execution_epoch: 2,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                // 6. Late stale PricingReady from epoch=1 after epoch=2 committed -> REJECTED
+                BlockEvent::PricingReady {
+                    snapshot: snap_101_late_ep1,
+                    execution_epoch: 1,
+                    observer_wall_ms: 1.0,
+                    endpoint_prewarm_ms: 0.1,
+                },
+                BlockEvent::EndOfStream {
+                    reason: "done".into(),
+                },
+            ]),
+            yield_before_pop: false,
+            epoch: AtomicU64::new(0),
+        };
+
+        let recorder = TargetBindingRecorder {
+            records: Mutex::new(Vec::new()),
+        };
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock,
+            snapshots: Arc::clone(&snapshots),
+            r2_overlay: Arc::clone(&r2_overlay),
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(block_feed),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::new(),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+
+        let summary = core
+            .run_until_complete_with_evaluator(&recorder)
+            .await
+            .expect("PricingReady validation run must succeed");
+        assert_eq!(summary.snapshots_committed, 3);
+        assert_eq!(summary.block_events_processed, 3);
+        assert_eq!(summary.stale_pricing_ready_rejected, 4);
+        assert!(summary.static_topology_ptr_reused_all);
+
+        let final_bundle = r2_overlay.current_committed_bundle();
+        assert_eq!(final_bundle.snapshot.block_number, 102);
+        assert_eq!(final_bundle.snapshot.block_hash, B256::repeat_byte(0x30));
+        assert_eq!(final_bundle.execution_epoch, 2);
+        assert_eq!(final_bundle.snapshot.graph_generation, 3);
+
+        // Verify direct `commit_pricing_ready_snapshot` rejects stale epoch=1 with explicit Err!
+        let stale_direct = mk_snap_at(Arc::clone(&topo), 101, 0x20, 1, 5);
+        assert!(core.commit_pricing_ready_snapshot(stale_direct, 1).is_err());
+
+        let recs = recorder.records.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            recs,
+            vec![
+                (OpportunitySource::BlockScan, 101, Some(102)),
+                (OpportunitySource::BlockScan, 101, Some(102)),
+                (OpportunitySource::BlockScan, 102, Some(103)),
+            ]
+        );
     }
 }

@@ -57,8 +57,9 @@ use mev_revm::revm_core::{shared_hot_pool, RevmCoreInner};
 use crate::state_stream_codec::{
     parse_address_bytes, parse_word_bytes, EdgeOwnershipTracker, FeeRecipientInput, IngestResult,
     QuoteDependencyInvalidReason, QuoteDependencySet, QuoteDependencyValidationRequest,
-    QuoteVersionTracker, SourceConfigInput, StateStreamAccumulator, StreamFrameSnapshot,
-    StreamKeepaliveEvent, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
+    QuoteSnapshotRejectReason, QuoteVersionTracker, SourceConfigInput, StateStreamAccumulator,
+    StreamFrameSnapshot, StreamKeepaliveEvent, DEFAULT_BOMBORA_FEE_RECIPIENT,
+    DEFAULT_TITAN_FEE_RECIPIENT,
 };
 pub use crate::state_stream_contracts::{
     RecordSubmittedSnapshotRequest, RestoreActiveSubmittedRequest,
@@ -359,6 +360,7 @@ pub struct IngestPayloadOutcome {
     pub stream_name: String, pub kind: String, pub connection_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub target_block: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reject_reason: Option<String>,
     pub scheduled: bool, pub held_future: bool, pub coalesced_prior: bool,
     pub preempted_inflight: bool, pub active_venue_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub snapshot: Option<WsFrameProjection>,
@@ -1150,28 +1152,94 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         fee_spec: FeeRecipientSpec, snap: StreamFrameSnapshot, head: Option<Arc<HeadSnapshot>>,
         expected_parent_hash: Option<String>, received_at_ms: u64, dispatch_async: bool, is_replay: bool, allow_eval: bool,
     ) -> Result<IngestPayloadOutcome, String> {
-        lock_ok(&self.observed_addresses).record_snapshot(&snap, received_at_ms);
-        self.record_flight_priced_addresses(&snap, received_at_ms);
-
-        let (venue_versions, shared_state_versions, cancel_gen) = {
+        // P0-11: Validate and apply snapshot strictly through `QuoteVersionTracker::apply_snapshot`
+        // BEFORE mutating `last_edge_owners`, `observed_addresses`, overlays, cancel flags, or pending jobs!
+        let applied = {
             let edge_map = read_ok(&self.committed_edge_maps);
             let mut s = write_ok(&slot_arc);
-            let _ = s.quote_versions.apply_snapshot(&snap);
-            if let Some(hb) = head.as_deref().and_then(|h| h.head_hash_bytes) {
-                s.quote_versions.set_execution_context(
-                    B256::from(hb),
-                    head.as_deref().map_or(0, |h| h.graph_generation),
-                    head.as_deref().map_or(0, |h| h.execution_epoch),
-                );
+            match s.quote_versions.apply_snapshot(&snap) {
+                Ok(()) => {
+                    if let Some(hb) = head.as_deref().and_then(|h| h.head_hash_bytes) {
+                        s.quote_versions.set_execution_context(
+                            B256::from(hb),
+                            head.as_deref().map_or(0, |h| h.graph_generation),
+                            head.as_deref().map_or(0, |h| h.execution_epoch),
+                        );
+                    }
+                    if snap.active_venue_count > 0 {
+                        let own = s.edge_ownership.assign_frame_owners(&snap, |a| {
+                            edge_map.get(&a.to_ascii_lowercase()).cloned().unwrap_or_default()
+                        });
+                        s.last_edge_owners = own.venue_keys_by_edge;
+                    } else {
+                        s.last_edge_owners.clear();
+                    }
+                    let (vv, sv) = s.snapshot_current_versions(&snap);
+                    let cg = snap
+                        .target_block
+                        .and_then(|tb| s.cancel_gen_by_block.get(&tb).copied())
+                        .unwrap_or(0);
+                    Ok((vv, sv, cg))
+                }
+                Err(reason) => Err(reason),
             }
-            if snap.active_venue_count > 0 {
-                let own = s.edge_ownership.assign_frame_owners(&snap, |a| edge_map.get(&a.to_ascii_lowercase()).cloned().unwrap_or_default());
-                s.last_edge_owners = own.venue_keys_by_edge;
-            } else { s.last_edge_owners.clear(); }
-            let (vv, sv) = s.snapshot_current_versions(&snap);
-            let cg = snap.target_block.and_then(|tb| s.cancel_gen_by_block.get(&tb).copied()).unwrap_or(0);
-            (vv, sv, cg)
         };
+        let (venue_versions, shared_state_versions, cancel_gen) = match applied {
+            Ok(v) => v,
+            Err(reject_reason) => {
+                let (stall_code, reason_str) = match reject_reason {
+                    QuoteSnapshotRejectReason::StreamDisconnected => {
+                        (StallCode::DropQuoteWithdrawn, "stream_disconnected".to_string())
+                    }
+                    QuoteSnapshotRejectReason::StaleConnectionEpoch {
+                        expected_epoch,
+                        snapshot_epoch,
+                    } => (
+                        StallCode::DropQuoteWithdrawn,
+                        format!(
+                            "stale_connection_epoch:expected={expected_epoch},got={snapshot_epoch}"
+                        ),
+                    ),
+                    QuoteSnapshotRejectReason::StaleSnapshotSeq {
+                        last_seq,
+                        snapshot_seq,
+                    } => (
+                        StallCode::DropDuplicateSeen,
+                        format!("stale_snapshot_seq:last={last_seq},got={snapshot_seq}"),
+                    ),
+                };
+                self.record_flight_ws_event(
+                    stream_key,
+                    WsStreamFlightEventKind::FrameCoalescedDrop,
+                    snap.target_block.unwrap_or(0),
+                    stall_code,
+                    snap.connection_epoch,
+                    snap.seq,
+                    None,
+                    &reason_str,
+                    received_at_ms,
+                );
+                if let Some(ref logger) = self.stdout_logger {
+                    logger.try_log_line(format_live_stdout_line(&format!(
+                        "stream={stream_key} seq={} connection_epoch={} outcome=stale_rejected reason={reason_str}",
+                        snap.seq, snap.connection_epoch
+                    )));
+                }
+                return Ok(IngestPayloadOutcome {
+                    stream_name: stream_key.into(),
+                    kind: "stale_rejected".into(),
+                    connection_epoch: snap.connection_epoch,
+                    seq: Some(snap.seq),
+                    target_block: snap.target_block,
+                    reject_reason: Some(reason_str),
+                    active_venue_count: snap.active_venue_count,
+                    ..Default::default()
+                });
+            }
+        };
+
+        lock_ok(&self.observed_addresses).record_snapshot(&snap, received_at_ms);
+        self.record_flight_priced_addresses(&snap, received_at_ms);
         self.check_and_revoke_bundle(&slot_arc, head.as_deref(), received_at_ms);
         let trace_id = self.flight_recorder.as_ref().map(|fr| fr.rust_handle().allocate_trace_id());
         let parent_matches = head.as_deref().is_some_and(|h| snap.target_block == Some(h.head_number.saturating_add(1)));
@@ -1692,7 +1760,13 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             s.ensure_epoch_started(req.received_at_ms);
             let ep = s.logical_epoch.max(1);
             let snap_opt = match s.accumulator.ingest_raw_text(&req.raw_json, req.received_at_ms as f64) {
-                IngestResult::Snapshot(mut snap) => { snap.connection_epoch = ep; let _ = s.quote_versions.apply_snapshot(&snap); Some(snap) }
+                IngestResult::Snapshot(mut snap) => {
+                    snap.connection_epoch = ep;
+                    if let Err(reason) = s.quote_versions.apply_snapshot(&snap) {
+                        return Err(format!("parity frame rejected by quote_versions: {reason:?}"));
+                    }
+                    Some(snap)
+                }
                 IngestResult::Keepalive(mut ka) => {
                     ka.connection_epoch = ep; let _ = s.quote_versions.apply_keepalive(&ka);
                     s.accumulator.latest_snapshot().cloned().map(|mut sn| { sn.connection_epoch = ep; sn.received_at_ms = req.received_at_ms as f64; sn.earliest_expires_at_ms = ka.earliest_expires_at_ms; sn })
@@ -2597,5 +2671,300 @@ mod tests {
             max_us < 50_000 && max_us <= p50_us.saturating_mul(50).max(20_000),
             "R-20 violation: dual-stream ingest tail latency spiked (p50={p50_us}us, max={max_us}us)"
         );
+    }
+
+    #[test]
+    fn p0_11_handle_ingested_snapshot_honors_apply_snapshot_rejection_and_preserves_seq11() {
+        use crate::state_stream_codec::StreamVenueSnapshot;
+        use mev_revm::exec_facts::{PropAmmOverlayQuote, PropAmmPublishInput};
+
+        let ts = 1_798_300_000_000u64;
+        let td = TempDir::new("p0-11-stale-seq");
+        let cfg = make_cfg(&td.path, Vec::new(), 0, false);
+        let hot = Arc::new(
+            HotPipelineEngine::new(
+                cfg.clone(),
+                Arc::new(RevmCoreInner::new_memory_only_inproc(2).unwrap()),
+                None,
+            )
+            .unwrap(),
+        );
+        let sink = Arc::new(CaptureSink::default());
+        let rt = StateStreamRuntimeCore::new(
+            cfg,
+            Arc::new(VirtualClock::new(ts)),
+            Arc::clone(&sink),
+            Arc::clone(&hot),
+            None,
+        )
+        .unwrap();
+
+        let hh99 = format!("0x{}", "aa".repeat(32));
+        let hh99_b256 = B256::repeat_byte(0xaa);
+        let qa = "0x1111111111111111111111111111111111111111";
+        let mut c99 = make_commit(99, &hh99, 1);
+        c99.execution_epoch = 1;
+        c99.prop_amm_priced_edges_by_address
+            .insert(qa.into(), vec!["edge-live-11".into()]);
+        assert!(rt.commit_block_state(c99, None).is_ok());
+        assert_eq!(
+            rt.notify_stream_connectivity("bombora", true, None, Some(ts))
+                .map(|s| s.connection_epoch),
+            Ok(1)
+        );
+
+        let slot_arc = rt.ensure_stream_slot("bombora").unwrap();
+        let head = rt.head_state.load_full();
+        let fee_spec = FeeRecipientSpec::DefaultCoinbase;
+
+        // Step 1: Apply active seq=11 snapshot on connection_epoch=1!
+        let snap_11 = StreamFrameSnapshot {
+            stream_name: "bombora".into(),
+            ws_url: "wss://bombora.local/ws".into(),
+            connection_epoch: 1,
+            seq: 11,
+            target_block: Some(100),
+            target_slot: Some(50_100),
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: ts as f64,
+            earliest_expires_at_ms: (ts + 5_000) as f64,
+            active_venue_count: 1,
+            venues: vec![StreamVenueSnapshot {
+                venue_key: format!("quote:{qa}"),
+                quote_address: Some(qa.into()),
+                maker: Some("M1".into()),
+                priced_addresses: vec![qa.into()],
+                state_diff_addresses: vec![qa.into()],
+                state_diff: BTreeMap::new(),
+                input_digest: "digest-seq-11".into(),
+                updated_at_ms: ts as f64,
+                expires_at_ms: (ts + 5_000) as f64,
+            }],
+            priced_addresses: vec![qa.into()],
+            state_diff_addresses: vec![qa.into()],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::from([(
+                qa.into(),
+                BTreeMap::from([(format!("0x{:064x}", 1u64), format!("0x{:064x}", 11u64))]),
+            )]),
+            state_diff_digest: format!("0x{:064x}", 11u64),
+            slot_count: 1,
+            venue_input_digests: None,
+        };
+        let out_11 = rt
+            .handle_ingested_snapshot(
+                Arc::clone(&slot_arc),
+                "bombora",
+                "wss://bombora.local",
+                fee_spec,
+                snap_11.clone(),
+                head.clone(),
+                None,
+                ts,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out_11.kind, "ingested_only");
+
+        // Publish seq=11's live overlay into HotPipelineEngine::overlay_store() and attach active
+        // in-flight cancel flag + pending work to verify ZERO corruption on stale empty seq=10!
+        let _ = hot.overlay_store().publish_overlay_guarded(
+            PropAmmPublishInput {
+                resp_ok: true,
+                overlay: PropAmmPublishedOverlay {
+                    stream_name: "bombora".into(),
+                    connection_epoch: 1,
+                    snapshot_seq: 11,
+                    head_number: 99,
+                    head_hash: hh99_b256,
+                    target_block: 100,
+                    target_slot: Some(50_100),
+                    graph_generation: 1,
+                    fee_recipient: fee_spec,
+                    has_trusted_metadata: true,
+                    state_diff_digest: B256::repeat_byte(0x11),
+                    merged_state_diff: ExecCanonicalStateDiff::default(),
+                    quotes: vec![PropAmmOverlayQuote {
+                        edge_id: "edge-live-11".into(),
+                        amount_in: U256::from(1_000u64),
+                        amount_out: U256::from(1_100u64),
+                    }],
+                    disabled_edge_ids: BTreeSet::new(),
+                    published_at_ms: ts,
+                    earliest_expires_at_ms: ts + 5_000,
+                    venue_expires_at_ms: BTreeMap::new(),
+                    venue_input_digests: BTreeMap::new(),
+                    venue_keys_by_edge_id: BTreeMap::new(),
+                    active_venue_count: 1,
+                    execution_epoch: 1,
+                    pinned_venue_versions: BTreeMap::new(),
+                    shared_state_versions: BTreeMap::new(),
+                },
+            },
+            None,
+            || true,
+        );
+        let inflight_cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = write_ok(&slot_arc);
+            s.in_flight_cancel = Some(Arc::clone(&inflight_cancel));
+            s.latest_wins_pending = Some(PendingFrameJob {
+                snapshot: snap_11.clone(),
+                fee_recipient: fee_spec,
+                scrubbed_url: "wss://bombora.local".into(),
+                received_at_ms: ts,
+                deferred_wake_at_ms: None,
+                parent_block: Some(99),
+                parent_block_hash: Some(hh99.clone()),
+                expected_parent_hash: None,
+                typed_state_diff: None,
+                cancel_gen: 0,
+                is_replay: false,
+                trace_id: None,
+                journal_written: true,
+                venue_versions: BTreeMap::new(),
+                shared_state_versions: BTreeMap::new(),
+            });
+        }
+
+        // Pre-condition assertions for seq=11 active state:
+        let query = OverlayFreshnessQuery {
+            head_number: 99,
+            head_hash: hh99_b256,
+            graph_generation: 1,
+            now_ms: ts + 10,
+            max_age_ms: Some(10_000),
+            require_trusted_metadata: false,
+        };
+        assert!(hot.overlay_store().get_fresh_overlay(Some("bombora"), &query).is_some());
+        assert_eq!(
+            rt.resolve_prop_amm_venue_keys_for_edges("bombora", &["edge-live-11".into()]),
+            vec![format!("quote:{qa}")]
+        );
+
+        // Step 2 (Astra P0-11 exact counterexample): Delayed EMPTY seq=10 arrives on same epoch=1!
+        let stale_empty_10 = StreamFrameSnapshot {
+            stream_name: "bombora".into(),
+            ws_url: "wss://bombora.local/ws".into(),
+            connection_epoch: 1,
+            seq: 10,
+            target_block: Some(100),
+            target_slot: Some(50_100),
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: (ts + 15) as f64,
+            earliest_expires_at_ms: (ts + 5_000) as f64,
+            active_venue_count: 0,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: vec![qa.into()],
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("0x{:064x}", 10u64),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+        let rej_10 = rt
+            .handle_ingested_snapshot(
+                Arc::clone(&slot_arc),
+                "bombora",
+                "wss://bombora.local",
+                fee_spec,
+                stale_empty_10.clone(),
+                head.clone(),
+                None,
+                ts + 15,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(rej_10.kind, "stale_rejected");
+        assert!(rej_10
+            .reject_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("stale_snapshot_seq")));
+        assert!(!rej_10.scheduled && !rej_10.held_future);
+
+        // Verify seq=11's overlay, edge owners, pending work, cancel token, and quote_versions are 100% INTACT!
+        let ov_after = hot
+            .overlay_store()
+            .get_fresh_overlay(Some("bombora"), &query)
+            .expect("P0-11 VIOLATION: stale empty seq=10 cleared seq=11's live overlay!");
+        assert_eq!(ov_after.snapshot_seq, 11);
+        assert_eq!(
+            rt.resolve_prop_amm_venue_keys_for_edges("bombora", &["edge-live-11".into()]),
+            vec![format!("quote:{qa}")],
+            "P0-11 VIOLATION: stale empty seq=10 wiped seq=11's last_edge_owners!"
+        );
+        assert!(
+            !inflight_cancel.load(Ordering::Acquire),
+            "P0-11 VIOLATION: stale empty seq=10 cancelled seq=11's in-flight task!"
+        );
+        {
+            let s = read_ok(&slot_arc);
+            assert_eq!(
+                s.latest_wins_pending.as_ref().map(|j| j.snapshot.seq),
+                Some(11),
+                "P0-11 VIOLATION: stale empty seq=10 dropped seq=11's pending work!"
+            );
+            assert_eq!(s.quote_versions.last_applied_seq(), Some(11));
+        }
+
+        // Step 3: StaleConnectionEpoch (epoch=0) and StreamDisconnected rejections are ALSO honored!
+        let mut wrong_epoch = stale_empty_10.clone();
+        wrong_epoch.connection_epoch = 0;
+        wrong_epoch.seq = 99;
+        let rej_ep = rt
+            .handle_ingested_snapshot(
+                Arc::clone(&slot_arc),
+                "bombora",
+                "wss://bombora.local",
+                fee_spec,
+                wrong_epoch,
+                head.clone(),
+                None,
+                ts + 20,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(rej_ep.kind, "stale_rejected");
+        assert!(rej_ep
+            .reject_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("stale_connection_epoch")));
+        assert!(hot.overlay_store().get_fresh_overlay(Some("bombora"), &query).is_some());
+
+        assert!(rt
+            .notify_stream_connectivity("bombora", false, Some("test_close"), Some(ts + 25))
+            .is_ok());
+        let mut late_after_close = snap_11;
+        late_after_close.seq = 12;
+        let rej_disc = rt
+            .handle_ingested_snapshot(
+                Arc::clone(&slot_arc),
+                "bombora",
+                "wss://bombora.local",
+                fee_spec,
+                late_after_close,
+                head,
+                None,
+                ts + 30,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(rej_disc.kind, "stale_rejected");
+        assert_eq!(rej_disc.reject_reason.as_deref(), Some("stream_disconnected"));
+        assert!(read_ok(&slot_arc).latest_wins_pending.is_none());
+        let _ = rt.stop();
     }
 }
