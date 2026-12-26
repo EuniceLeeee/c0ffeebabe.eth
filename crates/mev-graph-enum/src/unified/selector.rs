@@ -10,118 +10,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alloy_primitives::{Address, U256};
 use mev_contracts::recording_facts::RecordedEnumCandidateFact;
-use num_bigint::BigUint;
 
 use crate::closure::{
     canonical_cycle_route_key, select_r3a_seats, R3aFilterReason, R3aSeatCandidateInput,
     R3aSeatSelectionConfig,
 };
+pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
 use crate::econ_rules::{
-    bucket_and_rank_enumerated_cycles, convert_token_amount_to_weth_wei,
-    estimate_cycle_capacity_weth, post_process_r3a_seats, prepare_r3a_seat_selection,
+    bucket_and_rank_enumerated_cycles, post_process_r3a_seats, prepare_r3a_seat_selection,
     EdgeTopologyIndex, EnumeratedCycleCandidate, FinalizedR3aSeats, R3aSeatPrepInput,
-    RankedCycleCandidate, SeatFilterReason, TokenMarkRate, MAX_DEPTH_SCORE_MULTIPLIER,
+    RankedCycleCandidate, SeatFilterReason, TokenMarkRate,
 };
 
 use super::kernel::UnifiedEnumCycle;
-use super::table::u256_to_biguint;
 
-/// Default maximum R3a seats selected per frame (28 seats).
-pub const DEFAULT_UNIFIED_MAX_SEATS: usize = 28;
-/// Default distinct candidate scan cap before seat selection (112).
+/// Default maximum hops for unified enumeration (`P0-5`: always 6 hops by default).
+pub const DEFAULT_UNIFIED_MAX_HOPS: usize = 6;
+/// Default raw search cap before 4-bucket round-robin truncation (`P0-5`: 224 -> 112 -> 28).
+pub const DEFAULT_UNIFIED_RAW_SEARCH_CAP: usize = 224;
+/// Default distinct candidate scan cap before seat selection (`P0-5`: 112).
 pub const DEFAULT_UNIFIED_SCAN_CAP: usize = 112;
-
-/// R-24: Two-sided min-depth cycle capacity valuation.
-///
-/// For each leg in the cycle:
-/// - Values BOTH `in_weth = value(token_in, amount_in)` AND `out_weth = value(token_out, amount_out)`;
-/// - Takes `leg_weth = min(in_weth, out_weth)` whenever both sides have positive marks (falling back
-///   to whichever side is valued if only one side is marked), catching BOTH tiny-input dust quotes
-///   AND tiny-output dust zombie pools;
-/// - Multiplies `bottleneck_weth * clamp(trunc(min_positive_depth_score), 1, 100_000)` (skipping
-///   missing/`NaN`/`<= 0` scores so unannotated legs never zero out scored legs).
-pub fn estimate_cycle_two_sided_capacity_weth(
-    edge_ids: &[String],
-    index: &EdgeTopologyIndex,
-    active_quotes: &HashMap<String, (U256, U256)>,
-    base_quotes: &HashMap<String, (U256, U256)>,
-    token_marks: &BTreeMap<Address, TokenMarkRate>,
-    weth_address: Address,
-) -> BigUint {
-    let mut bottleneck: Option<U256> = None;
-    let mut min_positive_score: Option<f64> = None;
-
-    for eid in edge_ids {
-        let Some(edge_rec) = index.get_edge(eid) else {
-            continue;
-        };
-        let Some((amt_in, amt_out)) = active_quotes
-            .get(eid)
-            .or_else(|| base_quotes.get(eid))
-            .copied()
-        else {
-            continue;
-        };
-        if amt_in.is_zero() || amt_out.is_zero() {
-            return BigUint::from(0u32);
-        }
-        let in_weth = convert_token_amount_to_weth_wei(
-            edge_rec.token_in,
-            amt_in,
-            token_marks.get(&edge_rec.token_in),
-            weth_address,
-        );
-        let out_weth = convert_token_amount_to_weth_wei(
-            edge_rec.token_out,
-            amt_out,
-            token_marks.get(&edge_rec.token_out),
-            weth_address,
-        );
-
-        let leg_weth_opt = match (in_weth, out_weth) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(leg_weth) = leg_weth_opt else {
-            continue;
-        };
-        if leg_weth.is_zero() {
-            return BigUint::from(0u32);
-        }
-        bottleneck = Some(match bottleneck {
-            None => leg_weth,
-            Some(cur) => cur.min(leg_weth),
-        });
-        if let Some(score) = edge_rec.depth_score {
-            if score.is_finite() && score > 0.0 {
-                min_positive_score = Some(match min_positive_score {
-                    None => score,
-                    Some(cur) => cur.min(score),
-                });
-            }
-        }
-    }
-
-    let Some(bn) = bottleneck else {
-        return BigUint::from(0u32);
-    };
-    let depth_multiplier = match min_positive_score {
-        Some(s) => {
-            let truncated = s.trunc();
-            if truncated >= MAX_DEPTH_SCORE_MULTIPLIER as f64 {
-                MAX_DEPTH_SCORE_MULTIPLIER
-            } else if truncated <= 1.0 {
-                1u64
-            } else {
-                truncated as u64
-            }
-        }
-        None => 1u64,
-    };
-    u256_to_biguint(bn) * BigUint::from(depth_multiplier)
-}
+/// Default maximum R3a seats selected per frame (`P0-5`: 28 seats).
+pub const DEFAULT_UNIFIED_MAX_SEATS: usize = 28;
 
 #[inline]
 fn to_closure_filter_reason(r: SeatFilterReason) -> R3aFilterReason {
@@ -170,7 +80,8 @@ pub struct UnifiedSeatSelectionRequest<'a> {
     pub distinct_scan_cap: usize,
     pub multi_cycle_packing_enabled: bool,
     pub requested_fine_top_k: Option<usize>,
-    /// When `true` (default), uses R-24 two-sided `min(in_weth, out_weth) * min(depth_score)`.
+    /// Retained for source compatibility; R-24 two-sided `min(in_weth, out_weth) * min(depth_score)`
+    /// capacity valuation is ALWAYS enforced unconditionally inside `econ_rules::prepare_r3a_seat_selection` (`D3`).
     pub use_two_sided_capacity: bool,
 }
 
@@ -228,7 +139,10 @@ impl UnifiedSeatSelector {
             &merged_marks_owned
         };
 
-        let mut prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
+        // `prepare_r3a_seat_selection` unconditionally enforces mandatory R-24 two-sided
+        // min-depth capacity valuation (`D3`) on both ranked candidates and synthesized incumbents.
+        let _ = req.use_two_sided_capacity;
+        let prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
             ranked_candidates: &ranked_candidates,
             pre_filter_reasons: &[],
             index: req.index,
@@ -245,42 +159,6 @@ impl UnifiedSeatSelector {
             multi_cycle_packing_enabled: req.multi_cycle_packing_enabled,
             requested_fine_top_k: req.requested_fine_top_k,
         });
-
-        // Upgrade candidate & synthesized incumbent capacities to R-24 two-sided min-depth
-        // capacity valuation when enabled (penalizing both tiny-in and tiny-out zombie pools).
-        if req.use_two_sided_capacity {
-            for cand in &mut prep.candidates {
-                cand.capacity_weth = estimate_cycle_two_sided_capacity_weth(
-                    &cand.edge_ids,
-                    req.index,
-                    req.active_quotes,
-                    req.base_quotes,
-                    seat_marks,
-                    req.weth_address,
-                );
-            }
-            if let Some(ref mut synth) = prep.synthesized_incumbent {
-                synth.capacity_weth = estimate_cycle_two_sided_capacity_weth(
-                    &synth.edge_ids,
-                    req.index,
-                    req.active_quotes,
-                    req.base_quotes,
-                    seat_marks,
-                    req.weth_address,
-                );
-            }
-        } else {
-            for cand in &mut prep.candidates {
-                cand.capacity_weth = estimate_cycle_capacity_weth(
-                    &cand.edge_ids,
-                    req.index,
-                    req.active_quotes,
-                    req.base_quotes,
-                    seat_marks,
-                    req.weth_address,
-                );
-            }
-        }
 
         let seat_inputs: Vec<R3aSeatCandidateInput> = prep
             .candidates
@@ -347,6 +225,8 @@ impl UnifiedSeatSelector {
 mod tests {
     use super::*;
     use crate::econ_rules::EdgeTopologyRecord;
+    use crate::unified::table::u256_to_biguint;
+    use num_bigint::BigUint;
 
     #[test]
     fn r24_two_sided_capacity_zeroes_marked_sub_wei_dust_legs_never_falls_back_to_deep_side() {

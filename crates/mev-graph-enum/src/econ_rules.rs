@@ -916,17 +916,20 @@ pub fn value_token_via_path_to_weth(
     biguint_to_u256_checked(&cur)
 }
 
-/// Exact `min(in_weth) * min(depth_score)` cycle capacity scoring (`victim-evaluator.ts:L2874-L2902`, `P0-C5`).
+/// R-24: Authoritative two-sided min-depth cycle capacity valuation (`D3`, `P0-C5`).
 ///
 /// Key invariants:
 /// 1. Prefers current-frame active/overlay quote over base quote per leg.
-/// 2. Reduces `bottleneck_in_weth` ONLY across legs with positive WETH valuation (`in_weth > 0`).
-/// 3. Folds `min_positive_depth` ONLY across legs with positive `in_weth` AND `Some(score)` where
-///    `score.is_finite() && score > 0.0` — **SKIPS** missing (`None`), `NaN`, or `<= 0` scores
-///    (NEVER defaulting a missing leg's score to `0` or `1` when another leg carries a real score!).
-/// 4. Multiplies `bottleneck_in_weth * clamp(trunc(min_positive_depth), 1, 100_000)` (or `* 1`
+/// 2. If any leg carries a zero input OR zero output quote, returns `0` immediately.
+/// 3. Values BOTH `in_weth = value(token_in, amount_in)` AND `out_weth = value(token_out, amount_out)`,
+///    taking `leg_weth = min(in_weth, out_weth)` whenever both sides have marks (falling back to
+///    whichever side is marked if only one side has a mark). If a marked leg floor-converts to `0`,
+///    returns `0` immediately — NEVER falls back to the deep side of a dust zombie pool!
+/// 4. Folds `min_positive_depth` ONLY across legs with valid `leg_weth > 0` AND `Some(score)` where
+///    `score.is_finite() && score > 0.0` — **SKIPS** missing (`None`), `NaN`, or `<= 0` scores.
+/// 5. Multiplies `bottleneck_weth * clamp(trunc(min_positive_depth), 1, 100_000)` (or `* 1`
 ///    only when NO leg in the cycle had a positive `depth_score`).
-pub fn estimate_cycle_capacity_weth(
+pub fn estimate_cycle_two_sided_capacity_weth(
     edge_ids: &[String],
     index: &EdgeTopologyIndex,
     active_quotes: &HashMap<String, (U256, U256)>,
@@ -941,29 +944,43 @@ pub fn estimate_cycle_capacity_weth(
         let Some(edge_rec) = index.get_edge(eid) else {
             continue;
         };
-        let quote = active_quotes
+        let Some((amt_in, amt_out)) = active_quotes
             .get(eid)
             .or_else(|| base_quotes.get(eid))
-            .copied();
-        let Some((amt_in, _)) = quote else {
+            .copied()
+        else {
             continue;
         };
-        if amt_in.is_zero() {
-            continue;
+        if amt_in.is_zero() || amt_out.is_zero() {
+            return BigUint::from(0u32);
         }
         let in_weth = convert_token_amount_to_weth_wei(
             edge_rec.token_in,
             amt_in,
             token_marks.get(&edge_rec.token_in),
             weth_address,
-        )
-        .unwrap_or(U256::ZERO);
-        if in_weth.is_zero() {
+        );
+        let out_weth = convert_token_amount_to_weth_wei(
+            edge_rec.token_out,
+            amt_out,
+            token_marks.get(&edge_rec.token_out),
+            weth_address,
+        );
+        let leg_weth_opt = match (in_weth, out_weth) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(leg_weth) = leg_weth_opt else {
             continue;
+        };
+        if leg_weth.is_zero() {
+            return BigUint::from(0u32);
         }
         bottleneck = Some(match bottleneck {
-            None => in_weth,
-            Some(cur) => cur.min(in_weth),
+            None => leg_weth,
+            Some(cur) => cur.min(leg_weth),
         });
         if let Some(score) = edge_rec.depth_score {
             if score.is_finite() && score > 0.0 {
@@ -992,6 +1009,28 @@ pub fn estimate_cycle_capacity_weth(
         None => 1u64,
     };
     u256_to_biguint(bn) * BigUint::from(depth_multiplier)
+}
+
+/// Compatibility alias delegating unconditionally to mandatory R-24 two-sided capacity valuation
+/// ([`estimate_cycle_two_sided_capacity_weth`]) so NO caller can ever accidentally obtain
+/// one-sided valuation (`D3`).
+#[inline]
+pub fn estimate_cycle_capacity_weth(
+    edge_ids: &[String],
+    index: &EdgeTopologyIndex,
+    active_quotes: &HashMap<String, (U256, U256)>,
+    base_quotes: &HashMap<String, (U256, U256)>,
+    token_marks: &BTreeMap<Address, TokenMarkRate>,
+    weth_address: Address,
+) -> BigUint {
+    estimate_cycle_two_sided_capacity_weth(
+        edge_ids,
+        index,
+        active_quotes,
+        base_quotes,
+        token_marks,
+        weth_address,
+    )
 }
 
 /// Computes the unified `pool_set_key` matching TS `instanceKey` (`victim-evaluator.ts:L2792-L2795`, `P0-C7`).
@@ -1313,7 +1352,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
 
     for (idx, cand) in input.ranked_candidates.iter().enumerate() {
         let pool_set_key = compute_pool_set_key(&cand.edge_ids, input.index);
-        let capacity_weth = estimate_cycle_capacity_weth(
+        let capacity_weth = estimate_cycle_two_sided_capacity_weth(
             &cand.edge_ids,
             input.index,
             input.active_quotes,
@@ -1407,7 +1446,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
                 };
                 let inc_vec = inc_edges.to_vec();
                 let inc_pool_set_key = compute_pool_set_key(&inc_vec, input.index);
-                let inc_capacity = estimate_cycle_capacity_weth(
+                let inc_capacity = estimate_cycle_two_sided_capacity_weth(
                     &inc_vec,
                     input.index,
                     input.active_quotes,

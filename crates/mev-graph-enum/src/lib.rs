@@ -4,6 +4,8 @@
 //! Zero `napi` / Node dependencies and ZERO raw `SystemTime::now()` calls (all time reads
 //! route through `mev_contracts::clock::RuntimeClock`).
 
+#![forbid(unsafe_code)]
+
 pub mod closure;
 pub mod deadline_grid_abi;
 pub mod econ_rules;
@@ -11,25 +13,22 @@ pub mod joint_dfs;
 pub mod unified;
 
 pub use unified::{
-    estimate_cycle_two_sided_capacity_weth, AdmittedOverlayEdge, FrameOverlayInput,
-    FrameOverlayLayer, PrefixBounds, PrefixCheckOutcome, UnifiedEdgeSpec, UnifiedEnumCycle,
-    UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumResult, UnifiedEnumTable,
-    UnifiedSeatSelectionRequest, UnifiedSeatSelectionResult, UnifiedSeatSelector,
-    UnifiedTableBuildInput, UnifiedWorkerState, DEFAULT_UNIFIED_MAX_SEATS,
-    DEFAULT_UNIFIED_SCAN_CAP,
+    estimate_cycle_two_sided_capacity_weth, AdmittedOverlayEdge, ColdBlockScanPairCursor,
+    FrameOverlayInput, FrameOverlayLayer, OrderedSignalPairSeed, OverlayAnchorSeedPlan,
+    PrefixBounds, PrefixCheckOutcome, SeedDecisionOutcome, SeedDecisionSummary, SpanSignalPairSeed,
+    UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery,
+    UnifiedEnumResult, UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelectionResult,
+    UnifiedSeatSelector, UnifiedSeedPlan, UnifiedSeedPlanner, UnifiedTableBuildInput,
+    UnifiedWorkerState, DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS,
+    DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 use mev_contracts::clock::{RuntimeClock, SystemClock};
 use num_bigint::BigUint;
 
 pub(crate) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-pub(crate) const CYCLE_BATCH_BYTES: usize = 64 * 1024;
-pub(crate) const SCRATCH_ERROR: &str = "blockscan Rust enumeration scratch memory limit exceeded";
-pub(crate) const CANCELLED_ERROR: &str = "blockscan Rust parallel enumeration cancelled";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnumerationStats {
@@ -101,56 +100,6 @@ impl EnumerationStats {
     }
 }
 
-/// Non-blocking scratch memory quota per enumeration invocation.
-pub(crate) struct ScratchBudget {
-    used: AtomicUsize,
-    limit: usize,
-}
-
-pub(crate) struct ScratchLease {
-    budget: Arc<ScratchBudget>,
-    bytes: usize,
-}
-
-impl ScratchBudget {
-    #[allow(dead_code)]
-    pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            used: AtomicUsize::new(0),
-            limit,
-        }
-    }
-
-    pub(crate) fn reserve(self: &Arc<Self>, bytes: usize) -> std::result::Result<ScratchLease, String> {
-        let mut lease = ScratchLease {
-            budget: Arc::clone(self),
-            bytes: 0,
-        };
-        lease.grow(bytes)?;
-        Ok(lease)
-    }
-}
-
-impl ScratchLease {
-    pub(crate) fn grow(&mut self, bytes: usize) -> std::result::Result<(), String> {
-        self.budget
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|next| *next <= self.budget.limit)
-            })
-            .map_err(|_| SCRATCH_ERROR.to_string())?;
-        self.bytes += bytes;
-        Ok(())
-    }
-}
-
-impl Drop for ScratchLease {
-    fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
 pub(crate) fn integer_bytes(bits: u64) -> usize {
     (bits as usize)
         .div_ceil(64)
@@ -162,11 +111,6 @@ pub(crate) fn route_key_bytes(length: usize) -> usize {
     2 * (size_of::<Vec<usize>>() + length * size_of::<usize>()) + 128
 }
 
-/// Delegates to `mev_contracts::clock::SystemClock` so `mev-graph-enum` never calls bare `SystemTime::now()`.
-pub(crate) fn now_unix_ms() -> f64 {
-    SystemClock.now_unix_ms() as f64
-}
-
 /// Reads current time in milliseconds from an injected `RuntimeClock` (ADR-008), falling back to
 /// `SystemClock` only when no explicit clock was provided.
 #[inline]
@@ -175,10 +119,6 @@ pub(crate) fn now_unix_ms_with_clock(clock: Option<&dyn RuntimeClock>) -> f64 {
         Some(c) => c.now_unix_ms() as f64,
         None => SystemClock.now_unix_ms() as f64,
     }
-}
-
-pub(crate) fn deadline_expired(deadline_at_ms: f64) -> bool {
-    now_unix_ms() >= deadline_at_ms
 }
 
 #[inline]
@@ -194,17 +134,4 @@ pub(crate) fn deadline_expired_with_clock(
 
 pub(crate) fn above_spread(n: &BigUint, d: &BigUint, threshold: &BigUint) -> bool {
     n * 10_000u32 > d * threshold
-}
-
-pub(crate) struct Cycle {
-    pub(crate) path: Vec<usize>,
-    pub(crate) n: BigUint,
-    pub(crate) d: BigUint,
-    pub(crate) _memory: ScratchLease,
-}
-
-pub(crate) enum WorkerStatus {
-    Complete,
-    Cancelled,
-    Failed(String),
 }
