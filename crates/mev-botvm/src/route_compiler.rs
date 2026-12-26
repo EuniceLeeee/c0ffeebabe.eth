@@ -35,7 +35,7 @@ use crate::types::{ResolvedParam, ResolvedPlan, ResolvedPlanNode};
 use crate::v4_dynamic_compiler::{
     is_hop0_exact_in_flash_capable_program, LegInputMode, V4CompileOptions,
 };
-use alloy_primitives::U256;
+use alloy_primitives::{U256, U512};
 use indexmap::IndexMap;
 use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec, R2ProbeRegistrationAudit, RuntimeClock};
 use num_bigint::{BigInt, BigUint};
@@ -632,11 +632,16 @@ impl BackrunRouteCompiler {
         }
     }
 
-    pub fn sync_token_valuation_ratios(&self, ratios: &[(String, BigUint, BigUint)]) {
+    /// Replaces the complete token-to-WETH valuation ratio map atomically (`P1-04`).
+    ///
+    /// Clears all prior entries before inserting the new block/generation's valid marks so
+    /// vanished marks or same-height reorg prices can NEVER survive from an earlier state.
+    pub fn replace_token_valuation_ratios(&self, ratios: &[(String, BigUint, BigUint)]) {
         let mut guard = self
             .valuation_ratios
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        guard.clear();
         for (tok, num, den) in ratios {
             if num.bits() > 0 && den.bits() > 0 {
                 let g = num.gcd(den);
@@ -649,6 +654,13 @@ impl BackrunRouteCompiler {
                 );
             }
         }
+    }
+
+    /// Synchronizes token-to-WETH valuation ratios by replacing the complete valuation map
+    /// (delegates to [`Self::replace_token_valuation_ratios`] — NEVER leaves stale marks
+    /// behind on same-height reorgs or vanished marks, `P1-04`).
+    pub fn sync_token_valuation_ratios(&self, ratios: &[(String, BigUint, BigUint)]) {
+        self.replace_token_valuation_ratios(ratios);
     }
 
     pub fn set_warm_allowances(&mut self, warm: BTreeSet<String>) {
@@ -1796,6 +1808,100 @@ where
     (probes, audit)
 }
 
+/// Compares two profit-tail / swap quote rates `(amount_in_a, amount_out_a)` vs
+/// `(amount_in_b, amount_out_b)` using exact cross-multiplied output-per-input ratios
+/// (`out_a * in_b` vs `out_b * in_a` in `BigUint`, zero precision loss and zero overflow — `P1-04`).
+///
+/// NEVER compares raw absolute `amount_out` across differing `amount_in`s!
+#[inline]
+pub fn compare_quote_rate_exact(
+    amount_in_a: &BigUint,
+    amount_out_a: &BigUint,
+    amount_in_b: &BigUint,
+    amount_out_b: &BigUint,
+) -> std::cmp::Ordering {
+    let lhs = amount_out_a * amount_in_b;
+    let rhs = amount_out_b * amount_in_a;
+    lhs.cmp(&rhs)
+}
+
+/// Zero-allocation stack `U512` exact ratio comparator for `U256` quote pairs (`out_a * in_b` vs
+/// `out_b * in_a` — `P1-04`). Cannot overflow because `U256::MAX * U256::MAX < U512::MAX`.
+#[inline]
+pub fn compare_quote_rate_u256_exact(
+    amount_in_a: U256,
+    amount_out_a: U256,
+    amount_in_b: U256,
+    amount_out_b: U256,
+) -> std::cmp::Ordering {
+    let lhs = U512::from(amount_out_a) * U512::from(amount_in_b);
+    let rhs = U512::from(amount_out_b) * U512::from(amount_in_a);
+    lhs.cmp(&rhs)
+}
+
+/// Selects the best profit-tail candidate leg `(edge_id, amount_in, amount_out)` by exact
+/// normalized output-per-input ratio (`out_a * in_b` vs `out_b * in_a` in `BigUint`), ignoring
+/// zero-input or zero-output quotes and breaking exact-rate ties deterministically by larger
+/// quoted input size then lexicographical `edge_id` (`P1-04`).
+pub fn select_best_profit_tail_edge<'a, I>(candidates: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, BigUint, BigUint)>,
+{
+    let zero = BigUint::from(0u8);
+    let mut best: Option<(&'a str, BigUint, BigUint)> = None;
+    for (eid, ai, ao) in candidates {
+        if ai == zero || ao == zero {
+            continue;
+        }
+        let is_better = match &best {
+            None => true,
+            Some((prev_eid, prev_ai, prev_ao)) => {
+                match compare_quote_rate_exact(&ai, &ao, prev_ai, prev_ao) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => {
+                        ai > *prev_ai || (ai == *prev_ai && eid < *prev_eid)
+                    }
+                }
+            }
+        };
+        if is_better {
+            best = Some((eid, ai, ao));
+        }
+    }
+    best.map(|(eid, _, _)| eid)
+}
+
+/// Zero-allocation `U256`/`U512` variant of [`select_best_profit_tail_edge`] for hot-path
+/// profit-tail selection (`P1-04`).
+pub fn select_best_profit_tail_edge_u256<'a, I>(candidates: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, U256, U256)>,
+{
+    let mut best: Option<(&'a str, U256, U256)> = None;
+    for (eid, ai, ao) in candidates {
+        if ai.is_zero() || ao.is_zero() {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some((prev_eid, prev_ai, prev_ao)) => {
+                match compare_quote_rate_u256_exact(ai, ao, prev_ai, prev_ao) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => {
+                        ai > prev_ai || (ai == prev_ai && eid < prev_eid)
+                    }
+                }
+            }
+        };
+        if is_better {
+            best = Some((eid, ai, ao));
+        }
+    }
+    best.map(|(eid, _, _)| eid)
+}
+
 /// Deterministic SHA-256 fingerprint of a compiled leg sequence for cache keying.
 pub fn hash_runtime_legs(legs: &[CompiledExecutionLeg], profit_tail_hex: Option<&str>) -> String {
     let mut h = Sha256::new();
@@ -1816,4 +1922,157 @@ pub fn hash_runtime_legs(legs: &[CompiledExecutionLeg], profit_tail_hex: Option<
         h.update(t.as_bytes());
     }
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    struct DummyLegSession;
+
+    impl ExecutionLegSession for DummyLegSession {
+        fn executor(&self) -> &str {
+            "0x0000000000000000000000000000000000000001"
+        }
+        fn is_prepared(&self, _edge_id: &str) -> bool {
+            false
+        }
+        fn prepare_edges(&self, _edge_ids: &[String]) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn execution_variant_ids(&self, _edge_id: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn compile_execution_leg(
+            &self,
+            _edge_id: &str,
+            _executor: &str,
+            _variant_id: Option<&str>,
+        ) -> Option<CompiledExecutionLeg> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_p1_04_sync_token_valuation_ratios_replaces_complete_view_and_clears_vanished_marks() {
+        let cache = Arc::new(CycleTemplateCache::new(16));
+        let compiler = BackrunRouteCompiler::new(
+            "0x0000000000000000000000000000000000000001".into(),
+            "0x0000000000000000000000000000000000000002".into(),
+            None,
+            true,
+            Arc::new(DummyLegSession),
+            cache,
+        );
+        let tok_a = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+        let tok_b = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+
+        // Initial block marks: both tok_a and tok_b have valid marks.
+        compiler.sync_token_valuation_ratios(&[
+            (tok_a.into(), BigUint::from(500u64), BigUint::from(1_000_000u64)),
+            (tok_b.into(), BigUint::from(400u64), BigUint::from(1_000_000u64)),
+        ]);
+        assert!(compiler.resolve_token_to_weth_ratio(tok_a).is_some());
+        assert!(compiler.resolve_token_to_weth_ratio(tok_b).is_some());
+
+        // Same-height reorg / next block where tok_b mark vanished and tok_a repriced:
+        compiler.sync_token_valuation_ratios(&[(
+            tok_a.into(),
+            BigUint::from(600u64),
+            BigUint::from(1_000_000u64),
+        )]);
+        let updated_a = compiler
+            .resolve_token_to_weth_ratio(tok_a)
+            .expect("tok_a mark must be updated");
+        assert_eq!(updated_a.num, BigUint::from(3u64));
+        assert_eq!(updated_a.den, BigUint::from(5_000u64));
+        assert!(
+            compiler.resolve_token_to_weth_ratio(tok_b).is_none(),
+            "vanished tok_b mark MUST be cleared on full view replacement"
+        );
+
+        // Empty replacement must clear all non-WETH marks (while WETH remains 1:1).
+        compiler.replace_token_valuation_ratios(&[]);
+        assert!(compiler.resolve_token_to_weth_ratio(tok_a).is_none());
+        assert_eq!(
+            compiler.resolve_token_to_weth_ratio(WETH_LOWER),
+            Some(TokenValuationRatio {
+                num: BigUint::from(1u8),
+                den: BigUint::from(1u8),
+            })
+        );
+    }
+
+    #[test]
+    fn test_p1_04_profit_tail_compares_exact_normalized_ratio_across_differing_inputs() {
+        // Leg A: input = 100 USDC (100e6), output = 0.05 WETH (5e16) -> 0.0005 WETH/USDC (HIGHER rate!)
+        // Leg B: input = 10_000 USDC (10_000e6), output = 4.0 WETH (4e18) -> 0.0004 WETH/USDC (LOWER rate, bigger raw out!)
+        let in_a_u256 = U256::from(100_000_000u64);
+        let out_a_u256 = U256::from(50_000_000_000_000_000u128);
+        let in_b_u256 = U256::from(10_000_000_000u64);
+        let out_b_u256 = U256::from(4_000_000_000_000_000_000u128);
+
+        assert!(
+            out_b_u256 > out_a_u256,
+            "test setup: raw amount_out of B is larger than A"
+        );
+        assert_eq!(
+            compare_quote_rate_u256_exact(in_a_u256, out_a_u256, in_b_u256, out_b_u256),
+            Ordering::Greater,
+            "Leg A has strictly higher output-per-input ratio than Leg B"
+        );
+        assert_eq!(
+            compare_quote_rate_exact(
+                &BigUint::from(100_000_000u64),
+                &BigUint::from(50_000_000_000_000_000u128),
+                &BigUint::from(10_000_000_000u64),
+                &BigUint::from(4_000_000_000_000_000_000u128),
+            ),
+            Ordering::Greater
+        );
+
+        // Both BigUint and U256/U512 selectors must choose Leg A regardless of iteration order!
+        assert_eq!(
+            select_best_profit_tail_edge_u256([
+                ("tail_b_big_raw_worse_rate", in_b_u256, out_b_u256),
+                ("tail_a_small_raw_better_rate", in_a_u256, out_a_u256),
+            ]),
+            Some("tail_a_small_raw_better_rate")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge([
+                (
+                    "tail_b_big_raw_worse_rate",
+                    BigUint::from(10_000_000_000u64),
+                    BigUint::from(4_000_000_000_000_000_000u128),
+                ),
+                (
+                    "tail_a_small_raw_better_rate",
+                    BigUint::from(100_000_000u64),
+                    BigUint::from(50_000_000_000_000_000u128),
+                ),
+            ]),
+            Some("tail_a_small_raw_better_rate")
+        );
+
+        // Verify extreme U256 values cannot overflow U512 cross-multiplication:
+        let huge_in_a = U256::from(1u128 << 120) * U256::from(1u128 << 100);
+        let huge_out_a = huge_in_a + U256::from(10u64);
+        let huge_in_b = U256::from(1u128 << 120) * U256::from(1u128 << 100);
+        let huge_out_b = huge_in_b + U256::from(5u64);
+        assert_eq!(
+            compare_quote_rate_u256_exact(huge_in_a, huge_out_a, huge_in_b, huge_out_b),
+            Ordering::Greater
+        );
+
+        // Equal rate tie-break prefers larger input size (deeper liquidity quote):
+        assert_eq!(
+            select_best_profit_tail_edge_u256([
+                ("tail_small", U256::from(100u64), U256::from(50u64)),
+                ("tail_deep", U256::from(1_000u64), U256::from(500u64)),
+            ]),
+            Some("tail_deep")
+        );
+    }
 }
