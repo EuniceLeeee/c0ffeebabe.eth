@@ -33,7 +33,7 @@ pub use exec_types::{FeeRecipientSpec, ProbeProtocol};
 pub use feeds::{
     BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, OpportunitySource,
     OpportunityTask, OrderflowBackpressure, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind,
+    OrderflowStreamKind, PublicMempoolTxPayload, SimulatedCallPayload,
 };
 pub use hot_pool::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use recording_facts::{
@@ -54,7 +54,8 @@ pub use state_stream::{
     InvalidateExecutionContextRequest, InvalidateExecutionContextResult, JournalRunIdentity,
     NoopEventSink, ObservedAddressRecord, ObservedAddressRole, PriorBlockSelfHealSummary,
     ProfitOrRfqHandoffEvent, PropAmmR2ProbeSpec, QuoteDependencyCheckRequest,
-    QuoteDependencyCheckResult, R2ProbeRegistrationAudit, RecordSubmittedSnapshotRequest,
+    QuoteDependencyCheckResult, QuoteVersionSyncSink, QuoteVersionSyncSnapshot,
+    R2ProbeRegistrationAudit, RecordSubmittedSnapshotRequest,
     RefreshedBaseQuoteEntry, RestoreActiveSubmittedRequest, RevokeBundleEvent,
     RfqOrColdRouteHandoff, StateStreamEndpointConfig, StateStreamEventSink,
     StateStreamRuntimeConfig, SwapJointSessionRequest, WarmProfitableCandidatePayload,
@@ -71,8 +72,9 @@ pub use telemetry::{
     HARNESS_OWNED_ARTIFACTS, SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
 };
 pub use wave_sink::{
-    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, SignedWavePayload, WaveCandidate,
-    WaveChannelKind, WaveDisposition, WaveDispositionKind, WaveSink,
+    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, SignedWavePayload, SubmissionChannelKind,
+    SubmissionContext, WaveCandidate, WaveChannelKind, WaveDisposition, WaveDispositionKind,
+    WaveSink,
 };
 pub use whale_grid::{build_whale_extrapolation_grid, WhaleExtrapolationGrid};
 
@@ -379,5 +381,57 @@ mod tests {
             OpportunitySource::from(OrderflowStreamKind::Claim).hot_pool_tier(),
             HotPoolTier::BestEffortMempool
         );
+    }
+
+    #[test]
+    fn astra_p0_07_p0_09_p0_14_additive_contracts_roundtrip() {
+        let sim = SimulatedCallPayload {
+            tx_hash: B256::repeat_byte(0x11),
+            from: Address::repeat_byte(0xaa),
+            to: Some(Address::repeat_byte(0xbb)),
+            data: alloy_primitives::Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            value: U256::from(42u64),
+            gas_limit: 21_000,
+            max_fee_per_gas_wei: 10_000_000_000,
+            nonce: 3,
+            target_block: Some(12345),
+        };
+        let sim_payload = PublicMempoolTxPayload::SimulatedCall(sim.clone());
+        assert!(!sim_payload.is_signed_raw_tx());
+        assert!(sim_payload.clone().into_signed_orderflow_payload().is_none());
+
+        let raw_payload = PublicMempoolTxPayload::RawTx {
+            tx_hash: B256::repeat_byte(0x22),
+            from: Address::repeat_byte(0xaa),
+            to: Some(Address::repeat_byte(0xbb)),
+            raw_tx: alloy_primitives::Bytes::from_static(&[0x02, 0xf8, 0x01]),
+        };
+        assert!(raw_payload.is_signed_raw_tx());
+        assert!(matches!(
+            raw_payload.into_signed_orderflow_payload(),
+            Some(OrderflowPayload::PublicMempool { .. })
+        ));
+
+        let ctx = SubmissionContext {
+            victim_raw_txs: vec![alloy_primitives::Bytes::from_static(&[0x02, 0xf8])],
+            victim_tx_hashes: vec![B256::repeat_byte(0x33)],
+            target_channels: vec![
+                SubmissionChannelKind::BuilderBundle,
+                SubmissionChannelKind::MevShare,
+            ],
+            requires_victim_context: true,
+        };
+        let ctx_json = serde_json::to_string(&ctx).expect("serialize SubmissionContext");
+        let ctx_back: SubmissionContext =
+            serde_json::from_str(&ctx_json).expect("deserialize SubmissionContext");
+        assert_eq!(ctx_back, ctx);
+
+        let qv = QuoteVersionSyncSnapshot {
+            venue_versions: std::collections::BTreeMap::from([("v1".into(), 2)]),
+            shared_state_versions: std::collections::BTreeMap::new(),
+            withdrawn_venues: vec!["v0".into()],
+            active_venue_count: 1,
+        };
+        assert_eq!(qv.active_venue_count, 1);
     }
 }

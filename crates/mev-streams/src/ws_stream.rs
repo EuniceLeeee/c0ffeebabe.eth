@@ -23,14 +23,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{keccak256, Address, B256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
     FeeRecipientSpec, HotPoolTier, ObservedAddressRecord, ObservedAddressRole, OrderflowEvent,
     OrderflowPayload, OrderflowStreamKind, QuoteDependencyCheckRequest,
     QuoteDependencyCheckResult, RuntimeClock, StateStreamEndpointConfig, StreamFrameSnapshot,
+    StreamKeepaliveEvent,
 };
+use mev_core::r2_overlay::GuardedOverlayStore;
 use mev_core::state_stream_journal::core as journal_core;
+use mev_revm::exec_facts::{parse_b256_strict, PropAmmKeepaliveEvent};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -51,7 +54,95 @@ use crate::state_stream_codec::{
 pub use crate::state_stream_contracts::{
     RecordSubmittedSnapshotRequest, RestoreActiveSubmittedRequest,
 };
+pub use mev_contracts::{QuoteVersionSyncSink, QuoteVersionSyncSnapshot};
 pub use mev_core::state_stream_journal::disk_writer::JournalMetricsOut;
+
+/// Authoritative [`QuoteVersionSyncSink`] adapter forwarding every State-Stream connect,
+/// disconnect, reconnect epoch bump, frame quote update, withdrawal, and keepalive synchronously
+/// into `R2OverlayCoordinator`'s single [`GuardedOverlayStore`] (`P0-09`).
+pub struct GuardedOverlayQuoteVersionSyncSink {
+    overlay_store: Arc<GuardedOverlayStore>,
+}
+
+impl GuardedOverlayQuoteVersionSyncSink {
+    pub fn new(overlay_store: Arc<GuardedOverlayStore>) -> Self {
+        Self { overlay_store }
+    }
+
+    pub fn overlay_store(&self) -> &Arc<GuardedOverlayStore> {
+        &self.overlay_store
+    }
+}
+
+impl QuoteVersionSyncSink for GuardedOverlayQuoteVersionSyncSink {
+    fn on_stream_connected(&self, stream: &str, epoch: u64) {
+        self.overlay_store.on_stream_connect(stream, epoch);
+    }
+
+    fn on_stream_disconnected(&self, stream: &str, epoch: u64) {
+        let _ = self.overlay_store.on_stream_disconnect(stream, epoch);
+    }
+
+    fn on_frame_quote_versions(
+        &self,
+        stream: &str,
+        _epoch: u64,
+        _seq: u64,
+        snapshot: &StreamFrameSnapshot,
+        quote_versions: &QuoteVersionSyncSnapshot,
+    ) {
+        let _ = self.overlay_store.apply_snapshot(snapshot);
+        for vk in &quote_versions.withdrawn_venues {
+            let _ = self.overlay_store.withdraw_venue(stream, vk);
+        }
+    }
+
+    fn on_stream_keepalive(&self, stream: &str, epoch: u64, keepalive: &StreamKeepaliveEvent) {
+        let state_diff_digest = keepalive
+            .state_diff_digest
+            .as_deref()
+            .and_then(parse_b256_strict)
+            .unwrap_or(B256::ZERO);
+        let venue_input_digests = (!keepalive.venue_input_digests.is_empty()).then(|| {
+            keepalive
+                .venue_input_digests
+                .iter()
+                .map(|(vk, d)| (vk.clone(), keccak256(d.as_bytes())))
+                .collect()
+        });
+        let venue_expires_at_ms: BTreeMap<String, u64> = keepalive
+            .venue_expires_at_ms
+            .iter()
+            .map(|(vk, exp)| (vk.clone(), (*exp).max(0.0) as u64))
+            .collect();
+        let overlay_ev = PropAmmKeepaliveEvent {
+            stream_name: stream.to_string(),
+            connection_epoch: epoch,
+            target_block: keepalive.target_block,
+            target_slot: keepalive.target_slot,
+            state_diff_digest,
+            venue_input_digests,
+            active_venue_count: venue_expires_at_ms.len(),
+            earliest_expires_at_ms: keepalive.earliest_expires_at_ms.max(0.0) as u64,
+            venue_expires_at_ms,
+        };
+        let _ = self.overlay_store.apply_keepalive(keepalive, &overlay_ev);
+    }
+
+    fn on_execution_context(
+        &self,
+        _stream: &str,
+        _head_number: u64,
+        head_hash: B256,
+        graph_generation: u64,
+        execution_epoch: u64,
+    ) {
+        if !head_hash.is_zero() && execution_epoch > 0 {
+            self.overlay_store
+                .set_execution_context_all(head_hash, graph_generation, execution_epoch);
+        }
+    }
+}
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_RECONNECT_BASE_MS: u64 = 200;
@@ -515,6 +606,7 @@ pub struct StateStreamIngressSlot {
     pub resolved_fee_recipient: FeeRecipientSpec,
     accumulator: StateStreamAccumulator,
     quote_versions: QuoteVersionTracker,
+    version_sync_sink: Option<Arc<dyn QuoteVersionSyncSink>>,
     edge_ownership: EdgeOwnershipTracker,
     last_edge_owners: BTreeMap<String, BTreeSet<String>>,
     observed: ObservedAddressAccumulator,
@@ -552,6 +644,7 @@ impl StateStreamIngressSlot {
             resolved_fee_recipient,
             accumulator,
             quote_versions: QuoteVersionTracker::default(),
+            version_sync_sink: None,
             edge_ownership: EdgeOwnershipTracker::default(),
             last_edge_owners: BTreeMap::new(),
             observed: ObservedAddressAccumulator::default(),
@@ -561,6 +654,43 @@ impl StateStreamIngressSlot {
             active_cancel_token: None,
             counters: SlotCounters::default(),
         })
+    }
+
+    /// Attaches the authoritative [`QuoteVersionSyncSink`] updated synchronously on every
+    /// connect, disconnect, reconnect epoch bump, quote update, and withdrawal (`P0-09`).
+    pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
+        self.version_sync_sink = Some(sink);
+        self
+    }
+
+    /// Replaces or clears the authoritative [`QuoteVersionSyncSink`] (`P0-09`).
+    pub fn set_version_sync_sink(&mut self, sink: Option<Arc<dyn QuoteVersionSyncSink>>) {
+        self.version_sync_sink = sink;
+    }
+
+    fn build_quote_version_sync_snapshot(
+        &self,
+        prev_active_venues: &BTreeSet<String>,
+        active_venue_count: usize,
+    ) -> QuoteVersionSyncSnapshot {
+        let venue_versions = self.quote_versions.active_venue_versions_map();
+        let shared_state_versions: BTreeMap<String, u64> = self
+            .quote_versions
+            .active_shared_versions_map()
+            .into_iter()
+            .map(|(addr, ver)| (format!("{addr:#x}"), ver))
+            .collect();
+        let withdrawn_venues: Vec<String> = prev_active_venues
+            .iter()
+            .filter(|vk| !venue_versions.contains_key(vk.as_str()))
+            .cloned()
+            .collect();
+        QuoteVersionSyncSnapshot {
+            venue_versions,
+            shared_state_versions,
+            withdrawn_venues,
+            active_venue_count,
+        }
     }
 
     pub fn on_connect(&mut self, now_ms: u64) -> u64 {
@@ -575,6 +705,9 @@ impl StateStreamIngressSlot {
         }
         let ep = self.logical_epoch.max(1);
         self.quote_versions.on_connect(ep);
+        if let Some(ref sink) = self.version_sync_sink {
+            sink.on_stream_connected(&self.stream_key, ep);
+        }
         self.last_business_activity_ms = now_ms;
         ep
     }
@@ -586,7 +719,11 @@ impl StateStreamIngressSlot {
             self.observed.record_snapshot(&empty, now_ms);
         }
         // P0-11: advance tracker epoch on disconnect so late frames from old epoch fail closed!
-        self.quote_versions.on_disconnect(ep.saturating_add(1));
+        let next_ep = ep.saturating_add(1);
+        self.quote_versions.on_disconnect(next_ep);
+        if let Some(ref sink) = self.version_sync_sink {
+            sink.on_stream_disconnected(&self.stream_key, next_ep);
+        }
         self.edge_ownership.clear();
         self.last_edge_owners.clear();
         if let Some(pending) = self.latest_wins_pending.take() {
@@ -608,6 +745,15 @@ impl StateStreamIngressSlot {
     ) -> Vec<ObservedAddressRecord> {
         self.quote_versions
             .set_execution_context(head_hash, graph_generation, execution_epoch);
+        if let Some(ref sink) = self.version_sync_sink {
+            sink.on_execution_context(
+                &self.stream_key,
+                head_number,
+                head_hash,
+                graph_generation,
+                execution_epoch,
+            );
+        }
         self.last_edge_owners.clear();
         if let Some(mut empty) = self
             .accumulator
@@ -615,7 +761,24 @@ impl StateStreamIngressSlot {
         {
             empty.connection_epoch = self.logical_epoch.max(1);
             self.observed.record_snapshot(&empty, now_ms);
-            let _ = self.quote_versions.apply_snapshot(&empty);
+            let prev_venues: BTreeSet<String> = self
+                .quote_versions
+                .active_venue_versions_map()
+                .into_keys()
+                .collect();
+            if self.quote_versions.apply_snapshot(&empty).is_ok() {
+                let sync_snap =
+                    self.build_quote_version_sync_snapshot(&prev_venues, empty.active_venue_count);
+                if let Some(ref sink) = self.version_sync_sink {
+                    sink.on_frame_quote_versions(
+                        &self.stream_key,
+                        empty.connection_epoch,
+                        empty.seq,
+                        &empty,
+                        &sync_snap,
+                    );
+                }
+            }
         }
         if let Some(ref pending) = self.latest_wins_pending {
             if pending
@@ -636,8 +799,12 @@ impl StateStreamIngressSlot {
     /// Cancels all active/pending work and returns all accumulated 3-role observed addresses.
     pub fn stop_and_drain_observed(&mut self) -> Vec<ObservedAddressRecord> {
         let ep = self.logical_epoch.max(1);
+        let next_ep = ep.saturating_add(1);
         self.accumulator.stop();
-        self.quote_versions.on_disconnect(ep.saturating_add(1));
+        self.quote_versions.on_disconnect(next_ep);
+        if let Some(ref sink) = self.version_sync_sink {
+            sink.on_stream_disconnected(&self.stream_key, next_ep);
+        }
         if let Some(pending) = self.latest_wins_pending.take() {
             pending.cancel_token.store(true, Ordering::Release);
         }
@@ -690,7 +857,11 @@ impl StateStreamIngressSlot {
             IngestResult::NoChange => StateStreamIngestOutcome::NoChange,
             IngestResult::Keepalive(mut ka) => {
                 ka.connection_epoch = ep;
-                let _ = self.quote_versions.apply_keepalive(&ka);
+                if self.quote_versions.apply_keepalive(&ka) {
+                    if let Some(ref sink) = self.version_sync_sink {
+                        sink.on_stream_keepalive(&self.stream_key, ep, &ka);
+                    }
+                }
                 StateStreamIngestOutcome::Keepalive {
                     connection_epoch: ep,
                     earliest_expires_at_ms: ka.earliest_expires_at_ms.max(0.0) as u64,
@@ -703,19 +874,36 @@ impl StateStreamIngressSlot {
         }
     }
 
-    /// Strict `P0-11` validated snapshot application:
+    /// Strict `P0-11` validated snapshot application + synchronous `P0-09` authoritative sync:
     /// Calls `QuoteVersionTracker::apply_snapshot(&snap)` FIRST; any rejection
     /// (`StreamDisconnected`, `StaleConnectionEpoch`, `StaleSnapshotSeq`) returns immediately
-    /// with ZERO mutations to pending events, active `cancel_token`, edge ownership, or observed addresses!
+    /// with ZERO mutations to pending events, active `cancel_token`, edge ownership, observed
+    /// addresses, or `version_sync_sink`!
+    /// On acceptance, synchronously notifies `version_sync_sink` BEFORE queuing/emitting the frame!
     pub fn apply_snapshot_checked(
         &mut self,
         snap: StreamFrameSnapshot,
         now_ms: u64,
         edge_map: Option<&HashMap<String, Vec<String>>>,
     ) -> StateStreamIngestOutcome {
+        let prev_venues: BTreeSet<String> = self
+            .quote_versions
+            .active_venue_versions_map()
+            .into_keys()
+            .collect();
         if let Err(reason) = self.quote_versions.apply_snapshot(&snap) {
             self.counters.stale_rejected += 1;
             return StateStreamIngestOutcome::StaleRejected { reason };
+        }
+        let sync_snap = self.build_quote_version_sync_snapshot(&prev_venues, snap.active_venue_count);
+        if let Some(ref sink) = self.version_sync_sink {
+            sink.on_frame_quote_versions(
+                &self.stream_key,
+                snap.connection_epoch,
+                snap.seq,
+                &snap,
+                &sync_snap,
+            );
         }
 
         self.observed.record_snapshot(&snap, now_ms);
@@ -923,13 +1111,28 @@ impl StateStreamIngressSlot {
 // ============================================================================
 
 /// Transport parameters shared across pure Tokio WebSocket stream loops.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WsTransportOptions {
     pub reconnect_base_ms: u64,
     pub reconnect_max_ms: u64,
     pub handshake_timeout_ms: u64,
     pub watchdog_timeout_ms: u64,
     pub custom_tls_ca_pem: Option<String>,
+    /// Optional authoritative quote-version sync sink wired into the slot before WS connect (`P0-09`).
+    pub version_sync_sink: Option<Arc<dyn QuoteVersionSyncSink>>,
+}
+
+impl std::fmt::Debug for WsTransportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTransportOptions")
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("watchdog_timeout_ms", &self.watchdog_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_version_sync_sink", &self.version_sync_sink.is_some())
+            .finish()
+    }
 }
 
 impl Default for WsTransportOptions {
@@ -940,7 +1143,15 @@ impl Default for WsTransportOptions {
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             watchdog_timeout_ms: 0,
             custom_tls_ca_pem: None,
+            version_sync_sink: None,
         }
+    }
+}
+
+impl WsTransportOptions {
+    pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
+        self.version_sync_sink = Some(sink);
+        self
     }
 }
 
@@ -979,6 +1190,9 @@ pub async fn run_state_stream_ws_loop(
         opts.handshake_timeout_ms
     };
     let watchdog_ms = opts.watchdog_timeout_ms;
+    if let Some(ref sink) = opts.version_sync_sink {
+        write_ok(&slot_arc).set_version_sync_sink(Some(Arc::clone(sink)));
+    }
     let mut backoff_ms = base_backoff;
 
     while !*shutdown_rx.borrow() && !stopped.load(Ordering::Acquire) {
@@ -1405,6 +1619,7 @@ mod tests {
                 handshake_timeout_ms: 5_000,
                 watchdog_timeout_ms: 160,
                 custom_tls_ca_pem: Some(ca_pem.clone()),
+                ..WsTransportOptions::default()
             },
             sd1_rx,
         ));
@@ -1448,6 +1663,7 @@ mod tests {
                 handshake_timeout_ms: 5_000,
                 watchdog_timeout_ms: 0,
                 custom_tls_ca_pem: Some(ca_pem),
+                ..WsTransportOptions::default()
             },
             sd2_rx,
         ));
@@ -1739,6 +1955,7 @@ mod tests {
                     watchdog_timeout_ms: 0,
                     custom_tls_ca_pem: None,
                     require_trusted_metadata_for_wave: false,
+                    ..StateStreamFeedConfig::default()
                 },
                 Arc::clone(&clock) as Arc<dyn RuntimeClock>,
             )

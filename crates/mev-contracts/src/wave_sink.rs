@@ -27,6 +27,32 @@ pub enum WaveChannelKind {
     DryRun,
 }
 
+/// Type alias matching submission routing terminology (`P0-14`).
+pub type SubmissionChannelKind = WaveChannelKind;
+
+/// Immutable per-wave victim provenance and multi-channel routing context (`P0-14`).
+///
+/// Additive alongside [`WaveCandidate`] so existing struct literals compile unchanged while
+/// private backrun channels (`MevShare`, `MevBlocker`, `Servo`, and 2-tx `BuilderBundle`)
+/// receive explicit victim raw txs, victim tx hashes, and authorized target channels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionContext {
+    /// Real signed EIP-2718 victim raw transactions for `BuilderBundle` / `MevBlocker` / `Servo`.
+    #[serde(default)]
+    pub victim_raw_txs: Vec<Bytes>,
+    /// Victim transaction hashes for `MevShare` / `MevBlocker` / `Servo`.
+    #[serde(default)]
+    pub victim_tx_hashes: Vec<B256>,
+    /// Explicit authorized channels for this wave; empty routes to all configured live channels.
+    #[serde(default)]
+    pub target_channels: Vec<SubmissionChannelKind>,
+    /// When `true`, explicitly marks this wave as a private backrun requiring victim provenance
+    /// (fail-closed if victim raw txs / hashes are absent).
+    #[serde(default)]
+    pub requires_victim_context: bool,
+}
+
 /// Settled profitable wave candidate entering [`WaveSink`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,4 +196,33 @@ pub trait WaveSink: Send + Sync {
         req: &RevokeOrReplaceRequest,
         clock: &dyn RuntimeClock,
     ) -> Result<RevokeOrReplaceOutcome, String>;
+
+    /// Synchronizes the authoritative on-chain pending nonce into the sink's internal
+    /// `NonceManager` (`P0-13`). Required before live broadcast.
+    fn sync_onchain_nonce(&self, _onchain_pending_nonce: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Allocates or reuses the authoritative nonce for `candidate` (supporting `candidate.nonce == 0`
+    /// auto-assignment and replacement-slot reuse by `logical_replacement_uuid`) (`P0-13`).
+    fn allocate_nonce_for_candidate(&self, candidate: &WaveCandidate) -> Result<u64, String> {
+        Ok(candidate.nonce)
+    }
+
+    /// Notifies the sink's `NonceManager` that a transaction with `nonce` was confirmed on-chain (`P0-13`).
+    fn on_tx_confirmed(&self, _nonce: u64) {}
+
+    /// Notifies the sink's `NonceManager` that a transaction with `nonce` was definitively dropped (`P0-13`).
+    fn on_tx_dropped(&self, _nonce: u64) {}
+
+    /// Submits a wave with explicit immutable [`SubmissionContext`] (victim raw txs, victim hashes,
+    /// and target channels) (`P0-14`). Default delegates to [`WaveSink::submit_wave`].
+    fn submit_wave_with_context(
+        &self,
+        candidate: &WaveCandidate,
+        _ctx: &SubmissionContext,
+        clock: &dyn RuntimeClock,
+    ) -> WaveDisposition {
+        self.submit_wave(candidate, clock)
+    }
 }

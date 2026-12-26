@@ -8,10 +8,12 @@
 
 use std::collections::BTreeMap;
 
+use alloy_primitives::B256;
 use serde::{Deserialize, Serialize};
 
 use crate::exec_types::{FeeRecipientSpec, ProbeProtocol};
 use crate::recording_facts::RecordedEvaluationFacts;
+use crate::stream_snapshot::{StreamFrameSnapshot, StreamKeepaliveEvent};
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -213,6 +215,55 @@ pub struct RevokeBundleEvent {
     pub reason: String,
     pub revoked_venue_keys: Vec<String>,
     pub callback_emitted_at_ms: u64,
+}
+
+/// Point-in-time snapshot of authoritative quote versions delivered to [`QuoteVersionSyncSink`] (`P0-09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuoteVersionSyncSnapshot {
+    pub venue_versions: BTreeMap<String, u64>,
+    pub shared_state_versions: BTreeMap<String, u64>,
+    pub withdrawn_venues: Vec<String>,
+    pub active_venue_count: usize,
+}
+
+/// Synchronous observer trait bridging State-Stream WebSocket ingress (`ws_stream.rs` /
+/// `StateStreamOrderflowFeed`) to the single authoritative `R2OverlayCoordinator`
+/// `GuardedOverlayStore` quote-version tracker (`P0-09`).
+///
+/// Every connect, disconnect, reconnect epoch bump, quote update, and withdrawal MUST invoke
+/// this sink synchronously BEFORE the frame is emitted downstream.
+pub trait QuoteVersionSyncSink: Send + Sync {
+    /// Invoked synchronously on WebSocket connect / reconnect after bumping `connection_epoch`.
+    fn on_stream_connected(&self, stream: &str, epoch: u64);
+
+    /// Invoked synchronously on WebSocket disconnect (passing the invalidated/bumped epoch).
+    fn on_stream_disconnected(&self, stream: &str, epoch: u64);
+
+    /// Invoked synchronously on every validated State-Stream snapshot (including full withdrawals
+    /// where `snapshot.active_venue_count == 0`) BEFORE emitting the frame downstream.
+    fn on_frame_quote_versions(
+        &self,
+        stream: &str,
+        epoch: u64,
+        seq: u64,
+        snapshot: &StreamFrameSnapshot,
+        quote_versions: &QuoteVersionSyncSnapshot,
+    );
+
+    /// Optional keepalive TTL-renewal callback (default no-op).
+    fn on_stream_keepalive(&self, _stream: &str, _epoch: u64, _keepalive: &StreamKeepaliveEvent) {}
+
+    /// Optional block execution context update callback (default no-op).
+    fn on_execution_context(
+        &self,
+        _stream: &str,
+        _head_number: u64,
+        _head_hash: B256,
+        _graph_generation: u64,
+        _execution_epoch: u64,
+    ) {
+    }
 }
 
 /// Pure-Rust 1-way event sink (transitional cross-bridge cold-compile callback removed).

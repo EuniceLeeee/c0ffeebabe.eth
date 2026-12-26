@@ -390,6 +390,41 @@ pub enum ReceiptStatusKind {
     Unconfirmed,
 }
 
+/// High-level post-send ambiguity classification (`P1-05`) separating definite pre-send /
+/// HTTP 4xx / JSON-RPC rejection from post-send unknown outcomes that MUST preserve
+/// `RemoteOrderUnknown` / active order / nonce / followup state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpResponseAmbiguityKind {
+    Accepted,
+    DefiniteRejection,
+    PostSendUnknown,
+}
+
+/// Classifies an HTTP response `(status_code, receipt_status)` into `Accepted`,
+/// `DefiniteRejection`, or `PostSendUnknown` (`P1-05`).
+///
+/// - `RpcAcknowledged` -> `Accepted`
+/// - `RpcRejected` (explicit JSON-RPC error object) -> `DefiniteRejection`
+/// - HTTP 4xx (except `408 Request Timeout`) -> `DefiniteRejection`
+/// - HTTP `408`, HTTP `5xx` (`500..=599`), or `2xx`/`3xx` with `Unconfirmed` malformed/truncated
+///   body -> `PostSendUnknown`!
+pub const fn classify_http_response_ambiguity(
+    status_code: u16,
+    receipt_status: ReceiptStatusKind,
+) -> HttpResponseAmbiguityKind {
+    match receipt_status {
+        ReceiptStatusKind::RpcAcknowledged => HttpResponseAmbiguityKind::Accepted,
+        ReceiptStatusKind::RpcRejected => HttpResponseAmbiguityKind::DefiniteRejection,
+        ReceiptStatusKind::Unconfirmed => {
+            if status_code >= 400 && status_code <= 499 && status_code != 408 {
+                HttpResponseAmbiguityKind::DefiniteRejection
+            } else {
+                HttpResponseAmbiguityKind::PostSendUnknown
+            }
+        }
+    }
+}
+
 impl ReceiptStatusKind {
     pub const fn as_str(self) -> &'static str {
         match self {

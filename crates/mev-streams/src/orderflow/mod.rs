@@ -34,8 +34,8 @@ use mev_contracts::{
 use tokio::sync::Notify;
 
 pub use claim::{
-    ClaimFeedConfig, ClaimFeedMetrics, ClaimOrderflowFeed, ClaimTargetRegistration,
-    ClaimTriggerHandle,
+    ClaimFeedConfig, ClaimFeedMetrics, ClaimLogIdentity, ClaimLogTriggerEvent, ClaimOrderflowFeed,
+    ClaimTargetRegistration, ClaimTriggerHandle,
 };
 pub use mev_blocker::{
     assert_mev_blocker_endpoint_allowed, MevBlockerFeedConfig, MevBlockerFeedMetrics,
@@ -46,9 +46,13 @@ pub use mev_share::{
     MevShareOrderflowFeed, DEFAULT_MEV_SHARE_SSE_URL,
 };
 pub use public_mempool::{
-    PublicMempoolFeedConfig, PublicMempoolFeedMetrics, PublicMempoolOrderflowFeed,
+    parse_pending_tx_payload, PublicMempoolFeedConfig, PublicMempoolFeedMetrics,
+    PublicMempoolOrderflowFeed,
 };
-pub use replay::{ReplayOrderflowFeed, ReplayOrderflowMetrics, ReplayOrderflowOptions};
+pub use replay::{
+    OrderflowPayloadSidecarRecord, ReplayOrderflowFeed, ReplayOrderflowMetrics,
+    ReplayOrderflowOptions,
+};
 pub use servo::{
     assert_servo_endpoint_allowed, ServoFeedConfig, ServoFeedMetrics, ServoOrderflowFeed,
     DEFAULT_SERVO_WS_URL,

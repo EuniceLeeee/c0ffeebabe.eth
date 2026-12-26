@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use alloy_primitives::B256;
 use mev_contracts::{
     BoxFuture, ObservedAddressRecord, OrderflowEvent, OrderflowFeed, OrderflowStreamKind,
-    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, RuntimeClock,
+    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteVersionSyncSink, RuntimeClock,
     StateStreamEndpointConfig, StreamFrameSnapshot,
 };
 use tokio::sync::{watch, Notify};
@@ -27,7 +27,7 @@ use crate::ws_stream::{
 };
 
 /// Configuration for [`StateStreamOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StateStreamFeedConfig {
     pub endpoints: Vec<StateStreamEndpointConfig>,
     pub protected_addresses: Vec<String>,
@@ -39,6 +39,28 @@ pub struct StateStreamFeedConfig {
     /// Optional custom TLS CA PEM (`rustls` + `ring`, ZERO OpenSSL).
     pub custom_tls_ca_pem: Option<String>,
     pub require_trusted_metadata_for_wave: bool,
+    /// Authoritative synchronous quote-version observer sink bridged to `R2OverlayCoordinator`'s
+    /// `GuardedOverlayStore` (`P0-09`).
+    pub version_sync_sink: Option<Arc<dyn QuoteVersionSyncSink>>,
+}
+
+impl std::fmt::Debug for StateStreamFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateStreamFeedConfig")
+            .field("endpoints", &self.endpoints)
+            .field("protected_addresses", &self.protected_addresses)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("watchdog_timeout_ms", &self.watchdog_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field(
+                "require_trusted_metadata_for_wave",
+                &self.require_trusted_metadata_for_wave,
+            )
+            .field("has_version_sync_sink", &self.version_sync_sink.is_some())
+            .finish()
+    }
 }
 
 impl Default for StateStreamFeedConfig {
@@ -52,7 +74,16 @@ impl Default for StateStreamFeedConfig {
             watchdog_timeout_ms: 0,
             custom_tls_ca_pem: None,
             require_trusted_metadata_for_wave: false,
+            version_sync_sink: None,
         }
+    }
+}
+
+impl StateStreamFeedConfig {
+    /// Attaches the authoritative [`QuoteVersionSyncSink`] (`P0-09`).
+    pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
+        self.version_sync_sink = Some(sink);
+        self
     }
 }
 
@@ -96,7 +127,10 @@ impl StateStreamOrderflowFeed {
         let mut slots = Vec::with_capacity(config.endpoints.len());
         let mut slot_index_by_key = BTreeMap::new();
         for ep in &config.endpoints {
-            let slot = StateStreamIngressSlot::new(ep.clone(), &config.protected_addresses)?;
+            let mut slot = StateStreamIngressSlot::new(ep.clone(), &config.protected_addresses)?;
+            if let Some(ref sink) = config.version_sync_sink {
+                slot = slot.with_version_sync_sink(Arc::clone(sink));
+            }
             let idx = slots.len();
             slot_index_by_key.insert(slot.stream_key.clone(), idx);
             slots.push(Arc::new(RwLock::new(slot)));
@@ -117,6 +151,20 @@ impl StateStreamOrderflowFeed {
         })
     }
 
+    /// Attaches an authoritative [`QuoteVersionSyncSink`] across all stream slots (`P0-09`).
+    pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
+        self.set_version_sync_sink(Some(Arc::clone(&sink)));
+        self.config.version_sync_sink = Some(sink);
+        self
+    }
+
+    /// Updates or clears the authoritative [`QuoteVersionSyncSink`] across all stream slots (`P0-09`).
+    pub fn set_version_sync_sink(&self, sink: Option<Arc<dyn QuoteVersionSyncSink>>) {
+        for slot_arc in &self.slots {
+            write_ok(slot_arc).set_version_sync_sink(sink.clone());
+        }
+    }
+
     /// Spawns pure-Tokio async WebSocket/TLS loops for every configured endpoint (idempotent).
     pub fn start(&mut self) -> Result<(), String> {
         if self.started || self.stopped.load(Ordering::Acquire) {
@@ -130,6 +178,7 @@ impl StateStreamOrderflowFeed {
             handshake_timeout_ms: self.config.handshake_timeout_ms,
             watchdog_timeout_ms: self.config.watchdog_timeout_ms,
             custom_tls_ca_pem: self.config.custom_tls_ca_pem.clone(),
+            version_sync_sink: self.config.version_sync_sink.clone(),
         };
         for slot_arc in &self.slots {
             let handle = tokio::spawn(run_state_stream_ws_loop(
