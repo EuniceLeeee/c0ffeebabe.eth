@@ -183,7 +183,7 @@ fn resolve_package_root(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
         .or_else(|| cfg.acceptance_root.clone())
 }
 
-fn resolve_selector_native_root(
+pub(crate) fn resolve_selector_native_root(
     cfg: &ResolvedRuntimeConfig,
     pkg_root: Option<&Path>,
 ) -> Result<PathBuf, String> {

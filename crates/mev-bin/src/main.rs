@@ -21,6 +21,7 @@ use std::sync::Arc;
 use alloy_primitives::{B256, U256};
 use clap::Parser;
 use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, OrderflowFeed};
+use mev_core::accept::{run_protocol_acceptance, ProtocolAcceptanceConfig};
 use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
 use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
@@ -28,7 +29,8 @@ use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed, UnifiedOrderf
 use mev_submitter::DryRunWaveSink;
 
 use crate::bootstrap::{
-    bootstrap_ready_and_telemetry, SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
+    bootstrap_ready_and_telemetry, resolve_selector_native_root, SealedStage0ReadyProvider,
+    WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
 use crate::env_config::{
@@ -43,6 +45,125 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), String> {
     if cfg.stage7a_smoke {
         return smoke::run_stage7a_offline_smoke(&cfg).await;
+    }
+
+    if cfg.entry_mode == EntryMode::Accept && !cfg.verify_ready_only {
+        if let Some(ref continuation_dir) = cfg.seed_continuation_dir {
+            let sealed_package_dir = cfg
+                .release_dir
+                .clone()
+                .or_else(|| cfg.ready_dir.clone())
+                .or_else(|| cfg.acceptance_root.clone())
+                .ok_or_else(|| {
+                    "accept with --seed-continuation-dir requires --ready-dir / --release-dir / --acceptance-root"
+                        .to_string()
+                })?;
+            let venues_root = resolve_selector_native_root(&cfg, Some(&sealed_package_dir))?;
+            let acc_aux = cfg.acceptance_root.as_deref();
+            let opt_file = |rel: &str| {
+                acc_aux
+                    .map(|r| r.join(rel))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let p = sealed_package_dir.join(rel);
+                        p.is_file().then_some(p)
+                    })
+            };
+            let opt_dir = |rel: &str| {
+                acc_aux
+                    .map(|r| r.join(rel))
+                    .filter(|p| p.is_dir())
+                    .or_else(|| {
+                        let p = sealed_package_dir.join(rel);
+                        p.is_dir().then_some(p)
+                    })
+            };
+            let accept_cfg = ProtocolAcceptanceConfig {
+                sealed_package_dir: sealed_package_dir.clone(),
+                venues_root,
+                continuation_dir: continuation_dir.clone(),
+                output_dir: cfg.run_dir.clone(),
+                expected_release_sha256: None,
+                package_b_state_fixture_dir: cfg.package_b_state_fixture.clone(),
+                recent_100b_logs_fixture_dir: cfg.recent_100b_logs_fixture.clone(),
+                exclusions_cache_path: opt_file("tables/prices/exclusions-cache.json")
+                    .or_else(|| opt_file("acceptance/exclusions-cache.json")),
+                fallback_exclusions_cache_path: None,
+                selector_tx_counts_path: opt_file("tables/edges/selector-tx-counts.json")
+                    .or_else(|| opt_file("acceptance/selector-tx-counts.json")),
+                witness_sources_dir: opt_dir("tables/witnesses/witness-source-store")
+                    .or_else(|| opt_dir("witness-source-store")),
+                backrun_replay_cache_path: opt_file("tables/witnesses/backrun-replay-cache.json")
+                    .or_else(|| opt_file("backrun-replay-cache.json")),
+                rule4_causal_cache_path: opt_file("tables/touch/rule4-causal-replay-cache.json")
+                    .or_else(|| opt_file("rule4-causal-replay-cache.json")),
+                local_reth_rpc_url: cfg.rpc_url.clone(),
+                extra_in_window_witnesses: Vec::new(),
+                anchor_block_override: (cfg.anchor_block > 0).then_some(cfg.anchor_block),
+            };
+            let report = run_protocol_acceptance(&accept_cfg, cfg.clock.as_ref())?;
+            let failed_active: Vec<String> = report
+                .receipt
+                .families
+                .iter()
+                .filter(|(sel, rec)| {
+                    rec.status != "PASS"
+                        && report.activation.active_selectors.iter().any(|a| a == *sel)
+                        && (cfg.accept_selectors.is_empty()
+                            || cfg.accept_selectors.iter().any(|f| f == *sel))
+                })
+                .map(|(sel, _)| sel.clone())
+                .collect();
+
+            if cfg.json_output {
+                let summary = serde_json::json!({
+                    "mode": "accept",
+                    "anchorBlock": report.summary.anchor_block,
+                    "quotedEdgeCount": report.summary.quoted_edge_count,
+                    "totalFamilies": report.summary.total_families,
+                    "passedFamilies": report.summary.passed_families,
+                    "rule1Passed": report.summary.rule1_passed,
+                    "rule2Passed": report.summary.rule2_passed,
+                    "rule3Passed": report.summary.rule3_passed,
+                    "rule4Passed": report.summary.rule4_passed,
+                    "claimsPassed": report.claims.passed,
+                    "receiptPath": report.receipt_path,
+                    "activationPath": report.activation_path,
+                    "gapReportPath": report.gap_report_path,
+                    "sqlitePath": report.sqlite_path,
+                    "sqliteRowsWritten": report.sqlite_rows_written,
+                    "failedActiveSelectors": failed_active,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary)
+                        .map_err(|e| format!("serialize accept summary failed: {e}"))?
+                );
+            } else {
+                println!(
+                    "mev-searcher accept complete: anchor={} quoted_edges={} passed={}/{} (R1={} R2={} R3={} R4={}) claims_ok={} sqlite_rows={}",
+                    report.summary.anchor_block,
+                    report.summary.quoted_edge_count,
+                    report.summary.passed_families,
+                    report.summary.total_families,
+                    report.summary.rule1_passed,
+                    report.summary.rule2_passed,
+                    report.summary.rule3_passed,
+                    report.summary.rule4_passed,
+                    report.claims.passed,
+                    report.sqlite_rows_written,
+                );
+            }
+
+            if cfg.enforce_active && !failed_active.is_empty() {
+                return Err(format!(
+                    "--enforce-active failed: {} active selector(s) failed acceptance: {}",
+                    failed_active.len(),
+                    failed_active.join(", ")
+                ));
+            }
+            return Ok(());
+        }
     }
 
     let ready_provider = SealedStage0ReadyProvider;

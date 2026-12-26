@@ -364,6 +364,12 @@ pub struct AcceptArgs {
     /// Seed isolated tables/prices from existing continuation directory
     #[arg(long)]
     pub seed_continuation_dir: Option<PathBuf>,
+    /// Offline Stage 0 `package-b-state-fixture` directory (0 Alchemy CU Rule 2/3 witness replay)
+    #[arg(long)]
+    pub package_b_state_fixture: Option<PathBuf>,
+    /// Offline Stage 0 `recent-100b-logs-fixture` directory (0 Alchemy CU Rule 4 100-block touch replay)
+    #[arg(long)]
+    pub recent_100b_logs_fixture: Option<PathBuf>,
     /// Parquet store root directory
     #[arg(long)]
     pub parquet_store: Option<PathBuf>,
