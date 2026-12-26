@@ -154,6 +154,41 @@ do
 done
 echo "PASS (1f): zero legacy N-API bridge (rust-enumerator/revm-sim) and zero forbidden online TS"
 
+# 1g. Astra #2 Closure permanent production lock-outs in mev-bin/src/bootstrap.rs
+python3 - <<'PY'
+with open("crates/mev-bin/src/bootstrap.rs", "r", encoding="utf-8") as f:
+    lines = f.readlines()
+prod_lines = []
+for i, line in enumerate(lines, 1):
+    s = line.strip()
+    if s.startswith("#[cfg(test)]"):
+        break
+    if s.startswith("//"):
+        continue
+    prod_lines.append((i, s))
+prod_text = "\n".join(s for _, s in prod_lines)
+forbidden = [
+    ("fn reanchor_engine_for_parent", "P0-03 fake re-anchor"),
+    ("LiveSafetyRuntimeState::for_dry_run", "P0-12 dry-run safety state in broadcast"),
+    ("ProbeCommitPolicy::PreserveExisting", "P0-05 hardcoded stale R2 probes"),
+    ("non-fatal eth_getLogs", "P0-04 non-fatal eth_getLogs swallow"),
+    ("enabled_channels.first()", "P0-14 channel truncation"),
+]
+for pat, desc in forbidden:
+    if pat in prod_text:
+        raise SystemExit(f"FAIL (1g): forbidden pattern '{pat}' ({desc}) found in bootstrap.rs")
+required = [
+    "run_cold_start_forward_propagation_pricing",
+    "ProbeCommitPolicy::ReplaceAll",
+    "MultiChannelWaveSinkRouter",
+    "sync_onchain_nonce(",
+]
+for pat in required:
+    if pat not in prod_text:
+        raise SystemExit(f"FAIL (1g): required Astra #2 closure pattern '{pat}' missing from bootstrap.rs")
+print("PASS (1g): Astra #2 closure permanent lock-outs verified in bootstrap.rs")
+PY
+
 echo "=== [2/5] Fast Authoritative Pure-Rust Tests (>= 200 tests, all 7 R0-B checks) ==="
 TEST_LOG="$TMP_ROOT/cargo-test.log"
 : > "$TEST_LOG"
@@ -185,7 +220,8 @@ for required_test in \
   "r29_hot_pool_tier_bounds_best_effort_mempool_and_never_starves_high_priority" \
   "r29_mdbx_ro_thread_slot_discipline_blocks_tokio_journal_sqlite_and_allows_hot_bulk_pools" \
   "rusqlite_flight_recorder_schema_roundtrip_and_ordered_shutdown" \
-  "alloy_dyn_abi_and_json_abi_smoke_encode_and_decode"
+  "alloy_dyn_abi_and_json_abi_smoke_encode_and_decode" \
+  "g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed_broadcast"
 do
   if ! grep -q "test .*${required_test} ... ok" "$TEST_LOG"; then
     echo "FAIL: required Stage 7A / R0-B test did not run or pass: $required_test" >&2
@@ -368,5 +404,11 @@ console.log(
 EOF
 
 (cd "$C08_STAGE/listener" && node --import tsx src/searcher/test/stage7a-verify.mts "$SMOKE_DIR")
+
+if [[ "${STAGE7A_CLOSURE_GATE:-0}" == "1" || "${1:-}" == "--closure-gate" ]]; then
+  echo "=== [6/6] Mandatory Closure Dominance Gate (G-04 Release Gate A + Wall1x Gate B) ==="
+  cargo test --offline --locked --release -p mev-bin --test stage5_6_wave_r4_dominance -- --ignored --test-threads=1 --nocapture
+  echo "PASS: G-04 release dominance gates (Gate A + Wall1x Gate B) passed!"
+fi
 
 echo "=== STAGE 7A 10-SECOND REAL-TOOL CI: ALL CHECKS PASSED ==="

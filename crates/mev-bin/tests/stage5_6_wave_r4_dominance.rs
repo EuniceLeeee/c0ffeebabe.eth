@@ -1614,11 +1614,13 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
     .with_r2_quote_provider(r2_provider)
     .with_pre_sizing_seeder(Arc::clone(&seeder) as Arc<dyn PreSizingStateSeeder>);
 
-    // Totals & counters
+    // Totals & counters (G-04: exact target-route recall vs alternative-higher-net reported separately)
     let mut total_enum_checked = 0usize;
-    let mut total_enum_recalled = 0usize;
+    let mut exact_target_enum_recalled = 0usize;
+    let mut exact_target_won = 0usize;
+    let mut alternative_higher_net_won = 0usize;
     let mut revm_frames_evaluated = 0usize;
-    let mut revm_recalled = 0usize;
+    let mut revm_exact_recalled = 0usize;
     let mut revm_profitable_waves = 0usize;
     let mut gross_ge_count = 0usize;
     let mut net_ge_count = 0usize;
@@ -1736,8 +1738,10 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
             total_enum_checked += 1;
             let now_ms = clock.now_unix_ms();
 
-            // Check enum recall on ALL 215 frames cleanly via UnifiedEnumTable + UnifiedEnumKernel.
-            if !run_full_revm {
+            let check_exact_target_enum = || -> Result<bool, String> {
+                if wf.ts_edge_ids.is_empty() {
+                    return Ok(false);
+                }
                 let ov = table.build_frame_overlay(&mev_graph_enum::FrameOverlayInput {
                     active_quotes: wf.r2_positive_quotes.clone(),
                     passive_quotes: Vec::new(),
@@ -1774,14 +1778,18 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
                         clock: Some(clock.as_ref()),
                     },
                 )?;
-                let target_set: HashSet<&str> = wf.ts_edge_ids.iter().map(String::as_str).collect();
-                let hit = enum_res.cycles.iter().any(|c| {
-                    canonical_cycle_route_key(&c.edge_ids) == wf.ts_canonical_route_key
-                        || (!c.edge_ids.is_empty()
-                            && c.edge_ids.iter().all(|e| target_set.contains(e.as_str())))
-                });
-                if hit {
-                    total_enum_recalled += 1;
+                // G-04: Require EXACT directed cycle edge sequence match (same length & exact
+                // canonical cyclic rotation — ZERO loose subset match or "any cycle" fallback!).
+                Ok(enum_res.cycles.iter().any(|c| {
+                    c.edge_ids.len() == wf.ts_edge_ids.len()
+                        && canonical_cycle_route_key(&c.edge_ids) == wf.ts_canonical_route_key
+                }))
+            };
+
+            // Check exact target-cycle enum recall on ALL 215 frames cleanly via UnifiedEnumKernel.
+            if !run_full_revm {
+                if check_exact_target_enum()? {
+                    exact_target_enum_recalled += 1;
                 }
                 continue;
             }
@@ -1811,9 +1819,29 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
             let (_outcome, detail) =
                 evaluator.evaluate_opportunity_task_detailed(&task, &eval_ctx)?;
             revm_frames_evaluated += 1;
-            if detail.enum_cycles_found > 0 {
-                total_enum_recalled += 1;
-                revm_recalled += 1;
+
+            // G-04: Measure EXACT target-route match vs alternative-higher-net separately!
+            // NEVER treat `detail.enum_cycles_found > 0` ("any cycle") as target recall!
+            let winning_matches_exact = !wf.ts_edge_ids.is_empty()
+                && detail.winning_edge_ids.len() == wf.ts_edge_ids.len()
+                && canonical_cycle_route_key(&detail.winning_edge_ids)
+                    == wf.ts_canonical_route_key;
+            let exact_enum_hit = if winning_matches_exact {
+                true
+            } else {
+                check_exact_target_enum()?
+            };
+            if exact_enum_hit {
+                exact_target_enum_recalled += 1;
+                revm_exact_recalled += 1;
+            }
+            if detail.profitable && winning_matches_exact {
+                exact_target_won += 1;
+            } else if detail.profitable
+                && !winning_matches_exact
+                && detail.net_profit_wei >= wf.ts_net_wei
+            {
+                alternative_higher_net_won += 1;
             }
 
             sum_ts_gross = sum_ts_gross.saturating_add(wf.ts_gross_wei);
@@ -1896,22 +1924,24 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
             "DEBUG_3BLOCK_REVM_PLUS_215_ENUM"
         }
     );
-    println!("  all_215_enum_checked     = {total_enum_checked}/215");
-    println!("  all_215_enum_recalled    = {total_enum_recalled}/215");
-    println!("  revm_frames_evaluated    = {revm_frames_evaluated}");
-    println!("  revm_recalled            = {revm_recalled}/{revm_frames_evaluated}");
-    println!("  profitable_waves         = {revm_profitable_waves}/{revm_frames_evaluated}");
-    println!("  gross_ge_count           = {gross_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_gross_0wei})");
-    println!("  net_ge_count             = {net_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_net_0wei})");
-    println!("  bid_ge_count             = {bid_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_bid_0wei})");
-    println!("  regressions              = {regressions}");
-    println!("  total_gross_wei_rust     = {sum_rust_gross}");
-    println!("  total_gross_wei_ts_7cv5  = {sum_ts_gross}");
-    println!("  total_net_wei_rust       = {sum_rust_net}");
-    println!("  total_net_wei_ts_7cv5    = {sum_ts_net}");
-    println!("  total_bid_wei_rust       = {sum_rust_bid}");
-    println!("  total_bid_wei_ts_7cv5    = {sum_ts_bid}");
-    println!("  divergence_count         = {}", divergences.len());
+    println!("  all_215_enum_checked             = {total_enum_checked}/215");
+    println!("  exact_target_enum_recalled       = {exact_target_enum_recalled}/{total_enum_checked}");
+    println!("  revm_frames_evaluated            = {revm_frames_evaluated}");
+    println!("  revm_exact_target_enum_recalled  = {revm_exact_recalled}/{revm_frames_evaluated}");
+    println!("  exact_target_route_won           = {exact_target_won}/{revm_frames_evaluated}");
+    println!("  alternative_higher_net_won       = {alternative_higher_net_won}/{revm_frames_evaluated}");
+    println!("  profitable_waves                 = {revm_profitable_waves}/{revm_frames_evaluated}");
+    println!("  gross_ge_count                   = {gross_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_gross_0wei})");
+    println!("  net_ge_count                     = {net_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_net_0wei})");
+    println!("  bid_ge_count                     = {bid_ge_count}/{revm_frames_evaluated} (exact_0wei={exact_bid_0wei})");
+    println!("  regressions                      = {regressions}");
+    println!("  total_gross_wei_rust             = {sum_rust_gross}");
+    println!("  total_gross_wei_ts_7cv5          = {sum_ts_gross}");
+    println!("  total_net_wei_rust               = {sum_rust_net}");
+    println!("  total_net_wei_ts_7cv5            = {sum_ts_net}");
+    println!("  total_bid_wei_rust               = {sum_rust_bid}");
+    println!("  total_bid_wei_ts_7cv5            = {sum_ts_bid}");
+    println!("  divergence_count                 = {}", divergences.len());
     for d in divergences.iter().take(30) {
         println!("    DIVERGE: {d}");
     }
@@ -1921,26 +1951,34 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
 
     if full_revm_all_162 {
         assert_eq!(total_enum_checked, 215);
-        assert_eq!(
-            total_enum_recalled, 215,
-            "all 215 Stage 0 winning frames must be recalled by UnifiedEnumKernel"
-        );
     } else {
         assert_eq!(total_enum_checked, revm_frames_evaluated);
-        assert_eq!(total_enum_recalled, total_enum_checked);
     }
+    assert_eq!(
+        exact_target_enum_recalled, total_enum_checked,
+        "G-04: ALL {total_enum_checked} Stage 0 winning frames MUST recall the EXACT target directed cycle sequence (no subset / any-cycle fallback!)"
+    );
     assert!(
         revm_profitable_waves > 0,
         "expected profitable waves from real REVM sizing & settlement"
     );
-    // Dominance invariants: >= 95% profitable recall AND aggregate gross/net/bid dominance >= TS 7C-v5!
+    // G-04 strict dominance invariants: >= 95% profitable recall, exact route OR higher-net
+    // alternative evidence, AND aggregate gross + NET + bid dominance >= TS 7C-v5!
     assert!(
         revm_profitable_waves * 100 >= revm_frames_evaluated * 95,
         "expected >= 95% profitable wave recall across in-SQLite Stage 0 frames, got {revm_profitable_waves}/{revm_frames_evaluated}"
     );
     assert!(
+        exact_target_won + alternative_higher_net_won > 0,
+        "expected non-zero exact-target or alternative-higher-net winning waves"
+    );
+    assert!(
         sum_rust_gross >= sum_ts_gross,
         "expected Rust total gross ({sum_rust_gross}) >= TS 7C-v5 ({sum_ts_gross})"
+    );
+    assert!(
+        sum_rust_net >= sum_ts_net,
+        "G-04: expected Rust total NET profit ({sum_rust_net}) >= TS 7C-v5 ({sum_ts_net})"
     );
     assert!(
         sum_rust_bid >= sum_ts_bid,
@@ -2091,17 +2129,19 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         .iter()
         .filter(|f| selected_blocks.contains(&f.parent_block))
         .collect();
-    // Pick up to 6 real winning frames spanning BOTH bombora (26708697) & titan-eu (26708720)
+    // Pick exact 4 real recorded winning frames spanning BOTH bombora (26708697, 2 frames)
+    // and titan-eu (26708720, 2 frames) and require ALL 4/4 profitable with strict net dominance!
     selected_frames.sort_by_key(|f| (f.parent_block, f.received_at_ms, f.seq));
     let mut chosen: Vec<&Stage0WinningFrame> = Vec::new();
     for blk in [26_708_697u64, 26_708_720u64] {
-        for f in selected_frames.iter().filter(|f| f.parent_block == blk).take(3) {
+        for f in selected_frames.iter().filter(|f| f.parent_block == blk).take(2) {
             chosen.push(*f);
         }
     }
-    assert!(
-        chosen.len() >= 4,
-        "expected >= 4 real Stage 0 winning frames across blocks 26708697 & 26708720"
+    assert_eq!(
+        chosen.len(),
+        4,
+        "G-04: expected exact 4 real Stage 0 winning frames across blocks 26708697 & 26708720"
     );
 
     let block_states = load_block_price_states(&selected_blocks)?;
@@ -2207,8 +2247,15 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     );
 
     // Build per-block UnifiedEnumTables and R2 map BEFORE starting the Wall1x clock!
+    struct GateBTsExpectation {
+        gross: U256,
+        net: U256,
+        bid: U256,
+        canonical_route_key: String,
+        edge_len: usize,
+    }
     let mut r2_map = HashMap::new();
-    let mut ts_totals_by_key: HashMap<(String, u64), (U256, U256, U256)> = HashMap::new();
+    let mut ts_totals_by_key: HashMap<(String, u64), GateBTsExpectation> = HashMap::new();
     for wf in &chosen {
         r2_map.insert(
             (wf.stream_name.clone(), wf.seq),
@@ -2216,7 +2263,13 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         );
         ts_totals_by_key.insert(
             (wf.stream_name.clone(), wf.seq),
-            (wf.ts_gross_wei, wf.ts_net_wei, wf.ts_bid_wei),
+            GateBTsExpectation {
+                gross: wf.ts_gross_wei,
+                net: wf.ts_net_wei,
+                bid: wf.ts_bid_wei,
+                canonical_route_key: wf.ts_canonical_route_key.clone(),
+                edge_len: wf.ts_edge_ids.len(),
+            },
         );
     }
     let r2_provider = Arc::new(RecordedFrameR2Provider { by_key: r2_map });
@@ -2364,9 +2417,10 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
 
     // NOW start `RebasedWall1xClock` cleanly at `t = 0` with warm RAM snapshots & templates!
     let base_orig_ts = chosen[0].received_at_ms;
-    let block_gap_ms: u64 = if cfg!(debug_assertions) { 3_000 } else { 200 };
     let frame_step_ms: u64 = if cfg!(debug_assertions) { 2_500 } else { 160 };
-    let of_max_gap_ms: u64 = if cfg!(debug_assertions) { 5_000 } else { 400 };
+    // Ensure Block 2 arrives cleanly AFTER both Block 1 frames complete so ALL 4/4 frames run!
+    let block_gap_ms: u64 = if cfg!(debug_assertions) { 6_000 } else { 440 };
+    let of_max_gap_ms: u64 = if cfg!(debug_assertions) { 7_000 } else { 600 };
     let rebased_clock = Arc::new(RebasedWall1xClock::new(base_orig_ts, of_max_gap_ms));
 
     let mut tcfg = UnifiedTelemetryConfig::full_for_entry_mode(
@@ -2512,13 +2566,16 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     assert!(!verified_manifest.had_gap);
     assert!(verified_manifest.flush_errors.is_empty());
 
-    // Compute 4-metric dominance across evaluated State-Stream frames!
+    // Compute 4-metric dominance AND exact target-route vs alternative-higher-net breakdown
+    // across ALL 4/4 evaluated State-Stream frames (`G-04`)!
     let records = evaluator.metrics().snapshot_records();
     let ss_records: Vec<_> = records
         .iter()
         .filter(|r| r.source == OpportunitySource::StateStream)
         .collect();
     let mut rust_waves = 0usize;
+    let mut gate_b_exact_target_won = 0usize;
+    let mut gate_b_alt_higher_net_won = 0usize;
     let mut rust_gross = U256::ZERO;
     let mut rust_net = U256::ZERO;
     let mut rust_bid = U256::ZERO;
@@ -2528,10 +2585,20 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     let mut eval_ms_samples: Vec<u64> = Vec::new();
     for r in &ss_records {
         eval_ms_samples.push(r.eval_ms);
-        if let Some(&(tg, tn, tb)) = ts_totals_by_key.get(&(r.stream_name.clone(), r.seq)) {
-            ts_gross = ts_gross.saturating_add(tg);
-            ts_net = ts_net.saturating_add(tn);
-            ts_bid = ts_bid.saturating_add(tb);
+        if let Some(exp) = ts_totals_by_key.get(&(r.stream_name.clone(), r.seq)) {
+            ts_gross = ts_gross.saturating_add(exp.gross);
+            ts_net = ts_net.saturating_add(exp.net);
+            ts_bid = ts_bid.saturating_add(exp.bid);
+            if r.profitable {
+                let exact = exp.edge_len > 0
+                    && r.winning_edge_ids.len() == exp.edge_len
+                    && canonical_cycle_route_key(&r.winning_edge_ids) == exp.canonical_route_key;
+                if exact {
+                    gate_b_exact_target_won += 1;
+                } else if r.net_profit_wei >= exp.net {
+                    gate_b_alt_higher_net_won += 1;
+                }
+            }
         }
         if r.profitable {
             rust_waves += 1;
@@ -2583,9 +2650,10 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             "latency.py {bad} != 0: {lat_json_str}"
         );
     }
-    assert!(
-        lat_stats["profitable"].as_u64().unwrap_or(0) >= 2,
-        "expected >= 2 profitable waves in latency.py output: {lat_json_str}"
+    assert_eq!(
+        lat_stats["profitable"].as_u64().unwrap_or(0),
+        4,
+        "G-04: latency.py must report ALL 4/4 recorded winning frames profitable: {lat_json_str}"
     );
     if !cfg!(debug_assertions) {
         assert!(
@@ -2704,7 +2772,7 @@ const segFiles = segments(baseJsonl);
 assert.ok(segFiles.length >= 1, "expected >= 1 journal segment");
 const j = await auditJournal(baseJsonl);
 verifyIdentity(j.identity);
-assert.ok(j.frames.size >= 2, `expected >= 2 recorded frames, got ${j.frames.size}`);
+assert.ok(j.frames.size >= 4, `expected >= 4 recorded frames, got ${j.frames.size}`);
 
 const rows = readFileSync(baseJsonl, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 for (const r of rows) sanitized(r);
@@ -2719,7 +2787,7 @@ const samples = rows
     cycles: r.recordingFacts?.enumCandidates?.length ?? 0,
     frozen: r.enumBreakdown?.usedFrozenClosure,
   }));
-assert.ok(samples.length >= 2, "expected >= 2 frame_lifecycle rows");
+assert.ok(samples.length >= 4, "expected >= 4 frame_lifecycle rows");
 
 const logLines = readFileSync(join(dir, "live.log"), "utf8").trim().split("\n");
 const obs = new Map<number, number>();
@@ -2745,7 +2813,7 @@ try {
   const countRow = db.prepare("SELECT COUNT(*) as c FROM trace_events").get() as { c: number };
   assert.ok(countRow.c >= 8, `expected >= 8 trace_events rows, got ${countRow.c}`);
   const s9Row = db.prepare("SELECT COUNT(*) as c FROM trace_events WHERE stage_id = 9").get() as { c: number };
-  assert.ok(s9Row.c >= 2, `expected >= 2 S9_SIGN_WIRE rows, got ${s9Row.c}`);
+  assert.ok(s9Row.c >= 4, `expected >= 4 S9_SIGN_WIRE rows (ALL 4/4 winning frames), got ${s9Row.c}`);
   console.log("C08_PASS", JSON.stringify({
     frames: samples.length,
     sqliteRows: countRow.c,
@@ -2785,7 +2853,9 @@ try {
     println!("  eval_latency_ms          = p50={}ms p90={}ms max={}ms", p50_ms, p90_ms, max_ms);
     println!("  latency_py               = {}", lat_json_str.trim());
     println!("  c08_node_sqlite          = {c08_stdout}");
-    println!("  4-metric dominance (Rust vs TS 7C-v5 on evaluated Wall1x frames):");
+    println!("  exact_target_route_won   = {gate_b_exact_target_won}/4");
+    println!("  alternative_higher_net   = {gate_b_alt_higher_net_won}/4");
+    println!("  4-metric dominance (Rust vs TS 7C-v5 on ALL 4/4 evaluated Wall1x frames):");
     println!("    waves : rust={rust_waves} vs evaluated={}", ss_records.len());
     println!("    gross : rust={rust_gross} vs ts={ts_gross}");
     println!("    net   : rust={rust_net} vs ts={ts_net}");
@@ -2794,6 +2864,26 @@ try {
 
     let _ = fs::remove_dir_all(&run_dir);
     let _ = fs::remove_dir_all(&warmup_dir);
-    assert!(rust_waves >= 2, "expected >= 2 profitable waves in Wall1x E2E");
+    assert_eq!(
+        ss_records.len(),
+        4,
+        "G-04: ALL 4/4 recorded winning frames must be evaluated in Wall1x Gate B"
+    );
+    assert_eq!(
+        rust_waves, 4,
+        "G-04: ALL 4/4 recorded winning frames MUST be profitable in Wall1x Gate B (zero weakened >= 2 threshold)"
+    );
+    assert!(
+        rust_gross >= ts_gross,
+        "G-04: Wall1x Gate B total gross dominance failed: rust={rust_gross} < ts={ts_gross}"
+    );
+    assert!(
+        rust_net >= ts_net,
+        "G-04: Wall1x Gate B strict total NET profit dominance failed: rust={rust_net} < ts={ts_net}"
+    );
+    assert!(
+        rust_bid >= ts_bid,
+        "G-04: Wall1x Gate B total bid dominance failed: rust={rust_bid} < ts={ts_bid}"
+    );
     Ok(())
 }
