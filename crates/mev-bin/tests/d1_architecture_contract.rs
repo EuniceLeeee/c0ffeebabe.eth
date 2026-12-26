@@ -455,6 +455,55 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         boot_joined.contains("sync_onchain_nonce("),
         "P0-13 lock-out: bootstrap.rs must sync on-chain pending nonce into live WaveSink"
     );
+    // Astra #2 Round 2 (`r5p-bin-ci`) permanent lock-out guards:
+    assert!(
+        !boot_joined.contains("if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices && shared_revm.has_mdbx"),
+        "P0-01 lock-out: live --fresh-prices MUST NEVER silently skip cold-start when shared_revm.has_mdbx is false"
+    );
+    assert!(
+        boot_joined.contains("open_mdbx_startup_on_bulk_pool(")
+            && boot_joined.contains("assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly)"),
+        "P0-02 lock-out: MDBX startup open/tip/bytecode MUST execute inside shared_bulk_pool().install(...) with StrictPoolOnly"
+    );
+    assert!(
+        !boot_joined.contains("let _ = r2.overlay_store().apply_snapshot(")
+            && !boot_joined.contains("let _ = store.apply_snapshot("),
+        "P0-09 lock-out: R2SyncedOrderflowFeed MUST NEVER ignore apply_snapshot(frame) rejection"
+    );
+    assert!(
+        !boot_joined.contains("wallet_balance_wei: Some(boot.safety_config.min_owner_eth_balance_wei)"),
+        "P0-11 lock-out: UnifiedEvaluatorConfig.wallet_balance_wei MUST NEVER be hardcoded to min_owner_eth_balance_wei"
+    );
+    assert!(
+        !boot_joined.contains("check_tokens.len() < 8") && !boot_joined.contains(".take(8)"),
+        "P0-12 lock-out: standing position verification MUST inspect ALL configured funding & settlement tokens (zero 8-token cap)"
+    );
+    assert!(
+        boot_joined.contains("bounded-session-state.json")
+            && boot_joined.contains("load_or_init_bounded_session_state("),
+        "P0-12 lock-out: bounded live session state MUST persist and reload across restarts"
+    );
+    assert!(
+        !boot_joined.contains("unverified-local-frame:"),
+        "G-02 lock-out: synthetic unverified-local-frame placeholders MUST NOT be emitted into wide-cap-2000-recall"
+    );
+    let main_joined: String = production_code_lines(&root.join("crates/mev-bin/src/main.rs"))
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        main_joined.contains("static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;"),
+        "main.rs must preserve unconditional MiMalloc global allocator"
+    );
+    assert!(
+        !main_joined.contains("write_gap_report_v2(\nagg.first_block,\nagg.last_block,\nagg.scan_wall_ms,\nagg.local_evaluated_tasks,"),
+        "G-01 lock-out: main.rs MUST NEVER pass agg.local_evaluated_tasks as atomic_denominator to write_gap_report_v2"
+    );
+    assert!(
+        main_joined.contains("agg.onchain_atomic_denominator"),
+        "G-01 lock-out: main.rs must pass agg.onchain_atomic_denominator (0 when unmeasured) to write_gap_report_v2"
+    );
 
     // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.
     let mut bin_all_rs = Vec::new();
@@ -1547,12 +1596,47 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
     let _ = fs::remove_dir_all(&run_dir);
     fs::create_dir_all(&run_dir).expect("mkdir run_dir");
     let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+    let fresh_fail_dir = run_dir.join("fresh-fail-closed");
+    fs::create_dir_all(&fresh_fail_dir).expect("mkdir fresh_fail_dir");
+    let cli_dry_fresh_no_mdbx = cli::Cli::try_parse_from([
+        "mev-searcher",
+        "live",
+        "--run-dir",
+        fresh_fail_dir.to_str().expect("utf8"),
+        "--dry-run",
+        "--expected-release-sha256",
+        pinned_sha,
+        "--rpc-url",
+        rpc_url.as_str(),
+    ])
+    .expect("parse live dry-run fresh");
+    let cfg_dry_fresh = match cli_dry_fresh_no_mdbx.command {
+        cli::Command::Live(args) => {
+            env_config::resolve_live_config(&args, &env_config::MapEnv::default()).expect("cfg")
+        }
+        _ => unreachable!(),
+    };
+    let ready_provider = ContractReadyProvider {
+        rt: Arc::clone(&ready_rt),
+    };
+    let selector_provider = ContractSelectorProvider {
+        venues_dir: venues_dir.clone(),
+    };
+    let boot_fresh =
+        bootstrap::bootstrap_ready_and_telemetry(&cfg_dry_fresh, &ready_provider, &selector_provider)
+            .expect("bootstrap_ready_and_telemetry fresh");
+    assert!(
+        bootstrap::build_production_runtime_components(&cfg_dry_fresh, &boot_fresh).is_err(),
+        "P0-01/G-05: Live --fresh-prices (default) without readable MDBX MUST fail closed!"
+    );
+
     let cli_dry = cli::Cli::try_parse_from([
         "mev-searcher",
         "live",
         "--run-dir",
         run_dir.to_str().expect("utf8"),
         "--dry-run",
+        "--no-fresh-prices",
         "--expected-release-sha256",
         pinned_sha,
         "--rpc-url",
@@ -1565,16 +1649,16 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
         }
         _ => unreachable!(),
     };
-    let ready_provider = ContractReadyProvider {
-        rt: Arc::clone(&ready_rt),
-    };
-    let selector_provider = ContractSelectorProvider {
-        venues_dir: venues_dir.clone(),
-    };
     let boot = bootstrap::bootstrap_ready_and_telemetry(&cfg_dry, &ready_provider, &selector_provider)
         .expect("bootstrap_ready_and_telemetry");
     let mut components =
         bootstrap::build_production_runtime_components(&cfg_dry, &boot).expect("prod components");
+
+    assert_eq!(
+        components.evaluator.config().wallet_balance_wei,
+        None,
+        "P0-11/G-05: UnifiedEvaluatorConfig.wallet_balance_wei MUST be None (never min_owner_eth_balance_wei)"
+    );
 
     assert_eq!(
         components.reference_weth_input_wei,

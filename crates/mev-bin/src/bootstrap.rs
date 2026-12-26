@@ -8,10 +8,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use alloy_primitives::{hex, Address, Bytes, B256, U256};
@@ -27,9 +30,10 @@ use mev_contracts::{
     JournalRunIdentity, LiveSafetyConfig, OrderflowEvent, OrderflowFeed, OrderflowPayload,
     OrderflowStreamKind, PropAmmR2ProbeSpec, QuoteDependencyCheckRequest,
     QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink, R2ProbeRegistrationAudit,
-    RefreshedBaseQuoteEntry, RunDirContract, RuntimeClock, ShardedQuoteMap, SqlTraceEventRow,
-    StateStreamEndpointConfig, StaticTopology, TelemetryAndJournal, TokenMarkRate, WaveChannelKind,
-    WaveDispositionKind, WaveSink,
+    RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RunDirContract,
+    RuntimeClock, ShardedQuoteMap, SignedWavePayload, SqlTraceEventRow, StateStreamEndpointConfig,
+    StaticTopology, TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind,
+    WaveDisposition, WaveSink,
 };
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
@@ -48,8 +52,8 @@ use mev_core::pricing::{
 };
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, compile_startup_prefix_batch_probe,
-    CommitSnapshotMeta, OfflineSqliteStateFixture, ProbeCommitPolicy, R2OverlayCoordinator,
-    StartupPrefixLegSpec, StateStreamAddressIndex,
+    CommitSnapshotMeta, OfflineSqliteStateFixture, ProbeCommitPolicy, QuoteSnapshotRejectReason,
+    R2OverlayCoordinator, StartupPrefixLegSpec, StateStreamAddressIndex,
 };
 use mev_core::ready::{
     build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyEdgeMeta, ReadyLoadConfig,
@@ -64,14 +68,16 @@ use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
     sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
     EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
-    WideCapMatchedFrame, WideCapNonAdaptedEntry, WideCapRecallOpportunity,
+    WideCapNonAdaptedEntry, WideCapRecallOpportunity,
 };
 use mev_core::touch::{BlockTouchSet, RawEthLog};
 use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
 use mev_revm::revm_types::{WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv};
 use mev_revm::shared_bulk_pool;
-use mev_revm::state_db::{MdbxOpenMode, StateDb, StateDbConfig};
+use mev_revm::state_db::{
+    assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
+};
 use mev_selector_vm::declarative_execution::{exec_subscript_calldata, runtime_program_script};
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
@@ -88,7 +94,8 @@ use mev_streams::ws_stream::GuardedOverlayQuoteVersionSyncSink;
 use mev_submitter::safety::{
     assert_canonical_coinbase_tipper_deployed, assert_pending_bounded_live_session,
     canonical_coinbase_tipper_codehash, validate_live_envelope, BoundedLiveSessionBounds,
-    LiveBroadcastSafetyInput, LiveSafetyRuntimeState, AUTHORIZED_MAX_WALLET_WEI,
+    BoundedLiveSessionMarker, LiveBroadcastSafetyInput, LiveSafetyRuntimeState,
+    AUTHORIZED_MAX_WALLET_WEI,
 };
 use mev_submitter::{
     assert_channel_endpoint_allowed, derive_signer_address, BuilderEndpointConfig,
@@ -1242,11 +1249,322 @@ fn build_r2_quote_dependency_validator(
     ))
 }
 
-/// Verified live broadcast wave sink construction result exposing wired channels & synced nonce.
+/// Verified live broadcast wave sink construction result exposing wired channels, synced nonce,
+/// and reloaded/initialized bounded live session bounds & remaining spend budget (`P0-12`).
 pub struct BuiltWaveSink {
     pub sink: Arc<dyn WaveSink>,
     pub wired_channels: Vec<WaveChannelKind>,
     pub synced_onchain_nonce: Option<u64>,
+    pub bounded_session_bounds: Option<BoundedLiveSessionBounds>,
+    pub session_remaining_spend_wei: Option<U256>,
+}
+
+/// Filename of the persisted Stage 6.5 bounded live session state under the session/run directory
+/// (strictly mode `0600` on POSIX, `P0-12`).
+pub const BOUNDED_SESSION_STATE_FILENAME: &str = "bounded-session-state.json";
+
+/// Persisted Stage 6.5 bounded live session state (`bounded-session-state.json`, mode `0600`)
+/// ensuring restarts NEVER reset `cumulative_spent_wei` to `0` or shift `end_block` forward (`P0-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedBoundedSessionState {
+    #[serde(alias = "sessionId")]
+    pub session_id: String,
+    #[serde(alias = "startBlock")]
+    pub start_block: u64,
+    #[serde(alias = "endBlock")]
+    pub end_block: u64,
+    #[serde(alias = "cumulativeSpentWei")]
+    pub cumulative_spent_wei: String,
+}
+
+/// Resolves `<run_dir>/bounded-session-state.json`.
+pub fn bounded_session_state_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(BOUNDED_SESSION_STATE_FILENAME)
+}
+
+fn parse_persisted_u256_strict(label: &str, raw: &str) -> Result<U256, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        U256::from_str_radix(hex_body, 16)
+            .map_err(|e| format!("invalid hex U256 for {label} '{trimmed}': {e}"))
+    } else {
+        U256::from_str_radix(trimmed, 10)
+            .map_err(|e| format!("invalid decimal U256 for {label} '{trimmed}': {e}"))
+    }
+}
+
+/// Atomically writes `bounded-session-state.json` with strict mode `0600` on Unix (`P0-12`).
+pub fn persist_bounded_session_state(
+    state_path: &Path,
+    state: &PersistedBoundedSessionState,
+) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    if let Some(parent) = state_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "create bounded session state dir '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("serialize bounded session state: {e}"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        state_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(BOUNDED_SESSION_STATE_FILENAME),
+        std::process::id()
+    );
+    let tmp_path = state_path.with_file_name(tmp_name);
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+
+    let write_res: Result<(), String> = (|| {
+        let mut file = open_opts.open(&tmp_path).map_err(|e| {
+            format!(
+                "create temp bounded session state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(&json).map_err(|e| {
+            format!(
+                "write temp bounded session state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "fsync temp bounded session state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        drop(file);
+        #[cfg(unix)]
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            format!(
+                "chmod 0600 temp bounded session state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        fs::rename(&tmp_path, state_path).map_err(|e| {
+            format!(
+                "atomically install bounded session state '{}': {e}",
+                state_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Reloads existing persisted bounded live session state (NEVER resetting `cumulative_spent_wei`
+/// to `0` or shifting `end_block` forward on restart!) or initializes & persists a fresh state
+/// file (mode `0600`) on first start (`P0-12`).
+pub fn load_or_init_bounded_session_state(
+    state_path: &Path,
+    marker: &BoundedLiveSessionMarker,
+    current_head_block: u64,
+) -> Result<BoundedLiveSessionBounds, String> {
+    if current_head_block == 0 {
+        return Err(
+            "Stage 6.5 live broadcast fail-closed: eth_blockNumber returned 0".to_string(),
+        );
+    }
+    if marker.session_id.trim().is_empty() || marker.max_blocks == 0 || marker.max_spend_wei.is_zero() {
+        return Err(
+            "Stage 6.5 live broadcast fail-closed (P0-12): bounded session marker has empty id or zero bounds"
+                .to_string(),
+        );
+    }
+
+    if state_path.exists() {
+        let raw = fs::read(state_path).map_err(|e| {
+            format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): cannot read persisted bounded session state '{}': {e}",
+                state_path.display()
+            )
+        })?;
+        let persisted: PersistedBoundedSessionState = serde_json::from_slice(&raw).map_err(|e| {
+            format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): corrupted bounded session state '{}' (refusing reset to 0): {e}",
+                state_path.display()
+            )
+        })?;
+        if persisted.session_id != marker.session_id {
+            return Err(format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): persisted session_id '{}' in '{}' does not match configured session_id '{}'",
+                persisted.session_id,
+                state_path.display(),
+                marker.session_id
+            ));
+        }
+        let cumulative_spent_wei = parse_persisted_u256_strict(
+            "boundedSessionState.cumulative_spent_wei",
+            &persisted.cumulative_spent_wei,
+        )?;
+        if persisted.start_block == 0
+            || persisted.end_block < persisted.start_block
+            || (persisted.end_block - persisted.start_block).saturating_add(1) > marker.max_blocks
+        {
+            return Err(format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): invalid persisted block window [{}..={}] for max_blocks={}",
+                persisted.start_block, persisted.end_block, marker.max_blocks
+            ));
+        }
+        if current_head_block >= persisted.end_block {
+            return Err(format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): bounded session '{}' block window [{}..={}] already exhausted at head_block={} (refusing to shift end_block forward)",
+                marker.session_id, persisted.start_block, persisted.end_block, current_head_block
+            ));
+        }
+        if cumulative_spent_wei >= marker.max_spend_wei {
+            return Err(format!(
+                "Stage 6.5 live broadcast fail-closed (P0-12): bounded session '{}' spend budget already exhausted (cumulative_spent_wei={} >= max_spend_wei={})",
+                marker.session_id, cumulative_spent_wei, marker.max_spend_wei
+            ));
+        }
+        return Ok(BoundedLiveSessionBounds {
+            first_target_block: persisted.start_block,
+            last_target_block: persisted.end_block,
+            cumulative_spent_wei,
+        });
+    }
+
+    let start_block = current_head_block.saturating_add(1);
+    let end_block = start_block.saturating_add(marker.max_blocks.saturating_sub(1));
+    let initial = PersistedBoundedSessionState {
+        session_id: marker.session_id.clone(),
+        start_block,
+        end_block,
+        cumulative_spent_wei: "0".to_string(),
+    };
+    persist_bounded_session_state(state_path, &initial)?;
+    Ok(BoundedLiveSessionBounds {
+        first_target_block: start_block,
+        last_target_block: end_block,
+        cumulative_spent_wei: U256::ZERO,
+    })
+}
+
+/// Wraps [`LiveMultiChannelWaveSink`] to mirror live `SessionSpendBudget` commits/reservations
+/// back into `bounded-session-state.json` (mode `0600`) after every submission and on drop (`P0-12`).
+struct PersistingBoundedSessionWaveSink {
+    inner: LiveMultiChannelWaveSink,
+    state_path: PathBuf,
+    session_id: String,
+    initial_bounds: BoundedLiveSessionBounds,
+    last_persisted_spent_wei: Mutex<U256>,
+}
+
+impl PersistingBoundedSessionWaveSink {
+    fn new(
+        inner: LiveMultiChannelWaveSink,
+        state_path: PathBuf,
+        session_id: String,
+        initial_bounds: BoundedLiveSessionBounds,
+    ) -> Self {
+        let initial_spent = initial_bounds.cumulative_spent_wei;
+        Self {
+            inner,
+            state_path,
+            session_id,
+            initial_bounds,
+            last_persisted_spent_wei: Mutex::new(initial_spent),
+        }
+    }
+
+    fn sync_spend_state(&self) {
+        let Some(budget) = self.inner.spend_budget() else {
+            return;
+        };
+        // Fail-closed accounting: include both committed and in-flight reserved spend so an
+        // abrupt restart NEVER under-counts cumulative spend.
+        let total_spent = self
+            .initial_bounds
+            .cumulative_spent_wei
+            .saturating_add(budget.committed_wei())
+            .saturating_add(budget.reserved_wei());
+        let mut last = self
+            .last_persisted_spent_wei
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if total_spent > *last {
+            let state = PersistedBoundedSessionState {
+                session_id: self.session_id.clone(),
+                start_block: self.initial_bounds.first_target_block,
+                end_block: self.initial_bounds.last_target_block,
+                cumulative_spent_wei: total_spent.to_string(),
+            };
+            if persist_bounded_session_state(&self.state_path, &state).is_ok() {
+                *last = total_spent;
+            }
+        }
+    }
+}
+
+impl Drop for PersistingBoundedSessionWaveSink {
+    fn drop(&mut self) {
+        self.sync_spend_state();
+    }
+}
+
+impl WaveSink for PersistingBoundedSessionWaveSink {
+    fn channel_kind(&self) -> WaveChannelKind {
+        self.inner.channel_kind()
+    }
+
+    fn validate_quote_dependencies(
+        &self,
+        req: &QuoteDependencyCheckRequest,
+    ) -> QuoteDependencyCheckResult {
+        self.inner.validate_quote_dependencies(req)
+    }
+
+    fn sign_wave(
+        &self,
+        candidate: &WaveCandidate,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SignedWavePayload, String> {
+        self.inner.sign_wave(candidate, clock)
+    }
+
+    fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
+        let disp = self.inner.submit_wave(candidate, clock);
+        self.sync_spend_state();
+        disp
+    }
+
+    fn revoke_or_replace(
+        &self,
+        req: &RevokeOrReplaceRequest,
+        clock: &dyn RuntimeClock,
+    ) -> Result<RevokeOrReplaceOutcome, String> {
+        let res = self.inner.revoke_or_replace(req, clock);
+        self.sync_spend_state();
+        res
+    }
+
+    fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
+        self.inner.sync_onchain_nonce(onchain_pending_nonce)
+    }
 }
 
 fn parse_rpc_hex_u64(raw: &str, label: &str) -> Result<u64, String> {
@@ -1536,6 +1854,8 @@ pub fn build_production_wave_sink_with_env(
             ),
             wired_channels: vec![WaveChannelKind::DryRun],
             synced_onchain_nonce: None,
+            bounded_session_bounds: None,
+            session_remaining_spend_wei: None,
         });
     }
 
@@ -1644,13 +1964,27 @@ pub fn build_production_wave_sink_with_env(
             format!("Stage 6.5 live broadcast fail-closed: coinbase tipper verification failed: {e}")
         })?;
 
-    // 4. Real on-chain standing position check on executor (WETH + funding tokens).
+    // 4. P0-12: Real on-chain standing position check on executor across ALL configured funding
+    //    & settlement tokens (ZERO `.take(8)` / `< 8` cap — fail closed if ANY token holds a
+    //    non-zero residual balance on the executor!).
+    let mut standing_position_clean = false;
     if boot.safety_config.enforce_standing_position_safety {
         let mut check_tokens: Vec<Address> = vec![WETH_ADDRESS];
+        let mut seen_tokens: BTreeSet<Address> = BTreeSet::from([WETH_ADDRESS]);
         if let Some(ref rt) = boot.ready_report.loaded_runtime {
             for &tok in &rt.topology.funding_tokens {
-                if tok != Address::ZERO && !check_tokens.contains(&tok) && check_tokens.len() < 8 {
+                if tok != Address::ZERO && seen_tokens.insert(tok) {
                     check_tokens.push(tok);
+                }
+            }
+            for asset in &rt.topology.funding_assets {
+                if asset.asset != Address::ZERO && seen_tokens.insert(asset.asset) {
+                    check_tokens.push(asset.asset);
+                }
+            }
+            for claim in &rt.topology.claim_instances {
+                if claim.token_out != Address::ZERO && seen_tokens.insert(claim.token_out) {
+                    check_tokens.push(claim.token_out);
                 }
             }
         }
@@ -1672,27 +2006,25 @@ pub fn build_production_wave_sink_with_env(
                 ));
             }
         }
+        standing_position_clean = true;
     }
 
-    // 5. Real bounded live session block window bounds anchored to canonical head block.
+    // 5. P0-12: Reload or initialize persisted bounded live session state
+    //    (`<run_dir>/bounded-session-state.json`, mode `0600`) anchored to canonical head block so
+    //    restarting a bounded live session NEVER resets `cumulative_spent_wei` to `0` or shifts
+    //    `end_block` forward!
+    let session_state_path = bounded_session_state_path(&cfg.run_dir);
     let bounded_session_bounds = if let Some(ref marker) = cfg.bounded_live_session {
         let head_block = fetch_head_block_number_verified(&rpc_client).map_err(|e| {
             format!(
                 "Stage 6.5 live broadcast fail-closed: cannot read canonical eth_blockNumber for bounded session window: {e}"
             )
         })?;
-        if head_block == 0 {
-            return Err(
-                "Stage 6.5 live broadcast fail-closed: eth_blockNumber returned 0".to_string(),
-            );
-        }
-        let first_target = head_block.saturating_add(1);
-        let last_target = first_target.saturating_add(marker.max_blocks.saturating_sub(1));
-        Some(BoundedLiveSessionBounds {
-            first_target_block: first_target,
-            last_target_block: last_target,
-            cumulative_spent_wei: U256::ZERO,
-        })
+        Some(load_or_init_bounded_session_state(
+            &session_state_path,
+            marker,
+            head_block,
+        )?)
     } else {
         None
     };
@@ -1703,7 +2035,11 @@ pub fn build_production_wave_sink_with_env(
         ..CircuitBreakerConfig::default()
     };
     if let Some(ref marker) = cfg.bounded_live_session {
-        cb_cfg.max_cumulative_loss_wei = cb_cfg.max_cumulative_loss_wei.min(marker.max_spend_wei);
+        let remaining_cap = bounded_session_bounds
+            .as_ref()
+            .map(|b| marker.max_spend_wei.saturating_sub(b.cumulative_spent_wei))
+            .unwrap_or(marker.max_spend_wei);
+        cb_cfg.max_cumulative_loss_wei = cb_cfg.max_cumulative_loss_wei.min(remaining_cap);
     }
     let followup = Arc::new(SubmissionFollowup::new(cb_cfg, Some(owner_eth_balance_wei)));
     followup.check_circuit_breaker().map_err(|e| {
@@ -1731,6 +2067,7 @@ pub fn build_production_wave_sink_with_env(
     let session_remaining_spend_wei = bounded_session
         .max_spend_wei
         .saturating_sub(bounded_session_bounds.cumulative_spent_wei);
+    let session_id_for_state = bounded_session.session_id.clone();
     let safety_state = LiveSafetyRuntimeState::for_live_broadcast(
         &boot.safety_config,
         LiveBroadcastSafetyInput {
@@ -1740,10 +2077,10 @@ pub fn build_production_wave_sink_with_env(
             wallet_cap_wei: max_wallet_wei,
             session_remaining_spend_wei,
             bounded_session,
-            bounded_session_bounds,
+            bounded_session_bounds: bounded_session_bounds.clone(),
             tipper_deployed_bytecode: deployed_tipper_bytecode,
             expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
-            standing_position_clean: true,
+            standing_position_clean,
             standing_position_residual_wei: U256::ZERO,
             standing_position_authorized: false,
         },
@@ -1861,18 +2198,30 @@ pub fn build_production_wave_sink_with_env(
 
     let wired_channels = sink.enabled_channels();
     let _ = boot.telemetry.emit_live_log_line(&format!(
-        "[searcher/live-broadcast-safety] owner={:#x} executor={:#x} balanceWei={} pendingNonce={} tipperCodeHash={:#x} channels={:?}",
+        "[searcher/live-broadcast-safety] owner={:#x} executor={:#x} balanceWei={} pendingNonce={} tipperCodeHash={:#x} sessionBlocks={}..={} spentWei={} remainingWei={} channels={:?}",
         boot.safety_config.owner_address,
         boot.safety_config.executor_address,
         owner_eth_balance_wei,
         pending_nonce,
         canonical_coinbase_tipper_codehash(),
+        bounded_session_bounds.first_target_block,
+        bounded_session_bounds.last_target_block,
+        bounded_session_bounds.cumulative_spent_wei,
+        session_remaining_spend_wei,
         wired_channels,
     ));
+    let persisting_sink = PersistingBoundedSessionWaveSink::new(
+        sink,
+        session_state_path,
+        session_id_for_state,
+        bounded_session_bounds.clone(),
+    );
     Ok(BuiltWaveSink {
-        sink: Arc::new(sink),
+        sink: Arc::new(persisting_sink),
         wired_channels,
         synced_onchain_nonce: Some(pending_nonce),
+        bounded_session_bounds: Some(bounded_session_bounds),
+        session_remaining_spend_wei: Some(session_remaining_spend_wei),
     })
 }
 
@@ -1880,17 +2229,44 @@ pub fn build_production_wave_sink_with_env(
 /// [`R2OverlayCoordinator::overlay_store`] `QuoteVersionTracker` BEFORE returning the event to
 /// `SearcherCore` (`P0-09`).
 ///
-/// `@integrator-2` (P0-09): once `wt/a2-submitter-streams` merges, also attach its
-/// `QuoteVersionSyncSink` directly onto `StateStreamFeedConfig` so WebSocket disconnects and
-/// inter-frame withdrawals sync immediately into the exact same `r2_overlay.overlay_store()`.
+/// Hard `P0-09` fail-closed invariants:
+/// - NEVER ignores the `Result` of `apply_snapshot(frame)`: any rejected frame (out-of-order
+///   `seq=8` after `seq=9`, duplicate `seq`, disconnected stream, or stale epoch) is DROPPED
+///   immediately and counted without ever dispatching downstream.
+/// - NEVER permits epoch regression (`frame.connection_epoch < current_epoch`) to reconnect or
+///   overwrite the authoritative tracker.
 pub struct R2SyncedOrderflowFeed {
     inner: Box<dyn OrderflowFeed>,
     r2_overlay: Arc<R2OverlayCoordinator>,
+    rejected_frames: AtomicU64,
+    rejected_epoch_regressions: AtomicU64,
+    rejected_stale_seq: AtomicU64,
 }
 
 impl R2SyncedOrderflowFeed {
     pub fn new(inner: Box<dyn OrderflowFeed>, r2_overlay: Arc<R2OverlayCoordinator>) -> Self {
-        Self { inner, r2_overlay }
+        Self {
+            inner,
+            r2_overlay,
+            rejected_frames: AtomicU64::new(0),
+            rejected_epoch_regressions: AtomicU64::new(0),
+            rejected_stale_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn rejected_frame_count(&self) -> u64 {
+        self.rejected_frames.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn rejected_epoch_regression_count(&self) -> u64 {
+        self.rejected_epoch_regressions.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn rejected_stale_seq_count(&self) -> u64 {
+        self.rejected_stale_seq.load(Ordering::Relaxed)
     }
 }
 
@@ -1903,22 +2279,59 @@ impl OrderflowFeed for R2SyncedOrderflowFeed {
         &'a mut self,
         clock: &'a dyn RuntimeClock,
     ) -> BoxFuture<'a, Option<OrderflowEvent>> {
-        let r2 = Arc::clone(&self.r2_overlay);
         Box::pin(async move {
-            let ev = self.inner.next_event(clock).await?;
-            if let OrderflowPayload::StateStream(ref frame) = ev.payload {
-                let needs_connect = !matches!(
-                    r2.overlay_store()
-                        .with_tracker(&frame.stream_name, |t| (t.is_connected(), t.connection_epoch())),
-                    Some((true, epoch)) if epoch == frame.connection_epoch
-                );
-                if needs_connect {
-                    r2.overlay_store()
-                        .on_stream_connect(&frame.stream_name, frame.connection_epoch);
+            loop {
+                let ev = self.inner.next_event(clock).await?;
+                if let OrderflowPayload::StateStream(ref frame) = ev.payload {
+                    let store = self.r2_overlay.overlay_store();
+                    let tracker_state = store
+                        .with_tracker(&frame.stream_name, |t| (t.is_connected(), t.connection_epoch()));
+                    match tracker_state {
+                        None => {
+                            // First frame observed for this replayed stream.
+                            store.on_stream_connect(&frame.stream_name, frame.connection_epoch);
+                        }
+                        Some((_, current_epoch)) if frame.connection_epoch < current_epoch => {
+                            // P0-09: NEVER allow epoch regression (`new_epoch < current_epoch`)
+                            // to reconnect or overwrite the tracker! Drop immediately.
+                            self.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                            self.rejected_epoch_regressions
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Some((_, current_epoch)) if frame.connection_epoch > current_epoch => {
+                            // Strictly advancing epoch (`new_epoch > current_epoch`) in offline
+                            // replay stream advances tracker cleanly.
+                            store.on_stream_connect(&frame.stream_name, frame.connection_epoch);
+                        }
+                        Some((false, _)) => {
+                            // Stream was explicitly disconnected at this epoch — refuse silent
+                            // resurrection; `apply_snapshot` rejects with `StreamDisconnected`.
+                        }
+                        Some((true, _)) => {
+                            // Already connected at exact matching epoch — apply without resetting seq.
+                        }
+                    }
+                    match store.apply_snapshot(frame) {
+                        Ok(()) => return Some(ev),
+                        Err(reason) => {
+                            self.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                            match reason {
+                                QuoteSnapshotRejectReason::StaleSnapshotSeq { .. } => {
+                                    self.rejected_stale_seq.fetch_add(1, Ordering::Relaxed);
+                                }
+                                QuoteSnapshotRejectReason::StaleConnectionEpoch { .. } => {
+                                    self.rejected_epoch_regressions
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                QuoteSnapshotRejectReason::StreamDisconnected => {}
+                            }
+                            continue;
+                        }
+                    }
                 }
-                let _ = r2.overlay_store().apply_snapshot(frame);
+                return Some(ev);
             }
-            Some(ev)
         })
     }
 
@@ -2214,33 +2627,158 @@ pub struct SharedRevmBundle {
     pub sqlite_fixture_path: Option<PathBuf>,
 }
 
-/// Builds ONE shared [`Arc<RevmCoreInner>`] (opening local Reth MDBX when `cfg.mdbx_path` exists,
-/// or memory-only in-proc otherwise) and registers the R2 harness (`batch_probe_owner`,
-/// `default_recorder`) and `executor` code bundles via `register_code_bundle_inproc`.
+/// Validates that `path` points to a readable local Reth MDBX directory (or its `mdbx.dat` file)
+/// and returns the canonical MDBX directory path (`P0-01`).
+fn validate_readable_mdbx_path(path: &Path) -> Result<PathBuf, String> {
+    let (dir_path, dat_path) = if path.file_name().and_then(|n| n.to_str()) == Some("mdbx.dat") {
+        let dir = path.parent().unwrap_or(path).to_path_buf();
+        (dir, path.to_path_buf())
+    } else {
+        (path.to_path_buf(), path.join("mdbx.dat"))
+    };
+    if !dir_path.is_dir() {
+        return Err(format!(
+            "Reth MDBX directory '{}' does not exist or is not a directory",
+            dir_path.display()
+        ));
+    }
+    if !dat_path.is_file() {
+        return Err(format!(
+            "Reth MDBX directory '{}' is missing mdbx.dat ('{}')",
+            dir_path.display(),
+            dat_path.display()
+        ));
+    }
+    File::open(&dat_path).map_err(|e| {
+        format!(
+            "Reth MDBX file '{}' is not readable: {e}",
+            dat_path.display()
+        )
+    })?;
+    Ok(dir_path)
+}
+
+/// Opens Reth MDBX, verifies initial tip readability, and reads deployed executor bytecode
+/// strictly inside `mev_revm::shared_bulk_pool().install(...)` so Tokio main NEVER opens an
+/// MDBX RO txn on a Tokio thread (`P0-02` / R-29 `StrictPoolOnly`).
+fn open_mdbx_startup_on_bulk_pool(
+    mdbx_dir: PathBuf,
+    executor_addr: Address,
+) -> Result<(Arc<StateDb>, Option<String>), String> {
+    shared_bulk_pool().install(move || -> Result<(Arc<StateDb>, Option<String>), String> {
+        assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
+            format!("MDBX startup thread-policy violation (P0-02/R-29): {e}")
+        })?;
+        let state_db = Arc::new(
+            StateDb::open_mdbx(
+                &mdbx_dir,
+                MdbxOpenMode::Auto,
+                StateDbConfig {
+                    thread_policy: MdbxThreadPolicy::StrictPoolOnly,
+                    ..StateDbConfig::default()
+                },
+            )
+            .map_err(|e| format!("open mdbx '{}': {e}", mdbx_dir.display()))?,
+        );
+        if !state_db.has_mdbx() {
+            return Err(format!(
+                "open mdbx '{}' returned StateDb with has_mdbx=false",
+                mdbx_dir.display()
+            ));
+        }
+        let tip = state_db
+            .tip_status()
+            .map_err(|e| format!("mdbx startup tip_status '{}': {e}", mdbx_dir.display()))?
+            .ok_or_else(|| {
+                format!(
+                    "mdbx startup tip_status unavailable for '{}'",
+                    mdbx_dir.display()
+                )
+            })?;
+        if tip.persisted_block == 0 {
+            return Err(format!(
+                "mdbx startup tip_status persisted_block == 0 for '{}'",
+                mdbx_dir.display()
+            ));
+        }
+        let reader = state_db.mdbx_reader().ok_or_else(|| {
+            format!(
+                "mdbx startup reader unavailable for '{}'",
+                mdbx_dir.display()
+            )
+        })?;
+        let _tip_hash = reader
+            .canonical_header_hash(tip.persisted_block)
+            .map_err(|e| format!("mdbx startup canonical_header_hash '{}': {e}", mdbx_dir.display()))?
+            .ok_or_else(|| {
+                format!(
+                    "mdbx startup missing canonical header hash for persisted tip block {} in '{}'",
+                    tip.persisted_block,
+                    mdbx_dir.display()
+                )
+            })?;
+        let executor_code_hex = reader
+            .read_account_unchecked(executor_addr)
+            .ok()
+            .flatten()
+            .and_then(|acct| reader.read_raw_bytecode_by_hash(acct.code_hash).ok().flatten())
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| format!("0x{}", hex::encode(&raw)));
+        Ok((state_db, executor_code_hex))
+    })
+}
+
+/// Builds ONE shared [`Arc<RevmCoreInner>`] (opening local Reth MDBX strictly inside
+/// `shared_bulk_pool().install(...)` per R-29/`P0-02`, failing closed when `EntryMode::Live &&
+/// cfg.fresh_prices` lacks a readable MDBX directory per `P0-01`) and registers the R2 harness
+/// (`batch_probe_owner`, `default_recorder`) and `executor` code bundles via
+/// `register_code_bundle_inproc`.
 pub fn build_shared_revm_core(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
 ) -> Result<SharedRevmBundle, String> {
-    let (revm_core, has_mdbx) = if let Some(ref mdbx_path) = cfg.mdbx_path {
+    let executor_addr = boot.safety_config.executor_address;
+    let owner_addr = boot.safety_config.owner_address;
+    let require_live_fresh_mdbx = cfg.entry_mode == EntryMode::Live && cfg.fresh_prices;
+
+    let (revm_core, has_mdbx, mut executor_code_hex) = if require_live_fresh_mdbx {
+        // P0-01: Live `--fresh-prices` MUST fail closed if `mdbx_path` is missing or not a
+        // readable Reth MDBX directory — NEVER silently construct memory-only REVM!
+        let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
+            "live --fresh-prices fail-closed (P0-01): missing required --mdbx-path / SEARCHER_RETH_MDBX_PATH pointing to a readable Reth MDBX directory (refusing silent memory-only fallback)"
+                .to_string()
+        })?;
+        let mdbx_dir = validate_readable_mdbx_path(mdbx_path).map_err(|e| {
+            format!("live --fresh-prices fail-closed (P0-01): {e}")
+        })?;
+        let (state_db, mdbx_exec_code) = open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr)?;
+        (
+            Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
+            true,
+            mdbx_exec_code,
+        )
+    } else if let Some(ref mdbx_path) = cfg.mdbx_path {
         if mdbx_path.exists() {
-            let state_db = Arc::new(
-                StateDb::open_mdbx(mdbx_path, MdbxOpenMode::Auto, StateDbConfig::default())
-                    .map_err(|e| format!("open mdbx '{}': {e}", mdbx_path.display()))?,
-            );
+            let mdbx_dir = validate_readable_mdbx_path(mdbx_path)?;
+            let (state_db, mdbx_exec_code) =
+                open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr)?;
             (
                 Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
                 true,
+                mdbx_exec_code,
             )
         } else {
             (
                 Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?),
                 false,
+                None,
             )
         }
     } else {
         (
             Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?),
             false,
+            None,
         )
     };
 
@@ -2248,9 +2786,6 @@ pub fn build_shared_revm_core(
         .package_b_state_fixture
         .as_deref()
         .and_then(locate_sqlite_state_fixture);
-
-    let executor_addr = boot.safety_config.executor_address;
-    let owner_addr = boot.safety_config.owner_address;
 
     // Register R2 BatchProbe owner & recorder code bundles unconditionally on the shared REVM core.
     let owner_batch_code = build_batch_probe_owner_code(executor_addr)?;
@@ -2264,22 +2799,7 @@ pub fn build_shared_revm_core(
         &format!("0x{}", hex::encode(&recorder_code)),
     )?;
 
-    // Resolve deployed BotVM executor bytecode from MDBX (on BULK_POOL per R-29) or SQLite fixture
-    // and register `"executor"` code bundle on the shared REVM core whenever available.
-    let mut executor_code_hex: Option<String> = None;
-    if has_mdbx {
-        let state_db = Arc::clone(revm_core.state_db());
-        executor_code_hex = shared_bulk_pool().install(move || {
-            let mdbx = state_db.mdbx_reader()?;
-            let acct = mdbx.read_account_unchecked(executor_addr).ok()??;
-            let raw = mdbx.read_raw_bytecode_by_hash(acct.code_hash).ok()??;
-            if raw.is_empty() {
-                None
-            } else {
-                Some(format!("0x{}", hex::encode(&raw)))
-            }
-        });
-    }
+    // Fallback to offline SQLite fixture for `"executor"` bytecode when not already resolved from MDBX.
     if executor_code_hex.is_none() {
         executor_code_hex = sqlite_fixture_path.as_ref().and_then(|p| {
             let anchor = boot.ready_report.anchor_block.max(26_708_683);
@@ -4081,8 +4601,14 @@ fn seed_initial_quote_overlay(
     }
 
     // Live `--fresh-prices` multi-hop FORWARD-propagation cold-start L0 pricing directly over
-    // local Reth MDBX on `BULK_POOL` (0 CU, P0-01 fail-closed on missing deps / infra / 0 quotes).
-    if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices && shared_revm.has_mdbx {
+    // local Reth MDBX on `BULK_POOL` (0 CU, P0-01 fail-closed on missing MDBX / deps / infra / 0 quotes).
+    if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices {
+        if !shared_revm.has_mdbx || !shared_revm.revm_core.state_db().has_mdbx() {
+            return Err(
+                "live --fresh-prices cold start fail-closed (P0-01): shared_revm.has_mdbx is false (refusing silent skip and Ok(0))"
+                    .to_string(),
+            );
+        }
         let ready_rt = boot.ready_report.loaded_runtime.as_ref().ok_or_else(|| {
             "live --fresh-prices cold start requires LoadedReadyRuntime (fail-closed P0-01)"
                 .to_string()
@@ -4167,6 +4693,12 @@ fn seed_initial_quote_overlay(
             COLD_START_FORWARD_MAX_HOPS,
         )?;
         let loaded_count = cold.quote_map.len();
+        let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
+        if has_non_standby && loaded_count == 0 {
+            return Err(format!(
+                "live --fresh-prices cold start fail-closed (P0-01): yielded 0 admitted quotes for non-empty topology at block {tip_block} ({tip_hash:#x})"
+            ));
+        }
         let cur = boot.snapshots.load();
         let final_snap = Arc::new(BlockSnapshot {
             execution_epoch: cur.execution_epoch,
@@ -4368,17 +4900,21 @@ pub fn compile_and_register_prop_amm_r2_probes(
 // ============================================================================
 
 /// Honest replay gap & recall metrics (`G-01` & `G-02`):
-/// - NEVER conflates `DryRunSignedReady` with verified on-chain `we_won`!
+/// - `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic opportunity
+///   dataset is explicitly supplied — NEVER copied from `local_evaluated_tasks` (`G-01`)!
 /// - Separates `live_submitted_total`, `dry_run_signed_ready_waves`, and `verified_onchain_we_won`
 ///   (`0` in dry-run/replay unless backed by real on-chain receipt proofs);
-/// - NEVER populates fake `rank_in_2000 = Some(1)` / `wide_cap_replayed = true` when 2,000-cap
-///   target-tx replay did not execute!
+/// - `recall_opportunities` contains ONLY real measured wide-cap-2000 replay entries from
+///   `measure_wide_cap_2000_recall_for_target_route`; when no wide-cap replay ran, BOTH
+///   `recall_opportunities` and `non_adapted_or_unresolved` are empty `Vec::new()` (zero
+///   synthetic `unverified-local-frame:...` placeholders or local bids in on-chain fields, `G-02`)!
 #[derive(Debug, Clone)]
 pub struct ReplayGapAndRecallMetrics {
     pub first_block: u64,
     pub last_block: u64,
     pub total_blocks: u64,
     pub scan_wall_ms: u64,
+    pub onchain_atomic_denominator: u64,
     pub local_evaluated_tasks: u64,
     pub live_submitted_total: u64,
     pub dry_run_signed_ready_waves: u64,
@@ -4386,30 +4922,6 @@ pub struct ReplayGapAndRecallMetrics {
     pub missed_or_unwon_local_tasks: u64,
     pub recall_opportunities: Vec<WideCapRecallOpportunity>,
     pub non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
-}
-
-fn wei_to_ueth_exact(wei: U256) -> f64 {
-    let micro_units = wei / U256::from(1_000_000_000u64);
-    let as_u128 = u128::try_from(micro_units).unwrap_or(u128::MAX);
-    (as_u128 as f64) / 1_000.0
-}
-
-fn is_unresolved_eval_outcome_label(cancelled: bool, lbl: &str) -> bool {
-    cancelled
-        || lbl == "empty_topology"
-        || lbl == "no_route_compiler"
-        || lbl == "claim_no_provider"
-        || lbl == "claim_unmatched"
-        || lbl == "victim_raw_tx_decode_failed"
-        || lbl == "victim_reverted"
-        || lbl == "victim_no_touched_edges"
-        || lbl == "victim_r1_failed"
-        || lbl == "victim_r2_no_quotes"
-        || lbl.starts_with("cancelled_")
-        || lbl.starts_with("hot_pool_rejected:")
-        || lbl.starts_with("victim_hint_")
-        || lbl.starts_with("victim_servo_")
-        || lbl.starts_with("victim_mev_share_")
 }
 
 /// Converts real [`UnifiedEvaluatorMetrics`] captured by [`UnifiedOpportunityEvaluator`] into
@@ -4423,164 +4935,53 @@ pub fn aggregate_replay_gap_and_recall_metrics(
     block_events_processed: u64,
     elapsed_wall_ms: u64,
 ) -> ReplayGapAndRecallMetrics {
-    let records = metrics.snapshot_records();
-    let mut summary_first_block: Option<u64> = None;
-    let mut summary_last_block: Option<u64> = None;
-    let mut summary_wall_ms: u64 = 0;
-    let mut local_evaluated_tasks: u64 = 0;
-    let mut live_submitted_total: u64 = 0;
-    let mut dry_run_signed_ready_waves: u64 = 0;
-    let mut frames_per_block: HashMap<u64, u64> = HashMap::new();
+    let summary = metrics.gap_report_summary();
+    // G-01: `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic
+    // opportunity census is explicitly supplied (NEVER `local_evaluated_tasks`!).
+    let (onchain_atomic_denominator, live_submitted_total, verified_onchain_we_won) =
+        metrics.build_gap_report_inputs();
 
-    for rec in &records {
-        summary_wall_ms = summary_wall_ms.saturating_add(rec.eval_ms);
-        *frames_per_block.entry(rec.target_block).or_insert(0) += 1;
-        if rec.target_block > 0 {
-            summary_first_block =
-                Some(summary_first_block.map_or(rec.target_block, |cur| cur.min(rec.target_block)));
-            summary_last_block =
-                Some(summary_last_block.map_or(rec.target_block, |cur| cur.max(rec.target_block)));
-        }
-        if rec.cancelled {
-            continue;
-        }
-        local_evaluated_tasks = local_evaluated_tasks.saturating_add(1);
-        if rec.profitable {
-            match rec.disposition_kind {
-                Some(WaveDispositionKind::Submitted) => {
-                    live_submitted_total = live_submitted_total.saturating_add(1);
-                }
-                Some(WaveDispositionKind::DryRunSignedReady) => {
-                    dry_run_signed_ready_waves = dry_run_signed_ready_waves.saturating_add(1);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // G-01: In dry-run/replay without verified on-chain inclusion receipts, `we_won` is strictly 0!
-    // NEVER count `DryRunSignedReady` as `we_won`!
-    let verified_onchain_we_won: u64 = 0;
-
-    // G-02: Build honest `wide-cap-2000-recall` entries with ZERO fake `rank_in_2000 = Some(1)`,
-    // ZERO fake `wide_cap_replayed = true`, ZERO fake `tx_hash` keccak hashes, and ZERO fake
-    // `"WE_WON"` verdicts for `DryRunSignedReady`!
-    let mut recall_opportunities = Vec::new();
-    let mut non_adapted_or_unresolved = Vec::new();
-    for (idx, rec) in records.iter().enumerate() {
-        let local_frame_ref = format!(
-            "unverified-local-frame:{}:{}:{}:{}",
-            rec.stream_name, rec.target_block, rec.seq, rec.task_id
-        );
-        if is_unresolved_eval_outcome_label(rec.cancelled, &rec.outcome_label) {
-            non_adapted_or_unresolved.push(WideCapNonAdaptedEntry {
-                block_number: rec.target_block,
-                tx_hash: local_frame_ref,
-                reason: rec.outcome_label.clone(),
-                total_builder_payment_ueth: 0.0,
-            });
-            continue;
-        }
-        let is_live_submitted =
-            rec.profitable && rec.disposition_kind == Some(WaveDispositionKind::Submitted);
-        let is_dry_run_ready =
-            rec.profitable && rec.disposition_kind == Some(WaveDispositionKind::DryRunSignedReady);
-
-        let gap_verdict = if is_live_submitted {
-            "SUBMITTED_UNVERIFIED_ONCHAIN"
-        } else if is_dry_run_ready {
-            "DRY_RUN_SIGNED_READY"
-        } else if rec.sized_cycle_count > 0 {
-            "LOSS_NO_POSITIVE_EV"
-        } else {
-            "LOSS_FILTERED_OR_TIMEOUT"
-        };
-        let pipeline_stage_verdict = if is_live_submitted {
-            "SUBMITTED_NOT_LANDED"
-        } else if is_dry_run_ready {
-            "DRY_RUN_SIGNED_READY"
-        } else if rec.sized_cycle_count > 0 {
-            "SIMULATED_NOT_PROFITABLE"
-        } else if rec.enum_cycles_found > 0 {
-            "SEAT_CAP_FILTERED"
-        } else {
-            "ENUM_CANDIDATE_DIRECTION_MISS"
-        };
-
-        let mut blockers = vec!["wide_cap_2000_not_replayed".to_string()];
-        if !is_live_submitted && !is_dry_run_ready {
-            blockers.push(rec.outcome_label.clone());
-        } else if is_dry_run_ready {
-            blockers.push("dry_run_not_broadcast".to_string());
-        }
-
-        let evaluated_frames_in_block = frames_per_block
-            .get(&rec.target_block)
-            .copied()
-            .unwrap_or(1);
-
-        recall_opportunities.push(WideCapRecallOpportunity {
-            block_number: rec.target_block,
-            tx_hash: local_frame_ref,
-            tx_index: u32::try_from(idx).unwrap_or(u32::MAX),
-            block_builder: rec.stream_name.clone(),
-            total_builder_payment_wei: rec.coinbase_bid_wei.to_string(),
-            total_builder_payment_ueth: wei_to_ueth_exact(rec.coinbase_bid_wei),
-            gap_verdict: gap_verdict.to_string(),
-            pipeline_stage_verdict: pipeline_stage_verdict.to_string(),
-            pipeline_stage_detail: rec.outcome_label.clone(),
-            directional_legs_count: u32::try_from(rec.winning_edge_ids.len()).unwrap_or(0),
-            evaluated_frames_in_block,
-            matched_frame: Some(WideCapMatchedFrame {
-                stream_name: rec.stream_name.clone(),
-                connection_epoch: 1,
-                seq: rec.seq,
-                same_builder_stream: rec.source == mev_contracts::OpportunitySource::StateStream,
-                eval_outcome: rec.outcome_label.clone(),
-                eval_ms: rec.eval_ms as f64,
-                used_frozen_closure: false,
-            }),
-            // G-02: Unmeasured without a real 2,000-cap target-route replay -> strictly `None`!
-            rank_in_2000: None,
-            dfs_rank_in_2000: None,
-            rank_in_112: None,
-            in_bucket_rank: None,
-            seat_in_28: None,
-            spread_bps: None,
-            r2_all_prop_amm_legs_valid: false,
-            enum_table_all_prop_amm_legs_admitted: false,
-            r3a_executed: rec.sized_cycle_count > 0,
-            r3a_pos_gross: !rec.gross_profit_wei.is_zero(),
-            r3a_pos_est_net: !rec.net_profit_wei.is_zero(),
-            submitted: is_live_submitted,
-            our_bid_wei: rec.coinbase_bid_wei.to_string(),
-            wide_cap_replayed: false,
-            wide_cap_used_frozen_closure: false,
-            wide_cap_total_candidates: 0,
-            blockers,
-        });
-    }
+    // G-02: Pass ONLY genuinely measured wide-cap-2000 replay entries (where
+    // `wide_cap_replayed == true` from `measure_wide_cap_2000_recall_for_target_route`);
+    // when no on-chain recall replay ran, emit empty `Vec::new()` (honest unmeasured state,
+    // zero synthetic local stream refs or local bid values in on-chain fields!).
+    let (raw_recall_opps, raw_non_adapted) = metrics.build_wide_cap_recall_inputs();
+    let measured_recall: Vec<WideCapRecallOpportunity> = raw_recall_opps
+        .into_iter()
+        .filter(|opp| opp.wide_cap_replayed)
+        .collect();
+    let (recall_opportunities, non_adapted_or_unresolved) = if measured_recall.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let verified_non_adapted = raw_non_adapted
+            .into_iter()
+            .filter(|e| e.tx_hash.starts_with("0x") && e.tx_hash.len() == 66)
+            .collect();
+        (measured_recall, verified_non_adapted)
+    };
 
     let first_block = configured_from_block
-        .or(summary_first_block)
+        .or(summary.first_block)
         .unwrap_or_else(|| anchor_block.max(1));
     let last_block = configured_to_block
-        .or(summary_last_block)
+        .or(summary.last_block)
         .unwrap_or_else(|| first_block.saturating_add(block_events_processed.saturating_sub(1)))
         .max(first_block);
     let total_blocks = last_block.saturating_sub(first_block).saturating_add(1);
-    let scan_wall_ms = elapsed_wall_ms.max(summary_wall_ms).max(1);
-    let missed_or_unwon_local_tasks =
-        local_evaluated_tasks.saturating_sub(verified_onchain_we_won);
+    let scan_wall_ms = elapsed_wall_ms.max(summary.scan_wall_ms).max(1);
+    let missed_or_unwon_local_tasks = summary
+        .local_evaluated_tasks
+        .saturating_sub(verified_onchain_we_won);
 
     ReplayGapAndRecallMetrics {
         first_block,
         last_block,
         total_blocks,
         scan_wall_ms,
-        local_evaluated_tasks,
+        onchain_atomic_denominator,
+        local_evaluated_tasks: summary.local_evaluated_tasks,
         live_submitted_total,
-        dry_run_signed_ready_waves,
+        dry_run_signed_ready_waves: summary.dry_run_signed_ready_count,
         verified_onchain_we_won,
         missed_or_unwon_local_tasks,
         recall_opportunities,
@@ -4668,7 +5069,10 @@ fn build_production_opportunity_evaluator_with_shared(
         base_r2_overrides: split_overrides.base_r2_overrides,
         base_r3a_overrides: split_overrides.base_r3a_overrides,
         required_code_bundle_ids: split_overrides.r3a_required_code_bundle_ids,
-        wallet_balance_wei: Some(boot.safety_config.min_owner_eth_balance_wei),
+        // P0-11: Leave `wallet_balance_wei: None` so `settlement.rs::resolve_wallet_balance`
+        // ALWAYS reads real on-chain owner ETH balance via `revm_core.read_owner_eth_balance_inproc`.
+        // `boot.safety_config.min_owner_eth_balance_wei` stays strictly the minimum balance floor!
+        wallet_balance_wei: None,
         funding_tokens,
         ..UnifiedEvaluatorConfig::default()
     };
@@ -4909,7 +5313,7 @@ pub fn build_production_runtime_components(
     )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
-        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} channels={:?} syncedNonce={:?}",
+        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
         cfg.entry_mode,
         seed_outcome.initial_quotes_loaded,
         registered_probe_audit.succeeded_edges,
@@ -4920,6 +5324,8 @@ pub fn build_production_runtime_components(
         shared_revm.has_mdbx,
         built_sink.wired_channels,
         built_sink.synced_onchain_nonce,
+        built_sink.bounded_session_bounds,
+        built_sink.session_remaining_spend_wei,
     ));
 
     Ok(ProductionRuntimeComponents {
@@ -5343,6 +5749,7 @@ mod tests {
             "--run-dir",
             run_dir.to_str().expect("utf8"),
             "--dry-run",
+            "--no-fresh-prices",
             "--expected-release-sha256",
             pinned_sha,
             "--rpc-url",
@@ -5608,13 +6015,18 @@ mod tests {
         assert_eq!(agg.total_blocks, 3);
         assert_eq!(agg.scan_wall_ms, 125);
         assert_eq!(agg.local_evaluated_tasks, 3);
+        // G-01: `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic
+        // opportunity dataset is supplied — NEVER copied from `local_evaluated_tasks`!
+        assert_eq!(agg.onchain_atomic_denominator, 0);
         // G-01: DryRunSignedReady is tracked separately and NEVER counted as live submitted or we_won!
         assert_eq!(agg.dry_run_signed_ready_waves, 1);
         assert_eq!(agg.live_submitted_total, 0);
         assert_eq!(agg.verified_onchain_we_won, 0);
         assert_eq!(agg.missed_or_unwon_local_tasks, 3);
-        assert_eq!(agg.recall_opportunities.len(), 2);
-        assert_eq!(agg.non_adapted_or_unresolved.len(), 1);
+        // G-02: Without a real 2,000-cap recall replay measurement, emit empty Vec::new() (ZERO
+        // synthetic `unverified-local-frame:...` placeholders or local stream/bid values!).
+        assert!(agg.recall_opportunities.is_empty());
+        assert!(agg.non_adapted_or_unresolved.is_empty());
 
         let gap_report = boot
             .telemetry
@@ -5622,7 +6034,7 @@ mod tests {
                 agg.first_block,
                 agg.last_block,
                 agg.scan_wall_ms,
-                agg.local_evaluated_tasks,
+                agg.onchain_atomic_denominator,
                 agg.live_submitted_total,
                 agg.verified_onchain_we_won,
             )
@@ -5630,7 +6042,12 @@ mod tests {
         gap_report
             .verify_stage0_invariants()
             .expect("gap-report-v2 Stage 0 invariants");
-        assert_eq!(gap_report.summary.total_opportunities, 3);
+        assert_eq!(
+            gap_report.summary.atomic_denominator, 0,
+            "G-01: gap-report-v2 MUST NEVER copy local_evaluated_tasks (3) into atomic_denominator"
+        );
+        assert_eq!(gap_report.summary.total_on_chain_atomic_arbs, 0);
+        assert_eq!(gap_report.summary.total_opportunities, 0);
         assert_eq!(gap_report.summary.submitted_total, 0);
         assert_eq!(
             gap_report.summary.we_won_count, 0,
@@ -5648,31 +6065,54 @@ mod tests {
                 agg.non_adapted_or_unresolved,
             )
             .expect("write_wide_cap_2000_recall");
-        assert_eq!(recall_report.totals.adapted_on_chain_prop_amm_count, 2);
-        // G-02: Zero fake rank=1 or wide_cap_replayed=true without actual 2,000-cap replay!
+        assert_eq!(recall_report.totals.adapted_on_chain_prop_amm_count, 0);
+        assert!(recall_report.opportunities.is_empty());
+        assert!(recall_report.non_adapted_or_unresolved.is_empty());
         assert_eq!(recall_report.totals.found_in_2000_count, 0);
         assert_eq!(recall_report.totals.found_in_112_count, 0);
         assert_eq!(recall_report.totals.seated_in_28_count, 0);
-        assert_eq!(recall_report.totals.r3a_executed_count, 2);
         assert_eq!(recall_report.totals.submitted_count, 0);
-        assert_eq!(recall_report.totals.non_adapted_or_unresolved_count, 1);
-        for opp in &recall_report.opportunities {
-            assert!(!opp.wide_cap_replayed, "G-02: wide_cap_replayed must be false");
-            assert_eq!(opp.rank_in_2000, None);
-            assert_eq!(opp.dfs_rank_in_2000, None);
-            assert_eq!(opp.rank_in_112, None);
-            assert_eq!(opp.seat_in_28, None);
-            assert_ne!(opp.gap_verdict, "WE_WON");
-            assert!(opp.tx_hash.starts_with("unverified-local-frame:"));
-        }
-        assert_eq!(
-            recall_report.totals.blocker_counts.get("wide_cap_2000_not_replayed"),
-            Some(&2)
+        assert_eq!(recall_report.totals.non_adapted_or_unresolved_count, 0);
+
+        // G-02: Once a REAL wide-cap-2000 replay measurement is registered on `metrics` (from
+        // `measure_wide_cap_2000_recall_for_target_route`), ONLY that genuinely measured replay
+        // record is emitted (and unmeasured local records are STILL excluded!).
+        let real_tx_hash = B256::repeat_byte(0x9a);
+        metrics.record_wide_cap_replay(
+            1,
+            mev_core::evaluator::WideCapReplayMeasurement {
+                target_tx_hash: real_tx_hash,
+                target_tx_index: 7,
+                target_edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
+                rank_in_2000: Some(14),
+                dfs_rank_in_2000: Some(14),
+                rank_in_112: Some(9),
+                in_bucket_rank: Some(2),
+                seat_in_28: Some(4),
+                spread_bps: Some(18.5),
+                used_frozen_closure: true,
+                total_candidates: 612,
+                r2_all_prop_amm_legs_valid: true,
+                enum_table_all_prop_amm_legs_admitted: true,
+            },
         );
-        assert_eq!(
-            recall_report.totals.blocker_counts.get("not_profitable"),
-            Some(&1)
+        let agg_measured = aggregate_replay_gap_and_recall_metrics(
+            &metrics,
+            cfg.replay_from_block,
+            cfg.replay_to_block,
+            boot.ready_report.anchor_block,
+            2,
+            125,
         );
+        assert_eq!(agg_measured.onchain_atomic_denominator, 0);
+        assert_eq!(agg_measured.recall_opportunities.len(), 1);
+        let measured_opp = &agg_measured.recall_opportunities[0];
+        assert!(measured_opp.wide_cap_replayed);
+        assert_eq!(measured_opp.tx_hash, format!("{real_tx_hash:#x}"));
+        assert_eq!(measured_opp.rank_in_2000, Some(14));
+        assert_eq!(measured_opp.rank_in_112, Some(9));
+        assert_eq!(measured_opp.seat_in_28, Some(4));
+        assert_eq!(measured_opp.wide_cap_total_candidates, 612);
 
         assert!(run_dir.join("gap-report-v2.json").is_file());
         assert!(run_dir.join("wide-cap-2000-recall.json").is_file());
@@ -6798,6 +7238,603 @@ mod tests {
             Ok(_) => panic!("missing rpc_url must fail closed in live broadcast"),
         };
         assert!(err5.contains("--rpc-url"), "err={err5}");
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p0_01_p0_02_live_fresh_prices_fails_closed_without_mdbx_and_honors_bulk_pool() {
+        let venues_dir = selector_native_venues_dir();
+        let run_dir = make_unique_temp_dir("p0_01_p0_02_fresh_mdbx");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--dry-run",
+            "--fresh-prices",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parse live fresh-prices");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        assert_eq!(cfg.entry_mode, EntryMode::Live);
+        assert!(cfg.fresh_prices);
+        assert!(cfg.mdbx_path.is_none());
+
+        let synthetic_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let ready_provider = SyntheticReadyProvider {
+            runtime: synthetic_rt,
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+
+        // 1. P0-01: Missing `mdbx_path` under `EntryMode::Live && cfg.fresh_prices` MUST fail closed!
+        let err_missing = match build_shared_revm_core(&cfg, &boot) {
+            Err(e) => e,
+            Ok(_) => panic!("P0-01: missing mdbx_path in live --fresh-prices must fail closed"),
+        };
+        assert!(err_missing.contains("P0-01"), "err={err_missing}");
+
+        let err_components = match build_production_runtime_components(&cfg, &boot) {
+            Err(e) => e,
+            Ok(_) => {
+                panic!("P0-01: build_production_runtime_components must fail closed without MDBX")
+            }
+        };
+        assert!(err_components.contains("P0-01"), "err={err_components}");
+
+        // 2. P0-01: Non-existent path or empty dir without `mdbx.dat` MUST fail closed!
+        let mut cfg_nonexistent = cfg.clone();
+        cfg_nonexistent.mdbx_path = Some(run_dir.join("does-not-exist-mdbx"));
+        let err_nonexistent = match build_shared_revm_core(&cfg_nonexistent, &boot) {
+            Err(e) => e,
+            Ok(_) => panic!("P0-01: non-existent mdbx_path must fail closed"),
+        };
+        assert!(err_nonexistent.contains("P0-01"), "err={err_nonexistent}");
+
+        let empty_mdbx_dir = run_dir.join("empty-mdbx-dir");
+        fs::create_dir_all(&empty_mdbx_dir).expect("mkdir empty mdbx dir");
+        let mut cfg_empty_dir = cfg.clone();
+        cfg_empty_dir.mdbx_path = Some(empty_mdbx_dir);
+        let err_empty_dir = match build_shared_revm_core(&cfg_empty_dir, &boot) {
+            Err(e) => e,
+            Ok(_) => panic!("P0-01: empty dir without mdbx.dat must fail closed"),
+        };
+        assert!(err_empty_dir.contains("mdbx.dat"), "err={err_empty_dir}");
+
+        // 3. P0-01: `seed_initial_quote_overlay` MUST NEVER skip cold-start and return Ok(0) when
+        //    `shared_revm.has_mdbx == false` under `EntryMode::Live && cfg.fresh_prices`!
+        let fake_mem_bundle = SharedRevmBundle {
+            revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("mem revm")),
+            executor_code_hex: None,
+            has_mdbx: false,
+            sqlite_fixture_path: None,
+        };
+        let err_seed = match seed_initial_quote_overlay(
+            &cfg,
+            &boot,
+            &fake_mem_bundle,
+            &production_l0_pricing_config(),
+            &BTreeMap::new(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("P0-01: seed_initial_quote_overlay must fail closed when has_mdbx=false"),
+        };
+        assert!(err_seed.contains("has_mdbx is false"), "err={err_seed}");
+
+        // 4. P0-02: Verify Tokio worker thread violates R-29 StrictPoolOnly while
+        //    `shared_bulk_pool().install(...)` satisfies StrictPoolOnly!
+        let tokio_thread_res = assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly);
+        assert!(
+            tokio_thread_res.is_err(),
+            "P0-02: Tokio worker thread MUST fail StrictPoolOnly MDBX thread check"
+        );
+        let bulk_thread_res = shared_bulk_pool()
+            .install(|| assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly));
+        assert!(
+            bulk_thread_res.is_ok(),
+            "P0-02: shared_bulk_pool() MUST satisfy StrictPoolOnly MDBX thread check: {bulk_thread_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[tokio::test]
+    async fn p0_09_r2_synced_feed_drops_out_of_order_seq_and_rejects_epoch_regression() {
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_200_000_000));
+        let topo = StaticTopology::build(1, "p0-09-ooo-fp", B256::repeat_byte(0x11), Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: B256::repeat_byte(0xaa),
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_200_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(store));
+        r2.commit_block_snapshot(snap, CommitSnapshotMeta::default())
+            .expect("commit");
+
+        let make_frame_event = |epoch: u64, seq: u64, digest: &str| {
+            let frame = mev_contracts::StreamFrameSnapshot {
+                stream_name: "bombora".to_string(),
+                ws_url: "wss://bombora.invalid".to_string(),
+                connection_epoch: epoch,
+                seq,
+                target_block: Some(101),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: 1_798_200_000_000.0,
+                earliest_expires_at_ms: 1_798_200_005_000.0,
+                active_venue_count: 1,
+                venues: vec![mev_contracts::StreamVenueSnapshot {
+                    venue_key: "venue-a".to_string(),
+                    quote_address: None,
+                    maker: None,
+                    priced_addresses: Vec::new(),
+                    state_diff_addresses: Vec::new(),
+                    state_diff: BTreeMap::new(),
+                    input_digest: digest.to_string(),
+                    updated_at_ms: 1_798_200_000_000.0,
+                    expires_at_ms: 1_798_200_005_000.0,
+                }],
+                priced_addresses: Vec::new(),
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("{:#x}", B256::repeat_byte(seq as u8)),
+                slot_count: 0,
+                venue_input_digests: None,
+            };
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::StateStream,
+                stream_name: "bombora".to_string(),
+                tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
+                connection_epoch: epoch,
+                seq,
+                target_block: Some(101),
+                received_at_ms: 1_798_200_000_000,
+                payload: OrderflowPayload::StateStream(Box::new(frame)),
+                cancel_token: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        };
+
+        // Sequence:
+        // 1. (epoch=1, seq=9) -> ACCEPTED
+        // 2. (epoch=1, seq=8) -> OUT-OF-ORDER! MUST BE DROPPED
+        // 3. (epoch=1, seq=9) -> DUPLICATE! MUST BE DROPPED
+        // 4. (epoch=2, seq=1) -> STRICTLY ADVANCING EPOCH -> ACCEPTED
+        // 5. (epoch=1, seq=10) -> EPOCH REGRESSION (1 < 2)! MUST BE DROPPED WITHOUT RECONNECTING
+        // 6. (epoch=2, seq=2) -> ACCEPTED
+        let events = vec![
+            make_frame_event(1, 9, "0x0109"),
+            make_frame_event(1, 8, "0x0108"),
+            make_frame_event(1, 9, "0x0109-dup"),
+            make_frame_event(2, 1, "0x0201"),
+            make_frame_event(1, 10, "0x0110-regressed"),
+            make_frame_event(2, 2, "0x0202"),
+        ];
+        let raw_feed =
+            UnifiedOrderflowFeed::from_events(vec![OrderflowStreamKind::StateStream], events);
+        let mut synced = R2SyncedOrderflowFeed::new(Box::new(raw_feed), Arc::clone(&r2));
+
+        let ev1 = synced.next_event(clock.as_ref()).await.expect("ev1");
+        assert_eq!((ev1.connection_epoch, ev1.seq), (1, 9));
+        assert_eq!(synced.rejected_frame_count(), 0);
+
+        // Fetching next valid event MUST drop (1, 8) and (1, 9) and return (2, 1)!
+        let ev2 = synced.next_event(clock.as_ref()).await.expect("ev2");
+        assert_eq!((ev2.connection_epoch, ev2.seq), (2, 1));
+        assert_eq!(synced.rejected_frame_count(), 2);
+        assert_eq!(synced.rejected_stale_seq_count(), 2);
+        assert_eq!(synced.rejected_epoch_regression_count(), 0);
+
+        // Fetching next valid event MUST drop regressed (1, 10) without overwriting epoch=2, and return (2, 2)!
+        let ev3 = synced.next_event(clock.as_ref()).await.expect("ev3");
+        assert_eq!((ev3.connection_epoch, ev3.seq), (2, 2));
+        assert_eq!(synced.rejected_frame_count(), 3);
+        assert_eq!(synced.rejected_epoch_regression_count(), 1);
+        let tracker_after = r2
+            .overlay_store()
+            .with_tracker("bombora", |t| (t.is_connected(), t.connection_epoch(), t.last_applied_seq()))
+            .expect("tracker present");
+        assert_eq!(tracker_after, (true, 2, Some(2)));
+
+        // Disconnecting stream at epoch 3 MUST reject same-epoch (3, 1) without silent resurrection.
+        let _ = r2.overlay_store().on_stream_disconnect("bombora", 3);
+        let raw_disc = UnifiedOrderflowFeed::from_events(
+            vec![OrderflowStreamKind::StateStream],
+            vec![make_frame_event(2, 3, "0x0203"), make_frame_event(3, 1, "0x0301")],
+        );
+        let mut synced_disc = R2SyncedOrderflowFeed::new(Box::new(raw_disc), Arc::clone(&r2));
+        assert!(synced_disc.next_event(clock.as_ref()).await.is_none());
+        assert_eq!(synced_disc.rejected_frame_count(), 2);
+        assert_eq!(synced_disc.rejected_epoch_regression_count(), 1);
+    }
+
+    #[test]
+    fn p0_11_unified_evaluator_config_wallet_balance_wei_is_none_never_min_floor() {
+        let venues_dir = selector_native_venues_dir();
+        let run_dir = make_unique_temp_dir("p0_11_wallet_balance_none");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--dry-run",
+            "--no-fresh-prices",
+            "--min-owner-eth",
+            "0.15",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parse live args");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let synthetic_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let ready_provider = SyntheticReadyProvider {
+            runtime: synthetic_rt,
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+
+        assert_eq!(
+            boot.safety_config.min_owner_eth_balance_wei,
+            U256::from(150_000_000_000_000_000u128),
+            "min_owner_eth_balance_wei must remain configured as the minimum floor"
+        );
+
+        let components =
+            build_production_runtime_components(&cfg, &boot).expect("build components");
+        assert_eq!(
+            components.evaluator.config().wallet_balance_wei,
+            None,
+            "P0-11: UnifiedEvaluatorConfig.wallet_balance_wei MUST be None so settlement.rs reads real on-chain owner ETH balance"
+        );
+
+        let direct_eval = build_production_opportunity_evaluator(
+            &cfg,
+            &boot,
+            Arc::clone(&components.r2_overlay),
+            Arc::clone(&components.wave_sink),
+        )
+        .expect("direct evaluator");
+        assert_eq!(
+            direct_eval.config().wallet_balance_wei,
+            None,
+            "P0-11: direct evaluator wallet_balance_wei MUST also be None"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn p0_12_standing_position_checks_all_tokens_and_bounded_session_persists_across_restarts() {
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let anvil0_addr = derive_signer_address(anvil0_pk).expect("anvil0 addr");
+        let tipper_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("tipper");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let tipper_hex = format!(
+            "0x{}",
+            hex::encode(mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES)
+        );
+        let owner_word_ok = format!(
+            "0x000000000000000000000000{}",
+            hex::encode(anvil0_addr.as_slice())
+        );
+        let zero_word = format!("0x{}", "00".repeat(32));
+        let nonzero_word = format!("0x{}09", "00".repeat(31));
+
+        // Create 12 distinct funding + settlement tokens (strictly > 8!). Token #11 (index 10)
+        // is `0x...000b`; verify it is inspected and fails closed when non-zero!
+        let extra_tokens: Vec<Address> = (1u8..=11u8)
+            .map(|i| {
+                let mut bytes = [0u8; 20];
+                bytes[19] = i;
+                Address::from(bytes)
+            })
+            .collect();
+        let eleventh_token = extra_tokens[9]; // 11th overall after WETH_ADDRESS!
+        let eleventh_token_hex = format!("{eleventh_token:#x}");
+
+        let head_block_atom = Arc::new(AtomicU64::new(26_708_683));
+        let eleventh_nonzero = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let checked_tokens_log = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+
+        let hb_bg = Arc::clone(&head_block_atom);
+        let nz_bg = Arc::clone(&eleventh_nonzero);
+        let log_bg = Arc::clone(&checked_tokens_log);
+        let eleventh_hex_bg = eleventh_token_hex.clone();
+
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "eth_getBalance" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x214e8348c4f0000" // 0.15 ETH
+                }),
+                "eth_call" => {
+                    let to = req["params"][0]["to"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let data = req["params"][0]["data"].as_str().unwrap_or("");
+                    if data.starts_with("0x8da5cb5b") {
+                        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": owner_word_ok })
+                    } else {
+                        log_bg
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(to.clone());
+                        let is_bad = nz_bg.load(Ordering::Acquire) && to == eleventh_hex_bg;
+                        let out = if is_bad { &nonzero_word } else { &zero_word };
+                        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": out })
+                    }
+                }
+                "eth_getCode" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": tipper_hex
+                }),
+                "eth_blockNumber" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": format!("0x{:x}", hb_bg.load(Ordering::Acquire))
+                }),
+                "eth_getTransactionCount" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x07"
+                }),
+                _ => serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            }
+        });
+
+        let venues_dir = selector_native_venues_dir();
+        let base_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let mut custom_topology = base_rt.topology.clone();
+        // Put 9 tokens in `funding_tokens` + 1 in `funding_assets` + 1 in `claim_instances` -> 12 total with WETH!
+        custom_topology.funding_tokens = vec![WETH_ADDRESS];
+        custom_topology
+            .funding_tokens
+            .extend_from_slice(&extra_tokens[..9]);
+        custom_topology.funding_assets.push(mev_core::ready::ReadyFundingAsset {
+            family_id: "selector-test".to_string(),
+            selector: "0x022c0d9f".to_string(),
+            provider: tipper_addr,
+            asset: extra_tokens[9], // 11th token!
+            offer_key: "offer-11".to_string(),
+            observations: 1,
+        });
+        custom_topology.claim_instances.push(ClaimInstanceRow {
+            claim_instance_key: "0xbc25cf77:test:12".to_string(),
+            family_id: "selector-bc25cf77".to_string(),
+            chain_id: 1,
+            selector: "0xbc25cf77".to_string(),
+            target: tipper_addr,
+            pool_namespace: None,
+            pool_id: None,
+            token_out: extra_tokens[10], // 12th token!
+            observations: 1,
+        });
+        let custom_rt = Arc::new(LoadedReadyRuntime {
+            topology: custom_topology,
+            catalog: base_rt.catalog.clone(),
+            touched_scopes: base_rt.touched_scopes.clone(),
+            touch_index: base_rt.touch_index.clone(),
+            verified_release_file_count: 1,
+            load_elapsed_ms: 1,
+        });
+
+        let run_dir = make_unique_temp_dir("p0_12_persist_all_tokens");
+        let rel_dir = run_dir.join("rel");
+        fs::create_dir_all(&rel_dir).expect("mkdir rel");
+        let sess_path = run_dir.join("session-armed.json");
+        fs::write(
+            &sess_path,
+            r#"{"sessionId":"sess-p012-persist","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+        )
+        .expect("write session");
+
+        let owner_hex = format!("{anvil0_addr:#x}");
+        let tipper_str = format!("{tipper_addr:#x}");
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            rel_dir.to_str().expect("utf8"),
+            "--expected-release-sha256",
+            pinned_sha,
+            "--botvm-owner",
+            owner_hex.as_str(),
+            "--coinbase-tipper",
+            tipper_str.as_str(),
+            "--rpc-url",
+            mock_rpc.url.as_str(),
+            "--channels",
+            "builder-bundle",
+            "--bounded-live-session",
+            sess_path.to_str().expect("utf8"),
+        ])
+        .expect("parse broadcast cli");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let ready_provider = SyntheticReadyProvider { runtime: custom_rt };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+        let env = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+
+        // Part A: Token #11 (beyond the removed 8-token cap!) holds non-zero residual balance -> MUST fail closed!
+        let err_11th = match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
+        {
+            Err(e) => e,
+            Ok(_) => panic!("P0-12: non-zero residual on 11th token MUST fail closed (no 8-token cap)"),
+        };
+        assert!(
+            err_11th.contains("standing balance") && err_11th.contains(&eleventh_token_hex),
+            "expected standing balance failure on 11th token {eleventh_token_hex}, got: {err_11th}"
+        );
+
+        // Once all 12 tokens are zero -> succeeds AND inspects ALL 12 tokens!
+        eleventh_nonzero.store(false, Ordering::Release);
+        checked_tokens_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let built1 = build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
+            .expect("clean standing positions across all 12 tokens succeed");
+        let checked_count = checked_tokens_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert!(
+            checked_count >= 12,
+            "P0-12: MUST inspect ALL >= 12 configured funding & settlement tokens (got {checked_count})"
+        );
+
+        // Part B: Verify `bounded-session-state.json` was written with mode `0600` and initial bounds!
+        let state_path = bounded_session_state_path(&run_dir);
+        assert!(state_path.is_file(), "bounded-session-state.json must be persisted");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&state_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bounded-session-state.json must have mode 0600");
+        }
+        let bounds1 = built1
+            .bounded_session_bounds
+            .expect("bounded_session_bounds");
+        assert_eq!(bounds1.first_target_block, 26_708_684);
+        assert_eq!(bounds1.last_target_block, 26_708_693);
+        assert_eq!(bounds1.cumulative_spent_wei, U256::ZERO);
+        assert_eq!(
+            built1.session_remaining_spend_wei,
+            Some(U256::from(100_000_000_000_000_000u128))
+        );
+
+        // Simulate 0.04 ETH cumulative spend persisted BEFORE restart, and head_block advancing +5 blocks!
+        let spent_before_restart = U256::from(40_000_000_000_000_000u128);
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-p012-persist".to_string(),
+                start_block: 26_708_684,
+                end_block: 26_708_693,
+                cumulative_spent_wei: spent_before_restart.to_string(),
+            },
+        )
+        .expect("persist updated spend");
+        head_block_atom.store(26_708_688, Ordering::Release);
+
+        // Restart: MUST preserve original `end_block = 26_708_693` (NEVER shift to 26_708_698!)
+        // AND preserve `cumulative_spent_wei = 0.04 ETH` (NEVER reset to 0!) -> remaining = 0.06 ETH!
+        let built2 = build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
+            .expect("restart within bounds and remaining budget succeeds");
+        let bounds2 = built2
+            .bounded_session_bounds
+            .expect("reloaded bounded_session_bounds");
+        assert_eq!(bounds2.first_target_block, 26_708_684);
+        assert_eq!(
+            bounds2.last_target_block, 26_708_693,
+            "P0-12: restart MUST NEVER shift end_block forward"
+        );
+        assert_eq!(
+            bounds2.cumulative_spent_wei, spent_before_restart,
+            "P0-12: restart MUST NEVER reset cumulative_spent_wei to 0"
+        );
+        assert_eq!(
+            built2.session_remaining_spend_wei,
+            Some(U256::from(60_000_000_000_000_000u128)),
+            "P0-12: remaining spend budget MUST deduct persisted cumulative spend"
+        );
+
+        // Restart after block window exhausted (`head_block == end_block`) MUST fail closed!
+        head_block_atom.store(26_708_693, Ordering::Release);
+        let err_expired_window =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env) {
+                Err(e) => e,
+                Ok(_) => panic!("P0-12: exhausted block window on restart must fail closed"),
+            };
+        assert!(
+            err_expired_window.contains("refusing to shift end_block forward"),
+            "err={err_expired_window}"
+        );
+
+        // Restart after spend budget exhausted (`cumulative_spent_wei == max_spend_wei`) MUST fail closed!
+        head_block_atom.store(26_708_688, Ordering::Release);
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-p012-persist".to_string(),
+                start_block: 26_708_684,
+                end_block: 26_708_693,
+                cumulative_spent_wei: "100000000000000000".to_string(),
+            },
+        )
+        .expect("persist full spend");
+        let err_exhausted_spend =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env) {
+                Err(e) => e,
+                Ok(_) => panic!("P0-12: exhausted spend budget on restart must fail closed"),
+            };
+        assert!(
+            err_exhausted_spend.contains("spend budget already exhausted"),
+            "err={err_exhausted_spend}"
+        );
+
+        // Restart with mismatched `session_id` MUST fail closed!
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-other".to_string(),
+                start_block: 26_708_684,
+                end_block: 26_708_693,
+                cumulative_spent_wei: "0".to_string(),
+            },
+        )
+        .expect("persist other session");
+        let err_mismatch =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env) {
+                Err(e) => e,
+                Ok(_) => panic!("P0-12: mismatched session_id must fail closed"),
+            };
+        assert!(err_mismatch.contains("does not match"), "err={err_mismatch}");
+
+        // Restart with corrupted JSON MUST fail closed (NEVER reset to 0)!
+        fs::write(&state_path, b"{not valid json").expect("corrupt state");
+        let err_corrupt =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env) {
+                Err(e) => e,
+                Ok(_) => panic!("P0-12: corrupted bounded-session-state.json must fail closed"),
+            };
+        assert!(err_corrupt.contains("corrupted"), "err={err_corrupt}");
 
         let _ = fs::remove_dir_all(&run_dir);
     }
