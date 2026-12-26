@@ -79,14 +79,23 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Extracts non-comment production lines (before any `#[cfg(test)]` module).
+/// Extracts non-comment production lines (stopping only at a `#[cfg(test)] mod ...` block,
+/// never at a single `#[cfg(test)]` item/import).
 fn production_code_lines(path: &Path) -> Vec<(usize, String)> {
     let text = fs::read_to_string(path).expect("read rust source");
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("#[cfg(test)]") {
-            break;
+            let next_non_empty = lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["));
+            if trimmed.contains("mod ") || next_non_empty.is_some_and(|n| n.starts_with("mod ")) {
+                break;
+            }
+            continue;
         }
         if trimmed.starts_with("//") {
             continue;
@@ -210,6 +219,50 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
     assert!(
         seed_planner_defs[0].starts_with("crates/mev-graph-enum/src/unified/seeds.rs:"),
         "UnifiedSeedPlanner must live in unified/seeds.rs, found: {seed_planner_defs:?}"
+    );
+
+    // Pre-Astra unity polish guards (#552):
+    // 1. ZERO defensive `else { 4 }` max_hops fallback in `joint_dfs.rs`.
+    let joint_dfs_lines = production_code_lines(&root.join("crates/mev-graph-enum/src/joint_dfs.rs"));
+    let joint_dfs_joined: String = joint_dfs_lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joint_dfs_joined.contains("} else {\n4\n}")
+            && !joint_dfs_joined.contains("else { 4 }"),
+        "joint_dfs.rs must never fall back to 4 hops; must use DEFAULT_UNIFIED_MAX_HOPS (6)"
+    );
+    assert!(
+        joint_dfs_joined.contains("pub fn enumerate_with_frozen_closure_slices_with_clock"),
+        "joint_dfs.rs must expose clock-injected enumerate_with_frozen_closure_slices_with_clock"
+    );
+
+    // 2. `hot_pipeline.rs` routes overlay seed packing through `UnifiedSeedPlanner`, forwards
+    //    `RuntimeClock` via `enumerate_with_frozen_closure_slices_with_clock`, uses
+    //    `UnifiedSeatSelector::select`, and never calls unclocked `enumerate_with_frozen_closure_slices(`.
+    let hot_lines = production_code_lines(&root.join("crates/mev-core/src/hot_pipeline.rs"));
+    let hot_joined: String = hot_lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        hot_joined.contains("UnifiedSeedPlanner::plan_overlay_anchors_from_slots"),
+        "hot_pipeline.rs must route overlay seed planning through UnifiedSeedPlanner"
+    );
+    assert!(
+        hot_joined.contains("enumerate_with_frozen_closure_slices_with_clock(slices, Some(clock)"),
+        "hot_pipeline.rs must forward injected RuntimeClock into closure enumeration"
+    );
+    assert!(
+        !hot_joined.contains(".enumerate_with_frozen_closure_slices("),
+        "hot_pipeline.rs must not bypass RuntimeClock with unclocked enumerate_with_frozen_closure_slices"
+    );
+    assert!(
+        hot_joined.contains("UnifiedSeatSelector::select"),
+        "hot_pipeline.rs must route seat selection through UnifiedSeatSelector"
     );
 }
 

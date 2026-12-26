@@ -29,8 +29,6 @@ use arc_swap::ArcSwapOption;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use mev_graph_enum::closure::canonical_cycle_route_key;
 use mev_graph_enum::deadline_grid_abi::{
     evaluate_pre_compute_frame_deadline, next_block_base_fee, FrameDeadlineBudgetInput,
     DEFAULT_COARSE_GRID_WETH,
@@ -44,7 +42,8 @@ use mev_graph_enum::econ_rules::{
     QuoteDependencyVersions, TokenMarkRate,
 };
 use mev_graph_enum::{
-    UnifiedEnumCycle, UnifiedSeatSelectionRequest, UnifiedSeatSelector, DEFAULT_UNIFIED_MAX_HOPS,
+    AdmittedOverlayEdge, SeedDecisionOutcome, UnifiedEnumCycle, UnifiedSeatSelectionRequest,
+    UnifiedSeatSelector, UnifiedSeedPlan, UnifiedSeedPlanner, DEFAULT_UNIFIED_MAX_HOPS,
     DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 use mev_revm::exec_facts::{
@@ -1185,7 +1184,7 @@ impl HotPipelineEngine {
             return self.finalize_frame(&input, Some(&ctx), acc, ok, out, out, Some(rsn), st, conv);
         }
 
-        let en = self.run_enum_stage(&input, &ctx, &r2, state_diff_digest, effective_deadline_ms, &cancel, &mut acc);
+        let en = self.run_enum_stage(&input, &ctx, &r2, state_diff_digest, effective_deadline_ms, &cancel, clock, &mut acc);
         if let Some((out, rsn, st)) = en.abort {
             let conv = st == StallCode::DropEnumNoCycle && frame_is_convergence_cache_eligible(&acc.exec_facts, en.table_complete, false, false);
             return self.finalize_frame(&input, Some(&ctx), acc, true, out, out, Some(rsn), st, conv);
@@ -1493,6 +1492,7 @@ impl HotPipelineEngine {
         state_diff_digest: B256,
         effective_deadline_ms: u64,
         cancel: &AtomicBool,
+        clock: &dyn RuntimeClock,
         acc: &mut FrameEvalAcc,
     ) -> EnumStageResult {
         let t0 = Instant::now();
@@ -1525,8 +1525,21 @@ impl HotPipelineEngine {
                     let st = evaluate_overlay_edge_valuation(&topo_guard, q, slot_opt.is_some(), &effective_disabled, ctx.base_quotes.get(&q.edge_id).copied(), &ctx.token_marks, &extra_marks);
                     let (status, improved) = map_valuation_status(&st);
                     enum_table.push(RecordedEnumTableEdgeFact { edge_id: q.edge_id.clone(), role, status, improved });
-                    if let (Some(slot_idx), EdgeValuationStatus::Admitted { val_num, val_den, val_float, quote_float, .. }) = (slot_opt, st) {
-                        admitted.push((slot_idx, mask, u256_to_biguint(q.amount_out), u256_to_biguint(q.amount_in), val_num, val_den, val_float, quote_float));
+                    if let (Some(slot_idx), EdgeValuationStatus::Admitted { val_num, val_den, val_float, quote_float, improved }) = (slot_opt, st) {
+                        admitted.push(AdmittedOverlayEdge {
+                            slot: slot_idx,
+                            edge_id: q.edge_id.clone(),
+                            role_mask: mask,
+                            amount_in: q.amount_in,
+                            amount_out: q.amount_out,
+                            rate_num: u256_to_biguint(q.amount_out),
+                            rate_den: u256_to_biguint(q.amount_in),
+                            val_num,
+                            val_den,
+                            val_float,
+                            quote_float,
+                            improved,
+                        });
                     }
                 }
             }
@@ -1534,13 +1547,13 @@ impl HotPipelineEngine {
                 for eid in list { enum_table.push(RecordedEnumTableEdgeFact { edge_id: eid.clone(), role: RecordedEnumTableRole::Passive, status, improved: None }); }
             }
             acc.enum_table = Some(enum_table);
-            let admitted_set: HashSet<u32> = admitted.iter().map(|s| s.0).collect();
+            let admitted_set: HashSet<u32> = admitted.iter().map(|s| s.slot).collect();
             let disabled_slots: Vec<u32> = effective_disabled.iter().filter_map(|e| slot_guard.get(e).copied()).filter(|s| !admitted_set.contains(s)).collect();
             (effective_disabled, extra_marks, admitted, disabled_slots, active_quote_map, touched_instances, !pfilter.admitted.is_empty())
         };
         // ZERO `ctx.*` RwLocks held across Rayon `HOT_POOL` enumeration (`P0` deadlock guard).
         let (raw_slot_cycles, enum_cancelled, table_complete, used_frozen) =
-            run_frozen_closure_enumeration(ctx, &disabled_slots, &admitted, has_passive, input.is_replay, effective_deadline_ms, cancel);
+            run_frozen_closure_enumeration(ctx, &disabled_slots, &admitted, has_passive, input.is_replay, effective_deadline_ms, cancel, clock);
         acc.used_frozen_closure = used_frozen;
         acc.enum_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if enum_cancelled || cancel.load(Ordering::Acquire) || !self.is_context_current(ctx) {
@@ -2146,54 +2159,64 @@ fn build_incident_base_quotes(ctx: &ActiveBlockContext, topo: &EdgeTopologyIndex
 fn run_frozen_closure_enumeration(
     ctx: &ActiveBlockContext,
     disabled_slots: &[u32],
-    admitted: &[(u32, u8, BigUint, BigUint, BigUint, BigUint, f64, f64)],
+    admitted: &[AdmittedOverlayEdge],
     has_passive: bool,
     is_replay: bool,
     effective_deadline_ms: u64,
     cancel: &AtomicBool,
+    clock: &dyn RuntimeClock,
 ) -> (Vec<(Vec<u32>, BigUint, BigUint, f64)>, bool, bool, bool) {
     let mut raw_cycles = Vec::new();
     let Some(session_arc) = ctx.joint_session.as_ref() else { return (raw_cycles, false, true, false); };
     if admitted.is_empty() { return (raw_cycles, false, true, false); }
-    let total = admitted.len() + disabled_slots.len();
-    let (mut indices, mut has_val, mut v_f, mut q_f, mut rmask) = (
-        Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total),
-    );
-    let mut words = Vec::with_capacity(admitted.len() * 8);
-    let mut offsets = Vec::with_capacity(total * 4 + 1);
-    offsets.push(0);
-    for (sidx, mask, num, den, vnum, vden, vf, qf) in admitted {
-        indices.push(*sidx); has_val.push(1); v_f.push(*vf); q_f.push(*qf); rmask.push(*mask);
-        for big in [num, den, vnum, vden] { words.extend_from_slice(&big.to_u32_digits()); offsets.push(words.len() as u32); }
+
+    const MEM_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+    let deadline_at_ms = if is_replay { f64::INFINITY } else { effective_deadline_ms as f64 };
+    // Route overlay anchor seed preparation strictly through the sole `UnifiedSeedPlanner` (`D1-B`).
+    let plan = match UnifiedSeedPlanner::plan_overlay_anchors_from_slots(
+        admitted,
+        disabled_slots,
+        true,
+        1u8,
+        deadline_at_ms,
+        Some(clock),
+        Some(cancel),
+        MEM_LIMIT_BYTES,
+    ) {
+        SeedDecisionOutcome::Ready(UnifiedSeedPlan::OverlayAnchored(plan)) => plan,
+        SeedDecisionOutcome::Cancelled => return (raw_cycles, true, false, false),
+        SeedDecisionOutcome::DeadlineHit | SeedDecisionOutcome::MemoryLimitHit => {
+            return (raw_cycles, false, false, false);
+        }
+        SeedDecisionOutcome::Ready(_) => return (raw_cycles, false, false, false),
+    };
+    if plan.active_anchor_count == 0 {
+        return (raw_cycles, false, true, true);
     }
-    for &sidx in disabled_slots {
-        indices.push(sidx); has_val.push(0); v_f.push(0.0); q_f.push(0.0); rmask.push(0);
-        let cur = words.len() as u32;
-        offsets.extend_from_slice(&[cur, cur, cur, cur]);
-    }
+
     let slices = CompactJointOverlaySlices {
-        indices: &indices, has_value: &has_val, val_float: &v_f, quote_float: &q_f,
-        bigint_words: &words, bigint_offsets: &offsets, signal_buys: &[], signal_sells: &[],
+        indices: &plan.indices, has_value: &plan.has_value, val_float: &plan.val_float, quote_float: &plan.quote_float,
+        bigint_words: &plan.bigint_words, bigint_offsets: &plan.bigint_offsets, signal_buys: &[], signal_sells: &[],
         funding_tokens: &ctx.funding_tokens, funding_empty: ctx.funding_tokens.is_empty(),
         min_spread_bps: ctx.min_spread_bps, max_hops: ctx.max_hops as f64,
         allow_repeated_pools: ctx.allow_repeated_pools, allow_repeated_tokens: ctx.allow_repeated_tokens,
         allow_protocol_repeats: ctx.allow_protocol_repeats, prefix_pruning_enabled: ctx.prefix_pruning_enabled,
         max_prefix_drawdown_bps: ctx.max_prefix_drawdown_bps, hop_tokens_per_step: ctx.hop_tokens_per_step,
-        deadline_at_ms: if is_replay { f64::INFINITY } else { effective_deadline_ms as f64 },
-        threads: hot_pool_threads() as u32, memory_limit_bytes: (256 * 1024 * 1024) as f64,
-        max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP as u32), require_overlay_edge: true,
-        overlay_role_mask: has_passive.then_some(rmask.as_slice()), required_role_mask: 1u8,
+        deadline_at_ms,
+        threads: hot_pool_threads() as u32, memory_limit_bytes: MEM_LIMIT_BYTES as f64,
+        max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP as u32), require_overlay_edge: plan.require_overlay_edge,
+        overlay_role_mask: has_passive.then_some(plan.role_mask.as_slice()), required_role_mask: plan.required_role_mask,
         cancel_flag: Some(cancel),
     };
     let guard = read_unpoisoned(session_arc);
     if !guard.is_valid() { return (raw_cycles, false, false, false); }
-    match guard.enumerate_with_frozen_closure_slices(slices, |slots, p_num, p_den| {
+    match guard.enumerate_with_frozen_closure_slices_with_clock(slices, Some(clock), |slots, p_num, p_den| {
         if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
         if p_num <= p_den || p_den.bits() == 0 { return Ok(()); }
-        let spread_num = (p_num - p_den) * BigUint::from(10_000u32);
-        let spread_bps = biguint_ratio_f64(&spread_num, p_den);
+        let spread_bps = biguint_ratio_f64(&((p_num - p_den) * BigUint::from(10_000u32)), p_den);
         if spread_bps.is_finite() && spread_bps > 0.0 {
-            raw_cycles.push((slots.iter().map(|&s| s as u32).collect(), spread_num, p_den.clone(), spread_bps));
+            // Store raw cycle product `(p_num, p_den)` identical to `UnifiedEnumKernel`.
+            raw_cycles.push((slots.iter().map(|&s| s as u32).collect(), p_num.clone(), p_den.clone(), spread_bps));
         }
         Ok(())
     }) {
@@ -2784,6 +2807,7 @@ pub fn classify_r2_failure_outcome(msg: &str, context_current: bool) -> (bool, &
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use mev_graph_enum::closure::canonical_cycle_route_key;
     use std::io::Read;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;

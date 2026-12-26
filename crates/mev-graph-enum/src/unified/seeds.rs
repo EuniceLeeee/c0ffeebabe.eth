@@ -19,7 +19,9 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use mev_contracts::clock::RuntimeClock;
 
 use crate::closure::{
     cmp_ub_desc, mul_ub_admissible, norm_rate, should_prune, FrozenClosureTable, PairSpan,
@@ -647,14 +649,21 @@ impl UnifiedSeedPlanner {
         }
     }
 
-    fn plan_overlay_anchors(
-        overlay: &FrameOverlayLayer,
+    /// Packs admitted overlay edges and disabled slots into a validated, deduplicated
+    /// [`OverlayAnchorSeedPlan`] subject to cancellation, injected [`RuntimeClock`] deadline,
+    /// and `mem_limit` bounds (`P0-3` / `D1-B`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_overlay_anchors_from_slots(
+        admitted_edges: &[super::table::AdmittedOverlayEdge],
+        disabled_slots: &[u32],
         require_overlay_edge: bool,
         required_role_mask: u8,
-        query: &UnifiedEnumQuery<'_>,
+        deadline_at_ms: f64,
+        clock: Option<&dyn RuntimeClock>,
+        cancel_flag: Option<&AtomicBool>,
         mem_limit: usize,
     ) -> SeedDecisionOutcome {
-        let total_ov = overlay.admitted_edges.len() + overlay.disabled_slots.len();
+        let total_ov = admitted_edges.len() + disabled_slots.len();
         let estimated_bytes = total_ov.saturating_mul(OVERLAY_ANCHOR_BYTES);
         if estimated_bytes > mem_limit {
             return SeedDecisionOutcome::MemoryLimitHit;
@@ -666,20 +675,17 @@ impl UnifiedSeedPlanner {
         let mut val_float: Vec<f64> = Vec::with_capacity(total_ov);
         let mut quote_float: Vec<f64> = Vec::with_capacity(total_ov);
         let mut role_mask: Vec<u8> = Vec::with_capacity(total_ov);
-        let mut bigint_words: Vec<u32> = Vec::with_capacity(overlay.admitted_edges.len() * 8);
+        let mut bigint_words: Vec<u32> = Vec::with_capacity(admitted_edges.len() * 8);
         let mut bigint_offsets: Vec<u32> = Vec::with_capacity(total_ov * 4 + 1);
         let mut active_anchor_count = 0usize;
         let mut disabled_slot_count = 0usize;
 
-        for (i, adm) in overlay.admitted_edges.iter().enumerate() {
+        for (i, adm) in admitted_edges.iter().enumerate() {
             if (i & 255) == 0 {
-                if query
-                    .cancel_flag
-                    .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
-                {
+                if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
                     return SeedDecisionOutcome::Cancelled;
                 }
-                if deadline_expired_with_clock(query.deadline_at_ms, query.clock) {
+                if deadline_expired_with_clock(deadline_at_ms, clock) {
                     return SeedDecisionOutcome::DeadlineHit;
                 }
             }
@@ -701,15 +707,12 @@ impl UnifiedSeedPlanner {
             bigint_offsets.push(bigint_words.len() as u32);
             bigint_words.extend_from_slice(&adm.val_den.to_u32_digits());
         }
-        for (i, &slot) in overlay.disabled_slots.iter().enumerate() {
+        for (i, &slot) in disabled_slots.iter().enumerate() {
             if (i & 255) == 0 {
-                if query
-                    .cancel_flag
-                    .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
-                {
+                if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
                     return SeedDecisionOutcome::Cancelled;
                 }
-                if deadline_expired_with_clock(query.deadline_at_ms, query.clock) {
+                if deadline_expired_with_clock(deadline_at_ms, clock) {
                     return SeedDecisionOutcome::DeadlineHit;
                 }
             }
@@ -743,6 +746,25 @@ impl UnifiedSeedPlanner {
             active_anchor_count,
             disabled_slot_count,
         }))
+    }
+
+    fn plan_overlay_anchors(
+        overlay: &FrameOverlayLayer,
+        require_overlay_edge: bool,
+        required_role_mask: u8,
+        query: &UnifiedEnumQuery<'_>,
+        mem_limit: usize,
+    ) -> SeedDecisionOutcome {
+        Self::plan_overlay_anchors_from_slots(
+            &overlay.admitted_edges,
+            &overlay.disabled_slots,
+            require_overlay_edge,
+            required_role_mask,
+            query.deadline_at_ms,
+            query.clock,
+            query.cancel_flag,
+            mem_limit,
+        )
     }
 
     fn plan_explicit_blockscan_pairs(

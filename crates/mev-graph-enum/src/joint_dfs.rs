@@ -1969,6 +1969,21 @@ impl JointSessionState {
     where
         F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
     {
+        self.enumerate_with_frozen_closure_slices_with_clock(overlay, None, emit)
+    }
+
+    /// Clock-injected variant of [`Self::enumerate_with_frozen_closure_slices`] forwarding
+    /// `RuntimeClock` straight into `closure.rs` deadline checks (ADR-008) with `DEFAULT_UNIFIED_MAX_HOPS` (`6`)
+    /// fallback (`P0-5`).
+    pub fn enumerate_with_frozen_closure_slices_with_clock<F>(
+        &self,
+        overlay: CompactJointOverlaySlices<'_>,
+        clock: Option<&dyn mev_contracts::RuntimeClock>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
         if !self.valid {
             return Err(err_reason(
                 "joint graph session must be initialized with reset before closure enumeration",
@@ -1976,9 +1991,9 @@ impl JointSessionState {
         }
 
         let req_max_hops = if overlay.max_hops.is_finite() && overlay.max_hops >= 2.0 {
-            (overlay.max_hops as usize).clamp(2, 6)
+            (overlay.max_hops as usize).clamp(2, crate::unified::DEFAULT_UNIFIED_MAX_HOPS)
         } else {
-            4
+            crate::unified::DEFAULT_UNIFIED_MAX_HOPS
         };
         let needed_base_hops = (req_max_hops.saturating_sub(1) as u8).clamp(1, 5);
 
@@ -2076,7 +2091,9 @@ impl JointSessionState {
         };
 
         let table = eff_state.closure_for_query(self, overlay.allow_repeated_pools)?;
-        crate::closure::enumerate_with_frozen_closure_slices(self, &table, overlay, emit)
+        crate::closure::enumerate_with_frozen_closure_slices_with_clock(
+            self, &table, overlay, clock, emit,
+        )
     }
 
     /// Native Rust `prewarm_endpoint_signals`: `< 5 ms` O(E) offer-pair discovery directly over
