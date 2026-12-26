@@ -311,9 +311,36 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "mev-submitter/src/keccak.rs must delegate to alloy_primitives::keccak256"
     );
 
-    // NOTE(@integrator-2): after merging sibling `w4c-revm-unify`, enable the permanent
-    // assertion enforcing `!root.join("crates/mev-revm/src/inproc_revm.rs").exists()` and
-    // ZERO `inproc_revm` / `InProcessRevmEngine` references across `crates/*/src/`.
+    // Audit A1: retired `crates/mev-revm/src/inproc_revm.rs` MUST NOT exist on disk, and
+    // ZERO `inproc_revm` / `InProcessRevmEngine` references may exist across `crates/*/src/`.
+    let inproc_revm_path = root.join("crates/mev-revm/src/inproc_revm.rs");
+    assert!(
+        !inproc_revm_path.exists(),
+        "retired crates/mev-revm/src/inproc_revm.rs MUST remain physically deleted (Audit A1)!"
+    );
+    for path in &prod_files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("strip root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (lineno, line) in production_code_lines(path) {
+            assert!(
+                !line.contains("inproc_revm") && !line.contains("InProcessRevmEngine"),
+                "zero references to retired inproc_revm / InProcessRevmEngine allowed in production src ({rel}:{lineno}: {line})"
+            );
+            assert!(
+                !line.contains("BootstrapClaimOpportunityProvider"),
+                "duplicate BootstrapClaimOpportunityProvider forbidden in production src ({rel}:{lineno}: {line}); use mev_core::evaluator::ReadyClaimOpportunityProvider"
+            );
+            if !rel.starts_with("crates/mev-revm/") {
+                assert!(
+                    !line.contains("fn decode_raw_eip2718_tx"),
+                    "duplicate EIP-2718 decoder fn decode_raw_eip2718_tx forbidden outside crates/mev-revm/ ({rel}:{lineno}: {line}); use mev_revm::victim_tx::decode_signed_raw_tx"
+                );
+            }
+        }
+    }
 
     // 2. Wave R4 (`D2` + `P1-04` gone forever): retired `hot_pipeline.rs` MUST NOT exist on disk,
     //    and ZERO references to `hot_pipeline` may exist anywhere in `crates/*/src/`.

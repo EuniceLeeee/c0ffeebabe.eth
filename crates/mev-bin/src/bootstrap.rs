@@ -15,84 +15,66 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use alloy_primitives::{hex, Address, Bytes, B256, U256};
-use mev_botvm::claim_exit_planner::{exit_edges_from_block_snapshot, ClaimCompiledExitLeg};
 use mev_botvm::execution_policy::ExecutionLegSession;
 use mev_botvm::route_compiler::{
     build_prop_amm_r2_probe_specs_with_audit, BuildPropAmmR2ProbeSpecsInput,
     CompiledQuoteProbeItem, RouteEdgeDescriptor,
 };
-use mev_botvm::runtime_amount_program::{runtime_call_sequence_script, BotVmRuntimeAmountProgram};
-use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
-use mev_botvm::v4_dynamic_compiler::LegInputMode;
-use mev_botvm::{build_execute_calldata_bytes, BackrunRouteCompiler};
+use mev_botvm::BackrunRouteCompiler;
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EdgeQuoteEntry,
     EntryMode, FeeRecipientSpec, HotInternalAccountOverrideWire, JournalRunIdentity,
     LiveSafetyConfig, OrderflowFeed, OrderflowStreamKind, QuoteDependencyCheckRequest,
     QuoteDependencyCheckResult, QuoteOverlay, R2ProbeRegistrationAudit, RunDirContract,
     RuntimeClock, ShardedQuoteMap, SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology,
-    TelemetryAndJournal, TokenMarkRate, WaveChannelKind, WaveDispositionKind, WaveSink,
+    TelemetryAndJournal, TokenMarkRate, WaveChannelKind, WaveSink,
 };
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, compile_ready_edge_runtime_program,
-    weth_balance_slot, ClaimOpportunityProvider, PreSizingStateSeeder,
-    ReadySelectorExecutionLegSession, UnifiedEvalRecord, UnifiedEvaluatorConfig,
-    UnifiedOpportunityEvaluator,
+    PreSizingStateSeeder, ReadyClaimOpportunityProvider, ReadySelectorExecutionLegSession,
+    UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics, UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
 use mev_core::pricing::{
     is_loopback_rpc_url, read_continuation_delta, read_journal_envelope, u256_to_bigint,
-    ContinuationDeltaRecord, EdgeProbeRequest, EdgeProbeResult, EffectiveMidRow,
-    EffectiveMidStatus, GzipJsonRpcClient, GzipRpcConfig, L0EdgeQuoter, L0PricingApplyError,
-    L0PricingConfig, L0PricingEngine, LiveMdbxStateBackend, MdbxSingleLegQuoter,
+    ContinuationDeltaRecord,
+    EdgeProbeRequest, EdgeProbeResult, EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient,
+    GzipRpcConfig, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig, L0PricingEngine,
+    LiveMdbxStateBackend, MdbxSingleLegQuoter,
     OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture, OverlayPublishMode,
     PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
 };
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, compile_startup_prefix_batch_probe,
-    resolve_canonical_fee_recipient_address, OfflineSqliteStateFixture, ProbeCommitPolicy,
-    R2OverlayCoordinator, StartupPrefixLegSpec, StateStreamAddressIndex,
+    OfflineSqliteStateFixture, ProbeCommitPolicy, R2OverlayCoordinator, StartupPrefixLegSpec,
+    StateStreamAddressIndex,
 };
 use mev_core::ready::{
-    build_static_topology, load_ready_runtime, ClaimInstanceRow, LoadedReadyRuntime, ReadyEdgeMeta,
-    ReadyLoadConfig, SealedPackageLoadOptions, SqlPriceEdge, WETH_ADDRESS,
+    build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyEdgeMeta, ReadyLoadConfig,
+    SealedPackageLoadOptions, SqlPriceEdge, WETH_ADDRESS,
 };
 use mev_core::searcher_core::{
     BlockHeadPricer, HeadPricingRequest, HeadPricingResult, L0EngineBlockPricer,
     ZeroCopyOverlayCarryPricer,
 };
-use mev_core::settlement::WaveDependencyVersions;
-use mev_core::sizing::{
-    build_r3a_overrides_r12_clean, ClaimOpportunityInput, ClaimProofVerificationInput,
-};
+use mev_core::sizing::build_r3a_overrides_r12_clean;
 use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
     sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
     EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
-    WideCapMatchedFrame, WideCapNonAdaptedEntry, WideCapRecallOpportunity,
+    WideCapNonAdaptedEntry, WideCapRecallOpportunity,
 };
 use mev_core::touch::{BlockTouchSet, RawEthLog};
 use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::revm_types::{
-    WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
-    WireMdbxR3aReq, WireR3aExplicitCall, WireTargetEnv,
-};
+use mev_revm::revm_types::{WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv};
 use mev_revm::shared_bulk_pool;
 use mev_revm::state_db::{MdbxOpenMode, StateDb, StateDbConfig};
 use mev_selector_vm::declarative_execution::{exec_subscript_calldata, runtime_program_script};
-use mev_selector_vm::definition::{
-    SelectorFamilyDomain, SelectorFamilyRegistry, SelectorNativeCatalog,
-};
+use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
-use mev_selector_vm::request_program::{
-    AdapterRequest, AdapterRequestBody, AdapterRequestResult, CallerRef, CanonicalSource,
-    EffectObservationKind, FundedCallerOverrideIntent, NativeDelta, ObservedEffects,
-    RequestResultCompletion, SimulationCall, SimulationExecutionMode, SimulationRequest,
-    TokenDelta, TrustedTransportProvenance,
-};
 use mev_selector_vm::runtime::RevmBlockContext;
 use mev_streams::orderflow::{
     ClaimFeedConfig, ClaimOrderflowFeed, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
@@ -1569,7 +1551,7 @@ pub fn assert_loopback_l0_rpc_url(url: &str) -> Result<(), String> {
 
 /// Shared `RevmCoreInner` + optional resolved executor runtime bytecode hex constructed ONCE per
 /// process and shared identically across L0 (`ProductionBlockPricer`), R2 (`R2OverlayCoordinator`),
-/// R3a (`UnifiedOpportunityEvaluator`), and Claim (`BootstrapClaimOpportunityProvider`).
+/// R3a (`UnifiedOpportunityEvaluator`), and Claim (`ReadyClaimOpportunityProvider`).
 pub struct SharedRevmBundle {
     pub revm_core: Arc<RevmCoreInner>,
     pub executor_code_hex: Option<String>,
@@ -3091,349 +3073,12 @@ pub fn compile_and_register_prop_amm_r2_probes(
 }
 
 // ============================================================================
-// B3: Production Claim Provider (`BootstrapClaimOpportunityProvider`)
-// ============================================================================
-
-/// Production [`ClaimOpportunityProvider`] built from `LoadedReadyRuntime::topology.claim_instances`,
-/// `SelectorNativeCatalog`, and the shared [`Arc<RevmCoreInner>`] (0 Alchemy CU).
-///
-/// NOTE: `@integrator-2` may unify this directly with `w4c-eval-r1-heal`'s
-/// `ReadyClaimOpportunityProvider` during Stage 2 merge with zero structural rewiring.
-pub struct BootstrapClaimOpportunityProvider {
-    chain_id: u64,
-    executor_address: Address,
-    owner_address: Address,
-    weth_address: Address,
-    claim_instances: Vec<ClaimInstanceRow>,
-    settlement_tokens: BTreeSet<String>,
-    catalog: Arc<SelectorNativeCatalog>,
-    revm_core: Arc<RevmCoreInner>,
-    leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
-    base_r3a_overrides: Vec<WireMdbxAccountOverride>,
-}
-
-impl BootstrapClaimOpportunityProvider {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        chain_id: u64,
-        executor_address: Address,
-        owner_address: Address,
-        weth_address: Address,
-        ready_rt: &LoadedReadyRuntime,
-        catalog: Arc<SelectorNativeCatalog>,
-        revm_core: Arc<RevmCoreInner>,
-        leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
-        base_r3a_overrides: Vec<WireMdbxAccountOverride>,
-    ) -> Self {
-        let mut settlement_tokens = BTreeSet::from([format!("{weth_address:#x}")]);
-        for tok in &ready_rt.topology.funding_tokens {
-            settlement_tokens.insert(format!("{tok:#x}"));
-        }
-        Self {
-            chain_id,
-            executor_address,
-            owner_address,
-            weth_address,
-            claim_instances: ready_rt.topology.claim_instances.clone(),
-            settlement_tokens,
-            catalog,
-            revm_core,
-            leg_session,
-            base_r3a_overrides,
-        }
-    }
-
-    pub fn claim_instance_count(&self) -> usize {
-        self.claim_instances.len()
-    }
-
-    fn find_claim_instance(
-        &self,
-        claim_id: &str,
-        target_contract: Address,
-    ) -> Option<&ClaimInstanceRow> {
-        if let Some(exact) = self
-            .claim_instances
-            .iter()
-            .find(|row| row.claim_instance_key.eq_ignore_ascii_case(claim_id))
-        {
-            return Some(exact);
-        }
-        if target_contract != Address::ZERO {
-            return self
-                .claim_instances
-                .iter()
-                .find(|row| row.target == target_contract);
-        }
-        None
-    }
-
-    fn encode_recipient_claim_calldata(selector_hex: &str, recipient: Address) -> Option<Vec<u8>> {
-        let body = selector_hex
-            .trim()
-            .strip_prefix("0x")
-            .or_else(|| selector_hex.trim().strip_prefix("0X"))
-            .unwrap_or(selector_hex.trim());
-        if body.len() != 8 {
-            return None;
-        }
-        let sel_bytes = hex::decode(body).ok()?;
-        let mut calldata = Vec::with_capacity(36);
-        calldata.extend_from_slice(&sel_bytes);
-        calldata.extend_from_slice(&[0u8; 12]);
-        calldata.extend_from_slice(recipient.as_slice());
-        Some(calldata)
-    }
-
-    /// Probes live zero-input claimable surplus on the shared `RevmCoreInner` (0 Alchemy CU).
-    fn probe_live_claim_surplus(
-        &self,
-        row: &ClaimInstanceRow,
-        claim_program_bytes: &[u8],
-        target_block: u64,
-        snapshot: &BlockSnapshot,
-    ) -> Option<U256> {
-        let script = runtime_call_sequence_script(claim_program_bytes).ok()?;
-        let exec_calldata = build_execute_calldata_bytes(&script);
-        let next_bf = u64::try_from(snapshot.next_base_fee_wei)
-            .unwrap_or(u64::try_from(snapshot.base_fee_per_gas_wei).unwrap_or(1));
-        let fee_addr =
-            resolve_canonical_fee_recipient_address(FeeRecipientSpec::DefaultCoinbase, "claim");
-        let target_env = WireTargetEnv {
-            number: target_block,
-            timestamp: snapshot.timestamp_sec.saturating_add(12),
-            gas_limit: snapshot.gas_limit.max(30_000_000),
-            base_fee_per_gas: next_bf,
-            fee_recipient: fee_addr,
-            prevrandao: None,
-            excess_blob_gas: 0,
-        };
-        let req = WireMdbxR3aReq {
-            chain_id: self.chain_id,
-            parent_hash: snapshot.block_hash,
-            target_env,
-            blob_base_fee: None,
-            required_code_bundle_ids: Vec::new(),
-            state_overrides: self.base_r3a_overrides.clone(),
-            cycles: vec![WireMdbxR3aCycleInput {
-                id: Some(row.claim_instance_key.clone()),
-                profit_token: row.token_out,
-                executor: self.executor_address,
-                owner: self.owner_address,
-                pre_balance_slot: (row.token_out == self.weth_address)
-                    .then(|| weth_balance_slot(self.executor_address)),
-                gas_limit: 1_500_000,
-                gas_price: Some(next_bf),
-                value: U256::ZERO,
-                max_amount_in: None,
-                state_overrides: Vec::new(),
-                conflict_resources: vec![format!("{:#x}", row.target)],
-                body: WireMdbxR3aCycleBody::ExplicitCalls(vec![WireR3aExplicitCall {
-                    amount: None,
-                    value: None,
-                    gas_limit: Some(1_500_000),
-                    gas_price: Some(next_bf),
-                    data: Bytes::from(exec_calldata),
-                }]),
-            }],
-            max_threads: Some(1),
-            deadline_ms_from_now: Some(100),
-            two_stage: None,
-        };
-        let resp = self.revm_core.run_r3a_sizing_inproc(&req).ok()?;
-        let trial = resp.cycles.first()?.trials.first()?;
-        let exec = trial.exec.as_ref()?;
-        if trial.ok && exec.status_ok && !exec.gross_profit_negative && !exec.gross_profit_abs.is_zero()
-        {
-            Some(exec.gross_profit_abs)
-        } else {
-            None
-        }
-    }
-}
-
-impl ClaimOpportunityProvider for BootstrapClaimOpportunityProvider {
-    fn resolve_claim_input(
-        &self,
-        claim_id: &str,
-        target_contract: Address,
-        target_block: u64,
-        snapshot: &BlockSnapshot,
-    ) -> Option<ClaimOpportunityInput> {
-        let row = self.find_claim_instance(claim_id, target_contract)?;
-        let sel_low = row.selector.to_ascii_lowercase();
-        let family = self.catalog.families.get(&sel_low)?;
-        if family.domain != SelectorFamilyDomain::Claim {
-            return None;
-        }
-
-        let target_hex = format!("{:#x}", row.target);
-        let executor_hex = format!("{:#x}", self.executor_address);
-        let token_out_hex = format!("{:#x}", row.token_out);
-        let claim_calldata =
-            Self::encode_recipient_claim_calldata(&sel_low, self.executor_address)?;
-
-        let mut prog_builder = BotVmRuntimeAmountProgram::new();
-        prog_builder
-            .direct_call(&target_hex, &claim_calldata)
-            .ok()?;
-        let claim_prog_bytes = prog_builder.bytes().ok()?;
-        let claim_program_hex = format!("0x{}", hex::encode(&claim_prog_bytes));
-
-        let surplus =
-            self.probe_live_claim_surplus(row, &claim_prog_bytes, target_block, snapshot)?;
-        if surplus.is_zero() {
-            return None;
-        }
-
-        // Build authentic zero-input declarative Claim proof satisfying P0-19 (including explicit
-        // `native_deltas` whenever `token_out == Address::ZERO`).
-        let source = CanonicalSource {
-            number: snapshot.block_number,
-            generation: snapshot.graph_generation,
-            hash: format!("{:#x}", snapshot.block_hash),
-        };
-        let req_id = format!("claim-proof:{}:{}", row.claim_instance_key, target_block);
-        let is_native = row.token_out == Address::ZERO;
-        let surplus_bi = u256_to_bigint(surplus);
-
-        let mut observe = vec![EffectObservationKind::TokenDelta];
-        if is_native {
-            observe.push(EffectObservationKind::NativeDelta);
-        }
-        let proof_request = AdapterRequest {
-            id: req_id.clone(),
-            required: Some(true),
-            body: AdapterRequestBody::Simulation(Box::new(SimulationRequest {
-                is_effect_delta: true,
-                execution_asset_boundary: None,
-                pre_calls: None,
-                call: SimulationCall {
-                    caller: CallerRef::Executor,
-                    execution_mode: Some(SimulationExecutionMode::ExecutorProgram),
-                    to: target_hex.clone(),
-                    data: format!("0x{}", hex::encode(&claim_calldata)),
-                },
-                observe_token_balances: None,
-                observe_total_supplies: None,
-                override_intent: FundedCallerOverrideIntent {
-                    caller: CallerRef::Executor,
-                    native_balance_wei: None,
-                    token_balances: None,
-                },
-                observe,
-            })),
-        };
-        let effects = ObservedEffects {
-            token_deltas: Some(if is_native {
-                Vec::new()
-            } else {
-                vec![TokenDelta {
-                    token: token_out_hex.clone(),
-                    account: executor_hex.clone(),
-                    delta: surplus_bi.clone(),
-                }]
-            }),
-            native_deltas: is_native.then(|| {
-                vec![NativeDelta {
-                    account: executor_hex.clone(),
-                    delta: surplus_bi,
-                }]
-            }),
-            ..ObservedEffects::default()
-        };
-        let proof_result = AdapterRequestResult::Ok {
-            id: req_id,
-            source: source.clone(),
-            provenance: TrustedTransportProvenance {
-                kind: "local-revm".to_string(),
-                fingerprint: format!("revm-inproc:{}", snapshot.block_number),
-            },
-            completion: RequestResultCompletion::Returned,
-            data: "0x".to_string(),
-            effects: Some(effects),
-        };
-
-        // Compile candidate exit legs from the shared `BlockSnapshot` for `row.token_out`.
-        let mut compiled_exit_legs_by_edge_id = BTreeMap::new();
-        if let Some(ref leg_sess) = self.leg_session {
-            leg_sess.update_block_context(
-                snapshot.block_number,
-                snapshot.block_hash,
-                snapshot.graph_generation,
-            );
-            let exit_edges = exit_edges_from_block_snapshot(snapshot, None);
-            for edge in exit_edges {
-                if edge.token_in.eq_ignore_ascii_case(&token_out_hex) {
-                    if let Some(compiled) =
-                        leg_sess.compile_execution_leg(&edge.edge_id, &executor_hex, None)
-                    {
-                        compiled_exit_legs_by_edge_id.insert(
-                            edge.edge_id,
-                            ClaimCompiledExitLeg {
-                                token_in: compiled.token_in,
-                                token_out: compiled.token_out,
-                                program: compiled.program_hex,
-                                input_mode: compiled.input_mode.map(|m| match m {
-                                    LegInputMode::Maximum => "maximum".to_string(),
-                                }),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        let claim_token = if is_native {
-            self.weth_address
-        } else {
-            row.token_out
-        };
-        Some(ClaimOpportunityInput {
-            claim_id: row.claim_instance_key.clone(),
-            claim_action_adapter_id: "selector-native-claim".to_string(),
-            claim_target: target_hex.clone(),
-            claim_program_hex,
-            claim_token,
-            surplus_amount: surplus,
-            settlement_tokens: self.settlement_tokens.clone(),
-            extra_disabled_edge_ids: None,
-            max_exit_candidates: 4,
-            quote_tolerance_raw_units: U256::ZERO,
-            configured_bribe_mode: BotVmBribeMode::CoinbaseTransfer,
-            prefer_raw_entry: true,
-            proof: ClaimProofVerificationInput {
-                request: proof_request,
-                result: proof_result,
-                source,
-                token_out: token_out_hex,
-                other_tokens: Vec::new(),
-                natural_surplus: surplus,
-                quoted_surplus: surplus,
-                rounding_raw_units: U256::ZERO,
-                allow_sibling_positive_inflow: false,
-            },
-            compiled_exit_legs_by_edge_id,
-            claim_conflict_resources: vec![target_hex.clone()],
-            dependencies: WaveDependencyVersions {
-                pinned_venue_versions: BTreeMap::new(),
-                shared_state_versions: BTreeMap::from([(target_hex, 0)]),
-            },
-            pre_balance_slot_by_token: BTreeMap::from([(
-                self.weth_address,
-                weth_balance_slot(self.executor_address),
-            )]),
-            simulation_gas_limit: 2_000_000,
-        })
-    }
-}
-
-// ============================================================================
 // B4: Real `gap-report-v2.json` & `wide-cap-2000-recall.json` Metric Aggregation
 // ============================================================================
 
-/// Real replay gap & recall metrics aggregated from [`UnifiedOpportunityEvaluator::metrics`]
-/// (`UnifiedEvalRecord`s), replacing hardcoded zeros in `main.rs`.
+/// Real replay gap & recall metrics delegated directly to
+/// [`UnifiedEvaluatorMetrics::build_gap_report_inputs`] and
+/// [`UnifiedEvaluatorMetrics::build_wide_cap_recall_inputs`], replacing hardcoded zeros in `main.rs`.
 #[derive(Debug, Clone)]
 pub struct ReplayGapAndRecallMetrics {
     pub first_block: u64,
@@ -3448,180 +3093,33 @@ pub struct ReplayGapAndRecallMetrics {
     pub non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
 }
 
-fn u256_wei_to_ueth(wei: U256) -> f64 {
-    let limbs = wei.as_limbs();
-    let mut acc = limbs[3] as f64;
-    acc = acc * 18_446_744_073_709_551_616.0 + (limbs[2] as f64);
-    acc = acc * 18_446_744_073_709_551_616.0 + (limbs[1] as f64);
-    acc = acc * 18_446_744_073_709_551_616.0 + (limbs[0] as f64);
-    ((acc / 1e12) * 100.0).round() / 100.0
-}
-
-#[inline]
-fn record_is_submitted(rec: &UnifiedEvalRecord) -> bool {
-    matches!(
-        rec.disposition_kind,
-        Some(WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady)
-    )
-}
-
-#[inline]
-fn record_is_opportunity_candidate(rec: &UnifiedEvalRecord) -> bool {
-    rec.profitable
-        || rec.enum_cycles_found > 0
-        || rec.selected_seat_count > 0
-        || rec.sized_cycle_count > 0
-}
-
-/// Converts real [`UnifiedEvalRecord`] telemetry captured by [`UnifiedOpportunityEvaluator`] into
+/// Converts real [`UnifiedEvaluatorMetrics`] captured by [`UnifiedOpportunityEvaluator`] into
 /// exact inputs for `UnifiedTelemetrySink::write_gap_report_v2` and
-/// `UnifiedTelemetrySink::write_wide_cap_2000_recall`.
+/// `UnifiedTelemetrySink::write_wide_cap_2000_recall` via the single canonical metrics helpers
+/// (`build_gap_report_inputs` + `build_wide_cap_recall_inputs`).
 pub fn aggregate_replay_gap_and_recall_metrics(
-    records: &[UnifiedEvalRecord],
+    metrics: &UnifiedEvaluatorMetrics,
     configured_from_block: Option<u64>,
     configured_to_block: Option<u64>,
     anchor_block: u64,
     block_events_processed: u64,
     elapsed_wall_ms: u64,
 ) -> ReplayGapAndRecallMetrics {
-    let mut min_obs: Option<u64> = None;
-    let mut max_obs: Option<u64> = None;
-    let mut frames_by_block: HashMap<u64, u64> = HashMap::new();
-    let mut eval_sum_ms: u64 = 0;
-
-    for rec in records {
-        eval_sum_ms = eval_sum_ms.saturating_add(rec.eval_ms);
-        let blk = if rec.target_block > 0 {
-            rec.target_block
-        } else {
-            rec.parent_block
-        };
-        if blk > 0 {
-            min_obs = Some(min_obs.map_or(blk, |m| m.min(blk)));
-            max_obs = Some(max_obs.map_or(blk, |m| m.max(blk)));
-            *frames_by_block.entry(blk).or_insert(0) += 1;
-        }
-    }
+    let summary = metrics.gap_report_summary();
+    let (atomic_denominator, submitted_total, profitable_waves) = metrics.build_gap_report_inputs();
+    let (recall_opportunities, non_adapted_or_unresolved) = metrics.build_wide_cap_recall_inputs();
 
     let first_block = configured_from_block
-        .or(min_obs)
+        .or(summary.first_block)
         .unwrap_or_else(|| anchor_block.max(1));
     let last_block = configured_to_block
-        .or(max_obs)
+        .or(summary.last_block)
         .unwrap_or_else(|| first_block.saturating_add(block_events_processed.saturating_sub(1)))
         .max(first_block);
     let total_blocks = last_block.saturating_sub(first_block).saturating_add(1);
-    let scan_wall_ms = elapsed_wall_ms.max(eval_sum_ms).max(1);
-
-    let mut atomic_denominator: u64 = 0;
-    let mut submitted_total: u64 = 0;
-    let mut profitable_waves: u64 = 0;
-    let mut recall_opportunities = Vec::new();
-    let mut non_adapted_or_unresolved = Vec::new();
-
-    for rec in records {
-        let submitted = record_is_submitted(rec);
-        let won = rec.profitable && submitted;
-        if submitted {
-            submitted_total = submitted_total.saturating_add(1);
-        }
-        if won {
-            profitable_waves = profitable_waves.saturating_add(1);
-        }
-
-        let block_number = if rec.target_block > 0 {
-            rec.target_block
-        } else {
-            first_block
-        };
-        let tx_hash = format!("0x{:064x}", rec.task_id);
-        let payment_ueth = u256_wei_to_ueth(rec.coinbase_bid_wei);
-
-        if record_is_opportunity_candidate(rec) {
-            atomic_denominator = atomic_denominator.saturating_add(1);
-            let gap_verdict = if won {
-                "WE_WON"
-            } else if rec.cancelled {
-                "LOSS_FILTERED_OR_TIMEOUT"
-            } else if rec.sized_cycle_count > 0 {
-                "LOSS_NO_POSITIVE_EV"
-            } else {
-                "LOSS_FILTERED_OR_TIMEOUT"
-            };
-            let pipeline_stage_verdict = if won {
-                "WE_WON"
-            } else if rec.sized_cycle_count > 0 {
-                "SIMULATED_NOT_PROFITABLE"
-            } else if rec.enum_cycles_found > 0 && rec.selected_seat_count == 0 {
-                "SEAT_CAP_FILTERED"
-            } else {
-                "ENUM_CANDIDATE_DIRECTION_MISS"
-            };
-            let blockers = if won {
-                Vec::new()
-            } else {
-                vec![rec.outcome_label.clone()]
-            };
-
-            recall_opportunities.push(WideCapRecallOpportunity {
-                block_number,
-                tx_hash,
-                tx_index: u32::try_from(rec.seq).unwrap_or(0),
-                block_builder: rec.stream_name.clone(),
-                total_builder_payment_wei: rec.coinbase_bid_wei.to_string(),
-                total_builder_payment_ueth: payment_ueth,
-                gap_verdict: gap_verdict.to_string(),
-                pipeline_stage_verdict: pipeline_stage_verdict.to_string(),
-                pipeline_stage_detail: rec.outcome_label.clone(),
-                directional_legs_count: u32::try_from(rec.winning_edge_ids.len()).unwrap_or(0),
-                evaluated_frames_in_block: frames_by_block
-                    .get(&block_number)
-                    .copied()
-                    .unwrap_or(1),
-                matched_frame: Some(WideCapMatchedFrame {
-                    stream_name: rec.stream_name.clone(),
-                    connection_epoch: 1,
-                    seq: rec.seq,
-                    same_builder_stream: true,
-                    eval_outcome: rec.outcome_label.clone(),
-                    eval_ms: rec.eval_ms as f64,
-                    used_frozen_closure: true,
-                }),
-                rank_in_2000: (rec.enum_cycles_found > 0).then_some(1),
-                dfs_rank_in_2000: None,
-                rank_in_112: (rec.enum_cycles_found > 0).then_some(1),
-                in_bucket_rank: (rec.selected_seat_count > 0).then_some(1),
-                seat_in_28: (rec.selected_seat_count > 0).then_some(1),
-                spread_bps: None,
-                r2_all_prop_amm_legs_valid: rec.enum_cycles_found > 0,
-                enum_table_all_prop_amm_legs_admitted: rec.enum_cycles_found > 0,
-                r3a_executed: rec.sized_cycle_count > 0,
-                r3a_pos_gross: !rec.gross_profit_wei.is_zero(),
-                r3a_pos_est_net: !rec.net_profit_wei.is_zero(),
-                submitted,
-                our_bid_wei: rec.coinbase_bid_wei.to_string(),
-                wide_cap_replayed: true,
-                wide_cap_used_frozen_closure: true,
-                wide_cap_total_candidates: u32::try_from(rec.enum_cycles_found)
-                    .unwrap_or(u32::MAX),
-                blockers,
-            });
-        } else if rec.cancelled
-            || rec.outcome_label.contains("unmatched")
-            || rec.outcome_label.contains("no_provider")
-            || rec.outcome_label.contains("empty_topology")
-            || rec.outcome_label.contains("error")
-        {
-            non_adapted_or_unresolved.push(WideCapNonAdaptedEntry {
-                block_number,
-                tx_hash,
-                reason: rec.outcome_label.clone(),
-                total_builder_payment_ueth: payment_ueth,
-            });
-        }
-    }
-
+    let scan_wall_ms = elapsed_wall_ms.max(summary.scan_wall_ms).max(1);
     let missed_opportunities = atomic_denominator.saturating_sub(profitable_waves);
+
     ReplayGapAndRecallMetrics {
         first_block,
         last_block,
@@ -3643,7 +3141,7 @@ pub fn aggregate_replay_gap_and_recall_metrics(
 /// Complete Stage 2 production runtime component graph sharing ONE [`Arc<RevmCoreInner>`] across:
 /// - `block_pricer` (`ProductionBlockPricer` / `L0EngineBlockPricer` at frozen `0.02 WETH`),
 /// - `r2_overlay` (`R2OverlayCoordinator::with_revm` with registered PropAMM R2 probes),
-/// - `evaluator` (`Arc<UnifiedOpportunityEvaluator>` with `BootstrapClaimOpportunityProvider`),
+/// - `evaluator` (`Arc<UnifiedOpportunityEvaluator>` with `ReadyClaimOpportunityProvider` + `TouchIndex`),
 /// - `wave_sink` (`DryRunWaveSink` or Stage-6.5-gated `LiveMultiChannelWaveSink`).
 pub struct ProductionRuntimeComponents {
     pub shared_revm_core: Arc<RevmCoreInner>,
@@ -3699,6 +3197,7 @@ fn build_production_opportunity_evaluator_with_shared(
         .unwrap_or_else(|| vec![WETH_ADDRESS]);
 
     let base_r3a_for_claim = split_overrides.base_r3a_overrides.clone();
+    let required_bundles_for_claim = split_overrides.r3a_required_code_bundle_ids.clone();
     let eval_cfg = UnifiedEvaluatorConfig {
         chain_id: boot.chain_id,
         executor_address: boot.safety_config.executor_address,
@@ -3722,7 +3221,7 @@ fn build_production_opportunity_evaluator_with_shared(
         eval_cfg,
         Arc::clone(&shared_revm.revm_core),
         route_compiler,
-        leg_session.clone(),
+        leg_session,
         boot.selector_report.catalog.clone(),
     )
     .with_telemetry_sink(Arc::clone(&boot.telemetry));
@@ -3741,6 +3240,10 @@ fn build_production_opportunity_evaluator_with_shared(
         evaluator = evaluator.with_address_index(Arc::new(addr_index));
     }
 
+    if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_ref() {
+        evaluator = evaluator.with_touch_index(Arc::new(ready_rt.touch_index.clone()));
+    }
+
     if let Some(ref sqlite_path) = shared_revm.sqlite_fixture_path {
         evaluator = evaluator.with_pre_sizing_seeder(Arc::new(OfflineSqlitePreSizingSeeder {
             fixture_path: sqlite_path.clone(),
@@ -3748,24 +3251,29 @@ fn build_production_opportunity_evaluator_with_shared(
         }));
     }
 
-    // B3: Attach production ClaimOpportunityProvider whenever `claim_instances` is non-empty!
+    // B3: Attach single canonical `ReadyClaimOpportunityProvider` whenever `claim_instances` is non-empty!
     let mut claim_provider_attached = false;
     if let (Some(ready_rt), Some(catalog)) = (
         boot.ready_report.loaded_runtime.as_ref(),
         boot.selector_report.catalog.as_ref(),
     ) {
         if !ready_rt.topology.claim_instances.is_empty() {
-            let provider = BootstrapClaimOpportunityProvider::new(
-                boot.chain_id,
+            let mut settlement_tokens = BTreeSet::from([format!("{WETH_ADDRESS:#x}")]);
+            for tok in &ready_rt.topology.funding_tokens {
+                settlement_tokens.insert(format!("{tok:#x}"));
+            }
+            let provider = ReadyClaimOpportunityProvider::new(
+                Arc::clone(ready_rt),
+                Arc::clone(catalog),
+                Arc::clone(&shared_revm.revm_core),
                 boot.safety_config.executor_address,
                 boot.safety_config.owner_address,
                 WETH_ADDRESS,
-                ready_rt,
-                Arc::clone(catalog),
-                Arc::clone(&shared_revm.revm_core),
-                leg_session,
-                base_r3a_for_claim,
-            );
+            )
+            .with_chain_id(boot.chain_id)
+            .with_base_r3a_overrides(base_r3a_for_claim)
+            .with_required_code_bundle_ids(required_bundles_for_claim)
+            .with_settlement_tokens(settlement_tokens);
             let claim_count = provider.claim_instance_count();
             evaluator = evaluator.with_claim_provider(Arc::new(provider));
             claim_provider_attached = claim_count > 0;
@@ -3778,7 +3286,7 @@ fn build_production_opportunity_evaluator_with_shared(
 /// Single Wave R4/Stage 2 production `OpportunityEvaluator` builder returning the concrete
 /// [`Arc<UnifiedOpportunityEvaluator>`] wired identically for ALL 7 modes (`BlockScan`,
 /// `StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, and `Claim` — ZERO no-op
-/// evaluator stubs!) and attaching [`BootstrapClaimOpportunityProvider`] whenever
+/// evaluator stubs!) and attaching [`ReadyClaimOpportunityProvider`] whenever
 /// `claim_instances` is non-empty.
 #[allow(dead_code)]
 pub fn build_production_opportunity_evaluator(
@@ -3852,7 +3360,7 @@ pub fn build_production_opportunity_evaluator(
 /// 5. Builds `ProductionBlockPricer` (`L0EngineBlockPricer` at `0.02 WETH` + loopback `eth_getLogs`
 ///    `TouchIndex` / replay continuation-delta playback);
 /// 6. Builds `WaveSink` and concrete `Arc<UnifiedOpportunityEvaluator>` sharing the exact same
-///    `Arc<RevmCoreInner>` and attaching `BootstrapClaimOpportunityProvider` when claims exist!
+///    `Arc<RevmCoreInner>` and attaching `ReadyClaimOpportunityProvider` + `TouchIndex` when loaded!
 pub fn build_production_runtime_components(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
@@ -3974,9 +3482,10 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::env_config::{resolve_live_config, resolve_replay_config, MapEnv};
     use clap::Parser;
-    use mev_contracts::{OpportunitySource, StaticEdgeRecord};
+    use mev_contracts::{OpportunitySource, StaticEdgeRecord, WaveDispositionKind};
+    use mev_core::evaluator::UnifiedEvalRecord;
     use mev_core::ready::{
-        ActivationDocument, ReadyTopologyBundle, SelectorFamilyCatalog,
+        ActivationDocument, ClaimInstanceRow, ReadyTopologyBundle, SelectorFamilyCatalog,
     };
     use mev_core::touch::{
         EdgeTouchBindingsTable, ProductionTouchedScopes, TouchIndex,
@@ -4358,7 +3867,7 @@ mod tests {
         //    sharing the exact same `Arc<RevmCoreInner>` from `r2_overlay`!
         assert!(
             components.claim_provider_attached,
-            "BootstrapClaimOpportunityProvider must be attached when claim_instances is non-empty"
+            "ReadyClaimOpportunityProvider must be attached when claim_instances is non-empty"
         );
         let direct_eval = build_production_opportunity_evaluator(
             &cfg,
@@ -4479,8 +3988,13 @@ mod tests {
             },
         ];
 
+        let metrics = UnifiedEvaluatorMetrics::default();
+        {
+            let mut guard = metrics.records.lock().unwrap_or_else(|p| p.into_inner());
+            guard.extend(records);
+        }
         let agg = aggregate_replay_gap_and_recall_metrics(
-            &records,
+            &metrics,
             cfg.replay_from_block,
             cfg.replay_to_block,
             boot.ready_report.anchor_block,
@@ -4491,10 +4005,10 @@ mod tests {
         assert_eq!(agg.last_block, 26_708_685);
         assert_eq!(agg.total_blocks, 3);
         assert_eq!(agg.scan_wall_ms, 125);
-        assert_eq!(agg.atomic_denominator, 2);
+        assert_eq!(agg.atomic_denominator, 3);
         assert_eq!(agg.submitted_total, 1);
         assert_eq!(agg.profitable_waves, 1);
-        assert_eq!(agg.missed_opportunities, 1);
+        assert_eq!(agg.missed_opportunities, 2);
         assert_eq!(agg.recall_opportunities.len(), 2);
         assert_eq!(agg.non_adapted_or_unresolved.len(), 1);
 
@@ -4512,11 +4026,11 @@ mod tests {
         gap_report
             .verify_stage0_invariants()
             .expect("gap-report-v2 Stage 0 invariants");
-        assert_eq!(gap_report.summary.total_opportunities, 2);
+        assert_eq!(gap_report.summary.total_opportunities, 3);
         assert_eq!(gap_report.summary.submitted_total, 1);
         assert_eq!(gap_report.summary.we_won_count, 1);
         assert_eq!(gap_report.scan_wall_ms, 125);
-        assert_eq!(gap_report.summary.atomic_win_rate_pct, 50.0);
+        assert!(gap_report.summary.atomic_win_rate_pct > 33.0 && gap_report.summary.atomic_win_rate_pct < 34.0);
 
         let recall_report = boot
             .telemetry

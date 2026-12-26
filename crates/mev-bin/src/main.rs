@@ -487,11 +487,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let elapsed_wall_ms = clock_for_metrics
         .now_unix_ms()
         .saturating_sub(run_start_ms);
-    let eval_records = evaluator_for_metrics.metrics().snapshot_records();
+    let _ = evaluator_for_metrics.metrics().snapshot_records();
 
     if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
         let agg = aggregate_replay_gap_and_recall_metrics(
-            &eval_records,
+            evaluator_for_metrics.metrics(),
             cfg.replay_from_block,
             cfg.replay_to_block,
             boot.ready_report.anchor_block,

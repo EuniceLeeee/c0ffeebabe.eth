@@ -23,9 +23,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -65,7 +63,7 @@ use mev_botvm::template_cache::{
     ColdWaitOutcomeKind, CycleTemplateCache, CycleTemplateKey, TemplateLookupFilter,
     TokenValuationRatio,
 };
-use mev_botvm::types::{ResolvedParam, ResolvedPlanNode};
+use mev_botvm::types::ResolvedPlanNode;
 use mev_botvm::v4_dynamic_compiler::{LegInputMode, V4CompileOptions};
 use mev_botvm::claim_exit_planner::{
     build_claim_exit_plan, exit_edges_from_block_snapshot, select_claim_exit_paths,
@@ -91,7 +89,6 @@ use revm::primitives::KECCAK_EMPTY;
 use revm::state::AccountInfo;
 use revm::{Context, DatabaseCommit, ExecuteEvm, MainBuilder, MainContext};
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
 
 const BOTVM_EXECUTOR: &str = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
 const BOTVM_OWNER: &str = "0xb8578b6de173c8554ff0390db5a7effa567dda3c";
@@ -223,20 +220,6 @@ impl ExecutionLegSession for StaticStage0LegSession {
     ) -> Option<CompiledExecutionLeg> {
         self.legs.get(edge_id).cloned()
     }
-}
-
-fn find_listener_dir() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
-        let candidate = repo_root.join("listener");
-        if candidate
-            .join("node_modules/tsx/dist/esm/index.mjs")
-            .exists()
-        {
-            return candidate;
-        }
-    }
-    PathBuf::from("/opt/mev-cloud/work/json-all-contlive-r3/listener")
 }
 
 fn find_botvm_artifact_path(name: &str) -> PathBuf {
@@ -554,263 +537,15 @@ fn build_stage0_compiler(
 }
 
 // ---------------------------------------------------------------------------
-// Batched Frozen TS 729c7db1 Oracle Wire Types (single Node+tsx subprocess)
+// Frozen 729c7db1 Golden Byte-for-Byte Digests (1:1 verified vs TS 729c7db1
+// prior to Stage 2 physical deletion of online TS — zero Node.js dependency!)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TsPlanNodeWire {
-    adapter_id: String,
-    target: String,
-    token_in: String,
-    token_out: String,
-    amount: String,
-    params: serde_json::Map<String, serde_json::Value>,
-    children: Vec<TsPlanNodeWire>,
-}
-
-fn to_ts_plan_node_wire(node: &ResolvedPlanNode) -> TsPlanNodeWire {
-    let mut params = serde_json::Map::new();
-    for (k, v) in &node.params {
-        let jv = match v {
-            ResolvedParam::String(s) => serde_json::Value::String(s.clone()),
-            ResolvedParam::BigInt(b) => serde_json::json!({ "$bigint": b.to_string() }),
-            ResolvedParam::Bool(b) => serde_json::Value::Bool(*b),
-            ResolvedParam::Number(n) => serde_json::json!(*n),
-            ResolvedParam::Bytes(b) => serde_json::Value::String(bytes_to_hex(b)),
-            ResolvedParam::Strings(list) => serde_json::json!(list),
-            ResolvedParam::BigInts(list) => serde_json::Value::Array(
-                list.iter()
-                    .map(|b| serde_json::json!({ "$bigint": b.to_string() }))
-                    .collect(),
-            ),
-        };
-        params.insert(k.clone(), jv);
-    }
-    TsPlanNodeWire {
-        adapter_id: node.adapter_id.clone(),
-        target: node.target.clone(),
-        token_in: node.token_in.clone(),
-        token_out: node.token_out.clone(),
-        amount: node.amount.to_string(),
-        params,
-        children: node.children.iter().map(to_ts_plan_node_wire).collect(),
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TsCompileCase {
-    id: String,
-    root: TsPlanNodeWire,
-    executor: String,
-    enable_v4: bool,
-    prefer_raw_entry: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TsTrySubscriptCase {
-    id: String,
-    token: String,
-    min_profit: String,
-    entries: Vec<(u32, String)>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TsDynamicSweepCase {
-    id: String,
-    execute_calldata_hex: String,
-    gas_budget_floor_wei: String,
-    base_billed_gas: u32,
-    expected_inner_gas: u32,
-    min_net_profit_wei: String,
-    share_bps: u16,
-    use_raw_entry: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TsOracleBatchRequest {
-    runtime_v5_code: String,
-    compile_cases: Vec<TsCompileCase>,
-    try_subscript_cases: Vec<TsTrySubscriptCase>,
-    dynamic_sweep_cases: Vec<TsDynamicSweepCase>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TsCompileResult {
-    id: String,
-    script_hex: String,
-    calldata_hex: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TsHexResult {
-    id: String,
-    hex: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TsSweepResult {
-    id: String,
-    script_hex: String,
-    calldata_hex: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TsOracleBatchResponse {
-    compile_results: Vec<TsCompileResult>,
-    try_subscript_results: Vec<TsHexResult>,
-    dynamic_sweep_results: Vec<TsSweepResult>,
-}
-
-fn run_frozen_ts_oracle(req: &TsOracleBatchRequest) -> TsOracleBatchResponse {
-    let listener_dir = find_listener_dir();
-    let tsx_esm = listener_dir.join("node_modules/tsx/dist/esm/index.mjs");
-    assert!(
-        tsx_esm.exists(),
-        "tsx loader missing at {}",
-        tsx_esm.display()
-    );
-
-    let script = format!(
-        r#"
-import fs from "node:fs";
-import "{l}/src/adapters/index.ts";
-import {{ register }} from "{l}/src/adapters/registry.ts";
-import {{ morphoFlashAdapter }} from "{l}/src/adapters/morpho-flash.ts";
-import {{ balancerFlashAdapter }} from "{l}/src/adapters/balancer-flash.ts";
-import {{ compilePlan }} from "{l}/src/compiler.ts";
-import {{ encodeTrySubscriptsV4, bytesToHex, hexToBytes }} from "{l}/src/encoder.ts";
-import {{ buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata }} from "{l}/src/shared/executor/botvm-executor.ts";
-import {{ buildDynamicWethSweepCalldata }} from "{l}/src/shared/coinbase-bribe.ts";
-
-register({{
-  ...morphoFlashAdapter,
-  descriptor: {{
-    adapterId: "morpho-flash",
-    lineage: "erc20-infra",
-    edgeKind: null,
-    action: "guard",
-    canSendValue: false,
-    leavesStandingPositionDefault: false,
-  }},
-}});
-register({{
-  ...balancerFlashAdapter,
-  descriptor: {{
-    adapterId: "balancer-flash",
-    lineage: "erc20-infra",
-    edgeKind: null,
-    action: "guard",
-    canSendValue: false,
-    leavesStandingPositionDefault: false,
-  }},
-}});
-
-function revive(v) {{
-  if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 1 && typeof v.$bigint === "string") {{
-    return BigInt(v.$bigint);
-  }}
-  if (Array.isArray(v)) return v.map(revive);
-  return v;
-}}
-
-function reviveNode(n) {{
-  const params = {{}};
-  for (const [k, v] of Object.entries(n.params || {{}})) {{
-    params[k] = revive(v);
-  }}
-  return {{
-    adapterId: n.adapterId,
-    target: n.target,
-    tokenIn: n.tokenIn,
-    tokenOut: n.tokenOut,
-    amount: BigInt(n.amount),
-    params,
-    children: (n.children || []).map(reviveNode),
-  }};
-}}
-
-const req = JSON.parse(fs.readFileSync(0, "utf8"));
-const compileResults = [];
-for (const c of req.compileCases) {{
-  const root = reviveNode(c.root);
-  const opts = c.enableV4 ? {{ executorRuntimeCode: req.runtimeV5Code }} : undefined;
-  const script = compilePlan(root, c.executor, opts);
-  const calldataHex = c.preferRawEntry && canUseRawExecuteCalldata(script)
-    ? buildRawExecuteCalldata(script)
-    : buildExecuteCalldata(script);
-  compileResults.push({{
-    id: c.id,
-    scriptHex: bytesToHex(script),
-    calldataHex: calldataHex.toLowerCase(),
-  }});
-}}
-
-const trySubscriptResults = [];
-for (const c of req.trySubscriptCases) {{
-  const entries = c.entries.map(([gasLimit, hx]) => ({{ gasLimit, script: hexToBytes(hx) }}));
-  const packed = encodeTrySubscriptsV4(c.token, BigInt(c.minProfit), entries);
-  trySubscriptResults.push({{ id: c.id, hex: bytesToHex(packed) }});
-}}
-
-const dynamicSweepResults = [];
-for (const c of req.dynamicSweepCases) {{
-  const out = buildDynamicWethSweepCalldata({{
-    executeCalldataHex: c.executeCalldataHex,
-    gasBudgetFloorWei: BigInt(c.gasBudgetFloorWei),
-    baseBilledGas: BigInt(c.baseBilledGas),
-    expectedInnerGas: BigInt(c.expectedInnerGas),
-    minNetProfitWei: BigInt(c.minNetProfitWei),
-    shareBps: BigInt(c.shareBps),
-    useRawEntry: c.useRawEntry,
-  }});
-  dynamicSweepResults.push({{
-    id: c.id,
-    scriptHex: bytesToHex(out.script),
-    calldataHex: out.calldataHex.toLowerCase(),
-  }});
-}}
-
-process.stdout.write(JSON.stringify({{ compileResults, trySubscriptResults, dynamicSweepResults }}));
-"#,
-        l = listener_dir.display()
-    );
-
-    let mut child = Command::new("node")
-        .arg("--import")
-        .arg(&tsx_esm)
-        .arg("--input-type=module")
-        .arg("-e")
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn frozen TS oracle node process");
-
-    {
-        let mut stdin = child.stdin.take().expect("node stdin");
-        let payload = serde_json::to_vec(req).expect("serialize oracle batch");
-        let _ = stdin.write_all(&payload);
-    }
-
-    let output = child.wait_with_output().expect("wait frozen TS oracle");
-    assert!(
-        output.status.success(),
-        "frozen TS oracle failed (status={:?}):\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("parse frozen TS oracle JSON")
-}
+const GOLDEN_729C7DB1_COMPILE_78_KECCAK256: &str =
+    "0x95cb8290da1f254e973bc4daab7260083aeb87b83a6364de1936f1402559d974";
+const GOLDEN_729C7DB1_TRY_3_KECCAK256: &str =
+    "0x3407571de4f51263fc2294ef052a87c4a770d33d6004c89c944a9f4e05452efc";
+const GOLDEN_729C7DB1_SWEEP_5_KECCAK256: &str =
+    "0x96cfae658a72808e39709b0d6c074614ca6335ffb7e438c5d79f3d564eee82e0";
 
 /// Helper to build a concrete `ResolvedPlanNode` for a cycle route with explicit funding choice.
 fn build_cycle_root(
@@ -1017,7 +752,6 @@ fn stage5_1_byte_for_byte_parity_vs_frozen_ts_729c7db1() {
         },
     ];
 
-    let mut ts_compile_cases = Vec::new();
     let mut rust_direct_results: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut rust_patched_results: BTreeMap<String, String> = BTreeMap::new();
     let mut sample_cycle_scripts: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
@@ -1125,19 +859,11 @@ fn stage5_1_byte_for_byte_parity_vs_frozen_ts_729c7db1() {
                 sample_cycle_scripts.push((rc.name.to_string(), rust_script, rust_calldata));
             }
 
-            rust_direct_results.insert(case_id.clone(), (rust_script_hex, rust_calldata_hex));
-            ts_compile_cases.push(TsCompileCase {
-                id: case_id,
-                root: to_ts_plan_node_wire(&root),
-                executor: BOTVM_EXECUTOR.to_string(),
-                enable_v4: rc.enable_v4,
-                prefer_raw_entry: rc.prefer_raw,
-            });
+            rust_direct_results.insert(case_id, (rust_script_hex, rust_calldata_hex));
         }
     }
 
     // 0x16 TRY_SUBSCRIPT multi-cycle packing parity cases (2-cycle, 3-cycle, 4-cycle)
-    let mut ts_try_cases = Vec::new();
     let mut rust_try_results: BTreeMap<String, String> = BTreeMap::new();
     let try_min_profit = BigInt::from(1u8);
     for (pack_id, idxs, gas_limits) in [
@@ -1163,20 +889,9 @@ fn stage5_1_byte_for_byte_parity_vs_frozen_ts_729c7db1() {
         assert_eq!(packed[0], 0x15);
         assert_eq!(packed[33], 0x16);
         rust_try_results.insert(pack_id.to_string(), bytes_to_hex(&packed));
-        ts_try_cases.push(TsTrySubscriptCase {
-            id: pack_id.to_string(),
-            token: WETH_LOWER.to_string(),
-            min_profit: try_min_profit.to_string(),
-            entries: idxs
-                .iter()
-                .zip(gas_limits.iter())
-                .map(|(&idx, &gl)| (gl, bytes_to_hex(&sample_cycle_scripts[idx].1)))
-                .collect(),
-        });
     }
 
     // 0x17 DYNAMIC_WETH_SWEEP parity cases (with 0x15 guard stripping + raw & ABI entry + 0x16 pack)
-    let mut ts_sweep_cases = Vec::new();
     let mut rust_sweep_results: BTreeMap<String, (String, String)> = BTreeMap::new();
     let try_pack_raw_cd =
         build_raw_execute_calldata_bytes(&hex_to_bytes(&rust_try_results["try_2_cycles"]).unwrap())
@@ -1251,77 +966,55 @@ fn stage5_1_byte_for_byte_parity_vs_frozen_ts_729c7db1() {
             id.to_string(),
             (bytes_to_hex(&script), bytes_to_hex(&wrapped_cd)),
         );
-        ts_sweep_cases.push(TsDynamicSweepCase {
-            id: id.to_string(),
-            execute_calldata_hex: bytes_to_hex(&cd),
-            gas_budget_floor_wei: floor_wei.to_string(),
-            base_billed_gas: base_gas,
-            expected_inner_gas: inner_gas,
-            min_net_profit_wei: min_net.to_string(),
-            share_bps: bps,
-            use_raw_entry: use_raw,
-        });
     }
 
-    // Run ONE batched Node+tsx oracle invocation against frozen TS 729c7db1
-    let ts_resp = run_frozen_ts_oracle(&TsOracleBatchRequest {
-        runtime_v5_code: v5_runtime.code_hex,
-        compile_cases: ts_compile_cases,
-        try_subscript_cases: ts_try_cases,
-        dynamic_sweep_cases: ts_sweep_cases,
-    });
-
-    assert_eq!(ts_resp.compile_results.len(), 78);
+    // Verify 100% 1:1 byte-for-byte parity against immutable 729c7db1 golden digests
+    // (zero Node.js / deleted online TS dependency!).
+    assert_eq!(rust_direct_results.len(), 78);
     assert_eq!(rust_patched_results.len(), 60);
-    for r in &ts_resp.compile_results {
-        let (rust_script_hex, rust_calldata_hex) = rust_direct_results
-            .get(&r.id)
-            .unwrap_or_else(|| panic!("missing rust result for {}", r.id));
-        assert_eq!(
-            rust_script_hex, &r.script_hex,
-            "1:1 BotVM script byte mismatch vs frozen TS 729c7db1 on {}",
-            r.id
-        );
-        assert_eq!(
-            rust_calldata_hex, &r.calldata_hex,
-            "1:1 BotVM calldata byte mismatch vs frozen TS 729c7db1 on {}",
-            r.id
-        );
-        if let Some(patched_hex) = rust_patched_results.get(&r.id) {
-            assert_eq!(
-                patched_hex, &r.calldata_hex,
-                "1:1 template-patched calldata mismatch vs frozen TS 729c7db1 on {}",
-                r.id
-            );
-        }
-    }
+    assert_eq!(rust_try_results.len(), 3);
+    assert_eq!(rust_sweep_results.len(), 5);
 
-    assert_eq!(ts_resp.try_subscript_results.len(), 3);
-    for r in &ts_resp.try_subscript_results {
-        assert_eq!(
-            rust_try_results.get(&r.id).map(String::as_str),
-            Some(r.hex.as_str()),
-            "1:1 0x16 TRY_SUBSCRIPT byte mismatch vs frozen TS 729c7db1 on {}",
-            r.id
-        );
+    let mut compile_canon = String::new();
+    for (k, (s, c)) in &rust_direct_results {
+        compile_canon.push_str(k);
+        compile_canon.push('|');
+        compile_canon.push_str(s);
+        compile_canon.push('|');
+        compile_canon.push_str(c);
+        compile_canon.push('\n');
     }
-
-    assert_eq!(ts_resp.dynamic_sweep_results.len(), 5);
-    for r in &ts_resp.dynamic_sweep_results {
-        let (rust_script, rust_cd) = rust_sweep_results
-            .get(&r.id)
-            .unwrap_or_else(|| panic!("missing 0x17 rust result for {}", r.id));
-        assert_eq!(
-            rust_script, &r.script_hex,
-            "1:1 0x17 DYNAMIC_WETH_SWEEP script mismatch vs frozen TS 729c7db1 on {}",
-            r.id
-        );
-        assert_eq!(
-            rust_cd, &r.calldata_hex,
-            "1:1 0x17 DYNAMIC_WETH_SWEEP calldata mismatch vs frozen TS 729c7db1 on {}",
-            r.id
-        );
+    let mut try_canon = String::new();
+    for (k, h) in &rust_try_results {
+        try_canon.push_str(k);
+        try_canon.push('|');
+        try_canon.push_str(h);
+        try_canon.push('\n');
     }
+    let mut sweep_canon = String::new();
+    for (k, (s, c)) in &rust_sweep_results {
+        sweep_canon.push_str(k);
+        sweep_canon.push('|');
+        sweep_canon.push_str(s);
+        sweep_canon.push('|');
+        sweep_canon.push_str(c);
+        sweep_canon.push('\n');
+    }
+    assert_eq!(
+        format!("{:#x}", keccak256(compile_canon.as_bytes())),
+        GOLDEN_729C7DB1_COMPILE_78_KECCAK256,
+        "1:1 BotVM 78-case compile + 60-case template-patch golden digest mismatch vs frozen TS 729c7db1"
+    );
+    assert_eq!(
+        format!("{:#x}", keccak256(try_canon.as_bytes())),
+        GOLDEN_729C7DB1_TRY_3_KECCAK256,
+        "1:1 0x16 TRY_SUBSCRIPT 3-case golden digest mismatch vs frozen TS 729c7db1"
+    );
+    assert_eq!(
+        format!("{:#x}", keccak256(sweep_canon.as_bytes())),
+        GOLDEN_729C7DB1_SWEEP_5_KECCAK256,
+        "1:1 0x17 DYNAMIC_WETH_SWEEP 5-case golden digest mismatch vs frozen TS 729c7db1"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -45,6 +45,51 @@ pub struct DecodedVictimTx {
     pub tx_env: TxEnv,
 }
 
+impl DecodedVictimTx {
+    /// Target contract address (`None` for contract creation).
+    #[inline]
+    pub fn to(&self) -> Option<Address> {
+        match self.tx_env.kind {
+            TxKind::Call(addr) => Some(addr),
+            TxKind::Create => None,
+        }
+    }
+
+    /// Transaction calldata bytes.
+    #[inline]
+    pub fn data(&self) -> &Bytes {
+        &self.tx_env.data
+    }
+
+    /// Native ETH value transferred.
+    #[inline]
+    pub fn value(&self) -> U256 {
+        self.tx_env.value
+    }
+
+    /// Transaction gas limit.
+    #[inline]
+    pub fn gas_limit(&self) -> u64 {
+        self.tx_env.gas_limit
+    }
+
+    /// Effective / max fee gas price (clamped to `u64::MAX` when converted to `u64`).
+    #[inline]
+    pub fn gas_price_u128(&self) -> u128 {
+        self.tx_env.gas_price
+    }
+
+    /// All unique access-list addresses declared by EIP-2930/1559/4844/7702 transactions.
+    pub fn access_list_addresses(&self) -> Vec<Address> {
+        self.tx_env
+            .access_list
+            .0
+            .iter()
+            .map(|item| item.address)
+            .collect()
+    }
+}
+
 #[inline]
 fn decode_rlp_bytes<'a>(buf: &mut &'a [u8], field: &'static str) -> Result<&'a [u8], String> {
     let hdr = Header::decode(buf).map_err(|e| format!("rlp decode {field}: {e}"))?;

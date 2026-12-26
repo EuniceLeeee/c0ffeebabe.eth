@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-use alloy_rlp::{Encodable, Header};
 use indexmap::IndexMap;
 use mev_botvm::adapters::AdapterRegistry;
 use mev_botvm::claim_exit_planner::{
@@ -61,10 +60,11 @@ use mev_revm::exec_facts::{
 };
 use mev_revm::revm_core::RevmCoreInner;
 use mev_revm::revm_types::{
-    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeReq,
-    WireMdbxR2CallInput, WireMdbxR2EnvelopeInput, WireMdbxR2Req, WireTargetEnv,
+    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxR2CallInput,
+    WireMdbxR2EnvelopeInput, WireMdbxR2Req, WireTargetEnv, WireVictimCallInput, WireVictimTxSimReq,
 };
 use mev_revm::try_acquire_hot_pool_permit;
+use mev_revm::victim_tx::decode_signed_raw_tx;
 use mev_selector_vm::declarative_execution::{
     encode_declarative_call, fast_balance_of_calldata, hex_to_bytes_strict, runtime_program_script,
     DeclarativeExecutionOptions, RuntimeAmountProgram, RuntimeCallOptions, RuntimeMathOp,
@@ -78,8 +78,6 @@ use mev_selector_vm::request_program::{
 };
 use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
 use num_bigint::{BigInt, BigUint};
-use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
-use secp256k1::{Message, Secp256k1};
 use serde_json::Value;
 
 use crate::r2_overlay::{
@@ -686,339 +684,6 @@ pub trait VictimTxR1Simulator: Send + Sync {
     fn simulate_victim_r1(&self, req: &VictimTxR1Request<'_>) -> Result<VictimTxR1Outcome, String>;
 }
 
-/// Decoded Ethereum transaction fields extracted from raw EIP-2718 / legacy RLP bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedVictimTx {
-    pub tx_type: u8,
-    pub from: Address,
-    pub to: Option<Address>,
-    pub data: Bytes,
-    pub value: U256,
-    pub gas_limit: u64,
-    pub gas_price: Option<u64>,
-    pub access_list_addresses: Vec<Address>,
-}
-
-fn rlp_next_item<'a>(buf: &mut &'a [u8]) -> Result<(Header, &'a [u8], &'a [u8]), String> {
-    let start = *buf;
-    let header = Header::decode(buf).map_err(|e| format!("rlp header decode failed: {e}"))?;
-    if buf.len() < header.payload_length {
-        return Err("rlp item truncated".to_string());
-    }
-    let (payload, rest) = buf.split_at(header.payload_length);
-    let raw_len = start.len().saturating_sub(rest.len());
-    let raw_item = &start[..raw_len];
-    *buf = rest;
-    Ok((header, payload, raw_item))
-}
-
-fn rlp_next_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    let (hdr, payload, _) = rlp_next_item(buf)?;
-    if hdr.list {
-        return Err("expected rlp byte string, got list".to_string());
-    }
-    Ok(payload)
-}
-
-fn rlp_bytes_to_u64(bytes: &[u8]) -> Result<u64, String> {
-    if bytes.len() > 8 {
-        return Err("rlp integer overflows u64".to_string());
-    }
-    let mut acc = 0u64;
-    for &b in bytes {
-        acc = (acc << 8) | u64::from(b);
-    }
-    Ok(acc)
-}
-
-fn rlp_bytes_to_u256(bytes: &[u8]) -> Result<U256, String> {
-    if bytes.len() > 32 {
-        return Err("rlp integer overflows u256".to_string());
-    }
-    let mut padded = [0u8; 32];
-    padded[32 - bytes.len()..].copy_from_slice(bytes);
-    Ok(U256::from_be_bytes(padded))
-}
-
-fn rlp_parse_access_list_addresses(mut payload: &[u8]) -> Vec<Address> {
-    let mut out = Vec::new();
-    while !payload.is_empty() {
-        let Ok((hdr, mut entry_buf, _)) = rlp_next_item(&mut payload) else {
-            break;
-        };
-        if !hdr.list {
-            continue;
-        }
-        if let Ok(addr_bytes) = rlp_next_bytes(&mut entry_buf) {
-            if addr_bytes.len() == 20 {
-                out.push(Address::from_slice(addr_bytes));
-            }
-        }
-    }
-    out
-}
-
-fn recover_eth_sender_from_sig(sighash: B256, y_parity: u8, r: U256, s: U256) -> Option<Address> {
-    if y_parity > 1 || r.is_zero() || s.is_zero() {
-        return None;
-    }
-    let rec_id = RecoveryId::try_from(i32::from(y_parity)).ok()?;
-    let mut compact = [0u8; 64];
-    compact[..32].copy_from_slice(&r.to_be_bytes::<32>());
-    compact[32..].copy_from_slice(&s.to_be_bytes::<32>());
-    let rec_sig = RecoverableSignature::from_compact(&compact, rec_id).ok()?;
-    let pubkey = Secp256k1::verification_only()
-        .recover_ecdsa(Message::from_digest(sighash.0), &rec_sig)
-        .ok()?;
-    let hash = keccak256(&pubkey.serialize_uncompressed()[1..]);
-    Some(Address::from_slice(&hash[12..]))
-}
-
-/// Decodes a raw signed EIP-2718 (legacy, EIP-2930, EIP-1559, EIP-4844, EIP-7702) transaction
-/// using pure-Rust `alloy_rlp` + `secp256k1` (ZERO `unsafe`, ZERO `.unwrap()`).
-pub fn decode_raw_eip2718_tx(
-    raw_tx: &[u8],
-    fallback_from: Option<Address>,
-    fallback_to: Option<Address>,
-) -> Result<DecodedVictimTx, String> {
-    if raw_tx.is_empty() {
-        return Err("empty raw_tx bytes".to_string());
-    }
-    let first = raw_tx[0];
-    if first >= 0xc0 {
-        // Legacy RLP list: [nonce, gasPrice, gasLimit, to, value, data, v, r, s]
-        let mut cursor = raw_tx;
-        let (outer, mut body, _) = rlp_next_item(&mut cursor)?;
-        if !outer.list {
-            return Err("legacy raw_tx is not an RLP list".to_string());
-        }
-        let (_, _, nonce_raw) = rlp_next_item(&mut body)?;
-        let (gp_hdr, gp_bytes, gp_raw) = rlp_next_item(&mut body)?;
-        if gp_hdr.list {
-            return Err("legacy tx gasPrice must be bytes".to_string());
-        }
-        let gas_price = rlp_bytes_to_u64(gp_bytes).ok();
-        let (gl_hdr, gl_bytes, gl_raw) = rlp_next_item(&mut body)?;
-        if gl_hdr.list {
-            return Err("legacy tx gasLimit must be bytes".to_string());
-        }
-        let gas_limit = rlp_bytes_to_u64(gl_bytes)?.max(21_000);
-        let (to_hdr, to_bytes, to_raw) = rlp_next_item(&mut body)?;
-        if to_hdr.list {
-            return Err("legacy tx to must be bytes".to_string());
-        }
-        let to = match to_bytes.len() {
-            0 => fallback_to,
-            20 => Some(Address::from_slice(to_bytes)),
-            _ => return Err("invalid legacy tx to address length".to_string()),
-        };
-        let (val_hdr, val_bytes, val_raw) = rlp_next_item(&mut body)?;
-        if val_hdr.list {
-            return Err("legacy tx value must be bytes".to_string());
-        }
-        let value = rlp_bytes_to_u256(val_bytes)?;
-        let (data_hdr, data_bytes, data_raw) = rlp_next_item(&mut body)?;
-        if data_hdr.list {
-            return Err("legacy tx data must be bytes".to_string());
-        }
-        let data = Bytes::copy_from_slice(data_bytes);
-
-        let recovered = if !body.is_empty() {
-            let v_val = rlp_bytes_to_u64(rlp_next_bytes(&mut body)?).ok();
-            let r_val = rlp_next_bytes(&mut body)
-                .and_then(rlp_bytes_to_u256)
-                .ok();
-            let s_val = rlp_next_bytes(&mut body)
-                .and_then(rlp_bytes_to_u256)
-                .ok();
-            match (v_val, r_val, s_val) {
-                (Some(v), Some(r), Some(s)) => {
-                    let (y_parity, chain_id_opt) = if v >= 35 {
-                        (((v - 35) % 2) as u8, Some((v - 35) / 2))
-                    } else if v == 27 || v == 28 {
-                        ((v - 27) as u8, None)
-                    } else {
-                        ((v & 1) as u8, None)
-                    };
-                    let mut unsigned_payload = Vec::with_capacity(
-                        nonce_raw.len()
-                            + gp_raw.len()
-                            + gl_raw.len()
-                            + to_raw.len()
-                            + val_raw.len()
-                            + data_raw.len()
-                            + 16,
-                    );
-                    unsigned_payload.extend_from_slice(nonce_raw);
-                    unsigned_payload.extend_from_slice(gp_raw);
-                    unsigned_payload.extend_from_slice(gl_raw);
-                    unsigned_payload.extend_from_slice(to_raw);
-                    unsigned_payload.extend_from_slice(val_raw);
-                    unsigned_payload.extend_from_slice(data_raw);
-                    if let Some(cid) = chain_id_opt {
-                        cid.encode(&mut unsigned_payload);
-                        0u8.encode(&mut unsigned_payload);
-                        0u8.encode(&mut unsigned_payload);
-                    }
-                    let hdr = Header {
-                        list: true,
-                        payload_length: unsigned_payload.len(),
-                    };
-                    let mut encoded = Vec::with_capacity(hdr.length() + unsigned_payload.len());
-                    hdr.encode(&mut encoded);
-                    encoded.extend_from_slice(&unsigned_payload);
-                    recover_eth_sender_from_sig(keccak256(&encoded), y_parity, r, s)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        let from = recovered
-            .or_else(|| fallback_from.filter(|a| !a.is_zero()))
-            .ok_or_else(|| "unable to recover legacy victim tx sender".to_string())?;
-        return Ok(DecodedVictimTx {
-            tx_type: 0,
-            from,
-            to,
-            data,
-            value,
-            gas_limit,
-            gas_price,
-            access_list_addresses: Vec::new(),
-        });
-    }
-
-    // Typed EIP-2718 transaction (`0x01`, `0x02`, `0x03`, `0x04`).
-    let tx_type = first;
-    if !matches!(tx_type, 1..=4) {
-        return Err(format!("unsupported EIP-2718 tx type: 0x{tx_type:02x}"));
-    }
-    let mut cursor = &raw_tx[1..];
-    let (outer, mut body, _) = rlp_next_item(&mut cursor)?;
-    if !outer.list {
-        return Err(format!("typed tx 0x{tx_type:02x} payload is not an RLP list"));
-    }
-    let (_, _, cid_raw) = rlp_next_item(&mut body)?;
-    let (_, _, nonce_raw) = rlp_next_item(&mut body)?;
-    let mut unsigned_items: Vec<&[u8]> = vec![cid_raw, nonce_raw];
-
-    let gas_price = if tx_type == 1 {
-        let (gp_hdr, gp_bytes, gp_raw) = rlp_next_item(&mut body)?;
-        if gp_hdr.list {
-            return Err("eip2930 gasPrice must be bytes".to_string());
-        }
-        unsigned_items.push(gp_raw);
-        rlp_bytes_to_u64(gp_bytes).ok()
-    } else {
-        let (_, _, prio_raw) = rlp_next_item(&mut body)?;
-        let (mf_hdr, mf_bytes, mf_raw) = rlp_next_item(&mut body)?;
-        if mf_hdr.list {
-            return Err("eip1559 maxFeePerGas must be bytes".to_string());
-        }
-        unsigned_items.push(prio_raw);
-        unsigned_items.push(mf_raw);
-        rlp_bytes_to_u64(mf_bytes).ok()
-    };
-
-    let (gl_hdr, gl_bytes, gl_raw) = rlp_next_item(&mut body)?;
-    if gl_hdr.list {
-        return Err("typed tx gasLimit must be bytes".to_string());
-    }
-    let gas_limit = rlp_bytes_to_u64(gl_bytes)?.max(21_000);
-    unsigned_items.push(gl_raw);
-
-    let (to_hdr, to_bytes, to_raw) = rlp_next_item(&mut body)?;
-    if to_hdr.list {
-        return Err("typed tx to must be bytes".to_string());
-    }
-    let to = match to_bytes.len() {
-        0 => fallback_to,
-        20 => Some(Address::from_slice(to_bytes)),
-        _ => return Err("invalid typed tx to address length".to_string()),
-    };
-    unsigned_items.push(to_raw);
-
-    let (val_hdr, val_bytes, val_raw) = rlp_next_item(&mut body)?;
-    if val_hdr.list {
-        return Err("typed tx value must be bytes".to_string());
-    }
-    let value = rlp_bytes_to_u256(val_bytes)?;
-    unsigned_items.push(val_raw);
-
-    let (data_hdr, data_bytes, data_raw) = rlp_next_item(&mut body)?;
-    if data_hdr.list {
-        return Err("typed tx data must be bytes".to_string());
-    }
-    let data = Bytes::copy_from_slice(data_bytes);
-    unsigned_items.push(data_raw);
-
-    let (al_hdr, al_payload, al_raw) = rlp_next_item(&mut body)?;
-    if !al_hdr.list {
-        return Err("typed tx accessList must be list".to_string());
-    }
-    let access_list_addresses = rlp_parse_access_list_addresses(al_payload);
-    unsigned_items.push(al_raw);
-
-    if tx_type == 3 {
-        let (_, _, max_blob_raw) = rlp_next_item(&mut body)?;
-        let (_, _, blob_hashes_raw) = rlp_next_item(&mut body)?;
-        unsigned_items.push(max_blob_raw);
-        unsigned_items.push(blob_hashes_raw);
-    } else if tx_type == 4 {
-        let (_, _, auth_list_raw) = rlp_next_item(&mut body)?;
-        unsigned_items.push(auth_list_raw);
-    }
-
-    let recovered = if !body.is_empty() {
-        let yp = rlp_next_bytes(&mut body)
-            .and_then(rlp_bytes_to_u64)
-            .ok()
-            .and_then(|v| u8::try_from(v).ok());
-        let r_val = rlp_next_bytes(&mut body)
-            .and_then(rlp_bytes_to_u256)
-            .ok();
-        let s_val = rlp_next_bytes(&mut body)
-            .and_then(rlp_bytes_to_u256)
-            .ok();
-        match (yp, r_val, s_val) {
-            (Some(y_parity), Some(r), Some(s)) => {
-                let payload_len: usize = unsigned_items.iter().map(|s| s.len()).sum();
-                let hdr = Header {
-                    list: true,
-                    payload_length: payload_len,
-                };
-                let mut preimage = Vec::with_capacity(1 + hdr.length() + payload_len);
-                preimage.push(tx_type);
-                hdr.encode(&mut preimage);
-                for item in &unsigned_items {
-                    preimage.extend_from_slice(item);
-                }
-                recover_eth_sender_from_sig(keccak256(&preimage), y_parity, r, s)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let from = recovered
-        .or_else(|| fallback_from.filter(|a| !a.is_zero()))
-        .ok_or_else(|| format!("unable to recover typed tx 0x{tx_type:02x} sender"))?;
-
-    Ok(DecodedVictimTx {
-        tx_type,
-        from,
-        to,
-        data,
-        value,
-        gas_limit,
-        gas_price,
-        access_list_addresses,
-    })
-}
-
 fn parse_hex_bytes_opt(raw: &str) -> Option<Bytes> {
     let trimmed = raw.trim();
     let body = trimmed
@@ -1182,21 +847,22 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                         out.touched_addresses.insert(addr);
                     } else if let Some(raw) = parse_hex_bytes_opt(s) {
                         if raw.len() >= 16 {
-                            if let Ok(dec) = decode_raw_eip2718_tx(&raw, None, None) {
-                                if let Some(to) = dec.to {
+                            if let Ok(dec) = decode_signed_raw_tx(&raw, 0) {
+                                if let Some(to) = dec.to() {
+                                    let al_addrs = dec.access_list_addresses();
                                     out.touched_addresses.insert(to);
-                                    for &a in &dec.access_list_addresses {
+                                    for &a in &al_addrs {
                                         out.touched_addresses.insert(a);
                                     }
                                     out.calls.push(ExtractedVictimCall {
-                                        from: dec.from,
+                                        from: dec.sender,
                                         to,
-                                        data: dec.data,
-                                        value: dec.value,
-                                        gas_limit: dec.gas_limit,
-                                        gas_price: dec.gas_price,
+                                        data: dec.data().clone(),
+                                        value: dec.value(),
+                                        gas_limit: dec.gas_limit().max(21_000),
+                                        gas_price: u64::try_from(dec.gas_price_u128()).ok(),
                                         raw_tx: Some(raw),
-                                        access_list_addresses: dec.access_list_addresses,
+                                        access_list_addresses: al_addrs,
                                     });
                                 }
                             }
@@ -1220,29 +886,26 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                 if let Some(s) = obj.get(raw_key).and_then(Value::as_str) {
                     if let Some(raw) = parse_hex_bytes_opt(s) {
                         if raw.len() >= 16 {
-                            let fb_from = obj
-                                .get("from")
-                                .and_then(Value::as_str)
-                                .and_then(parse_address_strict);
                             let fb_to = obj
                                 .get("to")
                                 .and_then(Value::as_str)
                                 .and_then(parse_address_strict);
-                            if let Ok(dec) = decode_raw_eip2718_tx(&raw, fb_from, fb_to) {
-                                if let Some(to) = dec.to {
+                            if let Ok(dec) = decode_signed_raw_tx(&raw, 0) {
+                                if let Some(to) = dec.to().or(fb_to) {
+                                    let al_addrs = dec.access_list_addresses();
                                     out.touched_addresses.insert(to);
-                                    for &a in &dec.access_list_addresses {
+                                    for &a in &al_addrs {
                                         out.touched_addresses.insert(a);
                                     }
                                     out.calls.push(ExtractedVictimCall {
-                                        from: dec.from,
+                                        from: dec.sender,
                                         to,
-                                        data: dec.data,
-                                        value: dec.value,
-                                        gas_limit: dec.gas_limit,
-                                        gas_price: dec.gas_price,
+                                        data: dec.data().clone(),
+                                        value: dec.value(),
+                                        gas_limit: dec.gas_limit().max(21_000),
+                                        gas_price: u64::try_from(dec.gas_price_u128()).ok(),
                                         raw_tx: Some(raw),
-                                        access_list_addresses: dec.access_list_addresses,
+                                        access_list_addresses: al_addrs,
                                     });
                                 }
                             }
@@ -1362,13 +1025,12 @@ impl RevmVictimTxR1Simulator {
         &self.revm_core
     }
 
-    /// Executes one decoded/raw victim transaction against `self.revm_core` on `bee6ae33`.
+    /// Executes one signed raw EIP-2718 or pre-decoded victim transaction directly via the
+    /// sole canonical [`RevmCoreInner::simulate_victim_tx_inproc`] (`mev-revm`), capturing exact
+    /// `CanonicalStateDiff`, emitted `RawEthLog`s, `touched_addresses`, `gas_used`, and status.
     ///
-    /// **Merge hook for `@integrator-2` (`w4c-revm-unify`)**: once `RevmCoreInner::simulate_victim_tx_inproc`
-    /// is merged from `wt/w4c-revm-unify`, replace the body below with a 5-line delegation to
-    /// `self.revm_core.simulate_victim_tx_inproc(&WireVictimTxSimReq { ... })`, mapping
-    /// `WireVictimTxSimOutcome` (`state_diff`, `touched_addresses`, `logs`, `status`, `gas_used`)
-    /// directly into [`VictimTxR1Outcome`]!
+    /// NOTE: Caller (`simulate_victim_r1`) already holds the R-29 `HotPoolTier` permit, so
+    /// `enforce_hot_pool_tier` is `None` here to avoid double-acquiring a bounded permit.
     #[allow(clippy::too_many_arguments)]
     fn simulate_single_victim_call_inproc(
         &self,
@@ -1383,83 +1045,68 @@ impl RevmVictimTxR1Simulator {
         gas_limit: u64,
         gas_price: Option<u64>,
         raw_tx_opt: Option<&Bytes>,
-        deadline_ms_from_now: Option<u64>,
+        _deadline_ms_from_now: Option<u64>,
     ) -> Result<VictimTxR1Outcome, String> {
-        let _ = raw_tx_opt; // Ready merge hook for `WireVictimTxSimReq::raw_tx` in `w4c-revm-unify`.
-        let wire_req = WireMdbxDirtyEdgeReq {
+        let (raw_tx, call_input) = match raw_tx_opt.filter(|b| !b.is_empty()) {
+            Some(raw) => (raw.clone(), None),
+            None => (
+                Bytes::new(),
+                Some(WireVictimCallInput {
+                    from,
+                    to: Some(to),
+                    data,
+                    value,
+                    gas_limit: gas_limit.max(21_000),
+                    gas_price: Some(u128::from(gas_price.unwrap_or(target_env.base_fee_per_gas))),
+                    nonce: None,
+                }),
+            ),
+        };
+        let sim_req = WireVictimTxSimReq {
             chain_id,
             parent_hash,
             target_env: target_env.clone(),
             blob_base_fee: None,
-            required_code_bundle_ids: Vec::new(),
-            shared_state_overrides: base_overrides.to_vec(),
-            default_recorder_code_bundle_id: None,
-            harness_addresses: Vec::new(),
-            edges: vec![WireMdbxDirtyEdgeInput {
-                id: Some("victim-r1".to_string()),
-                from,
-                to,
-                data,
-                value,
-                gas_limit: gas_limit.max(21_000),
-                gas_price: Some(gas_price.unwrap_or(target_env.base_fee_per_gas)),
-                recorder: None,
-                recorder_code_bundle_id: None,
-                extra_overrides: Vec::new(),
-            }],
-            max_threads: Some(1),
-            deadline_ms_from_now,
-            skip_witness: false,
-            touched_accounts_aware: true,
+            raw_tx,
+            call_input,
+            base_overrides: base_overrides.to_vec(),
+            enforce_hot_pool_tier: None,
         };
-        let resp = self.revm_core.run_dirty_edges_inproc(&wire_req, true)?;
-        if !resp.ok {
-            return Ok(VictimTxR1Outcome {
-                ok: false,
-                status: false,
-                reason: Some(
-                    resp.fallback_reason
-                        .unwrap_or_else(|| "victim_r1_revm_not_ok".to_string()),
-                ),
-                ..VictimTxR1Outcome::default()
-            });
-        }
-        let Some(det) = resp.results.into_iter().next() else {
-            return Ok(VictimTxR1Outcome {
-                ok: false,
-                status: false,
-                reason: Some("victim_r1_empty_result".to_string()),
-                ..VictimTxR1Outcome::default()
-            });
-        };
-        let mut touched = BTreeSet::new();
+        let out = self.revm_core.simulate_victim_tx_inproc(&sim_req)?;
+        let mut touched: BTreeSet<Address> = out.touched_addresses.into_iter().collect();
         touched.insert(to);
-        for a in det.touched_accounts {
+        for &a in out.state_diff.accounts.keys() {
             touched.insert(a);
         }
-        for (a, _) in &det.wire.witnessed_slots {
-            touched.insert(*a);
-        }
-        let ok = det.wire.ok;
-        let status = det.wire.ok && det.wire.status_ok;
-        let reason = if !ok {
+        let logs: Vec<RawEthLog> = out
+            .logs
+            .into_iter()
+            .map(|l| {
+                touched.insert(l.address);
+                RawEthLog {
+                    address: l.address,
+                    topics: l.topics,
+                    data: l.data,
+                }
+            })
+            .collect();
+        let reason = if !out.ok {
             Some(
-                det.wire
-                    .error
+                out.revert_reason
                     .unwrap_or_else(|| "victim_r1_exec_error".to_string()),
             )
-        } else if !status {
+        } else if !out.status || out.reverted {
             Some("victim_reverted".to_string())
         } else {
             None
         };
         Ok(VictimTxR1Outcome {
-            ok,
-            status,
-            gas_used: det.wire.gas_used,
-            state_diff: CanonicalStateDiff::default(),
+            ok: out.ok,
+            status: out.status && !out.reverted,
+            gas_used: out.gas_used,
+            state_diff: out.state_diff,
             touched_addresses: touched.into_iter().collect(),
-            logs: Vec::new(),
+            logs,
             reason,
         })
     }
@@ -1493,9 +1140,9 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
 
         match req.payload {
             OrderflowPayload::PublicMempool {
-                from, to, raw_tx, ..
+                to, raw_tx, ..
             } => {
-                let decoded = match decode_raw_eip2718_tx(raw_tx.as_ref(), Some(*from), *to) {
+                let decoded = match decode_signed_raw_tx(raw_tx.as_ref(), req.chain_id) {
                     Ok(d) => d,
                     Err(_) => {
                         return Ok(VictimTxR1Outcome {
@@ -1506,7 +1153,7 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                         });
                     }
                 };
-                let Some(target_to) = decoded.to else {
+                let Some(target_to) = decoded.to().or(*to) else {
                     return Ok(VictimTxR1Outcome {
                         ok: true,
                         status: true,
@@ -1519,18 +1166,18 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                     req.parent_hash,
                     req.target_env,
                     req.base_overrides,
-                    decoded.from,
+                    decoded.sender,
                     target_to,
-                    decoded.data,
-                    decoded.value,
-                    decoded.gas_limit,
-                    decoded.gas_price,
+                    decoded.data().clone(),
+                    decoded.value(),
+                    decoded.gas_limit(),
+                    u64::try_from(decoded.gas_price_u128()).ok(),
                     Some(raw_tx),
                     req.deadline_ms_from_now,
                 )?;
                 let mut touched: BTreeSet<Address> = out.touched_addresses.into_iter().collect();
                 touched.insert(target_to);
-                for a in decoded.access_list_addresses {
+                for a in decoded.access_list_addresses() {
                     touched.insert(a);
                 }
                 out.touched_addresses = touched.into_iter().collect();
@@ -2064,6 +1711,10 @@ impl ReadyClaimOpportunityProvider {
     pub fn with_max_exit_candidates(mut self, max_candidates: usize) -> Self {
         self.max_exit_candidates = max_candidates.max(1);
         self
+    }
+
+    pub fn claim_instance_count(&self) -> usize {
+        self.by_claim_key.len()
     }
 
     pub fn with_simulation_gas_limit(mut self, gas_limit: u64) -> Self {
@@ -5653,6 +5304,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use alloy_primitives::{address, b256};
+    use alloy_rlp::{Encodable, Header};
     use mev_botvm::runtime_amount_program::BotVmRuntimeAmountProgram;
     use mev_contracts::{
         BlockSnapshotStore, EdgeQuoteEntry, EntryMode, QuoteDependencyCheckRequest,
@@ -5666,7 +5318,7 @@ mod tests {
     use mev_selector_vm::definition::{
         LoadedSelectorProgram, SelectorFamilyDomain, SelectorNativeFamilyBundle,
     };
-    use secp256k1::SecretKey;
+    use secp256k1::{Message, Secp256k1, SecretKey};
 
     use crate::r2_overlay::{
         build_batch_probe_owner_code, build_batch_recorder_code,
@@ -6230,12 +5882,13 @@ mod tests {
             &[0xde, 0xad, 0xbe, 0xef],
         )?;
 
-        // Verify pure-Rust EIP-2718 decoder recovers exact sender, target, and calldata!
-        let decoded = decode_raw_eip2718_tx(&ok_raw_tx, None, None)?;
+        // Verify sole canonical EIP-2718 decoder (`mev_revm::victim_tx::decode_signed_raw_tx`)
+        // recovers exact sender, target, and calldata!
+        let decoded = decode_signed_raw_tx(&ok_raw_tx, 1)?;
         assert_eq!(decoded.tx_type, 2);
-        assert_eq!(decoded.from, victim_sender);
-        assert_eq!(decoded.to, Some(pool_a1));
-        assert_eq!(decoded.data.as_ref(), &[0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(decoded.sender, victim_sender);
+        assert_eq!(decoded.to(), Some(pool_a1));
+        assert_eq!(decoded.data().as_ref(), &[0x11, 0x11, 0x11, 0x11]);
 
         let pool_code = build_revert_on_deadbeef_code();
         let revm = seed_memory_revm(
