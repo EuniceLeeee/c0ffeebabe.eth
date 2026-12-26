@@ -360,6 +360,12 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let claim_provider_attached = components.claim_provider_attached;
     let reference_weth_input_wei = components.reference_weth_input_wei;
     let shared_mdbx_active = components.shared_revm_core.state_db().has_mdbx();
+    if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices && !shared_mdbx_active {
+        return Err(
+            "live --fresh-prices fail-closed (P0-01): shared REVM core has no active Reth MDBX handle"
+                .to_string(),
+        );
+    }
     let wired_channels = components.wired_channels.clone();
     let synced_onchain_nonce = components.synced_onchain_nonce;
     let mut live_shutdown_handle = None;
@@ -492,8 +498,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         .saturating_sub(run_start_ms);
     let _ = evaluator_for_metrics.metrics().snapshot_records();
 
-    let mut dry_run_signed_ready_waves = 0u64;
-    let mut verified_onchain_we_won = 0u64;
+    let eval_gap_summary = evaluator_for_metrics.metrics().gap_report_summary();
+    let mut local_evaluated_tasks = eval_gap_summary.local_evaluated_tasks;
+    let mut onchain_atomic_denominator = 0u64;
+    let mut dry_run_signed_ready_waves = eval_gap_summary.dry_run_signed_ready_count;
+    let mut verified_onchain_we_won = eval_gap_summary.onchain_we_won_count;
     if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
         let agg = aggregate_replay_gap_and_recall_metrics(
             evaluator_for_metrics.metrics(),
@@ -503,14 +512,17 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             block_events,
             elapsed_wall_ms,
         );
+        local_evaluated_tasks = agg.local_evaluated_tasks;
+        onchain_atomic_denominator = agg.onchain_atomic_denominator;
         dry_run_signed_ready_waves = agg.dry_run_signed_ready_waves;
         verified_onchain_we_won = agg.verified_onchain_we_won;
         let _ = telemetry.emit_live_log_line(&format!(
-            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} localEvaluatedTasks={} liveSubmitted={} dryRunSignedReadyWaves={} verifiedOnchainWeWon={} unwonLocalTasks={}",
+            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} onchainAtomicDenominator={} localEvaluatedTasks={} liveSubmitted={} dryRunSignedReadyWaves={} verifiedOnchainWeWon={} unwonLocalTasks={}",
             agg.first_block,
             agg.last_block,
             agg.total_blocks,
             agg.scan_wall_ms,
+            agg.onchain_atomic_denominator,
             agg.local_evaluated_tasks,
             agg.live_submitted_total,
             agg.dry_run_signed_ready_waves,
@@ -518,21 +530,23 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             agg.missed_or_unwon_local_tasks,
         ));
         if cfg.emit_gap_report {
-            // G-01: NEVER pass `DryRunSignedReady` as `we_won`! In dry-run/replay without
-            // verified on-chain receipts, `we_won_count` is strictly `0` (`verified_onchain_we_won`),
-            // and `submitted_total` counts ONLY live broadcast submissions (`live_submitted_total`).
+            // G-01: NEVER pass `agg.local_evaluated_tasks` as `atomic_denominator`! Pass `0`
+            // (`agg.onchain_atomic_denominator`, unmeasured unless an external on-chain atomic
+            // opportunity dataset is explicitly supplied) while reporting `localEvaluatedTasks`
+            // honestly in the CLI JSON summary.
             let _ = telemetry.write_gap_report_v2(
                 agg.first_block,
                 agg.last_block,
                 agg.scan_wall_ms,
-                agg.local_evaluated_tasks,
+                agg.onchain_atomic_denominator,
                 agg.live_submitted_total,
                 agg.verified_onchain_we_won,
             )?;
         }
         if cfg.emit_wide_cap_recall {
-            // G-02: Honest wide-cap recall entries (ZERO fake `rank_in_2000 = 1` or
-            // `wide_cap_replayed = true` when 2,000-cap target-tx replay was not executed).
+            // G-02: Pass ONLY real measured wide-cap-2000 replay records (from
+            // `measure_wide_cap_2000_recall_for_target_route`), otherwise empty `Vec::new()`
+            // (honest unmeasured state, zero synthetic placeholders!).
             let _ = telemetry.write_wide_cap_2000_recall(
                 boot.ready_report.package_root.as_deref(),
                 agg.first_block,
@@ -557,6 +571,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "sharedMdbxActive": shared_mdbx_active,
             "wiredChannels": wired_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
             "syncedOnchainNonce": synced_onchain_nonce,
+            "localEvaluatedTasks": local_evaluated_tasks,
+            "onchainAtomicDenominator": onchain_atomic_denominator,
             "dryRunSignedReadyWaves": dry_run_signed_ready_waves,
             "verifiedOnchainWeWon": verified_onchain_we_won,
             "exitTrigger": trigger.as_str(),
