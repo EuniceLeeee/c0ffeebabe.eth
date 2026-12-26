@@ -6,5 +6,16 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+hex.workspace = true
+indexmap.workspace = true
 mev-contracts.workspace = true
+mev-revm.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+revm.workspace = true
+rusqlite.workspace = true

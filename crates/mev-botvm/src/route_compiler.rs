@@ -1,0 +1,1617 @@
+//! Unified `P0-03` BotVM Route Compiler (`BackrunRouteCompiler`).
+//! Ports `listener/src/searcher/backrun/backrun-route-compiler.ts`:
+//! - `compile_cycle_template_only` (raw BotVM template bytes, 16B & 32B amount patch offsets,
+//!   minReturn offsets, max valid input amount, funding source + execution adapter tag, protocol
+//!   leg versions, `flash_token`, `profit_token`, exact non-WETH 6-decimal valuation ratio, tail swap)
+//! - `extract_parametric_template` (2-probe XOR/neighbor diff + round-trip self-verification)
+//! - `resolve_cycle_flash_rotations` (4-tier Hop-0 Native Flash-Swap & WETH-first rotation)
+//! - `prewarm_active_legs` & `prewarm_active_legs_background` (`BULK_POOL`, R-26/R-27)
+//! - `get_active_leg_versions`
+//! - `resolve_token_to_weth_ratio`
+//! - `build_prop_amm_r2_probe_specs_with_audit`.
+
+#![forbid(unsafe_code)]
+
+use crate::adapters::AdapterRegistry;
+use crate::botvm_executor::{
+    build_execute_calldata_bytes, build_raw_execute_calldata_bytes, can_use_raw_execute_calldata,
+};
+use crate::compiler::compile_plan;
+use crate::constants::{
+    ADDR_BALANCER_VAULT, ADDR_MORPHO, ADDR_WETH, WETH_LOWER, ZERO_ADDR_LOWER,
+};
+use crate::encoder::{
+    bytes_to_hex, supports_botvm_v3_fast_opcodes, supports_botvm_v4_dynamic_opcodes,
+    uint128_to_bytes, uint256_to_bytes,
+};
+use crate::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
+use crate::template_cache::{
+    canonical_cycle_route_key, patch_cycle_template_bytes, prewarm_active_legs_background,
+    BackgroundPrewarmReport, CompiledCycleTemplateEntry, CycleTemplateCache, CycleTemplateKey,
+    SingleFlightOutcome, TokenValuationRatio,
+};
+use crate::types::{ResolvedParam, ResolvedPlan, ResolvedPlanNode};
+use crate::v4_dynamic_compiler::{
+    is_hop0_exact_in_flash_capable_program, LegInputMode, V4CompileOptions,
+};
+use alloy_primitives::U256;
+use indexmap::IndexMap;
+use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec, R2ProbeRegistrationAudit, RuntimeClock};
+use num_bigint::{BigInt, BigUint};
+use num_integer::Integer;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
+
+pub const DEFAULT_QUOTE_PROBE_WETH: u128 = 20_000_000_000_000_000; // 0.02 WETH
+pub const MIN_NON_DUST_FLASH_WETH: u128 = 10_000_000_000_000_000; // 0.01 WETH
+const PROBE_XOR_MASK: u128 = 0x1234_5678_9abc_def1;
+
+fn max_u256_bi() -> BigInt {
+    (BigInt::from(1u8) << 256) - 1u8
+}
+
+fn max_u128_bi() -> BigInt {
+    BigInt::from(u128::MAX)
+}
+
+fn bigint_to_u256(v: &BigInt) -> Option<U256> {
+    let bytes = uint256_to_bytes(v).ok()?;
+    Some(U256::from_be_bytes(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEdgeDescriptor {
+    pub edge_id: String,
+    pub pool_address: String,
+    pub token_in: String,
+    pub token_out: String,
+    pub instance_key: String,
+    pub resources: Vec<String>,
+    pub conflict_resources: Vec<String>,
+    pub leaves_standing_position: bool,
+    pub is_dynamic_rfq: bool,
+    pub is_credit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundingChoice {
+    pub funding_source: String,
+    pub funding_id: Option<String>,
+    pub action_adapter_id: String,
+    pub target: String,
+    pub max_borrow_amount: BigInt,
+    pub conflict_resources: BTreeSet<String>,
+    pub zero_fee: bool,
+}
+
+impl FundingChoice {
+    pub fn morpho_default(max_borrow: BigInt) -> Self {
+        Self {
+            funding_source: "morpho-flash".to_string(),
+            funding_id: Some("morpho-v1".to_string()),
+            action_adapter_id: "morpho-flash".to_string(),
+            target: format!("{ADDR_MORPHO:#x}"),
+            max_borrow_amount: max_borrow,
+            conflict_resources: BTreeSet::new(),
+            zero_fee: true,
+        }
+    }
+
+    pub fn balancer_default(max_borrow: BigInt) -> Self {
+        Self {
+            funding_source: "balancer-flash".to_string(),
+            funding_id: Some("balancer-v2".to_string()),
+            action_adapter_id: "balancer-flash".to_string(),
+            target: format!("{ADDR_BALANCER_VAULT:#x}"),
+            max_borrow_amount: max_borrow,
+            conflict_resources: BTreeSet::new(),
+            zero_fee: true,
+        }
+    }
+
+    pub fn standing_unfunded(max_amount: BigInt) -> Self {
+        Self {
+            funding_source: "standing-balance".to_string(),
+            funding_id: None,
+            action_adapter_id: "runtime-amount-flow".to_string(),
+            target: String::new(),
+            max_borrow_amount: max_amount,
+            conflict_resources: BTreeSet::new(),
+            zero_fee: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleFlashRotationCandidate {
+    pub rotated_edge_ids: Vec<String>,
+    pub flash_token: String,
+    pub max_flash_amount: BigInt,
+    pub max_flash_amount_weth: BigInt,
+    pub hop0_flash_swap_capable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedParametricTemplate {
+    pub template_bytes: Vec<u8>,
+    pub template_calldata_hex: String,
+    pub amount_offsets_16: Vec<u32>,
+    pub amount_offsets_32: Vec<u32>,
+    pub min_return_offsets_32: Vec<u32>,
+    pub max_valid_amount: BigInt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledCycleTemplateOnly {
+    pub template_bytes: Vec<u8>,
+    pub profit_token: String,
+    pub flash_token: String,
+    pub tail_conversion_edge_id: Option<String>,
+    pub profit_to_weth_num: Option<BigUint>,
+    pub profit_to_weth_den: Option<BigUint>,
+    pub rotated_edge_ids: Vec<String>,
+    pub amount_offsets_16: Vec<u32>,
+    pub amount_offsets_32: Vec<u32>,
+    pub min_return_offsets_32: Vec<u32>,
+    pub max_amount_in: BigInt,
+    pub max_flash_amount: BigInt,
+    pub max_flash_amount_weth: Option<BigInt>,
+    pub funding_source: String,
+    pub funding_id: Option<String>,
+    pub action_adapter_id: String,
+    pub execution_adapter: String,
+    pub leg_versions: Vec<String>,
+    pub block_identity: String,
+    pub compiler_authority_epoch: u64,
+    pub leaves_standing_position: bool,
+    pub dynamic_signed_or_unsupported: bool,
+    pub fallback_reason: Option<String>,
+}
+
+impl CompiledCycleTemplateOnly {
+    pub fn to_cache_entry(&self) -> CompiledCycleTemplateEntry {
+        CompiledCycleTemplateEntry {
+            template_bytes_hex: bytes_to_hex(&self.template_bytes),
+            profit_token: self.profit_token.clone(),
+            flash_token: self.flash_token.clone(),
+            tail_conversion_edge_id: self.tail_conversion_edge_id.clone(),
+            rotated_edge_ids: self.rotated_edge_ids.clone(),
+            amount_offsets_16: self.amount_offsets_16.clone(),
+            amount_offsets: self.amount_offsets_32.clone(),
+            min_return_offsets: self.min_return_offsets_32.clone(),
+            max_amount_in: self.max_amount_in.to_string(),
+            max_flash_amount: self.max_flash_amount.to_string(),
+            max_flash_amount_weth: self.max_flash_amount_weth.as_ref().map(ToString::to_string),
+            profit_to_weth_num: self.profit_to_weth_num.as_ref().map(ToString::to_string),
+            profit_to_weth_den: self.profit_to_weth_den.as_ref().map(ToString::to_string),
+            funding_source: self.funding_source.clone(),
+            funding_id: self.funding_id.clone(),
+            action_adapter_id: self.action_adapter_id.clone(),
+            execution_adapter: self.execution_adapter.clone(),
+            leg_versions: self.leg_versions.clone(),
+            block_identity: self.block_identity.clone(),
+            compiler_authority_epoch: self.compiler_authority_epoch,
+            leaves_standing_position: self.leaves_standing_position,
+            dynamic_signed_or_unsupported: self.dynamic_signed_or_unsupported,
+            cacheable: Some(!self.dynamic_signed_or_unsupported && !self.leaves_standing_position),
+            fallback_reason: self.fallback_reason.clone(),
+            pre_balance_slot: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompileCycleTemplateInput {
+    pub edge_ids: Vec<String>,
+    pub source_block_hash: String,
+    pub compiler_authority_epoch: u64,
+    pub already_rotated: Option<bool>,
+    pub known_max_flash_amount: Option<BigInt>,
+    pub known_max_flash_amount_weth: Option<BigInt>,
+    pub probe_amount_in: Option<BigInt>,
+    pub probe_amount_in_weth: Option<BigInt>,
+    pub amounts: Vec<BigInt>,
+    pub profit_tail_edge_id: Option<String>,
+}
+
+/// Derives an in-domain 2nd probe amount `a1 != a0` for 2-probe parametric template extraction.
+pub fn derive_probe_amount(
+    a0: &BigInt,
+    max_flash_amount: &BigInt,
+    prefer_uint128_cap: bool,
+) -> Option<BigInt> {
+    let max_u128 = max_u128_bi();
+    let max_cap = if prefer_uint128_cap && a0 <= &max_u128 && max_flash_amount > &max_u128 {
+        max_u128
+    } else {
+        max_flash_amount.clone()
+    };
+    let one = BigInt::from(1u8);
+    let two = BigInt::from(2u8);
+    let three = BigInt::from(3u8);
+    if max_cap < two {
+        return None;
+    }
+
+    let xor_mask = BigInt::from(PROBE_XOR_MASK);
+    let mut candidates = Vec::<BigInt>::new();
+    let xored = a0 ^ &xor_mask;
+    if xored >= one && xored <= max_cap && xored != *a0 {
+        candidates.push(xored);
+    }
+    if max_cap > three {
+        let bits = max_cap.bits();
+        if bits > 1 {
+            let low_mask = (BigInt::from(1u8) << (bits - 1)) - &one;
+            let masked = a0 ^ (&xor_mask & low_mask);
+            if masked >= one && masked <= max_cap && masked != *a0 {
+                candidates.push(masked);
+            }
+        }
+    }
+    if max_cap != *a0 && max_cap >= one {
+        candidates.push(max_cap.clone());
+    }
+    let flipped = a0 ^ &one;
+    if flipped >= one && flipped <= max_cap && flipped != *a0 {
+        candidates.push(flipped);
+    }
+    if *a0 != one {
+        candidates.push(one);
+    }
+    if *a0 != two && two <= max_cap {
+        candidates.push(two.clone());
+    }
+
+    for c in &candidates {
+        let diff = if c > a0 { c - a0 } else { a0 - c };
+        if diff >= two {
+            return Some(c.clone());
+        }
+    }
+    candidates.into_iter().next()
+}
+
+fn first_diff_index(a: &[u8], b: &[u8]) -> Option<usize> {
+    a.iter().zip(b.iter()).position(|(x, y)| x != y)
+}
+
+fn slice_matches_pair(
+    bytes0: &[u8],
+    bytes1: &[u8],
+    offset: usize,
+    exp0: &[u8],
+    exp1: &[u8],
+) -> bool {
+    let len = exp0.len();
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    if end > bytes0.len() || end > bytes1.len() {
+        return false;
+    }
+    bytes0[offset..end] == *exp0 && bytes1[offset..end] == *exp1
+}
+
+/// Fail-closed 2-probe parametric template extractor matching `backrun-route-compiler.ts`:
+/// discovers every exact 32B `amount`, 32B `minReturn = amount + 1`, and 16B `0x14 0x04` uint128
+/// patch slot between `(a0, bytes0)` and `(a1, bytes1)` and self-verifies round-trip identity at
+/// both probe points!
+pub fn extract_parametric_template(
+    a0: &BigInt,
+    bytes0: &[u8],
+    a1: &BigInt,
+    bytes1: &[u8],
+    v4_dynamic_supported: bool,
+) -> Option<ExtractedParametricTemplate> {
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
+    let max_u256 = max_u256_bi();
+    let max_u128 = max_u128_bi();
+
+    if a0 <= &zero || a1 <= &zero || a0 == a1 {
+        return None;
+    }
+    let min0 = a0 + &one;
+    let min1 = a1 + &one;
+    if min0 > max_u256 || min1 > max_u256 {
+        return None;
+    }
+    if bytes0.len() != bytes1.len() || bytes0.len() < 16 {
+        return None;
+    }
+
+    let amt0_32 = uint256_to_bytes(a0).ok()?;
+    let amt1_32 = uint256_to_bytes(a1).ok()?;
+    let min0_32 = uint256_to_bytes(&min0).ok()?;
+    let min1_32 = uint256_to_bytes(&min1).ok()?;
+    let first_diff_amt32 = first_diff_index(&amt0_32, &amt1_32)?;
+    let first_diff_min32 = first_diff_index(&min0_32, &min1_32)?;
+
+    let can_match16 = a0 <= &max_u128 && a1 <= &max_u128;
+    let amt16_pair = if can_match16 {
+        let b0 = uint128_to_bytes(a0).ok()?;
+        let b1 = uint128_to_bytes(a1).ok()?;
+        let fd = first_diff_index(&b0, &b1)?;
+        Some((b0, b1, fd))
+    } else {
+        None
+    };
+
+    let mut amount_offsets_32 = Vec::<usize>::new();
+    let mut min_return_offsets_32 = Vec::<usize>::new();
+    let mut amount_offsets_16 = Vec::<usize>::new();
+
+    let mut pos = 0usize;
+    let mut last_end = 0usize;
+    while pos < bytes0.len() {
+        if bytes0[pos] == bytes1[pos] {
+            pos += 1;
+            continue;
+        }
+        let match_amt32 = pos.checked_sub(first_diff_amt32).filter(|&off| {
+            off >= last_end && slice_matches_pair(bytes0, bytes1, off, &amt0_32, &amt1_32)
+        });
+        let match_min32 = pos.checked_sub(first_diff_min32).filter(|&off| {
+            off >= last_end && slice_matches_pair(bytes0, bytes1, off, &min0_32, &min1_32)
+        });
+        let match_amt16 = amt16_pair.as_ref().and_then(|(b0, b1, fd)| {
+            pos.checked_sub(*fd).filter(|&off| {
+                off >= last_end
+                    && off >= 2
+                    && bytes0[off - 2] == 0x14
+                    && bytes0[off - 1] == 0x04
+                    && bytes1[off - 2] == 0x14
+                    && bytes1[off - 1] == 0x04
+                    && slice_matches_pair(bytes0, bytes1, off, b0, b1)
+            })
+        });
+
+        let count = usize::from(match_amt32.is_some())
+            + usize::from(match_min32.is_some())
+            + usize::from(match_amt16.is_some());
+        if count != 1 {
+            return None;
+        }
+        if let Some(off) = match_amt32 {
+            amount_offsets_32.push(off);
+            last_end = off + 32;
+            pos = last_end;
+        } else if let Some(off) = match_min32 {
+            min_return_offsets_32.push(off);
+            last_end = off + 32;
+            pos = last_end;
+        } else if let Some(off) = match_amt16 {
+            amount_offsets_16.push(off);
+            last_end = off + 16;
+            pos = last_end;
+        }
+    }
+
+    if amount_offsets_32.is_empty()
+        && min_return_offsets_32.is_empty()
+        && amount_offsets_16.is_empty()
+    {
+        return None;
+    }
+
+    let mut template_bytes = bytes0.to_vec();
+    for &off in &amount_offsets_32 {
+        template_bytes[off..off + 32].fill(0);
+    }
+    for &off in &min_return_offsets_32 {
+        template_bytes[off..off + 32].fill(0);
+    }
+    for &off in &amount_offsets_16 {
+        template_bytes[off..off + 16].fill(0);
+    }
+
+    // Round-trip self-verification at both probe points
+    let a0_u256 = bigint_to_u256(a0)?;
+    let a1_u256 = bigint_to_u256(a1)?;
+    let p0 = patch_cycle_template_bytes(
+        &template_bytes,
+        a0_u256,
+        &amount_offsets_16,
+        &amount_offsets_32,
+        &min_return_offsets_32,
+        None,
+    )?;
+    let p1 = patch_cycle_template_bytes(
+        &template_bytes,
+        a1_u256,
+        &amount_offsets_16,
+        &amount_offsets_32,
+        &min_return_offsets_32,
+        None,
+    )?;
+    if p0 != bytes0 || p1 != bytes1 {
+        return None;
+    }
+
+    let max_valid_amount = if !amount_offsets_16.is_empty()
+        || (v4_dynamic_supported && a0 <= &max_u128 && a1 <= &max_u128)
+    {
+        max_u128
+    } else {
+        max_u256 - one
+    };
+
+    Some(ExtractedParametricTemplate {
+        template_calldata_hex: bytes_to_hex(&template_bytes),
+        template_bytes,
+        amount_offsets_16: amount_offsets_16.into_iter().map(|x| x as u32).collect(),
+        amount_offsets_32: amount_offsets_32.into_iter().map(|x| x as u32).collect(),
+        min_return_offsets_32: min_return_offsets_32
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+        max_valid_amount,
+    })
+}
+
+/// Computes an exact reduced positive rational `(num, den)` such that
+/// `weth_wei = raw_units * num / den` with exact integer precision (supporting 6-decimal
+/// USDC/USDT, 8-decimal WBTC, 18-decimal tokens without floating-point loss!).
+pub fn compute_exact_token_to_weth_ratio(
+    token: &str,
+    direct_ratio: Option<(BigUint, BigUint)>,
+    mut value_token_in_weth: impl FnMut(&str, &BigUint) -> Option<BigUint>,
+) -> Option<TokenValuationRatio> {
+    let tok_low = token.to_ascii_lowercase();
+    if tok_low == WETH_LOWER {
+        return Some(TokenValuationRatio {
+            num: BigUint::from(1u8),
+            den: BigUint::from(1u8),
+        });
+    }
+    if let Some((num, den)) = direct_ratio {
+        if num.bits() > 0 && den.bits() > 0 {
+            let g = num.gcd(&den);
+            return Some(TokenValuationRatio {
+                num: num / &g,
+                den: den / g,
+            });
+        }
+    }
+    let refs: [u128; 6] = [
+        1_000_000_000_000_000_000,
+        1_000_000_000_000,
+        100_000_000,
+        1_000_000,
+        1_000,
+        1,
+    ];
+    for r in refs {
+        let ref_raw = BigUint::from(r);
+        if let Some(valued) = value_token_in_weth(&tok_low, &ref_raw) {
+            if valued.bits() > 0 {
+                let g = valued.gcd(&ref_raw);
+                return Some(TokenValuationRatio {
+                    num: valued / &g,
+                    den: ref_raw / g,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FlowLegWire {
+    token_in: String,
+    token_out: String,
+    program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_mode: Option<String>,
+}
+
+/// Unified pure-Rust `BackrunRouteCompiler` (`P0-03` + R-27 Single-Flight `CycleTemplateCache`).
+pub struct BackrunRouteCompiler {
+    pub executor_address: String,
+    pub owner_address: String,
+    pub executor_runtime_code: Option<String>,
+    pub prefer_raw_entry: bool,
+    pub quote_probe_weth: BigInt,
+    pub quote_tolerance_raw_units: BigInt,
+    pub registry: AdapterRegistry,
+    pub template_cache: Arc<CycleTemplateCache>,
+    edges_by_id: BTreeMap<String, RouteEdgeDescriptor>,
+    funding_by_token: BTreeMap<String, Vec<FundingChoice>>,
+    valuation_ratios: BTreeMap<String, TokenValuationRatio>,
+    leg_session: Arc<dyn ExecutionLegSession>,
+    leg_version_by_edge_id: Mutex<BTreeMap<String, String>>,
+    warm_allowances: BTreeSet<String>,
+}
+
+impl BackrunRouteCompiler {
+    pub fn new(
+        executor_address: String,
+        owner_address: String,
+        executor_runtime_code: Option<String>,
+        prefer_raw_entry: bool,
+        leg_session: Arc<dyn ExecutionLegSession>,
+        template_cache: Arc<CycleTemplateCache>,
+    ) -> Self {
+        Self {
+            executor_address,
+            owner_address,
+            executor_runtime_code,
+            prefer_raw_entry,
+            quote_probe_weth: BigInt::from(DEFAULT_QUOTE_PROBE_WETH),
+            quote_tolerance_raw_units: BigInt::from(0u8),
+            registry: AdapterRegistry::production_default(),
+            template_cache,
+            edges_by_id: BTreeMap::new(),
+            funding_by_token: BTreeMap::new(),
+            valuation_ratios: BTreeMap::new(),
+            leg_session,
+            leg_version_by_edge_id: Mutex::new(BTreeMap::new()),
+            warm_allowances: BTreeSet::new(),
+        }
+    }
+
+    pub fn register_edge(&mut self, edge: RouteEdgeDescriptor) {
+        self.edges_by_id.insert(edge.edge_id.clone(), edge);
+    }
+
+    pub fn register_funding(&mut self, token: &str, choice: FundingChoice) {
+        self.funding_by_token
+            .entry(token.to_ascii_lowercase())
+            .or_default()
+            .push(choice);
+    }
+
+    pub fn set_token_valuation_ratio(&mut self, token: &str, num: BigUint, den: BigUint) {
+        if num.bits() > 0 && den.bits() > 0 {
+            let g = num.gcd(&den);
+            self.valuation_ratios.insert(
+                token.to_ascii_lowercase(),
+                TokenValuationRatio {
+                    num: num / &g,
+                    den: den / g,
+                },
+            );
+        }
+    }
+
+    pub fn set_warm_allowances(&mut self, warm: BTreeSet<String>) {
+        self.warm_allowances = warm;
+    }
+
+    pub fn v4_dynamic_supported(&self) -> bool {
+        supports_botvm_v4_dynamic_opcodes(self.executor_runtime_code.as_deref())
+    }
+
+    pub fn fast_v3_supported(&self) -> bool {
+        supports_botvm_v3_fast_opcodes(self.executor_runtime_code.as_deref())
+    }
+
+    pub fn execution_adapter_tag(&self) -> String {
+        let tier = if self.v4_dynamic_supported() {
+            "v4-dynamic"
+        } else if self.fast_v3_supported() {
+            "v3-fast"
+        } else {
+            "v2-base"
+        };
+        let entry = if self.prefer_raw_entry { "raw" } else { "abi" };
+        format!("{tier}-{entry}")
+    }
+
+    pub fn resolve_token_to_weth_ratio(&self, token: &str) -> Option<TokenValuationRatio> {
+        let tok_low = token.to_ascii_lowercase();
+        let direct = self
+            .valuation_ratios
+            .get(&tok_low)
+            .map(|r| (r.num.clone(), r.den.clone()));
+        compute_exact_token_to_weth_ratio(&tok_low, direct, |_, _| None)
+    }
+
+    pub fn value_token_in_weth(&self, token: &str, raw_amount: &BigInt) -> Option<BigInt> {
+        if raw_amount <= &BigInt::from(0u8) {
+            return None;
+        }
+        let ratio = self.resolve_token_to_weth_ratio(token)?;
+        let num_bi = BigInt::from(ratio.num);
+        let den_bi = BigInt::from(ratio.den);
+        let valued = (raw_amount * num_bi) / den_bi;
+        (valued > BigInt::from(0u8)).then_some(valued)
+    }
+
+    pub fn weth_to_token_amount(&self, token: &str, weth_wei: &BigInt) -> Option<BigInt> {
+        if weth_wei <= &BigInt::from(0u8) {
+            return None;
+        }
+        let ratio = self.resolve_token_to_weth_ratio(token)?;
+        let num_bi = BigInt::from(ratio.num);
+        let den_bi = BigInt::from(ratio.den);
+        let amt = (weth_wei * den_bi) / num_bi;
+        (amt > BigInt::from(0u8)).then_some(amt)
+    }
+
+    /// Returns exact active per-edge `legVersion` tags (`<edgeId>:<variantId|default>:<progHash12>`).
+    pub fn get_active_leg_versions(&self) -> BTreeMap<String, String> {
+        self.leg_version_by_edge_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Synchronous active leg prewarm (`prewarmActiveLegs`).
+    pub fn prewarm_active_legs(&self, edge_ids: &[String], max_edges: usize) -> usize {
+        if max_edges == 0 {
+            return 0;
+        }
+        let mut needed = Vec::new();
+        for eid in edge_ids {
+            if needed.len() >= max_edges {
+                break;
+            }
+            if !self.leg_session.is_prepared(eid) {
+                needed.push(eid.clone());
+            }
+        }
+        if needed.is_empty() {
+            return 0;
+        }
+        self.leg_session.prepare_edges(&needed).unwrap_or(0)
+    }
+
+    /// R-26 / R-27 `BULK_POOL` chunked background prewarm (NEVER blocks Tokio I/O or `HOT_POOL`).
+    pub fn prewarm_active_legs_background(
+        &self,
+        edge_ids: Vec<String>,
+        chunk_size: usize,
+    ) -> Arc<(Mutex<Option<BackgroundPrewarmReport>>, Condvar)> {
+        let session = Arc::clone(&self.leg_session);
+        prewarm_active_legs_background(edge_ids, chunk_size, move |chunk| {
+            let needed: Vec<String> = chunk
+                .iter()
+                .filter(|eid| !session.is_prepared(eid))
+                .cloned()
+                .collect();
+            if needed.is_empty() {
+                return 0;
+            }
+            session.prepare_edges(&needed).unwrap_or(0)
+        })
+    }
+
+    fn non_conflicting_funding_choices(
+        &self,
+        token: &str,
+        amount: &BigInt,
+        used_resources: &BTreeSet<String>,
+    ) -> Vec<&FundingChoice> {
+        let tok_low = token.to_ascii_lowercase();
+        let Some(choices) = self.funding_by_token.get(&tok_low) else {
+            return Vec::new();
+        };
+        choices
+            .iter()
+            .filter(|c| {
+                &c.max_borrow_amount >= amount && c.conflict_resources.is_disjoint(used_resources)
+            })
+            .collect()
+    }
+
+    fn max_non_conflicting_borrow(
+        &self,
+        token: &str,
+        used_resources: &BTreeSet<String>,
+    ) -> BigInt {
+        let tok_low = token.to_ascii_lowercase();
+        let Some(choices) = self.funding_by_token.get(&tok_low) else {
+            return BigInt::from(0u8);
+        };
+        choices
+            .iter()
+            .filter(|c| c.conflict_resources.is_disjoint(used_resources))
+            .map(|c| c.max_borrow_amount.clone())
+            .max()
+            .unwrap_or_else(|| BigInt::from(0u8))
+    }
+
+    /// 4-tier Flash-First Cycle Rotation (`resolveCycleFlashRotations`).
+    pub fn resolve_cycle_flash_rotations(
+        &self,
+        edge_ids: &[String],
+        max_rotations: usize,
+    ) -> Vec<CycleFlashRotationCandidate> {
+        if edge_ids.len() < 2 {
+            return Vec::new();
+        }
+        let mut edges = Vec::with_capacity(edge_ids.len());
+        let mut used_resources = BTreeSet::new();
+        for eid in edge_ids {
+            let Some(e) = self.edges_by_id.get(eid) else {
+                return Vec::new();
+            };
+            used_resources.insert(e.instance_key.to_ascii_lowercase());
+            for r in &e.resources {
+                used_resources.insert(r.to_ascii_lowercase());
+            }
+            edges.push(e);
+        }
+        for i in 0..edges.len() {
+            let cur = edges[i];
+            let next = edges[(i + 1) % edges.len()];
+            if !cur.token_out.eq_ignore_ascii_case(&next.token_in) {
+                return Vec::new();
+            }
+        }
+
+        let zero = BigInt::from(0u8);
+        let v4_enabled = self.v4_dynamic_supported();
+        let mut candidates = Vec::new();
+        let mut seen_start = BTreeSet::new();
+
+        for i in 0..edges.len() {
+            let tok = edges[i].token_in.to_ascii_lowercase();
+            if !seen_start.insert(tok.clone()) {
+                continue;
+            }
+            let mut rotated = Vec::with_capacity(edge_ids.len());
+            rotated.extend_from_slice(&edge_ids[i..]);
+            rotated.extend_from_slice(&edge_ids[..i]);
+
+            let max_flash = self.max_non_conflicting_borrow(&tok, &used_resources);
+            if max_flash <= zero {
+                continue;
+            }
+            let Some(valued_weth) = self.value_token_in_weth(&tok, &max_flash) else {
+                continue;
+            };
+
+            let mut hop0_flash_capable = false;
+            if v4_enabled && tok != ZERO_ADDR_LOWER {
+                let hop0_edge = edges[i];
+                let hop0_res: BTreeSet<String> = hop0_edge
+                    .resources
+                    .iter()
+                    .map(|r| r.to_ascii_lowercase())
+                    .collect();
+                let rest_reuses = rotated.iter().skip(1).any(|other_id| {
+                    self.edges_by_id.get(other_id).is_some_and(|other| {
+                        other
+                            .instance_key
+                            .eq_ignore_ascii_case(&hop0_edge.instance_key)
+                            || other
+                                .resources
+                                .iter()
+                                .any(|r| hop0_res.contains(&r.to_ascii_lowercase()))
+                    })
+                });
+                if !rest_reuses {
+                    if let Some(leg) = self.leg_session.compile_execution_leg(
+                        &rotated[0],
+                        &self.executor_address,
+                        None,
+                    ) {
+                        if is_hop0_exact_in_flash_capable_program(
+                            &leg.program,
+                            &self.executor_address,
+                            leg.input_mode,
+                        ) {
+                            hop0_flash_capable = true;
+                        }
+                    }
+                }
+            }
+
+            candidates.push(CycleFlashRotationCandidate {
+                rotated_edge_ids: rotated,
+                flash_token: if tok == WETH_LOWER {
+                    format!("{ADDR_WETH:#x}")
+                } else {
+                    tok
+                },
+                max_flash_amount: max_flash,
+                max_flash_amount_weth: valued_weth,
+                hop0_flash_swap_capable: hop0_flash_capable,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let min_non_dust = BigInt::from(MIN_NON_DUST_FLASH_WETH);
+        let non_dust: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.max_flash_amount_weth >= min_non_dust)
+            .cloned()
+            .collect();
+        let mut pool = if non_dust.is_empty() {
+            candidates
+        } else {
+            non_dust
+        };
+
+        let tier_of = |c: &CycleFlashRotationCandidate| -> u8 {
+            let is_weth = c.flash_token.eq_ignore_ascii_case(WETH_LOWER);
+            if v4_enabled {
+                match (is_weth, c.hop0_flash_swap_capable) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                }
+            } else if is_weth {
+                0
+            } else {
+                1
+            }
+        };
+
+        pool.sort_by(|a, b| {
+            tier_of(a)
+                .cmp(&tier_of(b))
+                .then_with(|| b.max_flash_amount_weth.cmp(&a.max_flash_amount_weth))
+        });
+        pool.truncate(max_rotations.max(1));
+        pool
+    }
+
+    pub fn build_plan_root_for_amount(
+        &self,
+        flash_token: &str,
+        amount_in: &BigInt,
+        legs: &[CompiledExecutionLeg],
+        profit_tail_leg: Option<&CompiledExecutionLeg>,
+        funding: &FundingChoice,
+    ) -> Result<ResolvedPlanNode, String> {
+        let min_return = amount_in + BigInt::from(1u8);
+        let wire_legs: Vec<FlowLegWire> = legs
+            .iter()
+            .map(|l| FlowLegWire {
+                token_in: l.token_in.clone(),
+                token_out: l.token_out.clone(),
+                program: l.program_hex.clone(),
+                input_mode: l.input_mode.map(|_| "maximum".to_string()),
+            })
+            .collect();
+        let legs_json =
+            serde_json::to_string(&wire_legs).map_err(|e| format!("legs json encode: {e}"))?;
+
+        let mut flow_params = IndexMap::new();
+        flow_params.insert("legs".to_string(), ResolvedParam::String(legs_json));
+        flow_params.insert(
+            "minimumReturn".to_string(),
+            ResolvedParam::BigInt(min_return),
+        );
+        if self.quote_tolerance_raw_units > BigInt::from(0u8) {
+            flow_params.insert(
+                "quoteToleranceRawUnits".to_string(),
+                ResolvedParam::BigInt(self.quote_tolerance_raw_units.clone()),
+            );
+        }
+        if let Some(tail) = profit_tail_leg {
+            let tail_wire = vec![FlowLegWire {
+                token_in: tail.token_in.clone(),
+                token_out: tail.token_out.clone(),
+                program: tail.program_hex.clone(),
+                input_mode: tail.input_mode.map(|_| "maximum".to_string()),
+            }];
+            let tail_json =
+                serde_json::to_string(&tail_wire).map_err(|e| format!("tail json encode: {e}"))?;
+            flow_params.insert(
+                "profitTailLegs".to_string(),
+                ResolvedParam::String(tail_json),
+            );
+        }
+
+        let flow_node = ResolvedPlanNode {
+            adapter_id: "runtime-amount-flow".to_string(),
+            target: self.executor_address.clone(),
+            token_in: flash_token.to_string(),
+            token_out: flash_token.to_string(),
+            amount: amount_in.clone(),
+            params: flow_params,
+            children: Vec::new(),
+        };
+
+        if funding.action_adapter_id == "runtime-amount-flow" {
+            return Ok(flow_node);
+        }
+
+        if funding.action_adapter_id == "morpho-flash" {
+            let mut approve_params = IndexMap::new();
+            approve_params.insert(
+                "spender".to_string(),
+                ResolvedParam::String(funding.target.clone()),
+            );
+            approve_params.insert(
+                "minimumAllowance".to_string(),
+                ResolvedParam::BigInt(amount_in.clone()),
+            );
+            approve_params.insert(
+                "amount".to_string(),
+                ResolvedParam::BigInt(max_u256_bi()),
+            );
+            let approve_node = ResolvedPlanNode {
+                adapter_id: "erc20-approve".to_string(),
+                target: flash_token.to_string(),
+                token_in: flash_token.to_string(),
+                token_out: flash_token.to_string(),
+                amount: amount_in.clone(),
+                params: approve_params,
+                children: Vec::new(),
+            };
+            return Ok(ResolvedPlanNode {
+                adapter_id: "morpho-flash".to_string(),
+                target: funding.target.clone(),
+                token_in: flash_token.to_string(),
+                token_out: flash_token.to_string(),
+                amount: amount_in.clone(),
+                params: IndexMap::new(),
+                children: vec![flow_node, approve_node],
+            });
+        }
+
+        if funding.action_adapter_id == "balancer-flash" {
+            let mut xfer_params = IndexMap::new();
+            xfer_params.insert(
+                "to".to_string(),
+                ResolvedParam::String(funding.target.clone()),
+            );
+            xfer_params.insert(
+                "amount".to_string(),
+                ResolvedParam::BigInt(amount_in.clone()),
+            );
+            let xfer_node = ResolvedPlanNode {
+                adapter_id: "erc20-transfer".to_string(),
+                target: flash_token.to_string(),
+                token_in: flash_token.to_string(),
+                token_out: flash_token.to_string(),
+                amount: amount_in.clone(),
+                params: xfer_params,
+                children: Vec::new(),
+            };
+            return Ok(ResolvedPlanNode {
+                adapter_id: "balancer-flash".to_string(),
+                target: funding.target.clone(),
+                token_in: flash_token.to_string(),
+                token_out: flash_token.to_string(),
+                amount: amount_in.clone(),
+                params: IndexMap::new(),
+                children: vec![flow_node, xfer_node],
+            });
+        }
+
+        Err(format!(
+            "unsupported funding action adapter: {}",
+            funding.action_adapter_id
+        ))
+    }
+
+    pub fn compile_plan_calldata_bytes(&self, root: &ResolvedPlanNode) -> Result<Vec<u8>, String> {
+        let opts = V4CompileOptions {
+            executor_runtime_code: self.executor_runtime_code.as_deref(),
+            warm_allowances: (!self.warm_allowances.is_empty()).then_some(&self.warm_allowances),
+            force_botvm_v4: false,
+        };
+        let script = compile_plan(root, &self.executor_address, &self.registry, Some(&opts))?;
+        if self.prefer_raw_entry && can_use_raw_execute_calldata(&script) {
+            build_raw_execute_calldata_bytes(&script)
+        } else {
+            Ok(build_execute_calldata_bytes(&script))
+        }
+    }
+
+    /// Sole authoritative `P0-03` parametric cycle template compiler (`compileCycleTemplateOnly`).
+    pub fn compile_cycle_template_only(
+        &self,
+        input: &CompileCycleTemplateInput,
+    ) -> Option<CompiledCycleTemplateOnly> {
+        if input.edge_ids.len() < 2 {
+            return None;
+        }
+        let zero = BigInt::from(0u8);
+        let should_rotate = input.already_rotated == Some(false)
+            || (input.already_rotated.is_none()
+                && input.amounts.is_empty()
+                && input
+                    .known_max_flash_amount
+                    .as_ref()
+                    .is_none_or(|m| m <= &zero));
+
+        let mut target_edge_ids = input.edge_ids.clone();
+        let mut max_flash_amount = if !should_rotate {
+            input
+                .known_max_flash_amount
+                .clone()
+                .filter(|m| m > &zero)
+                .unwrap_or_else(|| zero.clone())
+        } else {
+            zero.clone()
+        };
+        let mut max_flash_amount_weth = if max_flash_amount > zero {
+            input.known_max_flash_amount_weth.clone()
+        } else {
+            None
+        };
+
+        if should_rotate {
+            let rotations = self.resolve_cycle_flash_rotations(&input.edge_ids, 3);
+            let selected = rotations.into_iter().next()?;
+            target_edge_ids = selected.rotated_edge_ids;
+            max_flash_amount = selected.max_flash_amount;
+            max_flash_amount_weth = Some(selected.max_flash_amount_weth);
+        }
+
+        let block_identity = input.source_block_hash.to_ascii_lowercase();
+        let execution_adapter = self.execution_adapter_tag();
+
+        let mut compiled_legs = Vec::with_capacity(target_edge_ids.len());
+        let mut leg_versions = Vec::with_capacity(target_edge_ids.len() + 1);
+        let mut used_resources = BTreeSet::new();
+        let mut leaves_standing = false;
+        let mut has_dynamic_signed = false;
+        let mut has_rate_fallback = false;
+
+        for eid in &target_edge_ids {
+            let desc = self.edges_by_id.get(eid)?;
+            if desc.is_dynamic_rfq {
+                has_dynamic_signed = true;
+            }
+            if desc.leaves_standing_position {
+                leaves_standing = true;
+            }
+            let Some(leg) = self
+                .leg_session
+                .compile_execution_leg(eid, &self.executor_address, None)
+            else {
+                if has_dynamic_signed {
+                    let fallback_tok = self
+                        .edges_by_id
+                        .get(&target_edge_ids[0])
+                        .map(|e| e.token_in.clone())
+                        .unwrap_or_else(|| format!("{ADDR_WETH:#x}"));
+                    return Some(CompiledCycleTemplateOnly {
+                        template_bytes: Vec::new(),
+                        profit_token: fallback_tok.clone(),
+                        flash_token: fallback_tok,
+                        tail_conversion_edge_id: None,
+                        profit_to_weth_num: None,
+                        profit_to_weth_den: None,
+                        rotated_edge_ids: target_edge_ids,
+                        amount_offsets_16: Vec::new(),
+                        amount_offsets_32: Vec::new(),
+                        min_return_offsets_32: Vec::new(),
+                        max_amount_in: max_flash_amount.clone(),
+                        max_flash_amount,
+                        max_flash_amount_weth,
+                        funding_source: "dynamic-fallback".to_string(),
+                        funding_id: None,
+                        action_adapter_id: "dynamic-fallback".to_string(),
+                        execution_adapter,
+                        leg_versions,
+                        block_identity,
+                        compiler_authority_epoch: input.compiler_authority_epoch,
+                        leaves_standing_position: leaves_standing,
+                        dynamic_signed_or_unsupported: true,
+                        fallback_reason: Some("dynamic_signed_payload".to_string()),
+                    });
+                }
+                return None;
+            };
+            if leg.is_dynamic_signed {
+                has_dynamic_signed = true;
+            }
+            if leg.used_rate_fallback {
+                has_rate_fallback = true;
+            }
+            let ver = leg.leg_version_tag(eid);
+            {
+                let mut map = self
+                    .leg_version_by_edge_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                map.insert(eid.clone(), ver.clone());
+            }
+            leg_versions.push(ver);
+            used_resources.insert(desc.instance_key.to_ascii_lowercase());
+            for r in &desc.resources {
+                used_resources.insert(r.to_ascii_lowercase());
+            }
+            compiled_legs.push(leg);
+        }
+
+        let flash_token = compiled_legs[0].token_in.clone();
+        if !compiled_legs
+            .last()?
+            .token_out
+            .eq_ignore_ascii_case(&flash_token)
+        {
+            return None;
+        }
+
+        if max_flash_amount <= zero {
+            max_flash_amount = self.max_non_conflicting_borrow(&flash_token, &used_resources);
+            max_flash_amount_weth = self.value_token_in_weth(&flash_token, &max_flash_amount);
+        }
+        if max_flash_amount < BigInt::from(1u8) {
+            return None;
+        }
+
+        // Optional non-WETH profit tail leg
+        let mut tail_leg: Option<CompiledExecutionLeg> = None;
+        let mut tail_edge_id: Option<String> = None;
+        if !flash_token.eq_ignore_ascii_case(WETH_LOWER) {
+            if let Some(ref tid) = input.profit_tail_edge_id {
+                if let Some(tdesc) = self.edges_by_id.get(tid) {
+                    if tdesc.token_in.eq_ignore_ascii_case(&flash_token)
+                        && tdesc.token_out.eq_ignore_ascii_case(WETH_LOWER)
+                        && !tdesc.leaves_standing_position
+                        && !tdesc.is_dynamic_rfq
+                    {
+                        if let Some(tleg) = self.leg_session.compile_execution_leg(
+                            tid,
+                            &self.executor_address,
+                            None,
+                        ) {
+                            let ver = tleg.leg_version_tag(tid);
+                            {
+                                let mut map = self
+                                    .leg_version_by_edge_id
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                map.insert(tid.clone(), ver.clone());
+                            }
+                            leg_versions.push(ver);
+                            used_resources.insert(tdesc.instance_key.to_ascii_lowercase());
+                            for r in &tdesc.resources {
+                                used_resources.insert(r.to_ascii_lowercase());
+                            }
+                            tail_leg = Some(tleg);
+                            tail_edge_id = Some(tid.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let valid_amounts: Vec<&BigInt> = input
+            .amounts
+            .iter()
+            .filter(|a| *a > &zero && *a <= &max_flash_amount)
+            .collect();
+
+        let mut probe0 = valid_amounts
+            .first()
+            .copied()
+            .cloned()
+            .or_else(|| input.probe_amount_in.clone())
+            .unwrap_or_else(|| zero.clone());
+        if probe0 <= zero {
+            if let Some(ref pw) = input.probe_amount_in_weth {
+                if pw > &zero {
+                    probe0 = if flash_token.eq_ignore_ascii_case(WETH_LOWER) {
+                        pw.clone()
+                    } else {
+                        self.weth_to_token_amount(&flash_token, pw)
+                            .unwrap_or_else(|| zero.clone())
+                    };
+                }
+            }
+        }
+        if probe0 <= zero || probe0 > max_flash_amount {
+            let def_probe = if flash_token.eq_ignore_ascii_case(WETH_LOWER) {
+                self.quote_probe_weth.clone()
+            } else {
+                self.weth_to_token_amount(&flash_token, &self.quote_probe_weth)
+                    .unwrap_or_else(|| zero.clone())
+            };
+            if def_probe > zero && def_probe <= max_flash_amount {
+                probe0 = def_probe;
+            } else {
+                let max_u128 = max_u128_bi();
+                let cap = if self.v4_dynamic_supported() && max_flash_amount > max_u128 {
+                    max_u128
+                } else {
+                    max_flash_amount.clone()
+                };
+                probe0 = if cap > BigInt::from(2u8) {
+                    cap >> 1
+                } else {
+                    BigInt::from(1u8)
+                };
+            }
+        }
+        if probe0 <= zero || probe0 > max_flash_amount {
+            return None;
+        }
+
+        let chosen0 = self
+            .non_conflicting_funding_choices(&flash_token, &probe0, &used_resources)
+            .into_iter()
+            .next()?;
+
+        let effective_profit_token = if tail_leg.is_some() {
+            format!("{ADDR_WETH:#x}")
+        } else {
+            flash_token.clone()
+        };
+        let profit_to_weth = self.resolve_token_to_weth_ratio(&effective_profit_token);
+        let funding_source = chosen0
+            .funding_id
+            .clone()
+            .unwrap_or_else(|| chosen0.action_adapter_id.clone());
+
+        let make_fallback = |reason: &str| CompiledCycleTemplateOnly {
+            template_bytes: Vec::new(),
+            profit_token: effective_profit_token.clone(),
+            flash_token: flash_token.clone(),
+            tail_conversion_edge_id: tail_edge_id.clone(),
+            profit_to_weth_num: profit_to_weth.as_ref().map(|r| r.num.clone()),
+            profit_to_weth_den: profit_to_weth.as_ref().map(|r| r.den.clone()),
+            rotated_edge_ids: target_edge_ids.clone(),
+            amount_offsets_16: Vec::new(),
+            amount_offsets_32: Vec::new(),
+            min_return_offsets_32: Vec::new(),
+            max_amount_in: max_flash_amount.clone(),
+            max_flash_amount: max_flash_amount.clone(),
+            max_flash_amount_weth: max_flash_amount_weth.clone(),
+            funding_source: funding_source.clone(),
+            funding_id: chosen0.funding_id.clone(),
+            action_adapter_id: chosen0.action_adapter_id.clone(),
+            execution_adapter: execution_adapter.clone(),
+            leg_versions: leg_versions.clone(),
+            block_identity: block_identity.clone(),
+            compiler_authority_epoch: input.compiler_authority_epoch,
+            leaves_standing_position: leaves_standing,
+            dynamic_signed_or_unsupported: true,
+            fallback_reason: Some(reason.to_string()),
+        };
+
+        if has_dynamic_signed {
+            return Some(make_fallback("dynamic_signed_payload"));
+        }
+        if has_rate_fallback {
+            return Some(make_fallback("credit_runtime_rate_dependent"));
+        }
+        if leaves_standing {
+            return Some(make_fallback("standing_position_non_cacheable"));
+        }
+
+        // Verify all requested amounts share the same funding choice
+        for amt in valid_amounts.iter().skip(1) {
+            let Some(c) = self
+                .non_conflicting_funding_choices(&flash_token, amt, &used_resources)
+                .into_iter()
+                .next()
+            else {
+                return Some(make_fallback("funding_tier_split"));
+            };
+            if c.action_adapter_id != chosen0.action_adapter_id || c.funding_id != chosen0.funding_id
+            {
+                return Some(make_fallback("funding_tier_split"));
+            }
+        }
+
+        let probe1 = derive_probe_amount(&probe0, &max_flash_amount, self.v4_dynamic_supported())?;
+        let root0 = self
+            .build_plan_root_for_amount(
+                &flash_token,
+                &probe0,
+                &compiled_legs,
+                tail_leg.as_ref(),
+                chosen0,
+            )
+            .ok()?;
+        let bytes0 = self.compile_plan_calldata_bytes(&root0).ok()?;
+        let root1 = self
+            .build_plan_root_for_amount(
+                &flash_token,
+                &probe1,
+                &compiled_legs,
+                tail_leg.as_ref(),
+                chosen0,
+            )
+            .ok()?;
+        let bytes1 = self.compile_plan_calldata_bytes(&root1).ok()?;
+
+        let Some(extracted) = extract_parametric_template(
+            &probe0,
+            &bytes0,
+            &probe1,
+            &bytes1,
+            self.v4_dynamic_supported(),
+        ) else {
+            return Some(make_fallback("non_parametric_bytecode"));
+        };
+
+        let effective_max_amount_in = if extracted.max_valid_amount < max_flash_amount {
+            extracted.max_valid_amount
+        } else {
+            max_flash_amount.clone()
+        };
+
+        Some(CompiledCycleTemplateOnly {
+            template_bytes: extracted.template_bytes,
+            profit_token: effective_profit_token,
+            flash_token,
+            tail_conversion_edge_id: tail_edge_id,
+            profit_to_weth_num: profit_to_weth.as_ref().map(|r| r.num.clone()),
+            profit_to_weth_den: profit_to_weth.as_ref().map(|r| r.den.clone()),
+            rotated_edge_ids: target_edge_ids,
+            amount_offsets_16: extracted.amount_offsets_16,
+            amount_offsets_32: extracted.amount_offsets_32,
+            min_return_offsets_32: extracted.min_return_offsets_32,
+            max_amount_in: effective_max_amount_in,
+            max_flash_amount,
+            max_flash_amount_weth,
+            funding_source,
+            funding_id: chosen0.funding_id.clone(),
+            action_adapter_id: chosen0.action_adapter_id.clone(),
+            execution_adapter,
+            leg_versions,
+            block_identity,
+            compiler_authority_epoch: input.compiler_authority_epoch,
+            leaves_standing_position: false,
+            dynamic_signed_or_unsupported: false,
+            fallback_reason: None,
+        })
+    }
+
+    /// Single-Flight cached cycle template resolution: compiles on miss once across concurrent
+    /// callers via `CycleTemplateCache::get_or_compile_single_flight` (R-27).
+    pub fn compile_or_get_cached_template(
+        &self,
+        key: CycleTemplateKey,
+        input: &CompileCycleTemplateInput,
+        clock: &dyn RuntimeClock,
+        wait_deadline_ms: Option<u64>,
+    ) -> Result<SingleFlightOutcome, String> {
+        self.template_cache
+            .get_or_compile_single_flight(key, clock, wait_deadline_ms, |_k| {
+                Ok(self
+                    .compile_cycle_template_only(input)
+                    .map(|tpl| tpl.to_cache_entry()))
+            })
+    }
+
+    /// Direct concrete compilation for a single cycle execution (`compileCycleExecution`).
+    pub fn compile_cycle_execution(
+        &self,
+        edge_ids: &[String],
+        amount_in: &BigInt,
+        profit_tail_edge_id: Option<&str>,
+    ) -> Result<(ResolvedPlan, Vec<u8>), String> {
+        if edge_ids.len() < 2 || amount_in <= &BigInt::from(0u8) {
+            return Err("invalid cycle execution input".to_string());
+        }
+        let mut legs = Vec::with_capacity(edge_ids.len());
+        let mut used_resources = BTreeSet::new();
+        for eid in edge_ids {
+            let desc = self
+                .edges_by_id
+                .get(eid)
+                .ok_or_else(|| format!("unknown edge: {eid}"))?;
+            let leg = self
+                .leg_session
+                .compile_execution_leg(eid, &self.executor_address, None)
+                .ok_or_else(|| format!("compile leg failed: {eid}"))?;
+            used_resources.insert(desc.instance_key.to_ascii_lowercase());
+            for r in &desc.resources {
+                used_resources.insert(r.to_ascii_lowercase());
+            }
+            legs.push(leg);
+        }
+        let flash_token = legs[0].token_in.clone();
+        let tail_leg = profit_tail_edge_id.and_then(|tid| {
+            self.leg_session
+                .compile_execution_leg(tid, &self.executor_address, None)
+        });
+        let chosen = self
+            .non_conflicting_funding_choices(&flash_token, amount_in, &used_resources)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no non-conflicting funding choice".to_string())?;
+        let root = self.build_plan_root_for_amount(
+            &flash_token,
+            amount_in,
+            &legs,
+            tail_leg.as_ref(),
+            chosen,
+        )?;
+        let calldata = self.compile_plan_calldata_bytes(&root)?;
+        let profit_token = if tail_leg.is_some() {
+            format!("{ADDR_WETH:#x}")
+        } else {
+            flash_token
+        };
+        let plan = ResolvedPlan {
+            root,
+            net_profit: BigInt::from(1u8),
+            profit_token,
+            flash_amount: amount_in.clone(),
+            template_name: canonical_cycle_route_key(edge_ids),
+        };
+        Ok((plan, calldata))
+    }
+
+    /// Compiles a batch of input amounts for one cycle, preferring zero-copy parametric patching
+    /// when a valid static template is extracted.
+    pub fn compile_cycle_execution_batch(
+        &self,
+        input: &CompileCycleTemplateInput,
+    ) -> Result<Vec<(BigInt, Vec<u8>)>, String> {
+        if let Some(tpl) = self.compile_cycle_template_only(input) {
+            if !tpl.dynamic_signed_or_unsupported && !tpl.template_bytes.is_empty() {
+                let o16: Vec<usize> = tpl.amount_offsets_16.iter().map(|&x| x as usize).collect();
+                let o32: Vec<usize> = tpl.amount_offsets_32.iter().map(|&x| x as usize).collect();
+                let m32: Vec<usize> = tpl
+                    .min_return_offsets_32
+                    .iter()
+                    .map(|&x| x as usize)
+                    .collect();
+                let mut out = Vec::with_capacity(input.amounts.len());
+                let mut all_ok = true;
+                for amt in &input.amounts {
+                    if let Some(u) = bigint_to_u256(amt) {
+                        if let Some(patched) =
+                            patch_cycle_template_bytes(&tpl.template_bytes, u, &o16, &o32, &m32, None)
+                        {
+                            out.push((amt.clone(), patched));
+                            continue;
+                        }
+                    }
+                    all_ok = false;
+                    break;
+                }
+                if all_ok {
+                    return Ok(out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(input.amounts.len());
+        for amt in &input.amounts {
+            let (_, cd) = self.compile_cycle_execution(
+                &input.edge_ids,
+                amt,
+                input.profit_tail_edge_id.as_deref(),
+            )?;
+            out.push((amt.clone(), cd));
+        }
+        Ok(out)
+    }
+}
+
+pub struct BuildPropAmmR2ProbeSpecsInput<'a> {
+    pub target_edge_ids: &'a [String],
+    pub standby_edge_ids: &'a BTreeSet<String>,
+    pub owner_address: &'a str,
+    pub gas_limit: u64,
+    pub max_probes: usize,
+    pub edge_slot_map: &'a BTreeMap<String, u32>,
+    pub diagnostic_key_hex: Option<&'a str>,
+}
+
+pub struct CompiledQuoteProbeItem {
+    pub data_hex: String,
+    pub amount_in_raw: String,
+    pub recorder_address: String,
+    pub diagnostic_flow_hashes: Vec<String>,
+}
+
+/// Zero-silent-drop PropAMM R2 probe spec compiler (`buildPropAmmR2ProbeSpecsWithAudit`).
+/// Preserves exact invariant `audit.target_edges == audit.succeeded_edges + audit.failed_edges`.
+pub fn build_prop_amm_r2_probe_specs_with_audit<FEdge, FPrep, FCompile>(
+    input: &BuildPropAmmR2ProbeSpecsInput<'_>,
+    mut get_edge: FEdge,
+    mut is_edge_prepared: FPrep,
+    mut compile_probe: FCompile,
+) -> (Vec<PropAmmR2ProbeSpec>, R2ProbeRegistrationAudit)
+where
+    FEdge: FnMut(&str) -> Option<RouteEdgeDescriptor>,
+    FPrep: FnMut(&str) -> bool,
+    FCompile: FnMut(&str) -> Result<Option<CompiledQuoteProbeItem>, String>,
+{
+    let owner_lower = input.owner_address.to_ascii_lowercase();
+    let gas_limit = input.gas_limit.max(500_000);
+    let max_probes = input.max_probes.max(1);
+    let mut seen = BTreeSet::<String>::new();
+    let mut probes = Vec::<PropAmmR2ProbeSpec>::new();
+    let mut failed_reasons = Vec::<(String, String)>::new();
+
+    for raw_id in input.target_edge_ids {
+        if raw_id.is_empty() || !seen.insert(raw_id.clone()) {
+            continue;
+        }
+        if probes.len() >= max_probes {
+            failed_reasons.push((
+                raw_id.clone(),
+                format!("probe_cap_exceeded:{max_probes}"),
+            ));
+            continue;
+        }
+        let Some(edge) = get_edge(raw_id) else {
+            failed_reasons.push((raw_id.clone(), "edge_not_in_graph".to_string()));
+            continue;
+        };
+        if !is_edge_prepared(raw_id) {
+            failed_reasons.push((raw_id.clone(), "edge_not_prepared".to_string()));
+            continue;
+        }
+        let compiled = match compile_probe(raw_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                failed_reasons.push((raw_id.clone(), "compile_quote_probe_null".to_string()));
+                continue;
+            }
+            Err(err) => {
+                let short: String = err.chars().take(160).collect();
+                failed_reasons.push((raw_id.clone(), format!("compile_quote_probe_error:{short}")));
+                continue;
+            }
+        };
+        if !compiled.data_hex.starts_with("0x") || compiled.data_hex.len() <= 2 {
+            failed_reasons.push((raw_id.clone(), "encode_batch_calldata_empty".to_string()));
+            continue;
+        }
+        let conflict_resources = if !edge.conflict_resources.is_empty() {
+            edge.conflict_resources
+                .iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect()
+        } else {
+            let mut v = vec![edge.instance_key.to_ascii_lowercase()];
+            v.extend(edge.resources.iter().map(|r| r.to_ascii_lowercase()));
+            v
+        };
+        probes.push(PropAmmR2ProbeSpec {
+            edge_id: raw_id.clone(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: owner_lower.clone(),
+            to: owner_lower.clone(),
+            data_hex: compiled.data_hex,
+            gas_limit,
+            amount_in_raw: compiled.amount_in_raw,
+            pool_address: edge.pool_address.to_ascii_lowercase(),
+            instance_key: edge.instance_key.to_ascii_lowercase(),
+            token_in: edge.token_in.to_ascii_lowercase(),
+            token_out: edge.token_out.to_ascii_lowercase(),
+            recorder_address: Some(compiled.recorder_address.to_ascii_lowercase()),
+            diagnostic_key_hex: input.diagnostic_key_hex.map(ToString::to_string),
+            diagnostic_flow_hashes: compiled.diagnostic_flow_hashes,
+            is_standby: input.standby_edge_ids.contains(raw_id),
+            slot_index: input.edge_slot_map.get(raw_id).copied(),
+            conflict_resources,
+        });
+    }
+
+    let audit = R2ProbeRegistrationAudit {
+        target_edges: seen.len() as u32,
+        succeeded_edges: probes.len() as u32,
+        failed_edges: failed_reasons.len() as u32,
+        failed_reasons,
+    };
+    (probes, audit)
+}
+
+/// Deterministic SHA-256 fingerprint of a compiled leg sequence for cache keying.
+pub fn hash_runtime_legs(legs: &[CompiledExecutionLeg], profit_tail_hex: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    for leg in legs {
+        h.update(leg.token_in.as_bytes());
+        h.update([0x1f]);
+        h.update(leg.token_out.as_bytes());
+        h.update([0x1f]);
+        h.update(leg.program_hex.as_bytes());
+        h.update([0x1f]);
+        if leg.input_mode == Some(LegInputMode::Maximum) {
+            h.update(b"maximum");
+        }
+        h.update([0x1e]);
+    }
+    if let Some(t) = profit_tail_hex {
+        h.update([0x1d]);
+        h.update(t.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
