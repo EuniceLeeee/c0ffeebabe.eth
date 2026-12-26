@@ -20,5 +20,8 @@ pub mod state_stream_journal;
 pub mod telemetry;
 pub mod touch;
 
-pub use searcher_core::{SearcherCore, SearcherRunSummary};
+pub use searcher_core::{
+    BlockHeadPricer, HeadPricingRequest, HeadPricingResult, L0EngineBlockPricer, SearcherCore,
+    SearcherRunSummary, ZeroCopyOverlayCarryPricer,
+};
 pub use telemetry::{FlightRecorderSqlite, UnifiedTelemetrySink, FLIGHT_RECORDER_SQLITE_SCHEMA};

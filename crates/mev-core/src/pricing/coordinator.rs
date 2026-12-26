@@ -12,25 +12,86 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, QuoteOverlay,
     RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, StaticTopology,
 };
 use mev_revm::{exec_facts::ExecFact, is_hot_in_flight, shared_bulk_pool, yield_if_hot_in_flight};
 use mev_selector_vm::runtime::RevmBlockContext;
+use num_bigint::BigInt;
 
 use super::effective_mid::{
     BlockSourceAnchor, CANONICAL_MAINNET_WETH_ADDR, DEFAULT_EFFECTIVE_WETH_INPUT_WEI,
-    EffectiveMidRow, EffectiveMidStatus, RateEdgeSpec, RawTokenRate, is_partial_fill_quote_u256,
-    token_to_weth_u256_ratios, u256_to_bigint,
+    EffectiveMidRow, EffectiveMidStatus, RawTokenRate, compare_rates, is_partial_fill_quote_u256,
+    u256_to_bigint,
 };
 use super::state_backend::{LiveMdbxStateBackend, PinnedRevmExecutor, PinnedStateProvider};
 use super::{IncrementalPricingOutcome, build_next_block_snapshot};
 use crate::touch::{BlockTouchMatchResult, BlockTouchSet};
+
+const NATIVE_ETH_ENTRY_ADDR: Address = Address::ZERO;
+
+/// Zero-allocation conversion of `U256` to IEEE-754 `f64`.
+#[inline]
+fn u256_to_f64(v: U256) -> f64 {
+    let limbs = v.as_limbs();
+    let mut acc = limbs[3] as f64;
+    acc = acc * 18_446_744_073_709_551_616.0 + (limbs[2] as f64);
+    acc = acc * 18_446_744_073_709_551_616.0 + (limbs[1] as f64);
+    acc * 18_446_744_073_709_551_616.0 + (limbs[0] as f64)
+}
+
+/// Zero-allocation stack rate for single-leg `(amount_out, amount_in)` edges with precomputed `f64`
+/// fast-path ratio and exact stack `U512` cross-multiplication tie-breaker (1:1 with `compare_rates`).
+#[derive(Debug, Clone, Copy)]
+struct FastEdgeRate {
+    approx_f64: f64,
+    num: U256,
+    den: U256,
+}
+
+impl FastEdgeRate {
+    #[inline]
+    fn new(num: U256, den: U256) -> Self {
+        let nf = u256_to_f64(num);
+        let df = u256_to_f64(den);
+        let approx_f64 = if df > 0.0 { nf / df } else { f64::NAN };
+        Self {
+            approx_f64,
+            num,
+            den,
+        }
+    }
+
+    #[inline]
+    fn cmp_exact(&self, other: &Self) -> Ordering {
+        if self.approx_f64.is_finite() && other.approx_f64.is_finite() {
+            let diff = self.approx_f64 - other.approx_f64;
+            let tol = (self.approx_f64 + other.approx_f64) * 1e-11;
+            if diff > tol {
+                return Ordering::Greater;
+            }
+            if diff < -tol {
+                return Ordering::Less;
+            }
+        }
+        (U512::from(self.num) * U512::from(other.den))
+            .cmp(&(U512::from(other.num) * U512::from(self.den)))
+    }
+
+    #[inline]
+    fn to_raw_token_rate(self) -> RawTokenRate {
+        RawTokenRate {
+            num: u256_to_bigint(self.num),
+            den: u256_to_bigint(self.den),
+        }
+    }
+}
 
 /// Hard cap on bounded dynamic self-heal force-refresh edge IDs (matches TS `2,048`).
 pub const MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
@@ -229,7 +290,7 @@ where
         Ok(EdgeProbeResult {
             amount_in_raw: outcome.amount_in,
             amount_out_raw: outcome.amount_out,
-            amount_spent_raw: outcome.amount_out.map(|_| outcome.amount_in),
+            amount_spent_raw: outcome.amount_spent,
             evm_revert_observed,
             unsupported: false,
             disable_for_run: false,
@@ -299,23 +360,28 @@ impl BlockPricingInput {
     }
 }
 
+/// O(dirty) per-block undo delta recorded for same-height & multi-block Reorg rollback.
+/// Eliminates cloning the full 95k-row pricing table on every block cutover (R-28).
 #[derive(Debug, Clone)]
 struct HistoricalBlockState {
     block_number: u64,
     block_hash: B256,
     parent_hash: B256,
-    rows: BTreeMap<String, EffectiveMidRow>,
-    disabled_edge_ids: BTreeSet<String>,
-    token_to_weth_ratios: BTreeMap<Address, (U256, U256)>,
+    /// LIFO undo entries `(edge_id, prior_row_opt)` for every row mutated in this block.
+    prev_rows: Vec<(String, Option<EffectiveMidRow>)>,
+    /// LIFO undo entries `(edge_id, was_disabled_before)` for every disabled flag mutated.
+    prev_disabled: Vec<(String, bool)>,
+    /// Exact `token_to_weth_ratios` before this block (size = O(unique_tokens), never O(edges)).
+    prev_token_to_weth_ratios: BTreeMap<Address, (U256, U256)>,
     dirty_edge_ids_applied: BTreeSet<String>,
 }
 
 /// Complete L0 incremental pricing engine managing:
 /// - Immutable cross-block `Arc<StaticTopology>` (zero-copy reused via `ArcSwap<BlockSnapshot>`)
-/// - Per-block incremental repricing driven by `BlockTouchSet` + dynamic `force_refresh_keys` (cap 2,048)
+/// - Per-block O(dirty) incremental repricing driven by `BlockTouchSet` + dynamic `force_refresh_keys` (cap 2,048)
 /// - Immutable L0 `continuation_identity` (verified unchanged after every update — R-25)
-/// - `<99%` partial-fill rejection & exact rational `token_to_weth_ratios` (`(U256, U256)`)
-/// - Same-height Reorg rollback (`Hash-A -> Hash-B`) cleanly restoring ancestor state & recomputing.
+/// - `<99%` partial-fill rejection & O(dirty + unique_pairs) exact rational `token_to_weth_ratios` (`(U256, U256)`)
+/// - Same-height & shallow Reorg O(dirty) undo rollback (`Hash-A -> Hash-B`) cleanly restoring ancestor state.
 pub struct L0PricingEngine {
     config: L0PricingConfig,
     continuation_identity: String,
@@ -323,9 +389,19 @@ pub struct L0PricingEngine {
     snapshot_store: Arc<BlockSnapshotStore>,
     topology: Arc<StaticTopology>,
     pricing_state_key_by_edge_id: BTreeMap<String, String>,
+    /// One-time inverted index `lowercase(state_resource_key) -> topology edge indices` (O(touched_keys)!).
+    edges_by_state_key: HashMap<String, Vec<usize>>,
     rows: BTreeMap<String, EffectiveMidRow>,
     disabled_edge_ids: BTreeSet<String>,
     token_to_weth_ratios: BTreeMap<Address, (U256, U256)>,
+    /// Incremental active quoted non-disabled edges by directed `(token_in, token_out)` pair.
+    pair_edges: HashMap<(Address, Address), HashMap<String, FastEdgeRate>>,
+    /// Reverse index `edge_id -> active (token_in, token_out)` for O(1) updates & removals.
+    edge_active_pair: HashMap<String, (Address, Address)>,
+    /// Current exact winning `(edge_id, FastEdgeRate)` per directed `(token_in, token_out)` pair.
+    pair_best: HashMap<(Address, Address), (String, FastEdgeRate)>,
+    /// Active quoted non-disabled edge IDs touching `NATIVE_ETH_ENTRY_ADDR` (O(1) `touches_eth`).
+    native_eth_edges: HashSet<String>,
     execution_epoch: u64,
     graph_generation: u64,
     history: VecDeque<HistoricalBlockState>,
@@ -344,18 +420,72 @@ impl L0PricingEngine {
         let graph_generation = initial_snapshot.graph_generation;
         let disabled_edge_ids = initial_snapshot.quote_overlay.disabled_edge_ids.clone();
         let token_to_weth_ratios = initial_snapshot.quote_overlay.token_to_weth_ratios.clone();
+
+        // Build one-time inverted index from lowercase state resource key -> topology edge indices.
+        let mut edges_by_state_key: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(topology.edges.len().min(65_536));
+        for (idx, rec) in topology.edges.iter().enumerate() {
+            let sk = pricing_state_key_by_edge_id
+                .get(&rec.edge_id)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| rec.state_resource_key.to_ascii_lowercase());
+            edges_by_state_key.entry(sk).or_default().push(idx);
+        }
+
         let mut rows = BTreeMap::new();
+        let mut pair_edges: HashMap<(Address, Address), HashMap<String, FastEdgeRate>> =
+            HashMap::new();
+        let mut edge_active_pair: HashMap<String, (Address, Address)> =
+            HashMap::with_capacity(initial_snapshot.quote_overlay.quotes.len());
+        let mut pair_best: HashMap<(Address, Address), (String, FastEdgeRate)> = HashMap::new();
+        let mut native_eth_edges: HashSet<String> = HashSet::new();
+
         for (edge_id, q) in &initial_snapshot.quote_overlay.quotes {
             if let Some(&idx) = topology.edge_index_by_id.get(edge_id) {
                 let rec = &topology.edges[idx];
                 let mid = if !q.amount_in_raw.is_zero() {
-                    Some(
-                        q.amount_out_raw.to_string().parse::<f64>().unwrap_or(0.0)
-                            / q.amount_in_raw.to_string().parse::<f64>().unwrap_or(1.0),
-                    )
+                    let nf = u256_to_f64(q.amount_out_raw);
+                    let df = u256_to_f64(q.amount_in_raw);
+                    (df > 0.0 && (nf / df).is_finite()).then_some(nf / df)
                 } else {
                     None
                 };
+                let status = if q.amount_out_raw.is_zero() {
+                    EffectiveMidStatus::NoOutput
+                } else {
+                    EffectiveMidStatus::Quoted
+                };
+                if status == EffectiveMidStatus::Quoted
+                    && !disabled_edge_ids.contains(edge_id)
+                    && !q.amount_in_raw.is_zero()
+                    && !q.amount_out_raw.is_zero()
+                {
+                    if rec.token_in == NATIVE_ETH_ENTRY_ADDR
+                        || rec.token_out == NATIVE_ETH_ENTRY_ADDR
+                    {
+                        native_eth_edges.insert(edge_id.clone());
+                    }
+                    if rec.token_in != rec.token_out {
+                        let pair = (rec.token_in, rec.token_out);
+                        let rate = FastEdgeRate::new(q.amount_out_raw, q.amount_in_raw);
+                        match pair_best.get_mut(&pair) {
+                            Some((best_id, best_rate)) => {
+                                if rate.cmp_exact(best_rate) == Ordering::Greater {
+                                    *best_id = edge_id.clone();
+                                    *best_rate = rate;
+                                }
+                            }
+                            None => {
+                                pair_best.insert(pair, (edge_id.clone(), rate));
+                            }
+                        }
+                        pair_edges
+                            .entry(pair)
+                            .or_default()
+                            .insert(edge_id.clone(), rate);
+                        edge_active_pair.insert(edge_id.clone(), pair);
+                    }
+                }
                 rows.insert(
                     edge_id.clone(),
                     EffectiveMidRow {
@@ -367,11 +497,7 @@ impl L0PricingEngine {
                         amount_out: Some(q.amount_out_raw),
                         amount_spent: Some(q.amount_in_raw),
                         effective_mid: mid,
-                        status: if q.amount_out_raw.is_zero() {
-                            EffectiveMidStatus::NoOutput
-                        } else {
-                            EffectiveMidStatus::Quoted
-                        },
+                        status,
                         quoted_at: Some(BlockSourceAnchor {
                             number: initial_snapshot.block_number,
                             hash: initial_snapshot.block_hash,
@@ -383,16 +509,7 @@ impl L0PricingEngine {
                 );
             }
         }
-        let mut history = VecDeque::with_capacity(config.max_reorg_history_blocks.max(2));
-        history.push_back(HistoricalBlockState {
-            block_number: initial_snapshot.block_number,
-            block_hash: initial_snapshot.block_hash,
-            parent_hash: initial_snapshot.parent_hash,
-            rows: rows.clone(),
-            disabled_edge_ids: disabled_edge_ids.clone(),
-            token_to_weth_ratios: token_to_weth_ratios.clone(),
-            dirty_edge_ids_applied: BTreeSet::new(),
-        });
+        let history = VecDeque::with_capacity(config.max_reorg_history_blocks.max(2));
         let snapshot_store = Arc::new(BlockSnapshotStore::new(initial_snapshot));
         Self {
             config,
@@ -401,13 +518,167 @@ impl L0PricingEngine {
             snapshot_store,
             topology,
             pricing_state_key_by_edge_id,
+            edges_by_state_key,
             rows,
             disabled_edge_ids,
             token_to_weth_ratios,
+            pair_edges,
+            edge_active_pair,
+            pair_best,
+            native_eth_edges,
             execution_epoch,
             graph_generation,
             history,
         }
+    }
+
+    /// Synchronizes the incremental directed pair-rate index for a single mutated `edge_id` in O(1)
+    /// (recording a pair into `dirty_pairs` ONLY if the current pair maximum dropped or was removed).
+    fn sync_rate_index_for_edge(
+        &mut self,
+        edge_id: &str,
+        dirty_pairs: &mut HashSet<(Address, Address)>,
+    ) {
+        let active_entry = if !self.disabled_edge_ids.contains(edge_id) {
+            self.rows.get(edge_id).and_then(|row| {
+                if row.status != EffectiveMidStatus::Quoted {
+                    return None;
+                }
+                let a_in = row.amount_in?;
+                let a_out = row.amount_out?;
+                if a_in.is_zero() || a_out.is_zero() {
+                    return None;
+                }
+                Some((row.token_in, row.token_out, a_in, a_out))
+            })
+        } else {
+            None
+        };
+
+        if let Some((token_in, token_out, a_in, a_out)) = active_entry {
+            if token_in == NATIVE_ETH_ENTRY_ADDR || token_out == NATIVE_ETH_ENTRY_ADDR {
+                self.native_eth_edges.insert(edge_id.to_string());
+            } else {
+                self.native_eth_edges.remove(edge_id);
+            }
+
+            if token_in == token_out {
+                self.remove_edge_from_pair_index(edge_id, dirty_pairs);
+                return;
+            }
+
+            let new_pair = (token_in, token_out);
+            if let Some(&old_pair) = self.edge_active_pair.get(edge_id) {
+                if old_pair != new_pair {
+                    self.remove_edge_from_pair_index(edge_id, dirty_pairs);
+                }
+            }
+
+            let new_rate = FastEdgeRate::new(a_out, a_in);
+            self.pair_edges
+                .entry(new_pair)
+                .or_default()
+                .insert(edge_id.to_string(), new_rate);
+            self.edge_active_pair.insert(edge_id.to_string(), new_pair);
+
+            match self.pair_best.get_mut(&new_pair) {
+                None => {
+                    self.pair_best
+                        .insert(new_pair, (edge_id.to_string(), new_rate));
+                }
+                Some((best_id, best_rate)) => match new_rate.cmp_exact(best_rate) {
+                    Ordering::Greater => {
+                        *best_id = edge_id.to_string();
+                        *best_rate = new_rate;
+                    }
+                    Ordering::Equal => {
+                        if best_id == edge_id {
+                            *best_rate = new_rate;
+                        }
+                    }
+                    Ordering::Less => {
+                        if best_id == edge_id {
+                            dirty_pairs.insert(new_pair);
+                        }
+                    }
+                },
+            }
+        } else {
+            self.native_eth_edges.remove(edge_id);
+            self.remove_edge_from_pair_index(edge_id, dirty_pairs);
+        }
+    }
+
+    fn remove_edge_from_pair_index(
+        &mut self,
+        edge_id: &str,
+        dirty_pairs: &mut HashSet<(Address, Address)>,
+    ) {
+        if let Some(old_pair) = self.edge_active_pair.remove(edge_id) {
+            if let Some(bucket) = self.pair_edges.get_mut(&old_pair) {
+                bucket.remove(edge_id);
+                if bucket.is_empty() {
+                    self.pair_edges.remove(&old_pair);
+                }
+            }
+            if self
+                .pair_best
+                .get(&old_pair)
+                .is_some_and(|(bid, _)| bid == edge_id)
+            {
+                self.pair_best.remove(&old_pair);
+                dirty_pairs.insert(old_pair);
+            }
+        }
+    }
+
+    /// Re-elects the exact winning edge for any pair whose prior maximum dropped or was removed.
+    fn flush_dirty_pairs(&mut self, dirty_pairs: &HashSet<(Address, Address)>) {
+        for &pair in dirty_pairs {
+            let Some(bucket) = self.pair_edges.get(&pair) else {
+                self.pair_best.remove(&pair);
+                continue;
+            };
+            let mut best: Option<(&String, FastEdgeRate)> = None;
+            for (eid, &rate) in bucket {
+                match best {
+                    None => best = Some((eid, rate)),
+                    Some((cur_id, cur_rate)) => match rate.cmp_exact(&cur_rate) {
+                        Ordering::Greater => best = Some((eid, rate)),
+                        Ordering::Equal if eid < cur_id => best = Some((eid, rate)),
+                        _ => {}
+                    },
+                }
+            }
+            if let Some((bid, brate)) = best {
+                self.pair_best.insert(pair, (bid.clone(), brate));
+            } else {
+                self.pair_best.remove(&pair);
+            }
+        }
+    }
+
+    fn set_row_recorded(
+        &mut self,
+        edge_id: String,
+        row: EffectiveMidRow,
+        undo_rows: &mut Vec<(String, Option<EffectiveMidRow>)>,
+        dirty_pairs: &mut HashSet<(Address, Address)>,
+    ) {
+        let prev = self.rows.insert(edge_id.clone(), row);
+        undo_rows.push((edge_id.clone(), prev));
+        self.sync_rate_index_for_edge(&edge_id, dirty_pairs);
+    }
+
+    fn insert_disabled_recorded(
+        &mut self,
+        edge_id: String,
+        undo_disabled: &mut Vec<(String, bool)>,
+        dirty_pairs: &mut HashSet<(Address, Address)>,
+    ) {
+        let was_disabled = !self.disabled_edge_ids.insert(edge_id.clone());
+        undo_disabled.push((edge_id.clone(), was_disabled));
+        self.sync_rate_index_for_edge(&edge_id, dirty_pairs);
     }
 
     pub fn continuation_identity(&self) -> &str {
@@ -459,24 +730,25 @@ impl L0PricingEngine {
             }
         }
         if !touch_set.fallback_managers.is_empty() || !touch_set.passive_state_keys.is_empty() {
-            let mut key_hits: BTreeSet<String> = touch_set
-                .passive_state_keys
-                .iter()
-                .map(|k| k.to_ascii_lowercase())
-                .collect();
-            for mgr in &touch_set.fallback_managers {
-                key_hits.insert(format!("{mgr:#x}"));
+            for sk_raw in &touch_set.passive_state_keys {
+                let sk = sk_raw.to_ascii_lowercase();
+                if let Some(indices) = self.edges_by_state_key.get(&sk) {
+                    for &idx in indices {
+                        dirty.insert(self.topology.edges[idx].edge_id.clone());
+                    }
+                }
             }
-            for rec in &self.topology.edges {
-                let sk = self
-                    .pricing_state_key_by_edge_id
-                    .get(&rec.edge_id)
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_else(|| rec.state_resource_key.to_ascii_lowercase());
-                if key_hits.contains(&sk)
-                    || touch_set.fallback_managers.contains(&rec.pool_address)
-                {
-                    dirty.insert(rec.edge_id.clone());
+            for mgr in &touch_set.fallback_managers {
+                if let Some(indices) = self.topology.edges_by_pool.get(mgr) {
+                    for &idx in indices {
+                        dirty.insert(self.topology.edges[idx].edge_id.clone());
+                    }
+                }
+                let sk = format!("{mgr:#x}");
+                if let Some(indices) = self.edges_by_state_key.get(&sk) {
+                    for &idx in indices {
+                        dirty.insert(self.topology.edges[idx].edge_id.clone());
+                    }
                 }
             }
         }
@@ -488,45 +760,105 @@ impl L0PricingEngine {
         dirty
     }
 
-    /// Recomputes exact rational `token_to_weth_ratios` across all active quoted non-disabled edges
-    /// using the `/rust-anything gate`-verified `token_to_weth_u256_ratios` Bellman-Ford kernel.
+    /// Recomputes exact rational `token_to_weth_ratios` over the incremental `pair_best` directed
+    /// token-pair table using `effective_mid::compare_rates` (O(unique_pairs), ZERO full-table
+    /// 95k-row scan and ZERO per-row `format!("{:#x}")` allocations — 100% bit-exact parity with
+    /// `token_to_weth_u256_ratios`).
     pub fn recompute_token_to_weth_ratios(&mut self) -> BTreeMap<Address, (U256, U256)> {
-        let mut specs = Vec::with_capacity(self.rows.len());
-        let mut rates = BTreeMap::new();
-        for (edge_id, row) in &self.rows {
-            if row.status != EffectiveMidStatus::Quoted || self.disabled_edge_ids.contains(edge_id)
-            {
-                continue;
-            }
-            let (Some(a_in), Some(a_out)) = (row.amount_in, row.amount_out) else {
-                continue;
-            };
-            if a_in.is_zero() || a_out.is_zero() {
-                continue;
-            }
-            specs.push(RateEdgeSpec {
-                edge_id: edge_id.clone(),
-                instance_key: row.instance_key.clone(),
-                token_in: format!("{:#x}", row.token_in),
-                token_out: format!("{:#x}", row.token_out),
-                leaves_standing_position: false,
-            });
-            rates.insert(
-                edge_id.clone(),
-                RawTokenRate {
-                    num: u256_to_bigint(a_out),
-                    den: u256_to_bigint(a_in),
-                },
-            );
+        // Round 0: pure zero-allocation FastEdgeRate directly into {WETH, NATIVE_ETH}.
+        let mut marks_u256: BTreeMap<Address, (U256, U256)> =
+            BTreeMap::from([(self.config.weth_address, (U256::from(1u8), U256::from(1u8)))]);
+        let mut frontier: HashSet<Address> = HashSet::from([self.config.weth_address]);
+        if self.config.weth_address == CANONICAL_MAINNET_WETH_ADDR
+            && !self.native_eth_edges.is_empty()
+        {
+            marks_u256.insert(NATIVE_ETH_ENTRY_ADDR, (U256::from(1u8), U256::from(1u8)));
+            frontier.insert(NATIVE_ETH_ENTRY_ADDR);
         }
-        let ratios = token_to_weth_u256_ratios(&specs, &rates, self.config.weth_address);
-        self.token_to_weth_ratios = ratios.clone();
-        ratios
+
+        let mut r0_cands: HashMap<Address, FastEdgeRate> = HashMap::new();
+        for (&(from, to), &(_, rate)) in &self.pair_best {
+            if !frontier.contains(&to) || marks_u256.contains_key(&from) {
+                continue;
+            }
+            match r0_cands.get_mut(&from) {
+                Some(prev) => {
+                    if rate.cmp_exact(prev) == Ordering::Greater {
+                        *prev = rate;
+                    }
+                }
+                None => {
+                    r0_cands.insert(from, rate);
+                }
+            }
+        }
+
+        frontier.clear();
+        let mut r0_big_tails: HashMap<Address, RawTokenRate> = HashMap::new();
+        for (tok, best) in r0_cands {
+            frontier.insert(tok);
+            marks_u256.insert(tok, (best.num, best.den));
+            r0_big_tails.insert(tok, best.to_raw_token_rate());
+        }
+
+        // Rounds 1..2: multi-hop rational propagation (only when unreached tokens exist in frontier).
+        if !frontier.is_empty() {
+            let mut marks_big = r0_big_tails;
+            for _ in 1..3 {
+                let mut cands: BTreeMap<Address, RawTokenRate> = BTreeMap::new();
+                for (&(from, to), &(_, rate)) in &self.pair_best {
+                    if !frontier.contains(&to) || marks_u256.contains_key(&from) {
+                        continue;
+                    }
+                    let Some(tail) = marks_big.get(&to) else {
+                        continue;
+                    };
+                    let rate_big = rate.to_raw_token_rate();
+                    let cand = RawTokenRate {
+                        num: &rate_big.num * &tail.num,
+                        den: &rate_big.den * &tail.den,
+                    };
+                    match cands.get(&from) {
+                        Some(prev) if compare_rates(&cand, prev) != Ordering::Greater => {}
+                        _ => {
+                            cands.insert(from, cand);
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    break;
+                }
+                frontier.clear();
+                for (tok, best) in cands {
+                    frontier.insert(tok);
+                    if let Some(pair) = best.to_u256_pair() {
+                        marks_u256.insert(tok, pair);
+                    } else {
+                        let g = num_integer::Integer::gcd(&best.num, &best.den);
+                        let reduced = if g > BigInt::from(1u8) {
+                            RawTokenRate {
+                                num: &best.num / &g,
+                                den: &best.den / &g,
+                            }
+                        } else {
+                            best.clone()
+                        };
+                        if let Some(pair) = reduced.to_u256_pair() {
+                            marks_u256.insert(tok, pair);
+                        }
+                    }
+                    marks_big.insert(tok, best);
+                }
+            }
+        }
+
+        self.token_to_weth_ratios = marks_u256.clone();
+        marks_u256
     }
 
     /// Executes an incremental L0 pricing update for canonical block `input.header`.
     /// If `input.header.number` equals the current head number with a DIFFERENT `block_hash`,
-    /// automatically executes same-height Reorg rollback (`Hash-A -> Hash-B`)!
+    /// automatically executes O(dirty) same-height Reorg rollback (`Hash-A -> Hash-B`)!
     pub fn apply_block_update<Q: L0EdgeQuoter>(
         &mut self,
         input: &BlockPricingInput,
@@ -538,9 +870,10 @@ impl L0PricingEngine {
 
         let current_snap = self.snapshot_store.load();
         let mut reorg_invalidated_edges = BTreeSet::new();
+        let mut dirty_pairs: HashSet<(Address, Address)> = HashSet::new();
 
-        // Detect same-height or deeper Reorg (`Hash-A -> Hash-B`): roll back orphaned blocks to
-        // common ancestor whose hash matches `input.header.parent_hash`!
+        // Detect same-height or deeper Reorg (`Hash-A -> Hash-B`): unwind ONLY O(dirty) undo
+        // deltas from orphaned blocks to common ancestor whose hash matches `parent_hash`!
         let is_reorg = (input.header.number == current_snap.block_number
             && input.header.hash != current_snap.block_hash)
             || (input.header.number < current_snap.block_number)
@@ -548,6 +881,7 @@ impl L0PricingEngine {
                 && input.header.parent_hash != current_snap.block_hash
                 && current_snap.block_hash != B256::ZERO);
         if is_reorg {
+            let mut unwound_any = false;
             while let Some(top) = self.history.back() {
                 let should_unwind = top.block_number >= input.header.number
                     || (top.block_number.saturating_add(1) == input.header.number
@@ -557,14 +891,31 @@ impl L0PricingEngine {
                     break;
                 }
                 if let Some(orphaned) = self.history.pop_back() {
+                    unwound_any = true;
+                    for (eid, prev_opt) in orphaned.prev_rows.into_iter().rev() {
+                        match prev_opt {
+                            Some(prev_row) => {
+                                self.rows.insert(eid.clone(), prev_row);
+                            }
+                            None => {
+                                self.rows.remove(&eid);
+                            }
+                        }
+                        self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+                    }
+                    for (eid, was_disabled) in orphaned.prev_disabled.into_iter().rev() {
+                        if was_disabled {
+                            self.disabled_edge_ids.insert(eid.clone());
+                        } else {
+                            self.disabled_edge_ids.remove(&eid);
+                        }
+                        self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+                    }
+                    self.token_to_weth_ratios = orphaned.prev_token_to_weth_ratios;
                     reorg_invalidated_edges.extend(orphaned.dirty_edge_ids_applied);
                 }
             }
-            if let Some(ancestor) = self.history.back().cloned() {
-                self.rows = ancestor.rows;
-                self.disabled_edge_ids = ancestor.disabled_edge_ids;
-                self.token_to_weth_ratios = ancestor.token_to_weth_ratios;
-            } else {
+            if !unwound_any {
                 let orphan_hash = current_snap.block_hash;
                 for (edge_id, row) in &self.rows {
                     if row.quoted_at.as_ref().is_some_and(|a| a.hash == orphan_hash) {
@@ -573,9 +924,15 @@ impl L0PricingEngine {
                 }
                 for eid in &reorg_invalidated_edges {
                     self.rows.remove(eid);
+                    self.sync_rate_index_for_edge(eid, &mut dirty_pairs);
                 }
             }
         }
+
+        // Snapshot compact O(unique_tokens) ratios before mutating rows in this block.
+        let ratios_before_block = self.token_to_weth_ratios.clone();
+        let mut undo_rows: Vec<(String, Option<EffectiveMidRow>)> = Vec::new();
+        let mut undo_disabled: Vec<(String, bool)> = Vec::new();
 
         let resolved_fr = resolve_dynamic_force_refresh_inputs(
             &input.force_refresh_keys,
@@ -587,12 +944,16 @@ impl L0PricingEngine {
         let mut dirty_edges = self.collect_dirty_edges(&input.touch_set, &resolved_fr);
         dirty_edges.extend(reorg_invalidated_edges);
 
-        // Apply run-local disabled edges before probing.
+        // Apply run-local disabled edges before probing (recorded in O(dirty) undo log).
         for disabled_id in &input.disabled_edge_ids {
-            self.disabled_edge_ids.insert(disabled_id.clone());
+            self.insert_disabled_recorded(
+                disabled_id.clone(),
+                &mut undo_disabled,
+                &mut dirty_pairs,
+            );
             if let Some(&idx) = self.topology.edge_index_by_id.get(disabled_id) {
                 let rec = &self.topology.edges[idx];
-                self.rows.insert(
+                self.set_row_recorded(
                     disabled_id.clone(),
                     EffectiveMidRow {
                         edge_id: disabled_id.clone(),
@@ -608,6 +969,8 @@ impl L0PricingEngine {
                         execution_verification: None,
                         evm_revert_observed: false,
                     },
+                    &mut undo_rows,
+                    &mut dirty_pairs,
                 );
             }
         }
@@ -679,8 +1042,12 @@ impl L0PricingEngine {
             match outcome {
                 Ok(res) => {
                     if res.disable_for_run {
-                        self.disabled_edge_ids.insert(req.edge_id.clone());
-                        self.rows.insert(
+                        self.insert_disabled_recorded(
+                            req.edge_id.clone(),
+                            &mut undo_disabled,
+                            &mut dirty_pairs,
+                        );
+                        self.set_row_recorded(
                             req.edge_id.clone(),
                             EffectiveMidRow {
                                 edge_id: req.edge_id,
@@ -696,11 +1063,13 @@ impl L0PricingEngine {
                                 execution_verification: None,
                                 evm_revert_observed: res.evm_revert_observed,
                             },
+                            &mut undo_rows,
+                            &mut dirty_pairs,
                         );
                         continue;
                     }
                     if res.unsupported {
-                        self.rows.insert(
+                        self.set_row_recorded(
                             req.edge_id.clone(),
                             EffectiveMidRow {
                                 edge_id: req.edge_id,
@@ -716,6 +1085,8 @@ impl L0PricingEngine {
                                 execution_verification: None,
                                 evm_revert_observed: res.evm_revert_observed,
                             },
+                            &mut undo_rows,
+                            &mut dirty_pairs,
                         );
                         continue;
                     }
@@ -724,11 +1095,9 @@ impl L0PricingEngine {
                         is_partial_fill_quote_u256(Some(res.amount_in_raw), res.amount_spent_raw);
                     match res.amount_out_raw {
                         Some(out_wei) if !out_wei.is_zero() && !partial_fill => {
-                            let mid = res.amount_out_raw.and_then(|o| {
-                                let nf = o.to_string().parse::<f64>().ok()?;
-                                let df = res.amount_in_raw.to_string().parse::<f64>().ok()?;
-                                (df > 0.0 && (nf / df).is_finite()).then_some(nf / df)
-                            });
+                            let nf = u256_to_f64(out_wei);
+                            let df = u256_to_f64(res.amount_in_raw);
+                            let mid = (df > 0.0 && (nf / df).is_finite()).then_some(nf / df);
                             repriced_quotes.insert(
                                 req.edge_id.clone(),
                                 EdgeQuoteEntry {
@@ -736,7 +1105,7 @@ impl L0PricingEngine {
                                     amount_out_raw: out_wei,
                                 },
                             );
-                            self.rows.insert(
+                            self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
                                     edge_id: req.edge_id,
@@ -752,10 +1121,12 @@ impl L0PricingEngine {
                                     execution_verification: None,
                                     evm_revert_observed: false,
                                 },
+                                &mut undo_rows,
+                                &mut dirty_pairs,
                             );
                         }
                         Some(out_wei) if out_wei.is_zero() => {
-                            self.rows.insert(
+                            self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
                                     edge_id: req.edge_id,
@@ -771,10 +1142,12 @@ impl L0PricingEngine {
                                     execution_verification: None,
                                     evm_revert_observed: res.evm_revert_observed,
                                 },
+                                &mut undo_rows,
+                                &mut dirty_pairs,
                             );
                         }
                         _ => {
-                            self.rows.insert(
+                            self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
                                     edge_id: req.edge_id,
@@ -790,12 +1163,14 @@ impl L0PricingEngine {
                                     execution_verification: None,
                                     evm_revert_observed: res.evm_revert_observed,
                                 },
+                                &mut undo_rows,
+                                &mut dirty_pairs,
                             );
                         }
                     }
                 }
                 Err(_) => {
-                    self.rows.insert(
+                    self.set_row_recorded(
                         req.edge_id.clone(),
                         EffectiveMidRow {
                             edge_id: req.edge_id,
@@ -811,11 +1186,14 @@ impl L0PricingEngine {
                             execution_verification: None,
                             evm_revert_observed: false,
                         },
+                        &mut undo_rows,
+                        &mut dirty_pairs,
                     );
                 }
             }
         }
 
+        self.flush_dirty_pairs(&dirty_pairs);
         let ratios = self.recompute_token_to_weth_ratios();
 
         let overlay_quotes = match self.config.overlay_publish_mode {
@@ -867,14 +1245,14 @@ impl L0PricingEngine {
 
         let _prev = self.snapshot_store.publish(Arc::clone(&next_snapshot));
 
-        // Record history entry for future same-height reorg rollback.
+        // Record O(dirty) undo delta for future same-height / shallow Reorg rollback (ZERO full-table clone!).
         self.history.push_back(HistoricalBlockState {
             block_number: input.header.number,
             block_hash: input.header.hash,
             parent_hash: input.header.parent_hash,
-            rows: self.rows.clone(),
-            disabled_edge_ids: self.disabled_edge_ids.clone(),
-            token_to_weth_ratios: self.token_to_weth_ratios.clone(),
+            prev_rows: undo_rows,
+            prev_disabled: undo_disabled,
+            prev_token_to_weth_ratios: ratios_before_block,
             dirty_edge_ids_applied: dirty_edges,
         });
         while self.history.len() > self.config.max_reorg_history_blocks.max(2) {

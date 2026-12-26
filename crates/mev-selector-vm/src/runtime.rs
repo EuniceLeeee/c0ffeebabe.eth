@@ -644,6 +644,9 @@ where
 pub struct SingleLegQuoteOutcome {
     pub amount_in: U256,
     pub amount_out: Option<U256>,
+    /// Actual `token_in` debited from `executor` (`pre_in.saturating_sub(post_in)`) measured on
+    /// post-commit EVM state (ERC-20 `balanceOf` or native ETH) to enforce `<99%` partial-fill rejection.
+    pub amount_spent: Option<U256>,
     pub gas_used: u64,
     pub exec_fact: ExecFact,
     pub executed_at_ms: u64,
@@ -686,25 +689,30 @@ where
         read_erc20_balance_revm(db, block, token_out, executor, clock).unwrap_or(U256::ZERO)
     };
 
-    if token_in == zero_addr {
+    let pre_in: U256 = if token_in == zero_addr {
         let mut info = overlay
             .basic(executor)
             .map_err(|e| format!("db basic: {e:?}"))?
             .unwrap_or_default();
         info.balance = info.balance.saturating_add(amount_in);
+        let seeded = info.balance;
         overlay.insert_account_info(executor, info);
+        seeded
     } else if let Some((slot_addr, slot_key)) =
         discover_erc20_balance_slot(db, block, token_in, executor, clock)
     {
         let cur_bal = read_erc20_balance_revm(db, block, token_in, executor, clock)
             .unwrap_or(U256::ZERO);
+        let seeded = cur_bal.saturating_add(amount_in);
         overlay
-            .insert_account_storage(slot_addr, slot_key, cur_bal.saturating_add(amount_in))
+            .insert_account_storage(slot_addr, slot_key, seeded)
             .map_err(|e| format!("insert storage: {e:?}"))?;
+        seeded
     } else {
         return Ok(SingleLegQuoteOutcome {
             amount_in,
             amount_out: None,
+            amount_spent: None,
             gas_used: 0,
             exec_fact: ExecFact::InfraError {
                 stage: "balance_slot_discovery".to_string(),
@@ -713,7 +721,7 @@ where
             },
             executed_at_ms,
         });
-    }
+    };
 
     let mut inspector = RevmWitnessInspector::default();
     inspector.touched_accounts.insert(executor);
@@ -764,27 +772,21 @@ where
                             .map(|info| info.balance)
                             .unwrap_or(U256::ZERO)
                     } else {
-                        let bal_cd = hex_to_bytes_strict(&fast_balance_of_calldata(&format!(
-                            "{executor:#x}"
-                        ))?)?;
-                        let bal_res = execute_revm_call(
-                            overlay,
-                            block,
-                            Address::ZERO,
-                            token_out,
-                            &bal_cd,
-                            U256::ZERO,
-                            250_000,
-                            U256::ZERO,
-                            clock,
-                        );
-                        if bal_res.success && bal_res.return_data.len() >= 32 {
-                            U256::from_be_slice(&bal_res.return_data[..32])
-                        } else {
-                            pre_out
-                        }
+                        read_erc20_balance_revm(&overlay, block, token_out, executor, clock)
+                            .unwrap_or(pre_out)
+                    };
+                    let post_in = if token_in == zero_addr {
+                        overlay
+                            .basic(executor)
+                            .map_err(|e| format!("db basic: {e:?}"))?
+                            .map(|info| info.balance)
+                            .unwrap_or(U256::ZERO)
+                    } else {
+                        read_erc20_balance_revm(&overlay, block, token_in, executor, clock)
+                            .unwrap_or(pre_in)
                     };
                     let delta = post_out.saturating_sub(pre_out);
+                    let spent = pre_in.saturating_sub(post_in);
                     let exec_fact = ExecFact::classify_revm_outcome(RevmOutcomeInput::Success {
                         gross_profit_wei: delta,
                         amount_in_wei: amount_in,
@@ -795,6 +797,7 @@ where
                     Ok(SingleLegQuoteOutcome {
                         amount_in,
                         amount_out: Some(delta),
+                        amount_spent: Some(spent),
                         gas_used,
                         exec_fact,
                         executed_at_ms,
@@ -815,6 +818,7 @@ where
                     Ok(SingleLegQuoteOutcome {
                         amount_in,
                         amount_out: None,
+                        amount_spent: None,
                         gas_used,
                         exec_fact,
                         executed_at_ms,
@@ -829,6 +833,7 @@ where
                     Ok(SingleLegQuoteOutcome {
                         amount_in,
                         amount_out: None,
+                        amount_spent: None,
                         gas_used,
                         exec_fact,
                         executed_at_ms,
@@ -839,6 +844,7 @@ where
         Err(err) => Ok(SingleLegQuoteOutcome {
             amount_in,
             amount_out: None,
+            amount_spent: None,
             gas_used: 0,
             exec_fact: ExecFact::classify_revm_outcome(RevmOutcomeInput::InfraError {
                 stage: "botvm_revm".to_string(),

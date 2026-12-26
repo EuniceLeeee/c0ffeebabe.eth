@@ -1298,11 +1298,7 @@ impl PinnedRevmExecutor {
         } else {
             None
         };
-        let amount_spent = if amount_out.is_some() {
-            inproc_amount_spent.or(Some(amount_in))
-        } else {
-            inproc_amount_spent
-        };
+        let amount_spent = svm_out.amount_spent.or(inproc_amount_spent);
 
         Ok(PinnedSingleLegQuote {
             amount_in: svm_out.amount_in,

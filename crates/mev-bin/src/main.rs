@@ -21,7 +21,9 @@ use std::sync::Arc;
 use alloy_primitives::{B256, U256};
 use clap::Parser;
 use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, OrderflowFeed};
-use mev_core::SearcherCore;
+use mev_core::r2_overlay::R2OverlayCoordinator;
+use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
+use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
 use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed, UnifiedOrderflowFeed};
 use mev_submitter::DryRunWaveSink;
 
@@ -116,32 +118,88 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         return Ok(());
     }
 
+    let mut live_shutdown_handle = None;
     let (block_feed, orderflow_feed): (Box<dyn BlockFeed>, Box<dyn OrderflowFeed>) =
         match cfg.entry_mode {
-            EntryMode::Live => (
-                Box::new(LiveBlockFeed::new(
-                    cfg.beacon_sse_url.clone(),
-                    cfg.reth_ws_url.clone(),
-                )),
-                Box::new(UnifiedOrderflowFeed::all_six_streams()),
-            ),
-            EntryMode::Replay => (
-                Box::new(ReplayBlockFeed::from_headers(vec![])),
-                Box::new(UnifiedOrderflowFeed::all_six_streams()),
-            ),
-            EntryMode::Accept => (
-                Box::new(AcceptBlockFeed::new(BlockHeaderSummary {
-                    number: boot.ready_report.anchor_block.max(cfg.anchor_block),
-                    hash: boot.ready_report.cutoff_hash,
-                    parent_hash: B256::repeat_byte(0xaa),
-                    timestamp_sec: boot.clock.now_unix_ms() / 1_000,
-                    base_fee_per_gas_wei: 10_000_000_000,
-                    gas_limit: 36_000_000,
-                    gas_used: 18_000_000,
-                    slot: None,
-                })),
-                Box::new(UnifiedOrderflowFeed::all_six_streams()),
-            ),
+            EntryMode::Live => {
+                let feed_cfg = LiveBlockFeedConfig {
+                    beacon_sse_url: (!cfg.beacon_sse_url.trim().is_empty())
+                        .then(|| cfg.beacon_sse_url.clone()),
+                    reth_ws_url: (!cfg.reth_ws_url.trim().is_empty())
+                        .then(|| cfg.reth_ws_url.clone()),
+                    el_rpc_url: cfg.rpc_url.clone(),
+                    ..LiveBlockFeedConfig::default()
+                };
+                let feed = LiveBlockFeed::with_config(feed_cfg, Arc::clone(&boot.clock));
+                live_shutdown_handle = Some(feed.shutdown_handle());
+                (
+                    Box::new(feed),
+                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
+                )
+            }
+            EntryMode::Replay => {
+                let opts = ReplayBlockFeedOptions {
+                    timing_mode: cfg.replay_timing,
+                    ..ReplayBlockFeedOptions::default()
+                };
+                let feed = if let Some(ref corpus) = cfg.corpus_dir {
+                    let headers_jsonl = corpus.join("headers.jsonl");
+                    if headers_jsonl.is_file() {
+                        ReplayBlockFeed::from_headers_jsonl(&headers_jsonl, opts)
+                            .map_err(|e| format!("load ReplayBlockFeed headers.jsonl failed: {e}"))?
+                    } else if corpus.is_file()
+                        && corpus
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("sqlite"))
+                            .unwrap_or(false)
+                    {
+                        ReplayBlockFeed::from_sqlite(corpus, opts)
+                            .map_err(|e| format!("load ReplayBlockFeed sqlite failed: {e}"))?
+                    } else {
+                        ReplayBlockFeed::from_headers(vec![])
+                            .with_timing_mode(cfg.replay_timing)
+                    }
+                } else {
+                    ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
+                };
+                (
+                    Box::new(feed),
+                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
+                )
+            }
+            EntryMode::Accept => {
+                let feed = if let Some(ref root) = boot.ready_report.package_root {
+                    match AcceptBlockFeed::from_sealed_acceptance_dir(root) {
+                        Ok(f) => f,
+                        Err(_) => AcceptBlockFeed::new(BlockHeaderSummary {
+                            number: boot.ready_report.anchor_block.max(cfg.anchor_block),
+                            hash: boot.ready_report.cutoff_hash,
+                            parent_hash: B256::repeat_byte(0xaa),
+                            timestamp_sec: boot.clock.now_unix_ms() / 1_000,
+                            base_fee_per_gas_wei: 10_000_000_000,
+                            gas_limit: 36_000_000,
+                            gas_used: 18_000_000,
+                            slot: None,
+                        }),
+                    }
+                } else {
+                    AcceptBlockFeed::new(BlockHeaderSummary {
+                        number: boot.ready_report.anchor_block.max(cfg.anchor_block),
+                        hash: boot.ready_report.cutoff_hash,
+                        parent_hash: B256::repeat_byte(0xaa),
+                        timestamp_sec: boot.clock.now_unix_ms() / 1_000,
+                        base_fee_per_gas_wei: 10_000_000_000,
+                        gas_limit: 36_000_000,
+                        gas_used: 18_000_000,
+                        slot: None,
+                    })
+                };
+                (
+                    Box::new(feed),
+                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
+                )
+            }
         };
 
     let rounded_seed = mev_botvm::round_amount_step(
@@ -151,11 +209,14 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     );
 
     let telemetry = Arc::clone(&boot.telemetry);
+    let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
     let mut core = SearcherCore {
         entry_mode: boot.entry_mode,
         safety_config: boot.safety_config,
         clock: boot.clock,
         snapshots: boot.snapshots,
+        r2_overlay,
+        block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
         block_feed,
         orderflow_feed,
         wave_sink,
@@ -166,7 +227,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let telemetry_hold = Arc::clone(&telemetry);
     let (trigger, core_summary, shutdown_report) = run_with_ordered_sigterm_shutdown(
         Arc::clone(&telemetry),
-        || {},
+        move || {
+            if let Some(ref h) = live_shutdown_handle {
+                h.shutdown();
+            }
+        },
         async move {
             maybe_hold_for_signal(&telemetry_hold, hold_ms).await?;
             core.run_until_complete().await

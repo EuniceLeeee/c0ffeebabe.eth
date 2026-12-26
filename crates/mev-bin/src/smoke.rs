@@ -24,7 +24,8 @@ use mev_core::telemetry::{
     format_utc_iso8601_ms, FrameCompletionRecord, OrderflowHeadFlags, StateStreamEvalOutcome,
     StateStreamLogRecord, StateStreamShadowRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
 };
-use mev_core::SearcherCore;
+use mev_core::r2_overlay::R2OverlayCoordinator;
+use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
 use mev_streams::{ReplayBlockFeed, UnifiedOrderflowFeed};
 use mev_submitter::DryRunWaveSink;
 
@@ -388,11 +389,15 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
         static_topology: topology,
         quote_overlay: Arc::new(QuoteOverlay::default()),
     });
+    let snapshots = Arc::new(BlockSnapshotStore::new(snap));
+    let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
     let mut core = SearcherCore {
         entry_mode: EntryMode::Replay,
         safety_config: cfg.safety_config.clone(),
         clock,
-        snapshots: Arc::new(BlockSnapshotStore::new(snap)),
+        snapshots,
+        r2_overlay,
+        block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
         block_feed: Box::new(ReplayBlockFeed::from_headers(vec![BlockHeaderSummary {
             number: parent_block,
             hash: B256::from(parent_hash_bytes),
