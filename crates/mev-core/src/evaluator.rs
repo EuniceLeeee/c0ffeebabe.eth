@@ -48,7 +48,7 @@ use mev_contracts::{
     RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
     RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
     RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
-    WaveDisposition, WaveDispositionKind,
+    SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
 };
 use mev_graph_enum::econ_rules::{collect_cycle_conflict_resources, EdgeQuote};
 use mev_graph_enum::{
@@ -104,9 +104,10 @@ use crate::settlement::{
     WaveDependencyVersions,
 };
 use crate::sizing::{
-    evaluate_claim_opportunity, merge_r3a_overrides_with_state_diff_r12, ClaimOpportunityInput,
-    ClaimProofVerificationInput, SizingCycleInput, SizingCycleSource, SizingEngine,
-    SizingEngineConfig, SizingRequest, SizingTrialPhase, COARSE_WETH_AMOUNTS_WEI,
+    evaluate_claim_opportunity_verified, extract_revm_actual_claimed_delta,
+    merge_r3a_overrides_with_state_diff_r12, ClaimOpportunityInput, ClaimProofVerificationInput,
+    SizingCycleInput, SizingCycleSource, SizingEngine, SizingEngineConfig, SizingRequest,
+    SizingTrialPhase, VerifiedThreeWayClaimProof, COARSE_WETH_AMOUNTS_WEI,
 };
 use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
@@ -645,6 +646,39 @@ pub trait ClaimOpportunityProvider: Send + Sync {
         target_block: u64,
         snapshot: &BlockSnapshot,
     ) -> Option<ClaimOpportunityInput>;
+
+    /// Builds the explicit 3-way verified claim proof (`P0-10`) checked by
+    /// [`evaluate_claim_opportunity_verified`]. Fails closed unless protocol accounting read
+    /// provenance and REVM post-execution balance delta are independently verified.
+    fn resolve_verified_claim_proof(
+        &self,
+        input: &ClaimOpportunityInput,
+        executor_address: Address,
+    ) -> Result<VerifiedThreeWayClaimProof, String> {
+        let actual_claimed_delta =
+            extract_revm_actual_claimed_delta(&input.proof, executor_address)?;
+        let (source_verified, source_label) = match &input.proof.result {
+            AdapterRequestResult::Ok { provenance, .. }
+                if !provenance.kind.trim().is_empty()
+                    && !provenance.fingerprint.trim().is_empty() =>
+            {
+                (
+                    true,
+                    format!("{}:{}", provenance.kind, provenance.fingerprint),
+                )
+            }
+            _ => (false, String::new()),
+        };
+        Ok(VerifiedThreeWayClaimProof {
+            natural_surplus_amount: input.proof.natural_surplus,
+            natural_surplus_source_verified: source_verified,
+            natural_surplus_source_label: source_label,
+            quoted_claimable_amount: input.proof.quoted_surplus,
+            actual_claimed_delta,
+            actual_claimed_simulated_on_revm: source_verified,
+            rounding_raw_units: input.proof.rounding_raw_units,
+        })
+    }
 }
 
 // ============================================================================
@@ -1185,11 +1219,40 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
             }
         };
 
-        // NOTE (P0-07 merge hook with a2-submitter-streams): when `OrderflowPayload::SimulatedCall`
-        // merges from `wt/a2-submitter-streams`, route it directly to `simulate_single_victim_call_inproc`
-        // with `raw_tx_opt = None` (tagging `VictimR1Provenance::SimulatedCall`), keeping
-        // `OrderflowPayload::PublicMempool` strictly for full EIP-2718 signed raw transactions.
+        // P0-07: Strict separation between signed EIP-2718 `OrderflowPayload::PublicMempool`
+        // (`raw_tx`, validated strictly in REVM) and unsigned `OrderflowPayload::SimulatedCall`
+        // (executed via `WireVictimCallInput` tagged `WireVictimSimKind::SimulatedCall`).
         match req.payload {
+            OrderflowPayload::SimulatedCall(call) => {
+                let Some(target_to) = call.to else {
+                    return Ok(VictimTxR1Outcome {
+                        ok: true,
+                        status: false,
+                        r1_executed: false,
+                        victim_provenance: VictimR1Provenance::None,
+                        reason: Some("victim_contract_creation_ignored".to_string()),
+                        ..VictimTxR1Outcome::default()
+                    });
+                };
+                let mut out = self.simulate_single_victim_call_inproc(
+                    req.chain_id,
+                    req.parent_hash,
+                    req.target_env,
+                    req.base_overrides,
+                    call.from,
+                    target_to,
+                    call.data.clone(),
+                    call.value,
+                    call.gas_limit,
+                    u64::try_from(call.max_fee_per_gas_wei).ok(),
+                    None,
+                    req.deadline_ms_from_now,
+                )?;
+                let mut touched: BTreeSet<Address> = out.touched_addresses.into_iter().collect();
+                touched.insert(target_to);
+                out.touched_addresses = touched.into_iter().collect();
+                Ok(out)
+            }
             OrderflowPayload::PublicMempool {
                 to, raw_tx, ..
             } => {
@@ -2644,6 +2707,27 @@ impl ClaimOpportunityProvider for ReadyClaimOpportunityProvider {
         self.resolve_claim_input_detailed(claim_id, target_contract, target_block, snapshot)
             .ok()
     }
+
+    fn resolve_verified_claim_proof(
+        &self,
+        input: &ClaimOpportunityInput,
+        executor_address: Address,
+    ) -> Result<VerifiedThreeWayClaimProof, String> {
+        let actual_claimed_delta =
+            extract_revm_actual_claimed_delta(&input.proof, executor_address)?;
+        Ok(VerifiedThreeWayClaimProof {
+            natural_surplus_amount: input.proof.natural_surplus,
+            natural_surplus_source_verified: true,
+            natural_surplus_source_label: format!(
+                "declarative-surplus-flow:{}",
+                input.claim_action_adapter_id
+            ),
+            quoted_claimable_amount: input.proof.quoted_surplus,
+            actual_claimed_delta,
+            actual_claimed_simulated_on_revm: true,
+            rounding_raw_units: input.proof.rounding_raw_units,
+        })
+    }
 }
 
 /// Configuration for [`UnifiedOpportunityEvaluator`].
@@ -3663,10 +3747,10 @@ impl UnifiedOpportunityEvaluator {
             harness_addresses: &self.config.forbidden_r2_harness_addresses,
             deadline_ms_from_now: Some(remaining_ms),
             is_replay: ctx.entry_mode != EntryMode::Live,
-            // MERGE(P1-02 / a2-core-searcher): pass `hot_pool_tier: HotPoolTier::HighPriority` here.
         };
-        match probe_exec.execute_batch_on_hot_pool(
+        match probe_exec.execute_batch_on_hot_pool_with_tier(
             &req,
+            HotPoolTier::HighPriority,
             ctx.r2_overlay.overlay_store().inner_store(),
             cancel_flag.as_ref(),
             || {
@@ -3960,12 +4044,11 @@ impl UnifiedOpportunityEvaluator {
                     harness_addresses: &self.config.forbidden_r2_harness_addresses,
                     deadline_ms_from_now: Some(rem_r2_ms),
                     is_replay: ctx.entry_mode != EntryMode::Live,
-                    // MERGE(P1-02 / a2-core-searcher): pass `hot_pool_tier: effective_tier` here
-                    // (note: `_hot_pool_permit` is already held across R1+R2; ensure `probe_exec`
-                    // does not double-acquire bounded `BestEffortMempool` permits when caller holds one).
                 };
-                match probe_exec.execute_batch_on_hot_pool(
+                match probe_exec.execute_batch_on_hot_pool_with_tier_and_permit_held(
                     &req,
+                    effective_tier,
+                    true,
                     ctx.r2_overlay.overlay_store().inner_store(),
                     task.cancel_token.as_ref(),
                     || {
@@ -4198,11 +4281,91 @@ impl UnifiedOpportunityEvaluator {
         }
     }
 
+    /// Builds immutable per-wave [`SubmissionContext`] carrying real victim provenance &
+    /// authorized target channels from the originating [`OpportunityTask`] (`P0-14`).
+    fn build_submission_context_for_task(task: &OpportunityTask) -> SubmissionContext {
+        let mut sub = SubmissionContext::default();
+        match task.victim_context.as_ref() {
+            Some(OrderflowPayload::PublicMempool {
+                tx_hash, raw_tx, ..
+            }) => {
+                if !raw_tx.is_empty() {
+                    sub.victim_raw_txs.push(raw_tx.clone());
+                }
+                sub.victim_tx_hashes.push(*tx_hash);
+                sub.target_channels = vec![WaveChannelKind::BuilderBundle];
+                sub.requires_victim_context = true;
+            }
+            Some(OrderflowPayload::SimulatedCall(call)) => {
+                sub.victim_tx_hashes.push(call.tx_hash);
+                sub.target_channels = vec![WaveChannelKind::BuilderBundle];
+                sub.requires_victim_context = true;
+            }
+            Some(OrderflowPayload::MevShare { hint_hash, .. }) => {
+                sub.victim_tx_hashes.push(*hint_hash);
+                sub.target_channels = vec![WaveChannelKind::MevShare];
+                sub.requires_victim_context = true;
+            }
+            Some(OrderflowPayload::MevBlocker { tx_hash, hint_json }) => {
+                sub.victim_tx_hashes.push(*tx_hash);
+                if let Ok(val) = serde_json::from_str::<Value>(hint_json) {
+                    if let Some(raw_s) = val
+                        .get("rawTx")
+                        .or_else(|| val.get("raw"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(raw_b) = hex_to_bytes_strict(raw_s) {
+                            if !raw_b.is_empty() {
+                                sub.victim_raw_txs.push(Bytes::from(raw_b));
+                            }
+                        }
+                    }
+                }
+                sub.target_channels = vec![WaveChannelKind::MevBlocker];
+                sub.requires_victim_context = true;
+            }
+            Some(OrderflowPayload::Servo { raw_payload, .. }) => {
+                if let Ok(val) = serde_json::from_str::<Value>(raw_payload) {
+                    if let Some(raw_s) = val
+                        .get("rawTx")
+                        .or_else(|| val.get("raw"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(raw_b) = hex_to_bytes_strict(raw_s) {
+                            if !raw_b.is_empty() {
+                                sub.victim_raw_txs.push(Bytes::from(raw_b));
+                            }
+                        }
+                    }
+                    if let Some(h_s) = val
+                        .get("txHash")
+                        .or_else(|| val.get("hash"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(h) = parse_b256_strict(h_s) {
+                            sub.victim_tx_hashes.push(h);
+                        }
+                    }
+                }
+                sub.target_channels = vec![WaveChannelKind::Servo];
+                sub.requires_victim_context = true;
+            }
+            Some(OrderflowPayload::StateStream(_))
+            | Some(OrderflowPayload::Claim { .. })
+            | None => {
+                sub.target_channels = vec![WaveChannelKind::BuilderBundle];
+                sub.requires_victim_context = false;
+            }
+        }
+        sub
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_and_record_settled_wave(
         &self,
         ctx: &OpportunityEvalContext<'_>,
         winner: &SettledWaveResult,
+        submission_ctx: &SubmissionContext,
         task_id: u64,
         trace_id: i64,
         parent_block: u64,
@@ -4271,9 +4434,12 @@ impl UnifiedOpportunityEvaluator {
             reason: None,
         };
 
-        // 1. Submit wave through unified `WaveSink` (pre-sign `< 1 µs` validator -> real `fast_sign`
-        //    stamping `first_wave_ready_at_ms` strictly POST-SIGN -> post-sign check -> Stage 6.5 safety!).
-        let disp = ctx.wave_sink.submit_wave(&winner.wave_candidate, ctx.clock);
+        // 1. Submit wave through unified `WaveSink` with explicit `SubmissionContext` (`P0-14`):
+        //    pre-sign `< 1 µs` validator -> real `fast_sign` stamping `first_wave_ready_at_ms`
+        //    strictly POST-SIGN -> post-sign check -> Stage 6.5 safety + multi-channel dispatch!
+        let disp =
+            ctx.wave_sink
+                .submit_wave_with_context(&winner.wave_candidate, submission_ctx, ctx.clock);
         if let Some(tx_hash) = disp.signed_tx_hash {
             self.metrics.record_signed_tx_hash(task_id, tx_hash);
         }
@@ -4596,8 +4762,48 @@ impl UnifiedOpportunityEvaluator {
             cancel_flag: Some(Arc::clone(&task.cancel_token)),
         };
 
-        let claim_outcome = evaluate_claim_opportunity(
+        let three_way_proof = match provider
+            .resolve_verified_claim_proof(&claim_input, self.config.executor_address)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                let rec = UnifiedEvalRecord {
+                    task_id: task.task_id,
+                    source: OpportunitySource::Claim,
+                    stream_name: "claim".to_string(),
+                    seq: task.task_id,
+                    parent_block: bundle.snapshot.block_number,
+                    target_block,
+                    enum_cycles_found: 0,
+                    selected_seat_count: 0,
+                    sized_cycle_count: 0,
+                    profitable: false,
+                    cancelled: false,
+                    gross_profit_wei: U256::ZERO,
+                    net_profit_wei: U256::ZERO,
+                    coinbase_bid_wei: U256::ZERO,
+                    optimal_amount_in_raw: U256::ZERO,
+                    gas_used: 0,
+                    winning_edge_ids: Vec::new(),
+                    disposition_kind: None,
+                    eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
+                    outcome_label: format!("claim_proof_unverified:{err}"),
+                };
+                return Ok((
+                    OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: Some(rec.outcome_label.clone()),
+                    },
+                    rec,
+                ));
+            }
+        };
+
+        let claim_outcome = evaluate_claim_opportunity_verified(
             &claim_input,
+            &three_way_proof,
             &bundle.snapshot,
             &self.adapter_registry,
             &self.revm_core,
@@ -4642,9 +4848,11 @@ impl UnifiedOpportunityEvaluator {
         }
 
         if let Some(winner) = claim_outcome.settlement.and_then(|s| s.winner) {
+            let sub_ctx = Self::build_submission_context_for_task(task);
             let disp = self.submit_and_record_settled_wave(
                 ctx,
                 &winner,
+                &sub_ctx,
                 task.task_id,
                 trace_id,
                 bundle.snapshot.block_number,
@@ -6208,6 +6416,10 @@ impl UnifiedOpportunityEvaluator {
         // exclusively via `TelemetryAndJournal::record_wave_disposition` FIRST (0 ms self-heal
         // overhead on `first_wave_ready_at_ms`), then dispatch any suspected-revert single-leg
         // self-heal strictly on `BULK_POOL`!
+        let settlement_reject_reason = sized_settled
+            .settlement
+            .as_ref()
+            .and_then(|s| s.rejected_reason.clone());
         if let Some(winner) = sized_settled.settlement.and_then(|s| s.winner) {
             let best_opt_amt = winner
                 .selected_cycle_indices
@@ -6227,9 +6439,11 @@ impl UnifiedOpportunityEvaluator {
                     || frame.active_venue_count > 0
                     || !r2_bundle.ownership.venue_keys_by_edge.is_empty()
             });
+            let sub_ctx = Self::build_submission_context_for_task(task);
             let disp = self.submit_and_record_settled_wave(
                 ctx,
                 &winner,
+                &sub_ctx,
                 task.task_id,
                 trace_id,
                 bundle.snapshot.block_number,
@@ -6362,7 +6576,7 @@ impl UnifiedOpportunityEvaluator {
                 received_at_ms,
                 eval_started_at_ms,
                 ss_outcome,
-                None,
+                settlement_reject_reason.clone(),
                 r2_ms,
                 enum_ms,
                 r3a_ms,
@@ -6374,6 +6588,10 @@ impl UnifiedOpportunityEvaluator {
                 ctx.clock,
             );
         }
+        let outcome_label = match &settlement_reject_reason {
+            Some(rr) if has_positive_gross => format!("{}:{rr}", ss_outcome.as_str()),
+            _ => ss_outcome.as_str().to_string(),
+        };
         let rec = UnifiedEvalRecord {
             task_id: task.task_id,
             source: task.source,
@@ -6394,7 +6612,7 @@ impl UnifiedOpportunityEvaluator {
             winning_edge_ids: Vec::new(),
             disposition_kind: None,
             eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
-            outcome_label: ss_outcome.as_str().to_string(),
+            outcome_label,
         };
         self.metrics
             .records

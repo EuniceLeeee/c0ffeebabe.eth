@@ -269,7 +269,9 @@ impl MempoolSharedState {
             }
             PublicMempoolTxPayload::SimulatedCall(call) => {
                 // P0-07: Unsigned RPC tx objects are strictly separated from RawTx and NEVER
-                // shoved into `OrderflowPayload::PublicMempool { raw_tx }`.
+                // shoved into `OrderflowPayload::PublicMempool { raw_tx }`; emit directly as
+                // `OrderflowPayload::SimulatedCall` while also feeding the simulated_calls buffer
+                // and optional sink for callers/metrics.
                 {
                     let mut calls = lock_ok(&self.simulated_calls);
                     while calls.len() >= self.high_watermark {
@@ -280,10 +282,39 @@ impl MempoolSharedState {
                 }
                 let sink_opt = lock_ok(&self.simulated_call_sink).clone();
                 if let Some(sink) = sink_opt {
-                    sink(call);
+                    sink(call.clone());
                 }
                 self.simulated_calls_captured
                     .fetch_add(1, Ordering::Relaxed);
+
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
+                let target_block = call.target_block;
+                let ev = OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::PublicMempool,
+                    stream_name: "public-mempool".into(),
+                    tier: HotPoolTier::BestEffortMempool,
+                    connection_epoch: epoch,
+                    seq,
+                    target_block,
+                    received_at_ms,
+                    payload: OrderflowPayload::SimulatedCall(call),
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                };
+                {
+                    let mut q = lock_ok(&self.queue);
+                    while q.len() >= self.high_watermark {
+                        if let Some(stale) = q.pop_front() {
+                            stale.cancel_token.store(true, Ordering::Release);
+                            self.dropped_high_watermark.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
+                    }
+                    q.push_back(ev);
+                }
+                self.admitted.fetch_add(1, Ordering::Relaxed);
+                self.event_notify.notify_one();
                 true
             }
         }

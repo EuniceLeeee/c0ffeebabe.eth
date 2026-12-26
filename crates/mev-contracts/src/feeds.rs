@@ -210,6 +210,26 @@ impl PublicMempoolTxPayload {
             _ => None,
         }
     }
+
+    /// Converts either signed non-empty `RawTx` into [`OrderflowPayload::PublicMempool`] OR
+    /// unsigned RPC tx metadata into [`OrderflowPayload::SimulatedCall`] (`P0-07`).
+    pub fn into_orderflow_payload(self) -> Option<OrderflowPayload> {
+        match self {
+            Self::RawTx {
+                tx_hash,
+                from,
+                to,
+                raw_tx,
+            } if !raw_tx.is_empty() => Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                from,
+                to,
+                raw_tx,
+            }),
+            Self::SimulatedCall(call) => Some(OrderflowPayload::SimulatedCall(call)),
+            _ => None,
+        }
+    }
 }
 
 /// Typed payload across all 6 orderflow streams.
@@ -222,6 +242,9 @@ pub enum OrderflowPayload {
         to: Option<Address>,
         raw_tx: Bytes,
     },
+    /// Unsigned RPC pending transaction / call-input payload (`P0-07`), strictly separated from
+    /// signed RLP [`OrderflowPayload::PublicMempool`] (`raw_tx`).
+    SimulatedCall(SimulatedCallPayload),
     MevBlocker {
         tx_hash: B256,
         hint_json: String,

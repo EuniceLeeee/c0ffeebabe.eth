@@ -914,6 +914,125 @@ impl SettlementAndPacker {
         Ok(Ok(Some(v)))
     }
 
+    /// Runs [`Self::verify_final_tx_and_net_profit`] at `initial_gas_limit`, and ONLY when a
+    /// zero-priority-fee (`CoinbaseTransfer`) tx reverts at tight `1.3x` `gas_limit` (e.g., pools
+    /// or Uniswap V4 hooks asserting `require(gasleft() >= MIN_GAS, "IG")`), probes bounded higher
+    /// `gas_limit` steps strictly covered by `wallet_balance >= gl * max_fee + wallet_floor`.
+    ///
+    /// Returns `(verification_result, exact_verified_gas_limit)` so the caller ALWAYS signs the
+    /// EXACT `gas_limit` verified on REVM (`P0-11` never bypassed or inflated without signing!).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_final_tx_with_gas_limit_headroom(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        ctx: &SettlementExecutionContext,
+        final_calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        expected_gross_weth: U256,
+        coinbase_bid_wei: U256,
+        sweep_mode: Option<WethSweepEncodingMode>,
+        weth_payment: Option<&WethPaymentPlan>,
+        initial_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        exact_max_priority_fee_per_gas_wei: u128,
+        wallet_balance: Option<&BigInt>,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Result<(Option<PackedBundleVerificationResult>, u64), String>, String> {
+        let initial_err = match self.verify_final_tx_and_net_profit(
+            revm_core,
+            ctx,
+            final_calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            expected_gross_weth,
+            coinbase_bid_wei,
+            sweep_mode,
+            weth_payment,
+            initial_gas_limit,
+            exact_max_fee_per_gas_wei,
+            clock,
+        )? {
+            Ok(v_opt) => return Ok(Ok((v_opt, initial_gas_limit))),
+            Err(err) => err,
+        };
+
+        // Never escalate gas_limit when REVM verification is off/unavailable, when priority fee
+        // > 0 (where higher gas_limit raises worst-case priority-fee burn), or when failure was
+        // an economic / overflow / payout-floor rejection rather than an EVM revert/OOG.
+        let is_evm_revert_or_oog = initial_err == "revert"
+            || initial_err.starts_with("halt:")
+            || initial_err.starts_with("final_tx_gas_used_exceeds_limit:");
+        if !self.config.verify_final_sweep_on_revm
+            || revm_core.is_none()
+            || exact_max_priority_fee_per_gas_wei > 0
+            || !is_evm_revert_or_oog
+        {
+            return Ok(Err(initial_err));
+        }
+
+        let Some(wallet_u256) = wallet_balance.and_then(bigint_to_u256_checked) else {
+            return Ok(Err(initial_err));
+        };
+        let reserve = U256::from(execution_settlement::BRIBE_WALLET_RESERVE);
+        let effective_wallet_floor = self
+            .config
+            .wallet_floor_wei
+            .map(|f| f.max(reserve))
+            .unwrap_or(reserve);
+        let max_escalated_gl = self
+            .config
+            .verification_gas_limit
+            .min(ctx.target_env.gas_limit.max(initial_gas_limit))
+            .min(5_000_000);
+        if initial_gas_limit >= max_escalated_gl {
+            return Ok(Err(initial_err));
+        }
+
+        let raw_steps = [
+            initial_gas_limit.saturating_mul(16).saturating_add(9) / 10,
+            initial_gas_limit.saturating_mul(22).saturating_add(9) / 10,
+            initial_gas_limit.saturating_mul(30).saturating_add(9) / 10,
+            max_escalated_gl,
+        ];
+        let mut prev_gl = initial_gas_limit;
+        for step in raw_steps {
+            let cand_gl = step.min(max_escalated_gl);
+            if cand_gl <= prev_gl {
+                continue;
+            }
+            prev_gl = cand_gl;
+            let Some(worst_gas_cost) =
+                U256::from(cand_gl).checked_mul(U256::from(exact_max_fee_per_gas_wei))
+            else {
+                break;
+            };
+            let Some(required_wallet) = worst_gas_cost.checked_add(effective_wallet_floor) else {
+                break;
+            };
+            if wallet_u256 < required_wallet {
+                break;
+            }
+            if let Ok(v_opt) = self.verify_final_tx_and_net_profit(
+                revm_core,
+                ctx,
+                final_calldata_hex,
+                profit_token,
+                pre_balance_slot,
+                expected_gross_weth,
+                coinbase_bid_wei,
+                sweep_mode,
+                weth_payment,
+                cand_gl,
+                exact_max_fee_per_gas_wei,
+                clock,
+            )? {
+                return Ok(Ok((v_opt, cand_gl)));
+            }
+        }
+        Ok(Err(initial_err))
+    }
+
     /// Settles single candidates, attempts `0x16 TRY_SUBSCRIPT` multi-cycle packing + local REVM
     /// whole-bundle verification + Gate 1/2/3 + `0x17` dynamic share sweep when beneficial, unions
     /// exact per-wave `(pinned_venue_versions, shared_state_versions)`, and emits canonical
@@ -963,8 +1082,8 @@ impl SettlementAndPacker {
             });
         }
 
-        // 1. Settle all individual candidates and pick best single-cycle primary winner.
-        let mut best_single: Option<SettledSingleCandidate> = None;
+        // 1. Settle all individual candidates and rank descending by `(coinbase_bid, expected_net)`.
+        let mut settled_singles: Vec<SettledSingleCandidate> = Vec::new();
         for (idx, cand) in candidates.iter().enumerate() {
             if ctx.is_cancelled_or_expired(clock) {
                 return Ok(WaveSettlementOutcome {
@@ -979,23 +1098,11 @@ impl SettlementAndPacker {
             if let Some(settled) =
                 self.settle_single_candidate(idx, ctx, cand, wallet_balance.as_ref())?
             {
-                let better = match &best_single {
-                    None => true,
-                    Some(prev) => {
-                        settled.economics.coinbase_bid_wei > prev.economics.coinbase_bid_wei
-                            || (settled.economics.coinbase_bid_wei
-                                == prev.economics.coinbase_bid_wei
-                                && settled.economics.expected_net_profit_wei
-                                    > prev.economics.expected_net_profit_wei)
-                    }
-                };
-                if better {
-                    best_single = Some(settled);
-                }
+                settled_singles.push(settled);
             }
         }
 
-        let Some(primary_settled) = best_single else {
+        if settled_singles.is_empty() {
             return Ok(WaveSettlementOutcome {
                 winner: None,
                 cancelled: false,
@@ -1004,7 +1111,19 @@ impl SettlementAndPacker {
                 packed_revm_verified: false,
                 packed_rejected_reason: None,
             });
-        };
+        }
+        settled_singles.sort_by(|a, b| {
+            b.economics
+                .coinbase_bid_wei
+                .cmp(&a.economics.coinbase_bid_wei)
+                .then_with(|| {
+                    b.economics
+                        .expected_net_profit_wei
+                        .cmp(&a.economics.expected_net_profit_wei)
+                })
+                .then_with(|| a.candidate_idx.cmp(&b.candidate_idx))
+        });
+        let primary_settled = &settled_singles[0];
 
         let primary_cand = &candidates[primary_settled.candidate_idx];
         let weth_addr_lower = coinbase_bribe::WETH_ADDRESS_LOWER;
@@ -1220,10 +1339,12 @@ impl SettlementAndPacker {
                                         ) {
                                             (Some(narrowed), Some(resolved_inner)) => {
                                                 // P0-11: Mandatory final REVM verification on EXACT
-                                                // final `0x17` calldata, EXACT `gas_limit`, and
+                                                // final `0x17` calldata, EXACT `gas_limit` (with
+                                                // bounded wallet-checked headroom escalation if
+                                                // inner `gasleft()` checks revert at 1.3x), and
                                                 // EXACT `max_fee_per_gas_wei` + post-exec net profit!
-                                                let final_ver = match self
-                                                    .verify_final_tx_and_net_profit(
+                                                let (final_ver, resolved_packed_gl) = match self
+                                                    .verify_final_tx_with_gas_limit_headroom(
                                                         revm_core,
                                                         ctx,
                                                         &packed_res.sweep_calldata_hex,
@@ -1235,12 +1356,14 @@ impl SettlementAndPacker {
                                                         Some(&packed_res.weth_payment),
                                                         narrowed.gas_limit,
                                                         narrowed.max_fee_per_gas_wei,
+                                                        narrowed.max_priority_fee_per_gas_wei,
+                                                        wallet_balance.as_ref(),
                                                         clock,
                                                     )? {
-                                                    Ok(v_opt) => v_opt,
+                                                    Ok((v_opt, gl)) => (v_opt, gl),
                                                     Err(err_reason) => {
                                                         packed_rejected_reason = Some(err_reason);
-                                                        None
+                                                        (None, narrowed.gas_limit)
                                                     }
                                                 };
 
@@ -1315,7 +1438,7 @@ impl SettlementAndPacker {
                                                             .expected_net_profit_wei,
                                                         coinbase_bid_wei: economics
                                                             .coinbase_bid_wei,
-                                                        gas_limit: narrowed.gas_limit,
+                                                        gas_limit: resolved_packed_gl,
                                                         max_fee_per_gas_wei: narrowed
                                                             .max_fee_per_gas_wei,
                                                         max_priority_fee_per_gas_wei: narrowed
@@ -1382,102 +1505,121 @@ impl SettlementAndPacker {
             }
         }
 
-        // 3. Emit single-cycle winner with P1-08 fail-closed narrowing AND P0-11 mandatory final
-        //    REVM verification matching exact calldata, exact `gas_limit`, and exact `max_fee_per_gas_wei`!
-        let Some(narrowed_single) = narrow_settlement_decision_economics(
-            &primary_settled.decision,
-            ctx.next_base_fee_wei,
-        ) else {
-            return Ok(WaveSettlementOutcome {
-                winner: None,
-                cancelled: false,
-                rejected_reason: Some("single_economic_narrowing_overflow".to_string()),
-                packed_attempted,
-                packed_revm_verified,
-                packed_rejected_reason,
-            });
-        };
-
-        let final_sweep_verification = match self.verify_final_tx_and_net_profit(
-            revm_core,
-            ctx,
-            &primary_settled.final_calldata_hex,
-            primary_cand.profit_token,
-            primary_cand.pre_balance_slot,
-            primary_settled.economics.gross_profit_wei,
-            narrowed_single.coinbase_bid_wei,
-            primary_settled.sweep_mode,
-            primary_settled.decision.weth_payment.as_ref(),
-            narrowed_single.gas_limit,
-            narrowed_single.max_fee_per_gas_wei,
-            clock,
-        )? {
-            Ok(v_opt) => v_opt,
-            Err(err_reason) => {
+        // 3. Emit highest-bidding REVM-verified single-cycle winner with P1-08 fail-closed
+        //    narrowing AND P0-11 mandatory final REVM verification matching exact calldata, exact
+        //    signed `gas_limit`, and exact `max_fee_per_gas_wei`!
+        let mut first_reject_reason: Option<String> = None;
+        for settled_single in settled_singles {
+            if ctx.is_cancelled_or_expired(clock) {
                 return Ok(WaveSettlementOutcome {
                     winner: None,
-                    cancelled: false,
-                    rejected_reason: Some(err_reason),
+                    cancelled: true,
+                    rejected_reason: Some("cancelled_or_deadline_expired".to_string()),
                     packed_attempted,
                     packed_revm_verified,
                     packed_rejected_reason,
                 });
             }
-        };
+            let cand = &candidates[settled_single.candidate_idx];
+            let Some(narrowed_single) = narrow_settlement_decision_economics(
+                &settled_single.decision,
+                ctx.next_base_fee_wei,
+            ) else {
+                first_reject_reason
+                    .get_or_insert_with(|| "single_economic_narrowing_overflow".to_string());
+                continue;
+            };
 
-        let calldata = decode_hex_calldata(&primary_settled.final_calldata_hex)?;
-        let (pinned_venue_versions, shared_state_versions) =
-            primary_cand.dependencies.to_sorted_vecs();
+            let (final_sweep_verification, resolved_single_gl) = match self
+                .verify_final_tx_with_gas_limit_headroom(
+                    revm_core,
+                    ctx,
+                    &settled_single.final_calldata_hex,
+                    cand.profit_token,
+                    cand.pre_balance_slot,
+                    settled_single.economics.gross_profit_wei,
+                    narrowed_single.coinbase_bid_wei,
+                    settled_single.sweep_mode,
+                    settled_single.decision.weth_payment.as_ref(),
+                    narrowed_single.gas_limit,
+                    narrowed_single.max_fee_per_gas_wei,
+                    narrowed_single.max_priority_fee_per_gas_wei,
+                    wallet_balance.as_ref(),
+                    clock,
+                )? {
+                Ok(pair) => pair,
+                Err(err_reason) => {
+                    first_reject_reason.get_or_insert(err_reason);
+                    continue;
+                }
+            };
 
-        let wave_candidate = WaveCandidate {
-            stream_name: ctx.stream_name.clone(),
-            connection_epoch: ctx.connection_epoch,
-            seq: ctx.seq,
-            target_block: ctx.target_block,
-            parent_block: ctx.parent_block,
-            head_hash: ctx.head_hash,
-            graph_generation: ctx.graph_generation,
-            execution_epoch: ctx.execution_epoch,
-            logical_replacement_uuid: ctx.logical_replacement_uuid.clone(),
-            cancel_gen: ctx.cancel_gen,
-            revision: ctx.revision,
-            wave_index: ctx.wave_index,
-            edge_ids: primary_cand.edge_ids.clone(),
-            executor_address: ctx.executor_address,
-            profit_token: primary_cand.profit_token,
-            gross_profit_wei: primary_settled.economics.gross_profit_wei,
-            net_profit_wei: narrowed_single.expected_net_profit_wei,
-            coinbase_bid_wei: narrowed_single.coinbase_bid_wei,
-            gas_limit: narrowed_single.gas_limit,
-            max_fee_per_gas_wei: narrowed_single.max_fee_per_gas_wei,
-            max_priority_fee_per_gas_wei: narrowed_single.max_priority_fee_per_gas_wei,
-            nonce: ctx.nonce,
-            calldata,
-            pinned_venue_versions,
-            shared_state_versions,
-            quote_expiry_ms: ctx.quote_expiry_ms,
-            frame_deadline_ms: ctx.frame_deadline_ms,
-            received_at_ms: ctx.received_at_ms,
-            eval_started_at_ms: ctx.eval_started_at_ms,
-        };
+            let calldata = decode_hex_calldata(&settled_single.final_calldata_hex)?;
+            let (pinned_venue_versions, shared_state_versions) =
+                cand.dependencies.to_sorted_vecs();
+
+            let wave_candidate = WaveCandidate {
+                stream_name: ctx.stream_name.clone(),
+                connection_epoch: ctx.connection_epoch,
+                seq: ctx.seq,
+                target_block: ctx.target_block,
+                parent_block: ctx.parent_block,
+                head_hash: ctx.head_hash,
+                graph_generation: ctx.graph_generation,
+                execution_epoch: ctx.execution_epoch,
+                logical_replacement_uuid: ctx.logical_replacement_uuid.clone(),
+                cancel_gen: ctx.cancel_gen,
+                revision: ctx.revision,
+                wave_index: ctx.wave_index,
+                edge_ids: cand.edge_ids.clone(),
+                executor_address: ctx.executor_address,
+                profit_token: cand.profit_token,
+                gross_profit_wei: settled_single.economics.gross_profit_wei,
+                net_profit_wei: narrowed_single.expected_net_profit_wei,
+                coinbase_bid_wei: narrowed_single.coinbase_bid_wei,
+                gas_limit: resolved_single_gl,
+                max_fee_per_gas_wei: narrowed_single.max_fee_per_gas_wei,
+                max_priority_fee_per_gas_wei: narrowed_single.max_priority_fee_per_gas_wei,
+                nonce: ctx.nonce,
+                calldata,
+                pinned_venue_versions,
+                shared_state_versions,
+                quote_expiry_ms: ctx.quote_expiry_ms,
+                frame_deadline_ms: ctx.frame_deadline_ms,
+                received_at_ms: ctx.received_at_ms,
+                eval_started_at_ms: ctx.eval_started_at_ms,
+            };
+
+            return Ok(WaveSettlementOutcome {
+                winner: Some(SettledWaveResult {
+                    kind: WaveSettlementWinnerKind::SingleCycle,
+                    economics: settled_single.economics,
+                    wave_candidate,
+                    bribe_mode: settled_single.decision.bribe_mode,
+                    sweep_mode: settled_single.sweep_mode,
+                    selected_cycle_indices: vec![cand.cycle_index],
+                    packed_cycle_count: 1,
+                    packed_verification: None,
+                    final_sweep_verification,
+                    on_chain_floor_payout_wei: settled_single.on_chain_floor_payout_wei,
+                    packed_safe_raw_swap_gas: None,
+                    secondary_evaporable_refund: None,
+                }),
+                cancelled: false,
+                rejected_reason: None,
+                packed_attempted,
+                packed_revm_verified,
+                packed_rejected_reason,
+            });
+        }
 
         Ok(WaveSettlementOutcome {
-            winner: Some(SettledWaveResult {
-                kind: WaveSettlementWinnerKind::SingleCycle,
-                economics: primary_settled.economics,
-                wave_candidate,
-                bribe_mode: primary_settled.decision.bribe_mode,
-                sweep_mode: primary_settled.sweep_mode,
-                selected_cycle_indices: vec![primary_cand.cycle_index],
-                packed_cycle_count: 1,
-                packed_verification: None,
-                final_sweep_verification,
-                on_chain_floor_payout_wei: primary_settled.on_chain_floor_payout_wei,
-                packed_safe_raw_swap_gas: None,
-                secondary_evaporable_refund: None,
-            }),
+            winner: None,
             cancelled: false,
-            rejected_reason: None,
+            rejected_reason: Some(
+                first_reject_reason
+                    .unwrap_or_else(|| "final_tx_revm_verification_failed".to_string()),
+            ),
             packed_attempted,
             packed_revm_verified,
             packed_rejected_reason,
@@ -1694,6 +1836,78 @@ mod tests {
         assert!(
             narrow_settlement_decision_economics(&overflow_gas_decision, 10_000_000_000).is_none(),
             "P1-08: gas_limit u64 overflow MUST return None (fail-closed)!"
+        );
+    }
+
+    #[test]
+    fn p0_11_gas_limit_headroom_escalation_verifies_exact_signed_gas_limit_and_enforces_wallet_floor(
+    ) {
+        // Real EVM bytecode requiring `gasleft() >= 250_000` (`0x03d090`), reverting otherwise
+        // (reproduces mainnet pool/hook `"IG"` gasleft() checks when 1.3x gas_limit is too tight):
+        //   00: 5a          GAS
+        //   01: 62 03d090   PUSH3 250000
+        //   05: 10          LT        (stack: 250000 < gasleft() ? 1 : 0)
+        //   06: 60 0c       PUSH1 0x0c (ok_dest)
+        //   08: 57          JUMPI
+        //   09: 5f 5f fd    PUSH0 PUSH0 REVERT
+        //   0c: 5b 00       JUMPDEST STOP
+        let gasleft_guard_bc = vec![
+            0x5a, 0x62, 0x03, 0xd0, 0x90, 0x10, 0x60, 0x0c, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+        ];
+        let revm = seed_revm_with_executor_code(gasleft_guard_bc);
+        let clock = VirtualClock::new(1_798_200_500_010);
+        let packer = SettlementAndPacker::new(SettlementConfig::default());
+        let raw_cd = coinbase_bribe::build_raw_execute_calldata_hex(&[0x04, 0x05]);
+        // raw_swap_gas_used = 120_000 -> total = 145_000 -> 1.3x = 188_500 (< 250_000 -> reverts!)
+        // 2.2x = 414_700 (> 250_000 -> succeeds and is signed directly into WaveCandidate.gas_limit!).
+        let cand = SettlementCandidateInput {
+            cycle_index: 0,
+            edge_ids: vec!["e-ig".to_string()],
+            profit_token: TEST_WETH,
+            amount_in_raw: U256::from(100_000_000_000_000_000u128),
+            gross_profit_weth: U256::from(50_000_000_000_000_000u128),
+            simulated_profit_weth: Some(U256::from(50_000_000_000_000_000u128)),
+            raw_swap_gas_used: 120_000,
+            pre_refund_inner_gas_used: Some(120_000),
+            standalone_tx_gas_measured: true,
+            pre_weth_balance: Some(U256::ZERO),
+            pre_balance_slot: Some(U256::from(1u64)),
+            execute_calldata_hex: raw_cd,
+            conflict_resources: vec!["pool:ig".to_string()],
+            dependencies: WaveDependencyVersions::default(),
+        };
+
+        // 1. Funded wallet in CoinbaseTransfer (0x17, priority_fee = 0) escalates gas_limit cleanly
+        //    and emits the EXACT REVM-verified `gas_limit` on `WaveCandidate`!
+        let ctx_funded = mk_test_ctx(10_000_000_000, U256::from(10_000_000_000_000_000_000u128));
+        let ok_out = packer
+            .settle_and_pack_wave(Some(&revm), &ctx_funded, std::slice::from_ref(&cand), &clock)
+            .expect("settle_and_pack_wave succeeds");
+        let winner = ok_out
+            .winner
+            .expect("P0-11 headroom escalation must recover gasleft()-guarded tx");
+        assert!(
+            winner.wave_candidate.gas_limit > 250_000,
+            "WaveCandidate must carry the exact escalated gas_limit verified on REVM, got {}",
+            winner.wave_candidate.gas_limit
+        );
+        assert_eq!(winner.wave_candidate.max_priority_fee_per_gas_wei, 0);
+        assert!(winner.final_sweep_verification.is_some());
+
+        // 2. Wallet that can cover 1.3x (188_500 * 10 gwei + 5e14 reserve = 2.385e15) but CANNOT
+        //    cover escalated 2.2x (414_700 * 10 gwei + 5e14 = 4.647e15) MUST fail closed!
+        let ctx_tight_wallet = mk_test_ctx(10_000_000_000, U256::from(2_500_000_000_000_000u128));
+        let tight_out = packer
+            .settle_and_pack_wave(
+                Some(&revm),
+                &ctx_tight_wallet,
+                std::slice::from_ref(&cand),
+                &clock,
+            )
+            .expect("tight wallet rejects cleanly");
+        assert!(
+            tight_out.winner.is_none(),
+            "P0-11: MUST fail closed when wallet cannot cover escalated gas_limit + reserve!"
         );
     }
 }

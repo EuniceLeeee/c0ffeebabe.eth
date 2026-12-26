@@ -173,14 +173,19 @@ forbidden = [
     ("ProbeCommitPolicy::PreserveExisting", "P0-05 hardcoded stale R2 probes"),
     ("non-fatal eth_getLogs", "P0-04 non-fatal eth_getLogs swallow"),
     ("enabled_channels.first()", "P0-14 channel truncation"),
+    ("struct MultiChannelWaveSinkRouter", "P0-14 duplicate temporary router"),
+    ("fn admit_l0_edge_probe_result", "P0-01 duplicate probe admission"),
 ]
 for pat, desc in forbidden:
     if pat in prod_text:
         raise SystemExit(f"FAIL (1g): forbidden pattern '{pat}' ({desc}) found in bootstrap.rs")
 required = [
-    "run_cold_start_forward_propagation_pricing",
+    "run_cold_start_multi_hop_pricing(",
+    "restore_snapshot_for_parent(",
+    "GuardedOverlayQuoteVersionSyncSink::new(",
+    "LiveSafetyRuntimeState::for_live_broadcast(",
+    "LiveMultiChannelWaveSink::new_multi_channel(",
     "ProbeCommitPolicy::ReplaceAll",
-    "MultiChannelWaveSinkRouter",
     "sync_onchain_nonce(",
 ]
 for pat in required:

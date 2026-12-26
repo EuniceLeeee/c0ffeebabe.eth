@@ -26,10 +26,9 @@ use mev_contracts::{
     EdgeQuoteEntry, EntryMode, FeeRecipientSpec, HotInternalAccountOverrideWire,
     JournalRunIdentity, LiveSafetyConfig, OrderflowEvent, OrderflowFeed, OrderflowPayload,
     OrderflowStreamKind, PropAmmR2ProbeSpec, QuoteDependencyCheckRequest,
-    QuoteDependencyCheckResult, QuoteOverlay, R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry,
-    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RunDirContract, RuntimeClock, ShardedQuoteMap,
-    SignedWavePayload, SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology,
-    TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind, WaveDisposition,
+    QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink, R2ProbeRegistrationAudit,
+    RefreshedBaseQuoteEntry, RunDirContract, RuntimeClock, ShardedQuoteMap, SqlTraceEventRow,
+    StateStreamEndpointConfig, StaticTopology, TelemetryAndJournal, TokenMarkRate, WaveChannelKind,
     WaveDispositionKind, WaveSink,
 };
 use mev_core::accept::load_continuation_snapshot_offline;
@@ -40,13 +39,12 @@ use mev_core::evaluator::{
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
 use mev_core::pricing::{
-    is_loopback_rpc_url, is_partial_fill_quote_u256, read_continuation_delta,
-    read_journal_envelope, u256_to_bigint, BlockPricingInput, ContinuationDeltaRecord,
-    EdgeProbeRequest, EdgeProbeResult, EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient,
-    GzipRpcConfig, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig, L0PricingEngine,
-    LiveMdbxStateBackend, MdbxSingleLegQuoter,
-    OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture, OverlayPublishMode,
-    PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
+    is_loopback_rpc_url, read_continuation_delta, read_journal_envelope, u256_to_bigint,
+    BlockPricingInput, ContinuationDeltaRecord, EdgeProbeRequest, EdgeProbeResult,
+    EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient, GzipRpcConfig, L0EdgeQuoter,
+    L0PricingApplyError, L0PricingConfig, L0PricingEngine, LiveMdbxStateBackend,
+    MdbxSingleLegQuoter, OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture,
+    OverlayPublishMode, PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
 };
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, compile_startup_prefix_batch_probe,
@@ -86,15 +84,17 @@ use mev_streams::orderflow::{
     StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
     DEFAULT_MEV_BLOCKER_WS_URL, DEFAULT_MEV_SHARE_SSE_URL, DEFAULT_SERVO_WS_URL,
 };
+use mev_streams::ws_stream::GuardedOverlayQuoteVersionSyncSink;
 use mev_submitter::safety::{
     assert_canonical_coinbase_tipper_deployed, assert_pending_bounded_live_session,
     canonical_coinbase_tipper_codehash, validate_live_envelope, BoundedLiveSessionBounds,
-    LiveSafetyRuntimeState, AUTHORIZED_MAX_WALLET_WEI,
+    LiveBroadcastSafetyInput, LiveSafetyRuntimeState, AUTHORIZED_MAX_WALLET_WEI,
 };
 use mev_submitter::{
     assert_channel_endpoint_allowed, derive_signer_address, BuilderEndpointConfig,
-    CircuitBreakerConfig, DryRunWaveSink, FnQuoteDependencyValidator, LiveMultiChannelWaveSink,
-    PrivateChannelEndpointKind, QuoteDependencyValidator, SubmissionFollowup,
+    ChannelRouteConfig, CircuitBreakerConfig, DryRunWaveSink, FnQuoteDependencyValidator,
+    LiveMultiChannelWaveSink, MevBlockerWireMode, PrivateChannelEndpointKind,
+    QuoteDependencyValidator, SubmissionFollowup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1242,170 +1242,6 @@ fn build_r2_quote_dependency_validator(
     ))
 }
 
-/// Multi-channel live `WaveSink` router wiring ALL configured `cfg.enabled_channels` (`P0-14`,
-/// NEVER truncating to `cfg.enabled_channels.first()`!) with synchronized on-chain pending nonce
-/// (`P0-13`), real verified on-chain safety state, and attached `SubmissionFollowup` circuit-breaker
-/// (`P0-12`).
-///
-/// `@integrator-2` (P0-14): once `wt/a2-submitter-streams` merges, this router can delegate directly
-/// to `a2-submitter-streams`'s unified multi-channel `LiveMultiChannelWaveSink` constructor and
-/// forward per-wave `SubmissionContext` (`victim_raw_txs`, `victim_tx_hashes`, `target_channels`).
-pub struct MultiChannelWaveSinkRouter {
-    channels: Vec<(WaveChannelKind, LiveMultiChannelWaveSink)>,
-    validator: Arc<dyn QuoteDependencyValidator>,
-    synced_onchain_nonce: u64,
-}
-
-impl MultiChannelWaveSinkRouter {
-    /// Returns every live channel wired into this router (preserving configured order).
-    pub fn wired_channels(&self) -> Vec<WaveChannelKind> {
-        self.channels.iter().map(|(ch, _)| *ch).collect()
-    }
-
-    /// Returns the on-chain pending nonce synchronized at startup via loopback RPC (`P0-13`).
-    pub fn synced_onchain_nonce(&self) -> u64 {
-        self.synced_onchain_nonce
-    }
-
-    fn select_channel_indices(&self, stream_name: &str) -> Vec<usize> {
-        let low = stream_name.trim().to_ascii_lowercase();
-        let preferred: &[WaveChannelKind] = match low.as_str() {
-            "mev-share" => &[WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
-            "mev-blocker" => &[WaveChannelKind::MevBlocker],
-            "servo" => &[WaveChannelKind::Servo],
-            "bombora" | "titan-eu" | "blockscan" | "public-mempool" | "claim" => {
-                &[WaveChannelKind::BuilderBundle]
-            }
-            _ => &[],
-        };
-        if !preferred.is_empty() {
-            let matched: Vec<usize> = self
-                .channels
-                .iter()
-                .enumerate()
-                .filter(|(_, (ch, _))| preferred.contains(ch))
-                .map(|(idx, _)| idx)
-                .collect();
-            if !matched.is_empty() {
-                return matched;
-            }
-        }
-        (0..self.channels.len()).collect()
-    }
-}
-
-impl WaveSink for MultiChannelWaveSinkRouter {
-    fn channel_kind(&self) -> WaveChannelKind {
-        self.channels
-            .first()
-            .map(|(ch, _)| *ch)
-            .unwrap_or(WaveChannelKind::BuilderBundle)
-    }
-
-    fn validate_quote_dependencies(
-        &self,
-        req: &QuoteDependencyCheckRequest,
-    ) -> QuoteDependencyCheckResult {
-        self.validator.validate(req)
-    }
-
-    fn sign_wave(
-        &self,
-        candidate: &WaveCandidate,
-        clock: &dyn RuntimeClock,
-    ) -> Result<SignedWavePayload, String> {
-        let Some((_, sink)) = self.channels.first() else {
-            return Err("MultiChannelWaveSinkRouter has no wired channels".to_string());
-        };
-        sink.sign_wave(candidate, clock)
-    }
-
-    fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
-        let indices = self.select_channel_indices(&candidate.stream_name);
-        let mut dispositions: Vec<WaveDisposition> = Vec::with_capacity(indices.len());
-        for idx in indices {
-            let (_, sink) = &self.channels[idx];
-            dispositions.push(sink.submit_wave(candidate, clock));
-        }
-        let any_remote_unknown = dispositions
-            .iter()
-            .any(|d| d.remote_order_unknown || d.kind == WaveDispositionKind::RemoteOrderUnknown);
-        if let Some(mut accepted) = dispositions
-            .iter()
-            .find(|d| d.kind == WaveDispositionKind::Submitted)
-            .cloned()
-        {
-            if any_remote_unknown {
-                accepted.remote_order_unknown = true;
-            }
-            return accepted;
-        }
-        if let Some(unknown) = dispositions
-            .iter()
-            .find(|d| d.remote_order_unknown || d.kind == WaveDispositionKind::RemoteOrderUnknown)
-            .cloned()
-        {
-            return unknown;
-        }
-        dispositions.into_iter().next().unwrap_or(WaveDisposition {
-            stream_name: candidate.stream_name.clone(),
-            connection_epoch: candidate.connection_epoch,
-            seq: candidate.seq,
-            target_block: candidate.target_block,
-            logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
-            cancel_gen: candidate.cancel_gen,
-            revision: candidate.revision,
-            wave_index: candidate.wave_index,
-            channel: self.channel_kind(),
-            kind: WaveDispositionKind::ChannelError,
-            first_wave_ready_at_ms: None,
-            signed_tx_hash: None,
-            submission_id: None,
-            reason: Some("no_wired_live_channels".to_string()),
-            remote_order_unknown: false,
-        })
-    }
-
-    fn revoke_or_replace(
-        &self,
-        req: &RevokeOrReplaceRequest,
-        clock: &dyn RuntimeClock,
-    ) -> Result<RevokeOrReplaceOutcome, String> {
-        let mut any_unknown = false;
-        let mut any_replaced = false;
-        let mut any_revoked = false;
-        let mut errors: Vec<String> = Vec::new();
-        for (ch, sink) in &self.channels {
-            match sink.revoke_or_replace(req, clock) {
-                Ok(RevokeOrReplaceOutcome::RemoteOrderUnknown) => any_unknown = true,
-                Ok(RevokeOrReplaceOutcome::Replaced) => any_replaced = true,
-                Ok(RevokeOrReplaceOutcome::Revoked) => any_revoked = true,
-                Ok(
-                    RevokeOrReplaceOutcome::AlreadyFinalized
-                    | RevokeOrReplaceOutcome::DryRunRecorded,
-                ) => {}
-                Err(err) => errors.push(format!("{ch:?}: {err}")),
-            }
-        }
-        if any_unknown {
-            return Ok(RevokeOrReplaceOutcome::RemoteOrderUnknown);
-        }
-        if !errors.is_empty() && !any_replaced && !any_revoked {
-            return Err(format!(
-                "multi-channel revoke_or_replace failed: {}",
-                errors.join("; ")
-            ));
-        }
-        if any_replaced {
-            Ok(RevokeOrReplaceOutcome::Replaced)
-        } else if any_revoked {
-            Ok(RevokeOrReplaceOutcome::Revoked)
-        } else {
-            Ok(RevokeOrReplaceOutcome::AlreadyFinalized)
-        }
-    }
-}
-
 /// Verified live broadcast wave sink construction result exposing wired channels & synced nonce.
 pub struct BuiltWaveSink {
     pub sink: Arc<dyn WaveSink>,
@@ -1882,24 +1718,43 @@ pub fn build_production_wave_sink_with_env(
             )
         })?;
 
-    // Construct real verified `LiveSafetyRuntimeState` (ZERO `for_dry_run` defaults!).
-    let safety_state = LiveSafetyRuntimeState {
-        owner_eth_balance_wei,
-        max_wallet_wei: Some(max_wallet_wei),
-        signer_address: Some(signer_addr),
-        onchain_executor_owner: Some(onchain_executor_owner),
-        bounded_session: cfg.bounded_live_session.clone(),
-        bounded_session_bounds,
-        coinbase_tipper_bytecode: deployed_tipper_bytecode,
-        expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
-        leaves_standing_position: false,
-        standing_position_residual_wei: U256::ZERO,
-        standing_position_authorized: false,
+    // Construct real verified `LiveSafetyRuntimeState` via fail-closed `for_live_broadcast`
+    // (ZERO `for_dry_run` defaults — wires atomic `SessionSpendBudget` and all Stage 6.5 proofs!).
+    let (Some(bounded_session), Some(bounded_session_bounds)) =
+        (cfg.bounded_live_session.clone(), bounded_session_bounds)
+    else {
+        return Err(
+            "Stage 6.5 live broadcast fail-closed (P0-12): bounded_live_session marker and canonical block window bounds are required"
+                .to_string(),
+        );
     };
+    let session_remaining_spend_wei = bounded_session
+        .max_spend_wei
+        .saturating_sub(bounded_session_bounds.cumulative_spent_wei);
+    let safety_state = LiveSafetyRuntimeState::for_live_broadcast(
+        &boot.safety_config,
+        LiveBroadcastSafetyInput {
+            owner_eth_balance_wei,
+            signer_address: signer_addr,
+            executor_onchain_owner: onchain_executor_owner,
+            wallet_cap_wei: max_wallet_wei,
+            session_remaining_spend_wei,
+            bounded_session,
+            bounded_session_bounds,
+            tipper_deployed_bytecode: deployed_tipper_bytecode,
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            standing_position_clean: true,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+        },
+        boot.clock.now_unix_ms(),
+    )
+    .map_err(|e| format!("Stage 6.5 live broadcast safety state failed (P0-12): {e}"))?;
 
-    // 8. P0-14: Wire ALL `cfg.enabled_channels` (NEVER truncate to `.first()`!) with configured
-    //    endpoints, builder fan-out, credentials, verified safety state, followup circuit-breaker,
-    //    and synced on-chain pending nonce!
+    // 8. P0-14: Wire ALL `cfg.enabled_channels` (NEVER truncate to `.first()`!) into THE SINGLE
+    //    unified `LiveMultiChannelWaveSink::new_multi_channel(...)` with independent endpoints,
+    //    builder fan-out, credentials, verified safety state, atomic `SessionSpendBudget`,
+    //    `SubmissionFollowup` circuit-breaker, and synced on-chain pending nonce (`P0-13`)!
     if cfg.enabled_channels.is_empty() {
         return Err(
             "Stage 6.5 live broadcast guard (P0-14): enabled_channels cannot be empty".to_string(),
@@ -1919,52 +1774,8 @@ pub fn build_production_wave_sink_with_env(
         }
     }
 
-    let mut wired_sinks: Vec<(WaveChannelKind, LiveMultiChannelWaveSink)> =
-        Vec::with_capacity(dedup_channels.len());
+    let mut routes: Vec<ChannelRouteConfig> = Vec::with_capacity(dedup_channels.len());
     for &channel in &dedup_channels {
-        let endpoint = match channel {
-            WaveChannelKind::BuilderBundle => env
-                .get("FLASHBOTS_RELAY_URL")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "https://relay.flashbots.net".to_string()),
-            WaveChannelKind::MevShare => {
-                let url = env
-                    .get("MEV_SHARE_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://relay.flashbots.net".to_string());
-                assert_channel_endpoint_allowed(PrivateChannelEndpointKind::MevShare, &url, false)?;
-                url
-            }
-            WaveChannelKind::MevBlocker => {
-                let url = env
-                    .get("MEV_BLOCKER_RPC_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://rpc.mevblocker.io".to_string());
-                assert_channel_endpoint_allowed(
-                    PrivateChannelEndpointKind::MevBlocker,
-                    &url,
-                    false,
-                )?;
-                url
-            }
-            WaveChannelKind::Servo => {
-                let url = env
-                    .get("SERVO_RPC_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://ethereum-rpc.servo.auction".to_string());
-                assert_channel_endpoint_allowed(PrivateChannelEndpointKind::Servo, &url, false)?;
-                url
-            }
-            WaveChannelKind::DryRun => unreachable!("DryRun rejected above"),
-        };
-
-        let mut sink =
-            LiveMultiChannelWaveSink::new(channel, endpoint, boot.safety_config.clone())?
-                .with_signer_private_key(signer_pk.clone())
-                .with_quote_validator(Arc::clone(&validator))
-                .with_safety_state(safety_state.clone())
-                .with_followup(Arc::clone(&followup));
-
         match channel {
             WaveChannelKind::BuilderBundle => {
                 let flashbots_url = env
@@ -1995,51 +1806,73 @@ pub fn build_production_wave_sink_with_env(
                         endpoints.push(BuilderEndpointConfig::bombora(trimmed));
                     }
                 }
-                sink = sink.with_builder_endpoints(endpoints);
+                routes.push(ChannelRouteConfig::builder_bundle(endpoints));
+            }
+            WaveChannelKind::MevShare => {
+                let url = env
+                    .get("MEV_SHARE_RELAY_URL")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://relay.flashbots.net".to_string());
+                assert_channel_endpoint_allowed(PrivateChannelEndpointKind::MevShare, &url, false)?;
+                routes.push(ChannelRouteConfig::mev_share(url));
             }
             WaveChannelKind::MevBlocker => {
-                if let Some(key) = env.get("MEV_BLOCKER_API_KEY") {
-                    let trimmed = key.trim();
-                    if !trimmed.is_empty() {
-                        sink = sink.with_api_key(trimmed.to_string());
-                    }
-                }
+                let url = env
+                    .get("MEV_BLOCKER_RPC_URL")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://rpc.mevblocker.io".to_string());
+                assert_channel_endpoint_allowed(
+                    PrivateChannelEndpointKind::MevBlocker,
+                    &url,
+                    false,
+                )?;
+                let api_key = env
+                    .get("MEV_BLOCKER_API_KEY")
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                routes.push(ChannelRouteConfig::mev_blocker(
+                    url,
+                    api_key,
+                    MevBlockerWireMode::SendBundle,
+                ));
             }
             WaveChannelKind::Servo => {
-                if let Some(key) = env.get("SERVO_API_KEY") {
-                    let trimmed = key.trim();
-                    if !trimmed.is_empty() {
-                        sink = sink.with_api_key(trimmed.to_string());
-                    }
-                }
+                let url = env
+                    .get("SERVO_RPC_URL")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://ethereum-rpc.servo.auction".to_string());
+                assert_channel_endpoint_allowed(PrivateChannelEndpointKind::Servo, &url, false)?;
+                let api_key = env
+                    .get("SERVO_API_KEY")
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                routes.push(ChannelRouteConfig::servo(url, api_key));
             }
-            WaveChannelKind::MevShare | WaveChannelKind::DryRun => {}
+            WaveChannelKind::DryRun => unreachable!("DryRun rejected above"),
         }
-
-        sink.sync_onchain_nonce(pending_nonce)?;
-        wired_sinks.push((channel, sink));
     }
 
-    let router = MultiChannelWaveSinkRouter {
-        channels: wired_sinks,
-        validator,
-        synced_onchain_nonce: pending_nonce,
-    };
-    let wired_channels = router.wired_channels();
-    let synced_nonce = router.synced_onchain_nonce();
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(routes, boot.safety_config.clone())?
+        .with_signer_private_key(signer_pk)
+        .with_quote_validator(validator)
+        .with_safety_state(safety_state)
+        .with_followup(followup);
+    sink.sync_onchain_nonce(pending_nonce)?;
+
+    let wired_channels = sink.enabled_channels();
     let _ = boot.telemetry.emit_live_log_line(&format!(
         "[searcher/live-broadcast-safety] owner={:#x} executor={:#x} balanceWei={} pendingNonce={} tipperCodeHash={:#x} channels={:?}",
         boot.safety_config.owner_address,
         boot.safety_config.executor_address,
         owner_eth_balance_wei,
-        synced_nonce,
+        pending_nonce,
         canonical_coinbase_tipper_codehash(),
         wired_channels,
     ));
     Ok(BuiltWaveSink {
-        sink: Arc::new(router),
+        sink: Arc::new(sink),
         wired_channels,
-        synced_onchain_nonce: Some(synced_nonce),
+        synced_onchain_nonce: Some(pending_nonce),
     })
 }
 
@@ -2209,22 +2042,31 @@ pub fn build_production_orderflow_feed_with_r2(
                     OrderflowStreamKind::StateStream => {
                         let endpoints = parse_env_state_stream_endpoints();
                         if !endpoints.is_empty() {
-                            let feed = StateStreamOrderflowFeed::new(
-                                StateStreamFeedConfig {
-                                    endpoints,
-                                    protected_addresses: boot
-                                        .safety_config
-                                        .protected_addresses
-                                        .iter()
-                                        .map(|a| format!("{a:#x}"))
-                                        .collect(),
-                                    require_trusted_metadata_for_wave: boot
-                                        .safety_config
-                                        .require_trusted_metadata_for_wave,
-                                    ..StateStreamFeedConfig::default()
-                                },
-                                Arc::clone(&boot.clock),
-                            )?;
+                            let mut ss_cfg = StateStreamFeedConfig {
+                                endpoints,
+                                protected_addresses: boot
+                                    .safety_config
+                                    .protected_addresses
+                                    .iter()
+                                    .map(|a| format!("{a:#x}"))
+                                    .collect(),
+                                require_trusted_metadata_for_wave: boot
+                                    .safety_config
+                                    .require_trusted_metadata_for_wave,
+                                ..StateStreamFeedConfig::default()
+                            };
+                            // P0-09: Attach `GuardedOverlayQuoteVersionSyncSink` directly onto
+                            // `StateStreamFeedConfig` so WS connect/disconnect/reconnect epoch
+                            // bumps, keepalives, withdrawals, and frames mutate THE SINGLE
+                            // authoritative `r2_overlay.overlay_store()` synchronously BEFORE
+                            // frame dispatch!
+                            if let Some(ref r2) = r2_overlay {
+                                ss_cfg = ss_cfg.with_version_sync_sink(Arc::new(
+                                    GuardedOverlayQuoteVersionSyncSink::new(r2.overlay_store_arc()),
+                                )
+                                    as Arc<dyn QuoteVersionSyncSink>);
+                            }
+                            let feed = StateStreamOrderflowFeed::new(ss_cfg, Arc::clone(&boot.clock))?;
                             builder = builder.add_feed(Box::new(feed));
                         }
                     }
@@ -2323,11 +2165,16 @@ pub fn build_production_orderflow_feed_with_r2(
         }
     };
 
-    if let Some(r2) = r2_overlay {
-        Ok(Box::new(R2SyncedOrderflowFeed::new(base_feed, r2)))
-    } else {
-        Ok(base_feed)
+    // For offline `Replay`/`Accept` (no live WS `StateStreamOrderflowFeed` sync sink), wrap
+    // with `R2SyncedOrderflowFeed` so replayed State-Stream frames still sync into the exact
+    // same `r2_overlay.overlay_store()`. For `Live`, `GuardedOverlayQuoteVersionSyncSink` already
+    // syncs every WS lifecycle & frame event synchronously before dispatch (zero double-apply!).
+    if cfg.entry_mode != EntryMode::Live {
+        if let Some(r2) = r2_overlay {
+            return Ok(Box::new(R2SyncedOrderflowFeed::new(base_feed, r2)));
+        }
     }
+    Ok(base_feed)
 }
 
 /// Frozen Stage 0 golden baseline (`729c7db1`) L0 reference WETH input: `0.02 WETH`
@@ -3213,59 +3060,6 @@ fn fetch_block_header_by_hash_loopback_rpc(
 /// `P0-01`): rejects `disable_for_run`, `unsupported`, missing `amount_spent_raw`, `<99%` partial
 /// fills (`is_partial_fill_quote_u256`), and non-positive `amount_in_raw` / `amount_out_raw`.
 ///
-/// `@integrator-2` (P0-01): can delegate directly to `mev_core::pricing::admit_l0_probe_outcome`
-/// once `wt/a2-core-searcher` merges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum L0QuoteAdmission {
-    Admitted(EdgeQuoteEntry),
-    DisabledForRun,
-    Rejected,
-}
-
-pub fn admit_l0_edge_probe_result(res: &EdgeProbeResult) -> L0QuoteAdmission {
-    if res.disable_for_run {
-        return L0QuoteAdmission::DisabledForRun;
-    }
-    if res.unsupported {
-        return L0QuoteAdmission::Rejected;
-    }
-    let has_spent_evidence = res.amount_spent_raw.is_some();
-    let partial_fill = is_partial_fill_quote_u256(Some(res.amount_in_raw), res.amount_spent_raw);
-    match res.amount_out_raw {
-        Some(out_wei)
-            if !out_wei.is_zero()
-                && !res.amount_in_raw.is_zero()
-                && has_spent_evidence
-                && !partial_fill =>
-        {
-            L0QuoteAdmission::Admitted(EdgeQuoteEntry {
-                amount_in_raw: res.amount_in_raw,
-                amount_out_raw: out_wei,
-            })
-        }
-        _ => L0QuoteAdmission::Rejected,
-    }
-}
-
-fn is_fatal_cold_start_infra_error(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("infra")
-        || low.contains("mdbx")
-        || low.contains("thread_policy")
-        || low.contains("thread policy")
-        || low.contains("strictpoolonly")
-        || low.contains("state_db")
-        || low.contains("statedb")
-        || low.contains("stale_tip")
-        || low.contains("stale tip")
-        || low.contains("concurrent_mutation")
-        || low.contains("revm")
-        || low.contains("sqlite")
-        || low.contains("database")
-        || low.contains("tip_status")
-        || low.contains("fatal")
-}
-
 /// Output produced by [`run_cold_start_forward_propagation_pricing`] (`P0-01`).
 #[derive(Debug, Clone)]
 pub struct ColdStartForwardPricingResult {
@@ -3276,18 +3070,8 @@ pub struct ColdStartForwardPricingResult {
     pub propagated_token_count: usize,
 }
 
-/// Multi-hop **FORWARD-propagation** cold-start L0 pricing builder (`P0-01`):
-/// 1. Seeds `token_probe_amounts = { WETH -> 0.02 WETH, Address::ZERO -> 0.02 ETH }`;
-/// 2. Iterates up to `max_hops` (default `4`): each round probes every unquoted non-standby edge
-///    whose `token_in` is in `token_probe_amounts`, applies [`admit_l0_edge_probe_result`]
-///    (EXACT shared partial-fill / spent-evidence / non-zero admission rule as `L0PricingEngine`),
-///    and propagates `token_out -> max(existing, admitted_amount_out)` into the next round's
-///    frontier so `WETH -> USDT` immediately seeds `USDT` for `USDT -> WETH` and `USDT -> X`,
-///    which in turn seeds `X` for `X -> WETH`!
-/// 3. AFTER all forward rounds finish, computes exact reverse WETH marks via
-///    `L0PricingEngine::recompute_token_to_weth_ratios()`;
-/// 4. Fails closed with `Err(...)` on fatal REVM/MDBX infra errors OR if non-standby topology is
-///    non-empty and cold-start yields 0 admitted quotes!
+/// Multi-hop **FORWARD-propagation** cold-start L0 pricing builder (`P0-01`) delegating directly
+/// to THE SINGLE canonical [`L0PricingEngine::run_cold_start_multi_hop_pricing`] implementation!
 #[allow(clippy::too_many_arguments)]
 pub fn run_cold_start_forward_propagation_pricing<Q: L0EdgeQuoter + ?Sized>(
     topo: &Arc<StaticTopology>,
@@ -3301,119 +3085,11 @@ pub fn run_cold_start_forward_propagation_pricing<Q: L0EdgeQuoter + ?Sized>(
     clock: &dyn RuntimeClock,
     max_hops: usize,
 ) -> Result<ColdStartForwardPricingResult, String> {
-    let ref_weth = l0_cfg.reference_weth_input;
-    if ref_weth.is_zero() {
-        return Err("cold-start L0 pricing requires non-zero reference_weth_input".to_string());
-    }
-    let non_standby_count = topo.edges.iter().filter(|e| !e.is_standby).count();
-    if non_standby_count == 0 {
-        return Ok(ColdStartForwardPricingResult {
-            quote_map: BTreeMap::new(),
-            disabled_edge_ids: BTreeSet::new(),
-            token_to_weth_ratios: BTreeMap::from([(l0_cfg.weth_address, TokenMarkRate::one())]),
-            hops_executed: 0,
-            propagated_token_count: 1,
-        });
-    }
-
-    let effective_max_hops = max_hops.max(1);
-    let mut token_probe_amounts: HashMap<Address, U256> = HashMap::new();
-    token_probe_amounts.insert(l0_cfg.weth_address, ref_weth);
-    token_probe_amounts.insert(Address::ZERO, ref_weth);
-
-    let mut quote_map: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
-    let mut disabled_edge_ids: BTreeSet<String> = BTreeSet::new();
-    let mut attempted_edge_ids: HashSet<String> = HashSet::with_capacity(non_standby_count);
-    let mut hops_executed = 0usize;
-
-    for _hop in 0..effective_max_hops {
-        let round_edges: Vec<(&mev_contracts::StaticEdgeRecord, U256)> = topo
-            .edges
-            .iter()
-            .filter(|rec| !rec.is_standby && !attempted_edge_ids.contains(&rec.edge_id))
-            .filter_map(|rec| {
-                token_probe_amounts
-                    .get(&rec.token_in)
-                    .copied()
-                    .filter(|amt| !amt.is_zero())
-                    .map(|amt| (rec, amt))
-            })
-            .collect();
-
-        if round_edges.is_empty() {
-            break;
-        }
-        hops_executed += 1;
-
-        let mut next_frontier_amounts: HashMap<Address, U256> = HashMap::new();
-        for (rec, amount_in_raw) in round_edges {
-            attempted_edge_ids.insert(rec.edge_id.clone());
-            let req = EdgeProbeRequest {
-                edge_id: rec.edge_id.clone(),
-                instance_key: rec.instance_key.clone(),
-                pool_address: rec.pool_address,
-                token_in: rec.token_in,
-                token_out: rec.token_out,
-                amount_in_raw,
-                block_number,
-                block_hash,
-            };
-            match quoter.probe_edge(&req, clock) {
-                Ok(res) => match admit_l0_edge_probe_result(&res) {
-                    L0QuoteAdmission::Admitted(entry) => {
-                        let out_amt = entry.amount_out_raw;
-                        quote_map.insert(req.edge_id.clone(), entry);
-                        if req.token_out != l0_cfg.weth_address && req.token_out != Address::ZERO {
-                            next_frontier_amounts
-                                .entry(req.token_out)
-                                .and_modify(|existing| {
-                                    if out_amt > *existing {
-                                        *existing = out_amt;
-                                    }
-                                })
-                                .or_insert(out_amt);
-                        }
-                    }
-                    L0QuoteAdmission::DisabledForRun | L0QuoteAdmission::Rejected => {
-                        disabled_edge_ids.insert(req.edge_id.clone());
-                    }
-                },
-                Err(err) => {
-                    if is_fatal_cold_start_infra_error(&err) {
-                        return Err(format!(
-                            "fatal cold-start L0 pricing infra error at block {} ({:#x}) edge {}: {err}",
-                            block_number, block_hash, req.edge_id
-                        ));
-                    }
-                    disabled_edge_ids.insert(req.edge_id.clone());
-                }
-            }
-        }
-
-        for (tok, out_amt) in next_frontier_amounts {
-            token_probe_amounts
-                .entry(tok)
-                .and_modify(|existing| {
-                    if out_amt > *existing {
-                        *existing = out_amt;
-                    }
-                })
-                .or_insert(out_amt);
-        }
-    }
-
-    if quote_map.is_empty() {
-        return Err(format!(
-            "cold-start multi-hop L0 pricing yielded 0 admitted quotes across {non_standby_count} non-standby edges at block {block_number} ({block_hash:#x})"
-        ));
-    }
-
-    // Compute exact reverse WETH marks AFTER all forward-propagation rounds finish!
-    let pre_snap = Arc::new(BlockSnapshot {
+    let seed_snap = Arc::new(BlockSnapshot {
         execution_epoch: 0,
-        graph_generation: 1,
-        block_number,
-        block_hash,
+        graph_generation: 0,
+        block_number: block_number.saturating_sub(1),
+        block_hash: B256::ZERO,
         parent_hash: B256::ZERO,
         timestamp_sec: clock.now_unix_ms() / 1_000,
         base_fee_per_gas_wei: 10_000_000_000,
@@ -3421,31 +3097,33 @@ pub fn run_cold_start_forward_propagation_pricing<Q: L0EdgeQuoter + ?Sized>(
         gas_limit: 36_000_000,
         gas_used: 18_000_000,
         static_topology: Arc::clone(topo),
-        quote_overlay: Arc::new(QuoteOverlay {
-            block_number,
-            block_hash,
-            quotes: ShardedQuoteMap::from_btree_map(&quote_map),
-            changed_edge_ids: quote_map.keys().cloned().collect(),
-            removed_edge_ids: BTreeSet::new(),
-            disabled_edge_ids: disabled_edge_ids.clone(),
-            token_to_weth_ratios: BTreeMap::new(),
-            force_refresh_edge_ids: BTreeSet::new(),
-        }),
+        quote_overlay: Arc::new(QuoteOverlay::default()),
     });
-    let token_to_weth_ratios = build_overlay_ratios_from_engine(
-        l0_cfg,
-        continuation_identity,
+    let mut engine = L0PricingEngine::new(
+        l0_cfg.clone(),
+        continuation_identity.to_string(),
         persisted_fp,
-        pre_snap,
+        seed_snap,
         pricing_state_keys.clone(),
     );
-
+    let header = BlockHeaderSummary {
+        number: block_number,
+        hash: block_hash,
+        parent_hash: B256::ZERO,
+        timestamp_sec: clock.now_unix_ms() / 1_000,
+        base_fee_per_gas_wei: 10_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let (outcome, next_snap) =
+        engine.run_cold_start_multi_hop_pricing(&header, 10_000_000_000, quoter, clock, max_hops)?;
     Ok(ColdStartForwardPricingResult {
-        quote_map,
-        disabled_edge_ids,
-        token_to_weth_ratios,
-        hops_executed,
-        propagated_token_count: token_probe_amounts.len(),
+        quote_map: next_snap.quote_overlay.quotes.to_btree_map(),
+        disabled_edge_ids: next_snap.quote_overlay.disabled_edge_ids.clone(),
+        token_to_weth_ratios: next_snap.quote_overlay.token_to_weth_ratios.clone(),
+        hops_executed: outcome.rounds_executed,
+        propagated_token_count: outcome.token_to_weth_ratio_count,
     })
 }
 
@@ -3809,9 +3487,6 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     entry_mode: EntryMode,
     inner: L0EngineBlockPricer<Q>,
     l0_config: L0PricingConfig,
-    continuation_identity: String,
-    persisted_touched_fingerprint: B256,
-    pricing_state_key_by_edge_id: BTreeMap<String, String>,
     ready_runtime: Option<Arc<LoadedReadyRuntime>>,
     live_loopback_rpc: Option<GzipJsonRpcClient>,
     replay_logs_by_block: BTreeMap<u64, Vec<RawEthLog>>,
@@ -3985,8 +3660,9 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         Ok(None)
     }
 
-    /// Executes a TRUE full fresh cold-start L0 rebuild at `req.header` when parent continuity
-    /// cannot be restored or gap exceeds `MAX_L0_CATCHUP_BLOCKS` (`P0-03`, `P0-01`).
+    /// Executes a TRUE full fresh cold-start L0 rebuild at `req.header` directly via
+    /// [`L0PricingEngine::run_cold_start_multi_hop_pricing`] when parent continuity cannot be
+    /// restored or gap exceeds `MAX_L0_CATCHUP_BLOCKS` (`P0-03`, `P0-01`).
     ///
     /// NEVER copies stale quotes/disabled/marks from an older block hash onto `req.header`!
     fn execute_full_cold_start_rebaseline(
@@ -3996,74 +3672,50 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         rebaseline_reason: &str,
     ) -> Result<HeadPricingResult, String> {
         self.inner.quoter.set_active_header(req.header);
-        let current = self.inner.engine.current_snapshot();
-        let topo = Arc::clone(&current.static_topology);
-
-        let cold = run_cold_start_forward_propagation_pricing(
-            &topo,
-            req.header.number,
-            req.header.hash,
-            &self.l0_config,
-            &self.continuation_identity,
-            self.persisted_touched_fingerprint,
-            &self.pricing_state_key_by_edge_id,
+        let next_base_fee_wei = compute_next_base_fee_from_header(req.header);
+        let (cold, rebuilt_snap) = self.inner.engine.run_cold_start_multi_hop_pricing(
+            req.header,
+            next_base_fee_wei,
             &self.inner.quoter,
             clock,
             COLD_START_FORWARD_MAX_HOPS,
         )?;
-
-        let repriced_edge_count = cold.quote_map.len();
-        let next_gen = req.prev_snapshot.graph_generation.saturating_add(1);
-        let next_base_fee_wei = compute_next_base_fee_from_header(req.header);
-        let rebuilt_overlay = Arc::new(QuoteOverlay {
-            block_number: req.header.number,
-            block_hash: req.header.hash,
-            quotes: ShardedQuoteMap::from_btree_map(&cold.quote_map),
-            changed_edge_ids: cold.quote_map.keys().cloned().collect(),
-            removed_edge_ids: BTreeSet::new(),
-            disabled_edge_ids: cold.disabled_edge_ids,
-            token_to_weth_ratios: cold.token_to_weth_ratios,
-            force_refresh_edge_ids: BTreeSet::new(),
-        });
-        let rebuilt_snap = Arc::new(BlockSnapshot {
-            execution_epoch: req.execution_epoch,
-            graph_generation: next_gen,
-            block_number: req.header.number,
-            block_hash: req.header.hash,
-            parent_hash: req.header.parent_hash,
-            timestamp_sec: req.header.timestamp_sec,
-            base_fee_per_gas_wei: req.header.base_fee_per_gas_wei,
-            next_base_fee_wei,
-            gas_limit: req.header.gas_limit,
-            gas_used: req.header.gas_used,
-            static_topology: topo,
-            quote_overlay: rebuilt_overlay,
-        });
-
-        self.inner.engine = L0PricingEngine::new(
-            self.l0_config.clone(),
-            self.continuation_identity.clone(),
-            self.persisted_touched_fingerprint,
-            Arc::clone(&rebuilt_snap),
-            self.pricing_state_key_by_edge_id.clone(),
-        );
+        let repriced_edge_count = cold.admitted_quote_count;
+        let aligned_snap = if rebuilt_snap.execution_epoch == req.execution_epoch {
+            rebuilt_snap
+        } else {
+            Arc::new(BlockSnapshot {
+                execution_epoch: req.execution_epoch,
+                graph_generation: rebuilt_snap.graph_generation,
+                block_number: rebuilt_snap.block_number,
+                block_hash: rebuilt_snap.block_hash,
+                parent_hash: rebuilt_snap.parent_hash,
+                timestamp_sec: rebuilt_snap.timestamp_sec,
+                base_fee_per_gas_wei: rebuilt_snap.base_fee_per_gas_wei,
+                next_base_fee_wei: rebuilt_snap.next_base_fee_wei,
+                gas_limit: rebuilt_snap.gas_limit,
+                gas_used: rebuilt_snap.gas_used,
+                static_topology: Arc::clone(&rebuilt_snap.static_topology),
+                quote_overlay: Arc::clone(&rebuilt_snap.quote_overlay),
+            })
+        };
         self.inner.total_repriced_edges = self
             .inner
             .total_repriced_edges
             .saturating_add(repriced_edge_count);
 
-        let commit_meta = self.build_commit_meta_for_snapshot(rebuilt_snap.as_ref(), true);
+        let commit_meta = self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), true);
         let _ = self.telemetry.emit_live_log_line(&format!(
             "[searcher/l0-rebaseline] full cold-start rebuild block={} hash={:#x} quotedEdges={} hops={} reason={}",
             req.header.number,
             req.header.hash,
             repriced_edge_count,
-            cold.hops_executed,
+            cold.rounds_executed,
             rebaseline_reason
         ));
 
         Ok(HeadPricingResult {
-            next_snapshot: rebuilt_snap,
+            next_snapshot: aligned_snap,
             commit_meta,
             repriced_edge_count,
         })
@@ -4128,94 +3780,111 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
     ) -> Result<HeadPricingResult, String> {
         // P0-03: Check parent-hash continuity BEFORE mutating state.
         // If `NeedsFullRebaseline` (reorg or skipped height `H -> H+2`):
-        //   1. Attempt sequential catch-up (`<= MAX_L0_CATCHUP_BLOCKS`) fetching canonical
+        //   1. First attempt exact historical snapshot restore via
+        //      `L0PricingEngine::restore_snapshot_for_parent(req.header.parent_hash)` (zero stale copy);
+        //   2. Otherwise attempt sequential catch-up (`<= MAX_L0_CATCHUP_BLOCKS`) fetching canonical
         //      missing headers & blockHash-pinned logs from loopback Reth RPC;
-        //   2. If parent history cannot be restored or gap exceeds catch-up bound, perform a
-        //      TRUE full fresh cold-start rebuild at `req.header` (NEVER stamp a new block hash
-        //      onto stale old quotes!).
+        //   3. If parent history cannot be restored or gap exceeds catch-up bound, perform a
+        //      TRUE full fresh cold-start rebuild via `run_cold_start_multi_hop_pricing` at
+        //      `req.header` (NEVER stamp a new block hash onto stale old quotes!).
         if let Err(L0PricingApplyError::NeedsFullRebaseline(rebaseline_ctx)) =
             self.inner.engine.can_apply_incrementally(req.header)
         {
-            if let Some(catchup_headers) = self.resolve_contiguous_catchup_headers(req.header)? {
-                let total_blocks = catchup_headers.len();
-                let mut inputs = Vec::with_capacity(total_blocks);
-                for (idx, hdr) in catchup_headers.iter().enumerate() {
-                    let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(hdr)?;
-                    let force_refresh_keys = if idx + 1 == total_blocks {
-                        req.force_refresh_keys.edge_ids.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    inputs.push(BlockPricingInput {
-                        header: hdr.clone(),
-                        next_base_fee_wei: compute_next_base_fee_from_header(hdr),
-                        touch_set,
-                        force_refresh_keys,
-                        disabled_edge_ids: BTreeSet::new(),
-                        amount_in_overrides,
+            if self
+                .inner
+                .engine
+                .restore_snapshot_for_parent(req.header.parent_hash)
+            {
+                let _ = self.telemetry.emit_live_log_line(&format!(
+                    "[searcher/l0-reorg-restore] restored canonical parent={:#x} for block={} hash={:#x}",
+                    req.header.parent_hash, req.header.number, req.header.hash
+                ));
+            } else {
+                if let Some(catchup_headers) = self.resolve_contiguous_catchup_headers(req.header)? {
+                    let total_blocks = catchup_headers.len();
+                    let mut inputs = Vec::with_capacity(total_blocks);
+                    for (idx, hdr) in catchup_headers.iter().enumerate() {
+                        let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(hdr)?;
+                        let force_refresh_keys = if idx + 1 == total_blocks {
+                            req.force_refresh_keys.edge_ids.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        inputs.push(BlockPricingInput {
+                            header: hdr.clone(),
+                            next_base_fee_wei: compute_next_base_fee_from_header(hdr),
+                            touch_set,
+                            force_refresh_keys,
+                            disabled_edge_ids: BTreeSet::new(),
+                            amount_in_overrides,
+                        });
+                    }
+
+                    let quoter_ref = &self.inner.quoter;
+                    let outcomes = self
+                        .inner
+                        .engine
+                        .apply_catchup_blocks_with(
+                            &inputs,
+                            |inp| {
+                                quoter_ref.set_active_header(&inp.header);
+                                Ok(quoter_ref)
+                            },
+                            clock,
+                        )
+                        .map_err(|e| format!("sequential L0 catch-up failed: {e}"))?;
+
+                    let mut total_repriced = 0usize;
+                    for (o, _) in &outcomes {
+                        self.inner.last_continuation_identity_unchanged &=
+                            o.continuation_identity_unchanged;
+                        total_repriced = total_repriced.saturating_add(o.repriced_edge_count);
+                    }
+                    self.inner.total_repriced_edges = self
+                        .inner
+                        .total_repriced_edges
+                        .saturating_add(total_repriced);
+
+                    let (_, final_engine_snap) = outcomes
+                        .into_iter()
+                        .last()
+                        .ok_or_else(|| "catch-up produced no final snapshot".to_string())?;
+                    let aligned_snap = Arc::new(BlockSnapshot {
+                        execution_epoch: req.execution_epoch,
+                        graph_generation: final_engine_snap.graph_generation,
+                        block_number: final_engine_snap.block_number,
+                        block_hash: final_engine_snap.block_hash,
+                        parent_hash: final_engine_snap.parent_hash,
+                        timestamp_sec: final_engine_snap.timestamp_sec,
+                        base_fee_per_gas_wei: final_engine_snap.base_fee_per_gas_wei,
+                        next_base_fee_wei: final_engine_snap.next_base_fee_wei,
+                        gas_limit: final_engine_snap.gas_limit,
+                        gas_used: final_engine_snap.gas_used,
+                        static_topology: Arc::clone(&final_engine_snap.static_topology),
+                        quote_overlay: Arc::clone(&final_engine_snap.quote_overlay),
+                    });
+                    let commit_meta =
+                        self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), true);
+                    let _ = self.telemetry.emit_live_log_line(&format!(
+                        "[searcher/l0-catchup] restored {} block(s) through block={} hash={:#x} repricedEdges={}",
+                        total_blocks,
+                        aligned_snap.block_number,
+                        aligned_snap.block_hash,
+                        total_repriced
+                    ));
+                    return Ok(HeadPricingResult {
+                        next_snapshot: aligned_snap,
+                        commit_meta,
+                        repriced_edge_count: total_repriced,
                     });
                 }
 
-                let quoter_ref = &self.inner.quoter;
-                let outcomes = self
-                    .inner
-                    .engine
-                    .apply_catchup_blocks_with(
-                        &inputs,
-                        |inp| {
-                            quoter_ref.set_active_header(&inp.header);
-                            Ok(quoter_ref)
-                        },
-                        clock,
-                    )
-                    .map_err(|e| format!("sequential L0 catch-up failed: {e}"))?;
-
-                let mut total_repriced = 0usize;
-                for (o, _) in &outcomes {
-                    self.inner.last_continuation_identity_unchanged &=
-                        o.continuation_identity_unchanged;
-                    total_repriced = total_repriced.saturating_add(o.repriced_edge_count);
-                }
-                self.inner.total_repriced_edges = self
-                    .inner
-                    .total_repriced_edges
-                    .saturating_add(total_repriced);
-
-                let (_, final_engine_snap) = outcomes
-                    .into_iter()
-                    .last()
-                    .ok_or_else(|| "catch-up produced no final snapshot".to_string())?;
-                let aligned_snap = Arc::new(BlockSnapshot {
-                    execution_epoch: req.execution_epoch,
-                    graph_generation: final_engine_snap.graph_generation,
-                    block_number: final_engine_snap.block_number,
-                    block_hash: final_engine_snap.block_hash,
-                    parent_hash: final_engine_snap.parent_hash,
-                    timestamp_sec: final_engine_snap.timestamp_sec,
-                    base_fee_per_gas_wei: final_engine_snap.base_fee_per_gas_wei,
-                    next_base_fee_wei: final_engine_snap.next_base_fee_wei,
-                    gas_limit: final_engine_snap.gas_limit,
-                    gas_used: final_engine_snap.gas_used,
-                    static_topology: Arc::clone(&final_engine_snap.static_topology),
-                    quote_overlay: Arc::clone(&final_engine_snap.quote_overlay),
-                });
-                let commit_meta =
-                    self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), true);
-                let _ = self.telemetry.emit_live_log_line(&format!(
-                    "[searcher/l0-catchup] restored {} block(s) through block={} hash={:#x} repricedEdges={}",
-                    total_blocks,
-                    aligned_snap.block_number,
-                    aligned_snap.block_hash,
-                    total_repriced
-                ));
-                return Ok(HeadPricingResult {
-                    next_snapshot: aligned_snap,
-                    commit_meta,
-                    repriced_edge_count: total_repriced,
-                });
+                return self.execute_full_cold_start_rebaseline(
+                    req,
+                    clock,
+                    &rebaseline_ctx.reason,
+                );
             }
-
-            return self.execute_full_cold_start_rebaseline(req, clock, &rebaseline_ctx.reason);
         }
 
         // Direct child (or in-history shallow reorg): fetch blockHash-pinned logs (fail-closed!)
@@ -4633,9 +4302,6 @@ fn build_production_block_pricer(
         entry_mode: cfg.entry_mode,
         inner,
         l0_config: l0_cfg,
-        continuation_identity: cont_identity,
-        persisted_touched_fingerprint: persisted_fp,
-        pricing_state_key_by_edge_id: pricing_state_keys,
         ready_runtime: boot.ready_report.loaded_runtime.clone(),
         live_loopback_rpc,
         replay_logs_by_block,
@@ -6571,9 +6237,6 @@ mod tests {
             entry_mode: EntryMode::Live,
             inner: L0EngineBlockPricer::new(engine, quoter),
             l0_config: l0_cfg,
-            continuation_identity: "p0-03-cont".to_string(),
-            persisted_touched_fingerprint: B256::repeat_byte(0x22),
-            pricing_state_key_by_edge_id: BTreeMap::new(),
             ready_runtime: Some(ready_rt),
             live_loopback_rpc: Some(
                 GzipJsonRpcClient::new(mock_rpc.url.clone(), GzipRpcConfig::default(), None)

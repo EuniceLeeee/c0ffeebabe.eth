@@ -1966,6 +1966,106 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         self.sqlite.insert_event(row)
     }
 
+    fn record_orderflow_payload_provenance_event(
+        &self,
+        head_block: u64,
+        event: &mev_contracts::OrderflowEvent,
+    ) -> Result<(), String> {
+        match &event.payload {
+            mev_contracts::OrderflowPayload::PublicMempool {
+                tx_hash, raw_tx, ..
+            } if !raw_tx.is_empty() => self.record_orderflow_payload_provenance_raw(
+                OrderflowTxSource::PublicMempool,
+                head_block,
+                event.target_block,
+                tx_hash.0,
+                Some(raw_tx.as_ref()),
+                None,
+                None,
+                None,
+            ),
+            mev_contracts::OrderflowPayload::SimulatedCall(call) => {
+                let call_input_json = serde_json::json!({
+                    "from": format!("{:#x}", call.from),
+                    "to": call.to.map(|a| format!("{a:#x}")),
+                    "data": format!("0x{}", hex::encode(&call.data)),
+                    "value": call.value.to_string(),
+                    "gasLimit": call.gas_limit,
+                    "maxFeePerGasWei": call.max_fee_per_gas_wei.to_string(),
+                    "nonce": call.nonce,
+                });
+                self.record_orderflow_payload_provenance_raw(
+                    OrderflowTxSource::PublicMempool,
+                    head_block,
+                    call.target_block.or(event.target_block),
+                    call.tx_hash.0,
+                    None,
+                    Some(call_input_json),
+                    None,
+                    None,
+                )
+            }
+            mev_contracts::OrderflowPayload::MevBlocker { tx_hash, hint_json }
+                if !hint_json.trim().is_empty() && hint_json.trim() != "{}" =>
+            {
+                self.record_orderflow_payload_provenance_raw(
+                    OrderflowTxSource::MevBlocker,
+                    head_block,
+                    event.target_block,
+                    tx_hash.0,
+                    None,
+                    None,
+                    None,
+                    Some(hint_json.as_str()),
+                )
+            }
+            mev_contracts::OrderflowPayload::Servo {
+                order_id,
+                target_block,
+                raw_payload,
+            } if !raw_payload.trim().is_empty() && raw_payload.trim() != "{}" => {
+                let tx_hash_bytes = serde_json::from_str::<serde_json::Value>(raw_payload)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("txHash")
+                            .or_else(|| v.get("hash"))
+                            .and_then(|s| s.as_str())
+                            .and_then(|s| s.trim().parse::<alloy_primitives::B256>().ok())
+                    })
+                    .unwrap_or_else(|| alloy_primitives::keccak256(order_id.as_bytes()))
+                    .0;
+                self.record_orderflow_payload_provenance_raw(
+                    OrderflowTxSource::Servo,
+                    head_block,
+                    Some(*target_block),
+                    tx_hash_bytes,
+                    None,
+                    None,
+                    None,
+                    Some(raw_payload.as_str()),
+                )
+            }
+            mev_contracts::OrderflowPayload::MevShare {
+                hint_hash,
+                logs_json,
+            } if !logs_json.trim().is_empty() => {
+                let hint_val = serde_json::from_str::<serde_json::Value>(logs_json)
+                    .unwrap_or_else(|_| serde_json::Value::String(logs_json.clone()));
+                self.record_orderflow_payload_provenance_raw(
+                    OrderflowTxSource::MevShare,
+                    head_block,
+                    event.target_block,
+                    hint_hash.0,
+                    None,
+                    None,
+                    Some(hint_val),
+                    None,
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn execute_ordered_shutdown(&self, had_gap: bool) -> Result<Vec<ShutdownPhase>, String> {
         let report = self.execute_ordered_shutdown_with_hooks(had_gap, || {}, |_| Ok(()))?;
         Ok(report.phases)

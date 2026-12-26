@@ -1207,14 +1207,14 @@ impl SizingEngine {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        // INTEGRATION HOOK (`a2-mdbx-r1` P1-01): switch directly to
-        // `self.revm_core.run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))`
-        // once `wt/a2-mdbx-r1` merges into the integration branch.
+        // P1-01: Pass cooperative `cancel_flag` directly into in-process REVM R3a sizing so
+        // mid-batch preemption aborts inside the REVM loop instead of waiting for the full batch!
         let resp = self
             .revm_core
-            .run_r3a_sizing_inproc(wire_req)
+            .run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))
             .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
-        if cancel_flag.load(Ordering::Acquire)
+        if resp.cancelled
+            || cancel_flag.load(Ordering::Acquire)
             || resp
                 .fallback_reason
                 .as_deref()
@@ -2354,6 +2354,7 @@ mod tests {
         let thread_policy_resp = WireMdbxR3aResp {
             ok: false,
             stale_tip: false,
+            cancelled: false,
             state_masking_active: false,
             fallback_reason: Some("MdbxThreadPolicy::StrictPoolOnly violation".to_string()),
             missing_code_bundle_ids: Vec::new(),
@@ -2370,6 +2371,7 @@ mod tests {
         let stale_resp = WireMdbxR3aResp {
             ok: false,
             stale_tip: true,
+            cancelled: false,
             state_masking_active: false,
             fallback_reason: Some("stale_tip:parent_mismatch".to_string()),
             missing_code_bundle_ids: Vec::new(),
@@ -2384,6 +2386,7 @@ mod tests {
         let trial_mdbx_resp = WireMdbxR3aResp {
             ok: true,
             stale_tip: false,
+            cancelled: false,
             state_masking_active: false,
             fallback_reason: None,
             missing_code_bundle_ids: Vec::new(),
@@ -2410,6 +2413,7 @@ mod tests {
         let normal_revert_resp = WireMdbxR3aResp {
             ok: true,
             stale_tip: false,
+            cancelled: false,
             state_masking_active: false,
             fallback_reason: None,
             missing_code_bundle_ids: Vec::new(),

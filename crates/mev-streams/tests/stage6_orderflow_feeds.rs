@@ -866,6 +866,10 @@ async fn fact_gate_2_all_six_live_orderflow_feeds_mock_servers_and_stop_ingress(
                 assert_eq!(raw_tx.as_ref(), &[0x02, 0xf8, 0x01]);
                 assert_eq!(ev.tier, HotPoolTier::BestEffortMempool);
             }
+            OrderflowPayload::SimulatedCall(call) => {
+                assert_eq!(ev.tier, HotPoolTier::BestEffortMempool);
+                assert!(!call.data.is_empty());
+            }
             OrderflowPayload::MevBlocker { tx_hash, hint_json } => {
                 assert_eq!(*tx_hash, B256::repeat_byte(0x22));
                 assert!(hint_json.contains("0x186a0"));
@@ -1535,6 +1539,23 @@ async fn astra_p0_07_public_mempool_strict_raw_tx_vs_simulated_call_discriminati
     let _ = mp_tx.send(rpc_only);
     let _ = mp_tx.send(signed_tx_json);
 
+    // First emitted event MUST be typed `OrderflowPayload::SimulatedCall` (NEVER `PublicMempool { raw_tx }`)!
+    let ev_sim = tokio::time::timeout(Duration::from_secs(3), feed.next_event(clock.as_ref()))
+        .await
+        .expect("simulated call timeout")
+        .expect("simulated call emitted");
+    match ev_sim.payload {
+        OrderflowPayload::SimulatedCall(call) => {
+            assert_eq!(call.tx_hash, rpc_call_hash);
+            assert_eq!(
+                call.data.as_ref(),
+                &[0x38, 0xed, 0x17, 0x39, 0xde, 0xad, 0xbe, 0xef]
+            );
+        }
+        other => panic!("expected OrderflowPayload::SimulatedCall, got {other:?}"),
+    }
+
+    // Second emitted event MUST be real signed `OrderflowPayload::PublicMempool { raw_tx }`!
     let ev = tokio::time::timeout(Duration::from_secs(3), feed.next_event(clock.as_ref()))
         .await
         .expect("signed raw tx timeout")

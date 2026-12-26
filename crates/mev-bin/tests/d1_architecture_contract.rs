@@ -398,8 +398,16 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "bootstrap.rs must construct real UnifiedOpportunityEvaluator"
     );
     assert!(
-        boot_joined.contains("LiveMultiChannelWaveSink::new("),
-        "bootstrap.rs must construct real LiveMultiChannelWaveSink for Stage-6.5-gated broadcast"
+        boot_joined.contains("LiveMultiChannelWaveSink::new_multi_channel("),
+        "bootstrap.rs must construct unified multi-channel LiveMultiChannelWaveSink for Stage-6.5-gated broadcast"
+    );
+    assert!(
+        boot_joined.contains("LiveSafetyRuntimeState::for_live_broadcast("),
+        "P0-12 lock-out: bootstrap.rs must construct verified safety state via LiveSafetyRuntimeState::for_live_broadcast"
+    );
+    assert!(
+        boot_joined.contains("GuardedOverlayQuoteVersionSyncSink::new("),
+        "P0-09 lock-out: bootstrap.rs must wire GuardedOverlayQuoteVersionSyncSink directly onto StateStreamFeedConfig"
     );
     assert!(
         boot_joined.contains("ReplayOrderflowFeed::from_options("),
@@ -427,8 +435,17 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "P0-14 lock-out: enabled_channels.first() truncation MUST NOT exist in bootstrap.rs"
     );
     assert!(
-        boot_joined.contains("run_cold_start_forward_propagation_pricing"),
-        "P0-01 lock-out: bootstrap.rs must use multi-hop forward-propagation cold-start pricing"
+        !boot_joined.contains("struct MultiChannelWaveSinkRouter"),
+        "P0-14 lock-out: duplicate MultiChannelWaveSinkRouter must remain deleted in favor of LiveMultiChannelWaveSink::new_multi_channel"
+    );
+    assert!(
+        !boot_joined.contains("fn admit_l0_edge_probe_result"),
+        "P0-01 lock-out: duplicate admit_l0_edge_probe_result must remain deleted in favor of mev_core::pricing::admit_l0_probe_outcome"
+    );
+    assert!(
+        boot_joined.contains("run_cold_start_multi_hop_pricing(")
+            && boot_joined.contains("restore_snapshot_for_parent("),
+        "P0-01/P0-03 lock-out: bootstrap.rs must delegate directly to L0PricingEngine canonical multi-hop cold-start and parent snapshot restore"
     );
     assert!(
         boot_joined.contains("ProbeCommitPolicy::ReplaceAll"),
@@ -437,10 +454,6 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
     assert!(
         boot_joined.contains("sync_onchain_nonce("),
         "P0-13 lock-out: bootstrap.rs must sync on-chain pending nonce into live WaveSink"
-    );
-    assert!(
-        boot_joined.contains("MultiChannelWaveSinkRouter"),
-        "P0-14 lock-out: bootstrap.rs must wire ALL enabled channels via MultiChannelWaveSinkRouter"
     );
 
     // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.

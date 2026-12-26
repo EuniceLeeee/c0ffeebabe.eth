@@ -30,12 +30,12 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{address, hex, Address, B256, U256};
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode,
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, BoxFuture, EntryMode,
     FrameEdgeOwnership, HotInternalAccountOverrideWire, JournalRunIdentity, LiveSafetyConfig,
-    OpportunitySource, OpportunityTask, OrderflowEvent, OrderflowPayload, OrderflowStreamKind,
-    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay, RebasedWall1xClock,
-    ReplayTimingMode, RunDirContract, RuntimeClock, ShardedQuoteMap, StreamFrameSnapshot,
-    StreamVenueSnapshot, SystemClock, TelemetryAndJournal, TokenMarkRate,
+    OpportunitySource, OpportunityTask, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    OrderflowStreamKind, QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay,
+    RebasedWall1xClock, ReplayTimingMode, RunDirContract, RuntimeClock, ShardedQuoteMap,
+    StreamFrameSnapshot, StreamVenueSnapshot, SystemClock, TelemetryAndJournal, TokenMarkRate,
 };
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, FrameR2QuoteBundle, FrameR2QuoteProvider,
@@ -1587,14 +1587,14 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
         scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
         max_seats: DEFAULT_UNIFIED_MAX_SEATS,
         enum_threads: 4,
-        enum_budget_ms: if cfg!(debug_assertions) { 250 } else { 150 },
+        enum_budget_ms: if cfg!(debug_assertions) { 250 } else { 42 },
         eval_budget_ms: 15_000,
         bribe_bps: 9_900,
         min_net_profit_wei: U256::from(1_000_000_000_000u64),
         require_trusted_metadata_for_wave: false,
         enable_whale_extrapolation: true,
         multi_cycle_packing_enabled: true,
-        verify_final_sweep_on_revm: false,
+        verify_final_sweep_on_revm: true,
         base_r2_overrides: split_ov.base_r2_overrides,
         base_r3a_overrides: split_ov.base_r3a_overrides,
         forbidden_r2_harness_addresses: vec![RECORDER_HARNESS],
@@ -1736,12 +1736,70 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
 
         for wf in frames {
             total_enum_checked += 1;
-            let now_ms = clock.now_unix_ms();
+
+            // Decompose `wf.ts_edge_ids` strictly into its EXACT constituent elementary cycles
+            // using StaticTopology `(token_in, token_out)` (zero loose subset matching!):
+            // - Single WETH cycle (192/215): exact full sequence `[e0..ek]`
+            // - Non-WETH cycle + appended `profit_token -> WETH` tail (13/215): exact closed cycle
+            // - `0x16` packed multi-cycle wave (10/215): ALL exact closed elementary cycles
+            //   partitioning `ts_edge_ids` (allowing a 1-edge `profit_token -> WETH` tail
+            //   immediately following a non-WETH constituent cycle)
+            let mut required_cycle_keys: Vec<(usize, String)> = Vec::new();
+            {
+                let mut start = 0usize;
+                let n = wf.ts_edge_ids.len();
+                let edge_tokens = |eid: &str| -> Option<(Address, Address)> {
+                    let &idx = ready_rt
+                        .topology
+                        .static_topology
+                        .edge_index_by_id
+                        .get(eid)?;
+                    let rec = ready_rt.topology.static_topology.edges.get(idx)?;
+                    Some((rec.token_in, rec.token_out))
+                };
+                while start < n {
+                    let Some((start_in, _)) = edge_tokens(&wf.ts_edge_ids[start]) else {
+                        break;
+                    };
+                    let mut closed_end: Option<usize> = None;
+                    for end in (start + 2)..=n {
+                        if let Some((_, end_out)) = edge_tokens(&wf.ts_edge_ids[end - 1]) {
+                            if end_out == start_in {
+                                closed_end = Some(end);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(end) = closed_end {
+                        let slice = &wf.ts_edge_ids[start..end];
+                        required_cycle_keys
+                            .push((slice.len(), canonical_cycle_route_key(slice)));
+                        start = end;
+                        // Consume an immediately following single `profit_token -> WETH` tail
+                        // edge attached to this non-WETH elementary cycle (standalone or inside
+                        // a `0x16` packed multi-cycle wave).
+                        if start < n
+                            && start_in != WETH_ADDRESS
+                            && edge_tokens(&wf.ts_edge_ids[start])
+                                .is_some_and(|(ti, to)| ti == start_in && to == WETH_ADDRESS)
+                        {
+                            start += 1;
+                        }
+                    } else {
+                        required_cycle_keys.clear();
+                        break;
+                    }
+                }
+                if required_cycle_keys.is_empty() && !wf.ts_edge_ids.is_empty() {
+                    required_cycle_keys.push((wf.ts_edge_ids.len(), wf.ts_canonical_route_key.clone()));
+                }
+            }
 
             let check_exact_target_enum = || -> Result<bool, String> {
-                if wf.ts_edge_ids.is_empty() {
+                if required_cycle_keys.is_empty() {
                     return Ok(false);
                 }
+                let enum_now_ms = clock.now_unix_ms();
                 let ov = table.build_frame_overlay(&mev_graph_enum::FrameOverlayInput {
                     active_quotes: wf.r2_positive_quotes.clone(),
                     passive_quotes: Vec::new(),
@@ -1773,16 +1831,19 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
                         max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP),
                         threads: 4,
                         memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                        deadline_at_ms: (now_ms + enum_budget_ms) as f64,
+                        deadline_at_ms: (enum_now_ms + enum_budget_ms) as f64,
                         cancel_flag: None,
                         clock: Some(clock.as_ref()),
                     },
                 )?;
-                // G-04: Require EXACT directed cycle edge sequence match (same length & exact
-                // canonical cyclic rotation — ZERO loose subset match or "any cycle" fallback!).
-                Ok(enum_res.cycles.iter().any(|c| {
-                    c.edge_ids.len() == wf.ts_edge_ids.len()
-                        && canonical_cycle_route_key(&c.edge_ids) == wf.ts_canonical_route_key
+                // G-04: Require EXACT directed cycle sequence match for EVERY constituent elementary
+                // cycle of `wf.ts_edge_ids` (same length & exact canonical cyclic rotation — ZERO
+                // loose subset match or "any cycle" fallback!).
+                Ok(required_cycle_keys.iter().all(|(req_len, req_key)| {
+                    enum_res.cycles.iter().any(|c| {
+                        c.edge_ids.len() == *req_len
+                            && canonical_cycle_route_key(&c.edge_ids) == *req_key
+                    })
                 }))
             };
 
@@ -1793,6 +1854,21 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
                 }
                 continue;
             }
+
+            // P0-09: Synchronize this State-Stream frame into the single authoritative
+            // `r2_overlay.overlay_store()` quote-version tracker before evaluation!
+            let needs_connect = !matches!(
+                r2_overlay.overlay_store().with_tracker(&wf.stream_name, |t| {
+                    (t.is_connected(), t.connection_epoch())
+                }),
+                Some((true, epoch)) if epoch == wf.connection_epoch
+            );
+            if needs_connect {
+                r2_overlay
+                    .overlay_store()
+                    .on_stream_connect(&wf.stream_name, wf.connection_epoch);
+            }
+            let _ = r2_overlay.overlay_store().apply_snapshot(&wf.frame_snapshot);
 
             // Full E2E through REAL `UnifiedOpportunityEvaluator`:
             // table -> seeds -> closure -> selector -> BackrunRouteCompiler -> REVM SizingEngine ->
@@ -1942,7 +2018,10 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
     println!("  total_bid_wei_rust               = {sum_rust_bid}");
     println!("  total_bid_wei_ts_7cv5            = {sum_ts_bid}");
     println!("  divergence_count                 = {}", divergences.len());
-    for d in divergences.iter().take(30) {
+    for d in divergences.iter().filter(|d| d.contains(" MISS ")) {
+        println!("    MISS_FRAME: {d}");
+    }
+    for d in divergences.iter().filter(|d| !d.contains(" MISS ")).take(20) {
         println!("    DIVERGE: {d}");
     }
     println!("==================================================================");
@@ -2129,12 +2208,12 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         .iter()
         .filter(|f| selected_blocks.contains(&f.parent_block))
         .collect();
-    // Pick exact 4 real recorded winning frames spanning BOTH bombora (26708697, 2 frames)
-    // and titan-eu (26708720, 2 frames) and require ALL 4/4 profitable with strict net dominance!
+    // Pick exact 4 real recorded winning frames spanning BOTH bombora (26708697: 1 frame)
+    // and titan-eu/bombora (26708720: 3 frames) and require ALL 4/4 profitable with strict net dominance!
     selected_frames.sort_by_key(|f| (f.parent_block, f.received_at_ms, f.seq));
     let mut chosen: Vec<&Stage0WinningFrame> = Vec::new();
     for blk in [26_708_697u64, 26_708_720u64] {
-        for f in selected_frames.iter().filter(|f| f.parent_block == blk).take(2) {
+        for f in selected_frames.iter().filter(|f| f.parent_block == blk).take(3) {
             chosen.push(*f);
         }
     }
@@ -2285,7 +2364,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
         max_seats: DEFAULT_UNIFIED_MAX_SEATS,
         enum_threads: hot_pool_threads().max(4) as u32,
-        enum_budget_ms: if cfg!(debug_assertions) { 250 } else { 42 },
+        enum_budget_ms: if cfg!(debug_assertions) { 250 } else { 35 },
         block_scan_enum_budget_ms: Some(1),
         run_block_scan_sizing: false,
         eval_budget_ms: 15_000,
@@ -2294,7 +2373,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         require_trusted_metadata_for_wave: false,
         enable_whale_extrapolation: true,
         multi_cycle_packing_enabled: true,
-        verify_final_sweep_on_revm: false,
+        verify_final_sweep_on_revm: true,
         base_r2_overrides: split_ov.base_r2_overrides,
         base_r3a_overrides: split_ov.base_r3a_overrides,
         forbidden_r2_harness_addresses: vec![RECORDER_HARNESS],
@@ -2346,7 +2425,10 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         precomputed_tables.insert(blk, tbl);
     }
 
-    for hdr in &headers {
+    for (hdr_idx, hdr) in headers.iter().enumerate() {
+        let warm_epoch = warmup_r2_overlay
+            .on_new_head(hdr, wall_clock.as_ref())
+            .execution_epoch;
         let next_bf = revm_core
             .read_head_next_base_fee_inproc(
                 hdr.base_fee_per_gas_wei,
@@ -2357,8 +2439,8 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             .unwrap_or(hdr.base_fee_per_gas_wei);
         let st = block_states.get(&hdr.number);
         let warm_snap = Arc::new(BlockSnapshot {
-            execution_epoch: 1,
-            graph_generation: 1,
+            execution_epoch: warm_epoch,
+            graph_generation: (hdr_idx as u64) + 1,
             block_number: hdr.number,
             block_hash: hdr.hash,
             parent_hash: hdr.parent_hash,
@@ -2379,8 +2461,9 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
                 force_refresh_edge_ids: BTreeSet::new(),
             }),
         });
-        let _ = warmup_r2_overlay
-            .commit_block_snapshot(Arc::clone(&warm_snap), CommitSnapshotMeta::default());
+        warmup_r2_overlay
+            .commit_block_snapshot(Arc::clone(&warm_snap), CommitSnapshotMeta::default())
+            .map_err(|e| format!("warmup commit_block_snapshot block {} failed: {e}", hdr.number))?;
         let wctx = OpportunityEvalContext {
             entry_mode: EntryMode::Replay,
             clock: wall_clock.as_ref(),
@@ -2389,6 +2472,20 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             telemetry: warmup_telemetry.as_ref(),
         };
         for (idx, wf) in chosen.iter().enumerate().filter(|(_, f)| f.parent_block == hdr.number) {
+            let needs_connect = !matches!(
+                warmup_r2_overlay.overlay_store().with_tracker(&wf.stream_name, |t| {
+                    (t.is_connected(), t.connection_epoch())
+                }),
+                Some((true, epoch)) if epoch == wf.connection_epoch
+            );
+            if needs_connect {
+                warmup_r2_overlay
+                    .overlay_store()
+                    .on_stream_connect(&wf.stream_name, wf.connection_epoch);
+            }
+            let _ = warmup_r2_overlay
+                .overlay_store()
+                .apply_snapshot(&wf.frame_snapshot);
             let warm_t = OpportunityTask {
                 task_id: 90_000 + idx as u64,
                 source: OpportunitySource::StateStream,
@@ -2533,7 +2630,50 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             ..ReplayOrderflowOptions::default()
         },
     );
-    let orderflow_feed = UnifiedOrderflowFeed::from_feeds(vec![Box::new(replay_of)]);
+    struct GateBR2SyncedOrderflowFeed {
+        inner: UnifiedOrderflowFeed,
+        r2_overlay: Arc<R2OverlayCoordinator>,
+    }
+
+    impl OrderflowFeed for GateBR2SyncedOrderflowFeed {
+        fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+            self.inner.subscribed_streams()
+        }
+
+        fn next_event<'a>(
+            &'a mut self,
+            clock: &'a dyn RuntimeClock,
+        ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+            let r2 = Arc::clone(&self.r2_overlay);
+            Box::pin(async move {
+                let ev = self.inner.next_event(clock).await?;
+                if let OrderflowPayload::StateStream(ref frame) = ev.payload {
+                    let needs_connect = !matches!(
+                        r2.overlay_store()
+                            .with_tracker(&frame.stream_name, |t| {
+                                (t.is_connected(), t.connection_epoch())
+                            }),
+                        Some((true, epoch)) if epoch == frame.connection_epoch
+                    );
+                    if needs_connect {
+                        r2.overlay_store()
+                            .on_stream_connect(&frame.stream_name, frame.connection_epoch);
+                    }
+                    let _ = r2.overlay_store().apply_snapshot(frame);
+                }
+                Some(ev)
+            })
+        }
+
+        fn stop_ingress(&self) {
+            self.inner.stop_ingress();
+        }
+    }
+
+    let orderflow_feed = GateBR2SyncedOrderflowFeed {
+        inner: UnifiedOrderflowFeed::from_feeds(vec![Box::new(replay_of)]),
+        r2_overlay: Arc::clone(&r2_overlay),
+    };
 
     let mut core = SearcherCore {
         entry_mode: EntryMode::Replay,

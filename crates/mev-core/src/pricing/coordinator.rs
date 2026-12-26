@@ -286,13 +286,23 @@ fn is_fatal_l0_infra_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("mdbx")
         || lower.contains("thread_policy")
+        || lower.contains("thread policy")
         || lower.contains("mdbxthreadpolicy")
         || lower.contains("strictpoolonly")
         || lower.contains("infra_error")
         || lower.contains("infra error")
+        || lower.contains("infra")
         || lower.contains("state_db")
+        || lower.contains("statedb")
         || lower.contains("read_txn")
         || lower.contains("stale_tip")
+        || lower.contains("stale tip")
+        || lower.contains("concurrent_mutation")
+        || lower.contains("revm")
+        || lower.contains("sqlite")
+        || lower.contains("database")
+        || lower.contains("tip_status")
+        || lower.contains("fatal")
 }
 
 /// Summary returned by [`L0PricingEngine::run_cold_start_multi_hop_pricing`] (`P0-01`).
@@ -950,7 +960,7 @@ impl L0PricingEngine {
     ///   reverse WETH marks;
     /// - Fails closed with `Err(...)` if topology has non-standby edges and 0 quotes succeeded or
     ///   if a fatal REVM/MDBX infra error occurred (leaving prior engine state untouched on error).
-    pub fn run_cold_start_multi_hop_pricing<Q: L0EdgeQuoter>(
+    pub fn run_cold_start_multi_hop_pricing<Q: L0EdgeQuoter + ?Sized>(
         &mut self,
         header: &BlockHeaderSummary,
         next_base_fee_wei: u128,
@@ -1207,7 +1217,7 @@ impl L0PricingEngine {
                     Err(err_msg) => {
                         if is_fatal_l0_infra_error(&err_msg) {
                             return Err(format!(
-                                "cold_start_fatal_infra_error on {}: {err_msg}",
+                                "cold_start_fatal_infra_error (fatal cold-start) on {}: {err_msg}",
                                 req.edge_id
                             ));
                         }

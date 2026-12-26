@@ -80,6 +80,7 @@ impl std::error::Error for OrderflowTargetBindingError {}
 pub fn extract_payload_target_block(payload: &OrderflowPayload) -> Option<u64> {
     match payload {
         OrderflowPayload::StateStream(frame) => frame.target_block,
+        OrderflowPayload::SimulatedCall(call) => call.target_block,
         OrderflowPayload::Servo { target_block, .. } => Some(*target_block),
         OrderflowPayload::Claim { target_block, .. } => Some(*target_block),
         OrderflowPayload::PublicMempool { .. }
@@ -504,6 +505,12 @@ impl SearcherCore {
                                 .map_err(|e| e.to_string())?;
                             let snapshot = self.r2_overlay.current_snapshot();
                             let committed = self.r2_overlay.is_context_committed();
+                            // G-03: Persist lossless victim payload provenance (`orderflow-journal/payloads.jsonl`)
+                            // whenever non-StateStream victim orderflow is admitted in live or replay runs!
+                            let _ = self.telemetry.record_orderflow_payload_provenance_event(
+                                snapshot.block_number,
+                                &ev,
+                            );
                             if Self::is_orderflow_ready_for_snapshot(
                                 resolved_tb,
                                 snapshot.block_number,
@@ -754,6 +761,11 @@ impl SearcherCore {
                             .map_err(|e| e.to_string())?;
                         let snapshot = self.r2_overlay.current_snapshot();
                         let committed = self.r2_overlay.is_context_committed();
+                        // G-03: Persist lossless victim payload provenance (`orderflow-journal/payloads.jsonl`)
+                        // whenever non-StateStream victim orderflow is admitted in live or replay runs!
+                        let _ = self
+                            .telemetry
+                            .record_orderflow_payload_provenance_event(snapshot.block_number, &ev);
                         if Self::is_orderflow_ready_for_snapshot(
                             resolved_tb,
                             snapshot.block_number,
@@ -1162,6 +1174,13 @@ impl SearcherCore {
                 if let Some(target_addr) = to {
                     r2_targets_set.insert(format!("{target_addr:#x}"));
                     collect_topology_edges_for_pool(&snapshot, *target_addr, &mut seed_edges_set);
+                }
+                None
+            }
+            OrderflowPayload::SimulatedCall(call) => {
+                if let Some(target_addr) = call.to {
+                    r2_targets_set.insert(format!("{target_addr:#x}"));
+                    collect_topology_edges_for_pool(&snapshot, target_addr, &mut seed_edges_set);
                 }
                 None
             }
@@ -3068,5 +3087,164 @@ mod tests {
             ],
             "P0-15 Bug 2 VIOLATION: future event targeting 205 MUST NEVER bind to last snapshot 200!"
         );
+    }
+
+    #[tokio::test]
+    async fn g03_and_p0_07_searcher_core_persists_lossless_orderflow_payload_provenance_jsonl() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_g03_searcher_core_provenance_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir g03 temp dir");
+
+        let clock = Arc::new(VirtualClock::new(1_798_200_900_000));
+        let mut tcfg = crate::telemetry::UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Replay,
+            RunDirContract::from_run_dir(&dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "g03-provenance-test".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(
+            crate::telemetry::UnifiedTelemetrySink::open_with_config(tcfg)
+                .expect("open unified telemetry"),
+        );
+
+        let topo = StaticTopology::build(
+            1,
+            "g03-fp",
+            B256::repeat_byte(0x99),
+            vec![StaticEdgeRecord {
+                edge_id: "edge-pool-a".into(),
+                pool_address: POOL_A,
+                instance_key: format!("{POOL_A:#x}"),
+                token_in: WETH,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_A:#x}"),
+                conflict_resources: vec![format!("{POOL_A:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }],
+        );
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 0,
+            graph_generation: 0,
+            block_number: 299,
+            block_hash: B256::repeat_byte(0x01),
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_200_888,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(init_snap));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        let sim_hash = B256::repeat_byte(0x77);
+        let raw_hash = B256::repeat_byte(0x78);
+
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![
+                    BlockEvent::NewHead {
+                        header: mk_header(300, 0x30, 0x01),
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 1,
+                        received_at_ms: 1_798_200_900_000,
+                    },
+                    BlockEvent::EndOfStream {
+                        reason: "done".into(),
+                    },
+                ]),
+                yield_before_pop: false,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: HotPoolTier::BestEffortMempool,
+                        connection_epoch: 1,
+                        seq: 1,
+                        target_block: Some(301),
+                        received_at_ms: 1_798_200_900_010,
+                        payload: OrderflowPayload::SimulatedCall(
+                            mev_contracts::SimulatedCallPayload {
+                                tx_hash: sim_hash,
+                                from: Address::repeat_byte(0xaa),
+                                to: Some(POOL_A),
+                                data: alloy_primitives::Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                                value: U256::ZERO,
+                                gas_limit: 200_000,
+                                max_fee_per_gas_wei: 20_000_000_000,
+                                nonce: 3,
+                                target_block: Some(301),
+                            },
+                        ),
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: HotPoolTier::BestEffortMempool,
+                        connection_epoch: 1,
+                        seq: 2,
+                        target_block: Some(301),
+                        received_at_ms: 1_798_200_900_020,
+                        payload: OrderflowPayload::PublicMempool {
+                            tx_hash: raw_hash,
+                            from: Address::repeat_byte(0xbb),
+                            to: Some(POOL_A),
+                            raw_tx: alloy_primitives::Bytes::from_static(&[0x02, 0xf8, 0x01, 0x02]),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                ]),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
+        };
+
+        let summary = core
+            .run_until_complete_with_evaluator(&NoopOpportunityEvaluator)
+            .await
+            .expect("G-03 run must complete");
+        assert_eq!(summary.orderflow_events_processed, 2);
+        assert_eq!(
+            summary
+                .dispatched_by_source
+                .get(&OpportunitySource::PublicMempool)
+                .copied(),
+            Some(2)
+        );
+
+        let payloads_path = dir.join("orderflow-journal").join("payloads.jsonl");
+        let text = std::fs::read_to_string(&payloads_path)
+            .expect("G-03 payloads.jsonl must be written on non-StateStream victim admission");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 provenance lines: {text}");
+        assert!(lines[0].contains("callInputJson") && lines[0].contains("0xdeadbeef"));
+        assert!(lines[1].contains("rawTxHex") && lines[1].contains("0x02f80102"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

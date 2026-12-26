@@ -178,6 +178,17 @@ pub trait TelemetryAndJournal: Send + Sync {
     /// Persists a `trace_events` row into `flight-recorder/index.sqlite`.
     fn record_trace_event(&self, row: &SqlTraceEventRow) -> Result<(), String>;
 
+    /// Companion lossless provenance hook (`G-03`): records real victim `raw_tx`,
+    /// `SimulatedCall` input, `MevShare` hint, `MevBlocker` hint, or `Servo` raw payload into
+    /// `orderflow-journal/payloads.jsonl` whenever a non-StateStream victim event is admitted.
+    fn record_orderflow_payload_provenance_event(
+        &self,
+        _head_block: u64,
+        _event: &crate::feeds::OrderflowEvent,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Executes the exact 5-step Stage 6.5.4 ordered shutdown sequence and returns completed phases.
     fn execute_ordered_shutdown(&self, had_gap: bool) -> Result<Vec<ShutdownPhase>, String>;
 }

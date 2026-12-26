@@ -27,8 +27,10 @@ pub mod r3a;
 use alloy_primitives::U256;
 
 pub use claim::{
-    evaluate_claim_opportunity, ClaimExitCandidateEval, ClaimOpportunityInput,
-    ClaimProofVerificationInput, ClaimSizingOutcome,
+    evaluate_claim_opportunity, evaluate_claim_opportunity_verified,
+    extract_revm_actual_claimed_delta, verify_three_way_claim_conservation, ClaimExitCandidateEval,
+    ClaimOpportunityInput, ClaimProofVerificationInput, ClaimSizingOutcome,
+    VerifiedThreeWayClaimProof,
 };
 pub use r3a::{
     build_coarse_amounts_for_cycle, build_r3a_overrides_r12_clean,
