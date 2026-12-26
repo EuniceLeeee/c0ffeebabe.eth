@@ -19,10 +19,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use mev_contracts::{BlockHeaderSummary, RuntimeClock};
 use mev_revm::exec_facts::{DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP, ExecFact};
 use mev_revm::inproc_revm::InProcessRevmEngine;
@@ -35,14 +35,15 @@ use mev_revm::state_db::{
     L0Overlay, RethAccount, StateDbConfig, decode_compact_bytecode, encode_compact_bytecode,
 };
 use mev_revm::{
-    MdbxThreadPolicy, StateDb, StateDbError, assert_mdbx_ro_thread_allowed, is_hot_in_flight,
-    shared_bulk_pool, shared_hot_pool, yield_if_hot_in_flight,
+    MdbxThreadPolicy, OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture,
+    SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
+    assert_mdbx_ro_thread_allowed, is_hot_in_flight, shared_bulk_pool, shared_hot_pool,
+    yield_if_hot_in_flight,
 };
 use mev_selector_vm::declarative_execution::{fast_balance_of_calldata, hex_to_bytes_strict};
 use mev_selector_vm::runtime::{
     RevmBlockContext, SingleLegQuoteOutcome, quote_single_leg_botvm_revm,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 // ─── Unified Backend Error & State Provider Trait ──────────────────────────
 
@@ -80,6 +81,16 @@ impl From<StateDbError> for PricingStateError {
     }
 }
 
+impl From<SqliteFixtureError> for PricingStateError {
+    fn from(err: SqliteFixtureError) -> Self {
+        match err {
+            SqliteFixtureError::Sqlite(m) => Self::Sqlite(m),
+            SqliteFixtureError::MissingBlockHeader(n) => Self::MissingBlockHeader(n),
+            SqliteFixtureError::InvalidEncoding(m) => Self::InvalidEncoding(m),
+        }
+    }
+}
+
 /// Pure-Rust pinned account record (decoupled from direct `revm` crate types).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedAccountState {
@@ -87,6 +98,17 @@ pub struct PinnedAccountState {
     pub balance: U256,
     pub code_hash: B256,
     pub code: Option<Vec<u8>>,
+}
+
+impl From<SqliteFixtureAccount> for PinnedAccountState {
+    fn from(acct: SqliteFixtureAccount) -> Self {
+        Self {
+            nonce: acct.nonce,
+            balance: acct.balance,
+            code_hash: acct.code_hash,
+            code: acct.code,
+        }
+    }
 }
 
 /// Pure-Rust point-in-time Ethereum state reader at a pinned block height/hash.
@@ -140,111 +162,47 @@ impl<P: PinnedStateProvider + ?Sized> PinnedStateProvider for Arc<P> {
     }
 }
 
-// ─── Offline SQLite State Fixture Backend (0 Alchemy CU) ───────────────────
+// ─── Offline SQLite State Fixture Backend (0 Alchemy CU, D7 Canonical Delegation) ──
 
-/// Read-only handle to a rescued R0-A+ SQLite state fixture database.
+/// Read-only handle to a rescued R0-A+ SQLite state fixture database (`D7`), delegating all
+/// SQLite connections and queries directly to canonical `mev_revm::OfflineSqliteStateFixture`.
 /// Create per-block pinned views via [`OfflineSqliteStateFixture::pin_block`].
 pub struct OfflineSqliteStateFixture {
-    path: PathBuf,
-    base_block: u64,
-    conn: Mutex<Connection>,
+    inner: CanonicalOfflineSqliteStateFixture,
 }
 
 impl OfflineSqliteStateFixture {
     /// Opens a read-only SQLite state fixture (`state-snapshot-*.sqlite`).
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Arc<Self>, PricingStateError> {
-        let path_buf = path.as_ref().to_path_buf();
-        let conn = Connection::open_with_flags(
-            &path_buf,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| PricingStateError::Sqlite(format!("open {}: {e}", path_buf.display())))?;
-        let base_block_str: Option<String> = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'base_block'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("read base_block metadata: {e}")))?;
-        let base_block = match base_block_str {
-            Some(s) => s.parse::<u64>().map_err(|e| {
-                PricingStateError::InvalidEncoding(format!("invalid base_block `{s}`: {e}"))
-            })?,
-            None => conn
-                .query_row(
-                    "SELECT MIN(block_number) FROM block_storage_deltas",
-                    [],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .map_err(|e| PricingStateError::Sqlite(format!("infer base_block: {e}")))?
-                .map(|min_d| min_d.saturating_sub(1) as u64)
-                .unwrap_or(0),
-        };
-        Ok(Arc::new(Self {
-            path: path_buf,
-            base_block,
-            conn: Mutex::new(conn),
-        }))
+        let inner = CanonicalOfflineSqliteStateFixture::open_readonly(path)
+            .map_err(PricingStateError::from)?;
+        Ok(Arc::new(Self { inner }))
+    }
+
+    /// Wraps an already-opened canonical `mev_revm::OfflineSqliteStateFixture`.
+    pub fn from_inner(inner: CanonicalOfflineSqliteStateFixture) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+
+    /// Returns the underlying canonical `mev_revm::OfflineSqliteStateFixture`.
+    #[inline]
+    pub fn inner(&self) -> &CanonicalOfflineSqliteStateFixture {
+        &self.inner
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 
     pub fn base_block(&self) -> u64 {
-        self.base_block
+        self.inner.base_block()
     }
 
     /// Reads the canonical header summary for `block_number` from the SQLite `headers` table.
     pub fn block_header(&self, block_number: u64) -> Result<BlockHeaderSummary, PricingStateError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex poisoned: {e}")))?;
-        let row: Option<(String, String, i64, String, i64, String)> = conn
-            .query_row(
-                "SELECT block_hash, parent_hash, timestamp, COALESCE(base_fee_per_gas, '0x0'), \
-                 gas_limit, header_json FROM headers WHERE block_number = ?1",
-                [block_number as i64],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("headers query {block_number}: {e}")))?;
-        let Some((bh_s, ph_s, ts, bf_s, gas_limit, header_json)) = row else {
-            return Err(PricingStateError::MissingBlockHeader(block_number));
-        };
-        let block_hash: B256 = bh_s.parse().map_err(|e| {
-            PricingStateError::InvalidEncoding(format!("block_hash `{bh_s}`: {e}"))
-        })?;
-        let parent_hash: B256 = ph_s.parse().map_err(|e| {
-            PricingStateError::InvalidEncoding(format!("parent_hash `{ph_s}`: {e}"))
-        })?;
-        let base_fee = parse_hex_u128(&bf_s)?;
-        let gas_used = serde_json::from_str::<serde_json::Value>(&header_json)
-            .ok()
-            .and_then(|v| v.get("gasUsed").and_then(|x| x.as_str()).map(str::to_string))
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0);
-        Ok(BlockHeaderSummary {
-            number: block_number,
-            hash: block_hash,
-            parent_hash,
-            timestamp_sec: ts.max(0) as u64,
-            base_fee_per_gas_wei: base_fee,
-            gas_limit: gas_limit.max(0) as u64,
-            gas_used,
-            slot: None,
-        })
+        self.inner
+            .block_header(block_number)
+            .map_err(PricingStateError::from)
     }
 
     /// Reads the `RevmBlockContext` (including coinbase & prevrandao when present in `header_json`).
@@ -252,43 +210,18 @@ impl OfflineSqliteStateFixture {
         &self,
         block_number: u64,
     ) -> Result<RevmBlockContext, PricingStateError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex poisoned: {e}")))?;
-        let row: Option<(i64, String, i64, String)> = conn
-            .query_row(
-                "SELECT timestamp, COALESCE(base_fee_per_gas, '0x0'), gas_limit, header_json \
-                 FROM headers WHERE block_number = ?1",
-                [block_number as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("headers query {block_number}: {e}")))?;
-        let Some((ts, bf_s, gas_limit, header_json)) = row else {
-            return Err(PricingStateError::MissingBlockHeader(block_number));
-        };
-        let ts_u64 = ts.max(0) as u64;
-        let basefee = parse_hex_u128(&bf_s)? as u64;
-        let parsed = serde_json::from_str::<serde_json::Value>(&header_json).ok();
-        let coinbase = parsed
-            .as_ref()
-            .and_then(|v| v.get("miner").and_then(|x| x.as_str()))
-            .and_then(|s| s.parse::<Address>().ok())
-            .unwrap_or(Address::ZERO);
-        let prevrandao = parsed
-            .as_ref()
-            .and_then(|v| v.get("mixHash").and_then(|x| x.as_str()))
-            .and_then(|s| s.parse::<B256>().ok())
-            .unwrap_or(B256::ZERO);
+        let (header, coinbase, prevrandao) = self
+            .inner
+            .block_header_with_env(block_number)
+            .map_err(PricingStateError::from)?;
         Ok(RevmBlockContext {
-            number: block_number,
-            timestamp: ts_u64,
-            gas_limit: gas_limit.max(0) as u64,
-            basefee,
+            number: header.number,
+            timestamp: header.timestamp_sec,
+            gas_limit: header.gas_limit,
+            basefee: header.base_fee_per_gas_wei as u64,
             coinbase,
             prevrandao,
-            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(ts_u64),
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(header.timestamp_sec),
         })
     }
 
@@ -298,38 +231,9 @@ impl OfflineSqliteStateFixture {
         &self,
         block_number: u64,
     ) -> Result<Vec<(Address, B256, U256)>, PricingStateError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex poisoned: {e}")))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT address, slot, value FROM block_storage_deltas WHERE block_number = ?1",
-            )
-            .map_err(|e| PricingStateError::Sqlite(format!("prepare delta query: {e}")))?;
-        let rows = stmt
-            .query_map([block_number as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(|e| PricingStateError::Sqlite(format!("query deltas: {e}")))?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (addr_s, slot_s, val_bytes) =
-                item.map_err(|e| PricingStateError::Sqlite(format!("read delta row: {e}")))?;
-            if let (Ok(addr), Ok(slot)) = (addr_s.parse::<Address>(), slot_s.parse::<B256>()) {
-                let val = if val_bytes.is_empty() {
-                    U256::ZERO
-                } else {
-                    U256::from_be_slice(&val_bytes)
-                };
-                out.push((addr, slot, val));
-            }
-        }
-        Ok(out)
+        self.inner
+            .storage_deltas_at_block(block_number)
+            .map_err(PricingStateError::from)
     }
 
     /// Creates a point-in-time pinned state reader view at `block_number`.
@@ -345,81 +249,16 @@ impl OfflineSqliteStateFixture {
         address: Address,
         block_number: u64,
     ) -> Result<Option<PinnedAccountState>, PricingStateError> {
-        let addr_str = format!("{address:#x}");
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex: {e}")))?;
-        let delta_row: Option<(i64, i64, String, String)> = if block_number > self.base_block {
-            conn.query_row(
-                "SELECT exists_flag, nonce, balance_hex, code_hash FROM block_account_deltas \
-                 WHERE address = ?1 AND block_number <= ?2 ORDER BY block_number DESC LIMIT 1",
-                params![&addr_str, block_number as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("account delta query: {e}")))?
-        } else {
-            None
-        };
-        let row = match delta_row {
-            Some(r) => Some(r),
-            None => conn
-                .query_row(
-                    "SELECT exists_at_base, nonce, balance_hex, code_hash FROM accounts \
-                     WHERE address = ?1",
-                    [&addr_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(|e| PricingStateError::Sqlite(format!("accounts query: {e}")))?,
-        };
-        let Some((exists, nonce, balance_hex, code_hash_hex)) = row else {
-            return Ok(None);
-        };
-        if exists == 0 {
-            return Ok(None);
-        }
-        let balance = U256::from_str_radix(balance_hex.trim_start_matches("0x"), 16)
-            .map_err(|e| PricingStateError::InvalidEncoding(format!("balance {balance_hex}: {e}")))?;
-        let code_hash: B256 = code_hash_hex.parse().map_err(|e| {
-            PricingStateError::InvalidEncoding(format!("code_hash {code_hash_hex}: {e}"))
-        })?;
-        let code = if code_hash == KECCAK256_EMPTY || code_hash == B256::ZERO {
-            None
-        } else {
-            conn.query_row(
-                "SELECT bytecode FROM bytecodes WHERE code_hash = ?1",
-                [&code_hash_hex],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("bytecodes query: {e}")))?
-        };
-        Ok(Some(PinnedAccountState {
-            nonce: nonce.max(0) as u64,
-            balance,
-            code_hash,
-            code,
-        }))
+        self.inner
+            .read_account_at_block(address, block_number)
+            .map(|opt| opt.map(PinnedAccountState::from))
+            .map_err(PricingStateError::from)
     }
 
     fn read_code_by_hash(&self, code_hash: B256) -> Result<Option<Vec<u8>>, PricingStateError> {
-        if code_hash == KECCAK256_EMPTY || code_hash == B256::ZERO {
-            return Ok(Some(Vec::new()));
-        }
-        let hash_str = format!("{code_hash:#x}");
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex: {e}")))?;
-        conn.query_row(
-            "SELECT bytecode FROM bytecodes WHERE code_hash = ?1",
-            [&hash_str],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .map_err(|e| PricingStateError::Sqlite(format!("code_by_hash query: {e}")))
+        self.inner
+            .read_bytecode(code_hash)
+            .map_err(PricingStateError::from)
     }
 
     fn read_storage_at(
@@ -428,83 +267,15 @@ impl OfflineSqliteStateFixture {
         index: U256,
         block_number: u64,
     ) -> Result<U256, PricingStateError> {
-        let addr_hash = keccak256(address.as_slice());
-        let slot_be = index.to_be_bytes::<32>();
-        let slot_hash = keccak256(slot_be);
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex: {e}")))?;
-        if block_number > self.base_block {
-            let delta: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT value FROM block_storage_deltas \
-                     WHERE addr_hash = ?1 AND slot_hash = ?2 AND block_number <= ?3 \
-                     ORDER BY block_number DESC LIMIT 1",
-                    params![addr_hash.as_slice(), slot_hash.as_slice(), block_number as i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| PricingStateError::Sqlite(format!("storage delta query: {e}")))?;
-            if let Some(bytes) = delta {
-                return Ok(if bytes.is_empty() {
-                    U256::ZERO
-                } else {
-                    U256::from_be_slice(&bytes)
-                });
-            }
-        }
-        let base_hashed: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT value FROM storage_hashed WHERE addr_hash = ?1 AND slot_hash = ?2",
-                params![addr_hash.as_slice(), slot_hash.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("storage_hashed query: {e}")))?;
-        if let Some(bytes) = base_hashed {
-            return Ok(if bytes.is_empty() {
-                U256::ZERO
-            } else {
-                U256::from_be_slice(&bytes)
-            });
-        }
-        let addr_str = format!("{address:#x}");
-        let slot_str = format!("0x{}", hex::encode(slot_be));
-        let base_plain: Option<String> = conn
-            .query_row(
-                "SELECT value_hex FROM storage_plain WHERE address = ?1 AND slot = ?2",
-                params![&addr_str, &slot_str],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("storage_plain query: {e}")))?;
-        if let Some(vh) = base_plain {
-            return U256::from_str_radix(vh.trim_start_matches("0x"), 16)
-                .map_err(|e| PricingStateError::InvalidEncoding(format!("storage_plain {vh}: {e}")));
-        }
-        Ok(U256::ZERO)
+        self.inner
+            .read_storage_at_block(address, index, block_number)
+            .map_err(PricingStateError::from)
     }
 
     fn read_block_hash(&self, number: u64) -> Result<B256, PricingStateError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| PricingStateError::Sqlite(format!("sqlite mutex: {e}")))?;
-        let hash_hex: Option<String> = conn
-            .query_row(
-                "SELECT block_hash FROM headers WHERE block_number = ?1",
-                [number as i64],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| PricingStateError::Sqlite(format!("headers block_hash query: {e}")))?;
-        match hash_hex {
-            Some(h) => h
-                .parse()
-                .map_err(|e| PricingStateError::InvalidEncoding(format!("block_hash {h}: {e}"))),
-            None => Ok(B256::ZERO),
-        }
+        self.inner
+            .read_block_hash(number)
+            .map_err(PricingStateError::from)
     }
 }
 
@@ -1267,6 +1038,26 @@ impl PinnedRevmExecutor {
             _ => None,
         };
 
+        let exec_call_ok = envelope_out
+            .calls
+            .get(idx_exec)
+            .is_some_and(|c| c.status_ok);
+
+        // P1-01: NEVER silently replace failed ERC-20 `balanceOf` reads with `0` or prior balance.
+        // If execution succeeded, both pre- and post-execution balance reads must be valid.
+        if exec_call_ok {
+            if token_in != Address::ZERO && inproc_amount_spent.is_none() {
+                return Err(PricingStateError::RevmExecution(format!(
+                    "indeterminate quote: ERC-20 token_in ({token_in:#x}) balanceOf read failed"
+                )));
+            }
+            if token_out != Address::ZERO && inproc_amount_out.is_none() {
+                return Err(PricingStateError::RevmExecution(format!(
+                    "indeterminate quote: ERC-20 token_out ({token_out:#x}) balanceOf read failed"
+                )));
+            }
+        }
+
         // Run canonical `mev_selector_vm::runtime::quote_single_leg_botvm_revm` over a memory-only
         // `StateDb` seeded with the exact demand-fetched state subset (exact ExecFact + native ETH!).
         let seeded_db = collector.build_seeded_state_db(provider.block_number(), header.hash)?;
@@ -1287,10 +1078,13 @@ impl PinnedRevmExecutor {
         )
         .map_err(PricingStateError::RevmExecution)?;
 
-        let exec_call_ok = envelope_out
-            .calls
-            .get(idx_exec)
-            .is_some_and(|c| c.status_ok);
+        if matches!(svm_out.exec_fact, ExecFact::InfraError { .. }) {
+            return Err(PricingStateError::RevmExecution(format!(
+                "indeterminate quote infra error: {:?}",
+                svm_out.exec_fact
+            )));
+        }
+
         let amount_out = if svm_out.amount_out.is_some() {
             svm_out.amount_out
         } else if exec_call_ok {
@@ -1299,6 +1093,11 @@ impl PinnedRevmExecutor {
             None
         };
         let amount_spent = svm_out.amount_spent.or(inproc_amount_spent);
+        if exec_call_ok && amount_out.is_some() && amount_spent.is_none() {
+            return Err(PricingStateError::RevmExecution(
+                "indeterminate quote: missing amount_spent balance evidence".to_string(),
+            ));
+        }
 
         Ok(PinnedSingleLegQuote {
             amount_in: svm_out.amount_in,
@@ -1511,23 +1310,5 @@ impl PoolStateCache {
 
     pub fn pinned_block_hash(&self) -> B256 {
         self.pinned_hash.read().map(|g| *g).unwrap_or(B256::ZERO)
-    }
-}
-
-fn parse_hex_u128(s: &str) -> Result<u128, PricingStateError> {
-    let trimmed = s.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if hex.is_empty() {
-            return Ok(0);
-        }
-        u128::from_str_radix(hex, 16)
-            .map_err(|e| PricingStateError::InvalidEncoding(format!("hex u128 `{s}`: {e}")))
-    } else {
-        trimmed
-            .parse::<u128>()
-            .map_err(|e| PricingStateError::InvalidEncoding(format!("dec u128 `{s}`: {e}")))
     }
 }

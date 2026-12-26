@@ -230,6 +230,8 @@ pub struct SealedReadyPackage {
     pub claim_touch_bindings: Option<ClaimTouchBindingsTable>,
     pub program_bindings: BTreeMap<String, ProgramBindingEntry>,
     pub verified_release_file_count: usize,
+    /// Deterministic SHA-256 digest of the verified `selector-native/` directory matching `release.json` (`P0-15`).
+    pub selector_dir_sha256: String,
 }
 
 /// Options for loading a sealed Ready package.
@@ -1359,15 +1361,245 @@ pub fn load_program_bindings_dir(
     Ok(out)
 }
 
+fn extract_selector_native_rel_path(manifest_path: &str) -> Option<&str> {
+    if let Some(rest) = manifest_path.strip_prefix("selector-native/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    manifest_path
+        .split_once("/selector-native/")
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())
+}
+
+fn collect_relative_files_recursive(
+    root_canonical: &Path,
+    cur_dir: &Path,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur_dir)
+        .map_err(|e| format!("failed to read selector dir '{}': {e}", cur_dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("read_dir entry error: {e}"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat '{}': {e}", path.display()))?;
+        let real = fs::canonicalize(&path)
+            .map_err(|e| format!("canonicalize '{}': {e}", path.display()))?;
+        if !real.starts_with(root_canonical) {
+            return Err(format!(
+                "selector directory entry '{}' escapes selector root '{}'",
+                path.display(),
+                root_canonical.display()
+            ));
+        }
+        if meta.file_type().is_dir() || real.is_dir() {
+            collect_relative_files_recursive(root_canonical, &real, out)?;
+        } else if real.is_file() {
+            let rel = real
+                .strip_prefix(root_canonical)
+                .map_err(|e| format!("strip_prefix '{}': {e}", real.display()))?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(rel_str, real);
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `manifest.source_bundle_sha256` against the canonical `runtime/` entries in
+/// `manifest.files` (`P0-15`), rejecting malformed or tampered manifests fail-closed.
+fn verify_manifest_source_bundle_sha256(manifest: &ReleaseManifest) -> Result<(), String> {
+    if !is_hex_digest64(&manifest.source_bundle_sha256, true) {
+        return Err(format!(
+            "release.json has malformed sourceBundleSha256: '{}'",
+            manifest.source_bundle_sha256
+        ));
+    }
+    let mut runtime_files: Vec<(&str, &str)> = manifest
+        .files
+        .iter()
+        .filter(|(name, _)| name.starts_with("runtime/"))
+        .map(|(n, h)| (n.as_str(), h.as_str()))
+        .collect();
+    if runtime_files.is_empty() {
+        return Ok(());
+    }
+    runtime_files.sort_by(|a, b| a.0.cmp(b.0));
+    let json_arr = serde_json::Value::Array(
+        runtime_files
+            .into_iter()
+            .map(|(n, h)| {
+                serde_json::Value::Array(vec![
+                    serde_json::Value::String(n.to_string()),
+                    serde_json::Value::String(h.to_string()),
+                ])
+            })
+            .collect(),
+    );
+    let serialized = serde_json::to_string(&json_arr)
+        .map_err(|e| format!("failed to serialize release runtime files: {e}"))?;
+    let computed = sha256_hex(serialized.as_bytes());
+    if !computed.eq_ignore_ascii_case(&manifest.source_bundle_sha256) {
+        return Err(format!(
+            "release.json sourceBundleSha256 mismatch: manifest={} computed={computed}",
+            manifest.source_bundle_sha256
+        ));
+    }
+    Ok(())
+}
+
+/// Strict `P0-15` identity verifier binding the actual loaded selector directory (`venues_root`)
+/// against `manifest.files` SHA-256 digests without any silent fallback.
+///
+/// Accepts either `.../venues/selector-native` or its parent `.../venues` directory.
+/// Fails closed on:
+/// - missing selector directory or zero selector-native entries in `manifest.files`
+/// - malformed SHA-256 digest, path traversal, or duplicate selector file entries in `manifest.files`
+/// - tampered `manifest.source_bundle_sha256` when `runtime/` entries are present
+/// - any file listed in `manifest.files` under `selector-native/` missing from disk
+/// - any extra untracked file present on disk under `selector-native/` not listed in `manifest.files`
+/// - any symlink escaping `selector-native/` or SHA-256 mismatch on any file
+///
+/// Returns the deterministic 64-hex SHA-256 digest of the verified `(rel_path, sha256)` table.
+pub fn verify_selector_dir_matches_manifest(
+    venues_root: &Path,
+    manifest: &ReleaseManifest,
+) -> Result<String, String> {
+    verify_manifest_source_bundle_sha256(manifest)?;
+
+    let effective_root = if venues_root.join("selector-native").is_dir() {
+        venues_root.join("selector-native")
+    } else {
+        venues_root.to_path_buf()
+    };
+    if !effective_root.is_dir() {
+        return Err(format!(
+            "selector-native directory does not exist: {}",
+            effective_root.display()
+        ));
+    }
+    let canonical_root = fs::canonicalize(&effective_root).map_err(|e| {
+        format!(
+            "failed to canonicalize selector-native directory '{}': {e}",
+            effective_root.display()
+        )
+    })?;
+
+    let mut expected_by_rel: BTreeMap<String, String> = BTreeMap::new();
+    for (manifest_path, expected_sha) in &manifest.files {
+        let Some(rel) = extract_selector_native_rel_path(manifest_path) else {
+            continue;
+        };
+        if rel.starts_with('/') || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!(
+                "invalid selector-native relative path in release.json: '{manifest_path}'"
+            ));
+        }
+        if !is_hex_digest64(expected_sha, true) {
+            return Err(format!(
+                "malformed sha256 for selector file '{manifest_path}' in release.json"
+            ));
+        }
+        if expected_by_rel
+            .insert(rel.to_string(), expected_sha.to_ascii_lowercase())
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate selector-native file entry '{rel}' in release.json"
+            ));
+        }
+    }
+    if expected_by_rel.is_empty() {
+        return Err(
+            "release.json contains no selector-native file entries to verify selector directory identity"
+                .to_string(),
+        );
+    }
+
+    let mut disk_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    collect_relative_files_recursive(&canonical_root, &canonical_root, &mut disk_files)?;
+
+    // Reject missing manifest files and extra untracked disk files (exact 1:1 bijection).
+    for rel in expected_by_rel.keys() {
+        if !disk_files.contains_key(rel) {
+            return Err(format!(
+                "selector directory '{}' missing manifest file '{rel}'",
+                canonical_root.display()
+            ));
+        }
+    }
+    for rel in disk_files.keys() {
+        if !expected_by_rel.contains_key(rel) {
+            return Err(format!(
+                "selector directory '{}' contains untracked file '{rel}' absent from release.json",
+                canonical_root.display()
+            ));
+        }
+    }
+
+    let checks: Vec<(String, String, PathBuf)> = expected_by_rel
+        .into_iter()
+        .map(|(rel, exp_sha)| {
+            let path = disk_files
+                .remove(&rel)
+                .unwrap_or_else(|| canonical_root.join(&rel));
+            (rel, exp_sha, path)
+        })
+        .collect();
+
+    let verified_pairs: Result<Vec<(String, String)>, String> = checks
+        .into_par_iter()
+        .map(|(rel, exp_sha, full_path)| {
+            let bytes = fs::read(&full_path).map_err(|e| {
+                format!(
+                    "failed to read selector file '{}' ('{}'): {e}",
+                    rel,
+                    full_path.display()
+                )
+            })?;
+            let actual = sha256_hex(&bytes);
+            if actual != exp_sha {
+                return Err(format!(
+                    "selector file SHA-256 mismatch for '{rel}' under '{}': expected={exp_sha}, actual={actual}",
+                    canonical_root.display()
+                ));
+            }
+            Ok((rel, actual))
+        })
+        .collect();
+    let mut pairs = verified_pairs?;
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let json_arr = serde_json::Value::Array(
+        pairs
+            .into_iter()
+            .map(|(rel, sha)| {
+                serde_json::Value::Array(vec![
+                    serde_json::Value::String(rel),
+                    serde_json::Value::String(sha),
+                ])
+            })
+            .collect(),
+    );
+    let serialized = serde_json::to_string(&json_arr)
+        .map_err(|e| format!("failed to serialize verified selector digest table: {e}"))?;
+    Ok(sha256_hex(serialized.as_bytes()))
+}
+
 /// Loads and cryptographically verifies an entire sealed Ready package directory
 /// (e.g. `/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance/`).
 ///
 /// Enforces fail-closed SHA-256 verification on:
-/// 1. `release.json` against `expected_release_sha256` (R-01 lock)
+/// 1. `release.json` against `expected_release_sha256` (R-01 lock) and `sourceBundleSha256`
 /// 2. Every present file listed in `release.json`'s `files` array (especially `runtime-input/*` and `acceptance/*`)
-/// 3. `runtime-input/sql-live-input.json` against `release.ready24.inputSha256`
-/// 4. `fixed-edge-manifest.json`, `candidate-instances.ndjson.gz` (all 178k+ edges), `funding.json`, `claim-manifest.json`, `claim-instances.ndjson.gz`
-/// 5. `acceptance/activation.json`, `acceptance/protocol-acceptance-receipt.json`, `acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz`,
+/// 3. Actual loaded `selector_native_root` files against `release.json`'s `files` SHA-256 digests (`P0-15`)
+/// 4. `runtime-input/sql-live-input.json` against `release.ready24.inputSha256`
+/// 5. `fixed-edge-manifest.json`, `candidate-instances.ndjson.gz` (all 178k+ edges), `funding.json`, `claim-manifest.json`, `claim-instances.ndjson.gz`
+/// 6. `acceptance/activation.json`, `acceptance/protocol-acceptance-receipt.json`, `acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz`,
 ///    `acceptance/claim-bindings.json`, `acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz`, and `acceptance/program-bindings/**`!
 pub fn load_sealed_ready_package(
     release_dir: &Path,
@@ -1378,6 +1610,13 @@ pub fn load_sealed_ready_package(
         verify_sealed_release_sha256(release_dir, opts.expected_release_sha256.as_deref())?;
     let release: ReleaseManifest = serde_json::from_slice(&release_bytes)
         .map_err(|e| format!("invalid release.json JSON: {e}"))?;
+    if release.files.is_empty() {
+        return Err(format!(
+            "sealed release {} release.json has empty files manifest",
+            release_dir.display()
+        ));
+    }
+    verify_manifest_source_bundle_sha256(&release)?;
 
     // Verify SHA-256 of present files listed in `release.json`'s `files` manifest (fail-closed on any tamper).
     let canonical_release = fs::canonicalize(release_dir)
@@ -1422,6 +1661,10 @@ pub fn load_sealed_ready_package(
         })
         .collect();
     let verified_release_file_count: usize = file_checks?.into_iter().sum();
+
+    // P0-15: Verify actual loaded selector directory matches `release.json` manifest digests fail-closed!
+    let selector_dir_sha256 =
+        verify_selector_dir_matches_manifest(selector_native_root, &release)?;
 
     // Load activation.json and compile the 177-family catalog with activation.familyEnv.
     let acceptance_dir = release_dir.join("acceptance");
@@ -1513,6 +1756,7 @@ pub fn load_sealed_ready_package(
             claim_touch_bindings,
             program_bindings,
             verified_release_file_count,
+            selector_dir_sha256,
         },
         catalog,
     ))

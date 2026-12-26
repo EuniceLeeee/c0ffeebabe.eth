@@ -29,11 +29,11 @@ pub use sealed_package::{
     assert_ready_input_contained_in_root, load_activation_document, load_live_sql_tables,
     load_program_bindings_dir, load_sealed_ready_package, load_sql_claim_instances,
     load_sql_price_edges, validate_strict_ready_generation, verify_sealed_release_sha256,
-    AcceptanceReceiptSummary, ActivationDocument, ClaimInstanceRow, ClaimManifestDocument,
-    ContainedReadyPackagePaths, LoadedLiveSqlTables, ProgramBindingEntry, ReadyBlockAnchor,
-    ReadyFundingAsset, ReadySourceCoverage, ReleaseManifest, ReleaseReady24Info,
-    SealedPackageLoadOptions, SealedReadyPackage, SqlEdgeManifest, SqlPriceEdge,
-    StrictReadyGenerationMeta,
+    verify_selector_dir_matches_manifest, AcceptanceReceiptSummary, ActivationDocument,
+    ClaimInstanceRow, ClaimManifestDocument, ContainedReadyPackagePaths, LoadedLiveSqlTables,
+    ProgramBindingEntry, ReadyBlockAnchor, ReadyFundingAsset, ReadySourceCoverage,
+    ReleaseManifest, ReleaseReady24Info, SealedPackageLoadOptions, SealedReadyPackage,
+    SqlEdgeManifest, SqlPriceEdge, StrictReadyGenerationMeta,
 };
 pub use topology::{
     build_ready_topology_bundle, build_sql_runtime_refresh_bindings,

@@ -15,24 +15,37 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use alloy_primitives::{address, b256, Address, Bytes, B256};
-use mev_contracts::{BlockSnapshot, BlockSnapshotStore, QuoteOverlay, SystemClock};
+use alloy_primitives::{address, b256, Address, Bytes, B256, U256};
+use mev_contracts::{
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, QuoteOverlay, RuntimeClock,
+    ShardedQuoteMap, StaticTopology, SystemClock, VirtualClock,
+};
+use mev_core::pricing::{
+    BlockPricingInput, EdgeProbeRequest, EdgeProbeResult, L0EdgeQuoter, L0PricingConfig,
+    L0PricingEngine,
+};
 use mev_core::ready::canonical::{format_addr_lower, sha256_hex};
 use mev_core::ready::{
     assert_ready_input_contained_in_root, load_ready_runtime, load_sealed_ready_package,
-    validate_strict_ready_generation, verify_sealed_release_sha256, ReadyBlockAnchor,
-    ReadySourceCoverage, SealedPackageLoadOptions, SqlEdgePoolIndex, SqlPricePoolTouch,
-    StrictReadyGenerationMeta,
+    validate_strict_ready_generation, verify_sealed_release_sha256,
+    verify_selector_dir_matches_manifest, ReadyBlockAnchor, ReadySourceCoverage, ReleaseManifest,
+    SealedPackageLoadOptions, SqlEdgePoolIndex, SqlPricePoolTouch, StrictReadyGenerationMeta,
+    WETH_ADDRESS,
 };
 use mev_core::touch::{
-    observe_pool_leg_refresh, CompiledEventAbi, CompiledPoolLogScopes, LogView,
+    observe_pool_leg_refresh, BlockTouchSet, CompiledEventAbi, CompiledPoolLogScopes, LogView,
     PoolLegRefreshIndex, RawEthLog, TouchObservation,
+};
+use mev_graph_enum::closure::canonical_cycle_route_key;
+use mev_graph_enum::econ_rules::EdgeQuote;
+use mev_graph_enum::unified::{
+    FrameOverlayInput, UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable,
 };
 
 const SEALED_PKG_DIR: &str =
@@ -269,10 +282,14 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
     );
     assert_eq!(topo.activation.active_selectors.len(), 108);
 
-    // 100% exact set & content equality on ALL 178,061 edges
+    // 100% exact set & content equality on ALL 178,061 edges + P0-02 6-field taxonomy parity
     let mut edge_lines: Vec<String> = Vec::with_capacity(topo.edge_meta.len());
     let mut lp_refined = 0usize;
     let mut multi_res = 0usize;
+    let mut protocol_edges_count = 0usize;
+    let mut swap_edges_count = 0usize;
+    let mut found_susde_deposit = false;
+    let mut found_susde_redeem = false;
     for (idx, meta) in topo.edge_meta.iter().enumerate() {
         let static_rec = &topo.static_topology.edges[idx];
         assert_eq!(static_rec.edge_id, meta.edge_id);
@@ -283,6 +300,55 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
         assert_eq!(static_rec.state_resource_key, meta.state_resource_key);
         assert_eq!(static_rec.conflict_resources, meta.conflict_resources);
         assert_eq!(static_rec.is_standby, meta.is_standby);
+        // P0-02: all 6 taxonomy fields MUST match ReadyEdgeMeta 1:1 on StaticEdgeRecord!
+        assert_eq!(static_rec.is_protocol, meta.edge_kind == "protocol");
+        assert_eq!(static_rec.conversion, meta.conversion);
+        assert_eq!(
+            static_rec.leaves_standing_position,
+            meta.leaves_standing_position
+        );
+        assert_eq!(static_rec.slot_kind, meta.slot_kind);
+        assert_eq!(static_rec.protocol_action, meta.protocol_action);
+        assert_eq!(static_rec.edge_kind, meta.edge_kind);
+
+        if static_rec.is_protocol {
+            protocol_edges_count += 1;
+            assert_eq!(static_rec.slot_kind, "protocol");
+            assert_eq!(static_rec.edge_kind, "protocol");
+        } else if static_rec.slot_kind == "swap" {
+            swap_edges_count += 1;
+            assert_eq!(static_rec.edge_kind, "swap");
+            assert!(!static_rec.leaves_standing_position);
+            assert!(static_rec.conversion);
+        } else if static_rec.slot_kind == "lend" {
+            assert_eq!(static_rec.edge_kind, "credit");
+            assert!(static_rec.leaves_standing_position);
+            assert!(static_rec.conversion);
+        }
+
+        // Verify real ERC-4626 sUSDe deposit (0x6e553f65) & redeem (0xba087652) taxonomy fields!
+        if static_rec.edge_id
+            == "candidate-edge:v1:929d9e1aa375cd849bb8dd70f793011bd5e40ef4dd356333fe2bb740b7c8e74a"
+        {
+            found_susde_deposit = true;
+            assert!(static_rec.is_protocol);
+            assert!(static_rec.conversion);
+            assert!(!static_rec.leaves_standing_position);
+            assert_eq!(static_rec.slot_kind, "protocol");
+            assert_eq!(static_rec.protocol_action.as_deref(), Some("convert"));
+            assert_eq!(static_rec.edge_kind, "protocol");
+        }
+        if static_rec.edge_id
+            == "candidate-edge:v1:54d3cc7ed0a30391eee2c049543f48c3398f61645e445e3adcd06f3b6da867ec"
+        {
+            found_susde_redeem = true;
+            assert!(static_rec.is_protocol);
+            assert!(static_rec.conversion);
+            assert!(!static_rec.leaves_standing_position);
+            assert_eq!(static_rec.slot_kind, "protocol");
+            assert_eq!(static_rec.protocol_action.as_deref(), Some("redeem"));
+            assert_eq!(static_rec.edge_kind, "protocol");
+        }
 
         if meta.conflict_resources != meta.resources {
             lp_refined += 1;
@@ -306,6 +372,10 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
     }
     assert_eq!(lp_refined, 5_347, "LP-refined conflictResources edge count mismatch");
     assert_eq!(multi_res, 26_038, "multi-resource edge count mismatch");
+    assert!(protocol_edges_count > 0, "expected real protocol edges in StaticTopology");
+    assert!(swap_edges_count > 0, "expected real swap edges in StaticTopology");
+    assert!(found_susde_deposit, "missing real ERC-4626 sUSDe deposit edge");
+    assert!(found_susde_redeem, "missing real ERC-4626 sUSDe redeem edge");
 
     let actual_edges_digest = hash_sorted_lines(&edge_lines);
     assert_eq!(
@@ -489,6 +559,18 @@ fn stage1_4_100_block_touch_bindings_and_claim_touch_exact_parity() -> Result<()
             .collect();
         let pk: Vec<String> = matched.passive_state_keys.iter().cloned().collect();
         let cl: Vec<String> = matched.claim_touched.iter().cloned().collect();
+        // P0-09: verify separated passive_edge_ids vs true passive_state_resource_keys
+        assert_eq!(matched.passive_edge_ids, matched.passive_state_keys);
+        if !matched.passive_edge_ids.is_empty() {
+            assert!(!matched.passive_state_resource_keys.is_empty());
+            assert!(
+                matched
+                    .passive_state_resource_keys
+                    .iter()
+                    .all(|sk| !sk.starts_with("candidate-edge:")),
+                "passive_state_resource_keys must hold true StateResourceKeys, not EdgeIds"
+            );
+        }
 
         total_direct_pools += dp.len();
         total_direct_legs += dl.len();
@@ -759,6 +841,435 @@ fn stage1_4_synthetic_manager_fallback_ledger_canonical_invalidate_and_pool_inde
         pool_namespace: None,
     }]);
     assert!(!legs.is_empty());
+
+    Ok(())
+}
+
+/// P0-15: Strict verification binding actual loaded selector directory files against
+/// `release.json` `manifest.files` SHA-256 digests, rejecting tampered/missing/extra files and
+/// missing `release.json` without silent fallback.
+#[test]
+fn p0_15_verify_selector_dir_matches_manifest_and_fail_closed_tamper() -> Result<(), String> {
+    let pkg_dir = Path::new(SEALED_PKG_DIR);
+    let sel_root = selector_native_root();
+    let release_bytes = fs::read(pkg_dir.join("release.json"))
+        .map_err(|e| format!("read release.json: {e}"))?;
+    let manifest: ReleaseManifest = serde_json::from_slice(&release_bytes)
+        .map_err(|e| format!("parse release.json: {e}"))?;
+
+    // 1. Real Stage 0 release.json + real selector-native/ directory matches 890/890 files!
+    let digest_direct = verify_selector_dir_matches_manifest(&sel_root, &manifest)?;
+    assert_eq!(digest_direct.len(), 64);
+    let parent_venues = sel_root
+        .parent()
+        .ok_or_else(|| "selector_native_root missing parent".to_string())?;
+    let digest_via_parent = verify_selector_dir_matches_manifest(parent_venues, &manifest)?;
+    assert_eq!(digest_direct, digest_via_parent);
+
+    // 2. Synthetic isolated selector directory to test tamper, missing file, extra file, & sourceBundleSha256 mismatch
+    let tmp_root = std::env::temp_dir().join(format!(
+        "p0-15-selector-verify-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_root);
+    let fake_venues = tmp_root.join("venues").join("selector-native");
+    let fam_dir = fake_venues.join("selector-022c0d9f-family");
+    fs::create_dir_all(&fam_dir).map_err(|e| format!("mkdir fam_dir: {e}"))?;
+
+    let f1_bytes = b"{\"selector\":\"0x022c0d9f\",\"domain\":\"swap\"}";
+    let f2_bytes = b"{\"touched\":true}";
+    fs::write(fam_dir.join("selector-022c0d9f.json"), f1_bytes)
+        .map_err(|e| format!("write f1: {e}"))?;
+    fs::write(fam_dir.join("touched.json"), f2_bytes).map_err(|e| format!("write f2: {e}"))?;
+
+    let mut synth_files = vec![
+        (
+            "runtime/listener/src/searcher/venues/selector-native/selector-022c0d9f-family/selector-022c0d9f.json".to_string(),
+            sha256_hex(f1_bytes),
+        ),
+        (
+            "runtime/listener/src/searcher/venues/selector-native/selector-022c0d9f-family/touched.json".to_string(),
+            sha256_hex(f2_bytes),
+        ),
+    ];
+    synth_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let bundle_json = serde_json::to_string(
+        &synth_files
+            .iter()
+            .map(|(n, h)| serde_json::json!([n, h]))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|e| format!("serialize bundle json: {e}"))?;
+    let good_bundle_sha = sha256_hex(bundle_json.as_bytes());
+
+    let mut synth_manifest = manifest.clone();
+    synth_manifest.source_bundle_sha256 = good_bundle_sha.clone();
+    synth_manifest.files = synth_files;
+
+    // 2a. Exact match succeeds
+    let synth_digest = verify_selector_dir_matches_manifest(&fake_venues, &synth_manifest)?;
+    assert_eq!(synth_digest.len(), 64);
+
+    // 2b. Tampered 1 byte in selector JSON fails closed
+    fs::write(fam_dir.join("selector-022c0d9f.json"), b"{\"selector\":\"0x022c0d9f\",\"domain\":\"evil\"}")
+        .map_err(|e| format!("tamper f1: {e}"))?;
+    let tamper_err = verify_selector_dir_matches_manifest(&fake_venues, &synth_manifest)
+        .expect_err("1-byte selector tamper must fail closed");
+    assert!(tamper_err.contains("SHA-256 mismatch"), "{tamper_err}");
+    fs::write(fam_dir.join("selector-022c0d9f.json"), f1_bytes)
+        .map_err(|e| format!("restore f1: {e}"))?;
+
+    // 2c. Extra untracked file in selector dir fails closed
+    let extra_file = fam_dir.join("injected.json");
+    fs::write(&extra_file, b"{}").map_err(|e| format!("write extra: {e}"))?;
+    let extra_err = verify_selector_dir_matches_manifest(&fake_venues, &synth_manifest)
+        .expect_err("untracked selector file must fail closed");
+    assert!(extra_err.contains("untracked file"), "{extra_err}");
+    fs::remove_file(&extra_file).map_err(|e| format!("rm extra: {e}"))?;
+
+    // 2d. Missing listed file fails closed
+    fs::remove_file(fam_dir.join("touched.json")).map_err(|e| format!("rm touched: {e}"))?;
+    let missing_err = verify_selector_dir_matches_manifest(&fake_venues, &synth_manifest)
+        .expect_err("missing selector file must fail closed");
+    assert!(missing_err.contains("missing manifest file"), "{missing_err}");
+    fs::write(fam_dir.join("touched.json"), f2_bytes).map_err(|e| format!("restore f2: {e}"))?;
+
+    // 2e. Tampered manifest sourceBundleSha256 fails closed
+    let mut bad_bundle_manifest = synth_manifest.clone();
+    bad_bundle_manifest.source_bundle_sha256 = "00".repeat(32);
+    let bundle_err = verify_selector_dir_matches_manifest(&fake_venues, &bad_bundle_manifest)
+        .expect_err("tampered sourceBundleSha256 must fail closed");
+    assert!(bundle_err.contains("sourceBundleSha256 mismatch"), "{bundle_err}");
+
+    // 3. load_sealed_ready_package rejects wrong/mismatched venues_root (zero silent fallback!)
+    let wrong_venues_err = load_sealed_ready_package(
+        pkg_dir,
+        &fake_venues,
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+            ..Default::default()
+        },
+    )
+    .expect_err("mismatched venues_root must fail closed inside load_sealed_ready_package");
+    assert!(
+        wrong_venues_err.contains("missing manifest file")
+            || wrong_venues_err.contains("SHA-256 mismatch"),
+        "{wrong_venues_err}"
+    );
+
+    // 4. load_sealed_ready_package rejects directory missing release.json without fallback
+    let missing_rel_dir = tmp_root.join("no-release-json");
+    fs::create_dir_all(&missing_rel_dir).map_err(|e| format!("mkdir no-release: {e}"))?;
+    let no_rel_err = load_sealed_ready_package(
+        &missing_rel_dir,
+        &sel_root,
+        &SealedPackageLoadOptions::default(),
+    )
+    .expect_err("missing release.json must fail closed");
+    assert!(no_rel_err.contains("missing release.json"), "{no_rel_err}");
+
+    let _ = fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+/// E2E #2 (`P0-02`): Full production pipeline
+/// `Ready (load_ready_runtime) -> StaticTopology -> L0PricingEngine -> BlockSnapshot -> UnifiedEnumTable::from_block_snapshot()`
+/// proving real ERC-4626 4-hop (`WETH -> USDE -> sUSDE -> USDE -> WETH`) protocol-repeat recall
+/// across BOTH `BlockScan` AND `OverlayAnchored` modes with zero manual overrides of `is_protocol`.
+#[test]
+fn e2e_2_ready_static_topology_to_block_snapshot_erc4626_protocol_repeat() -> Result<(), String> {
+    let pkg_dir = Path::new(SEALED_PKG_DIR);
+    let sel_root = selector_native_root();
+    let runtime = load_ready_runtime(
+        pkg_dir,
+        &sel_root,
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+            ..Default::default()
+        },
+        &SystemClock,
+    )?;
+
+    // Extract 4 REAL Ready-projected StaticEdgeRecords from the 178k StaticTopology:
+    // e1: WETH  -> USDe  (UniV2 swap, pool 0xb752..., is_protocol=false)
+    // e2: USDe  -> sUSDe (DEX swap,   pool 0xd26f..., is_protocol=false)
+    // e3: sUSDe -> USDe  (ERC-4626 redeem 0xba087652, vault 0x9d39..., is_protocol=true!)
+    // e4: USDe  -> WETH  (swap,       pool 0x4531..., is_protocol=false)
+    let e1_id = "candidate-edge:v1:dab9efc7495c3e5896fcb875e08769fe33b62610c721680ba63f996d02eb1bc0";
+    let e2_id = "candidate-edge:v1:5651be53bb544a8d132c11f0a27a80956e95ff5c333b4bd61c7874b2f1e96213";
+    let e3_id = "candidate-edge:v1:54d3cc7ed0a30391eee2c049543f48c3398f61645e445e3adcd06f3b6da867ec";
+    let e4_id = "candidate-edge:v1:c1bd0f5c595a0bc85b1a53e97b548a64687a872388e5496a2695b39abfb41349";
+
+    let full_topo = &runtime.topology.static_topology;
+    let pick = |id: &str| -> Result<mev_contracts::StaticEdgeRecord, String> {
+        let &idx = full_topo
+            .edge_index_by_id
+            .get(id)
+            .ok_or_else(|| format!("missing expected Ready edge {id}"))?;
+        Ok(full_topo.edges[idx].clone())
+    };
+    let e1 = pick(e1_id)?;
+    let e2 = pick(e2_id)?;
+    let e3 = pick(e3_id)?;
+    let e4 = pick(e4_id)?;
+
+    let usde = address!("4c9edd5852cd905f086c759e8383e09bff1e68b3");
+    let susde = address!("9d39a5de30e57443bff2a8307a4256c8797a3497");
+    assert_eq!((e1.token_in, e1.token_out), (WETH_ADDRESS, usde));
+    assert_eq!((e2.token_in, e2.token_out), (usde, susde));
+    assert_eq!((e3.token_in, e3.token_out), (susde, usde));
+    assert_eq!((e4.token_in, e4.token_out), (usde, WETH_ADDRESS));
+
+    // Verify Ready preserved all 6 taxonomy fields WITHOUT manual patching!
+    assert!(!e1.is_protocol && e1.slot_kind == "swap" && e1.edge_kind == "swap");
+    assert!(!e2.is_protocol && e2.slot_kind == "swap" && e2.edge_kind == "swap");
+    assert!(
+        e3.is_protocol
+            && e3.conversion
+            && !e3.leaves_standing_position
+            && e3.slot_kind == "protocol"
+            && e3.protocol_action.as_deref() == Some("redeem")
+            && e3.edge_kind == "protocol",
+        "ERC-4626 redeem edge MUST carry protocol taxonomy from Ready: {e3:?}"
+    );
+    assert!(!e4.is_protocol && e4.slot_kind == "swap" && e4.edge_kind == "swap");
+
+    let sub_topo = StaticTopology::build(
+        1,
+        full_topo.l1_family_fingerprint.clone(),
+        full_topo.runtime_input_edge_sha256,
+        vec![e1.clone(), e2.clone(), e3.clone(), e4.clone()],
+    );
+
+    let h0 = BlockHeaderSummary {
+        number: 26_708_700,
+        hash: B256::repeat_byte(0x10),
+        parent_hash: B256::repeat_byte(0x0f),
+        timestamp_sec: 1_798_200_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let h1 = BlockHeaderSummary {
+        number: 26_708_701,
+        hash: B256::repeat_byte(0x11),
+        parent_hash: h0.hash,
+        timestamp_sec: 1_798_200_012,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let init_snap = Arc::new(BlockSnapshot {
+        execution_epoch: 1,
+        graph_generation: 1,
+        block_number: h0.number,
+        block_hash: h0.hash,
+        parent_hash: h0.parent_hash,
+        timestamp_sec: h0.timestamp_sec,
+        base_fee_per_gas_wei: h0.base_fee_per_gas_wei,
+        next_base_fee_wei: h0.base_fee_per_gas_wei,
+        gas_limit: h0.gas_limit,
+        gas_used: h0.gas_used,
+        static_topology: Arc::clone(&sub_topo),
+        quote_overlay: Arc::new(QuoteOverlay {
+            block_number: h0.number,
+            block_hash: h0.hash,
+            quotes: ShardedQuoteMap::new(),
+            ..QuoteOverlay::default()
+        }),
+    });
+
+    struct Profitable4HopQuoter {
+        e1_id: String,
+        e4_id: String,
+    }
+    impl L0EdgeQuoter for Profitable4HopQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            // Make outer WETH<->USDe legs slightly < 1.0 (0.99 each -> 2-hop WETH->USDe->WETH is -199 bps, unprofitable)
+            // and inner USDe->sUSDe->USDe legs 1.05 each -> 4-hop ERC-4626 cycle is 0.99*1.05*1.05*0.99 = 1.0805 (+805 bps)!
+            let num = if req.edge_id == self.e1_id || req.edge_id == self.e4_id {
+                99u64
+            } else {
+                105u64
+            };
+            let out = req.amount_in_raw * U256::from(num) / U256::from(100u64);
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        runtime.topology.continuation_identity.clone(),
+        B256::repeat_byte(0x42),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let mut touch = BlockTouchSet::default();
+    touch.direct_public_legs.insert(e1_id.to_string());
+    touch.direct_public_legs.insert(e2_id.to_string());
+    touch.direct_public_legs.insert(e3_id.to_string());
+    touch.direct_public_legs.insert(e4_id.to_string());
+    let clock = VirtualClock::new(1_798_200_012_000);
+    let (_out, snap1) = engine.apply_block_update(
+        &BlockPricingInput {
+            header: h1,
+            next_base_fee_wei: 1_000_000_000,
+            touch_set: touch,
+            force_refresh_keys: vec![],
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        },
+        &Profitable4HopQuoter {
+            e1_id: e1_id.to_string(),
+            e4_id: e4_id.to_string(),
+        },
+        &clock,
+    )?;
+    assert_eq!(snap1.quote_overlay.quotes.len(), 4);
+
+    let expected_key = canonical_cycle_route_key(&[
+        e1_id.to_string(),
+        e2_id.to_string(),
+        e3_id.to_string(),
+        e4_id.to_string(),
+    ]);
+
+    // Build UnifiedEnumTable directly from the official BlockSnapshot (allow_protocol_repeats = true)
+    let table_allow = UnifiedEnumTable::from_block_snapshot(&snap1, WETH_ADDRESS, true)?;
+    let weth_id = table_allow
+        .token_id(&WETH_ADDRESS)
+        .ok_or_else(|| "missing WETH token id".to_string())?;
+
+    // Mode 1: BlockScan MUST find the 4-hop ERC-4626 protocol-repeat cycle!
+    let bs_res = UnifiedEnumKernel::enumerate(
+        &table_allow,
+        UnifiedEnumQuery {
+            mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+            funding_tokens: &[weth_id],
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(64),
+            threads: 1,
+            memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+            deadline_at_ms: f64::INFINITY,
+            cancel_flag: None,
+            clock: None,
+        },
+    )?;
+    let bs_keys: HashSet<String> = bs_res
+        .cycles
+        .iter()
+        .map(|c| canonical_cycle_route_key(&c.edge_ids))
+        .collect();
+    assert!(
+        bs_keys.contains(&expected_key),
+        "E2E #2 BlockScan MUST recall 4-hop ERC-4626 protocol-repeat cycle via Ready->BlockSnapshot; got {:?}",
+        bs_res.cycles
+    );
+
+    // Mode 2: OverlayAnchored MUST ALSO find the 4-hop ERC-4626 protocol-repeat cycle!
+    let ov = table_allow.build_frame_overlay(&FrameOverlayInput {
+        active_quotes: vec![EdgeQuote::new(
+            e1_id,
+            U256::from(1_000_000_000_000_000u64),
+            U256::from(1_050_000_000_000_000u64),
+        )],
+        ..Default::default()
+    })?;
+    let ov_res = UnifiedEnumKernel::enumerate(
+        &table_allow,
+        UnifiedEnumQuery {
+            mode: UnifiedEnumMode::OverlayAnchored {
+                overlay: &ov,
+                require_overlay_edge: true,
+                required_role_mask: 1,
+            },
+            funding_tokens: &[weth_id],
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(64),
+            threads: 1,
+            memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+            deadline_at_ms: f64::INFINITY,
+            cancel_flag: None,
+            clock: None,
+        },
+    )?;
+    let ov_keys: HashSet<String> = ov_res
+        .cycles
+        .iter()
+        .map(|c| canonical_cycle_route_key(&c.edge_ids))
+        .collect();
+    assert!(
+        ov_keys.contains(&expected_key),
+        "E2E #2 OverlayAnchored MUST recall 4-hop ERC-4626 protocol-repeat cycle via Ready->BlockSnapshot; got {:?}",
+        ov_res.cycles
+    );
+
+    // Control check: with allow_protocol_repeats = false, repeated USDe MUST be rejected!
+    let table_deny = UnifiedEnumTable::from_block_snapshot(&snap1, WETH_ADDRESS, false)?;
+    let weth_id_deny = table_deny
+        .token_id(&WETH_ADDRESS)
+        .ok_or_else(|| "missing WETH token id".to_string())?;
+    let deny_res = UnifiedEnumKernel::enumerate(
+        &table_deny,
+        UnifiedEnumQuery {
+            mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+            funding_tokens: &[weth_id_deny],
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: false,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(64),
+            threads: 1,
+            memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+            deadline_at_ms: f64::INFINITY,
+            cancel_flag: None,
+            clock: None,
+        },
+    )?;
+    let deny_keys: HashSet<String> = deny_res
+        .cycles
+        .iter()
+        .map(|c| canonical_cycle_route_key(&c.edge_ids))
+        .collect();
+    assert!(
+        !deny_keys.contains(&expected_key) && deny_res.cycles.is_empty(),
+        "allow_protocol_repeats=false must reject repeated-USDe 4-hop cycle; got {:?}",
+        deny_res.cycles
+    );
 
     Ok(())
 }
