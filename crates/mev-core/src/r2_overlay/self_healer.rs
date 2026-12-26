@@ -559,6 +559,19 @@ pub struct ClosureBoundRefreshOutcome {
     pub refreshed: bool,
 }
 
+#[inline]
+fn is_revm_infra_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("mdbx")
+        || lower.contains("thread_policy")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("infra_error")
+        || lower.contains("state_db")
+        || lower.contains("read_txn")
+        || lower.contains("state unavailable")
+}
+
 /// Pure-Rust Stage 2B.4 detached single-leg self-heal coordinator wrapping [`SingleLegSelfHealer`].
 pub struct DetachedSelfHealCoordinator {
     healer: Arc<SingleLegSelfHealer>,
@@ -739,72 +752,111 @@ impl DetachedSelfHealCoordinator {
                 touched_accounts_aware: false,
             };
 
-            let resp = revm_core.run_single_leg_reprobe_bulk(&req)?;
-            if resp.ok {
-                for ((eid, reg), det) in to_probe.iter().zip(resp.results.iter()) {
-                    let wire = &det.wire;
-                    let outcome = if !wire.ok {
-                        SingleLegProbeOutcome::InconclusiveOrHealthy {
-                            reason: wire.error.clone().unwrap_or_else(|| "probe_not_ok".into()),
-                        }
-                    } else {
-                        match dispatch_probe_return(
-                            &reg.validated,
-                            wire.status_ok,
-                            wire.return_data.as_ref(),
-                            &[],
-                            wire.gas_used,
-                        ) {
-                            Ok(BatchProbeOutcome::Quoted {
-                                amount_in,
-                                amount_out,
-                                ..
-                            }) => match input.base_quotes.get(eid).copied() {
-                                Some((oi, oo)) => {
-                                    let dev = compute_quote_deviation_bps(
-                                        oi, oo, amount_in, amount_out,
-                                    );
-                                    if dev > drift_bps {
-                                        if U512::from(amount_out) * U512::from(oi)
-                                            < U512::from(oo) * U512::from(amount_in)
-                                        {
-                                            needs_closure_refresh = true;
-                                        }
-                                        SingleLegProbeOutcome::LiveDrifted {
-                                            amount_in,
-                                            amount_out,
-                                            deviation_bps: dev,
-                                        }
-                                    } else {
-                                        SingleLegProbeOutcome::InconclusiveOrHealthy {
-                                            reason: format!("live_matching:{dev}bps"),
-                                        }
+            // P0-02 / R-29: Execute detached self-heal MDBX/REVM calls strictly inside `BULK_POOL`
+            // (yielding while HOT_IN_FLIGHT > 0 per R-03) and NEVER silently swallow `ok = false`,
+            // `MdbxThreadPolicy`, `mdbx_read_txn_error`, or `infra_error` into an empty report!
+            let resp = shared_bulk_pool().install(|| {
+                for _ in 0..MAX_BULK_HOT_YIELD_SPINS {
+                    if !is_hot_in_flight() {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                revm_core.run_single_leg_reprobe_bulk(&req)
+            })
+            .map_err(|e| {
+                if e.contains("stale_tip") {
+                    format!("stale_tip:self_heal:{e}")
+                } else {
+                    format!("revm_infra_error:self_heal:{e}")
+                }
+            })?;
+
+            if resp.stale_tip {
+                let detail = resp
+                    .fallback_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("stale_tip");
+                return Err(format!("stale_tip:self_heal:{detail}"));
+            }
+            if !resp.ok {
+                let detail = resp
+                    .fallback_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("self_heal_reprobe_not_ok");
+                return Err(format!("revm_infra_error:self_heal:{detail}"));
+            }
+
+            for ((eid, reg), det) in to_probe.iter().zip(resp.results.iter()) {
+                let wire = &det.wire;
+                let outcome = if !wire.ok {
+                    let err_msg = wire
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "probe_not_ok".into());
+                    if is_revm_infra_reason(&err_msg) {
+                        return Err(format!("revm_infra_error:self_heal:{eid}:{err_msg}"));
+                    }
+                    SingleLegProbeOutcome::InconclusiveOrHealthy { reason: err_msg }
+                } else {
+                    match dispatch_probe_return(
+                        &reg.validated,
+                        wire.status_ok,
+                        wire.return_data.as_ref(),
+                        &[],
+                        wire.gas_used,
+                    ) {
+                        Ok(BatchProbeOutcome::Quoted {
+                            amount_in,
+                            amount_out,
+                            ..
+                        }) => match input.base_quotes.get(eid).copied() {
+                            Some((oi, oo)) => {
+                                let dev = compute_quote_deviation_bps(
+                                    oi, oo, amount_in, amount_out,
+                                );
+                                if dev > drift_bps {
+                                    if U512::from(amount_out) * U512::from(oi)
+                                        < U512::from(oo) * U512::from(amount_in)
+                                    {
+                                        needs_closure_refresh = true;
+                                    }
+                                    SingleLegProbeOutcome::LiveDrifted {
+                                        amount_in,
+                                        amount_out,
+                                        deviation_bps: dev,
+                                    }
+                                } else {
+                                    SingleLegProbeOutcome::InconclusiveOrHealthy {
+                                        reason: format!("live_matching:{dev}bps"),
                                     }
                                 }
-                                None => SingleLegProbeOutcome::LiveDrifted {
-                                    amount_in,
-                                    amount_out,
-                                    deviation_bps: u64::MAX,
-                                },
-                            },
-                            Ok(BatchProbeOutcome::InnerRevert {
-                                is_target_leg_revert: true,
-                                near_gas_cap: false,
-                                revert_data,
-                                ..
-                            }) => {
-                                needs_closure_refresh = true;
-                                SingleLegProbeOutcome::ConfirmedSelfRevert {
-                                    reason: summarize_revert_bytes(&revert_data),
-                                }
                             }
-                            _ => SingleLegProbeOutcome::InconclusiveOrHealthy {
-                                reason: "inconclusive_or_unattributed".into(),
+                            None => SingleLegProbeOutcome::LiveDrifted {
+                                amount_in,
+                                amount_out,
+                                deviation_bps: u64::MAX,
                             },
+                        },
+                        Ok(BatchProbeOutcome::InnerRevert {
+                            is_target_leg_revert: true,
+                            near_gas_cap: false,
+                            revert_data,
+                            ..
+                        }) => {
+                            needs_closure_refresh = true;
+                            SingleLegProbeOutcome::ConfirmedSelfRevert {
+                                reason: summarize_revert_bytes(&revert_data),
+                            }
                         }
-                    };
-                    self.healer.apply_probe_outcome(eid, sh_epoch, outcome);
-                }
+                        _ => SingleLegProbeOutcome::InconclusiveOrHealthy {
+                            reason: "inconclusive_or_unattributed".into(),
+                        },
+                    }
+                };
+                self.healer.apply_probe_outcome(eid, sh_epoch, outcome);
             }
         }
 
@@ -971,5 +1023,19 @@ fn summarize_revert_bytes(raw: &[u8]) -> String {
             )
         }
         None => "revert".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_02_self_healer_classifies_mdbx_and_infra_errors_strictly() {
+        assert!(is_revm_infra_reason("MdbxThreadPolicy::StrictPoolOnly"));
+        assert!(is_revm_infra_reason("mdbx_read_txn_error: failed"));
+        assert!(is_revm_infra_reason("infra_error: state_db unavailable"));
+        assert!(!is_revm_infra_reason("revert: insufficient liquidity"));
+        assert!(!is_revm_infra_reason("stale_tip: head moved"));
     }
 }

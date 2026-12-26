@@ -41,7 +41,8 @@ use mev_revm::exec_facts::{
     DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
 };
 use mev_revm::revm_core::{
-    dispatch_on_hot_pool, hot_pool_threads, DirtyEdgeDetailedOutcome, RevmCoreInner,
+    hot_pool_threads, shared_hot_pool, shared_hot_pool_dispatcher, DirtyEdgeDetailedOutcome,
+    RevmCoreInner,
 };
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeReq,
@@ -320,6 +321,18 @@ pub enum R2ProbeFailureClass {
 
 /// R-23 classifier: `stale_tip:` cut-over errors and cancelled/superseded contexts classify
 /// strictly as `Preempted` / `DeadlineOrAborted`, **NEVER** as `r2_infra_error`!
+#[inline]
+fn is_r2_fatal_infra_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("mdbx")
+        || lower.contains("thread_policy")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("infra_error")
+        || lower.contains("state_db")
+        || lower.contains("read_txn")
+}
+
 pub fn classify_r2_probe_error(
     msg: &str,
     context_current: bool,
@@ -330,6 +343,12 @@ pub fn classify_r2_probe_error(
             R2ProbeFailureClass::Preempted,
             "preempted",
             StallCode::DropR2Preempted,
+        )
+    } else if is_r2_fatal_infra_message(msg) {
+        (
+            R2ProbeFailureClass::InfraError,
+            "r2_infra_error",
+            StallCode::OtherRpcError,
         )
     } else if msg.contains("deadline") || msg.contains("timeout") || msg.contains("aborted") {
         (
@@ -1244,6 +1263,55 @@ impl R2ProbeExecutor {
         is_context_current: impl Fn() -> bool + Sync,
         clock: &dyn RuntimeClock,
     ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        self.execute_batch_on_hot_pool_with_tier(
+            req,
+            HotPoolTier::HighPriority,
+            overlay_store,
+            cancel_flag,
+            is_context_current,
+            clock,
+        )
+    }
+
+    /// Tier-aware R2 probe batch execution (`P1-02`, R-29): dispatches strictly onto
+    /// `shared_hot_pool_dispatcher().install(hot_pool_tier, ...)` so `BestEffortMempool` tasks
+    /// NEVER escalate to `HotPoolTier::HighPriority`!
+    pub fn execute_batch_on_hot_pool_with_tier(
+        &self,
+        req: &R2ProbeBatchRequest<'_>,
+        hot_pool_tier: HotPoolTier,
+        overlay_store: &NativePropAmmOverlayStore,
+        cancel_flag: &AtomicBool,
+        is_context_current: impl Fn() -> bool + Sync,
+        clock: &dyn RuntimeClock,
+    ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        self.execute_batch_on_hot_pool_with_tier_and_permit_held(
+            req,
+            hot_pool_tier,
+            false,
+            overlay_store,
+            cancel_flag,
+            is_context_current,
+            clock,
+        )
+    }
+
+    /// Tier-aware R2 probe batch execution with optional `permit_already_held` (`P1-02`):
+    /// when `permit_already_held == true` and `hot_pool_tier == HotPoolTier::BestEffortMempool`,
+    /// executes directly on `shared_hot_pool()` without bumping `HOT_IN_FLIGHT` and without
+    /// double-acquiring a second `BestEffortMempool` permit on 2-thread pools where
+    /// `best_effort_max_in_flight == 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_batch_on_hot_pool_with_tier_and_permit_held(
+        &self,
+        req: &R2ProbeBatchRequest<'_>,
+        hot_pool_tier: HotPoolTier,
+        permit_already_held: bool,
+        overlay_store: &NativePropAmmOverlayStore,
+        cancel_flag: &AtomicBool,
+        is_context_current: impl Fn() -> bool + Sync,
+        clock: &dyn RuntimeClock,
+    ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
         let stream_lower = normalize_key_lower(&req.snapshot.stream_name);
         let venue_digest_map: BTreeMap<String, B256> = req
             .snapshot
@@ -1412,30 +1480,55 @@ impl R2ProbeExecutor {
             };
 
             let revm = Arc::clone(&self.revm_core);
-            // R-29: Execute R2 dirty probes strictly on `HOT_POOL` (`HotPoolTier::HighPriority`).
-            let hot_res = dispatch_on_hot_pool(HotPoolTier::HighPriority, || {
-                let thread_name = std::thread::current()
-                    .name()
-                    .unwrap_or("unnamed")
-                    .to_string();
-                let resp = revm.run_dirty_edges_inproc(&wire_req, true);
-                (thread_name, resp)
-            })
-            .map_err(|rej| R2ProbeBatchError {
-                class: R2ProbeFailureClass::DeadlineOrAborted,
-                outcome_label: "deadline_or_aborted",
-                stall_code: StallCode::AbortEvalDeadline,
-                message: format!("hot_pool_rejected:{rej:?}"),
-            })?;
+            // P1-02 / R-29: Dispatch strictly onto `shared_hot_pool_dispatcher().install(hot_pool_tier, ...)`
+            // preserving the caller's exact tier (`BestEffortMempool` NEVER escalates to `HighPriority`!).
+            // When the caller already holds the `BestEffortMempool` permit across R1+R2, execute
+            // directly on `shared_hot_pool()` without bumping `HOT_IN_FLIGHT` or double-acquiring.
+            let hot_res = if permit_already_held
+                && hot_pool_tier == HotPoolTier::BestEffortMempool
+            {
+                shared_hot_pool().install(|| {
+                    let thread_name = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
+                    let resp = revm.run_dirty_edges_inproc(&wire_req, true);
+                    (thread_name, resp)
+                })
+            } else {
+                shared_hot_pool_dispatcher()
+                    .install(hot_pool_tier, || {
+                        let thread_name = std::thread::current()
+                            .name()
+                            .unwrap_or("unnamed")
+                            .to_string();
+                        let resp = revm.run_dirty_edges_inproc(&wire_req, true);
+                        (thread_name, resp)
+                    })
+                    .map_err(|rej| R2ProbeBatchError {
+                        class: R2ProbeFailureClass::DeadlineOrAborted,
+                        outcome_label: "deadline_or_aborted",
+                        stall_code: StallCode::AbortEvalDeadline,
+                        message: format!("hot_pool_rejected:{rej:?}"),
+                    })?
+            };
 
             worker_thread_name = hot_res.0;
             executed_on_hot_pool = worker_thread_name.starts_with("mev-hot-");
             let resp = match hot_res.1 {
                 Ok(r) if r.ok => r,
                 Ok(r) => {
-                    let msg = r
+                    let raw_msg = r
                         .fallback_reason
                         .unwrap_or_else(|| "r2_mdbx_not_ok".to_string());
+                    let msg = if r.stale_tip
+                        || raw_msg.contains("stale_tip:")
+                        || raw_msg.starts_with("revm_infra_error:")
+                    {
+                        raw_msg
+                    } else {
+                        format!("revm_infra_error:r2_probe:{raw_msg}")
+                    };
                     let (class, outcome_label, stall_code) = classify_r2_probe_error(
                         &msg,
                         is_context_current(),
@@ -1448,7 +1541,12 @@ impl R2ProbeExecutor {
                         message: msg,
                     });
                 }
-                Err(msg) => {
+                Err(raw_msg) => {
+                    let msg = if raw_msg.contains("stale_tip:") || raw_msg.starts_with("revm_infra_error:") {
+                        raw_msg
+                    } else {
+                        format!("revm_infra_error:r2_probe:{raw_msg}")
+                    };
                     let (class, outcome_label, stall_code) = classify_r2_probe_error(
                         &msg,
                         is_context_current(),
@@ -1462,6 +1560,29 @@ impl R2ProbeExecutor {
                     });
                 }
             };
+
+            // P0-02: Never silently swallow MDBX / thread-policy infra errors returned inside
+            // individual wire results into ordinary failed edges.
+            for ((eid, _, _), det) in dirty_batch.iter().zip(resp.results.iter()) {
+                if !det.wire.ok {
+                    if let Some(ref err_msg) = det.wire.error {
+                        if is_r2_fatal_infra_message(err_msg) {
+                            let msg = format!("revm_infra_error:r2_probe:{eid}:{err_msg}");
+                            let (class, outcome_label, stall_code) = classify_r2_probe_error(
+                                &msg,
+                                is_context_current(),
+                                cancel_flag.load(Ordering::Acquire),
+                            );
+                            return Err(R2ProbeBatchError {
+                                class,
+                                outcome_label,
+                                stall_code,
+                                message: msg,
+                            });
+                        }
+                    }
+                }
+            }
 
             let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
             {
@@ -2285,5 +2406,152 @@ impl OfflineSqliteStateFixture {
             seed_addresses,
         )?;
         snap.apply_to_revm_core(revm_core)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+    use mev_contracts::VirtualClock;
+    use mev_revm::exec_facts::NativePropAmmOverlayStore;
+    use mev_revm::revm_core::try_acquire_hot_pool_permit;
+
+    #[test]
+    fn p1_02_and_p0_02_best_effort_tier_never_escalates_and_mdbx_classifies_infra() {
+        // 1. P0-02: MdbxThreadPolicy / mdbx_read_txn_error ALWAYS classify as InfraError
+        //    (distinct from stale_tip Preempted!).
+        let (cls_mdbx, label_mdbx, _) = classify_r2_probe_error(
+            "MdbxThreadPolicy::StrictPoolOnly timeout",
+            true,
+            false,
+        );
+        assert_eq!(cls_mdbx, R2ProbeFailureClass::InfraError);
+        assert_eq!(label_mdbx, "r2_infra_error");
+
+        let (cls_stale, label_stale, _) =
+            classify_r2_probe_error("stale_tip:parent_mismatch", true, false);
+        assert_eq!(cls_stale, R2ProbeFailureClass::Preempted);
+        assert_eq!(label_stale, "preempted");
+
+        // 2. P1-02: Holding a `HighPriority` permit blocks `BestEffortMempool` in
+        //    `execute_batch_on_hot_pool_with_tier(..., HotPoolTier::BestEffortMempool, ...)`
+        //    proving BestEffortMempool NEVER escalates to HighPriority!
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("init revm"),
+        );
+        let exec = R2ProbeExecutor::new(revm);
+        let overlay_store = NativePropAmmOverlayStore::new();
+        let clock = VirtualClock::new(1_798_200_500_000);
+        let cancel = AtomicBool::new(false);
+
+        let pool = address!("1111111111111111111111111111111111111111");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let spec = PropAmmR2ProbeSpec {
+            edge_id: "edge-tier-test".to_string(),
+            pool_address: format!("{pool:#x}"),
+            instance_key: format!("{pool:#x}"),
+            token_in: format!("{weth:#x}"),
+            token_out: format!("{usdc:#x}"),
+            protocol: ProbeProtocol::StandaloneStartupPrefix,
+            from: format!("{owner:#x}"),
+            to: format!("{pool:#x}"),
+            data_hex: "0xdeadbeef".to_string(),
+            gas_limit: 200_000,
+            amount_in_raw: "1000".to_string(),
+            recorder_address: Some(format!(
+                "{:#x}",
+                address!("3333333333333333333333333333333333333333")
+            )),
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: Vec::new(),
+            is_standby: false,
+            slot_index: None,
+            conflict_resources: Vec::new(),
+        };
+        let entry = RegisteredProbeEntry::from_spec(&spec).expect("valid spec");
+        let probes = HashMap::from([("edge-tier-test".to_string(), entry)]);
+        let frame = StreamFrameSnapshot {
+            stream_name: "public-mempool".to_string(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(101),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_200_500_000.0,
+            earliest_expires_at_ms: 1_798_200_510_000.0,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::ZERO),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+        let ownership = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::new(),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::new(),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        let diff = CanonicalStateDiff::default();
+        let targets = vec!["edge-tier-test".to_string()];
+        let req = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0x11),
+            graph_generation: 1,
+            block_scope_digest: B256::repeat_byte(0x11),
+            target_env: WireTargetEnv {
+                number: 101,
+                timestamp: 1_798_200_120,
+                gas_limit: 36_000_000,
+                base_fee_per_gas: 10_000_000_000,
+                fee_recipient: address!("95222290dd7278aa3ddd389cc1e1d165cc4bafe5"),
+                prevrandao: None,
+                excess_blob_gas: 0,
+            },
+            owner_address: owner,
+            fee_recipient: FeeRecipientSpec::Disabled,
+            snapshot: &frame,
+            ownership: &ownership,
+            exec_state_diff: &diff,
+            state_diff_digest: B256::ZERO,
+            target_edge_ids: &targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[],
+            deadline_ms_from_now: Some(500),
+            is_replay: true,
+        };
+
+        // Acquire a HighPriority permit so HOT_IN_FLIGHT > 0: BestEffortMempool MUST be rejected
+        // by `shared_hot_pool_dispatcher().install(HotPoolTier::BestEffortMempool, ...)`!
+        let _hp_guard =
+            try_acquire_hot_pool_permit(HotPoolTier::HighPriority).expect("acquire HighPriority");
+        let err = exec
+            .execute_batch_on_hot_pool_with_tier(
+                &req,
+                HotPoolTier::BestEffortMempool,
+                &overlay_store,
+                &cancel,
+                || true,
+                &clock,
+            )
+            .expect_err("BestEffortMempool must be rejected while HighPriority is in flight");
+        assert!(
+            err.message.contains("hot_pool_rejected"),
+            "expected hot_pool_rejected for BestEffortMempool, got {}",
+            err.message
+        );
     }
 }

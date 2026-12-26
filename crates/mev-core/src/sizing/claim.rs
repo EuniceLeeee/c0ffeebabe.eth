@@ -45,7 +45,7 @@ use crate::settlement::{
     WaveSettlementOutcome,
 };
 
-/// Mandatory Claim proof + conservation evidence verified fail-closed before sizing (`P0-19`).
+/// Mandatory Claim proof + conservation evidence verified fail-closed before sizing (`P0-19`, `P0-10`).
 #[derive(Debug, Clone)]
 pub struct ClaimProofVerificationInput {
     pub request: AdapterRequest,
@@ -58,6 +58,155 @@ pub struct ClaimProofVerificationInput {
     pub quoted_surplus: U256,
     pub rounding_raw_units: U256,
     pub allow_sibling_positive_inflow: bool,
+}
+
+/// Explicit 3-way independent Claim conservation proof (`P0-10`) preventing self-comparison:
+/// 1. `natural_surplus_amount` independently read from protocol accounting state
+///    (`natural_surplus_source_verified == true` + non-empty `natural_surplus_source_label`);
+/// 2. `quoted_claimable_amount` from the claim quote / exit-plan preview;
+/// 3. `actual_claimed_delta` independently measured via REVM post-execution balance delta
+///    (`actual_claimed_simulated_on_revm == true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedThreeWayClaimProof {
+    pub natural_surplus_amount: U256,
+    pub natural_surplus_source_verified: bool,
+    pub natural_surplus_source_label: String,
+    pub quoted_claimable_amount: U256,
+    pub actual_claimed_delta: U256,
+    pub actual_claimed_simulated_on_revm: bool,
+    pub rounding_raw_units: U256,
+}
+
+/// Fail-closed validator for [`VerifiedThreeWayClaimProof`] (`P0-10`).
+/// Rejects any self-comparison where protocol state read was unverified, REVM post-execution
+/// balance delta was not independently simulated, or any of the 3 values violate conservation.
+pub fn verify_three_way_claim_conservation(
+    proof: &VerifiedThreeWayClaimProof,
+) -> Result<(), String> {
+    if !proof.natural_surplus_source_verified {
+        return Err(
+            "claim_p0_10: natural_surplus_source_verified is false (independent protocol state read required)"
+                .to_string(),
+        );
+    }
+    if proof.natural_surplus_source_label.trim().is_empty() {
+        return Err("claim_p0_10: missing natural_surplus_source_label".to_string());
+    }
+    if !proof.actual_claimed_simulated_on_revm {
+        return Err(
+            "claim_p0_10: actual_claimed_delta was not independently simulated on REVM".to_string(),
+        );
+    }
+    if proof.natural_surplus_amount.is_zero() {
+        return Err("claim_p0_10: natural_surplus_amount must be positive".to_string());
+    }
+    if proof.quoted_claimable_amount.is_zero() {
+        return Err("claim_p0_10: quoted_claimable_amount must be positive".to_string());
+    }
+    if proof.actual_claimed_delta.is_zero() {
+        return Err("claim_p0_10: actual_claimed_delta must be positive".to_string());
+    }
+    // 1. actual_claimed_delta <= natural_surplus_amount within rounding tolerance
+    evaluate_claim_conservation(
+        proof.natural_surplus_amount,
+        proof.actual_claimed_delta,
+        proof.rounding_raw_units,
+    )?;
+    // 2. quoted_claimable_amount <= natural_surplus_amount within rounding tolerance
+    evaluate_claim_conservation(
+        proof.natural_surplus_amount,
+        proof.quoted_claimable_amount,
+        proof.rounding_raw_units,
+    )?;
+    // 3. |actual_claimed_delta - quoted_claimable_amount| <= rounding_raw_units
+    let diff = proof
+        .actual_claimed_delta
+        .abs_diff(proof.quoted_claimable_amount);
+    if diff > proof.rounding_raw_units {
+        return Err(format!(
+            "claim_p0_10: actual_claimed_delta ({}) diverges from quoted_claimable_amount ({}) by {} > tol ({})",
+            proof.actual_claimed_delta,
+            proof.quoted_claimable_amount,
+            diff,
+            proof.rounding_raw_units
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts the actual REVM post-execution balance delta for `executor` on `proof.token_out`
+/// directly from `proof.result` (`ObservedEffects`), failing closed if provenance or effects are
+/// absent or non-positive (`P0-10`).
+pub fn extract_revm_actual_claimed_delta(
+    proof: &ClaimProofVerificationInput,
+    executor: Address,
+) -> Result<U256, String> {
+    let (provenance, effects) = match &proof.result {
+        AdapterRequestResult::Ok {
+            provenance,
+            effects: Some(effects),
+            ..
+        } => (provenance, effects),
+        AdapterRequestResult::Ok { effects: None, .. } => {
+            return Err("claim_p0_10: missing REVM observed effects for actual_claimed_delta".into());
+        }
+        AdapterRequestResult::Failed { .. } => {
+            return Err("claim_p0_10: REVM claim simulation result failed".into());
+        }
+    };
+    if provenance.kind.trim().is_empty() || provenance.fingerprint.trim().is_empty() {
+        return Err(
+            "claim_p0_10: missing trusted REVM provenance for actual_claimed_delta".to_string(),
+        );
+    }
+    let token_out_addr = parse_address_hex(&proof.token_out)
+        .ok_or_else(|| format!("claim_p0_10: invalid token_out address '{}'", proof.token_out))?;
+    let actual_bi = if token_out_addr.is_zero() {
+        let native_deltas = effects
+            .native_deltas
+            .as_ref()
+            .ok_or_else(|| "claim_p0_10: missing REVM native_deltas".to_string())?;
+        let mut matched: Vec<&BigInt> = Vec::new();
+        for row in native_deltas {
+            if parse_address_hex(&row.account) == Some(executor) {
+                matched.push(&row.delta);
+            }
+        }
+        if matched.len() != 1 {
+            return Err(format!(
+                "claim_p0_10: expected exactly 1 native ETH delta for executor, got {}",
+                matched.len()
+            ));
+        }
+        matched[0]
+    } else {
+        let token_deltas = effects
+            .token_deltas
+            .as_ref()
+            .ok_or_else(|| "claim_p0_10: missing REVM token_deltas".to_string())?;
+        let mut matched: Vec<&BigInt> = Vec::new();
+        for row in token_deltas {
+            if parse_address_hex(&row.token) == Some(token_out_addr)
+                && parse_address_hex(&row.account) == Some(executor)
+            {
+                matched.push(&row.delta);
+            }
+        }
+        if matched.len() != 1 {
+            return Err(format!(
+                "claim_p0_10: expected exactly 1 token delta for executor on {}, got {}",
+                proof.token_out,
+                matched.len()
+            ));
+        }
+        matched[0]
+    };
+
+    bigint_to_u256_checked(actual_bi)
+        .filter(|v| !v.is_zero())
+        .ok_or_else(|| {
+            format!("claim_p0_10: REVM actual_claimed_delta must be positive, got {actual_bi}")
+        })
 }
 
 /// Complete Claim opportunity input for [`evaluate_claim_opportunity`].
@@ -185,12 +334,48 @@ pub fn evaluate_claim_opportunity(
         });
     }
 
-    // 4. Mandatory numeric Claim conservation check (`actualClaimed <= naturalSurplus`, within tol).
+    // 4. Mandatory 3-way numeric Claim conservation check (`P0-10`):
+    //    independently extract REVM `actual_claimed_delta` from `input.proof.result.effects`
+    //    (NEVER blindly trust `input.surplus_amount` alone!) and verify conservation across ALL 3:
+    //    (a) protocol `natural_surplus` vs REVM `actual_claimed_delta`,
+    //    (b) protocol `natural_surplus` vs `quoted_surplus`,
+    //    (c) REVM `actual_claimed_delta` vs `input.surplus_amount` (cannot overstate surplus).
+    let actual_claimed_delta =
+        match extract_revm_actual_claimed_delta(&input.proof, settlement_ctx.executor_address) {
+            Ok(delta) => delta,
+            Err(err) => {
+                return Ok(ClaimSizingOutcome {
+                    claim_id: input.claim_id.clone(),
+                    proof_verified: true,
+                    conservation_verified: false,
+                    cancelled: false,
+                    exit_edges_scanned: 0,
+                    evaluated_candidates: Vec::new(),
+                    settlement: None,
+                    rejection_reason: Some(err),
+                });
+            }
+        };
+
     if let Err(err) = evaluate_claim_conservation(
         input.proof.natural_surplus,
-        input.surplus_amount,
+        actual_claimed_delta,
         input.proof.rounding_raw_units,
-    ) {
+    )
+    .and_then(|()| {
+        evaluate_claim_conservation(
+            input.proof.natural_surplus,
+            input.proof.quoted_surplus,
+            input.proof.rounding_raw_units,
+        )
+    })
+    .and_then(|()| {
+        evaluate_claim_conservation(
+            actual_claimed_delta,
+            input.surplus_amount,
+            input.proof.rounding_raw_units,
+        )
+    }) {
         return Ok(ClaimSizingOutcome {
             claim_id: input.claim_id.clone(),
             proof_verified: true,
@@ -436,4 +621,152 @@ pub fn evaluate_claim_opportunity(
         settlement: Some(settlement),
         rejection_reason,
     })
+}
+
+/// Strict P0-10 entry point enforcing an explicit [`VerifiedThreeWayClaimProof`] alongside
+/// [`evaluate_claim_opportunity`]: rejects any candidate where `natural_surplus_source_verified`
+/// is `false`, `actual_claimed_simulated_on_revm` is `false`, or any of the 3 independently
+/// measured quantities disagree with `input.proof` / REVM `ObservedEffects`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_claim_opportunity_verified(
+    input: &ClaimOpportunityInput,
+    three_way_proof: &VerifiedThreeWayClaimProof,
+    snapshot: &BlockSnapshot,
+    registry: &AdapterRegistry,
+    revm_core: &RevmCoreInner,
+    settlement_packer: &SettlementAndPacker,
+    settlement_ctx: &SettlementExecutionContext,
+    clock: &dyn RuntimeClock,
+) -> Result<ClaimSizingOutcome, String> {
+    if let Err(err) = verify_three_way_claim_conservation(three_way_proof) {
+        return Ok(ClaimSizingOutcome {
+            claim_id: input.claim_id.clone(),
+            proof_verified: false,
+            conservation_verified: false,
+            cancelled: false,
+            exit_edges_scanned: 0,
+            evaluated_candidates: Vec::new(),
+            settlement: None,
+            rejection_reason: Some(err),
+        });
+    }
+    if three_way_proof.natural_surplus_amount != input.proof.natural_surplus
+        || three_way_proof.quoted_claimable_amount != input.proof.quoted_surplus
+    {
+        return Ok(ClaimSizingOutcome {
+            claim_id: input.claim_id.clone(),
+            proof_verified: false,
+            conservation_verified: false,
+            cancelled: false,
+            exit_edges_scanned: 0,
+            evaluated_candidates: Vec::new(),
+            settlement: None,
+            rejection_reason: Some(
+                "claim_p0_10: three_way_proof natural/quoted amounts disagree with ClaimProofVerificationInput"
+                    .to_string(),
+            ),
+        });
+    }
+    let revm_delta =
+        match extract_revm_actual_claimed_delta(&input.proof, settlement_ctx.executor_address) {
+            Ok(d) => d,
+            Err(err) => {
+                return Ok(ClaimSizingOutcome {
+                    claim_id: input.claim_id.clone(),
+                    proof_verified: false,
+                    conservation_verified: false,
+                    cancelled: false,
+                    exit_edges_scanned: 0,
+                    evaluated_candidates: Vec::new(),
+                    settlement: None,
+                    rejection_reason: Some(err),
+                });
+            }
+        };
+    if three_way_proof.actual_claimed_delta != revm_delta {
+        return Ok(ClaimSizingOutcome {
+            claim_id: input.claim_id.clone(),
+            proof_verified: false,
+            conservation_verified: false,
+            cancelled: false,
+            exit_edges_scanned: 0,
+            evaluated_candidates: Vec::new(),
+            settlement: None,
+            rejection_reason: Some(format!(
+                "claim_p0_10: three_way_proof actual_claimed_delta ({}) != REVM observed delta ({revm_delta})",
+                three_way_proof.actual_claimed_delta
+            )),
+        });
+    }
+    evaluate_claim_opportunity(
+        input,
+        snapshot,
+        registry,
+        revm_core,
+        settlement_packer,
+        settlement_ctx,
+        clock,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_10_three_way_claim_conservation_rejects_self_comparison_and_mismatch() {
+        // 1. Unverified natural_surplus_source_verified == false MUST fail closed.
+        let unverified_source = VerifiedThreeWayClaimProof {
+            natural_surplus_amount: U256::from(100u64),
+            natural_surplus_source_verified: false,
+            natural_surplus_source_label: "v2-skim:balanceOf-reserve".to_string(),
+            quoted_claimable_amount: U256::from(100u64),
+            actual_claimed_delta: U256::from(100u64),
+            actual_claimed_simulated_on_revm: true,
+            rounding_raw_units: U256::from(2u64),
+        };
+        assert!(verify_three_way_claim_conservation(&unverified_source)
+            .expect_err("unverified natural source must fail")
+            .contains("natural_surplus_source_verified"));
+
+        // 2. Unsimulated actual_claimed_delta MUST fail closed.
+        let unsimulated_actual = VerifiedThreeWayClaimProof {
+            natural_surplus_amount: U256::from(100u64),
+            natural_surplus_source_verified: true,
+            natural_surplus_source_label: "v2-skim:balanceOf-reserve".to_string(),
+            quoted_claimable_amount: U256::from(100u64),
+            actual_claimed_delta: U256::from(100u64),
+            actual_claimed_simulated_on_revm: false,
+            rounding_raw_units: U256::from(2u64),
+        };
+        assert!(verify_three_way_claim_conservation(&unsimulated_actual)
+            .expect_err("unsimulated REVM delta must fail")
+            .contains("independently simulated on REVM"));
+
+        // 3. Astra exact counterexample: natural_surplus=100, quoted=90, actual=90 (tol=2) MUST FAIL!
+        let short_claim = VerifiedThreeWayClaimProof {
+            natural_surplus_amount: U256::from(100u64),
+            natural_surplus_source_verified: true,
+            natural_surplus_source_label: "v2-skim:balanceOf-reserve".to_string(),
+            quoted_claimable_amount: U256::from(90u64),
+            actual_claimed_delta: U256::from(90u64),
+            actual_claimed_simulated_on_revm: true,
+            rounding_raw_units: U256::from(2u64),
+        };
+        assert!(verify_three_way_claim_conservation(&short_claim)
+            .expect_err("100 natural vs 90 claimed must fail conservation")
+            .contains("conservation mismatch"));
+
+        // 4. Independent 3-way verified values within rounding tolerance MUST PASS!
+        let valid = VerifiedThreeWayClaimProof {
+            natural_surplus_amount: U256::from(100u64),
+            natural_surplus_source_verified: true,
+            natural_surplus_source_label: "v2-skim:balanceOf-reserve".to_string(),
+            quoted_claimable_amount: U256::from(99u64),
+            actual_claimed_delta: U256::from(99u64),
+            actual_claimed_simulated_on_revm: true,
+            rounding_raw_units: U256::from(2u64),
+        };
+        assert!(verify_three_way_claim_conservation(&valid).is_ok());
+    }
 }
