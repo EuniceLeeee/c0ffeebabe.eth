@@ -90,7 +90,8 @@ use crate::r2_overlay::{
     build_botvm_execute_calldata, is_excluded_expansion_address,
     merge_r2_overrides_with_state_diff, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
     resolve_canonical_fee_recipient_address, CommittedBlockBundle, R2ProbeBatchRequest,
-    StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES, DEFAULT_SELF_HEAL_DRIFT_BPS,
+    R2ProbeFailureClass, StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES,
+    DEFAULT_SELF_HEAL_DRIFT_BPS,
 };
 use crate::ready::{
     ClaimInstanceRow, LoadedReadyRuntime, ProgramBindingEntry, ReadyEdgeMeta, WETH_ADDRESS,
@@ -105,9 +106,10 @@ use crate::settlement::{
 };
 use crate::sizing::{
     evaluate_claim_opportunity_verified, extract_revm_actual_claimed_delta,
-    merge_r3a_overrides_with_state_diff_r12, ClaimOpportunityInput, ClaimProofVerificationInput,
-    SizingCycleInput, SizingCycleSource, SizingEngine, SizingEngineConfig, SizingRequest,
-    SizingTrialPhase, VerifiedThreeWayClaimProof, COARSE_WETH_AMOUNTS_WEI,
+    merge_r3a_overrides_with_state_diff_r12, verify_three_way_claim_conservation,
+    ClaimOpportunityInput, ClaimProofVerificationInput, SizingCycleInput, SizingCycleSource,
+    SizingEngine, SizingEngineConfig, SizingRequest, SizingTrialPhase, VerifiedThreeWayClaimProof,
+    COARSE_WETH_AMOUNTS_WEI,
 };
 use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
@@ -888,9 +890,100 @@ struct ExtractedVictimCall {
 #[derive(Debug, Default)]
 struct ParsedVictimHintPayload {
     calls: Vec<ExtractedVictimCall>,
+    raw_txs: Vec<Bytes>,
+    tx_hashes: Vec<B256>,
     touched_addresses: BTreeSet<Address>,
     logs: Vec<RawEthLog>,
     state_diff: CanonicalStateDiff,
+}
+
+#[inline]
+fn push_unique_bytes(dst: &mut Vec<Bytes>, item: Bytes) {
+    if !item.is_empty() && !dst.iter().any(|existing| existing == &item) {
+        dst.push(item);
+    }
+}
+
+#[inline]
+fn push_unique_b256(dst: &mut Vec<B256>, item: B256) {
+    if !item.is_zero() && !dst.contains(&item) {
+        dst.push(item);
+    }
+}
+
+/// Classifies genuine fatal MDBX / thread-discipline / REVM infrastructure errors (`P0-02`)
+/// that MUST NEVER be swallowed into `Ok(empty)` or treated as single-task validation rejections.
+pub fn is_fatal_infra_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("revm_infra_error:")
+        || lower.contains("revm_infra_error:")
+        || lower.contains("threaddisciplineviolation")
+        || lower.contains("thread_discipline")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("thread_policy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("mdbxunavailable")
+        || lower.contains("mdbx_read_txn_error")
+        || lower.contains("mdbx_infra_error")
+        || lower.contains("mdbx_decode_error")
+        || lower.contains("libmdbx")
+        || (lower.contains("parent_state_unavailable") && !lower.contains("stale_tip"))
+}
+
+/// Classifies single-tx mempool/victim validation and malformed-RLP errors (`P0-07`) that MUST
+/// reject ONLY the offending task (`Ok(VictimTxR1Outcome { ok: false, ... })`) and NEVER exit
+/// `SearcherCore`.
+pub fn is_victim_tx_validation_error(msg: &str) -> bool {
+    if is_fatal_infra_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("tx_validation:")
+        || lower.contains("tx_validation:")
+        || lower.starts_with("malformed_raw_tx:")
+        || lower.contains("malformed_raw_tx:")
+        || lower.starts_with("victim_tx_invalid:")
+        || lower.contains("transaction validation error")
+        || lower.contains("invalid_nonce")
+        || lower.contains("nonce too high")
+        || lower.contains("nonce too low")
+        || lower.contains("nonce is max")
+        || lower.contains("lack of funds")
+        || lower.contains("insufficient")
+        || lower.contains("basefee")
+        || lower.contains("gas price is less than")
+        || lower.contains("priority fee is greater than max fee")
+        || lower.contains("gas_limit")
+        || lower.contains("caller gas limit")
+        || lower.contains("call gas cost")
+        || lower.contains("gas floor")
+        || lower.contains("eip3607")
+        || lower.contains("deployed code")
+        || lower.contains("reject transactions from senders with")
+        || lower.contains("invalid chain id")
+        || lower.contains("chain_id mismatch")
+        || lower.contains("overflow payment")
+        || lower.contains("initcode size")
+        || lower.contains("legacy_tx:")
+        || lower.contains("eip2718")
+        || lower.contains("rlp")
+        || lower.contains("secp256k1")
+        || lower.contains("invalid signature")
+        || lower.contains("unsupported tx type")
+        || lower.contains("raw_tx is empty")
+}
+
+/// Classifies transient block-cutover / hot-pool backpressure rejections that abort ONLY the
+/// current single task without terminating `SearcherCore`.
+fn is_transient_preemption_error(msg: &str) -> bool {
+    if is_fatal_infra_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("stale_tip")
+        || lower.contains("hot_pool_rejected:")
+        || lower.contains("state_masking_active:")
+        || lower.contains("concurrent_mdbx_commit")
 }
 
 fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPayload) {
@@ -908,9 +1001,13 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                 } else if let Some(s) = item.as_str() {
                     if let Some(addr) = parse_address_strict(s) {
                         out.touched_addresses.insert(addr);
+                    } else if let Some(h) = parse_b256_strict(s) {
+                        push_unique_b256(&mut out.tx_hashes, h);
                     } else if let Some(raw) = parse_hex_bytes_opt(s) {
                         if raw.len() >= 16 {
                             if let Ok(dec) = decode_signed_raw_tx(&raw, 0) {
+                                push_unique_bytes(&mut out.raw_txs, raw.clone());
+                                push_unique_b256(&mut out.tx_hashes, dec.tx_hash);
                                 if let Some(to) = dec.to() {
                                     let al_addrs = dec.access_list_addresses();
                                     out.touched_addresses.insert(to);
@@ -937,10 +1034,22 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
             }
         }
         Value::Object(obj) => {
+            // Check explicit tx hash fields (`txHash`, `tx_hash`, `hash`).
+            for hash_key in ["txHash", "tx_hash", "hash"] {
+                if let Some(h) = obj
+                    .get(hash_key)
+                    .and_then(Value::as_str)
+                    .and_then(parse_b256_strict)
+                {
+                    push_unique_b256(&mut out.tx_hashes, h);
+                }
+            }
+
             // Check raw signed tx fields first.
             for raw_key in [
                 "rawTx",
                 "raw_tx",
+                "raw",
                 "rawTransaction",
                 "signedTx",
                 "signedTransaction",
@@ -954,6 +1063,8 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                                 .and_then(Value::as_str)
                                 .and_then(parse_address_strict);
                             if let Ok(dec) = decode_signed_raw_tx(&raw, 0) {
+                                push_unique_bytes(&mut out.raw_txs, raw.clone());
+                                push_unique_b256(&mut out.tx_hashes, dec.tx_hash);
                                 if let Some(to) = dec.to().or(fb_to) {
                                     let al_addrs = dec.access_list_addresses();
                                     out.touched_addresses.insert(to);
@@ -1026,8 +1137,8 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                 }
             }
 
-            // Nested bundle/tx arrays (`txs`, `transactions`, `bundle`, `body`).
-            for arr_key in ["txs", "transactions", "bundle", "body"] {
+            // Nested bundle/tx arrays & containers (`txs`, `transactions`, `bundle`, `body`, `order`, `params`).
+            for arr_key in ["txs", "transactions", "bundle", "body", "order", "params"] {
                 if let Some(v) = obj.get(arr_key) {
                     extract_victim_hint_from_json_value(v, out);
                 }
@@ -1136,7 +1247,68 @@ impl RevmVictimTxR1Simulator {
             base_overrides: base_overrides.to_vec(),
             enforce_hot_pool_tier: None,
         };
-        let out = self.revm_core.simulate_victim_tx_inproc(&sim_req)?;
+        let out = match self.revm_core.simulate_victim_tx_inproc(&sim_req) {
+            Ok(out) => out,
+            Err(err) => {
+                // P0-02: Genuine MDBX / thread-discipline / REVM infrastructure errors MUST
+                // propagate loudly as `Err(...)` (NEVER swallowed!).
+                if is_fatal_infra_error(&err) {
+                    return Err(if err.starts_with("revm_infra_error:") {
+                        err
+                    } else {
+                        format!("revm_infra_error:victim_r1:{err}")
+                    });
+                }
+                // P0-07: Single-tx validation / malformed-RLP errors reject ONLY this task
+                // (`Ok(VictimTxR1Outcome { ok: false, .. })`) and NEVER exit `SearcherCore`!
+                if is_victim_tx_validation_error(&err) {
+                    return Ok(VictimTxR1Outcome {
+                        ok: false,
+                        status: false,
+                        r1_executed: false,
+                        victim_provenance,
+                        gas_used: 0,
+                        state_diff: CanonicalStateDiff::default(),
+                        touched_addresses: vec![to],
+                        logs: Vec::new(),
+                        reason: Some(format!("victim_tx_invalid:{err}")),
+                    });
+                }
+                if is_transient_preemption_error(&err) {
+                    return Ok(VictimTxR1Outcome {
+                        ok: false,
+                        status: false,
+                        r1_executed: false,
+                        victim_provenance,
+                        gas_used: 0,
+                        state_diff: CanonicalStateDiff::default(),
+                        touched_addresses: vec![to],
+                        logs: Vec::new(),
+                        reason: Some(err),
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let is_tx_validation_rejection = out.revert_reason.as_deref().is_some_and(|r| {
+            r.starts_with("tx_validation:") || r.starts_with("malformed_raw_tx:")
+        });
+        if is_tx_validation_rejection {
+            let detail = out
+                .revert_reason
+                .unwrap_or_else(|| "tx_validation:rejected".to_string());
+            return Ok(VictimTxR1Outcome {
+                ok: false,
+                status: false,
+                r1_executed: false,
+                victim_provenance,
+                gas_used: 0,
+                state_diff: CanonicalStateDiff::default(),
+                touched_addresses: vec![to],
+                logs: Vec::new(),
+                reason: Some(format!("victim_tx_invalid:{detail}")),
+            });
+        }
         let exec_succeeded = out.ok && out.status && !out.reverted;
         let mut touched: BTreeSet<Address> = out.touched_addresses.into_iter().collect();
         touched.insert(to);
@@ -2118,9 +2290,12 @@ impl ReadyClaimOpportunityProvider {
         finalize_read_flow(&flow, &rt.values, decl_input, &completed_steps)
     }
 
-    /// Proof 1 (`P0-10`): Independently measures `natural_surplus_amount` from the protocol's
-    /// declarative `surplusFlow` state/accounting read calls (e.g. `balanceOf(pool) - reserve`
-    /// for `v2-skim`) AND optional independent `quoteFlow` if declared on the program.
+    /// Proof 1 & Proof 2 (`P0-10`): Independently measures `natural_surplus_amount` from the
+    /// protocol's declarative `surplusFlow` state/accounting read calls AND independently measures
+    /// `quoted_surplus_amount` from the protocol's declarative `quoteFlow` read calls.
+    ///
+    /// FAIL CLOSED: When `quoteFlow` is absent, returns `Err("claim_missing_independent_quote_proof:...")`
+    /// and NEVER copies `natural_surplus_amount` into `quoted_surplus_amount`!
     fn measure_independent_claim_natural_and_quote(
         &self,
         inst: &ClaimInstanceRow,
@@ -2128,7 +2303,7 @@ impl ReadyClaimOpportunityProvider {
         decl_input: &IndexMap<String, DeclVal>,
         snapshot: &BlockSnapshot,
         target_env: &WireTargetEnv,
-    ) -> Result<(U256, Option<U256>), String> {
+    ) -> Result<(U256, U256), String> {
         let sel_lower = inst.selector.trim().to_ascii_lowercase();
         let family = self
             .catalog
@@ -2163,6 +2338,12 @@ impl ReadyClaimOpportunityProvider {
         let surplus_flow_raw = prog_obj.get("surplusFlow").ok_or_else(|| {
             format!(
                 "claim program {} missing independent declarative surplusFlow proof",
+                prog.program_id
+            )
+        })?;
+        let quote_flow_raw = prog_obj.get("quoteFlow").ok_or_else(|| {
+            format!(
+                "claim_missing_independent_quote_proof: claim program {} missing independent declarative quoteFlow proof",
                 prog.program_id
             )
         })?;
@@ -2201,36 +2382,31 @@ impl ReadyClaimOpportunityProvider {
             ));
         }
 
-        let explicit_quote_opt = if let Some(quote_flow_raw) = prog_obj.get("quoteFlow") {
-            let q_val = self.execute_claim_declarative_read_flow(
-                quote_flow_raw,
-                &rt,
-                decl_input,
-                snapshot,
-                target_env,
-                "quote-surplus-flow",
-            )?;
-            let q_u256 = if let Some(obj) = q_val.as_object() {
-                obj.get("quotedSurplus")
-                    .or_else(|| obj.get("surplus"))
-                    .or_else(|| obj.get("amountOut"))
-                    .and_then(decl_val_to_u256_checked)
-            } else {
-                decl_val_to_u256_checked(&q_val)
-            }
-            .filter(|v| !v.is_zero())
-            .ok_or_else(|| {
-                format!(
-                    "claim quoteFlow returned missing or zero quoted_surplus on {:#x}",
-                    inst.target
-                )
-            })?;
-            Some(q_u256)
+        let q_val = self.execute_claim_declarative_read_flow(
+            quote_flow_raw,
+            &rt,
+            decl_input,
+            snapshot,
+            target_env,
+            "quote-surplus-flow",
+        )?;
+        let quoted_surplus_amount = if let Some(obj) = q_val.as_object() {
+            obj.get("quotedSurplus")
+                .or_else(|| obj.get("surplus"))
+                .or_else(|| obj.get("amountOut"))
+                .and_then(decl_val_to_u256_checked)
         } else {
-            None
-        };
+            decl_val_to_u256_checked(&q_val)
+        }
+        .filter(|v| !v.is_zero())
+        .ok_or_else(|| {
+            format!(
+                "claim_missing_independent_quote_proof: quoteFlow returned missing or zero quoted_surplus on {:#x}",
+                inst.target
+            )
+        })?;
 
-        Ok((natural_surplus_amount, explicit_quote_opt))
+        Ok((natural_surplus_amount, quoted_surplus_amount))
     }
 
     fn build_input_for_instance(
@@ -2281,7 +2457,7 @@ impl ReadyClaimOpportunityProvider {
             snapshot.graph_generation,
             meta_json,
         );
-        let (natural_surplus_amount, explicit_quote_opt) = self
+        let (natural_surplus_amount, quoted_surplus_amount) = self
             .measure_independent_claim_natural_and_quote(
                 inst,
                 matched_prog_id.as_deref().or(pref_pid),
@@ -2297,16 +2473,16 @@ impl ReadyClaimOpportunityProvider {
         };
         let claim_token_hex = format!("{claim_token:#x}");
 
-        // P0-10 Proof 2: Independently validate/quote `quoted_surplus_amount` via the claim
-        // quote/exit-plan preview BEFORE executing the claim call (NEVER copied from actual delta!).
+        // P0-10 Proof 2: Validate the independently measured `quoted_surplus_amount` from
+        // `quoteFlow` against `natural_surplus_amount` AND verify a viable exit-plan preview
+        // BEFORE executing the claim call (NEVER copied from `natural_surplus_amount` or actual delta!).
         let exit_edges = exit_edges_from_block_snapshot(snapshot, None);
-        let preview_input_amount = explicit_quote_opt.unwrap_or(natural_surplus_amount);
-        if preview_input_amount.is_zero() || preview_input_amount > natural_surplus_amount {
+        if quoted_surplus_amount.is_zero() || quoted_surplus_amount > natural_surplus_amount {
             return Err(format!(
-                "claim quoted_surplus preview ({preview_input_amount}) invalid against natural_surplus ({natural_surplus_amount})"
+                "claim quoted_surplus ({quoted_surplus_amount}) invalid against natural_surplus ({natural_surplus_amount})"
             ));
         }
-        let preview_bi = u256_to_bigint(preview_input_amount);
+        let preview_bi = u256_to_bigint(quoted_surplus_amount);
         let candidates = select_claim_exit_paths(
             &claim_token_hex,
             &preview_bi,
@@ -2318,7 +2494,7 @@ impl ReadyClaimOpportunityProvider {
         );
         let top_exit_preview = candidates.first().ok_or_else(|| {
             format!(
-                "claim quoted_surplus exit-plan preview found 0 viable exit paths for {claim_token_hex} (natural_surplus={natural_surplus_amount})"
+                "claim quoted_surplus exit-plan preview found 0 viable exit paths for {claim_token_hex} (natural_surplus={natural_surplus_amount}, quoted_surplus={quoted_surplus_amount})"
             )
         })?;
         if top_exit_preview.expected_out <= BigInt::from(0u8) {
@@ -2334,7 +2510,6 @@ impl ReadyClaimOpportunityProvider {
                 ));
             }
         }
-        let quoted_surplus_amount = preview_input_amount;
 
         let mut other_tokens_addrs: Vec<Address> = Vec::new();
         if let Some(b) = binding {
@@ -2713,9 +2888,17 @@ impl ClaimOpportunityProvider for ReadyClaimOpportunityProvider {
         input: &ClaimOpportunityInput,
         executor_address: Address,
     ) -> Result<VerifiedThreeWayClaimProof, String> {
+        if input.proof.natural_surplus.is_zero() {
+            return Err("claim_missing_natural_surplus_proof: zero natural_surplus".to_string());
+        }
+        if input.proof.quoted_surplus.is_zero() {
+            return Err(
+                "claim_missing_independent_quote_proof: zero quoted_surplus".to_string(),
+            );
+        }
         let actual_claimed_delta =
             extract_revm_actual_claimed_delta(&input.proof, executor_address)?;
-        Ok(VerifiedThreeWayClaimProof {
+        let proof = VerifiedThreeWayClaimProof {
             natural_surplus_amount: input.proof.natural_surplus,
             natural_surplus_source_verified: true,
             natural_surplus_source_label: format!(
@@ -2726,7 +2909,9 @@ impl ClaimOpportunityProvider for ReadyClaimOpportunityProvider {
             actual_claimed_delta,
             actual_claimed_simulated_on_revm: true,
             rounding_raw_units: input.proof.rounding_raw_units,
-        })
+        };
+        verify_three_way_claim_conservation(&proof)?;
+        Ok(proof)
     }
 }
 
@@ -2915,6 +3100,7 @@ fn is_unresolved_or_non_adapted_outcome(rec: &UnifiedEvalRecord) -> bool {
         || lbl == "victim_r1_failed"
         || lbl == "victim_r2_no_quotes"
         || lbl == "victim_hint_only_no_r1_exec"
+        || lbl.starts_with("victim_tx_invalid:")
         || lbl.starts_with("cancelled_")
         || lbl.starts_with("hot_pool_rejected:")
         || lbl.starts_with("victim_hint_")
@@ -3769,7 +3955,17 @@ impl UnifiedOpportunityEvaluator {
                 out.r2_quote_facts = batch_out.recorded_quotes;
                 Ok(out)
             }
-            Err(_) => {
+            Err(err) => {
+                // P0-02: NEVER swallow genuine REVM/MDBX/thread-discipline infra errors into Ok(empty)!
+                if err.class == R2ProbeFailureClass::InfraError
+                    || is_fatal_infra_error(&err.message)
+                {
+                    return Err(if err.message.starts_with("revm_infra_error:") {
+                        err.message
+                    } else {
+                        format!("revm_infra_error:r2_probe:{}", err.message)
+                    });
+                }
                 for eid in &expanded.registered_probe_edge_ids {
                     out.raw_disabled_edge_ids.insert(eid.clone());
                 }
@@ -3819,7 +4015,7 @@ impl UnifiedOpportunityEvaluator {
             }
         };
 
-        let r1 = self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
+        let r1 = match self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
             source: task.source,
             chain_id: self.config.chain_id,
             parent_block: bundle.snapshot.block_number,
@@ -3831,7 +4027,21 @@ impl UnifiedOpportunityEvaluator {
             permit_already_held: true,
             deadline_ms_from_now: Some(remaining_ms),
             cancel_flag: &task.cancel_token,
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if is_fatal_infra_error(&err) {
+                    return Err(err);
+                }
+                if is_victim_tx_validation_error(&err) {
+                    return Ok(Err(format!("victim_tx_invalid:{err}")));
+                }
+                if is_transient_preemption_error(&err) {
+                    return Ok(Err(err));
+                }
+                return Err(err);
+            }
+        };
 
         // P0-07: Only real executed R1 txs/calls produce a proven victim `CanonicalStateDiff`
         // for R2/R3a! Pure `HintOnly` payloads (`r1_executed == false`) MUST NEVER fabricate
@@ -4066,7 +4276,17 @@ impl UnifiedOpportunityEvaluator {
                         out.touched_accounts_by_edge = batch_out.touched_accounts_by_edge;
                         out.r2_quote_facts = batch_out.recorded_quotes;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        // P0-02: NEVER swallow genuine REVM/MDBX/thread-discipline infra errors into Ok(empty)!
+                        if err.class == R2ProbeFailureClass::InfraError
+                            || is_fatal_infra_error(&err.message)
+                        {
+                            return Err(if err.message.starts_with("revm_infra_error:") {
+                                err.message
+                            } else {
+                                format!("revm_infra_error:r2_probe:{}", err.message)
+                            });
+                        }
                         for eid in &registered_targets {
                             out.raw_disabled_edge_ids.insert(eid.clone());
                         }
@@ -4283,6 +4503,10 @@ impl UnifiedOpportunityEvaluator {
 
     /// Builds immutable per-wave [`SubmissionContext`] carrying real victim provenance &
     /// authorized target channels from the originating [`OpportunityTask`] (`P0-14`).
+    ///
+    /// Shares the **EXACT SAME** recursive `extract_victim_hint_from_json_value` parser used by
+    /// R1 (`simulate_parsed_victim_hint_payload`) so nested SERVO / MEV-Blocker / MEV-Share `txs`
+    /// are NEVER lost when building `SubmissionContext`!
     fn build_submission_context_for_task(task: &OpportunityTask) -> SubmissionContext {
         let mut sub = SubmissionContext::default();
         match task.victim_context.as_ref() {
@@ -4290,35 +4514,45 @@ impl UnifiedOpportunityEvaluator {
                 tx_hash, raw_tx, ..
             }) => {
                 if !raw_tx.is_empty() {
-                    sub.victim_raw_txs.push(raw_tx.clone());
+                    push_unique_bytes(&mut sub.victim_raw_txs, raw_tx.clone());
                 }
-                sub.victim_tx_hashes.push(*tx_hash);
+                push_unique_b256(&mut sub.victim_tx_hashes, *tx_hash);
                 sub.target_channels = vec![WaveChannelKind::BuilderBundle];
                 sub.requires_victim_context = true;
             }
             Some(OrderflowPayload::SimulatedCall(call)) => {
-                sub.victim_tx_hashes.push(call.tx_hash);
+                push_unique_b256(&mut sub.victim_tx_hashes, call.tx_hash);
                 sub.target_channels = vec![WaveChannelKind::BuilderBundle];
                 sub.requires_victim_context = true;
             }
-            Some(OrderflowPayload::MevShare { hint_hash, .. }) => {
-                sub.victim_tx_hashes.push(*hint_hash);
+            Some(OrderflowPayload::MevShare {
+                hint_hash,
+                logs_json,
+            }) => {
+                push_unique_b256(&mut sub.victim_tx_hashes, *hint_hash);
+                if let Ok(val) = serde_json::from_str::<Value>(logs_json) {
+                    let mut parsed = ParsedVictimHintPayload::default();
+                    extract_victim_hint_from_json_value(&val, &mut parsed);
+                    for raw in parsed.raw_txs {
+                        push_unique_bytes(&mut sub.victim_raw_txs, raw);
+                    }
+                    for h in parsed.tx_hashes {
+                        push_unique_b256(&mut sub.victim_tx_hashes, h);
+                    }
+                }
                 sub.target_channels = vec![WaveChannelKind::MevShare];
                 sub.requires_victim_context = true;
             }
             Some(OrderflowPayload::MevBlocker { tx_hash, hint_json }) => {
-                sub.victim_tx_hashes.push(*tx_hash);
+                push_unique_b256(&mut sub.victim_tx_hashes, *tx_hash);
                 if let Ok(val) = serde_json::from_str::<Value>(hint_json) {
-                    if let Some(raw_s) = val
-                        .get("rawTx")
-                        .or_else(|| val.get("raw"))
-                        .and_then(Value::as_str)
-                    {
-                        if let Ok(raw_b) = hex_to_bytes_strict(raw_s) {
-                            if !raw_b.is_empty() {
-                                sub.victim_raw_txs.push(Bytes::from(raw_b));
-                            }
-                        }
+                    let mut parsed = ParsedVictimHintPayload::default();
+                    extract_victim_hint_from_json_value(&val, &mut parsed);
+                    for raw in parsed.raw_txs {
+                        push_unique_bytes(&mut sub.victim_raw_txs, raw);
+                    }
+                    for h in parsed.tx_hashes {
+                        push_unique_b256(&mut sub.victim_tx_hashes, h);
                     }
                 }
                 sub.target_channels = vec![WaveChannelKind::MevBlocker];
@@ -4326,25 +4560,13 @@ impl UnifiedOpportunityEvaluator {
             }
             Some(OrderflowPayload::Servo { raw_payload, .. }) => {
                 if let Ok(val) = serde_json::from_str::<Value>(raw_payload) {
-                    if let Some(raw_s) = val
-                        .get("rawTx")
-                        .or_else(|| val.get("raw"))
-                        .and_then(Value::as_str)
-                    {
-                        if let Ok(raw_b) = hex_to_bytes_strict(raw_s) {
-                            if !raw_b.is_empty() {
-                                sub.victim_raw_txs.push(Bytes::from(raw_b));
-                            }
-                        }
+                    let mut parsed = ParsedVictimHintPayload::default();
+                    extract_victim_hint_from_json_value(&val, &mut parsed);
+                    for raw in parsed.raw_txs {
+                        push_unique_bytes(&mut sub.victim_raw_txs, raw);
                     }
-                    if let Some(h_s) = val
-                        .get("txHash")
-                        .or_else(|| val.get("hash"))
-                        .and_then(Value::as_str)
-                    {
-                        if let Some(h) = parse_b256_strict(h_s) {
-                            sub.victim_tx_hashes.push(h);
-                        }
+                    for h in parsed.tx_hashes {
+                        push_unique_b256(&mut sub.victim_tx_hashes, h);
                     }
                 }
                 sub.target_channels = vec![WaveChannelKind::Servo];
@@ -4801,6 +5023,11 @@ impl UnifiedOpportunityEvaluator {
             }
         };
 
+        self.sizing_engine.settlement_packer().set_block_token_marks(
+            bundle.snapshot.block_hash,
+            bundle.snapshot.graph_generation,
+            bundle.snapshot.quote_overlay.token_to_weth_ratios.clone(),
+        );
         let claim_outcome = evaluate_claim_opportunity_verified(
             &claim_input,
             &three_way_proof,
@@ -6200,6 +6427,11 @@ impl UnifiedOpportunityEvaluator {
             cancel_flag: Some(Arc::clone(&task.cancel_token)),
         };
 
+        self.sizing_engine.settlement_packer().set_block_token_marks(
+            bundle.snapshot.block_hash,
+            bundle.snapshot.graph_generation,
+            bundle.snapshot.quote_overlay.token_to_weth_ratios.clone(),
+        );
         let sized_settled = self.sizing_engine.size_and_settle(
             &sizing_req,
             &settlement_ctx,
@@ -6465,7 +6697,7 @@ impl UnifiedOpportunityEvaluator {
                 has_active_or_venue_provenance,
             )?;
             if !suspected_self_heal_edges.is_empty() {
-                let _ = ctx.r2_overlay.dispatch_detached_self_heal_for_table(
+                if let Err(err) = ctx.r2_overlay.dispatch_detached_self_heal_for_table(
                     &bundle,
                     &self.revm_core,
                     &table,
@@ -6478,7 +6710,11 @@ impl UnifiedOpportunityEvaluator {
                     None,
                     &self.config.forbidden_r2_harness_addresses,
                     DEFAULT_SELF_HEAL_DRIFT_BPS,
-                );
+                ) {
+                    if is_fatal_infra_error(&err) {
+                        return Err(err);
+                    }
+                }
             }
             let measured_total_gas = if bundle.snapshot.next_base_fee_wei > 0 {
                 u64::try_from(
@@ -6530,7 +6766,7 @@ impl UnifiedOpportunityEvaluator {
         // self-heal verification strictly on `BULK_POOL` (updates block-local disabled set,
         // cross-block `force_refresh_keys` cap 2,048, and `UnifiedEnumTable` bounds!).
         if !suspected_self_heal_edges.is_empty() {
-            if let Ok(sh_report) = ctx.r2_overlay.dispatch_detached_self_heal_for_table(
+            match ctx.r2_overlay.dispatch_detached_self_heal_for_table(
                 &bundle,
                 &self.revm_core,
                 &table,
@@ -6544,12 +6780,18 @@ impl UnifiedOpportunityEvaluator {
                 &self.config.forbidden_r2_harness_addresses,
                 DEFAULT_SELF_HEAL_DRIFT_BPS,
             ) {
-                let sh_facts = ctx.r2_overlay.self_healer().healer().snapshot_self_heal_facts();
-                if !sh_report.scheduled_edge_ids.is_empty()
-                    || !sh_report.missing_probe_edge_ids.is_empty()
-                {
-                    recording_facts.self_heal = Some(sh_facts);
+                Ok(sh_report) => {
+                    let sh_facts = ctx.r2_overlay.self_healer().healer().snapshot_self_heal_facts();
+                    if !sh_report.scheduled_edge_ids.is_empty()
+                        || !sh_report.missing_probe_edge_ids.is_empty()
+                    {
+                        recording_facts.self_heal = Some(sh_facts);
+                    }
                 }
+                Err(err) if is_fatal_infra_error(&err) => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
 
@@ -6873,21 +7115,28 @@ mod tests {
         code
     }
 
-    /// Minimal V2-pair-like mock contract implementing BOTH:
+    /// Minimal V2-pair-like mock contract implementing:
     /// - `getReserves()` (`0x0902f1ac`) returning `(reserve0, reserve1, 1)` (for `v2-skim` `surplusFlow`);
+    /// - `quoteSkim()` (`keccak256("quoteSkim()")[..4]`) returning `quoted_amount` (for independent `quoteFlow`);
     /// - `skim(address to)` (`0xbc25cf77`) calling `ERC20(token).transfer(to, payout_amount)`!
-    fn build_test_v2_skim_pair_code(
+    fn build_test_v2_skim_pair_code_with_quote(
         token: Address,
         reserve0: U256,
         reserve1: U256,
+        quoted_amount: U256,
         payout_amount: U256,
     ) -> Vec<u8> {
+        let quote_sel = keccak256(b"quoteSkim()");
         let mut code = Vec::new();
         // sel = calldataload(0) >> 224
         code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c]);
         // if sel == 0x0902f1ac (getReserves()) -> jump to reserves_pc
         code.extend_from_slice(&[0x80, 0x63, 0x09, 0x02, 0xf1, 0xac, 0x14]);
         let j_reserves = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+        // if sel == quoteSkim() -> jump to quote_pc
+        code.extend_from_slice(&[0x80, 0x63, quote_sel[0], quote_sel[1], quote_sel[2], quote_sel[3], 0x14]);
+        let j_quote = code.len();
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
         // if sel == 0xbc25cf77 (skim(address)) -> jump to skim_pc
         code.extend_from_slice(&[0x63, 0xbc, 0x25, 0xcf, 0x77, 0x14]);
@@ -6908,6 +7157,13 @@ mod tests {
         code.extend_from_slice(&[0x60, 0x20, 0x52]);
         code.extend_from_slice(&[0x60, 0x01, 0x60, 0x40, 0x52]);
         code.extend_from_slice(&[0x60, 0x60, 0x60, 0x00, 0xf3]);
+
+        // quoteSkim(): return abi.encode(uint256(quoted_amount))
+        let quote_pc = code.len() as u16;
+        code.push(0x5b);
+        code.push(0x7f);
+        code.extend_from_slice(&quoted_amount.to_be_bytes::<32>());
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
 
         // skim(address to): ERC20(token).transfer(calldataload(4), payout_amount)
         let skim_pc = code.len() as u16;
@@ -6930,9 +7186,97 @@ mod tests {
             buf[pos + 2] = be[1];
         };
         patch(&mut code, j_reserves, reserves_pc);
+        patch(&mut code, j_quote, quote_pc);
         patch(&mut code, j_skim, skim_pc);
         patch(&mut code, j_rev_skim, rev_pc);
         code
+    }
+
+    fn build_test_v2_skim_pair_code(
+        token: Address,
+        reserve0: U256,
+        reserve1: U256,
+        payout_amount: U256,
+    ) -> Vec<u8> {
+        build_test_v2_skim_pair_code_with_quote(
+            token,
+            reserve0,
+            reserve1,
+            payout_amount,
+            payout_amount,
+        )
+    }
+
+    fn attach_independent_quote_flow_to_v2_skim(catalog: &mut SelectorNativeCatalog) {
+        let quote_flow_json: Value = serde_json::json!({
+            "version": 1,
+            "steps": [
+                {
+                    "id": "quote",
+                    "requirements": { "transports": ["eth-call"] },
+                    "requests": [
+                        {
+                            "id": "quoted",
+                            "kind": "eth-call",
+                            "to": "$target",
+                            "data": {
+                                "op": "encode",
+                                "args": ["claimQuoteRead", "quoteSkim()", []]
+                            },
+                            "completion": "return-data"
+                        }
+                    ],
+                    "decode": [
+                        {
+                            "let": "quotedAmount",
+                            "value": {
+                                "op": "decodeCanonical",
+                                "args": [
+                                    "claimQuoteRead",
+                                    "quoteSkim()",
+                                    {
+                                        "op": "get",
+                                        "args": [
+                                            { "op": "returned", "args": ["quoted"] },
+                                            "data"
+                                        ]
+                                    },
+                                    0
+                                ]
+                            }
+                        },
+                        {
+                            "return": {
+                                "quotedSurplus": "$quotedAmount"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "result": "$steps.quote"
+        });
+        if let Some(fam) = catalog.families.get_mut("0xbc25cf77") {
+            for prog in &mut fam.programs {
+                if let DeclVal::Object(ref mut obj) = prog.raw {
+                    if obj.contains_key("surplusFlow") {
+                        if let Some(DeclVal::Object(ref mut values)) = obj.get_mut("values") {
+                            if let Some(DeclVal::Object(ref mut abi)) = values.get_mut("abi") {
+                                abi.insert(
+                                    "claimQuoteRead".to_string(),
+                                    json_value_to_decl_val(&serde_json::json!([
+                                        "function quoteSkim() view returns (uint256)"
+                                    ])),
+                                );
+                            }
+                        }
+                        obj.insert(
+                            "quoteFlow".to_string(),
+                            json_value_to_decl_val(&quote_flow_json),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Minimal payout pool calling `ERC20(token).transfer(msg.sender, amount)` and reverting on failure.
@@ -8004,6 +8348,9 @@ mod tests {
             catalog.families.contains_key("0xbc25cf77"),
             "selector-bc25cf77 claim family must exist in selector-native"
         );
+        // P0-10: Attach explicit independent declarative `quoteFlow` (`quoteSkim()`) so all 3
+        // values (`surplusFlow`, `quoteFlow`, REVM `skim`) come from independent sources.
+        attach_independent_quote_flow_to_v2_skim(&mut catalog);
 
         let synth_exit_prog_json: Value = serde_json::json!({
             "type": "execution",
@@ -9618,11 +9965,12 @@ mod tests {
         let exit_weth_out = U256::from(80_000_000_000_000_000u128);
 
         let erc20_code = build_test_erc20_code();
-        // Pool 1: balanceOf(pool) = 10.0, reserve0 = 9.0 -> natural = 1.0, but skim only pays 0.9!
-        let shortfall_pair_code = build_test_v2_skim_pair_code(
+        // Pool 1: balanceOf(pool) = 10.0, reserve0 = 9.0 -> natural = 1.0, quote = 1.0, but skim only pays 0.9!
+        let shortfall_pair_code = build_test_v2_skim_pair_code_with_quote(
             claim_token,
             natural_surplus * U256::from(9u64),
             U256::ZERO,
+            natural_surplus,
             shortfall_actual,
         );
         // Pool 2: no getReserves() implementation (reverts on getReserves, only blindly pays on skim)!
@@ -9688,7 +10036,11 @@ mod tests {
         let selector_native_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("listener/src/searcher/venues/selector-native");
-        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&selector_native_root)?);
+        let catalog_no_quote = Arc::new(SelectorNativeCatalog::load_from_dir(&selector_native_root)?);
+        let mut catalog_with_quote_raw =
+            SelectorNativeCatalog::load_from_dir(&selector_native_root)?;
+        attach_independent_quote_flow_to_v2_skim(&mut catalog_with_quote_raw);
+        let catalog = Arc::new(catalog_with_quote_raw);
 
         let key_shortfall = format!("claim:0xbc25cf77:{claim_target_shortfall:#x}:{claim_token:#x}");
         let key_no_reserves =
@@ -9870,6 +10222,37 @@ mod tests {
             quote_overlay: Arc::new(overlay),
         };
 
+        // Case 0 (P0-10): Claim program WITHOUT independent `quoteFlow` MUST FAIL CLOSED
+        // (`claim_missing_independent_quote_proof`), return `None` from `resolve_claim_input`,
+        // and NEVER construct `VerifiedThreeWayClaimProof` by copying `natural_surplus`!
+        let provider_no_quote = ReadyClaimOpportunityProvider::new(
+            Arc::clone(&ready_runtime),
+            catalog_no_quote,
+            Arc::clone(&revm),
+            BOTVM_EXECUTOR,
+            BOTVM_OWNER,
+            WETH_ADDRESS,
+        );
+        assert!(
+            provider_no_quote
+                .resolve_claim_input(&key_shortfall, claim_target_shortfall, 26_708_684, &snapshot)
+                .is_none(),
+            "P0-10: Claim without independent quoteFlow MUST return None and refuse to build VerifiedThreeWayClaimProof"
+        );
+        let err_no_quote = provider_no_quote
+            .resolve_claim_input_detailed(
+                &key_shortfall,
+                claim_target_shortfall,
+                26_708_684,
+                &snapshot,
+            )
+            .err()
+            .ok_or_else(|| "expected missing quoteFlow rejection".to_string())?;
+        assert!(
+            err_no_quote.contains("claim_missing_independent_quote_proof"),
+            "expected claim_missing_independent_quote_proof, got: {err_no_quote}"
+        );
+
         let provider = ReadyClaimOpportunityProvider::new(
             ready_runtime,
             catalog,
@@ -9879,7 +10262,7 @@ mod tests {
             WETH_ADDRESS,
         );
 
-        // Case 1: Shortfall (`natural = 1.0`, `actual = 0.9`) MUST fail conservation check!
+        // Case 1: Shortfall (`natural = 1.0`, `quoted = 1.0`, `actual = 0.9`) MUST fail conservation check!
         let err_shortfall = provider
             .resolve_claim_input_detailed(&key_shortfall, claim_target_shortfall, 26_708_684, &snapshot)
             .err()
@@ -10499,6 +10882,202 @@ mod tests {
         assert_eq!(opps[1].gap_verdict, "DRY_RUN_SIGNED_READY");
         assert!(!opps[1].submitted);
         assert!(opps[1].tx_hash.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_p0_14_servo_nested_txs_populates_submission_context_identically_to_r1(
+    ) -> Result<(), String> {
+        let to1 = address!("1111111111111111111111111111111111111111");
+        let to2 = address!("2222222222222222222222222222222222222222");
+        let (_, raw1) = sign_eip1559_raw_tx(
+            [0x11; 32],
+            1,
+            0,
+            1_000_000_000,
+            30_000_000_000,
+            150_000,
+            to1,
+            U256::ZERO,
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+        )?;
+        let (_, raw2) = sign_eip1559_raw_tx(
+            [0x22; 32],
+            1,
+            1,
+            1_000_000_000,
+            30_000_000_000,
+            180_000,
+            to2,
+            U256::ZERO,
+            &[0x12, 0x34, 0x56, 0x78],
+        )?;
+        let h1 = keccak256(&raw1);
+        let h2 = keccak256(&raw2);
+        let raw1_hex = format!("0x{}", hex::encode(&raw1));
+        let raw2_hex = format!("0x{}", hex::encode(&raw2));
+
+        // Nested SERVO bundle payload with NO top-level `rawTx` (only nested `bundle.txs` mixing
+        // raw hex strings and `{ "rawTx": ... }` objects — exact Astra Round 2 counterexample!).
+        let servo_json = serde_json::json!({
+            "orderId": "servo-nested-42",
+            "bundle": {
+                "txs": [
+                    raw1_hex,
+                    { "rawTx": raw2_hex }
+                ]
+            }
+        });
+        let servo_payload_str = servo_json.to_string();
+
+        // Parse via R1's exact parser:
+        let mut r1_parsed = ParsedVictimHintPayload::default();
+        extract_victim_hint_from_json_value(&servo_json, &mut r1_parsed);
+        let r1_raw_txs: Vec<Bytes> = r1_parsed
+            .calls
+            .iter()
+            .filter_map(|c| c.raw_tx.clone())
+            .collect();
+        assert_eq!(r1_raw_txs, vec![raw1.clone(), raw2.clone()]);
+
+        // Build `SubmissionContext` for the exact same SERVO task:
+        let topo = StaticTopology::build(1, "p0-14-fp", SYNTH_PARENT_HASH, Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_708_683,
+            block_hash: SYNTH_PARENT_HASH,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_217_588,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let task = OpportunityTask {
+            task_id: 42,
+            source: OpportunitySource::Servo,
+            stream_name: "servo".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: snap,
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Servo {
+                order_id: "servo-nested-42".into(),
+                target_block: 26_708_684,
+                raw_payload: servo_payload_str,
+            }),
+            channel_hint: Some(WaveChannelKind::Servo),
+            received_at_ms: 1_798_217_590_000,
+            target_block: Some(26_708_684),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let sub_ctx = UnifiedOpportunityEvaluator::build_submission_context_for_task(&task);
+        assert!(sub_ctx.requires_victim_context);
+        assert_eq!(sub_ctx.target_channels, vec![WaveChannelKind::Servo]);
+        assert_eq!(
+            sub_ctx.victim_raw_txs, r1_raw_txs,
+            "P0-14: SubmissionContext.victim_raw_txs MUST match R1's nested SERVO txs identically!"
+        );
+        assert_eq!(sub_ctx.victim_tx_hashes, vec![h1, h2]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p0_02_and_p0_07_error_classification_separates_victim_tx_invalid_from_fatal_infra(
+    ) -> Result<(), String> {
+        let _hot_test_guard = HOT_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        // 1. Static classifier invariants:
+        assert!(is_fatal_infra_error("revm_infra_error:r2_probe:mdbx_read_txn_error"));
+        assert!(is_fatal_infra_error("ThreadDisciplineViolation: called on tokio-runtime-worker"));
+        assert!(is_fatal_infra_error("MdbxUnavailable: env missing"));
+        assert!(is_fatal_infra_error("mdbx_read_txn_error: MDBX_MAP_RESIZED"));
+        assert!(!is_victim_tx_validation_error("mdbx_read_txn_error: invalid_nonce"));
+
+        assert!(is_victim_tx_validation_error("tx_validation:NonceTooHigh"));
+        assert!(is_victim_tx_validation_error("malformed_raw_tx:rlp decode failed"));
+        assert!(is_victim_tx_validation_error("transaction validation error: nonce 7 too high, expected 6"));
+        assert!(is_victim_tx_validation_error("transaction validation error: lack of funds (1) for max fee (6000000000000000)"));
+        assert!(is_victim_tx_validation_error("transaction validation error: gas price is less than basefee"));
+        assert!(is_victim_tx_validation_error("transaction validation error: caller gas limit more than block"));
+        assert!(is_victim_tx_validation_error("transaction validation error: reject transactions from senders with deployed code"));
+
+        // 2. End-to-end `RevmVictimTxR1Simulator`: wrong nonce / underfunded / below-basefee /
+        //    EIP-3607 ALL convert into `Ok(VictimTxR1Outcome { ok: false, status: false, r1_executed: false, reason: Some("victim_tx_invalid:...") })`!
+        let target = address!("4444444444444444444444444444444444444444");
+        let (sender, raw_tx) = sign_eip1559_raw_tx(
+            [0x55; 32],
+            1,
+            7, // nonce 7
+            1_000_000_000,
+            30_000_000_000,
+            200_000,
+            target,
+            U256::ZERO,
+            &[0x01, 0x02],
+        )?;
+        let tx_hash = keccak256(&raw_tx);
+        let revm = seed_memory_revm(
+            SYNTH_PARENT_HASH,
+            26_708_683,
+            &[
+                (
+                    sender,
+                    6, // state nonce 6 != tx nonce 7!
+                    U256::from(10_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (target, 1, U256::ZERO, Some(&[0x00]), Vec::new()),
+            ],
+        )?;
+        let sim = RevmVictimTxR1Simulator::new(revm);
+        let target_env = WireTargetEnv {
+            number: 26_708_684,
+            timestamp: 1_798_217_600,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: Address::repeat_byte(0xee),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let payload = OrderflowPayload::PublicMempool {
+            tx_hash,
+            from: sender,
+            to: Some(target),
+            raw_tx,
+        };
+        let cancel = AtomicBool::new(false);
+        let outcome = sim.simulate_victim_r1(&VictimTxR1Request {
+            source: OpportunitySource::PublicMempool,
+            chain_id: 1,
+            parent_block: 26_708_683,
+            parent_hash: SYNTH_PARENT_HASH,
+            target_env: &target_env,
+            payload: &payload,
+            base_overrides: &[],
+            hot_pool_tier: HotPoolTier::BestEffortMempool,
+            permit_already_held: false,
+            deadline_ms_from_now: Some(500),
+            cancel_flag: &cancel,
+        })?;
+        assert!(!outcome.ok && !outcome.status && !outcome.r1_executed);
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("victim_tx_invalid:")),
+            "P0-07: wrong nonce tx must return Ok(victim_tx_invalid:...), got: {:?}",
+            outcome.reason
+        );
 
         Ok(())
     }

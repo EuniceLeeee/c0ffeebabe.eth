@@ -93,31 +93,33 @@ pub use shutdown::{
     InFlightFrameGuard, OrderedShutdownReport, ShutdownCoordinator, DEFAULT_SIGTERM_DRAIN_TIMEOUT,
 };
 
+pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION: u8 = 1;
 pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA: &str = "orderflow-payload-provenance/v1";
 pub const ORDERFLOW_PAYLOADS_FILENAME: &str = "payloads.jsonl";
 
 /// Lossless companion payload provenance record written to `orderflow-journal/payloads.jsonl`
 /// (`0600`) alongside the 48-byte binary orderflow journal so replay of PublicMempool /
 /// MEV-Blocker / SERVO / MEV-Share victim payloads is 100% lossless (`G-03`).
+///
+/// Field names and types match `mev_contracts::CanonicalOrderflowPayloadRecord` 1:1.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OrderflowPayloadProvenanceRecord {
-    pub schema: String,
-    pub run_id: String,
-    pub source: OrderflowTxSource,
+    pub schema_version: u8,
+    pub stream_source: String,
     pub head_block: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_block: Option<u64>,
-    pub seen_at_ms: u64,
-    pub tx_hash: String,
+    pub observed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_tx_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_input_json: Option<serde_json::Value>,
+    pub raw_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mev_share_hint_json: Option<serde_json::Value>,
+    pub simulated_call: Option<mev_contracts::SimulatedCallPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_payload_json: Option<String>,
+    pub mev_share_hint_json: Option<String>,
 }
 
 /// Reads and parses all companion orderflow payload provenance records from `payloads.jsonl` (`G-03`).
@@ -576,7 +578,7 @@ impl UnifiedTelemetrySink {
     }
 
     /// Companion lossless JSONL provenance writer (`G-03`): appends real victim `raw_tx`,
-    /// `call_input`, `mev_share_hint`, or `raw_payload` into `orderflow-journal/payloads.jsonl`
+    /// `simulated_call`, `mev_share_hint_json`, or `raw_json` into `orderflow-journal/payloads.jsonl`
     /// (`0600`) alongside the 48-byte binary journal so replay is 100% lossless!
     pub fn record_orderflow_payload_provenance(
         &self,
@@ -586,15 +588,18 @@ impl UnifiedTelemetrySink {
             .raw_tx_hex
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0x");
-        let has_call_input = record.call_input_json.is_some();
-        let has_mev_share = record.mev_share_hint_json.is_some();
-        let has_raw_payload = record
-            .raw_payload_json
+        let has_simulated_call = record.simulated_call.is_some();
+        let has_mev_share = record
+            .mev_share_hint_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "{}" && s.trim() != "[]");
+        let has_raw_json = record
+            .raw_json
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty() && s.trim() != "{}");
-        if !has_raw_tx && !has_call_input && !has_mev_share && !has_raw_payload {
+        if !has_raw_tx && !has_simulated_call && !has_mev_share && !has_raw_json {
             return Err(
-                "orderflow payload provenance requires non-empty raw_tx_hex, call_input_json, mev_share_hint_json, or raw_payload_json"
+                "orderflow payload provenance requires non-empty raw_tx_hex, simulated_call, mev_share_hint_json, or raw_json"
                     .to_string(),
             );
         }
@@ -651,26 +656,46 @@ impl UnifiedTelemetrySink {
         target_block: Option<u64>,
         tx_hash: [u8; 32],
         raw_tx: Option<&[u8]>,
-        call_input_json: Option<serde_json::Value>,
-        mev_share_hint_json: Option<serde_json::Value>,
-        raw_payload_json: Option<&str>,
+        simulated_call: Option<mev_contracts::SimulatedCallPayload>,
+        mev_share_hint_json: Option<&str>,
+        raw_json: Option<&str>,
     ) -> Result<(), String> {
         let rec = OrderflowPayloadProvenanceRecord {
-            schema: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA.to_string(),
-            run_id: self.run_id.clone(),
-            source,
+            schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+            stream_source: source.as_str().to_string(),
             head_block,
             target_block,
-            seen_at_ms: self.clock.now_unix_ms(),
-            tx_hash: format!("0x{}", hex::encode(tx_hash)),
+            observed_at_ms: self.clock.now_unix_ms(),
+            tx_hash: Some(format!("0x{}", hex::encode(tx_hash))),
             raw_tx_hex: raw_tx
                 .filter(|b| !b.is_empty())
                 .map(|b| format!("0x{}", hex::encode(b))),
-            call_input_json,
-            mev_share_hint_json,
-            raw_payload_json: raw_payload_json.map(scrub_log_secrets),
+            raw_json: raw_json.map(scrub_log_secrets),
+            simulated_call,
+            mev_share_hint_json: mev_share_hint_json.map(scrub_log_secrets),
         };
         self.record_orderflow_payload_provenance(&rec)
+    }
+
+    fn record_orderflow_tx_admitted_in_journal(
+        &self,
+        head_block: u64,
+        source: OrderflowTxSource,
+        tx_hash: [u8; 32],
+        observed_at_ms: u64,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .orderflow_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut of) = *guard {
+            if let Err(err) = of.record_tx_admitted(head_block, source, tx_hash, observed_at_ms) {
+                let msg = format!("orderflow_journal record_tx_admitted failed: {err}");
+                self.record_io_error(msg.clone());
+                return Err(msg);
+            }
+        }
+        Ok(())
     }
 
     pub fn entry_mode(&self) -> EntryMode {
@@ -1578,10 +1603,8 @@ impl UnifiedTelemetrySink {
             }
         };
 
-        // P1-07: If any Step 4 / late error forced `effective_had_gap = true`, re-persist
-        // `orderflow-journal-close-receipt.json` with `clean = false` so disk receipt and
-        // `run-artifacts-manifest.json` stay 100% consistent!
         let mut adjusted_receipt = orderflow_receipt.cloned();
+        let mut persisted_unclean = false;
         if effective_had_gap {
             if let Some(ref mut rec) = adjusted_receipt {
                 if rec.clean {
@@ -1589,6 +1612,8 @@ impl UnifiedTelemetrySink {
                 }
                 if let Err(err) = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms) {
                     manifest_errors.push(err);
+                } else {
+                    persisted_unclean = true;
                 }
             }
         }
@@ -1598,7 +1623,7 @@ impl UnifiedTelemetrySink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let manifest = build_run_artifacts_manifest(
+        let mut manifest = match build_run_artifacts_manifest(
             self.entry_mode,
             &self.run_id,
             self.chain_id,
@@ -1614,9 +1639,92 @@ impl UnifiedTelemetrySink {
             distinct_traces,
             effective_had_gap,
             &manifest_errors,
-        )?;
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(ref mut rec) = adjusted_receipt {
+                    if rec.clean || !persisted_unclean {
+                        rec.clean = false;
+                        let _ = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms);
+                    }
+                }
+                return Err(format!("build_run_artifacts_manifest failed: {err}"));
+            }
+        };
+
+        // P1-07: If `build_run_artifacts_manifest` surfaced new errors (e.g., segment discovery
+        // failure or non-contiguous state-stream segments), force `had_gap = true` and
+        // `orderflow_journal.clean = false` AND persist the updated unclean receipt BEFORE
+        // writing and verifying `run-artifacts-manifest.json`!
+        if !manifest.state_stream_segments.contiguous {
+            let msg = format!(
+                "non-contiguous state-stream segments detected: {:?}",
+                manifest.state_stream_segments.files
+            );
+            if !manifest.flush_errors.contains(&msg) {
+                manifest.flush_errors.push(msg);
+            }
+            manifest.had_gap = true;
+        }
+        if manifest.had_gap || !manifest.flush_errors.is_empty() || !manifest.orderflow_journal.clean {
+            manifest.had_gap = true;
+            manifest.orderflow_journal.clean = false;
+            if let Some(ref mut rec) = adjusted_receipt {
+                if rec.clean || !persisted_unclean {
+                    rec.clean = false;
+                    if let Err(err) = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms) {
+                        if !manifest.flush_errors.contains(&err) {
+                            manifest.flush_errors.push(err);
+                        }
+                    } else {
+                        persisted_unclean = true;
+                    }
+                }
+            }
+        }
+
         let nonce = format!("{}-{now_ms}", std::process::id());
-        let _ = write_run_artifacts_manifest(&self.contract.run_dir, &manifest, &nonce)?;
+        if let Err(err) = write_run_artifacts_manifest(&self.contract.run_dir, &manifest, &nonce) {
+            if let Some(ref mut rec) = adjusted_receipt {
+                if rec.clean || !persisted_unclean {
+                    rec.clean = false;
+                    let _ = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms);
+                }
+            }
+            return Err(format!("write_run_artifacts_manifest failed: {err}"));
+        }
+
+        // P1-07: Verify the written manifest against disk artifacts immediately and propagate any
+        // verification error directly into `manifest.flush_errors` + `had_gap = true` + `clean = false`
+        // (which `ShutdownCoordinator` merges into `OrderedShutdownReport.errors`!).
+        if let Err(verify_err) = verify_run_artifacts_manifest(&self.contract.run_dir) {
+            let tagged = format!("manifest_verify_failed: {verify_err}");
+            if !manifest.flush_errors.contains(&tagged) {
+                manifest.flush_errors.push(tagged);
+            }
+            manifest.had_gap = true;
+            manifest.orderflow_journal.clean = false;
+            if let Some(ref mut rec) = adjusted_receipt {
+                if rec.clean || !persisted_unclean {
+                    rec.clean = false;
+                    if let Err(err) = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms) {
+                        if !manifest.flush_errors.contains(&err) {
+                            manifest.flush_errors.push(err);
+                        }
+                    }
+                }
+            }
+            let retry_nonce = format!("{}-{now_ms}-verify-err", std::process::id());
+            if let Err(write_err) =
+                write_run_artifacts_manifest(&self.contract.run_dir, &manifest, &retry_nonce)
+            {
+                let msg = format!("rewrite run-artifacts-manifest after verify error failed: {write_err}");
+                if !manifest.flush_errors.contains(&msg) {
+                    manifest.flush_errors.push(msg);
+                }
+            }
+        }
+
         *self.last_manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.clone());
         Ok(Some(manifest))
     }
@@ -1971,52 +2079,77 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         head_block: u64,
         event: &mev_contracts::OrderflowEvent,
     ) -> Result<(), String> {
+        let observed_at_ms = if event.received_at_ms > 0 {
+            event.received_at_ms
+        } else {
+            self.clock.now_unix_ms()
+        };
         match &event.payload {
             mev_contracts::OrderflowPayload::PublicMempool {
                 tx_hash, raw_tx, ..
-            } if !raw_tx.is_empty() => self.record_orderflow_payload_provenance_raw(
-                OrderflowTxSource::PublicMempool,
-                head_block,
-                event.target_block,
-                tx_hash.0,
-                Some(raw_tx.as_ref()),
-                None,
-                None,
-                None,
-            ),
-            mev_contracts::OrderflowPayload::SimulatedCall(call) => {
-                let call_input_json = serde_json::json!({
-                    "from": format!("{:#x}", call.from),
-                    "to": call.to.map(|a| format!("{a:#x}")),
-                    "data": format!("0x{}", hex::encode(&call.data)),
-                    "value": call.value.to_string(),
-                    "gasLimit": call.gas_limit,
-                    "maxFeePerGasWei": call.max_fee_per_gas_wei.to_string(),
-                    "nonce": call.nonce,
-                });
-                self.record_orderflow_payload_provenance_raw(
-                    OrderflowTxSource::PublicMempool,
+            } if !raw_tx.is_empty() => {
+                let rec = OrderflowPayloadProvenanceRecord {
+                    schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+                    stream_source: OrderflowTxSource::PublicMempool.as_str().to_string(),
                     head_block,
-                    call.target_block.or(event.target_block),
+                    target_block: event.target_block,
+                    observed_at_ms,
+                    tx_hash: Some(format!("{tx_hash:#x}")),
+                    raw_tx_hex: Some(format!("0x{}", hex::encode(raw_tx))),
+                    raw_json: None,
+                    simulated_call: None,
+                    mev_share_hint_json: None,
+                };
+                self.record_orderflow_payload_provenance(&rec)?;
+                self.record_orderflow_tx_admitted_in_journal(
+                    head_block,
+                    OrderflowTxSource::PublicMempool,
+                    tx_hash.0,
+                    observed_at_ms,
+                )
+            }
+            mev_contracts::OrderflowPayload::SimulatedCall(call) => {
+                let rec = OrderflowPayloadProvenanceRecord {
+                    schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+                    stream_source: OrderflowTxSource::PublicMempool.as_str().to_string(),
+                    head_block,
+                    target_block: call.target_block.or(event.target_block),
+                    observed_at_ms,
+                    tx_hash: Some(format!("{:#x}", call.tx_hash)),
+                    raw_tx_hex: None,
+                    raw_json: None,
+                    simulated_call: Some(call.clone()),
+                    mev_share_hint_json: None,
+                };
+                self.record_orderflow_payload_provenance(&rec)?;
+                self.record_orderflow_tx_admitted_in_journal(
+                    head_block,
+                    OrderflowTxSource::PublicMempool,
                     call.tx_hash.0,
-                    None,
-                    Some(call_input_json),
-                    None,
-                    None,
+                    observed_at_ms,
                 )
             }
             mev_contracts::OrderflowPayload::MevBlocker { tx_hash, hint_json }
                 if !hint_json.trim().is_empty() && hint_json.trim() != "{}" =>
             {
-                self.record_orderflow_payload_provenance_raw(
-                    OrderflowTxSource::MevBlocker,
+                let rec = OrderflowPayloadProvenanceRecord {
+                    schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+                    stream_source: OrderflowTxSource::MevBlocker.as_str().to_string(),
                     head_block,
-                    event.target_block,
+                    target_block: event.target_block,
+                    observed_at_ms,
+                    tx_hash: Some(format!("{tx_hash:#x}")),
+                    raw_tx_hex: None,
+                    raw_json: Some(scrub_log_secrets(hint_json)),
+                    simulated_call: None,
+                    mev_share_hint_json: None,
+                };
+                self.record_orderflow_payload_provenance(&rec)?;
+                self.record_orderflow_tx_admitted_in_journal(
+                    head_block,
+                    OrderflowTxSource::MevBlocker,
                     tx_hash.0,
-                    None,
-                    None,
-                    None,
-                    Some(hint_json.as_str()),
+                    observed_at_ms,
                 )
             }
             mev_contracts::OrderflowPayload::Servo {
@@ -2026,40 +2159,50 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             } if !raw_payload.trim().is_empty() && raw_payload.trim() != "{}" => {
                 let tx_hash_bytes = serde_json::from_str::<serde_json::Value>(raw_payload)
                     .ok()
-                    .and_then(|v| {
-                        v.get("txHash")
-                            .or_else(|| v.get("hash"))
-                            .and_then(|s| s.as_str())
-                            .and_then(|s| s.trim().parse::<alloy_primitives::B256>().ok())
-                    })
-                    .unwrap_or_else(|| alloy_primitives::keccak256(order_id.as_bytes()))
-                    .0;
-                self.record_orderflow_payload_provenance_raw(
-                    OrderflowTxSource::Servo,
+                    .and_then(|v| extract_first_json_tx_hash(&v))
+                    .unwrap_or_else(|| alloy_primitives::keccak256(order_id.as_bytes()).0);
+                let rec = OrderflowPayloadProvenanceRecord {
+                    schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+                    stream_source: OrderflowTxSource::Servo.as_str().to_string(),
                     head_block,
-                    Some(*target_block),
+                    target_block: Some(*target_block),
+                    observed_at_ms,
+                    tx_hash: Some(format!("0x{}", hex::encode(tx_hash_bytes))),
+                    raw_tx_hex: None,
+                    raw_json: Some(scrub_log_secrets(raw_payload)),
+                    simulated_call: None,
+                    mev_share_hint_json: None,
+                };
+                self.record_orderflow_payload_provenance(&rec)?;
+                self.record_orderflow_tx_admitted_in_journal(
+                    head_block,
+                    OrderflowTxSource::Servo,
                     tx_hash_bytes,
-                    None,
-                    None,
-                    None,
-                    Some(raw_payload.as_str()),
+                    observed_at_ms,
                 )
             }
             mev_contracts::OrderflowPayload::MevShare {
                 hint_hash,
                 logs_json,
             } if !logs_json.trim().is_empty() => {
-                let hint_val = serde_json::from_str::<serde_json::Value>(logs_json)
-                    .unwrap_or_else(|_| serde_json::Value::String(logs_json.clone()));
-                self.record_orderflow_payload_provenance_raw(
-                    OrderflowTxSource::MevShare,
+                let rec = OrderflowPayloadProvenanceRecord {
+                    schema_version: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION,
+                    stream_source: OrderflowTxSource::MevShare.as_str().to_string(),
                     head_block,
-                    event.target_block,
+                    target_block: event.target_block,
+                    observed_at_ms,
+                    tx_hash: Some(format!("{hint_hash:#x}")),
+                    raw_tx_hex: None,
+                    raw_json: None,
+                    simulated_call: None,
+                    mev_share_hint_json: Some(scrub_log_secrets(logs_json)),
+                };
+                self.record_orderflow_payload_provenance(&rec)?;
+                self.record_orderflow_tx_admitted_in_journal(
+                    head_block,
+                    OrderflowTxSource::MevShare,
                     hint_hash.0,
-                    None,
-                    None,
-                    Some(hint_val),
-                    None,
+                    observed_at_ms,
                 )
             }
             _ => Ok(()),
@@ -2069,6 +2212,71 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
     fn execute_ordered_shutdown(&self, had_gap: bool) -> Result<Vec<ShutdownPhase>, String> {
         let report = self.execute_ordered_shutdown_with_hooks(had_gap, || {}, |_| Ok(()))?;
         Ok(report.phases)
+    }
+}
+
+fn extract_first_json_tx_hash(val: &serde_json::Value) -> Option<[u8; 32]> {
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if let Ok(h) = s.trim().parse::<alloy_primitives::B256>() {
+                        return Some(h.0);
+                    }
+                    if let Some(hex_body) = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")) {
+                        if let Ok(raw) = hex::decode(hex_body) {
+                            if raw.len() >= 16 {
+                                return Some(alloy_primitives::keccak256(&raw).0);
+                            }
+                        }
+                    }
+                } else if let Some(h) = extract_first_json_tx_hash(item) {
+                    return Some(h);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(obj) => {
+            for key in ["txHash", "tx_hash", "hash"] {
+                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+                    if let Ok(h) = s.trim().parse::<alloy_primitives::B256>() {
+                        return Some(h.0);
+                    }
+                }
+            }
+            for raw_key in [
+                "rawTx",
+                "raw_tx",
+                "raw",
+                "rawTransaction",
+                "signedTx",
+                "signedTransaction",
+                "tx",
+            ] {
+                if let Some(v) = obj.get(raw_key) {
+                    if let Some(s) = v.as_str() {
+                        if let Some(hex_body) = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")) {
+                            if let Ok(raw) = hex::decode(hex_body) {
+                                if raw.len() >= 16 {
+                                    return Some(alloy_primitives::keccak256(&raw).0);
+                                }
+                            }
+                        }
+                    } else if let Some(h) = extract_first_json_tx_hash(v) {
+                        return Some(h);
+                    }
+                }
+            }
+            for nested_key in ["txs", "transactions", "bundle", "body", "order", "params"] {
+                if let Some(v) = obj.get(nested_key) {
+                    if let Some(h) = extract_first_json_tx_hash(v) {
+                        return Some(h);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -2163,7 +2371,7 @@ mod tests {
             )
             .is_err());
 
-        // G-03: Persist real raw_tx, call_input, and mev_share_hint into orderflow-journal/payloads.jsonl (0600)!
+        // G-03: Persist real raw_tx, simulated_call, and mev_share_hint_json into orderflow-journal/payloads.jsonl (0600)!
         sink.record_orderflow_payload_provenance_raw(
             OrderflowTxSource::PublicMempool,
             26_708_684,
@@ -2181,8 +2389,18 @@ mod tests {
             Some(26_708_685),
             [0xbb; 32],
             None,
-            Some(serde_json::json!({"from": "0x1111111111111111111111111111111111111111", "data": "0xdeadbeef"})),
-            Some(serde_json::json!({"logs": [{"address": "0x2222222222222222222222222222222222222222"}]})),
+            Some(mev_contracts::SimulatedCallPayload {
+                tx_hash: alloy_primitives::B256::from([0xbb; 32]),
+                from: alloy_primitives::Address::repeat_byte(0x11),
+                to: Some(alloy_primitives::Address::repeat_byte(0x22)),
+                data: alloy_primitives::Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                value: alloy_primitives::U256::ZERO,
+                gas_limit: 200_000,
+                max_fee_per_gas_wei: 20_000_000_000,
+                nonce: 1,
+                target_block: Some(26_708_685),
+            }),
+            Some(r#"{"logs":[{"address":"0x2222222222222222222222222222222222222222"}]}"#),
             None,
         )
         .expect("record mev-share hint provenance");
@@ -2195,11 +2413,21 @@ mod tests {
             let mode = fs::metadata(&payloads_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "G-03: payloads.jsonl MUST have mode 0600");
         }
+        let raw_lines = fs::read_to_string(&payloads_path).expect("read payloads raw");
+        assert!(raw_lines.contains("\"schema_version\":1"));
+        assert!(raw_lines.contains("\"stream_source\":\"public-mempool\""));
+        assert!(raw_lines.contains("\"observed_at_ms\":"));
+        assert!(raw_lines.contains("\"raw_tx_hex\":\"0x02f80102\""));
+        assert!(raw_lines.contains("\"simulated_call\":"));
+        assert!(raw_lines.contains("\"mev_share_hint_json\":"));
+
         let parsed = read_orderflow_payload_provenance_jsonl(&payloads_path)
             .expect("read back payloads.jsonl");
         assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].schema_version, ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION);
+        assert_eq!(parsed[0].stream_source, "public-mempool");
         assert_eq!(parsed[0].raw_tx_hex.as_deref(), Some("0x02f80102"));
-        assert!(parsed[1].call_input_json.is_some());
+        assert!(parsed[1].simulated_call.is_some());
         assert!(parsed[1].mev_share_hint_json.is_some());
 
         // P1-07: Injected Step 2 flush error STILL runs Steps 3, 4, 5 AND forces `had_gap = true` & `clean = false`!
@@ -2216,6 +2444,7 @@ mod tests {
             .flush_errors
             .iter()
             .any(|e| e.contains("injected_step2_drain_error")));
+        assert_eq!(report.errors, report.flush_errors);
         assert!(
             report.orderflow_receipt.as_ref().is_some_and(|r| !r.clean),
             "P1-07: orderflow receipt MUST be marked clean=false"
@@ -2231,6 +2460,209 @@ mod tests {
             .expect("on-disk manifest & unclean receipt must stay self-consistent");
         assert!(verified.had_gap);
         assert!(!verified.orderflow_journal.clean);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_07_manifest_error_propagates_into_ordered_shutdown_report_and_forces_gap_and_unclean() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_p1_07_manifest_err_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Replay,
+            contract,
+            Arc::new(mev_contracts::VirtualClock::new(1_798_260_100_000)),
+            "run-p1-07-manifest-err".to_string(),
+            1,
+        );
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open full sink");
+
+        // Inject a non-contiguous rotated state-stream segment on disk (skipping `.0001.jsonl`)
+        // so manifest build/verification MUST detect an error during Step 4!
+        fs::write(dir.join("state-stream-frames.0002.jsonl"), "{\"corrupt\":true}\n")
+            .expect("write non-contiguous segment");
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("shutdown finishes all 5 steps and propagates manifest error");
+        assert_eq!(report.phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
+        assert!(
+            report.had_gap,
+            "P1-07: manifest error MUST force OrderedShutdownReport.had_gap = true"
+        );
+        assert!(
+            !report.errors.is_empty(),
+            "P1-07: manifest error MUST propagate into OrderedShutdownReport.errors"
+        );
+        assert_eq!(report.errors, report.flush_errors);
+        assert!(
+            report.orderflow_receipt.as_ref().is_some_and(|r| !r.clean),
+            "P1-07: manifest error MUST force orderflow_receipt.clean = false"
+        );
+        assert!(report.into_strict_result().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g03_record_orderflow_event_writes_payloads_jsonl_and_48b_binary_journal_in_lockstep() {
+        use mev_contracts::{
+            HotPoolTier, OrderflowEvent, OrderflowPayload, OrderflowStreamKind,
+            SimulatedCallPayload,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_g03_lockstep_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Replay,
+            contract,
+            Arc::new(mev_contracts::VirtualClock::new(1_798_260_200_000)),
+            "run-g03-lockstep".to_string(),
+            1,
+        );
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open full sink");
+
+        let h_mem = alloy_primitives::B256::repeat_byte(0x11);
+        let h_sim = alloy_primitives::B256::repeat_byte(0x22);
+        let h_mb = alloy_primitives::B256::repeat_byte(0x33);
+        let h_servo = alloy_primitives::B256::repeat_byte(0x44);
+        let h_ms = alloy_primitives::B256::repeat_byte(0x55);
+
+        let events = vec![
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::PublicMempool,
+                stream_name: "public-mempool".into(),
+                tier: HotPoolTier::BestEffortMempool,
+                connection_epoch: 1,
+                seq: 1,
+                target_block: Some(26_708_685),
+                received_at_ms: 1_798_260_200_001,
+                payload: OrderflowPayload::PublicMempool {
+                    tx_hash: h_mem,
+                    from: alloy_primitives::Address::repeat_byte(0x01),
+                    to: Some(alloy_primitives::Address::repeat_byte(0x02)),
+                    raw_tx: alloy_primitives::Bytes::from_static(&[0x02, 0xf8, 0x01, 0x02]),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::PublicMempool,
+                stream_name: "public-mempool".into(),
+                tier: HotPoolTier::BestEffortMempool,
+                connection_epoch: 1,
+                seq: 2,
+                target_block: Some(26_708_685),
+                received_at_ms: 1_798_260_200_002,
+                payload: OrderflowPayload::SimulatedCall(SimulatedCallPayload {
+                    tx_hash: h_sim,
+                    from: alloy_primitives::Address::repeat_byte(0x03),
+                    to: Some(alloy_primitives::Address::repeat_byte(0x04)),
+                    data: alloy_primitives::Bytes::from_static(&[0xab, 0xcd]),
+                    value: alloy_primitives::U256::ZERO,
+                    gas_limit: 150_000,
+                    max_fee_per_gas_wei: 15_000_000_000,
+                    nonce: 2,
+                    target_block: Some(26_708_685),
+                }),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::MevBlocker,
+                stream_name: "mev-blocker".into(),
+                tier: HotPoolTier::BestEffortMempool,
+                connection_epoch: 1,
+                seq: 3,
+                target_block: Some(26_708_685),
+                received_at_ms: 1_798_260_200_003,
+                payload: OrderflowPayload::MevBlocker {
+                    tx_hash: h_mb,
+                    hint_json: r#"{"txHash":"0x3333333333333333333333333333333333333333333333333333333333333333"}"#.into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::Servo,
+                stream_name: "servo".into(),
+                tier: HotPoolTier::HighPriority,
+                connection_epoch: 1,
+                seq: 4,
+                target_block: Some(26_708_685),
+                received_at_ms: 1_798_260_200_004,
+                payload: OrderflowPayload::Servo {
+                    order_id: "servo-1".into(),
+                    target_block: 26_708_685,
+                    raw_payload: format!(r#"{{"txs":[{{"txHash":"{h_servo:#x}"}}]}}"#),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::MevShare,
+                stream_name: "mev-share".into(),
+                tier: HotPoolTier::HighPriority,
+                connection_epoch: 1,
+                seq: 5,
+                target_block: Some(26_708_685),
+                received_at_ms: 1_798_260_200_005,
+                payload: OrderflowPayload::MevShare {
+                    hint_hash: h_ms,
+                    logs_json: r#"{"logs":[{"address":"0x1111111111111111111111111111111111111111"}]}"#.into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+        ];
+
+        for ev in &events {
+            sink.record_orderflow_payload_provenance_event(26_708_684, ev)
+                .expect("record orderflow event");
+        }
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("clean shutdown");
+        assert!(!report.had_gap);
+        assert!(report.errors.is_empty());
+
+        let payloads = read_orderflow_payload_provenance_jsonl(
+            &dir.join("orderflow-journal").join(ORDERFLOW_PAYLOADS_FILENAME),
+        )
+        .expect("read payloads.jsonl");
+        assert_eq!(payloads.len(), 5);
+        assert_eq!(payloads[0].stream_source, "public-mempool");
+        assert_eq!(payloads[1].stream_source, "public-mempool");
+        assert_eq!(payloads[2].stream_source, "mev-blocker");
+        assert_eq!(payloads[3].stream_source, "servo");
+        assert_eq!(payloads[4].stream_source, "mev-share");
+        assert!(payloads[0].raw_tx_hex.is_some());
+        assert!(payloads[1].simulated_call.is_some());
+        assert!(payloads[2].raw_json.is_some());
+        assert!(payloads[3].raw_json.is_some());
+        assert!(payloads[4].mev_share_hint_json.is_some());
+
+        let journal_integrity = read_orderflow_journal_dir(&dir.join("orderflow-journal"))
+            .expect("decode 48B binary orderflow journal");
+        let admitted_hashes: Vec<[u8; 32]> = journal_integrity
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                OrderflowJournalRecord::TxAdmitted { hash, .. } => Some(*hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            admitted_hashes,
+            vec![h_mem.0, h_sim.0, h_mb.0, h_servo.0, h_ms.0],
+            "G-03: 48-byte binary journal TxAdmitted records MUST stay 1:1 with payloads.jsonl!"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
