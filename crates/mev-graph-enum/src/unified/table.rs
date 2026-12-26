@@ -23,7 +23,7 @@ use mev_contracts::recording_facts::{
 use mev_contracts::snapshot::{BlockSnapshot, StaticTopology};
 use num_bigint::BigUint;
 
-use crate::closure::FrozenClosureTable;
+use crate::closure::{EffectiveClosureState, FrozenClosureTable};
 use crate::econ_rules::{
     biguint_ratio_f64, derive_bidirectional_extra_marks, evaluate_overlay_edge_valuation,
     expand_disabled_edges_preserving_fresh_quotes, filter_passive_edges_against_active, EdgeQuote,
@@ -206,8 +206,10 @@ impl FrameOverlayLayer {
 /// Holds:
 /// - Zero-copy `Option<Arc<StaticTopology>>` (R-28);
 /// - Immutable flat pre-sorted `CsrAdj` outgoing/incoming arrays inside `JointDfsSessionHandle`;
-/// - Lock-free `ArcSwap<Option<Arc<FrozenClosureTable>>>` updated atomically in ~100 ns on
-///   `BULK_POOL` under `session.read()` (R-22);
+/// - SINGLE authoritative lock-free `Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>` shared
+///   directly with `JointSessionState` (`P0-06`) — zero dual-cache split, updated atomically in
+///   ~100 ns on `BULK_POOL` under `session.read()` (R-22);
+/// - Optional 2-Pool-Core mask applied ONLY when `!query.allow_repeated_pools` (`P0-04`);
 /// - Incremental `TokenAdjOverride` projection cache for zero-copy per-frame overlay layering.
 pub struct UnifiedEnumTable {
     base_revision: u64,
@@ -226,7 +228,8 @@ pub struct UnifiedEnumTable {
     public_quote_edge_ids: BTreeSet<String>,
     weth_address: Address,
     session: Arc<JointDfsSessionHandle>,
-    closure_table: ArcSwap<Option<Arc<FrozenClosureTable>>>,
+    /// Exact same `Arc<ArcSwap<...>>` owned by `JointSessionState` (`P0-06` — ONE authority!).
+    effective_state: Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>,
     overlay_cache: RwLock<UnifiedOverlayCache>,
 }
 
@@ -428,13 +431,10 @@ impl UnifiedEnumTable {
         }
         extra_offsets.push(extra_pools.len() as u32);
 
-        // Pass 1.5: Exact lossless fixed-point 2-Pool-Core peeling (matching production
-        // `lossless-2pool-core.ts`!). Any token that lacks a resource-disjoint `(e_in, e_out)`
-        // pair across ALL conversion edges in `input.edges` can mathematically NEVER appear on any
-        // simple cycle (`allow_repeated_pools == false`), even with dynamic R2 overlays!
-        // All edge slots remain addressable for Stage 3 / overlay admission; dead-end 1-pool leaves
-        // are simply excluded from base `FrozenClosureTable` upper bounds so dust leaf quotes never
-        // pollute hub upper bounds or 5-6 hop deep search!
+        // Pass 1.5 (`P0-04`): Compute lossless fixed-point 2-Pool-Core mask separately WITHOUT
+        // dropping edges from `JointSessionState`! The full topology stays live for queries with
+        // `allow_repeated_pools == true`, while `!allow_repeated_pools` applies `core_alive` inside
+        // `FrozenClosureTable` so 1-pool dead-end leaves never pollute hub upper bounds.
         let core_alive = compute_lossless_two_pool_core(
             &from_vec,
             &to_vec,
@@ -445,7 +445,8 @@ impl UnifiedEnumTable {
             token_addrs.len(),
         );
 
-        // Pass 2: Materialize exact 0-wei base quote rational rates & marks for core live edges.
+        // Pass 2 (`P0-03`): Decouple executable raw quotes (`amt_in > 0 && amt_out > 0` => `has_value = 1`)
+        // from WETH `token_marks`! NEVER drop a valid executable edge because a token lacks a WETH mark!
         let mut has_value_vec: Vec<u8> = Vec::with_capacity(edge_count);
         let mut val_float_vec: Vec<f64> = Vec::with_capacity(edge_count);
         let mut quote_float_vec: Vec<f64> = Vec::with_capacity(edge_count);
@@ -457,52 +458,66 @@ impl UnifiedEnumTable {
         for (slot_usize, spec) in input.edges.iter().enumerate() {
             let is_disabled = input.base_disabled_edge_ids.contains(&spec.edge_id)
                 || standby_edge_ids.contains(&spec.edge_id)
-                || !spec.conversion
-                || !core_alive[slot_usize];
+                || !spec.conversion;
 
             let mut admitted_base = false;
             if !is_disabled {
                 if let Some(&(amt_in, amt_out)) = input.base_quotes.get(&spec.edge_id) {
                     if !amt_in.is_zero() && !amt_out.is_zero() {
-                        if let (Some(m_in), Some(m_out)) =
-                            (base_marks.get(&spec.token_in), base_marks.get(&spec.token_out))
-                        {
-                            if m_in.is_valid() && m_out.is_valid() {
-                                let rn = u256_to_biguint(amt_out);
-                                let rd = u256_to_biguint(amt_in);
+                        let rn = u256_to_biguint(amt_out);
+                        let rd = u256_to_biguint(amt_in);
+                        let qf = fast_positive_ratio_float(&rn, &rd);
+
+                        bigint_offsets.push(bigint_words.len() as u32);
+                        bigint_words.extend_from_slice(&rn.to_u32_digits());
+                        bigint_offsets.push(bigint_words.len() as u32);
+                        bigint_words.extend_from_slice(&rd.to_u32_digits());
+
+                        let val_opt = match (
+                            base_marks.get(&spec.token_in),
+                            base_marks.get(&spec.token_out),
+                        ) {
+                            (Some(m_in), Some(m_out)) if m_in.is_valid() && m_out.is_valid() => {
                                 let vn = &rn * &m_out.num * &m_in.den;
                                 let vd = &rd * &m_out.den * &m_in.num;
-                                let qf = fast_positive_ratio_float(&rn, &rd);
                                 let vf = fast_positive_ratio_float(&vn, &vd);
-
-                                bigint_offsets.push(bigint_words.len() as u32);
-                                bigint_words.extend_from_slice(&rn.to_u32_digits());
-                                bigint_offsets.push(bigint_words.len() as u32);
-                                bigint_words.extend_from_slice(&rd.to_u32_digits());
-                                bigint_offsets.push(bigint_words.len() as u32);
-                                bigint_words.extend_from_slice(&vn.to_u32_digits());
-                                bigint_offsets.push(bigint_words.len() as u32);
-                                bigint_words.extend_from_slice(&vd.to_u32_digits());
-
-                                has_value_vec.push(1);
-                                val_float_vec.push(if vf.is_finite() && vf > 0.0 {
-                                    vf
-                                } else {
-                                    f64::NAN
-                                });
-                                quote_float_vec.push(if qf.is_finite() && qf > 0.0 {
-                                    qf
-                                } else {
-                                    f64::NAN
-                                });
-                                let f_id = from_vec[slot_usize] as usize;
-                                let t_id = to_vec[slot_usize] as usize;
-                                let p_id = pool_vec[slot_usize];
-                                token_live_pools[f_id].insert(p_id);
-                                token_live_pools[t_id].insert(p_id);
-                                admitted_base = true;
+                                Some((vn, vd, vf))
                             }
+                            _ => None,
+                        };
+
+                        if let Some((vn, vd, vf)) = val_opt {
+                            bigint_offsets.push(bigint_words.len() as u32);
+                            bigint_words.extend_from_slice(&vn.to_u32_digits());
+                            bigint_offsets.push(bigint_words.len() as u32);
+                            bigint_words.extend_from_slice(&vd.to_u32_digits());
+                            val_float_vec.push(if vf.is_finite() && vf > 0.0 {
+                                vf
+                            } else {
+                                f64::NAN
+                            });
+                        } else {
+                            // Executable quote without WETH mark: keep empty `val_n/val_d` (`has_val = false`)!
+                            let pos = bigint_words.len() as u32;
+                            bigint_offsets.push(pos);
+                            bigint_offsets.push(pos);
+                            val_float_vec.push(f64::NAN);
                         }
+
+                        has_value_vec.push(1);
+                        quote_float_vec.push(if qf.is_finite() && qf > 0.0 {
+                            qf
+                        } else {
+                            f64::NAN
+                        });
+                        if core_alive[slot_usize] {
+                            let f_id = from_vec[slot_usize] as usize;
+                            let t_id = to_vec[slot_usize] as usize;
+                            let p_id = pool_vec[slot_usize];
+                            token_live_pools[f_id].insert(p_id);
+                            token_live_pools[t_id].insert(p_id);
+                        }
+                        admitted_base = true;
                     }
                 }
             }
@@ -552,6 +567,24 @@ impl UnifiedEnumTable {
             is_protocol: Some(&is_protocol_vec),
         })?;
 
+        // Seed WETH = 1.0 and all known finite positive `token_marks` for telescoping BFS scales (`P0-03`).
+        let mut token_seed_scales = vec![0.0_f64; token_addrs.len()];
+        for (tid, addr) in token_addrs.iter().enumerate() {
+            if *addr == input.weth_address || *addr == Address::ZERO {
+                token_seed_scales[tid] = 1.0;
+            } else if let Some(mark) = base_marks.get(addr) {
+                if mark.is_valid() {
+                    let s = biguint_ratio_f64(&mark.num, &mark.den);
+                    if s.is_finite() && (1e-100..=1e100).contains(&s) {
+                        token_seed_scales[tid] = s;
+                    }
+                }
+            }
+        }
+        session.set_token_seed_scales(token_seed_scales);
+        // Register optional 2-Pool-Core mask separately (`P0-04`): applied ONLY when `!allow_repeated_pools`.
+        session.set_two_pool_core_alive(core_alive);
+
         // Seed caller hubs FIRST, then automatically fill up to 48 top core liquidity hubs
         // (matching `FrozenClosureTable`'s `PRECOMPUTED_UB2_MAX_HUBS`!) so dense `ub2`/`ub3`
         // bounds and `DeepTargetBounds::successors` cover WETH, USDC, USDT, DAI, WBTC, etc.
@@ -590,8 +623,16 @@ impl UnifiedEnumTable {
             input.allow_protocol_repeats,
             5,
         )?);
-        session.set_frozen_closure_arc(Arc::clone(&closure));
         let base_revision = session.base_revision();
+        let initial_eff = Arc::new(EffectiveClosureState::new(
+            1,
+            base_revision,
+            closure,
+            Arc::new(FxHashSet::default()),
+            Arc::new(FxHashMap::default()),
+        ));
+        session.store_effective_state(initial_eff);
+        let effective_state = session.effective_state_handle();
 
         Ok(Self {
             base_revision,
@@ -610,7 +651,7 @@ impl UnifiedEnumTable {
             public_quote_edge_ids: input.public_quote_edge_ids,
             weth_address: input.weth_address,
             session: Arc::new(RwLock::new(session)),
-            closure_table: ArcSwap::from_pointee(Some(closure)),
+            effective_state,
             overlay_cache: RwLock::new(UnifiedOverlayCache {
                 base_revision,
                 entries: FxHashMap::default(),
@@ -722,10 +763,76 @@ impl UnifiedEnumTable {
         &self.session
     }
 
-    /// Lock-free load of the current `FrozenClosureTable` (`ArcSwap`, ~1 ns).
+    /// Lock-free load of the SINGLE authoritative `EffectiveClosureState` (`ArcSwap`, ~1 ns, `P0-06`).
+    #[inline]
+    pub(crate) fn load_effective_state(&self) -> Option<Arc<EffectiveClosureState>> {
+        let guard = self.effective_state.load();
+        let eff = guard.as_ref().as_ref()?;
+        if eff.base_revision == self.base_revision {
+            Some(Arc::clone(eff))
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free load of the current `FrozenClosureTable` from the SINGLE authoritative `ArcSwap` (~1 ns).
     #[inline]
     pub fn load_closure(&self) -> Option<Arc<FrozenClosureTable>> {
-        self.closure_table.load().as_ref().clone()
+        self.load_effective_state()
+            .map(|eff| Arc::clone(&eff.closure_two_pool_core))
+    }
+
+    /// Ensures the SINGLE authoritative `EffectiveClosureState` satisfies `allow_protocol_repeats`
+    /// and returns the matching `FrozenClosureTable` for `allow_repeated_pools` (`P0-04`, `P0-06`).
+    pub(crate) fn ensure_closure_for_query(
+        &self,
+        allow_protocol_repeats: bool,
+        allow_repeated_pools: bool,
+    ) -> Result<(Arc<EffectiveClosureState>, Arc<FrozenClosureTable>), String> {
+        if let Some(existing) = self.load_effective_state() {
+            if existing.allow_protocol_repeats || !allow_protocol_repeats {
+                let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+                let closure = existing.closure_for_query(&guard, allow_repeated_pools)?;
+                return Ok((existing, closure));
+            }
+        }
+        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let prev = self.load_effective_state();
+        let hub_tokens: Vec<u32> = prev
+            .as_ref()
+            .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
+            .unwrap_or_else(|| self.token_id(&self.weth_address).into_iter().collect());
+        let (prev_gen, prev_dis, prev_patched) = match prev {
+            Some(e) => (
+                e.generation,
+                Arc::clone(&e.disabled_slots),
+                Arc::clone(&e.patched_quotes),
+            ),
+            None => (
+                0u64,
+                Arc::new(FxHashSet::default()),
+                Arc::new(FxHashMap::default()),
+            ),
+        };
+        let rebuilt = Arc::new(FrozenClosureTable::build_with_self_heal_hot(
+            &guard,
+            &hub_tokens,
+            allow_protocol_repeats,
+            5,
+            &prev_dis,
+            &prev_patched,
+            true,
+        )?);
+        let eff = Arc::new(EffectiveClosureState::new(
+            prev_gen.wrapping_add(1),
+            self.base_revision,
+            rebuilt,
+            prev_dis,
+            prev_patched,
+        ));
+        guard.store_effective_state(Arc::clone(&eff));
+        let closure = eff.closure_for_query(&guard, allow_repeated_pools)?;
+        Ok((eff, closure))
     }
 
     /// Ensures a `FrozenClosureTable` is available satisfying `allow_protocol_repeats` (R-02:
@@ -734,32 +841,14 @@ impl UnifiedEnumTable {
         &self,
         allow_protocol_repeats: bool,
     ) -> Result<Arc<FrozenClosureTable>, String> {
-        if let Some(existing) = self.load_closure() {
-            if existing.base_revision() == self.base_revision
-                && (existing.allow_protocol_repeats() || !allow_protocol_repeats)
-            {
-                return Ok(existing);
-            }
-        }
-        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let hub_tokens: Vec<u32> = self
-            .load_closure()
-            .map(|c| c.hub_tokens().to_vec())
-            .unwrap_or_else(|| self.token_id(&self.weth_address).into_iter().collect());
-        let rebuilt = Arc::new(FrozenClosureTable::build(
-            &guard,
-            &hub_tokens,
-            allow_protocol_repeats,
-            5,
-        )?);
-        guard.set_frozen_closure_arc(Arc::clone(&rebuilt));
-        self.closure_table.store(Arc::new(Some(Arc::clone(&rebuilt))));
-        Ok(rebuilt)
+        let (_, closure) = self.ensure_closure_for_query(allow_protocol_repeats, false)?;
+        Ok(closure)
     }
 
-    /// R-22: Recomputes `FrozenClosureTable` upper bounds strictly on `BULK_POOL` under
-    /// `self.session.read()` (ZERO hot-thread write-lock stall!) and atomically swaps the
-    /// lock-free `ArcSwap` pointer in `~100 ns`!
+    /// R-22 + P0-06: Recomputes `FrozenClosureTable` upper bounds strictly on `BULK_POOL` under
+    /// `self.session.read()` (ZERO hot-thread write-lock stall!) and atomically swaps the SINGLE
+    /// shared `ArcSwap<EffectiveClosureState>` in `~100 ns` so BOTH `UnifiedEnumTable` AND
+    /// `JointSessionState` read the exact same self-healed generation!
     pub fn refresh_upper_bounds_on_bulk_pool(
         &self,
         disabled_edge_ids: &BTreeSet<String>,
@@ -789,24 +878,7 @@ impl UnifiedEnumTable {
         }
 
         let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let existing = match self.load_closure() {
-            Some(c) if c.base_revision() == self.base_revision => c,
-            _ => return false,
-        };
-        let Ok(rebuilt) = FrozenClosureTable::build_with_self_heal_on_bulk_pool(
-            &guard,
-            existing.hub_tokens(),
-            existing.allow_protocol_repeats(),
-            existing.max_base_hops(),
-            &disabled_slots,
-            &patched_quotes,
-        ) else {
-            return false;
-        };
-        let rebuilt_arc = Arc::new(rebuilt);
-        guard.set_frozen_closure_arc(Arc::clone(&rebuilt_arc));
-        self.closure_table.store(Arc::new(Some(rebuilt_arc)));
-        true
+        guard.refresh_frozen_closure_with_self_heal(&disabled_slots, &patched_quotes)
     }
 
     /// Stage 3: Builds a zero-copy incremental [`FrameOverlayLayer`] over this immutable base table:
@@ -852,11 +924,21 @@ impl UnifiedEnumTable {
             &active_positive_quotes,
             input.include_execution_resources,
         );
-        // Self-heal disabled edges remain blocked unless this frame received a fresh positive
-        // active R2 quote that is NOT explicitly withdrawn/raw-disabled.
+        // Self-heal disabled edges (both per-frame AND active table self-heal generation `P0-06`)
+        // remain blocked unless this frame received a fresh positive active R2 quote that is NOT
+        // explicitly withdrawn/raw-disabled.
         for eid in &input.self_heal_disabled_edge_ids {
             if !active_edge_set.contains(eid) || explicit_hard_disabled.contains(eid) {
                 effective_disabled.insert(eid.clone());
+            }
+        }
+        if let Some(eff_state) = self.load_effective_state() {
+            for &slot in eff_state.disabled_slots.iter() {
+                if let Some(eid) = self.slot_edge_id(slot) {
+                    if !active_edge_set.contains(eid) || explicit_hard_disabled.contains(eid) {
+                        effective_disabled.insert(eid.to_string());
+                    }
+                }
             }
         }
         // Base disabled edges remain blocked unless refreshed by a fresh positive active R2 quote
