@@ -25,13 +25,15 @@ use mev_contracts::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
-use crate::block_feed::dedup::{CanonicalHeadTracker, HeadIngestDecision, HeadTrackerMetrics};
+use crate::block_feed::dedup::{
+    CanonicalHeadTracker, HeadClassification, HeadIngestDecision, HeadTrackerMetrics,
+};
 use crate::block_feed::header_parse::{
     fetch_eth_header_by_hash, fetch_eth_header_by_number, parse_beacon_head_sse_event,
     parse_eth_header_value, BlockFeedError, SseFrameParser,
@@ -116,6 +118,14 @@ pub struct LiveBlockFeedMetrics {
     pub last_beacon_backoff_ms: u64,
     pub last_ws_backoff_ms: u64,
     pub last_invalidation_at_ms: u64,
+    /// Number of heads deferred into the bounded catch-up slot because the delivery queue was full (`P0-07`).
+    pub delivery_backpressure_deferrals: u64,
+    /// Number of deferred heads superseded/coalesced by a newer head while queue remained full (`P0-07`).
+    pub delivery_coalesced_heads: u64,
+    /// Number of explicit gap/catch-up markers raised while queue was full (`P0-07`).
+    pub gap_detected_count: u64,
+    /// `true` when backpressure deferred or coalesced a head and catch-up was signaled (`P0-07`).
+    pub catch_up_required: bool,
     pub tracker: HeadTrackerMetrics,
 }
 
@@ -157,6 +167,9 @@ struct LiveSharedCounters {
     last_beacon_backoff_ms: AtomicU64,
     last_ws_backoff_ms: AtomicU64,
     last_invalidation_at_ms: AtomicU64,
+    delivery_backpressure_deferrals: AtomicU64,
+    delivery_coalesced_heads: AtomicU64,
+    gap_detected_count: AtomicU64,
 }
 
 impl Default for LiveSharedCounters {
@@ -180,35 +193,184 @@ impl Default for LiveSharedCounters {
             last_beacon_backoff_ms: AtomicU64::new(0),
             last_ws_backoff_ms: AtomicU64::new(0),
             last_invalidation_at_ms: AtomicU64::new(0),
+            delivery_backpressure_deferrals: AtomicU64::new(0),
+            delivery_coalesced_heads: AtomicU64::new(0),
+            gap_detected_count: AtomicU64::new(0),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeferredHead {
+    header: BlockHeaderSummary,
+    source: BlockFeedSource,
+    received_at_ms: u64,
+}
+
+/// Synchronized head deduplication, monotonic height/parent ordering, and bounded reliable
+/// delivery queue (`P0-07`).
+///
+/// Invariants:
+/// - `tracker.ingest()` (`seen_set`, `canonical_head`, `execution_epoch`) NEVER advances unless
+///   delivery into `queue` is guaranteed in the EXACT SAME critical section!
+/// - Concurrent `H` and `H+1` producers serialize strictly through this mutex and can NEVER
+///   deliver events out of order!
+/// - When `queue` is full (`queue.len() >= capacity`), `H` is NOT marked seen/delivered in
+///   `tracker`; instead it is retained in the bounded `deferred_head` catch-up slot with an
+///   explicit `catch_up_required` marker and promoted automatically the instant capacity frees
+///   (while never blocking Tokio WS Ping/Pong!).
+struct SerializedHeadDeliveryState {
+    tracker: CanonicalHeadTracker,
+    queue: VecDeque<BlockEvent>,
+    capacity: usize,
+    deferred_head: Option<DeferredHead>,
+    catch_up_required: bool,
+}
+
+impl SerializedHeadDeliveryState {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            tracker: CanonicalHeadTracker::new(),
+            queue: VecDeque::with_capacity(cap.min(DEFAULT_CHANNEL_CAPACITY)),
+            capacity: cap,
+            deferred_head: None,
+            catch_up_required: false,
+        }
+    }
+
+    fn promote_deferred_if_capacity(&mut self, execution_epoch: &AtomicU64) -> bool {
+        if self.queue.len() >= self.capacity {
+            return false;
+        }
+        let Some(deferred) = self.deferred_head.take() else {
+            return false;
+        };
+        if let HeadIngestDecision::Emit(ev) = self.tracker.ingest(
+            deferred.header,
+            deferred.source,
+            deferred.received_at_ms,
+            || execution_epoch.fetch_add(1, Ordering::AcqRel) + 1,
+        ) {
+            self.queue.push_back(ev);
+            return true;
+        }
+        false
     }
 }
 
 struct LiveSharedState {
     clock: Arc<dyn RuntimeClock>,
     execution_epoch: Arc<AtomicU64>,
-    tracker: Mutex<CanonicalHeadTracker>,
+    delivery: Mutex<SerializedHeadDeliveryState>,
+    event_notify: Notify,
     counters: LiveSharedCounters,
-    event_tx: mpsc::Sender<BlockEvent>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
 impl LiveSharedState {
+    /// Atomically serializes dedup + monotonic height/parent ordering + bounded reliable delivery
+    /// inside ONE sub-microsecond critical section (`P0-07`, zero `.await`, never blocks WS Ping/Pong!).
     fn publish_header(&self, header: BlockHeaderSummary, source: BlockFeedSource) {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return;
         }
         let received_at_ms = self.clock.now_unix_ms();
-        let decision = {
-            let mut tracker = lock_ok(&self.tracker);
-            tracker.ingest(header, source, received_at_ms, || {
-                self.execution_epoch.fetch_add(1, Ordering::AcqRel) + 1
-            })
-        };
-        if let HeadIngestDecision::Emit(ev) = decision {
-            // Non-blocking send; channel capacity (default 256) comfortably absorbs bursty races.
-            let _ = self.event_tx.try_send(ev);
+        let mut notify_consumer = false;
+        {
+            let mut st = lock_ok(&self.delivery);
+            // If capacity opened up since the last backpressure event, promote the deferred head first
+            // so strict monotonic ordering is always preserved!
+            if st.promote_deferred_if_capacity(&self.execution_epoch) {
+                notify_consumer = true;
+            }
+
+            match st.tracker.classify(&header) {
+                HeadClassification::Duplicate => {
+                    st.tracker.record_duplicate_drop();
+                    return;
+                }
+                HeadClassification::StaleLowerHeight => {
+                    st.tracker.record_stale_lower_drop();
+                    return;
+                }
+                HeadClassification::NewHead
+                | HeadClassification::SameHeightReorg { .. }
+                | HeadClassification::ForkReorg { .. } => {}
+            }
+
+            if st.queue.len() < st.capacity {
+                // Guaranteed delivery into bounded queue inside the SAME lock that advances `tracker`!
+                if let HeadIngestDecision::Emit(ev) =
+                    st.tracker
+                        .ingest(header, source, received_at_ms, || {
+                            self.execution_epoch.fetch_add(1, Ordering::AcqRel) + 1
+                        })
+                {
+                    st.queue.push_back(ev);
+                    notify_consumer = true;
+                }
+            } else {
+                // Queue is full: DO NOT advance `tracker` (`seen_set` / `canonical_head` / epoch)!
+                // Record explicit `catch_up_required` and retain/coalesce in `deferred_head` so `H`
+                // is guaranteed delivery when capacity frees AND the second source can still confirm/deliver!
+                st.catch_up_required = true;
+                self.counters
+                    .delivery_backpressure_deferrals
+                    .fetch_add(1, Ordering::Relaxed);
+                match st.deferred_head.as_mut() {
+                    None => {
+                        st.deferred_head = Some(DeferredHead {
+                            header,
+                            source,
+                            received_at_ms,
+                        });
+                        self.counters
+                            .gap_detected_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(existing) => {
+                        if header.number == existing.header.number
+                            && header.hash == existing.header.hash
+                        {
+                            // Same undelivered head confirmed by second source while queue full:
+                            // keep guaranteed in `deferred_head` without prematurely marking seen.
+                        } else if header.number < existing.header.number {
+                            st.tracker.record_stale_lower_drop();
+                        } else {
+                            // Newer height or same-height reorg coalesces the pending catch-up head;
+                            // parent-hash discontinuity will trigger explicit Reorg on promotion.
+                            *existing = DeferredHead {
+                                header,
+                                source,
+                                received_at_ms,
+                            };
+                            self.counters
+                                .delivery_coalesced_heads
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.counters
+                                .gap_detected_count
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
         }
+        if notify_consumer {
+            self.event_notify.notify_one();
+        }
+    }
+
+    fn try_pop_event(&self) -> Option<BlockEvent> {
+        let mut st = lock_ok(&self.delivery);
+        if st.queue.is_empty() {
+            let _ = st.promote_deferred_if_capacity(&self.execution_epoch);
+        }
+        let ev = st.queue.pop_front();
+        if ev.is_some() {
+            let _ = st.promote_deferred_if_capacity(&self.execution_epoch);
+        }
+        ev
     }
 
     fn record_pong_latency_us(&self, us: u64) {
@@ -230,7 +392,10 @@ impl LiveSharedState {
     }
 
     fn snapshot_metrics(&self) -> LiveBlockFeedMetrics {
-        let tracker = lock_ok(&self.tracker).metrics();
+        let (tracker, catch_up_required) = {
+            let st = lock_ok(&self.delivery);
+            (st.tracker.metrics(), st.catch_up_required)
+        };
         LiveBlockFeedMetrics {
             beacon_connected: self.counters.beacon_connected.load(Ordering::Acquire),
             ws_connected: self.counters.ws_connected.load(Ordering::Acquire),
@@ -262,6 +427,16 @@ impl LiveSharedState {
                 .counters
                 .last_invalidation_at_ms
                 .load(Ordering::Relaxed),
+            delivery_backpressure_deferrals: self
+                .counters
+                .delivery_backpressure_deferrals
+                .load(Ordering::Relaxed),
+            delivery_coalesced_heads: self
+                .counters
+                .delivery_coalesced_heads
+                .load(Ordering::Relaxed),
+            gap_detected_count: self.counters.gap_detected_count.load(Ordering::Relaxed),
+            catch_up_required,
             tracker,
         }
     }
@@ -274,7 +449,6 @@ pub struct LiveBlockFeed {
     config: LiveBlockFeedConfig,
     execution_epoch: Arc<AtomicU64>,
     shared: Arc<LiveSharedState>,
-    event_rx: mpsc::Receiver<BlockEvent>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -304,8 +478,11 @@ impl LiveBlockFeed {
     pub fn with_config(config: LiveBlockFeedConfig, clock: Arc<dyn RuntimeClock>) -> Self {
         let beacon_sse_url = config.beacon_sse_url.clone().unwrap_or_default();
         let reth_ws_url = config.reth_ws_url.clone().unwrap_or_default();
-        let cap = config.channel_capacity.max(16);
-        let (event_tx, event_rx) = mpsc::channel(cap);
+        let cap = if config.channel_capacity == 0 {
+            DEFAULT_CHANNEL_CAPACITY
+        } else {
+            config.channel_capacity
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let execution_epoch = Arc::new(AtomicU64::new(0));
@@ -313,9 +490,9 @@ impl LiveBlockFeed {
         let shared = Arc::new(LiveSharedState {
             clock,
             execution_epoch: Arc::clone(&execution_epoch),
-            tracker: Mutex::new(CanonicalHeadTracker::new()),
+            delivery: Mutex::new(SerializedHeadDeliveryState::new(cap)),
+            event_notify: Notify::new(),
             counters: LiveSharedCounters::default(),
-            event_tx,
             shutdown_flag: Arc::clone(&shutdown_flag),
         });
 
@@ -325,7 +502,6 @@ impl LiveBlockFeed {
             config,
             execution_epoch,
             shared,
-            event_rx,
             shutdown_tx,
             shutdown_rx,
             shutdown_flag,
@@ -366,9 +542,22 @@ impl LiveBlockFeed {
         self.shared.snapshot_metrics()
     }
 
-    /// Returns the latest canonical head tracked across Beacon SSE and WS `newHeads`.
+    /// Returns the latest canonical head accepted for guaranteed delivery across Beacon SSE and WS `newHeads`.
     pub fn canonical_head(&self) -> Option<BlockHeaderSummary> {
-        lock_ok(&self.shared.tracker).canonical_head().cloned()
+        lock_ok(&self.shared.delivery)
+            .tracker
+            .canonical_head()
+            .cloned()
+    }
+
+    /// Returns `true` if queue backpressure deferred or coalesced a head requiring catch-up (`P0-07`).
+    pub fn catch_up_required(&self) -> bool {
+        lock_ok(&self.shared.delivery).catch_up_required
+    }
+
+    /// Clears the explicit catch-up marker once downstream L0/R2 has reconciled the gap (`P0-07`).
+    pub fn clear_catch_up_required(&self) {
+        lock_ok(&self.shared.delivery).catch_up_required = false;
     }
 
     fn has_network_endpoints(&self) -> bool {
@@ -527,35 +716,34 @@ impl BlockFeed for LiveBlockFeed {
             }
 
             let mut shutdown_rx = self.shutdown_rx.clone();
-            if *shutdown_rx.borrow() {
-                self.finished = true;
-                return Some(BlockEvent::EndOfStream {
-                    reason: "live_feed_shutdown".to_string(),
-                });
-            }
+            loop {
+                let notified = self.shared.event_notify.notified();
+                tokio::pin!(notified);
+                // Register waiter BEFORE checking queue to eliminate lost wakeups!
+                notified.as_mut().enable();
 
-            tokio::select! {
-                biased;
-                res = shutdown_rx.changed() => {
-                    if res.is_err() || *shutdown_rx.borrow() {
-                        self.finished = true;
-                        Some(BlockEvent::EndOfStream {
-                            reason: "live_feed_shutdown".to_string(),
-                        })
-                    } else {
-                        self.event_rx.recv().await
-                    }
+                if let Some(ev) = self.shared.try_pop_event() {
+                    return Some(ev);
                 }
-                maybe_ev = self.event_rx.recv() => {
-                    match maybe_ev {
-                        Some(ev) => Some(ev),
-                        None => {
+
+                if *shutdown_rx.borrow() || self.shutdown_flag.load(Ordering::Acquire) {
+                    self.finished = true;
+                    return Some(BlockEvent::EndOfStream {
+                        reason: "live_feed_shutdown".to_string(),
+                    });
+                }
+
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             self.finished = true;
-                            Some(BlockEvent::EndOfStream {
-                                reason: "live_feed_closed".to_string(),
-                            })
+                            return Some(BlockEvent::EndOfStream {
+                                reason: "live_feed_shutdown".to_string(),
+                            });
                         }
                     }
+                    () = &mut notified => {}
                 }
             }
         })
@@ -1134,4 +1322,136 @@ fn parse_new_heads_notification(raw: &str, expected_sub_id: &str) -> Option<Bloc
     }
     let result = params.get("result")?;
     parse_eth_header_value(result).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mev_contracts::VirtualClock;
+
+    fn mk_hdr(number: u64, hash_byte: u8, parent_byte: u8) -> BlockHeaderSummary {
+        BlockHeaderSummary {
+            number,
+            hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(parent_byte),
+            timestamp_sec: 1_798_200_000 + number * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(11_000_000 + number),
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_07_serialized_concurrent_h_and_h_plus_1_never_deliver_out_of_order() {
+        let clock = Arc::new(VirtualClock::new(1_798_200_000_000));
+        let cfg = LiveBlockFeedConfig {
+            channel_capacity: 2,
+            ..LiveBlockFeedConfig::default()
+        };
+        let feed = LiveBlockFeed::with_config(cfg, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
+        let shared = Arc::clone(&feed.shared);
+
+        // Fill capacity=2 while consumer is paused (blocks 100 and 101).
+        shared.publish_header(mk_hdr(100, 0x10, 0x09), BlockFeedSource::BeaconSse);
+        shared.publish_header(mk_hdr(101, 0x11, 0x10), BlockFeedSource::RethNewHeads);
+        assert!(!feed.catch_up_required());
+
+        // Queue is now FULL! Beacon SSE emits H=102, then Reth WS also emits H=102!
+        let h102 = mk_hdr(102, 0x12, 0x11);
+        shared.publish_header(h102.clone(), BlockFeedSource::BeaconSse);
+        // Must NOT prematurely mark 102 delivered in tracker!
+        assert_eq!(feed.canonical_head().map(|h| h.number), Some(101));
+        assert!(feed.catch_up_required());
+        shared.publish_header(h102.clone(), BlockFeedSource::RethNewHeads);
+        assert_eq!(feed.canonical_head().map(|h| h.number), Some(101));
+
+        // Consumer resumes: MUST receive 100, 101, AND 102 (H=102 NOT lost, NOT duplicated!).
+        let mut drained = Vec::new();
+        for _ in 0..3 {
+            let ev = feed.shared.try_pop_event().expect("expected queued event");
+            let num = match ev {
+                BlockEvent::NewHead { header, .. } => header.number,
+                BlockEvent::Reorg { new_head, .. } => new_head.number,
+                other => panic!("unexpected event: {other:?}"),
+            };
+            drained.push(num);
+        }
+        assert_eq!(drained, vec![100, 101, 102]);
+        assert!(feed.shared.try_pop_event().is_none());
+
+        // Now hammer concurrent producers emitting H and H+1 from 16 threads across 200 heights!
+        let mut handles = Vec::new();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        for tid in 0..16u64 {
+            let s = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for step in 0..40u64 {
+                    let h = 200 + step;
+                    let src = if (tid + step) % 2 == 0 {
+                        BlockFeedSource::BeaconSse
+                    } else {
+                        BlockFeedSource::RethNewHeads
+                    };
+                    // Interleave H and H+1 aggressively from concurrent threads
+                    s.publish_header(
+                        mk_hdr(h, (h & 0xff) as u8, ((h - 1) & 0xff) as u8),
+                        src,
+                    );
+                    s.publish_header(
+                        mk_hdr(h + 1, ((h + 1) & 0xff) as u8, (h & 0xff) as u8),
+                        src,
+                    );
+                }
+            }));
+        }
+
+        let mut received = Vec::new();
+        while handles.iter().any(|h| !h.is_finished()) {
+            while let Some(ev) = feed.shared.try_pop_event() {
+                received.push(ev);
+            }
+            std::thread::yield_now();
+        }
+        for h in handles {
+            h.join().expect("producer thread joined");
+        }
+        while let Some(ev) = feed.shared.try_pop_event() {
+            received.push(ev);
+        }
+
+        assert!(!received.is_empty());
+        let mut prev_num = 0u64;
+        let mut prev_epoch = 0u64;
+        for ev in &received {
+            let (num, ep) = match ev {
+                BlockEvent::NewHead {
+                    header,
+                    execution_epoch,
+                    ..
+                } => (header.number, *execution_epoch),
+                BlockEvent::Reorg {
+                    new_head,
+                    execution_epoch,
+                    ..
+                } => (new_head.number, *execution_epoch),
+                other => panic!("unexpected event: {other:?}"),
+            };
+            assert!(
+                num >= prev_num,
+                "P0-07 VIOLATION: out-of-order block delivery {num} after {prev_num}"
+            );
+            assert!(
+                ep > prev_epoch,
+                "P0-07 VIOLATION: non-monotonic execution_epoch {ep} after {prev_epoch}"
+            );
+            prev_num = num;
+            prev_epoch = ep;
+        }
+        // Latest tip 240 must have been reached without stalling or losing the head!
+        assert_eq!(prev_num, 240);
+        feed.shutdown();
+    }
 }

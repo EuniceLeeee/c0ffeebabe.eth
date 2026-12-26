@@ -31,6 +31,24 @@ pub struct HeadTrackerMetrics {
     pub reth_ws_wins: u64,
 }
 
+/// Read-only classification of a candidate head header against current canonical state (`P0-07`).
+///
+/// Computing classification separately from state mutation guarantees `seen_set`, `canonical_head`,
+/// and `execution_epoch` are NEVER advanced before downstream delivery is guaranteed!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadClassification {
+    /// Already seen `(number, hash)` — duplicate to suppress.
+    Duplicate,
+    /// Stale lower block height than current canonical tip.
+    StaleLowerHeight,
+    /// First head or canonical extension (`number > prev.number && parent_hash == prev.hash`).
+    NewHead,
+    /// Same-height replacement (`number == prev.number && hash != prev.hash`).
+    SameHeightReorg { old_head_hash: B256 },
+    /// Higher block with parent-hash discontinuity (`number > prev.number && parent_hash != prev.hash`).
+    ForkReorg { old_head_hash: B256 },
+}
+
 /// Result of submitting a candidate head header into [`CanonicalHeadTracker`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeadIngestDecision {
@@ -88,6 +106,79 @@ impl CanonicalHeadTracker {
         }
     }
 
+    /// Pure read-only classification of `header` against the currently delivered canonical state
+    /// (`P0-07`). Mutates ZERO tracker state (`seen_set`, `canonical_head`, `metrics`).
+    pub fn classify(&self, header: &BlockHeaderSummary) -> HeadClassification {
+        let key = (header.number, header.hash);
+        if self.seen_set.contains(&key) {
+            return HeadClassification::Duplicate;
+        }
+        let Some(prev) = self.canonical_head.as_ref() else {
+            return HeadClassification::NewHead;
+        };
+        if header.number < prev.number {
+            return HeadClassification::StaleLowerHeight;
+        }
+        if header.number == prev.number {
+            return HeadClassification::SameHeightReorg {
+                old_head_hash: prev.hash,
+            };
+        }
+        if header.parent_hash != prev.hash {
+            return HeadClassification::ForkReorg {
+                old_head_hash: prev.hash,
+            };
+        }
+        HeadClassification::NewHead
+    }
+
+    /// Records a suppressed duplicate without mutating `seen_set` or `canonical_head`.
+    pub fn record_duplicate_drop(&mut self) {
+        self.metrics.duplicates_dropped = self.metrics.duplicates_dropped.saturating_add(1);
+    }
+
+    /// Records a suppressed stale lower-height header without mutating `seen_set` or `canonical_head`.
+    pub fn record_stale_lower_drop(&mut self) {
+        self.metrics.stale_lower_dropped = self.metrics.stale_lower_dropped.saturating_add(1);
+    }
+
+    /// Transactional delivery-guarded ingest (`P0-07`):
+    /// - Checks `classify(&header)` first; duplicates and stale lower heights are suppressed.
+    /// - Checks `can_deliver()` BEFORE advancing `seen_set`, `canonical_head`, metrics, or
+    ///   `execution_epoch`! If `can_deliver()` returns `false`, returns `None` with ZERO state
+    ///   mutation so `H` is NEVER prematurely marked seen or delivered!
+    pub fn try_ingest_if_deliverable<C, F>(
+        &mut self,
+        header: BlockHeaderSummary,
+        source: BlockFeedSource,
+        received_at_ms: u64,
+        can_deliver: C,
+        next_epoch: F,
+    ) -> Result<HeadIngestDecision, Box<BlockHeaderSummary>>
+    where
+        C: FnOnce() -> bool,
+        F: FnOnce() -> u64,
+    {
+        match self.classify(&header) {
+            HeadClassification::Duplicate => {
+                self.record_duplicate_drop();
+                Ok(HeadIngestDecision::Duplicate)
+            }
+            HeadClassification::StaleLowerHeight => {
+                self.record_stale_lower_drop();
+                Ok(HeadIngestDecision::StaleLowerHeight)
+            }
+            HeadClassification::NewHead
+            | HeadClassification::SameHeightReorg { .. }
+            | HeadClassification::ForkReorg { .. } => {
+                if !can_deliver() {
+                    return Err(Box::new(header));
+                }
+                Ok(self.ingest(header, source, received_at_ms, next_epoch))
+            }
+        }
+    }
+
     /// Processes a newly observed header and decides whether to emit `NewHead`, `Reorg`, or suppress.
     ///
     /// `next_epoch` is invoked ONLY when an event will be emitted, ensuring `execution_epoch`
@@ -102,75 +193,44 @@ impl CanonicalHeadTracker {
     where
         F: FnOnce() -> u64,
     {
-        let key = (header.number, header.hash);
-        if self.seen_set.contains(&key) {
-            self.metrics.duplicates_dropped = self.metrics.duplicates_dropped.saturating_add(1);
-            return HeadIngestDecision::Duplicate;
+        match self.classify(&header) {
+            HeadClassification::Duplicate => {
+                self.record_duplicate_drop();
+                HeadIngestDecision::Duplicate
+            }
+            HeadClassification::StaleLowerHeight => {
+                self.record_stale_lower_drop();
+                HeadIngestDecision::StaleLowerHeight
+            }
+            HeadClassification::SameHeightReorg { old_head_hash }
+            | HeadClassification::ForkReorg { old_head_hash } => {
+                self.record_seen(header.number, header.hash);
+                self.canonical_head = Some(header.clone());
+                self.metrics.reorgs_emitted = self.metrics.reorgs_emitted.saturating_add(1);
+                self.record_source_win(source);
+                let execution_epoch = next_epoch();
+                HeadIngestDecision::Emit(BlockEvent::Reorg {
+                    old_head_hash,
+                    new_head: header,
+                    source,
+                    execution_epoch,
+                    received_at_ms,
+                })
+            }
+            HeadClassification::NewHead => {
+                self.record_seen(header.number, header.hash);
+                self.canonical_head = Some(header.clone());
+                self.metrics.new_heads_emitted = self.metrics.new_heads_emitted.saturating_add(1);
+                self.record_source_win(source);
+                let execution_epoch = next_epoch();
+                HeadIngestDecision::Emit(BlockEvent::NewHead {
+                    header,
+                    source,
+                    execution_epoch,
+                    received_at_ms,
+                })
+            }
         }
-
-        let Some(prev) = self.canonical_head.clone() else {
-            self.record_seen(header.number, header.hash);
-            self.canonical_head = Some(header.clone());
-            self.metrics.new_heads_emitted = self.metrics.new_heads_emitted.saturating_add(1);
-            self.record_source_win(source);
-            let execution_epoch = next_epoch();
-            return HeadIngestDecision::Emit(BlockEvent::NewHead {
-                header,
-                source,
-                execution_epoch,
-                received_at_ms,
-            });
-        };
-
-        if header.number < prev.number {
-            self.metrics.stale_lower_dropped = self.metrics.stale_lower_dropped.saturating_add(1);
-            return HeadIngestDecision::StaleLowerHeight;
-        }
-
-        // Same-height reorg: block_number == last_number && block_hash != last_hash
-        if header.number == prev.number {
-            self.record_seen(header.number, header.hash);
-            self.canonical_head = Some(header.clone());
-            self.metrics.reorgs_emitted = self.metrics.reorgs_emitted.saturating_add(1);
-            self.record_source_win(source);
-            let execution_epoch = next_epoch();
-            return HeadIngestDecision::Emit(BlockEvent::Reorg {
-                old_head_hash: prev.hash,
-                new_head: header,
-                source,
-                execution_epoch,
-                received_at_ms,
-            });
-        }
-
-        // Higher block with parent-hash discontinuity: block_number > last_number && parent_hash != last_hash
-        if header.parent_hash != prev.hash {
-            self.record_seen(header.number, header.hash);
-            self.canonical_head = Some(header.clone());
-            self.metrics.reorgs_emitted = self.metrics.reorgs_emitted.saturating_add(1);
-            self.record_source_win(source);
-            let execution_epoch = next_epoch();
-            return HeadIngestDecision::Emit(BlockEvent::Reorg {
-                old_head_hash: prev.hash,
-                new_head: header,
-                source,
-                execution_epoch,
-                received_at_ms,
-            });
-        }
-
-        // Canonical extension: header.number > prev.number && header.parent_hash == prev.hash
-        self.record_seen(header.number, header.hash);
-        self.canonical_head = Some(header.clone());
-        self.metrics.new_heads_emitted = self.metrics.new_heads_emitted.saturating_add(1);
-        self.record_source_win(source);
-        let execution_epoch = next_epoch();
-        HeadIngestDecision::Emit(BlockEvent::NewHead {
-            header,
-            source,
-            execution_epoch,
-            received_at_ms,
-        })
     }
 }
 

@@ -51,6 +51,7 @@ use mev_revm::revm_types::{
     WireTargetEnv, MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
     R2_FLAG_SKIP_WITNESS,
 };
+use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedOfflineSqliteStateFixture;
 use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
 use mev_selector_vm::declarative_execution::{
     fast_balance_of_calldata, hex_to_bytes_strict, runtime_program_script,
@@ -61,15 +62,9 @@ use mev_selector_vm::declarative_values::DeclVal;
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
 use num_bigint::BigInt;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::flight_recorder::StallCode;
-use crate::hot_pipeline::parse_u256_strict;
 use crate::ready::WETH_ADDRESS;
-
-/// Canonical KECCAK_EMPTY (`keccak256("")`).
-const KECCAK_EMPTY_HEX: &str =
-    "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
 
 /// `StartupPrefixBatchProbe` `runBatch` selector (`0xba7c0000`).
 pub const BATCH_PROBE_RUN_BATCH_SELECTOR: [u8; 4] = [0xba, 0x7c, 0x00, 0x00];
@@ -97,6 +92,43 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[inline]
 fn normalize_key_lower(s: &str) -> String {
     s.trim().to_ascii_lowercase()
+}
+
+#[inline]
+fn parse_u256_strict(raw: &str) -> Option<U256> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (!hex_body.is_empty() && hex_body.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| U256::from_str_radix(hex_body, 16).ok())?
+    } else {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| U256::from_str_radix(s, 10).ok())?
+    }
+}
+
+/// Rejection scope for `SimRejectCache` (`P1-04`).
+///
+/// Single-direction reverts stay strictly bound to `(edge_id / direction_key, execution_dependency_digest,
+/// block_hash, graph_generation)` so an `A -> B` revert on a pool NEVER rejects `B -> A` on the same
+/// pool. Whole-pool spreading is permitted ONLY with explicit pool-level invalidation evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimRejectScope {
+    DirectionOnly,
+    ExplicitPoolWide,
+}
+
+#[inline]
+fn direction_reject_key(edge_id: &str, execution_dependency_digest: B256) -> SimRejectKey {
+    SimRejectKey::new(format!("dir:{edge_id}"), execution_dependency_digest)
+}
+
+#[inline]
+fn pool_wide_reject_key(instance_key: &str, execution_dependency_digest: B256) -> SimRejectKey {
+    SimRejectKey::new(format!("pool:{instance_key}"), execution_dependency_digest)
 }
 
 // ============================================================================
@@ -1088,14 +1120,43 @@ impl R2ProbeExecutor {
         lock_unpoisoned(&self.sim_reject_cache).clear();
     }
 
+    /// Returns `true` iff `edge_id` (or an explicit pool-wide invalidation on `instance_key`)
+    /// is negatively cached for `(head_hash, graph_generation, execution_dependency_digest)` (`P1-04`).
+    ///
+    /// A single-direction revert on `A -> B` NEVER triggers rejection for opposite direction `B -> A`
+    /// on the same pool!
+    pub fn is_direction_rejected(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        edge_id: &str,
+        instance_key: Option<&str>,
+        execution_dependency_digest: B256,
+    ) -> bool {
+        let dir_key = direction_reject_key(edge_id, execution_dependency_digest);
+        let guard = lock_unpoisoned(&self.sim_reject_cache);
+        if guard.contains(head_hash, graph_generation, &dir_key) {
+            return true;
+        }
+        if let Some(ik) = instance_key {
+            let pool_key = pool_wide_reject_key(ik, execution_dependency_digest);
+            if guard.contains(head_hash, graph_generation, &pool_key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` ONLY when explicit pool-wide invalidation evidence exists for `instance_key`
+    /// under `(head_hash, graph_generation, execution_dependency_digest)` (`P1-04`).
     pub fn is_pool_rejected(
         &self,
         head_hash: B256,
         graph_generation: u64,
         instance_key: &str,
-        state_diff_digest: B256,
+        execution_dependency_digest: B256,
     ) -> bool {
-        let key = SimRejectKey::new(instance_key.to_string(), state_diff_digest);
+        let key = pool_wide_reject_key(instance_key, execution_dependency_digest);
         lock_unpoisoned(&self.sim_reject_cache).contains(head_hash, graph_generation, &key)
     }
 
@@ -1103,8 +1164,57 @@ impl R2ProbeExecutor {
         lock_unpoisoned(&self.sim_reject_cache).len()
     }
 
+    /// Records a direction-scoped rejection strictly bound to `(edge_id, execution_dependency_digest,
+    /// head_hash, graph_generation)` via R-05 `ExecFact` eligibility (`P1-04`).
+    ///
+    /// Does NOT spread to opposite directions on the same pool.
+    pub fn record_direction_reject_if_eligible(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        edge_id: &str,
+        execution_dependency_digest: B256,
+        fact: &ExecFact,
+        clock: &dyn RuntimeClock,
+    ) -> bool {
+        let now_ms = clock.now_unix_ms();
+        let key = direction_reject_key(edge_id, execution_dependency_digest);
+        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+            head_hash,
+            graph_generation,
+            key,
+            fact,
+            now_ms,
+        )
+    }
+
+    /// Records an explicit pool-wide rejection ONLY when pool-level invalidation evidence exists
+    /// (gated strictly by R-05 `ExecFact` eligibility, `P1-04`).
+    pub fn record_pool_wide_reject_if_eligible(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        instance_key: &str,
+        execution_dependency_digest: B256,
+        fact: &ExecFact,
+        clock: &dyn RuntimeClock,
+    ) -> bool {
+        let now_ms = clock.now_unix_ms();
+        let key = pool_wide_reject_key(instance_key, execution_dependency_digest);
+        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+            head_hash,
+            graph_generation,
+            key,
+            fact,
+            now_ms,
+        )
+    }
+
     /// Directly records an `ExecFact` into `R2SimRejectCache` strictly via R-05 authority
     /// (`ZeroOut`, `Halt`, `TimedOut`, `NotRun`, `InfraError` are NEVER admitted!).
+    ///
+    /// Uses explicit pool-wide scope when invoked directly with `instance_key`; single-direction
+    /// probe execution strictly uses [`Self::record_direction_reject_if_eligible`] (`P1-04`).
     pub fn record_reject_if_eligible(
         &self,
         head_hash: B256,
@@ -1114,14 +1224,13 @@ impl R2ProbeExecutor {
         fact: &ExecFact,
         clock: &dyn RuntimeClock,
     ) -> bool {
-        let now_ms = clock.now_unix_ms();
-        let key = SimRejectKey::new(instance_key.to_string(), state_diff_digest);
-        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+        self.record_pool_wide_reject_if_eligible(
             head_hash,
             graph_generation,
-            key,
+            instance_key,
+            state_diff_digest,
             fact,
-            now_ms,
+            clock,
         )
     }
 
@@ -1357,7 +1466,7 @@ impl R2ProbeExecutor {
                 }
             };
 
-            let mut reject_candidates: Vec<(String, ExecFact)> = Vec::new();
+            let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
             {
                 let mut caches = lock_unpoisoned(&self.witness_caches);
                 let wcache = caches
@@ -1366,7 +1475,7 @@ impl R2ProbeExecutor {
                 wcache.sync_scope(overlay_store, req.block_scope_digest);
 
                 for ((eid, dep_digest, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
-                    if let Some(pair) = process_dirty_outcome(
+                    if let Some(triple) = process_dirty_outcome(
                         eid,
                         *dep_digest,
                         reg,
@@ -1381,7 +1490,7 @@ impl R2ProbeExecutor {
                         &mut recorded_quotes,
                         &mut unwitnessed_edges,
                     ) {
-                        reject_candidates.push(pair);
+                        reject_candidates.push(triple);
                     }
                 }
             }
@@ -1389,11 +1498,13 @@ impl R2ProbeExecutor {
             if !reject_candidates.is_empty() {
                 let now_ms = clock.now_unix_ms();
                 let mut rej = lock_unpoisoned(&self.sim_reject_cache);
-                for (inst_key, fact) in reject_candidates {
+                for (edge_id, dep_digest, fact) in reject_candidates {
+                    // P1-04: key strictly by failing direction (`edge_id`) + execution dependency digest,
+                    // NEVER by whole-pool `instance_key`!
                     let _ = rej.record_if_eligible(
                         req.parent_hash,
                         req.graph_generation,
-                        SimRejectKey::new(inst_key, req.state_diff_digest),
+                        direction_reject_key(&edge_id, dep_digest),
                         &fact,
                         now_ms,
                     );
@@ -1433,7 +1544,7 @@ fn process_dirty_outcome(
     exec_facts: &mut Vec<ExecFact>,
     recorded_quotes: &mut Vec<RecordedR2QuoteFact>,
     unwitnessed_edges: &mut u32,
-) -> Option<(String, ExecFact)> {
+) -> Option<(String, B256, ExecFact)> {
     let wire = &det.wire;
     if wire.unwitnessed_account_read {
         *unwitnessed_edges = unwitnessed_edges.saturating_add(1);
@@ -1550,7 +1661,7 @@ fn process_dirty_outcome(
                     {
                         let _ = wcache.commit_failure_from_fact(eid, dep_digest, &fact, witness);
                         if fact.is_negative_cache_eligible() {
-                            rej_out = Some((reg.instance_key.clone(), fact.clone()));
+                            rej_out = Some((eid.to_string(), dep_digest, fact.clone()));
                         }
                     }
                     let rsn = if is_halt {
@@ -1756,224 +1867,76 @@ pub struct OfflineSqliteSeedStats {
 /// Point-in-time account record paired with optional raw contract bytecode.
 pub type FixtureAccountWithCode = (RethAccount, Option<Vec<u8>>);
 
-/// Read-only point-in-time Ethereum state reader backed by the Stage 0 offline SQLite fixture
-/// (`state-snapshot-26708683-26708787.sqlite`, ZERO Alchemy CU).
+/// Thin R2 demand-seeding wrapper delegating ALL read-only SQLite reads directly to
+/// [`mev_revm::OfflineSqliteStateFixture`] (`D7`, zero duplicate SQLite reader, ZERO Alchemy CU).
 pub struct OfflineSqliteStateFixture {
-    conn: Mutex<Connection>,
-    base_block: u64,
+    inner: SharedOfflineSqliteStateFixture,
 }
 
 impl OfflineSqliteStateFixture {
     pub fn open_readonly(path: impl AsRef<Path>, base_block: u64) -> Result<Self, String> {
-        let conn = Connection::open_with_flags(
-            path.as_ref(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| format!("open readonly sqlite fixture {}: {e}", path.as_ref().display()))?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            base_block,
-        })
+        let inner =
+            SharedOfflineSqliteStateFixture::open_readonly_with_base_block(path, base_block)
+                .map_err(|e| e.to_string())?;
+        Ok(Self { inner })
     }
 
-    /// Reads an exact block header from `headers` table.
+    pub fn from_shared(inner: SharedOfflineSqliteStateFixture) -> Self {
+        Self { inner }
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &SharedOfflineSqliteStateFixture {
+        &self.inner
+    }
+
+    /// Reads an exact block header from `headers` table via `mev_revm::OfflineSqliteStateFixture`.
     pub fn read_header(&self, block_number: u64) -> Result<OfflineFixtureHeader, String> {
-        let conn = lock_unpoisoned(&self.conn);
-        let row: (i64, String, String, i64, String, i64, String) = conn
-            .query_row(
-                "SELECT block_number, block_hash, parent_hash, timestamp, \
-                 COALESCE(base_fee_per_gas, '0x0'), gas_limit, header_json \
-                 FROM headers WHERE block_number = ?1",
-                [block_number as i64],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .map_err(|e| format!("read_header({block_number}): {e}"))?;
-        let block_hash = parse_b256_strict(&row.1)
-            .ok_or_else(|| format!("invalid header block_hash: {}", row.1))?;
-        let parent_hash = parse_b256_strict(&row.2)
-            .ok_or_else(|| format!("invalid header parent_hash: {}", row.2))?;
-        let base_fee_per_gas = parse_u256_strict(&row.4)
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
-        let gas_used = serde_json::from_str::<serde_json::Value>(&row.6)
-            .ok()
-            .and_then(|v| v.get("gasUsed").and_then(|g| g.as_str()).map(String::from))
-            .and_then(|s| parse_u256_strict(&s))
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
+        let hdr = self
+            .inner
+            .block_header(block_number)
+            .map_err(|e| e.to_string())?;
         Ok(OfflineFixtureHeader {
-            block_number: row.0 as u64,
-            block_hash,
-            parent_hash,
-            timestamp: row.3 as u64,
-            base_fee_per_gas,
-            gas_limit: row.5 as u64,
-            gas_used,
+            block_number: hdr.number,
+            block_hash: hdr.hash,
+            parent_hash: hdr.parent_hash,
+            timestamp: hdr.timestamp_sec,
+            base_fee_per_gas: u64::try_from(hdr.base_fee_per_gas_wei).unwrap_or(u64::MAX),
+            gas_limit: hdr.gas_limit,
+            gas_used: hdr.gas_used,
         })
     }
 
-    /// Reads up to 256 lookback block hashes (`block_number-256 ..= block_number`).
+    /// Reads up to 256 lookback block hashes (`block_number-256 ..= block_number`) via `mev_revm`.
     pub fn read_lookback_block_hashes(&self, block_number: u64) -> Result<Vec<(u64, B256)>, String> {
-        let lo = block_number.saturating_sub(256);
-        let conn = lock_unpoisoned(&self.conn);
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_number, block_hash FROM headers \
-                 WHERE block_number >= ?1 AND block_number <= ?2 ORDER BY block_number ASC",
-            )
-            .map_err(|e| format!("prepare lookback headers: {e}"))?;
-        let rows = stmt
-            .query_map(rusqlite::params![lo as i64, block_number as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| format!("query lookback headers: {e}"))?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (bn, bh_hex) = item.map_err(|e| format!("row lookback headers: {e}"))?;
-            if let Some(bh) = parse_b256_strict(&bh_hex) {
-                out.push((bn as u64, bh));
-            }
-        }
-        Ok(out)
+        self.inner
+            .read_lookback_block_hashes(block_number)
+            .map_err(|e| e.to_string())
     }
 
-    /// Point-in-time account + raw bytecode lookup at block `block_number` (per `FIXTURE_SCHEMA.md`).
+    /// Point-in-time account + raw bytecode lookup at block `block_number` via `mev_revm`.
     pub fn read_account_and_code(
         &self,
         address: Address,
         block_number: u64,
     ) -> Result<Option<FixtureAccountWithCode>, String> {
-        let addr_str = format!("{address:#x}");
-        let conn = lock_unpoisoned(&self.conn);
-        let row: Option<(i64, i64, String, String)> = if block_number > self.base_block {
-            conn.query_row(
-                "SELECT exists_flag, nonce, balance_hex, code_hash FROM block_account_deltas \
-                 WHERE address = ?1 AND block_number <= ?2 ORDER BY block_number DESC LIMIT 1",
-                rusqlite::params![&addr_str, block_number as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| format!("block_account_deltas query: {e}"))?
-        } else {
-            None
-        };
-        let row = match row {
-            Some(r) => Some(r),
-            None => conn
-                .query_row(
-                    "SELECT exists_at_base, nonce, balance_hex, code_hash FROM accounts \
-                     WHERE address = ?1",
-                    [&addr_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(|e| format!("accounts query: {e}"))?,
-        };
-        let Some((exists, nonce, balance_hex, code_hash_hex)) = row else {
-            return Ok(None);
-        };
-        if exists == 0 {
-            return Ok(None);
-        }
-        let balance = parse_u256_strict(&balance_hex)
-            .ok_or_else(|| format!("invalid balance_hex {balance_hex}"))?;
-        let code_hash = parse_b256_strict(&code_hash_hex)
-            .ok_or_else(|| format!("invalid code_hash {code_hash_hex}"))?;
-        let keccak_empty = parse_b256_strict(KECCAK_EMPTY_HEX).unwrap_or(B256::ZERO);
-        let raw_code = if code_hash == keccak_empty || code_hash == B256::ZERO {
-            None
-        } else {
-            conn.query_row(
-                "SELECT bytecode FROM bytecodes WHERE code_hash = ?1",
-                [&code_hash_hex],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .map_err(|e| format!("bytecodes query: {e}"))?
-        };
-        Ok(Some((
-            RethAccount {
-                nonce: nonce as u64,
-                balance,
-                code_hash,
-            },
-            raw_code,
-        )))
+        let opt = self
+            .inner
+            .read_account_at_block(address, block_number)
+            .map_err(|e| e.to_string())?;
+        Ok(opt.map(|acct| (acct.to_reth_account(), acct.code)))
     }
 
-    /// Point-in-time storage slot lookup at block `block_number` (per `FIXTURE_SCHEMA.md`).
+    /// Point-in-time storage slot lookup at block `block_number` via `mev_revm`.
     pub fn read_storage(
         &self,
         address: Address,
         slot: U256,
         block_number: u64,
     ) -> Result<U256, String> {
-        let addr_hash = keccak256(address.as_slice());
-        let slot_be = slot.to_be_bytes::<32>();
-        let slot_hash = keccak256(slot_be);
-        let conn = lock_unpoisoned(&self.conn);
-
-        if block_number > self.base_block {
-            let delta: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT value FROM block_storage_deltas \
-                     WHERE addr_hash = ?1 AND slot_hash = ?2 AND block_number <= ?3 \
-                     ORDER BY block_number DESC LIMIT 1",
-                    rusqlite::params![addr_hash.as_slice(), slot_hash.as_slice(), block_number as i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("block_storage_deltas query: {e}"))?;
-            if let Some(bytes) = delta {
-                return Ok(if bytes.is_empty() {
-                    U256::ZERO
-                } else {
-                    U256::from_be_slice(&bytes)
-                });
-            }
-        }
-
-        let base_val: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT value FROM storage_hashed WHERE addr_hash = ?1 AND slot_hash = ?2",
-                rusqlite::params![addr_hash.as_slice(), slot_hash.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("storage_hashed query: {e}"))?;
-        if let Some(bytes) = base_val {
-            return Ok(if bytes.is_empty() {
-                U256::ZERO
-            } else {
-                U256::from_be_slice(&bytes)
-            });
-        }
-        let addr_str = format!("{address:#x}");
-        let slot_str = format!("0x{}", hex::encode(slot_be));
-        let plain_val: Option<String> = conn
-            .query_row(
-                "SELECT value_hex FROM storage_plain WHERE address = ?1 AND slot = ?2",
-                rusqlite::params![&addr_str, &slot_str],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("storage_plain query: {e}"))?;
-        if let Some(vh) = plain_val {
-            if let Some(v) = parse_u256_strict(&vh) {
-                return Ok(v);
-            }
-        }
-        Ok(U256::ZERO)
+        self.inner
+            .read_storage_at_block(address, slot, block_number)
+            .map_err(|e| e.to_string())
     }
 
     /// Uses `mev_revm::inproc_revm::InProcessRevmEngine` miss-learning to discover EVERY account,
