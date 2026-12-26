@@ -2493,6 +2493,8 @@ name = "mev-graph-enum"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "arc-swap",
+ "flate2",
  "mev-contracts",
  "mev-revm",
  "num-bigint",
