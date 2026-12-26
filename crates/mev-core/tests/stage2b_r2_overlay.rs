@@ -1,0 +1,2532 @@
+//! Stage 2B Hard Fact-Gate Integration, Concurrency & Real Stage 0 `0 wei` Parity Tests
+//! for `mev-core::r2_overlay` (`R2OverlayCoordinator`, `StateStreamAddressIndex`,
+//! `R2ProbeExecutor`, `QuoteVersionTracker`, `GuardedOverlayStore`, `DetachedSelfHealCoordinator`).
+//!
+//! Covers ALL Stage 2B deliverables & rules (0 Alchemy CU, `#![forbid(unsafe_code)]`, ZERO `napi`,
+//! ZERO raw `SystemTime::now()` — all timestamps injected via `VirtualClock`):
+//! 1. Deliverable 1 (P0-01 / R-10 / R-18 / R-28):
+//!    - Atomic `on_new_head(head, clock)` epoch invalidation, same-height `Hash-A -> Hash-B` reorg
+//!      rejection, active-frame cancellation, and pre-commit read-only bounded `force_refresh_keys`
+//!      (cap `2,048`) handoff;
+//!    - Atomic `commit_block_snapshot(next_snapshot, meta)` lock-free `ArcSwap::store` reusing
+//!      `Arc<StaticTopology>` zero-copy (`Arc::ptr_eq` verified!), clearing intra-block temp state
+//!      while preserving cross-block bounded `force_refresh_keys`;
+//!    - Multi-threaded 12-thread lock-free stress test (hot readers vs block commits vs reorgs vs
+//!      probe registration vs Bucket B publish/withdraw vs self-heal — ZERO deadlock!).
+//! 2. Stage 2B.1 (R-13):
+//!    - State-Stream `pricedAddresses` / `stateDiffAddresses` expansion over 178k-edge
+//!      `Arc<StaticTopology>` + `TouchIndex`;
+//!    - Standby PropAMM edges wake ONLY on `pricedAddresses`, NEVER on `stateDiffAddresses` alone;
+//!    - `fallbackOnly` singleton managers strictly excluded (`r2Cap == 0`);
+//!    - `suppressed_ever_priced_diff_edge_ids` folded into `effective_disabled`;
+//!    - Healthy base public pools (`POOL_U1`) NEVER poisoned into disabled or standby sets.
+//! 3. Stage 2B.2 (R-04, R-05, R-06, R-11, R-12, R-23, R-29):
+//!    - Real Stage 0 `0 wei` parity: loads real Stage 0 `state-stream-frames.0021.jsonl`
+//!      (`bombora seq 3691`, `bombora seq 3692`, `titan-eu seq 3629` on block `26708683 -> 26708684`)
+//!      + offline SQLite fixture `state-snapshot-26708683-26708787.sqlite` + 177-family
+//!        `mev-selector-vm` catalog, compiles & runs real `StartupPrefixBatchProbe` (`0xba7c0000`)
+//!        probes strictly on `HOT_POOL` (`HotPoolTier::HighPriority`), verifies **0 wei** exact
+//!        `(amountIn, amountOut)` match against `recordingFacts.r2Quotes`, verifies Frame 2 witness
+//!        cache hits preserving complete `touched_accounts` (R-06), `r2Cap == 0`, zero false
+//!        negative-cache poisoning;
+//!    - `ExecFact` negative-cache gate (`ZeroOut`/`Halt`/`TimedOut`/`NotRun` NEVER enter
+//!      `R2SimRejectCache`, R-05);
+//!    - Strict `base_r2_overrides` vs `base_r3a_overrides` separation (R-12);
+//!    - `stale_tip:` classified as `Preempted` (`preempted`), NEVER `r2_infra_error` (R-23).
+//! 4. Stage 2B.3 (R-07, R-08, R-09, R-14):
+//!    - Authoritative `QuoteVersionTracker`: `0`-sentinel first-write detection (R-07), keepalive
+//!      TTL renewal WITHOUT version bump, content change monotonic bump, unrelated venue update
+//!      NEVER invalidating pinned wave (R-08), withdrawal + re-quote monotonic fresh version never
+//!      resurrecting old bundle (R-09), disconnect/reconnect invalidation, `< 1 µs` validation;
+//!    - Guarded Bucket B `GuardedOverlayStore`: `publish_overlay_guarded` critical-section checks
+//!      + read-side secondary validation (`read_fresh_overlay_validated`) for Public Mempool /
+//!        MEV-Blocker consumers (R-14).
+//! 5. Stage 2B.4 (R-22):
+//!    - Detached `SingleLegSelfHealer`: `disabledEdgeIds`, intra-block `passive` refreshed quotes,
+//!      cross-block bounded `force_refresh_keys` (cap `2,048`), never killing healthy pools, and
+//!      read-lock `FrozenClosureTable` bound-refresh trigger under concurrent `session.read()`!
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, RwLock};
+use std::time::Instant;
+
+use alloy_primitives::{address, b256, Address, B256, U256};
+use mev_contracts::{
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, FeeRecipientSpec,
+    HotInternalAccountOverrideWire, ProbeProtocol, PropAmmR2ProbeSpec,
+    QuoteDependencyCheckRequest, QuoteOverlay, RefreshedBaseQuoteEntry, RuntimeClock,
+    StaticEdgeRecord, StaticTopology, StreamFrameSnapshot, StreamKeepaliveEvent,
+    StreamVenueSnapshot, VirtualClock, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
+};
+use mev_core::flight_recorder::StallCode;
+use mev_core::hot_pipeline::{SingleLegProbeOutcome, DEFAULT_R2_MAX_PROBE_EDGES};
+use mev_core::r2_overlay::{
+    build_batch_probe_owner_code, build_batch_recorder_code, classify_r2_probe_error,
+    compile_selector_leg_runtime_program, compile_startup_prefix_batch_probe,
+    compute_effective_disabled_edges_r13, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
+    resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides, CommitSnapshotMeta,
+    GuardedOverlayStore, OfflineSqliteStateFixture, QuoteDependencyInvalidReason,
+    QuoteDependencyValidationRequest, QuoteVersionTracker, R2OverlayCoordinator,
+    R2ProbeBatchRequest, R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry,
+    StartupPrefixLegSpec, StateStreamAddressIndex, SELF_HEAL_FORCE_REFRESH_CAP,
+    UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+};
+use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions, WETH_ADDRESS};
+use mev_graph_enum::econ_rules::EdgeQuote;
+use mev_graph_enum::joint_dfs::{CompactJointSlices, JointDfsSessionHandle, JointSessionState};
+use mev_revm::exec_facts::{
+    parse_address_strict, CanonicalStateDiff, ExecFact, OverlayFreshnessQuery,
+    PropAmmKeepaliveEvent, PropAmmOverlayQuote, PropAmmPublishInput, PropAmmPublishedOverlay,
+    PublishOverlayOutcome, RevmOutcomeInput, DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+};
+use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+use mev_revm::revm_types::{WireBundleId, WireTargetEnv};
+use mev_selector_vm::definition::SelectorNativeCatalog;
+use num_bigint::BigUint;
+use serde_json::Value;
+
+const SEALED_PKG_DIR: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
+const STAGE0_FRAMES_0021: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.0021.jsonl";
+const STAGE0_SQLITE_FIXTURE: &str =
+    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
+const EXPECTED_RELEASE_SHA256: &str =
+    "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+
+const BOTVM_EXECUTOR: Address = address!("c02fc3e648d963f146f60bceb3c5a5488eb333e9");
+const BOTVM_OWNER: Address = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+const USDT: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+const UNIV4_POOL_MANAGER: Address = address!("000000000004444c5dc75cb358380d2e3de08a90");
+const POOL_U1: Address = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+const POOL_PROP_A: Address = address!("1111111111111111111111111111111111111111");
+const POOL_PROP_STANDBY: Address = address!("2222222222222222222222222222222222222222");
+const POOL_V4_HOOK: Address = address!("3333333333333333333333333333333333333333");
+const ORACLE_CONTRACT: Address = address!("da7afeed021eafc1c1af9c362de477dad0396b81");
+
+const HASH_100: B256 =
+    b256!("1000000000000000000000000000000000000000000000000000000000000100");
+const HASH_101_A: B256 =
+    b256!("100000000000000000000000000000000000000000000000000000000000010a");
+const HASH_101_B: B256 =
+    b256!("100000000000000000000000000000000000000000000000000000000000010b");
+const HASH_102: B256 =
+    b256!("1000000000000000000000000000000000000000000000000000000000000102");
+
+fn selector_native_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("listener/src/searcher/venues/selector-native")
+}
+
+fn build_synthetic_topology() -> Arc<StaticTopology> {
+    StaticTopology::build(
+        1,
+        "test-l1-fp",
+        B256::repeat_byte(0x42),
+        vec![
+            StaticEdgeRecord {
+                edge_id: "edge-u1-weth-usdc".into(),
+                pool_address: POOL_U1,
+                instance_key: format!("{POOL_U1:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_U1:#x}"),
+                conflict_resources: vec![format!("{POOL_U1:#x}")],
+                is_standby: false,
+            },
+            StaticEdgeRecord {
+                edge_id: "edge-prop-a-weth-usdc".into(),
+                pool_address: POOL_PROP_A,
+                instance_key: format!("{POOL_PROP_A:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_PROP_A:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_A:#x}")],
+                is_standby: false,
+            },
+            StaticEdgeRecord {
+                edge_id: "edge-prop-standby-weth-usdc".into(),
+                pool_address: POOL_PROP_STANDBY,
+                instance_key: format!("{POOL_PROP_STANDBY:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_PROP_STANDBY:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_STANDBY:#x}")],
+                is_standby: true,
+            },
+            StaticEdgeRecord {
+                edge_id: "edge-v4-hook-pool".into(),
+                pool_address: UNIV4_POOL_MANAGER,
+                instance_key: format!("{UNIV4_POOL_MANAGER:#x}:hook1"),
+                token_in: WETH_ADDRESS,
+                token_out: USDT,
+                state_resource_key: format!("{UNIV4_POOL_MANAGER:#x}:hook1"),
+                conflict_resources: vec![format!("{UNIV4_POOL_MANAGER:#x}:hook1")],
+                is_standby: false,
+            },
+            StaticEdgeRecord {
+                edge_id: "edge-v4-unrelated-pool".into(),
+                pool_address: UNIV4_POOL_MANAGER,
+                instance_key: format!("{UNIV4_POOL_MANAGER:#x}:other"),
+                token_in: WETH_ADDRESS,
+                token_out: USDC,
+                state_resource_key: format!("{UNIV4_POOL_MANAGER:#x}:other"),
+                conflict_resources: vec![format!("{UNIV4_POOL_MANAGER:#x}:other")],
+                is_standby: false,
+            },
+        ],
+    )
+}
+
+fn make_snapshot(
+    topo: Arc<StaticTopology>,
+    exec_epoch: u64,
+    graph_gen: u64,
+    block_number: u64,
+    block_hash: B256,
+    parent_hash: B256,
+) -> Arc<BlockSnapshot> {
+    let mut overlay = QuoteOverlay {
+        block_number,
+        block_hash,
+        ..QuoteOverlay::default()
+    };
+    overlay.quotes.insert(
+        "edge-u1-weth-usdc".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(20_000_000_000_000_000u64),
+            amount_out_raw: U256::from(31_500_000u64),
+        },
+    );
+    Arc::new(BlockSnapshot {
+        execution_epoch: exec_epoch,
+        graph_generation: graph_gen,
+        block_number,
+        block_hash,
+        parent_hash,
+        timestamp_sec: 1_798_217_555 + (block_number.saturating_sub(100)) * 12,
+        base_fee_per_gas_wei: 10_000_000_000,
+        next_base_fee_wei: 10_500_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        static_topology: topo,
+        quote_overlay: Arc::new(overlay),
+    })
+}
+
+fn make_header(number: u64, hash: B256, parent_hash: B256) -> BlockHeaderSummary {
+    BlockHeaderSummary {
+        number,
+        hash,
+        parent_hash,
+        timestamp_sec: 1_798_217_555 + (number.saturating_sub(100)) * 12,
+        base_fee_per_gas_wei: 10_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: Some(10_000 + number),
+    }
+}
+
+fn make_synthetic_probe_spec(edge_id: &str, pool: Address, is_standby: bool) -> PropAmmR2ProbeSpec {
+    let mut cd = vec![0xba, 0x7c, 0x00, 0x00];
+    cd.extend_from_slice(&[0u8; 96]);
+    PropAmmR2ProbeSpec {
+        edge_id: edge_id.into(),
+        protocol: ProbeProtocol::StartupPrefixBatchProbe,
+        from: format!("{BOTVM_OWNER:#x}"),
+        to: format!("{BOTVM_OWNER:#x}"),
+        data_hex: format!("0x{}", hex::encode(cd)),
+        gas_limit: DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP + 500_000,
+        amount_in_raw: "20000000000000000".into(),
+        pool_address: format!("{pool:#x}"),
+        instance_key: format!("{pool:#x}"),
+        token_in: format!("{WETH_ADDRESS:#x}"),
+        token_out: format!("{USDC:#x}"),
+        recorder_address: Some(format!("{ORACLE_CONTRACT:#x}")),
+        diagnostic_key_hex: None,
+        diagnostic_flow_hashes: vec![format!("{HASH_100:#x}"), format!("{HASH_101_A:#x}")],
+        is_standby,
+        slot_index: None,
+        conflict_resources: vec![format!("{pool:#x}")],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_stream_snapshot(
+    stream_name: &str,
+    connection_epoch: u64,
+    seq: u64,
+    target_block: u64,
+    now_ms: u64,
+    ttl_ms: u64,
+    venues: Vec<StreamVenueSnapshot>,
+    priced_addresses: Vec<String>,
+    state_diff_addresses: Vec<String>,
+    merged_state_diff: BTreeMap<String, BTreeMap<String, String>>,
+) -> StreamFrameSnapshot {
+    let slot_count: usize = merged_state_diff.values().map(BTreeMap::len).sum();
+    let digest = parse_canonical_hex_diff(&merged_state_diff).compute_full_digest();
+    StreamFrameSnapshot {
+        stream_name: stream_name.into(),
+        ws_url: "wss://example.invalid".into(),
+        connection_epoch,
+        seq,
+        target_block: Some(target_block),
+        target_slot: Some(50_000 + target_block),
+        fee_recipient: Some(DEFAULT_BOMBORA_FEE_RECIPIENT.into()),
+        has_trusted_metadata: true,
+        received_at_ms: now_ms as f64,
+        earliest_expires_at_ms: (now_ms + ttl_ms) as f64,
+        active_venue_count: venues.len(),
+        venues,
+        priced_addresses,
+        state_diff_addresses,
+        withdrawn_addresses: Vec::new(),
+        conflicting_addresses: Vec::new(),
+        merged_state_diff,
+        state_diff_digest: format!("{digest:#x}"),
+        slot_count,
+        venue_input_digests: None,
+    }
+}
+
+// ============================================================================
+// Test 1 — Deliverable 1: Atomic Block Lifecycle, Reorg Rejection & Zero-Copy ArcSwap
+// ============================================================================
+
+#[test]
+fn deliverable1_atomic_block_lifecycle_reorg_and_zero_copy_arcswap() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&initial)));
+    let coord = R2OverlayCoordinator::new(store);
+
+    // Seed block 100 self-heal state so block 100 has a bounded cross-block force_refresh_key
+    // AND an intra-block disabled edge!
+    let commit_100 = coord.commit_block_snapshot(
+        Arc::clone(&initial),
+        CommitSnapshotMeta {
+            refreshed_quotes: vec![RefreshedBaseQuoteEntry {
+                edge_id: "edge-u1-weth-usdc".into(),
+                pool_address: format!("{POOL_U1:#x}"),
+                amount_in_raw: "10000".into(),
+                amount_out_raw: "10000".into(),
+                state_resource_keys: vec![format!("{POOL_U1:#x}")],
+            }],
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+    assert!(commit_100.static_topology_ptr_reused);
+    let sh_epoch_100 = commit_100.self_heal_epoch;
+    coord.self_healer().record_single_leg_outcome(
+        "edge-drifted-cross-block",
+        sh_epoch_100,
+        None,
+        SingleLegProbeOutcome::ConfirmedSelfRevert {
+            reason: "revert_stale".into(),
+        },
+    );
+    assert!(coord
+        .self_healer()
+        .current_disabled_edges(sh_epoch_100)
+        .contains("edge-drifted-cross-block"));
+
+    // Register an active in-flight frame cancel token
+    let in_flight_cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = coord.register_active_frame_cancel(Arc::clone(&in_flight_cancel));
+
+    // Phase 1: New head arrives at block 101 Hash-A
+    let t_101a = coord.on_new_head(&make_header(101, HASH_101_A, HASH_100), &clock);
+    assert!(in_flight_cancel.load(Ordering::Acquire), "active frame must be cancelled on new head");
+    assert!(!coord.is_context_committed());
+    assert_eq!(t_101a.execution_epoch, 2);
+    assert_eq!(t_101a.force_refresh_keys.cap, SELF_HEAL_FORCE_REFRESH_CAP);
+    assert!(
+        t_101a
+            .force_refresh_keys
+            .edge_ids
+            .contains(&"edge-drifted-cross-block".to_string()),
+        "on_new_head must return prior block's force_refresh_keys BEFORE committing new head"
+    );
+
+    // Stale block-100 frame MUST be rejected while uncommitted!
+    assert_eq!(
+        coord
+            .validate_frame_context(1, 100, HASH_100)
+            .unwrap_err(),
+        "execution_context_invalidated_or_uncommitted"
+    );
+
+    // Same-height reorg occurs BEFORE Hash-A commits: block 101 Hash-B supersedes Hash-A!
+    clock.advance_ms(200);
+    let t_101b = coord.on_new_head(&make_header(101, HASH_101_B, HASH_100), &clock);
+    assert_eq!(t_101b.execution_epoch, 3);
+    assert!(t_101b
+        .force_refresh_keys
+        .edge_ids
+        .contains(&"edge-drifted-cross-block".to_string()));
+
+    // Late commit for stale epoch 2 / Hash-A MUST FAIL CLOSED!
+    let stale_snap_101a = Arc::new(initial.advance_with_overlay(
+        t_101a.execution_epoch,
+        2,
+        101,
+        HASH_101_A,
+        HASH_100,
+        1_798_217_567,
+        10_500_000_000,
+        11_000_000_000,
+        36_000_000,
+        18_000_000,
+        Arc::new(QuoteOverlay {
+            block_number: 101,
+            block_hash: HASH_101_A,
+            ..QuoteOverlay::default()
+        }),
+    ));
+    assert!(coord
+        .commit_block_snapshot(stale_snap_101a, CommitSnapshotMeta::default())
+        .is_err());
+
+    // Wrong hash even with current epoch 3 MUST FAIL CLOSED (reorg Hash-A vs Hash-B)!
+    let wrong_hash_snap = Arc::new(initial.advance_with_overlay(
+        t_101b.execution_epoch,
+        2,
+        101,
+        HASH_101_A,
+        HASH_100,
+        1_798_217_567,
+        10_500_000_000,
+        11_000_000_000,
+        36_000_000,
+        18_000_000,
+        Arc::new(QuoteOverlay::default()),
+    ));
+    assert!(coord
+        .commit_block_snapshot(wrong_hash_snap, CommitSnapshotMeta::default())
+        .is_err());
+
+    // Valid commit for block 101 Hash-B at execution_epoch 3 SUCCEEDS atomically!
+    let snap_101b = Arc::new(initial.advance_with_overlay(
+        t_101b.execution_epoch,
+        2,
+        101,
+        HASH_101_B,
+        HASH_100,
+        1_798_217_567,
+        10_500_000_000,
+        11_000_000_000,
+        36_000_000,
+        18_000_000,
+        Arc::new(QuoteOverlay {
+            block_number: 101,
+            block_hash: HASH_101_B,
+            ..QuoteOverlay::default()
+        }),
+    ));
+    let commit_101b = coord.commit_block_snapshot(Arc::clone(&snap_101b), CommitSnapshotMeta::default())?;
+    assert!(commit_101b.static_topology_ptr_reused, "Arc<StaticTopology> must be reused zero-copy");
+    let loaded = coord.current_snapshot();
+    assert!(Arc::ptr_eq(&topo, &loaded.static_topology));
+    assert_eq!(loaded.block_number, 101);
+    assert_eq!(loaded.block_hash, HASH_101_B);
+    assert_eq!(loaded.execution_epoch, 3);
+
+    // Intra-block temporary disabled set cleared, while cross-block bounded force_refresh_keys survived!
+    assert!(coord
+        .self_healer()
+        .current_disabled_edges(commit_101b.self_heal_epoch)
+        .is_empty());
+    assert!(coord
+        .self_healer()
+        .force_refresh_snapshot()
+        .edge_ids
+        .contains(&"edge-drifted-cross-block".to_string()));
+
+    // Frame context check accepts (3, 101, HASH_101_B) and rejects stale epoch / Hash-A!
+    assert!(coord.validate_frame_context(3, 101, HASH_101_B).is_ok());
+    assert_eq!(
+        coord.validate_frame_context(2, 101, HASH_101_B).unwrap_err(),
+        "stale_execution_epoch"
+    );
+    assert_eq!(
+        coord.validate_frame_context(3, 101, HASH_101_A).unwrap_err(),
+        "stale_or_reorged_parent_head"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 2 — Deliverable 1 + R-18: Multi-Threaded Lock-Free ArcSwap Stress Test
+// ============================================================================
+
+#[test]
+fn deliverable1_multithreaded_lock_free_arcswap_stress_no_deadlock() -> Result<(), String> {
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&initial)));
+    let coord = Arc::new(R2OverlayCoordinator::new(store));
+    let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+        Arc::clone(&topo),
+        BTreeSet::from([UNIV4_POOL_MANAGER]),
+        None,
+    ));
+    let clock = Arc::new(VirtualClock::new(1_798_217_560_000));
+
+    coord.overlay_store().on_stream_connect("bombora", 1);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(10));
+    let reader_ops = Arc::new(AtomicUsize::new(0));
+    let commits_done = Arc::new(AtomicUsize::new(0));
+    let ptr_mismatch = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+
+    // 4 lock-free hot reader threads
+    for tid in 0..4 {
+        let (c, t, idx, b, s, ops, mm, clk) = (
+            Arc::clone(&coord),
+            Arc::clone(&topo),
+            Arc::clone(&addr_index),
+            Arc::clone(&barrier),
+            Arc::clone(&stop),
+            Arc::clone(&reader_ops),
+            Arc::clone(&ptr_mismatch),
+            Arc::clone(&clock),
+        );
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut local_count = 0usize;
+            while !s.load(Ordering::Acquire) {
+                let snap = c.current_snapshot();
+                if !Arc::ptr_eq(&snap.static_topology, &t) {
+                    mm.fetch_add(1, Ordering::Relaxed);
+                }
+                let _probes = c.load_registered_probes();
+                let frame = make_stream_snapshot(
+                    "bombora",
+                    1,
+                    (local_count + tid * 1000) as u64,
+                    snap.block_number + 1,
+                    clk.now_unix_ms(),
+                    5_000,
+                    vec![],
+                    vec![format!("{POOL_PROP_A:#x}")],
+                    vec![format!("{POOL_PROP_STANDBY:#x}")],
+                    BTreeMap::new(),
+                );
+                let _exp = c.expand_frame_edges(&idx, &frame, &HashMap::new(), 400);
+                let _ov = c.read_fresh_overlay_validated(
+                    Some("bombora"),
+                    &OverlayFreshnessQuery {
+                        head_number: snap.block_number,
+                        head_hash: snap.block_hash,
+                        graph_generation: snap.graph_generation,
+                        now_ms: clk.now_unix_ms(),
+                        max_age_ms: Some(10_000),
+                        require_trusted_metadata: false,
+                    },
+                );
+                local_count += 1;
+            }
+            ops.fetch_add(local_count, Ordering::Relaxed);
+        }));
+    }
+
+    // 2 block transition writer threads (advancing blocks + simulating same-height reorgs)
+    for wid in 0..2 {
+        let (c, init, b, cd, clk) = (
+            Arc::clone(&coord),
+            Arc::clone(&initial),
+            Arc::clone(&barrier),
+            Arc::clone(&commits_done),
+            Arc::clone(&clock),
+        );
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for step in 0..120u64 {
+                let blk = 101 + step;
+                let mut hash_bytes = [0u8; 32];
+                hash_bytes[0] = (wid + 1) as u8;
+                hash_bytes[24..32].copy_from_slice(&blk.to_be_bytes());
+                let bh = B256::from(hash_bytes);
+                let tr = c.on_new_head(&make_header(blk, bh, HASH_100), clk.as_ref());
+                let next_snap = Arc::new(init.advance_with_overlay(
+                    tr.execution_epoch,
+                    step + 2,
+                    blk,
+                    bh,
+                    HASH_100,
+                    1_798_217_555 + blk * 12,
+                    10_000_000_000,
+                    10_500_000_000,
+                    36_000_000,
+                    18_000_000,
+                    Arc::new(QuoteOverlay {
+                        block_number: blk,
+                        block_hash: bh,
+                        ..QuoteOverlay::default()
+                    }),
+                ));
+                if c.commit_block_snapshot(next_snap, CommitSnapshotMeta::default())
+                    .is_ok()
+                {
+                    cd.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    // 2 probe registration threads
+    for pid in 0..2 {
+        let (c, b, s) = (Arc::clone(&coord), Arc::clone(&barrier), Arc::clone(&stop));
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut i = 0u64;
+            while !s.load(Ordering::Acquire) {
+                let spec = make_synthetic_probe_spec(
+                    &format!("stress-edge-{pid}-{}", i % 16),
+                    POOL_PROP_A,
+                    false,
+                );
+                let audit = c.register_probes(&[spec]);
+                assert_eq!(audit.target_edges, 1);
+                assert_eq!(audit.succeeded_edges, 1);
+                i += 1;
+            }
+        }));
+    }
+
+    // 2 Bucket B overlay + self-heal writer threads
+    for _ in 0..2 {
+        let (c, b, s, clk) = (
+            Arc::clone(&coord),
+            Arc::clone(&barrier),
+            Arc::clone(&stop),
+            Arc::clone(&clock),
+        );
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let mut seq = 1u64;
+            while !s.load(Ordering::Acquire) {
+                let snap = c.current_snapshot();
+                let now_ms = clk.now_unix_ms();
+                let frame = make_stream_snapshot(
+                    "bombora",
+                    1,
+                    seq,
+                    snap.block_number + 1,
+                    now_ms,
+                    5_000,
+                    vec![StreamVenueSnapshot {
+                        venue_key: "maker-1".into(),
+                        quote_address: Some(format!("{POOL_PROP_A:#x}")),
+                        maker: Some("maker-1".into()),
+                        priced_addresses: vec![format!("{POOL_PROP_A:#x}")],
+                        state_diff_addresses: vec![],
+                        state_diff: BTreeMap::new(),
+                        input_digest: format!("digest-{seq}"),
+                        updated_at_ms: now_ms as f64,
+                        expires_at_ms: (now_ms + 5_000) as f64,
+                    }],
+                    vec![format!("{POOL_PROP_A:#x}")],
+                    vec![],
+                    BTreeMap::new(),
+                );
+                c.overlay_store().apply_snapshot(&frame);
+                let _ = c.self_healer().force_refresh_snapshot();
+                seq += 1;
+            }
+        }));
+    }
+
+    // Wait for the 2 block transition threads (indices 4 and 5) to complete 120 transitions each,
+    // then signal all other threads to stop cleanly.
+    let started = Instant::now();
+    // Wait for writers by joining them cleanly after removing them from handles
+    let tail = handles.split_off(6);
+    let writers = handles.split_off(4);
+    for w in writers {
+        w.join().map_err(|_| "writer thread panicked".to_string())?;
+    }
+    stop.store(true, Ordering::Release);
+    for h in handles.into_iter().chain(tail) {
+        h.join().map_err(|_| "worker thread panicked".to_string())?;
+    }
+
+    let elapsed_ms = started.elapsed().as_millis();
+    assert_eq!(ptr_mismatch.load(Ordering::Relaxed), 0, "Arc<StaticTopology> MUST be reused zero-copy");
+    assert!(reader_ops.load(Ordering::Relaxed) > 0);
+    assert!(commits_done.load(Ordering::Relaxed) > 0);
+    assert!(
+        elapsed_ms < 15_000,
+        "10-thread lock-free stress test took too long ({elapsed_ms} ms)"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Test 3 — Stage 2B.1: Edge Expansion, Standby Wake, fallbackOnly & R-13
+// ============================================================================
+
+#[test]
+fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(initial)));
+
+    let vct = BTreeMap::from([(POOL_V4_HOOK, vec!["edge-v4-hook-pool".to_string()])]);
+    let index = StateStreamAddressIndex::from_static_topology(
+        Arc::clone(&topo),
+        BTreeSet::from([UNIV4_POOL_MANAGER]),
+        Some(&vct),
+    );
+
+    // Register probes for active, standby, and v4 hook pool
+    coord.register_probes(&[
+        make_synthetic_probe_spec("edge-prop-a-weth-usdc", POOL_PROP_A, false),
+        make_synthetic_probe_spec("edge-prop-standby-weth-usdc", POOL_PROP_STANDBY, true),
+        make_synthetic_probe_spec("edge-v4-hook-pool", UNIV4_POOL_MANAGER, false),
+    ]);
+
+    let now_ms = clock.now_unix_ms();
+
+    // Case A: Standby edge hit by `stateDiffAddresses` ALONE + raw `fallbackOnly` UniV4 PoolManager!
+    let frame_a = make_stream_snapshot(
+        "bombora",
+        1,
+        1,
+        101,
+        now_ms,
+        5_000,
+        vec![StreamVenueSnapshot {
+            venue_key: "maker-a".into(),
+            quote_address: Some(format!("{POOL_PROP_A:#x}")),
+            maker: Some("maker-a".into()),
+            priced_addresses: vec![format!("{POOL_PROP_A:#x}"), format!("{POOL_V4_HOOK:#x}")],
+            state_diff_addresses: vec![
+                format!("{POOL_PROP_STANDBY:#x}"),
+                format!("{UNIV4_POOL_MANAGER:#x}"),
+            ],
+            state_diff: BTreeMap::new(),
+            input_digest: "d1".into(),
+            updated_at_ms: now_ms as f64,
+            expires_at_ms: (now_ms + 5_000) as f64,
+        }],
+        vec![format!("{POOL_PROP_A:#x}"), format!("{POOL_V4_HOOK:#x}")],
+        vec![
+            format!("{POOL_PROP_STANDBY:#x}"),
+            format!("{UNIV4_POOL_MANAGER:#x}"),
+        ],
+        BTreeMap::new(),
+    );
+    let exp_a = coord.expand_frame_edges(&index, &frame_a, &HashMap::new(), DEFAULT_R2_MAX_PROBE_EDGES);
+    assert!(
+        exp_a.woken_standby_edge_ids.is_empty(),
+        "R-13 VIOLATION: standby edge woken by stateDiffAddresses alone!"
+    );
+    assert!(!exp_a
+        .diff_only_edge_ids
+        .contains(&"edge-prop-standby-weth-usdc".to_string()));
+    assert!(
+        exp_a.excluded_fallback_only_addresses.contains(&UNIV4_POOL_MANAGER),
+        "fallbackOnly singleton manager must be strictly excluded"
+    );
+    assert!(
+        exp_a.priced_edge_ids.contains(&"edge-v4-hook-pool".to_string()),
+        "hook target via verified_call_targets must still expand cleanly"
+    );
+    assert!(
+        !exp_a.priced_edge_ids.contains(&"edge-v4-unrelated-pool".to_string())
+            && !exp_a.diff_only_edge_ids.contains(&"edge-v4-unrelated-pool".to_string()),
+        "unrelated UniV4 PoolManager edges must NEVER leak into expansion"
+    );
+    assert_eq!(exp_a.r2_cap_count(), 0);
+
+    // Effective disabled keeps unquoted standby disabled, NEVER poisons healthy base pool `POOL_U1`!
+    let fresh_a = vec![
+        EdgeQuote::new("edge-prop-a-weth-usdc", U256::from(100u64), U256::from(200u64)),
+        EdgeQuote::new("edge-v4-hook-pool", U256::from(100u64), U256::from(200u64)),
+    ];
+    let dis_a = compute_effective_disabled_edges_r13(
+        index.topology_index(),
+        &BTreeSet::new(),
+        &exp_a,
+        &fresh_a,
+        index.standby_edge_ids(),
+        &BTreeSet::new(),
+    );
+    assert!(dis_a.contains("edge-prop-standby-weth-usdc"));
+    assert!(
+        !dis_a.contains("edge-u1-weth-usdc"),
+        "R-13 VIOLATION: healthy base public pool POOL_U1 poisoned into disabled set!"
+    );
+    assert!(!index.standby_edge_ids().contains("edge-u1-weth-usdc"));
+
+    // Case B: Standby edge hit directly by `pricedAddresses` -> WOKEN!
+    // AND `edge-prop-a-weth-usdc` dropped from `pricedAddresses` while STILL in `stateDiffAddresses`
+    // -> must enter `suppressed_ever_priced_diff_edge_ids` AND `effective_disabled` (P0-06 / R-13)!
+    let frame_b = make_stream_snapshot(
+        "bombora",
+        1,
+        2,
+        101,
+        now_ms + 100,
+        5_000,
+        vec![StreamVenueSnapshot {
+            venue_key: "maker-standby".into(),
+            quote_address: Some(format!("{POOL_PROP_STANDBY:#x}")),
+            maker: Some("maker-standby".into()),
+            priced_addresses: vec![format!("{POOL_PROP_STANDBY:#x}")],
+            state_diff_addresses: vec![format!("{POOL_PROP_A:#x}")],
+            state_diff: BTreeMap::new(),
+            input_digest: "d2".into(),
+            updated_at_ms: (now_ms + 100) as f64,
+            expires_at_ms: (now_ms + 5_100) as f64,
+        }],
+        vec![format!("{POOL_PROP_STANDBY:#x}")],
+        vec![format!("{POOL_PROP_A:#x}")],
+        BTreeMap::new(),
+    );
+    let exp_b = coord.expand_frame_edges(&index, &frame_b, &HashMap::new(), DEFAULT_R2_MAX_PROBE_EDGES);
+    assert_eq!(
+        exp_b.woken_standby_edge_ids,
+        vec!["edge-prop-standby-weth-usdc".to_string()],
+        "standby edge MUST wake when hit by pricedAddresses"
+    );
+    assert!(exp_b
+        .probe_slice
+        .contains(&"edge-prop-standby-weth-usdc".to_string()));
+    assert!(
+        exp_b
+            .suppressed_ever_priced_diff_edge_ids
+            .contains("edge-prop-a-weth-usdc"),
+        "previously priced edge still touched by stateDiff must enter suppressed_ever_priced_diff"
+    );
+    let fresh_b = vec![EdgeQuote::new(
+        "edge-prop-standby-weth-usdc",
+        U256::from(100u64),
+        U256::from(200u64),
+    )];
+    let dis_b = compute_effective_disabled_edges_r13(
+        index.topology_index(),
+        &BTreeSet::new(),
+        &exp_b,
+        &fresh_b,
+        index.standby_edge_ids(),
+        &BTreeSet::new(),
+    );
+    assert!(dis_b.contains("edge-prop-a-weth-usdc"));
+    assert!(!dis_b.contains("edge-prop-standby-weth-usdc"));
+    assert!(!dis_b.contains("edge-u1-weth-usdc"));
+
+    // Case C: Real 178k-edge Stage 0 ReadyTopologyBundle + TouchIndex + real Stage 0 frame!
+    let pkg_dir = Path::new(SEALED_PKG_DIR);
+    let sel_root = selector_native_root();
+    assert!(pkg_dir.is_dir(), "missing Stage 0 sealed package at {SEALED_PKG_DIR}");
+    let ready_rt = load_ready_runtime(
+        pkg_dir,
+        &sel_root,
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.into()),
+            require_all_listed_release_files: false,
+            enforce_touch_engine_fingerprint: None,
+        },
+        &clock,
+    )?;
+    assert_eq!(ready_rt.topology.static_topology.edge_count(), 178_061);
+    let prod_index = StateStreamAddressIndex::from_ready_bundle(
+        &ready_rt.topology,
+        Some(&ready_rt.touch_index),
+    );
+    // UniV4 PoolManager must be identified as a fallbackOnly singleton manager!
+    assert!(
+        prod_index.is_fallback_only_manager(UNIV4_POOL_MANAGER),
+        "UniV4 PoolManager must be a fallbackOnly singleton manager"
+    );
+    // Healthy base public pool POOL_U1 (Uniswap V3 USDC/WETH 500bps) is NEVER in standby_edge_ids!
+    let u1_edges = ready_rt
+        .topology
+        .static_topology
+        .edges_by_pool
+        .get(&POOL_U1)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!u1_edges.is_empty(), "POOL_U1 must exist in 178k topology");
+    for &idx in &u1_edges {
+        let e = &ready_rt.topology.static_topology.edges[idx];
+        assert!(
+            !e.is_standby && !prod_index.standby_edge_ids().contains(&e.edge_id),
+            "POOL_U1 edge {} must NEVER be in standby set!",
+            e.edge_id
+        );
+    }
+
+    // Expand real Stage 0 frame ('bombora', 1, 3691) on 178k topology -> verify r2Cap == 0!
+    let stage0_pairs = load_stage0_matched_frames(STAGE0_FRAMES_0021, 26_708_683, 1)?;
+    let (stage0_frame, _stage0_lc) = &stage0_pairs[0];
+    let mut tracker = mev_contracts::EdgeOwnershipTracker::default();
+    let prod_exp = mev_core::r2_overlay::expand_frame_edges(
+        &prod_index,
+        &mut tracker,
+        stage0_frame,
+        &HashMap::new(),
+        DEFAULT_R2_MAX_PROBE_EDGES,
+        |_| true,
+    );
+    assert_eq!(
+        prod_exp.r2_cap_count(),
+        0,
+        "Stage 0 frame expansion must have r2Cap == 0, got {} capped",
+        prod_exp.r2_cap_count()
+    );
+    assert!(
+        !prod_exp.priced_edge_ids.is_empty(),
+        "Stage 0 frame must expand non-empty priced edges"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 4 — Stage 2B.2: REAL Stage 0 Parity Test (0 wei, SQLite Fixture, HOT_POOL, R-06)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct Stage0LifecycleTruth {
+    stream_name: String,
+    parent_block: u64,
+    target_block: u64,
+    r2_quotes: HashMap<String, (U256, U256, String)>,
+}
+
+fn parse_stage0_frame_value(raw: &Value) -> Result<StreamFrameSnapshot, String> {
+    let mut normalized = raw.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.entry("wsUrl".to_string())
+            .or_insert_with(|| Value::String("wss://stage0-replay.local".into()));
+        if let Some(vid) = obj.get("venueInputDigests").and_then(Value::as_object).cloned() {
+            let pairs: Vec<Value> = vid
+                .into_iter()
+                .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
+                .collect();
+            obj.insert("venueInputDigests".to_string(), Value::Array(pairs));
+        }
+    }
+    serde_json::from_value::<StreamFrameSnapshot>(normalized)
+        .map_err(|e| format!("parse_stage0_frame_value failed: {e}"))
+}
+
+fn load_stage0_matched_frames(
+    jsonl_path: &str,
+    target_parent_block: u64,
+    max_pairs: usize,
+) -> Result<Vec<(StreamFrameSnapshot, Stage0LifecycleTruth)>, String> {
+    let f = File::open(jsonl_path).map_err(|e| format!("open {jsonl_path}: {e}"))?;
+    let reader = BufReader::new(f);
+    let mut frames: HashMap<(String, u64, u64), StreamFrameSnapshot> = HashMap::new();
+    let mut matched = Vec::new();
+
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| format!("read line: {e}"))?;
+        if line.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(&line).map_err(|e| format!("json parse: {e}"))?;
+        let rec_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match rec_type {
+            "frame" => {
+                let pb = val.get("parentBlock").and_then(Value::as_u64).unwrap_or(0);
+                if pb != target_parent_block && pb != target_parent_block.saturating_sub(1) {
+                    // Keep target parent block frames plus nearby pre-cutover frames
+                    let tb = val
+                        .get("frame")
+                        .and_then(|f| f.get("targetBlock"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if tb != target_parent_block + 1 {
+                        continue;
+                    }
+                }
+                if let Some(frame_val) = val.get("frame") {
+                    if let Ok(snap) = parse_stage0_frame_value(frame_val) {
+                        let key = (snap.stream_name.clone(), snap.connection_epoch, snap.seq);
+                        frames.insert(key, snap);
+                    }
+                }
+            }
+            "frame_lifecycle" => {
+                let pb = val.get("parentBlock").and_then(Value::as_u64).unwrap_or(0);
+                if pb != target_parent_block {
+                    continue;
+                }
+                let Some(r2_arr) = val
+                    .get("recordingFacts")
+                    .and_then(|rf| rf.get("r2Quotes"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                if r2_arr.is_empty() {
+                    continue;
+                }
+                let stream_name = val
+                    .get("streamName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let conn_ep = val
+                    .get("connectionEpoch")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                let tb = val.get("targetBlock").and_then(Value::as_u64).unwrap_or(0);
+
+                let key = (stream_name.clone(), conn_ep, seq);
+                let Some(snap) = frames.get(&key).cloned() else {
+                    continue;
+                };
+                let mut r2_quotes = HashMap::new();
+                for q in r2_arr {
+                    let Some(eid) = q.get("edgeId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let src = q
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let (Some(ai_s), Some(ao_s)) = (
+                        q.get("amountIn").and_then(Value::as_str),
+                        q.get("amountOut").and_then(Value::as_str),
+                    ) {
+                        if let (Ok(ai), Ok(ao)) = (
+                            U256::from_str_radix(ai_s, 10),
+                            U256::from_str_radix(ao_s, 10),
+                        ) {
+                            r2_quotes.insert(eid.to_string(), (ai, ao, src));
+                        }
+                    }
+                }
+                matched.push((
+                    snap,
+                    Stage0LifecycleTruth {
+                        stream_name,
+                        parent_block: pb,
+                        target_block: tb,
+                        r2_quotes,
+                    },
+                ));
+                if matched.len() >= max_pairs {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(matched)
+}
+
+#[test]
+fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<(), String> {
+    assert!(
+        Path::new(STAGE0_FRAMES_0021).is_file(),
+        "missing Stage 0 frames file at {STAGE0_FRAMES_0021}"
+    );
+    assert!(
+        Path::new(STAGE0_SQLITE_FIXTURE).is_file(),
+        "missing Stage 0 offline SQLite fixture at {STAGE0_SQLITE_FIXTURE}"
+    );
+
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let sel_root = selector_native_root();
+    let ready_rt = load_ready_runtime(
+        Path::new(SEALED_PKG_DIR),
+        &sel_root,
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.into()),
+            require_all_listed_release_files: false,
+            enforce_touch_engine_fingerprint: None,
+        },
+        &clock,
+    )?;
+    let selector_catalog = SelectorNativeCatalog::load_from_dir(&sel_root)?;
+    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
+
+    // Load the first 3 real Stage 0 matched frames on parent block 26708683 -> target 26708684:
+    // includes bombora seq 3691, titan-eu seq 3629, and bombora seq 3692 (witness cache hit test!).
+    let matched = load_stage0_matched_frames(STAGE0_FRAMES_0021, 26_708_683, 4)?;
+    assert!(
+        matched.len() >= 3,
+        "expected >= 3 matched Stage 0 frames on block 26708683, got {}",
+        matched.len()
+    );
+
+    let bombora_frames: Vec<&(StreamFrameSnapshot, Stage0LifecycleTruth)> = matched
+        .iter()
+        .filter(|(_, lc)| lc.stream_name == "bombora")
+        .collect();
+    assert!(
+        bombora_frames.len() >= 2,
+        "expected >= 2 consecutive bombora frames on block 26708683 for witness hit parity"
+    );
+
+    let (frame1, truth1) = bombora_frames[0];
+    let (frame2, truth2) = bombora_frames[1];
+    assert_eq!(truth1.parent_block, 26_708_683);
+    assert_eq!(truth1.target_block, 26_708_684);
+
+    let hdr = sqlite.read_header(26_708_683)?;
+    // Select real WETH-input probed edges across direct PropAMM families (0x9908fc8b, 0xe24f0884, 0x5a837efd).
+    // Two edges rely on non-captured Tier-2 mega-contract (>10k slots) storage keys per FIXTURE_SCHEMA.md §3:
+    // - 8779ddbf (0xb405eff4 WETH->USDT): reads USDT.allowed[vault 0xf9acdca4...][pool 0xb405eff4...] (slot 0xa74ebc8c...)
+    // - f6185370 (0xc72f21e1 WETH->DAI): reads Chainlink OCR2 0x709783ab...transmissions[0x4d2c] (slot 0xd3ced66d...)
+    // All remaining 23/23 edges have 100% complete Tier-1 state in the offline SQLite fixture and must match 0 wei!
+    let tier2_missing_fixture_edges: HashSet<&str> = [
+        "candidate-edge:v1:8779ddbf407a5d3020841162f1731e27f6efa4c90287707c990b5e80bf125ef6",
+        "candidate-edge:v1:f618537034849b412514eda7f28cf4b6143cda8a52e8333d030153913fa786ae",
+    ]
+    .into_iter()
+    .collect();
+    let supported_sels: HashSet<&str> = ["0x9908fc8b", "0xe24f0884", "0x5a837efd"]
+        .into_iter()
+        .collect();
+    let mut target_edges = Vec::new();
+    let mut compiled_specs: Vec<PropAmmR2ProbeSpec> = Vec::new();
+    let mut seed_addresses: Vec<Address> = vec![BOTVM_EXECUTOR, BOTVM_OWNER, WETH_ADDRESS];
+    let mut seen_sels: BTreeSet<String> = BTreeSet::new();
+
+    // Sort edge IDs deterministically
+    let mut truth1_keys: Vec<&String> = truth1.r2_quotes.keys().collect();
+    truth1_keys.sort();
+    for eid in truth1_keys {
+        if tier2_missing_fixture_edges.contains(eid.as_str()) {
+            continue;
+        }
+        let Some((amt_in, amt_out, src)) = truth1.r2_quotes.get(eid) else {
+            continue;
+        };
+        if src != "probed" || amt_out.is_zero() {
+            continue;
+        }
+        let Some(&idx) = ready_rt.topology.static_topology.edge_index_by_id.get(eid) else {
+            continue;
+        };
+        let meta = &ready_rt.topology.edge_meta[idx];
+        if meta.token_in != WETH_ADDRESS || !supported_sels.contains(meta.selector.as_str()) {
+            continue;
+        }
+        let pref_pid = ready_rt
+            .topology
+            .program_bindings
+            .get(eid)
+            .and_then(|b| b.program_id.as_deref());
+        let leg_prog = compile_selector_leg_runtime_program(
+            &selector_catalog,
+            &meta.selector,
+            meta.pool_address,
+            meta.token_in,
+            meta.token_out,
+            BOTVM_EXECUTOR,
+            hdr.block_number,
+            hdr.block_hash,
+            1,
+            pref_pid,
+        )?;
+        let compiled = compile_startup_prefix_batch_probe(
+            eid,
+            meta.pool_address,
+            &meta.instance_key,
+            BOTVM_EXECUTOR,
+            BOTVM_OWNER,
+            *amt_in,
+            &[StartupPrefixLegSpec {
+                token_in: meta.token_in,
+                token_out: meta.token_out,
+                program_bytes: leg_prog,
+            }],
+            DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+            meta.is_standby,
+            None,
+            meta.conflict_resources.clone(),
+        )?;
+        seed_addresses.push(meta.pool_address);
+        seed_addresses.push(meta.token_out);
+        seen_sels.insert(meta.selector.clone());
+        target_edges.push(eid.clone());
+        compiled_specs.push(compiled.spec);
+    }
+
+    assert!(
+        target_edges.len() >= 23,
+        "expected >= 23 real Stage 0 WETH-input PropAMM edges, got {}",
+        target_edges.len()
+    );
+    assert!(
+        seen_sels.contains("0x9908fc8b")
+            && seen_sels.contains("0xe24f0884")
+            && seen_sels.contains("0x5a837efd"),
+        "expected 0x9908fc8b, 0xe24f0884, and 0x5a837efd PropAMM families, got {seen_sels:?}"
+    );
+
+    // Prepare R2 BatchProbe owner & recorder code bundles (R-12: strictly isolated from R3a!)
+    let owner_batch_code = build_batch_probe_owner_code(BOTVM_EXECUTOR)?;
+    let recorder_code = build_batch_recorder_code(BOTVM_EXECUTOR, BOTVM_OWNER)?;
+
+    let split_ov = split_r2_and_r3a_overrides(
+        BOTVM_OWNER,
+        BOTVM_EXECUTOR,
+        &[BOTVM_OWNER],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: Some("100000000000000000000".into()), // 100 ETH for probe funding
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        }],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: None,
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: Some("batch_probe_owner".into()),
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: true,
+        }],
+    );
+    assert!(
+        split_ov
+            .base_r2_overrides
+            .iter()
+            .any(|o| o.address == BOTVM_OWNER && o.code_bundle_id.is_some()),
+        "base_r2_overrides must carry BatchProbe owner code"
+    );
+    assert!(
+        split_ov
+            .base_r3a_overrides
+            .iter()
+            .any(|o| o.address == BOTVM_OWNER
+                && o.code_bundle_id.is_none()
+                && o.inline_code.is_none()),
+        "R-12 VIOLATION: base_r3a_overrides leaked BatchProbe owner code!"
+    );
+
+    // Initialize RevmCoreInner and seed exact block 26708683 state from offline SQLite fixture!
+    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    revm_core.register_code_bundle_inproc(
+        "batch_probe_owner",
+        &format!("0x{}", hex::encode(&owner_batch_code)),
+    )?;
+    revm_core.register_code_bundle_inproc(
+        "default_recorder",
+        &format!("0x{}", hex::encode(&recorder_code)),
+    )?;
+
+    let next_bf = revm_core
+        .read_head_next_base_fee_inproc(hdr.base_fee_per_gas as u128, hdr.gas_used, hdr.gas_limit)
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(hdr.base_fee_per_gas);
+    let aligned_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, frame1);
+    let fee_addr = resolve_canonical_fee_recipient_address(aligned_fee, &frame1.stream_name);
+    assert_eq!(
+        format!("{fee_addr:#x}"),
+        DEFAULT_BOMBORA_FEE_RECIPIENT,
+        "R-11 canonical Bombora coinbase mismatch"
+    );
+    let target_env = WireTargetEnv {
+        number: 26_708_684,
+        timestamp: hdr.timestamp + 12,
+        gas_limit: hdr.gas_limit,
+        base_fee_per_gas: next_bf,
+        fee_recipient: fee_addr,
+        prevrandao: None,
+        excess_blob_gas: 0,
+    };
+
+    // Parse probes and build WireMdbxDirtyEdgeInput for offline demand seeding
+    let mut probe_map: HashMap<String, RegisteredProbeEntry> = HashMap::new();
+    let mut wire_probes = Vec::with_capacity(compiled_specs.len());
+    for spec in &compiled_specs {
+        let reg = RegisteredProbeEntry::from_spec(spec)?;
+        wire_probes.push(reg.to_dirty_wire(&spec.edge_id, BOTVM_OWNER, next_bf));
+        probe_map.insert(spec.edge_id.clone(), reg);
+    }
+
+    let exec_diff_1 = parse_canonical_hex_diff(&frame1.merged_state_diff);
+    let merged_ov_1 = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
+        &split_ov.base_r2_overrides,
+        &exec_diff_1,
+    );
+    let seed_stats = sqlite.demand_seed_revm_core(
+        26_708_683,
+        &revm_core,
+        &target_env,
+        &merged_ov_1,
+        &[
+            ("batch_probe_owner".into(), owner_batch_code.clone()),
+            ("default_recorder".into(), recorder_code.clone()),
+        ],
+        &wire_probes,
+        &seed_addresses,
+    )?;
+    assert!(seed_stats.accounts_seeded > 0 && seed_stats.storage_slots_seeded > 0);
+
+    // Run Frame 1 (`bombora seq 3691`) strictly on `HOT_POOL` (`HotPoolTier::HighPriority`)!
+    let executor = R2ProbeExecutor::new(Arc::clone(&revm_core));
+    let overlay_store = GuardedOverlayStore::new();
+    let cancel = AtomicBool::new(false);
+    let mut own_tracker = mev_contracts::EdgeOwnershipTracker::default();
+    let addr_index = StateStreamAddressIndex::from_ready_bundle(&ready_rt.topology, None);
+    let exp1 = mev_core::r2_overlay::expand_frame_edges(
+        &addr_index,
+        &mut own_tracker,
+        frame1,
+        &HashMap::new(),
+        DEFAULT_R2_MAX_PROBE_EDGES,
+        |e| probe_map.contains_key(e),
+    );
+    assert_eq!(exp1.r2_cap_count(), 0);
+
+    let req1 = R2ProbeBatchRequest {
+        chain_id: 1,
+        parent_hash: hdr.block_hash,
+        graph_generation: 1,
+        block_scope_digest: hdr.block_hash,
+        target_env: target_env.clone(),
+        owner_address: BOTVM_OWNER,
+        fee_recipient: aligned_fee,
+        snapshot: frame1,
+        ownership: &exp1.ownership,
+        exec_state_diff: &exec_diff_1,
+        state_diff_digest: exec_diff_1.compute_full_digest(),
+        target_edge_ids: &target_edges,
+        probes: &probe_map,
+        base_r2_overrides: &split_ov.base_r2_overrides,
+        required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
+        default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
+        harness_addresses: &[BOTVM_OWNER],
+        deadline_ms_from_now: None,
+        is_replay: true,
+    };
+
+    let out1 = executor
+        .execute_batch_on_hot_pool(
+            &req1,
+            overlay_store.inner_store(),
+            &cancel,
+            || true,
+            &clock,
+        )
+        .map_err(|e| format!("Frame 1 R2 probe failed: {e:?}"))?;
+
+    assert!(
+        out1.executed_on_hot_pool,
+        "R-29 VIOLATION: R2 probe batch did not execute on mev-hot-* thread (ran on {})",
+        out1.worker_thread_name
+    );
+    assert_eq!(out1.unwitnessed_edges, 0, "expected 0 unwitnessed R2 probes");
+    assert_eq!(
+        executor.sim_reject_len(),
+        0,
+        "zero false negative-cache poisoning on healthy Stage 0 PropAMM edges"
+    );
+
+    let actual_map_1: HashMap<&str, (U256, U256)> = out1
+        .fresh_positive_quotes
+        .iter()
+        .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
+        .collect();
+    let mut exact_matches_f1 = 0usize;
+    for eid in &target_edges {
+        let (exp_in, exp_out, _) = &truth1.r2_quotes[eid];
+        let Some(&(act_in, act_out)) = actual_map_1.get(eid.as_str()) else {
+            let rec = out1.recorded_quotes.iter().find(|r| &r.edge_id == eid);
+            return Err(format!(
+                "Stage 0 Frame 1 edge {eid} failed to produce positive R2 quote: recorded={rec:?}"
+            ));
+        };
+        assert_eq!(
+            act_in, *exp_in,
+            "Stage 0 Frame 1 edge {eid} amountIn mismatch: got {act_in}, expected {exp_in}"
+        );
+        assert_eq!(
+            act_out, *exp_out,
+            "Stage 0 Frame 1 edge {eid} amountOut 0-wei mismatch: got {act_out}, expected {exp_out}"
+        );
+        assert!(
+            out1.touched_accounts_by_edge
+                .get(eid)
+                .is_some_and(|t| !t.is_empty()),
+            "R-06: Frame 1 probe for {eid} must capture non-empty touched_accounts"
+        );
+        exact_matches_f1 += 1;
+    }
+    assert_eq!(exact_matches_f1, target_edges.len());
+
+    // Now run Frame 2 (`bombora seq 3692`, same block 26708683, updated `mergedStateDiff`)!
+    // Unchanged edges MUST hit witness cache preserving complete `touched_accounts` (R-06);
+    // changed edges re-probe on `HOT_POOL` and match Frame 2's Stage 0 `r2Quotes` to 0 wei!
+    let exec_diff_2 = parse_canonical_hex_diff(&frame2.merged_state_diff);
+    let merged_ov_2 = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
+        &split_ov.base_r2_overrides,
+        &exec_diff_2,
+    );
+    // Demand-seed any additional slots introduced by Frame 2's state diff
+    let _ = sqlite.demand_seed_revm_core(
+        26_708_683,
+        &revm_core,
+        &target_env,
+        &merged_ov_2,
+        &[
+            ("batch_probe_owner".into(), owner_batch_code.clone()),
+            ("default_recorder".into(), recorder_code.clone()),
+        ],
+        &wire_probes,
+        &seed_addresses,
+    )?;
+
+    let f2_edges: Vec<String> = target_edges
+        .iter()
+        .filter(|eid| {
+            truth2
+                .r2_quotes
+                .get(*eid)
+                .is_some_and(|(_, ao, src)| !ao.is_zero() && (src == "probed" || src == "cached"))
+        })
+        .cloned()
+        .collect();
+    assert!(!f2_edges.is_empty());
+
+    let exp2 = mev_core::r2_overlay::expand_frame_edges(
+        &addr_index,
+        &mut own_tracker,
+        frame2,
+        &HashMap::new(),
+        DEFAULT_R2_MAX_PROBE_EDGES,
+        |e| probe_map.contains_key(e),
+    );
+    let req2 = R2ProbeBatchRequest {
+        chain_id: 1,
+        parent_hash: hdr.block_hash,
+        graph_generation: 1,
+        block_scope_digest: hdr.block_hash,
+        target_env: target_env.clone(),
+        owner_address: BOTVM_OWNER,
+        fee_recipient: aligned_fee,
+        snapshot: frame2,
+        ownership: &exp2.ownership,
+        exec_state_diff: &exec_diff_2,
+        state_diff_digest: exec_diff_2.compute_full_digest(),
+        target_edge_ids: &f2_edges,
+        probes: &probe_map,
+        base_r2_overrides: &split_ov.base_r2_overrides,
+        required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
+        default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
+        harness_addresses: &[BOTVM_OWNER],
+        deadline_ms_from_now: None,
+        is_replay: true,
+    };
+
+    let out2 = executor
+        .execute_batch_on_hot_pool(
+            &req2,
+            overlay_store.inner_store(),
+            &cancel,
+            || true,
+            &clock,
+        )
+        .map_err(|e| format!("Frame 2 R2 probe failed: {e:?}"))?;
+
+    assert!(
+        out2.cache_hits > 0,
+        "Frame 2 must hit witness cache for unchanged PropAMM edges (got 0 cache hits)"
+    );
+    let actual_map_2: HashMap<&str, (U256, U256)> = out2
+        .fresh_positive_quotes
+        .iter()
+        .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
+        .collect();
+    for eid in &f2_edges {
+        let (exp_in, exp_out, _) = &truth2.r2_quotes[eid];
+        let Some(&(act_in, act_out)) = actual_map_2.get(eid.as_str()) else {
+            return Err(format!("Stage 0 Frame 2 edge {eid} missing positive R2 quote"));
+        };
+        assert_eq!(act_in, *exp_in, "Frame 2 {eid} amountIn mismatch");
+        assert_eq!(act_out, *exp_out, "Frame 2 {eid} amountOut 0-wei mismatch");
+        // R-06: EVEN ON WITNESS CACHE HIT, complete touched_accounts MUST be preserved!
+        assert_eq!(
+            out2.touched_accounts_by_edge.get(eid),
+            out1.touched_accounts_by_edge.get(eid),
+            "R-06 VIOLATION: witness cache hit dropped or altered touched_accounts for {eid}"
+        );
+    }
+    assert_eq!(
+        executor.sim_reject_len(),
+        0,
+        "zero false negative-cache poisoning across Frame 1 & Frame 2"
+    );
+
+    // Also verify Titan-EU (`titan-eu seq 3629`) with R-11 canonical Titan coinbase on real Stage 0!
+    let titan_addr =
+        resolve_canonical_fee_recipient_address(FeeRecipientSpec::DefaultCoinbase, "titan-eu");
+    assert_eq!(format!("{titan_addr:#x}"), DEFAULT_TITAN_FEE_RECIPIENT);
+    let mut titan_exact = 0usize;
+    if let Some((titan_frame, titan_truth)) = matched.iter().find(|(_, lc)| lc.stream_name == "titan-eu") {
+        let titan_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, titan_frame);
+        let titan_fee_addr = resolve_canonical_fee_recipient_address(titan_fee, &titan_frame.stream_name);
+        let mut titan_env = target_env.clone();
+        titan_env.fee_recipient = titan_fee_addr;
+        let exec_diff_t = parse_canonical_hex_diff(&titan_frame.merged_state_diff);
+        let merged_ov_t = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
+            &split_ov.base_r2_overrides,
+            &exec_diff_t,
+        );
+        let titan_edges: Vec<String> = target_edges
+            .iter()
+            .filter(|eid| {
+                titan_truth
+                    .r2_quotes
+                    .get(*eid)
+                    .is_some_and(|(ai, ao, src)| {
+                        !ao.is_zero()
+                            && (src == "probed" || src == "cached")
+                            && probe_map
+                                .get(*eid)
+                                .is_some_and(|p| p.validated.expected_funding_amount == *ai)
+                    })
+            })
+            .cloned()
+            .collect();
+        if !titan_edges.is_empty() {
+            let titan_wire: Vec<_> = titan_edges
+                .iter()
+                .filter_map(|eid| probe_map.get(eid).map(|r| r.to_dirty_wire(eid, BOTVM_OWNER, next_bf)))
+                .collect();
+            let _ = sqlite.demand_seed_revm_core(
+                26_708_683,
+                &revm_core,
+                &titan_env,
+                &merged_ov_t,
+                &[
+                    ("batch_probe_owner".into(), owner_batch_code),
+                    ("default_recorder".into(), recorder_code),
+                ],
+                &titan_wire,
+                &seed_addresses,
+            )?;
+            let mut titan_own = mev_contracts::EdgeOwnershipTracker::default();
+            let exp_t = mev_core::r2_overlay::expand_frame_edges(
+                &addr_index,
+                &mut titan_own,
+                titan_frame,
+                &HashMap::new(),
+                DEFAULT_R2_MAX_PROBE_EDGES,
+                |e| probe_map.contains_key(e),
+            );
+            let req_t = R2ProbeBatchRequest {
+                chain_id: 1,
+                parent_hash: hdr.block_hash,
+                graph_generation: 1,
+                block_scope_digest: hdr.block_hash,
+                target_env: titan_env,
+                owner_address: BOTVM_OWNER,
+                fee_recipient: titan_fee,
+                snapshot: titan_frame,
+                ownership: &exp_t.ownership,
+                exec_state_diff: &exec_diff_t,
+                state_diff_digest: exec_diff_t.compute_full_digest(),
+                target_edge_ids: &titan_edges,
+                probes: &probe_map,
+                base_r2_overrides: &split_ov.base_r2_overrides,
+                required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
+                default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
+                harness_addresses: &[BOTVM_OWNER],
+                deadline_ms_from_now: None,
+                is_replay: true,
+            };
+            let out_t = executor
+                .execute_batch_on_hot_pool(
+                    &req_t,
+                    overlay_store.inner_store(),
+                    &cancel,
+                    || true,
+                    &clock,
+                )
+                .map_err(|e| format!("Titan-EU R2 probe failed: {e:?}"))?;
+            assert!(out_t.executed_on_hot_pool);
+            let actual_t: HashMap<&str, (U256, U256)> = out_t
+                .fresh_positive_quotes
+                .iter()
+                .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
+                .collect();
+            for eid in &titan_edges {
+                let (exp_in, exp_out, _) = &titan_truth.r2_quotes[eid];
+                let Some(&(act_in, act_out)) = actual_t.get(eid.as_str()) else {
+                    return Err(format!("Titan-EU edge {eid} missing positive R2 quote"));
+                };
+                assert_eq!(act_in, *exp_in, "Titan-EU {eid} amountIn mismatch");
+                assert_eq!(act_out, *exp_out, "Titan-EU {eid} amountOut 0-wei mismatch");
+                titan_exact += 1;
+            }
+        }
+    }
+
+    // End-to-end Stage 2B.4 DetachedSelfHealCoordinator::verify_suspected_edges_detached on REAL
+    // BULK_POOL REVM using seeded Frame 1 state:
+    // - healthy_eid base quote matches live -> NOT disabled, NOT drifted
+    // - drifted_eid base quote is artificially inflated (+50%) -> emits passive refreshed quote + force_refresh_keys!
+    let sh_coord = mev_core::r2_overlay::DetachedSelfHealCoordinator::with_defaults();
+    let healthy_eid = target_edges[0].clone();
+    let drifted_eid = target_edges[1].clone();
+    let (h_in, h_out) = actual_map_1[healthy_eid.as_str()];
+    let (d_in, d_out) = actual_map_1[drifted_eid.as_str()];
+    let inflated_out = d_out.saturating_mul(U256::from(3u64)) / U256::from(2u64);
+    let (_, sh_ep) = sh_coord.on_commit_block(
+        26_708_683,
+        hdr.block_hash,
+        &[
+            RefreshedBaseQuoteEntry {
+                edge_id: healthy_eid.clone(),
+                pool_address: format!("{:#x}", probe_map[&healthy_eid].pool_address),
+                amount_in_raw: h_in.to_string(),
+                amount_out_raw: h_out.to_string(),
+                state_resource_keys: vec![format!("{:#x}", probe_map[&healthy_eid].pool_address)],
+            },
+            RefreshedBaseQuoteEntry {
+                edge_id: drifted_eid.clone(),
+                pool_address: format!("{:#x}", probe_map[&drifted_eid].pool_address),
+                amount_in_raw: d_in.to_string(),
+                amount_out_raw: inflated_out.to_string(),
+                state_resource_keys: vec![format!("{:#x}", probe_map[&drifted_eid].pool_address)],
+            },
+        ],
+        &[],
+        false,
+        false,
+    );
+    let sh_report = sh_coord.verify_suspected_edges_detached(
+        &revm_core,
+        &mev_core::r2_overlay::DetachedSelfHealVerifyInput {
+            chain_id: 1,
+            parent_hash: hdr.block_hash,
+            target_env,
+            owner_address: BOTVM_OWNER,
+            expected_self_heal_epoch: sh_ep,
+            suspected_edge_ids: &BTreeSet::from([healthy_eid.clone(), drifted_eid.clone()]),
+            single_leg_probes: &probe_map,
+            base_quotes: &HashMap::from([
+                (healthy_eid.clone(), (h_in, h_out)),
+                (drifted_eid.clone(), (d_in, inflated_out)),
+            ]),
+            base_r2_overrides: &merged_ov_1,
+            required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
+            default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
+            harness_addresses: &[BOTVM_OWNER],
+            drift_threshold_bps: 10,
+        },
+        None,
+        None,
+    )?;
+    assert_eq!(sh_report.scheduled_edge_ids.len(), 2);
+    assert!(
+        !sh_report.disabled_edge_ids.contains(&healthy_eid)
+            && !sh_report.passive_refreshed_quotes.contains_key(&healthy_eid),
+        "healthy edge must NEVER be disabled or flagged drifted"
+    );
+    assert_eq!(
+        sh_report.passive_refreshed_quotes.get(&drifted_eid),
+        Some(&(d_in, d_out)),
+        "drifted edge must emit exact 0-wei intra-block passive refreshed quote on BULK_POOL"
+    );
+    assert!(sh_report.needs_closure_bound_refresh);
+    assert!(sh_report
+        .force_refresh_snapshot
+        .edge_ids
+        .contains(&drifted_eid));
+
+    eprintln!(
+        "Stage 0 0-wei parity PASS: Bombora F1 {exact_matches_f1}/{exact_matches_f1} exact (0 wei, thread={}), Bombora F2 {}/{} exact (cache_hits={}, witness_hits={}, dirty={}), Titan-EU {titan_exact}/{titan_exact} exact (0 wei), BULK_POOL detached self-heal PASS",
+        out1.worker_thread_name,
+        f2_edges.len(),
+        f2_edges.len(),
+        out2.cache_hits,
+        out2.witness_hits,
+        out2.dirty_probed
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Test 5 — Stage 2B.2: ExecFact Negative-Cache Gate (R-05), R-12 & R-23 stale_tip
+// ============================================================================
+
+#[test]
+fn stage2b_2_exec_fact_reject_cache_r12_overrides_and_r23_stale_tip() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    let executor = R2ProbeExecutor::new(Arc::clone(&revm_core));
+    executor.advance_block_scope(HASH_100, 1);
+
+    let digest = B256::repeat_byte(0xab);
+
+    // R-05: ZeroOut, Halt (InfraError), TimedOut, NotRun, Cancelled, and unwitnessed/near-gas-cap
+    // reverts MUST NEVER enter R2SimRejectCache!
+    let zero_out = ExecFact::classify_revm_outcome(RevmOutcomeInput::Success {
+        gross_profit_wei: U256::ZERO,
+        amount_in_wei: U256::from(1_000u64),
+        gas_used: 50_000,
+        zero_out: true,
+        pre_profit_token_balance: None,
+    });
+    assert!(!executor.record_reject_if_eligible(HASH_100, 1, "pool-z", digest, &zero_out, &clock));
+    let halt_fact = ExecFact::classify_revm_outcome(RevmOutcomeInput::Halt {
+        code: "OutOfGas".into(),
+        message: "halt: OutOfGas".into(),
+    });
+    assert!(!executor.record_reject_if_eligible(HASH_100, 1, "pool-h", digest, &halt_fact, &clock));
+    assert!(!executor.record_reject_if_eligible(
+        HASH_100,
+        1,
+        "pool-to",
+        digest,
+        &ExecFact::TimedOut,
+        &clock
+    ));
+    assert!(!executor.record_reject_if_eligible(
+        HASH_100,
+        1,
+        "pool-nr",
+        digest,
+        &ExecFact::NotRun,
+        &clock
+    ));
+    let near_cap_rev = ExecFact::classify_revm_outcome(RevmOutcomeInput::Revert {
+        reason: "revert".into(),
+        revert_witness_eligible: true,
+        near_gas_cap: true,
+        unwitnessed_account_read: false,
+        touched_accounts: vec![POOL_PROP_A],
+        witnessed_slots: vec![(POOL_PROP_A, B256::ZERO)],
+    });
+    assert!(!executor.record_reject_if_eligible(
+        HASH_100,
+        1,
+        "pool-nc",
+        digest,
+        &near_cap_rev,
+        &clock
+    ));
+    assert_eq!(executor.sim_reject_len(), 0);
+
+    // Eligible deterministic complete-witness VerifiedRevert DOES enter R2SimRejectCache!
+    let eligible_rev = ExecFact::classify_revm_outcome(RevmOutcomeInput::Revert {
+        reason: "Error(INSUFFICIENT_LIQUIDITY)".into(),
+        revert_witness_eligible: true,
+        near_gas_cap: false,
+        unwitnessed_account_read: false,
+        touched_accounts: vec![POOL_PROP_A],
+        witnessed_slots: vec![(POOL_PROP_A, B256::ZERO)],
+    });
+    assert!(executor.record_reject_if_eligible(
+        HASH_100,
+        1,
+        "pool-ok-rev",
+        digest,
+        &eligible_rev,
+        &clock
+    ));
+    assert!(executor.is_pool_rejected(HASH_100, 1, "pool-ok-rev", digest));
+    // Advancing block scope clears reject cache cleanly!
+    executor.advance_block_scope(HASH_101_A, 2);
+    assert!(!executor.is_pool_rejected(HASH_101_A, 2, "pool-ok-rev", digest));
+    assert_eq!(executor.sim_reject_len(), 0);
+
+    // R-12 strict separation of base_r2_overrides vs base_r3a_overrides
+    let shared = vec![
+        HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: Some("5000000000000000000".into()),
+            nonce: Some(42),
+            code_hex: Some("0x60006000fd".into()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        },
+        HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_EXECUTOR:#x}"),
+            balance: None,
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: Some("real_botvm_exec".into()),
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        },
+        HotInternalAccountOverrideWire {
+            address: format!("{ORACLE_CONTRACT:#x}"),
+            balance: None,
+            nonce: None,
+            code_hex: Some("0x6000".into()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: true,
+        },
+    ];
+    let r2_only = vec![HotInternalAccountOverrideWire {
+        address: format!("{BOTVM_OWNER:#x}"),
+        balance: None,
+        nonce: None,
+        code_hex: None,
+        code_bundle_id: Some("batch_probe_owner".into()),
+        state_clear: false,
+        state_diff: Vec::new(),
+        is_r2_probe_only: true,
+    }];
+    let split = split_r2_and_r3a_overrides(
+        BOTVM_OWNER,
+        BOTVM_EXECUTOR,
+        &[BOTVM_OWNER, ORACLE_CONTRACT],
+        &shared,
+        &r2_only,
+    );
+    assert!(split.base_r2_overrides.iter().any(|o| o.address == BOTVM_OWNER
+        && o.code_bundle_id == Some(WireBundleId::Text("batch_probe_owner".into()))
+        && o.balance == Some(U256::from(5_000_000_000_000_000_000u128))));
+    assert!(split.base_r2_overrides.iter().any(|o| o.address == ORACLE_CONTRACT));
+    assert!(split.base_r3a_overrides.iter().any(|o| o.address == BOTVM_OWNER
+        && o.inline_code.is_none()
+        && o.code_bundle_id.is_none()
+        && o.balance == Some(U256::from(5_000_000_000_000_000_000u128))
+        && o.nonce == Some(42)));
+    assert!(split
+        .base_r3a_overrides
+        .iter()
+        .any(|o| o.address == BOTVM_EXECUTOR
+            && o.code_bundle_id == Some(WireBundleId::Text("real_botvm_exec".into()))));
+    assert!(!split
+        .base_r3a_overrides
+        .iter()
+        .any(|o| o.address == ORACLE_CONTRACT));
+
+    // R-23: `stale_tip:` classifies as Preempted, NEVER r2_infra_error!
+    let (cls, lbl, stall) = classify_r2_probe_error("stale_tip: mdbx_behind_head", true, false);
+    assert_eq!(cls, R2ProbeFailureClass::Preempted);
+    assert_eq!(lbl, "preempted");
+    assert_eq!(stall, StallCode::DropR2Preempted);
+
+    // Real end-to-end R-23 check through R2ProbeExecutor against unseeded parent hash (triggers real stale_tip!)
+    let spec = make_synthetic_probe_spec("e-stale", POOL_PROP_A, false);
+    let reg = RegisteredProbeEntry::from_spec(&spec)?;
+    let probes = HashMap::from([("e-stale".to_string(), reg)]);
+    let snap = make_stream_snapshot(
+        "bombora",
+        1,
+        1,
+        101,
+        clock.now_unix_ms(),
+        5_000,
+        vec![],
+        vec![format!("{POOL_PROP_A:#x}")],
+        vec![],
+        BTreeMap::new(),
+    );
+    let empty_own = mev_contracts::FrameEdgeOwnership {
+        venue_keys_by_edge: BTreeMap::new(),
+        priced_edge_ids: BTreeSet::from(["e-stale".to_string()]),
+        diff_only_edge_ids: Vec::new(),
+        ever_priced_edge_ids: BTreeSet::new(),
+        suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+    };
+    let empty_diff = CanonicalStateDiff::default();
+    let req = R2ProbeBatchRequest {
+        chain_id: 1,
+        parent_hash: HASH_102, // NOT seeded in StateDb -> triggers real `stale_tip:`!
+        graph_generation: 1,
+        block_scope_digest: HASH_102,
+        target_env: WireTargetEnv {
+            number: 103,
+            timestamp: 1_798_217_600,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: parse_address_strict(DEFAULT_BOMBORA_FEE_RECIPIENT).unwrap_or(Address::ZERO),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        },
+        owner_address: BOTVM_OWNER,
+        fee_recipient: FeeRecipientSpec::Address(
+            parse_address_strict(DEFAULT_BOMBORA_FEE_RECIPIENT).unwrap_or(Address::ZERO),
+        ),
+        snapshot: &snap,
+        ownership: &empty_own,
+        exec_state_diff: &empty_diff,
+        state_diff_digest: B256::ZERO,
+        target_edge_ids: &["e-stale".to_string()],
+        probes: &probes,
+        base_r2_overrides: &[],
+        required_code_bundle_ids: &[],
+        default_recorder_code_bundle_id: None,
+        harness_addresses: &[BOTVM_OWNER],
+        deadline_ms_from_now: Some(500),
+        is_replay: false,
+    };
+    let overlay_store = GuardedOverlayStore::new();
+    let err = executor
+        .execute_batch_on_hot_pool(
+            &req,
+            overlay_store.inner_store(),
+            &AtomicBool::new(false),
+            || true,
+            &clock,
+        )
+        .expect_err("unseeded parent hash must fail with stale_tip");
+    assert_eq!(err.class, R2ProbeFailureClass::Preempted);
+    assert_eq!(err.outcome_label, "preempted");
+    assert_ne!(err.outcome_label, "r2_infra_error");
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 6 — Stage 2B.3: Authoritative QuoteVersionTracker & Guarded Bucket B OverlayStore
+// ============================================================================
+
+#[test]
+fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b() -> Result<(), String>
+{
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let mut tracker = QuoteVersionTracker::new();
+    tracker.on_connect(1);
+    tracker.set_execution_context(HASH_100, 1, 1);
+
+    let now0 = clock.now_unix_ms();
+    let slot0 = format!("{:#x}", B256::ZERO);
+    let val_a1 = format!("{:#x}", B256::repeat_byte(0x11));
+    let val_a2 = format!("{:#x}", B256::repeat_byte(0x22));
+    let val_oracle = format!("{:#x}", B256::repeat_byte(0x99));
+
+    let mk_venue = |vk: &str, pool: Address, digest: &str, exp: u64| StreamVenueSnapshot {
+        venue_key: vk.into(),
+        quote_address: Some(format!("{pool:#x}")),
+        maker: Some(vk.into()),
+        priced_addresses: vec![format!("{pool:#x}")],
+        state_diff_addresses: vec![format!("{pool:#x}")],
+        state_diff: BTreeMap::new(),
+        input_digest: digest.into(),
+        updated_at_ms: now0 as f64,
+        expires_at_ms: exp as f64,
+    };
+
+    // Frame 1: venue-A (pool A) + venue-B (pool B); ORACLE_CONTRACT is untouched!
+    let mut diff1 = BTreeMap::new();
+    diff1.insert(
+        format!("{POOL_PROP_A:#x}"),
+        BTreeMap::from([(slot0.clone(), val_a1.clone())]),
+    );
+    let snap1 = make_stream_snapshot(
+        "bombora",
+        1,
+        1,
+        101,
+        now0,
+        2_000,
+        vec![
+            mk_venue("venue-a", POOL_PROP_A, "digest-a-v1", now0 + 2_000),
+            mk_venue("venue-b", POOL_PROP_STANDBY, "digest-b-v1", now0 + 2_000),
+        ],
+        vec![format!("{POOL_PROP_A:#x}"), format!("{POOL_PROP_STANDBY:#x}")],
+        vec![format!("{POOL_PROP_A:#x}")],
+        diff1.clone(),
+    );
+    tracker.apply_snapshot(&snap1);
+    assert_eq!(tracker.venue_version("venue-a"), Some(1));
+    assert_eq!(tracker.venue_version("venue-b"), Some(1));
+    assert_eq!(tracker.shared_state_version_or_sentinel(POOL_PROP_A), 1);
+    assert_eq!(
+        tracker.shared_state_version_or_sentinel(ORACLE_CONTRACT),
+        UNTOUCHED_SHARED_STATE_VERSION_SENTINEL
+    );
+
+    // Pin ONLY venue-a + {POOL_PROP_A, ORACLE_CONTRACT} (winning wave does NOT use venue-b — R-08!)
+    let ownership = mev_contracts::FrameEdgeOwnership {
+        venue_keys_by_edge: BTreeMap::from([
+            ("edge-a".into(), BTreeSet::from(["venue-a".into()])),
+            ("edge-b".into(), BTreeSet::from(["venue-b".into()])),
+        ]),
+        priced_edge_ids: BTreeSet::from(["edge-a".into(), "edge-b".into()]),
+        diff_only_edge_ids: Vec::new(),
+        ever_priced_edge_ids: BTreeSet::from(["edge-a".into(), "edge-b".into()]),
+        suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+    };
+    let wave_deps = tracker
+        .snapshot_dependencies_for_wave(
+            &["edge-a".to_string()],
+            &ownership,
+            &snap1,
+            &BTreeSet::from([POOL_PROP_A, ORACLE_CONTRACT]),
+        )
+        .ok_or("expected wave deps")?;
+    assert_eq!(wave_deps.pinned_venue_versions.len(), 1);
+    assert_eq!(wave_deps.pinned_venue_versions.get("venue-a"), Some(&1));
+    assert_eq!(wave_deps.shared_state_versions.get(&POOL_PROP_A), Some(&1));
+    assert_eq!(wave_deps.shared_state_versions.get(&ORACLE_CONTRACT), Some(&0));
+
+    let req_v1 = QuoteDependencyValidationRequest {
+        connection_epoch: 1,
+        execution_epoch: Some(1),
+        head_hash: Some(HASH_100),
+        graph_generation: Some(1),
+        target_block: Some(101),
+        target_slot: Some(50_101),
+        deadline_ms: Some(now0 + 10_000),
+        quote_expiry_ms: None,
+        require_trusted_metadata: true,
+        deps: wave_deps.clone(),
+    };
+    assert_eq!(tracker.validate_quote_dependencies(&req_v1, now0 + 500), Ok(()));
+
+    // Benchmark read-only validate_quote_dependencies(): MUST execute in < 1 us (< 1000 ns)
+    // even in unoptimized debug builds! Take the best of 5 warm bursts to avoid OS preemption noise.
+    let burst_iters = 4_000u32;
+    let mut best_avg_ns = f64::INFINITY;
+    for _ in 0..5 {
+        let t_bench = Instant::now();
+        for _ in 0..burst_iters {
+            let ok = tracker.validate_quote_dependencies(&req_v1, now0 + 500);
+            assert!(ok.is_ok());
+        }
+        let ns = t_bench.elapsed().as_nanos() as f64 / f64::from(burst_iters);
+        if ns < best_avg_ns {
+            best_avg_ns = ns;
+        }
+    }
+    let avg_ns = best_avg_ns;
+    assert!(
+        avg_ns < 1_000.0,
+        "validate_quote_dependencies exceeded < 1 us budget: {avg_ns:.1} ns/call"
+    );
+
+    // 1. Same-content keepalive renews TTL WITHOUT bumping venue_quote_version (R-09)!
+    let ka = StreamKeepaliveEvent {
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        target_block: Some(101),
+        target_slot: Some(50_101),
+        received_at_ms: (now0 + 1_500) as f64,
+        earliest_expires_at_ms: (now0 + 8_000) as f64,
+        venue_expires_at_ms: vec![("venue-a".into(), (now0 + 8_000) as f64)],
+        state_diff_digest: None,
+        venue_input_digests: vec![("venue-a".into(), "digest-a-v1".into())],
+    };
+    assert!(tracker.apply_keepalive(&ka));
+    assert_eq!(tracker.venue_version("venue-a"), Some(1), "keepalive MUST NOT bump version");
+    assert_eq!(tracker.venue_expires_at_ms("venue-a"), Some(now0 + 8_000));
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v1, now0 + 4_000),
+        Ok(()),
+        "renewed TTL must keep wave valid past original expiry"
+    );
+
+    // 2. Unrelated venue-b updates content OR withdraws -> NEVER invalidates pinned venue-a wave (R-08)!
+    let snap2_unrelated = make_stream_snapshot(
+        "bombora",
+        1,
+        2,
+        101,
+        now0 + 1_600,
+        8_000,
+        vec![
+            mk_venue("venue-a", POOL_PROP_A, "digest-a-v1", now0 + 8_000),
+            mk_venue("venue-b", POOL_PROP_STANDBY, "digest-b-v2-changed", now0 + 8_000),
+        ],
+        vec![format!("{POOL_PROP_A:#x}"), format!("{POOL_PROP_STANDBY:#x}")],
+        vec![format!("{POOL_PROP_A:#x}")],
+        diff1.clone(),
+    );
+    tracker.apply_snapshot(&snap2_unrelated);
+    assert_eq!(tracker.venue_version("venue-a"), Some(1));
+    assert_eq!(tracker.venue_version("venue-b"), Some(2));
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v1, now0 + 2_000),
+        Ok(()),
+        "R-08 VIOLATION: unrelated venue-b update invalidated pinned venue-a wave!"
+    );
+
+    // 3. R-07 0-sentinel first-write mutation on ORACLE_CONTRACT invalidates immediately!
+    let mut diff_oracle_write = diff1.clone();
+    diff_oracle_write.insert(
+        format!("{ORACLE_CONTRACT:#x}"),
+        BTreeMap::from([(slot0.clone(), val_oracle)]),
+    );
+    let snap3_oracle = make_stream_snapshot(
+        "bombora",
+        1,
+        3,
+        101,
+        now0 + 2_100,
+        8_000,
+        vec![mk_venue("venue-a", POOL_PROP_A, "digest-a-v1", now0 + 8_000)],
+        vec![format!("{POOL_PROP_A:#x}")],
+        vec![format!("{POOL_PROP_A:#x}"), format!("{ORACLE_CONTRACT:#x}")],
+        diff_oracle_write,
+    );
+    tracker.apply_snapshot(&snap3_oracle);
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v1, now0 + 2_200),
+        Err(QuoteDependencyInvalidReason::SharedStateFirstWriteMutation),
+        "R-07 VIOLATION: first-write mutation on 0-sentinel contract was missed!"
+    );
+
+    // 4. Actual content change on venue-a bumps version monotonically (1 -> 2)!
+    let mut diff_a2 = BTreeMap::new();
+    diff_a2.insert(
+        format!("{POOL_PROP_A:#x}"),
+        BTreeMap::from([(slot0.clone(), val_a2)]),
+    );
+    let snap4_change = make_stream_snapshot(
+        "bombora",
+        1,
+        4,
+        101,
+        now0 + 2_300,
+        8_000,
+        vec![mk_venue("venue-a", POOL_PROP_A, "digest-a-v2", now0 + 8_000)],
+        vec![format!("{POOL_PROP_A:#x}")],
+        vec![format!("{POOL_PROP_A:#x}")],
+        diff_a2,
+    );
+    tracker.apply_snapshot(&snap4_change);
+    assert_eq!(tracker.venue_version("venue-a"), Some(2));
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v1, now0 + 2_400),
+        Err(QuoteDependencyInvalidReason::VenueVersionChanged)
+    );
+
+    // 5. Withdrawal immediately invalidates, and re-quote with IDENTICAL digest gets version 3
+    // (NEVER resurrects old version 2 bundle — R-09)!
+    let deps_v2 = tracker
+        .snapshot_dependencies_for_keys(
+            &BTreeSet::from(["venue-a".into()]),
+            &BTreeSet::from([POOL_PROP_A]),
+        )
+        .ok_or("expected v2 deps")?;
+    let req_v2 = QuoteDependencyValidationRequest {
+        deps: deps_v2,
+        ..req_v1.clone()
+    };
+    assert_eq!(tracker.validate_quote_dependencies(&req_v2, now0 + 2_400), Ok(()));
+    assert!(tracker.withdraw_venue("venue-a"));
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v2, now0 + 2_450),
+        Err(QuoteDependencyInvalidReason::VenueWithdrawn)
+    );
+    // Re-quote with exact same digest-a-v2 -> fresh version 3, NEVER revives version 2!
+    tracker.apply_snapshot(&snap4_change);
+    assert_eq!(tracker.venue_version("venue-a"), Some(3));
+    assert_eq!(
+        tracker.validate_quote_dependencies(&req_v2, now0 + 2_500),
+        Err(QuoteDependencyInvalidReason::VenueVersionChanged),
+        "R-09 VIOLATION: re-quote resurrected withdrawn bundle!"
+    );
+
+    // 6. Disconnect/reconnect invalidates prior connectionEpoch immediately!
+    let check_req = QuoteDependencyCheckRequest {
+        stream_name: "bombora".into(),
+        target_block: 101,
+        head_hash: format!("{HASH_100:#x}"),
+        graph_generation: 1,
+        connection_epoch: 1,
+        pinned_venue_versions: vec![("venue-a".into(), 3)],
+        shared_state_versions: vec![(format!("{POOL_PROP_A:#x}"), 2)],
+        quote_expiry_ms: now0 + 8_000,
+        frame_deadline_ms: now0 + 10_000,
+        now_ms: Some(now0 + 2_500),
+    };
+    assert!(tracker.validate_check_request(&check_req, true, &clock).valid);
+    tracker.on_disconnect(2);
+    assert!(!tracker.validate_check_request(&check_req, true, &clock).valid);
+    tracker.on_connect(2);
+    assert_eq!(
+        tracker
+            .validate_check_request(&check_req, true, &clock)
+            .reason
+            .as_deref(),
+        Some("stale_connection_epoch")
+    );
+
+    // 7. Guarded Bucket B OverlayStore (R-14): critical-section publish guard + read-side secondary validation!
+    let gstore = GuardedOverlayStore::new();
+    gstore.on_stream_connect("bombora", 1);
+    gstore.set_execution_context_all(HASH_100, 1, 7);
+    gstore.apply_snapshot(&snap1);
+
+    let wit_epoch = gstore.current_witness_epoch("bombora");
+    let state_diff_typed = parse_canonical_hex_diff(&snap1.merged_state_diff);
+    let sd_digest = state_diff_typed.compute_full_digest();
+    let mk_overlay = |exec_ep: u64| PropAmmPublishedOverlay {
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        snapshot_seq: 1,
+        head_number: 100,
+        head_hash: HASH_100,
+        target_block: 101,
+        target_slot: Some(50_101),
+        graph_generation: 1,
+        fee_recipient: FeeRecipientSpec::Address(
+            parse_address_strict(DEFAULT_BOMBORA_FEE_RECIPIENT).unwrap_or(Address::ZERO),
+        ),
+        has_trusted_metadata: true,
+        state_diff_digest: sd_digest,
+        merged_state_diff: state_diff_typed.clone(),
+        quotes: vec![PropAmmOverlayQuote {
+            edge_id: "edge-a".into(),
+            amount_in: U256::from(1_000u64),
+            amount_out: U256::from(2_000u64),
+        }],
+        disabled_edge_ids: BTreeSet::new(),
+        published_at_ms: now0,
+        earliest_expires_at_ms: now0 + 2_000,
+        venue_expires_at_ms: BTreeMap::from([("venue-a".into(), now0 + 2_000)]),
+        venue_input_digests: BTreeMap::new(),
+        venue_keys_by_edge_id: BTreeMap::from([(
+            "edge-a".into(),
+            BTreeSet::from(["venue-a".into()]),
+        )]),
+        active_venue_count: 1,
+        execution_epoch: exec_ep,
+        pinned_venue_versions: BTreeMap::from([("venue-a".into(), 1)]),
+        shared_state_versions: BTreeMap::from([(POOL_PROP_A, 1), (ORACLE_CONTRACT, 0)]),
+    };
+
+    // Guard check 1: cancel_flag == true -> REJECTED inside critical section!
+    assert_eq!(
+        gstore.publish_overlay_guarded(
+            PropAmmPublishInput {
+                resp_ok: true,
+                overlay: mk_overlay(7),
+            },
+            wit_epoch,
+            &AtomicBool::new(true),
+            || 7,
+            &clock,
+        ),
+        PublishOverlayOutcome::RejectedNotOk
+    );
+    // Guard check 2: superseded execution_epoch -> REJECTED inside critical section!
+    assert_eq!(
+        gstore.publish_overlay_guarded(
+            PropAmmPublishInput {
+                resp_ok: true,
+                overlay: mk_overlay(7),
+            },
+            wit_epoch,
+            &AtomicBool::new(false),
+            || 8,
+            &clock,
+        ),
+        PublishOverlayOutcome::RejectedNotOk
+    );
+    // Guard check 3: valid critical-section publish SUCCEEDS!
+    assert_eq!(
+        gstore.publish_overlay_guarded(
+            PropAmmPublishInput {
+                resp_ok: true,
+                overlay: mk_overlay(7),
+            },
+            wit_epoch,
+            &AtomicBool::new(false),
+            || 7,
+            &clock,
+        ),
+        PublishOverlayOutcome::Published {
+            retained_quotes: 1,
+            stripped_disabled_or_zero_quotes: 0,
+        }
+    );
+
+    let read_q = OverlayFreshnessQuery {
+        head_number: 100,
+        head_hash: HASH_100,
+        graph_generation: 1,
+        now_ms: now0 + 500,
+        max_age_ms: Some(5_000),
+        require_trusted_metadata: true,
+    };
+    // Public Mempool / MEV-Blocker consumer reads validated overlay cleanly!
+    assert!(gstore
+        .read_fresh_overlay_validated(None, &read_q, 7)
+        .is_some());
+
+    // Keepalive renews TTL on both tracker and Bucket B overlay store!
+    let ka_ov = PropAmmKeepaliveEvent {
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        target_block: Some(101),
+        target_slot: Some(50_101),
+        state_diff_digest: sd_digest,
+        venue_input_digests: None,
+        active_venue_count: 1,
+        earliest_expires_at_ms: now0 + 6_000,
+        venue_expires_at_ms: BTreeMap::from([("venue-a".into(), now0 + 6_000)]),
+    };
+    let ka_res = gstore.apply_keepalive(&ka, &ka_ov);
+    assert!(matches!(
+        ka_res,
+        mev_revm::exec_facts::KeepaliveApplyResult::Renewed { .. }
+    ));
+
+    // Read-side secondary validation (R-14): withdrawing venue-a IMMEDIATELY hides the published
+    // overlay from Public Mempool / MEV-Blocker readers even before overlay clear!
+    assert!(gstore.withdraw_venue("bombora", "venue-a"));
+    assert!(
+        gstore.read_fresh_overlay_validated(None, &read_q, 7).is_none(),
+        "R-14 VIOLATION: read-side secondary validation leaked withdrawn Bucket B overlay!"
+    );
+
+    // Witness epoch bump after disconnect rejects late publish!
+    let _new_ep = gstore.on_stream_disconnect("bombora", 2);
+    assert_eq!(
+        gstore.publish_overlay_guarded(
+            PropAmmPublishInput {
+                resp_ok: true,
+                overlay: mk_overlay(7),
+            },
+            wit_epoch, // stale witness epoch!
+            &AtomicBool::new(false),
+            || 7,
+            &clock,
+        ),
+        PublishOverlayOutcome::RejectedNotOk
+    );
+
+    eprintln!("Stage 2B.3 validate_quote_dependencies avg latency: {avg_ns:.1} ns/call (< 1000 ns)");
+    Ok(())
+}
+
+// ============================================================================
+// Test 7 — Stage 2B.4: Detached SingleLegSelfHealer & R-22 Read-Lock Closure Refresh
+// ============================================================================
+
+#[test]
+fn stage2b_4_detached_self_healer_and_r22_closure_bound_refresh() -> Result<(), String> {
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(initial)));
+    let sh = coord.self_healer();
+
+    // Commit initial block 100 base quotes
+    let (_, ep100) = sh.on_commit_block(
+        100,
+        HASH_100,
+        &[
+            RefreshedBaseQuoteEntry {
+                edge_id: "e-healthy".into(),
+                pool_address: format!("{POOL_U1:#x}"),
+                amount_in_raw: "10000".into(),
+                amount_out_raw: "10000".into(),
+                state_resource_keys: vec![format!("{POOL_U1:#x}")],
+            },
+            RefreshedBaseQuoteEntry {
+                edge_id: "e-downgraded".into(),
+                pool_address: format!("{POOL_PROP_A:#x}"),
+                amount_in_raw: "10000".into(),
+                amount_out_raw: "12000".into(), // inflated stale high-spread edge!
+                state_resource_keys: vec![format!("{POOL_PROP_A:#x}")],
+            },
+            RefreshedBaseQuoteEntry {
+                edge_id: "e-revert".into(),
+                pool_address: format!("{POOL_PROP_STANDBY:#x}"),
+                amount_in_raw: "10000".into(),
+                amount_out_raw: "11500".into(),
+                state_resource_keys: vec![format!("{POOL_PROP_STANDBY:#x}")],
+            },
+        ],
+        &[],
+        false,
+        false,
+    );
+
+    // 1. Healthy proven-positive pool is NEVER disabled even if later flagged!
+    sh.mark_proven_positive(["e-healthy"], ep100);
+    let _ = sh.record_single_leg_outcome(
+        "e-healthy",
+        ep100,
+        Some((U256::from(10_000u64), U256::from(10_000u64))),
+        SingleLegProbeOutcome::ConfirmedSelfRevert {
+            reason: "spurious".into(),
+        },
+    );
+    assert!(
+        !sh.current_disabled_edges(ep100).contains("e-healthy"),
+        "healthy proven-positive pool must NEVER be disabled"
+    );
+
+    // 2. Confirmed self-revert emits disabledEdgeIds + enters cross-block force_refresh_keys
+    assert!(sh.record_single_leg_outcome(
+        "e-revert",
+        ep100,
+        Some((U256::from(10_000u64), U256::from(11_500u64))),
+        SingleLegProbeOutcome::ConfirmedSelfRevert {
+            reason: "Error(STALE_POOL)".into(),
+        },
+    ));
+    assert!(sh.current_disabled_edges(ep100).contains("e-revert"));
+
+    // 3. Downward live drift emits intra-block passive refreshed quote + force_refresh_keys + triggers R-22!
+    assert!(sh.record_single_leg_outcome(
+        "e-downgraded",
+        ep100,
+        Some((U256::from(10_000u64), U256::from(12_000u64))),
+        SingleLegProbeOutcome::LiveDrifted {
+            amount_in: U256::from(10_000u64),
+            amount_out: U256::from(9_500u64), // downgraded from 1.20 -> 0.95!
+            deviation_bps: 2_083,
+        },
+    ));
+    let passive = sh.current_passive_refreshed_quotes(ep100);
+    assert_eq!(
+        passive.get("e-downgraded"),
+        Some(&(U256::from(10_000u64), U256::from(9_500u64)))
+    );
+
+    // 4. R-22 Read-Lock FrozenClosureTable Bound-Refresh Hook:
+    // Build a real JointDfsSessionHandle with a FrozenClosureTable (slots 0, 1, 2) and refresh
+    // bounds while ANOTHER thread concurrently holds `session.read()` (proving ZERO write lock!).
+    let session_handle: Arc<JointDfsSessionHandle> = Arc::new(RwLock::new(JointSessionState::new()));
+    let num_words_list = [
+        (BigUint::from(10_000u64), BigUint::from(10_000u64)), // slot 0: T0->T1 (1.0)
+        (BigUint::from(12_000u64), BigUint::from(10_000u64)), // slot 1: T1->T0 (1.2, downgraded!)
+        (BigUint::from(11_500u64), BigUint::from(10_000u64)), // slot 2: T1->T0 (1.15, confirmed revert!)
+    ];
+    let mut bigint_words: Vec<u32> = Vec::new();
+    let mut bigint_offsets: Vec<u32> = vec![0];
+    for (num, den) in &num_words_list {
+        for big in [num, den, num, den] {
+            bigint_words.extend_from_slice(&big.to_u32_digits());
+            bigint_offsets.push(bigint_words.len() as u32);
+        }
+    }
+    {
+        let mut guard = session_handle.write().unwrap_or_else(|p| p.into_inner());
+        guard
+            .reset_slots_slices(CompactJointSlices {
+                from: &[0, 1, 1],
+                to: &[1, 0, 0],
+                pool: &[0, 1, 2],
+                has_value: &[1, 1, 1],
+                val_float: &[1.0, 1.2, 1.15],
+                quote_float: &[1.0, 1.2, 1.15],
+                bigint_words: &bigint_words,
+                bigint_offsets: &bigint_offsets,
+                token_names: vec!["T0".into(), "T1".into()],
+                pools_len: 3,
+                signal_buys: &[0, 1],
+                signal_sells: &[0, 1],
+                funding_tokens: &[0],
+                funding_empty: false,
+                min_spread_bps: 1.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 0.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 2,
+                memory_limit_bytes: (64 * 1024 * 1024) as f64,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
+                is_protocol: None,
+            })
+            .map_err(|e| format!("reset_slots_slices failed: {e}"))?;
+        let _ = guard
+            .build_frozen_closure(&[0, 1], true)
+            .map_err(|e| format!("build_frozen_closure failed: {e}"))?;
+    }
+
+    let before_table = {
+        let g = session_handle.read().unwrap_or_else(|p| p.into_inner());
+        g.frozen_closure().ok_or("missing initial frozen closure")?
+    };
+
+    // Hold a concurrent read lock on another thread while triggering R-22 bound refresh!
+    let reader_ready = Arc::new(Barrier::new(2));
+    let reader_release = Arc::new(Barrier::new(2));
+    let s_clone = Arc::clone(&session_handle);
+    let r_ready = Arc::clone(&reader_ready);
+    let r_rel = Arc::clone(&reader_release);
+    let reader_thread = std::thread::spawn(move || {
+        let _read_guard = s_clone.read().unwrap_or_else(|p| p.into_inner());
+        r_ready.wait();
+        r_rel.wait();
+    });
+
+    reader_ready.wait();
+    let edge_slot_map = HashMap::from([
+        ("e-healthy".into(), 0u32),
+        ("e-downgraded".into(), 1u32),
+        ("e-revert".into(), 2u32),
+    ]);
+    let base_quotes = HashMap::from([
+        ("e-healthy".into(), (U256::from(10_000u64), U256::from(10_000u64))),
+        ("e-downgraded".into(), (U256::from(10_000u64), U256::from(12_000u64))),
+        ("e-revert".into(), (U256::from(10_000u64), U256::from(11_500u64))),
+    ]);
+    let refresh_out = coord.refresh_frozen_closure_bounds(&session_handle, &edge_slot_map, &base_quotes);
+    reader_release.wait();
+    reader_thread
+        .join()
+        .map_err(|_| "concurrent read-lock thread panicked".to_string())?;
+
+    assert!(
+        refresh_out.refreshed,
+        "R-22 FrozenClosureTable refresh must succeed under concurrent session.read()"
+    );
+    assert_eq!(refresh_out.disabled_slot_count, 1);
+    assert_eq!(refresh_out.downgraded_slot_count, 1);
+
+    let after_table = {
+        let g = session_handle.read().unwrap_or_else(|p| p.into_inner());
+        g.frozen_closure().ok_or("missing refreshed frozen closure")?
+    };
+    assert!(
+        !Arc::ptr_eq(&before_table, &after_table),
+        "R-22 refresh must atomically swap FrozenClosureTable Arc pointer"
+    );
+
+    // 5. Enforce hard cap 2,048 on cross-block force_refresh_keys!
+    for i in 0..(SELF_HEAL_FORCE_REFRESH_CAP + 40) {
+        let _ = sh.record_single_leg_outcome(
+            &format!("cap-test-edge-{i:04}"),
+            ep100,
+            None,
+            SingleLegProbeOutcome::LiveDrifted {
+                amount_in: U256::from(100u64),
+                amount_out: U256::from(150u64),
+                deviation_bps: 5_000,
+            },
+        );
+    }
+    let snap_cap = sh.force_refresh_snapshot();
+    assert_eq!(snap_cap.cap, SELF_HEAL_FORCE_REFRESH_CAP);
+    assert_eq!(snap_cap.edge_ids.len(), SELF_HEAL_FORCE_REFRESH_CAP);
+
+    Ok(())
+}

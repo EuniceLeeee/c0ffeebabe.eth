@@ -1,0 +1,2250 @@
+//! Stage 2B.2 — R2 Probe Execution, Witness/Reject Cache, `ExecFact`, `BatchProbe` Compiler,
+//! Strict R2/R3a Override Separation & Offline SQLite State Seeder
+//! (R-04, R-05, R-06, R-11, R-12, R-23, R-26, R-29).
+//!
+//! Enforces:
+//! - R2 probes execute strictly on `HOT_POOL` (`HotPoolTier::HighPriority`, R-29) via `mev-revm`;
+//! - Witness cache hits preserve complete `touched_accounts` (R-06);
+//! - `ZeroOut`, `Halt`, `TimedOut`, `NotRun`, and `InfraError` **NEVER** enter `R2SimRejectCache`
+//!   or negative witness cache (R-05); `TimedOut` always takes precedence over `NotRun`;
+//! - Strict separation of `base_r2_overrides` (BatchProbe owner harness + recorder bytecode) vs
+//!   `base_r3a_overrides` (real EOA zero-code on `owner` + real executor bytecode) (R-12);
+//! - `stale_tip:` errors (or superseded block context) classify as `preempted / deadline_or_aborted`,
+//!   **NEVER** `r2_infra_error` (R-23);
+//! - Canonical Bombora/Titan builder coinbase resolution (R-11) aligned with `dep_digest` (R-04);
+//! - Pure-Rust `StartupPrefixBatchProbe` (`0xba7c0000`) EVM harness compiler integrating with
+//!   `mev-selector-vm` (`CompiledSelectorProgramRuntime`) + read-only offline SQLite fixture seeder
+//!   (`state-snapshot-26708683-26708787.sqlite`, 0 Alchemy CU) for 1:1 `0 wei` Stage 0 parity!
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use indexmap::IndexMap;
+use mev_contracts::{
+    FeeRecipientSpec, FrameEdgeOwnership, HotInternalAccountOverrideWire, HotPoolTier,
+    ProbeProtocol, PropAmmR2ProbeSpec, RecordedR2QuoteFact, RecordedR2QuoteSource, RuntimeClock,
+    StreamFrameSnapshot, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
+};
+use mev_graph_enum::deadline_grid_abi::{decode_solidity_revert_bytes, SolidityRevertDecoded};
+use mev_graph_enum::econ_rules::EdgeQuote;
+use mev_revm::exec_facts::{
+    build_slot_read_witness, compute_r2_dep_digest, decode_prefixed_hex_strict,
+    dispatch_probe_return, parse_address_strict, parse_b256_strict, parse_probe_spec,
+    BatchProbeOutcome, CanonicalStateDiff, ExecFact, NativePropAmmOverlayStore,
+    NativeWitnessQuoteCache, R2DepDigestInput, R2SimRejectCache, RawProbeSpecInput, SimRejectKey,
+    StateDiffAccountOverride, ValidatedProbeSpec, WitnessCachedEdgeStatus,
+    DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+};
+use mev_revm::inproc_revm::InProcessRevmEngine;
+use mev_revm::revm_core::{
+    dispatch_on_hot_pool, hot_pool_threads, DirtyEdgeDetailedOutcome, RevmCoreInner,
+};
+use mev_revm::revm_types::{
+    WireAccountOverride, WireApplyBaseBlockReq, WireBaseAccount, WireBundleId, WireCall,
+    WireCodeBundle, WireEnvelope, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput,
+    WireMdbxDirtyEdgeReq, WireMergeLearnedPatchReq, WireRunR2Req, WireSharedOverrides,
+    WireTargetEnv, MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
+    R2_FLAG_SKIP_WITNESS,
+};
+use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
+use mev_selector_vm::declarative_execution::{
+    fast_balance_of_calldata, hex_to_bytes_strict, runtime_program_script,
+    with_runtime_hop_context, DeclarativeExecutionOptions, RuntimeAmountProgram,
+    RuntimeCallOptions, RuntimeMathOp,
+};
+use mev_selector_vm::declarative_values::DeclVal;
+use mev_selector_vm::definition::SelectorNativeCatalog;
+use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
+use num_bigint::BigInt;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+use crate::flight_recorder::StallCode;
+use crate::hot_pipeline::parse_u256_strict;
+use crate::ready::WETH_ADDRESS;
+
+/// Canonical KECCAK_EMPTY (`keccak256("")`).
+const KECCAK_EMPTY_HEX: &str =
+    "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
+
+/// `StartupPrefixBatchProbe` `runBatch` selector (`0xba7c0000`).
+pub const BATCH_PROBE_RUN_BATCH_SELECTOR: [u8; 4] = [0xba, 0x7c, 0x00, 0x00];
+
+/// `BotVM::execute(bytes)` selector (`0x09c5eabe`).
+pub const BOTVM_EXECUTE_SELECTOR: [u8; 4] = [0x09, 0xc5, 0xea, 0xbe];
+
+/// WETH `deposit()` selector (`0xd0e30db0`).
+const WETH_DEPOSIT_SELECTOR: [u8; 4] = [0xd0, 0xe3, 0x0d, 0xb0];
+
+/// `StartupPrefixRecorder::record(uint256,uint256,uint256,uint256)` selector.
+fn record_calldata_for_hop(hop: u64) -> [u8; 132] {
+    let sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+    let mut out = [0u8; 132];
+    out[0..4].copy_from_slice(&sel.as_slice()[0..4]);
+    out[28..36].copy_from_slice(&hop.to_be_bytes());
+    out
+}
+
+#[inline]
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[inline]
+fn normalize_key_lower(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+// ============================================================================
+// 1. R-11 Fee Recipient, R-12 Override Split, R-23 Failure Classification
+// ============================================================================
+
+/// R-11 canonical builder coinbase resolution (never falls back to `0x0` `DefaultCoinbase`).
+pub fn resolve_canonical_fee_recipient_address(spec: FeeRecipientSpec, stream_name: &str) -> Address {
+    match spec {
+        FeeRecipientSpec::Address(a) if !a.is_zero() => a,
+        FeeRecipientSpec::Disabled => Address::ZERO,
+        FeeRecipientSpec::DefaultCoinbase | FeeRecipientSpec::Address(_) => {
+            let s = normalize_key_lower(stream_name);
+            let raw = if s == "titan" || s.starts_with("titan-") || s.starts_with("titan_") {
+                DEFAULT_TITAN_FEE_RECIPIENT
+            } else {
+                DEFAULT_BOMBORA_FEE_RECIPIENT
+            };
+            parse_address_strict(raw).unwrap_or(Address::ZERO)
+        }
+    }
+}
+
+/// R-04 + R-11: Resolves the effective `FeeRecipientSpec` aligned between EVM `block.coinbase`
+/// and `compute_r2_dep_digest` so `reward_beneficiary` never busts the witness cache!
+pub fn resolve_aligned_fee_recipient(
+    spec: FeeRecipientSpec,
+    snap: &StreamFrameSnapshot,
+) -> FeeRecipientSpec {
+    match spec {
+        FeeRecipientSpec::DefaultCoinbase => {
+            let addr = snap
+                .fee_recipient
+                .as_deref()
+                .and_then(parse_address_strict)
+                .filter(|a| !a.is_zero())
+                .unwrap_or_else(|| {
+                    resolve_canonical_fee_recipient_address(
+                        FeeRecipientSpec::DefaultCoinbase,
+                        &snap.stream_name,
+                    )
+                });
+            if addr.is_zero() {
+                FeeRecipientSpec::Disabled
+            } else {
+                FeeRecipientSpec::Address(addr)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Strictly separated R2 vs R3a EVM state overrides (R-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitProbeOverrides {
+    /// Overrides for R2 probing (contains BatchProbe harness bytecode on `owner` & recorder).
+    pub base_r2_overrides: Vec<WireMdbxAccountOverride>,
+    /// Overrides for R3a sizing (real EOA zero-code on `owner`, real executor bytecode, ZERO R2 harnesses).
+    pub base_r3a_overrides: Vec<WireMdbxAccountOverride>,
+    /// Code bundle IDs required by `base_r3a_overrides` only.
+    pub r3a_required_code_bundle_ids: Vec<WireBundleId>,
+}
+
+/// R-12 strict separation of `base_r2_overrides` (BatchProbe harness) vs `base_r3a_overrides`
+/// (real EOA zero-code on `owner` + real executor bytecode).
+///
+/// Guarantees:
+/// - `base_r2_overrides` receives merged shared + `r2_only_probe_overrides` (including BatchProbe code on `owner`).
+/// - `base_r3a_overrides` strictly excludes `r2_only_probe_overrides`, any `is_r2_probe_only` override,
+///   any non-owner/non-executor harness address, AND explicitly strips code/code_bundle_id from `owner`
+///   (preserving real EOA balance/nonce on `owner` and executor bytecode on `executor`).
+pub fn split_r2_and_r3a_overrides(
+    owner: Address,
+    executor: Address,
+    harness_addresses: &[Address],
+    shared: &[HotInternalAccountOverrideWire],
+    r2_only: &[HotInternalAccountOverrideWire],
+) -> SplitProbeOverrides {
+    let mut base_r2_overrides = Vec::with_capacity(shared.len() + r2_only.len());
+    let mut base_r3a_overrides = Vec::with_capacity(shared.len());
+
+    for ov in shared {
+        let Some(w) = parse_internal_override(ov) else {
+            continue;
+        };
+        merge_wire_override_into(&mut base_r2_overrides, w.clone());
+        if ov.is_r2_probe_only
+            || (harness_addresses.contains(&w.address)
+                && w.address != owner
+                && w.address != executor)
+        {
+            continue;
+        }
+        let mut clean = w;
+        if clean.address == owner {
+            // R-12: Real EOA owner MUST have zero harness bytecode in R3a!
+            clean.inline_code = None;
+            clean.code_bundle_id = None;
+        }
+        if clean.balance.is_some()
+            || clean.nonce.is_some()
+            || clean.inline_code.is_some()
+            || clean.code_bundle_id.is_some()
+            || clean.state_clear
+            || !clean.state_diff.is_empty()
+        {
+            merge_wire_override_into(&mut base_r3a_overrides, clean);
+        }
+    }
+
+    for ov in r2_only {
+        if let Some(w) = parse_internal_override(ov) {
+            merge_wire_override_into(&mut base_r2_overrides, w);
+        }
+    }
+
+    let mut r3a_required_code_bundle_ids = Vec::new();
+    for o in &base_r3a_overrides {
+        if let Some(ref b) = o.code_bundle_id {
+            if !r3a_required_code_bundle_ids.contains(b) {
+                r3a_required_code_bundle_ids.push(b.clone());
+            }
+        }
+    }
+
+    SplitProbeOverrides {
+        base_r2_overrides,
+        base_r3a_overrides,
+        r3a_required_code_bundle_ids,
+    }
+}
+
+fn parse_internal_override(ov: &HotInternalAccountOverrideWire) -> Option<WireMdbxAccountOverride> {
+    Some(WireMdbxAccountOverride {
+        address: parse_address_strict(&ov.address)?,
+        balance: ov.balance.as_deref().and_then(parse_u256_strict),
+        nonce: ov.nonce,
+        inline_code: ov.code_hex.as_deref().and_then(decode_prefixed_hex_strict),
+        code_bundle_id: ov
+            .code_bundle_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| WireBundleId::Text(normalize_key_lower(s))),
+        state_clear: ov.state_clear,
+        state_diff: ov
+            .state_diff
+            .iter()
+            .filter_map(|(k, v)| Some((parse_u256_strict(k)?, parse_u256_strict(v)?)))
+            .collect(),
+    })
+}
+
+fn merge_wire_override_into(dst: &mut Vec<WireMdbxAccountOverride>, ov: WireMdbxAccountOverride) {
+    if let Some(ex) = dst.iter_mut().find(|x| x.address == ov.address) {
+        if ov.balance.is_some() {
+            ex.balance = ov.balance;
+        }
+        if ov.nonce.is_some() {
+            ex.nonce = ov.nonce;
+        }
+        if ov.inline_code.is_some() {
+            ex.inline_code = ov.inline_code;
+            ex.code_bundle_id = None;
+        }
+        if ov.code_bundle_id.is_some() {
+            ex.code_bundle_id = ov.code_bundle_id;
+            ex.inline_code = None;
+        }
+        ex.state_clear |= ov.state_clear;
+        for (k, v) in ov.state_diff {
+            if let Some(s) = ex.state_diff.iter_mut().find(|(sk, _)| *sk == k) {
+                s.1 = v;
+            } else {
+                ex.state_diff.push((k, v));
+            }
+        }
+    } else {
+        dst.push(ov);
+    }
+}
+
+/// R-23 failure classification for R2 REVM execution errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum R2ProbeFailureClass {
+    /// Block cutover `stale_tip:` or superseded execution context / cancelled frame.
+    Preempted,
+    /// Deadline/timeout abort.
+    DeadlineOrAborted,
+    /// Genuine infrastructure error (NEVER returned for `stale_tip:`).
+    InfraError,
+}
+
+/// R-23 classifier: `stale_tip:` cut-over errors and cancelled/superseded contexts classify
+/// strictly as `Preempted` / `DeadlineOrAborted`, **NEVER** as `r2_infra_error`!
+pub fn classify_r2_probe_error(
+    msg: &str,
+    context_current: bool,
+    cancelled: bool,
+) -> (R2ProbeFailureClass, &'static str, StallCode) {
+    if cancelled || !context_current || msg.contains("stale_tip:") {
+        (
+            R2ProbeFailureClass::Preempted,
+            "preempted",
+            StallCode::DropR2Preempted,
+        )
+    } else if msg.contains("deadline") || msg.contains("timeout") || msg.contains("aborted") {
+        (
+            R2ProbeFailureClass::DeadlineOrAborted,
+            "deadline_or_aborted",
+            StallCode::AbortEvalDeadline,
+        )
+    } else {
+        (
+            R2ProbeFailureClass::InfraError,
+            "r2_infra_error",
+            StallCode::OtherRpcError,
+        )
+    }
+}
+
+// ============================================================================
+// 2. Pure-Rust `StartupPrefixBatchProbe` EVM Bytecode & Probe Compiler
+// ============================================================================
+
+struct EvmAsm {
+    ops: Vec<u8>,
+    labels: HashMap<&'static str, usize>,
+    refs: Vec<(usize, &'static str)>,
+}
+
+impl EvmAsm {
+    fn new() -> Self {
+        Self {
+            ops: Vec::with_capacity(512),
+            labels: HashMap::new(),
+            refs: Vec::new(),
+        }
+    }
+
+    fn op(&mut self, bytes: &[u8]) -> &mut Self {
+        self.ops.extend_from_slice(bytes);
+        self
+    }
+
+    fn push1(&mut self, v: u8) -> &mut Self {
+        self.ops.extend_from_slice(&[0x60, v]);
+        self
+    }
+
+    fn push2(&mut self, v: u16) -> &mut Self {
+        self.ops
+            .extend_from_slice(&[0x61, (v >> 8) as u8, (v & 0xff) as u8]);
+        self
+    }
+
+    fn push3(&mut self, v: u32) -> &mut Self {
+        self.ops.extend_from_slice(&[
+            0x62,
+            ((v >> 16) & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            (v & 0xff) as u8,
+        ]);
+        self
+    }
+
+    fn push4(&mut self, v: u32) -> &mut Self {
+        self.ops.push(0x63);
+        self.ops.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    fn push_addr(&mut self, addr: Address) -> &mut Self {
+        self.ops.push(0x73);
+        self.ops.extend_from_slice(addr.as_slice());
+        self
+    }
+
+    fn label(&mut self, name: &'static str) -> &mut Self {
+        self.labels.insert(name, self.ops.len());
+        self.ops.push(0x5b);
+        self
+    }
+
+    fn jump(&mut self, name: &'static str) -> &mut Self {
+        self.ops.extend_from_slice(&[0x61, 0, 0]);
+        let pos = self.ops.len() - 2;
+        self.refs.push((pos, name));
+        self.ops.push(0x56);
+        self
+    }
+
+    fn jumpi(&mut self, name: &'static str) -> &mut Self {
+        self.ops.extend_from_slice(&[0x61, 0, 0]);
+        let pos = self.ops.len() - 2;
+        self.refs.push((pos, name));
+        self.ops.push(0x57);
+        self
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        for (pos, name) in self.refs {
+            let Some(&dest) = self.labels.get(name) else {
+                return Err(format!("missing EVM assembly label: {name}"));
+            };
+            let dest_u16 = u16::try_from(dest)
+                .map_err(|_| format!("EVM assembly label {name} offset overflow: {dest}"))?;
+            self.ops[pos] = (dest_u16 >> 8) as u8;
+            self.ops[pos + 1] = (dest_u16 & 0xff) as u8;
+        }
+        Ok(self.ops)
+    }
+}
+
+/// 1:1 port of `startup-prefix-batch-probe.ts::buildBatchRecorderCode`:
+/// forwards the 4-word receipt `(hop, amountIn, amountOut, amountSpent)` from `executor`
+/// to `owner.onReceipt()` (`0xba7c0002`), which stores it in EIP-1153 transient storage.
+pub fn build_batch_recorder_code(executor: Address, owner: Address) -> Result<Vec<u8>, String> {
+    let mut c = EvmAsm::new();
+    c.op(&[0x33])
+        .push_addr(executor)
+        .op(&[0x14])
+        .push1(0x84)
+        .op(&[0x36, 0x14, 0x16])
+        .jumpi("ok")
+        .op(&[0x5f, 0x5f, 0xfd])
+        .label("ok")
+        .push4(0xba7c_0002)
+        .push1(0xe0)
+        .op(&[0x1b, 0x5f, 0x52])
+        .push1(0x80)
+        .push1(0x04)
+        .push1(0x04)
+        .op(&[0x37])
+        .op(&[0x5f, 0x5f])
+        .push1(0x84)
+        .op(&[0x5f, 0x5f])
+        .push_addr(owner)
+        .op(&[0x5a, 0xf1])
+        .jumpi("done")
+        .op(&[0x5f, 0x5f, 0xfd])
+        .label("done")
+        .op(&[0x00]);
+    c.finish()
+}
+
+/// 1:1 port of `startup-prefix-batch-probe.ts::buildBatchProbeOwnerCode`:
+/// installed ONLY on `owner` inside R2 state overrides (`base_r2_overrides`, NEVER R3a — R-12!).
+pub fn build_batch_probe_owner_code(executor: Address) -> Result<Vec<u8>, String> {
+    let mut c = EvmAsm::new();
+    c.push1(0x04).op(&[0x36, 0x10]).jumpi("stop");
+    c.op(&[0x5f, 0x35]).push1(0xe0).op(&[0x1c]);
+    c.op(&[0x80]).push4(0xba7c_0002).op(&[0x14]).jumpi("onReceipt");
+    c.op(&[0x80]).push4(0xba7c_0001).op(&[0x14]).jumpi("probeOne");
+    c.push4(0xba7c_0000).op(&[0x14]).jumpi("runBatch");
+    c.op(&[0x5f, 0x5f, 0xfd]);
+    c.label("stop").op(&[0x00]);
+
+    // 1. onReceipt(uint256 hop, uint256 amountIn, uint256 amountOut, uint256 amountSpent)
+    c.label("onReceipt");
+    c.op(&[0x50])
+        .push1(0x84)
+        .op(&[0x36, 0x14])
+        .jumpi("rcptOk")
+        .op(&[0x5f, 0x5f, 0xfd]);
+    c.label("rcptOk");
+    c.push4(0xf000_0000).op(&[0x5c]);
+    c.op(&[0x80]).push1(0x01).op(&[0x01]).push4(0xf000_0000).op(&[0x5d]);
+    c.push1(0x02).op(&[0x1b]).push4(0xf000_0001).op(&[0x01]);
+    c.push1(0x04).op(&[0x35, 0x81, 0x5d]);
+    c.push1(0x24).op(&[0x35, 0x81]).push1(0x01).op(&[0x01, 0x5d]);
+    c.push1(0x44).op(&[0x35, 0x81]).push1(0x02).op(&[0x01, 0x5d]);
+    c.push1(0x64).op(&[0x35, 0x90]).push1(0x03).op(&[0x01, 0x5d]);
+    c.op(&[0x00]);
+
+    // 2. probeOne: [0xba7c0001:4][amount:32][gasCap:32][botvmCalldata:len]
+    c.label("probeOne");
+    c.op(&[0x50, 0x33, 0x30, 0x14])
+        .jumpi("selfOk")
+        .op(&[0x5f, 0x5f, 0xfd]);
+    c.label("selfOk");
+    c.push1(0x04).op(&[0x35, 0x5f, 0x52]);
+    c.op(&[0x5f, 0x51, 0x15]).jumpi("afterFund");
+    c.op(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x51])
+        .push_addr(executor)
+        .op(&[0x5a, 0xf1])
+        .jumpi("afterFund")
+        .op(&[0x5f, 0x5f, 0xfd]);
+    c.label("afterFund");
+    c.push1(0x44).op(&[0x36, 0x03, 0x5f, 0x52]);
+    c.op(&[0x5f, 0x51]).push1(0x44).push2(0x0100).op(&[0x37]);
+    c.op(&[0x5a]).push1(0x20).op(&[0x52]);
+    c.op(&[0x5f, 0x5f, 0x5f, 0x51])
+        .push2(0x0100)
+        .op(&[0x5f])
+        .push_addr(executor)
+        .push1(0x24)
+        .op(&[0x35, 0xf1]);
+    c.push1(0x40).op(&[0x52]);
+    c.op(&[0x5a]).push1(0x20).op(&[0x51, 0x03]).push1(0x60).op(&[0x52]);
+
+    c.push4(0xba7c_0001).push3(0x010000).op(&[0x52]);
+    c.push1(0x40).op(&[0x51]).push3(0x010020).op(&[0x52]);
+    c.push1(0x60).op(&[0x51]).push3(0x010040).op(&[0x52]);
+
+    c.push1(0x40).op(&[0x51]).jumpi("probeSuccess");
+    c.op(&[0x3d]).push3(0x010060).op(&[0x52]);
+    c.op(&[0x3d, 0x5f]).push3(0x010080).op(&[0x3e]);
+    c.op(&[0x3d]).push1(0x80).op(&[0x01]).push3(0x010000).op(&[0xfd]);
+
+    c.label("probeSuccess");
+    c.push4(0xf000_0000).op(&[0x5c, 0x80]).push3(0x010060).op(&[0x52]);
+    c.push1(0x02).op(&[0x1b]).push1(0x80).op(&[0x52]);
+    c.op(&[0x5f]).push1(0xa0).op(&[0x52]);
+    c.label("copyLoop");
+    c.push1(0x80).op(&[0x51]).push1(0xa0).op(&[0x51, 0x10]).jumpi("copyBody");
+    c.push1(0x80)
+        .op(&[0x51])
+        .push1(0x05)
+        .op(&[0x1b])
+        .push1(0x80)
+        .op(&[0x01])
+        .push3(0x010000)
+        .op(&[0xfd]);
+    c.label("copyBody");
+    c.push1(0xa0).op(&[0x51]).push4(0xf000_0001).op(&[0x01, 0x5c]);
+    c.push1(0xa0)
+        .op(&[0x51])
+        .push1(0x05)
+        .op(&[0x1b])
+        .push3(0x010080)
+        .op(&[0x01, 0x52]);
+    c.push1(0xa0).op(&[0x51]).push1(0x01).op(&[0x01]).push1(0xa0).op(&[0x52]);
+    c.jump("copyLoop");
+
+    // 3. runBatch: stream of [amount:32][gasCap:32][len:32][calldata:len]
+    c.label("runBatch");
+    c.push1(0x04).op(&[0x5f, 0x52]);
+    c.op(&[0x5f]).push1(0x20).op(&[0x52]);
+    c.push3(0x010020).push1(0x40).op(&[0x52]);
+    c.label("batchLoop");
+    c.op(&[0x36, 0x5f, 0x51, 0x10]).jumpi("batchBody");
+    c.jump("batchFinish");
+    c.label("batchBody");
+    c.op(&[0x36, 0x5f, 0x51]).push1(0x60).op(&[0x01, 0x11]).jumpi("batchFinish");
+    c.op(&[0x5f, 0x51, 0x35]).push1(0x60).op(&[0x52]);
+    c.op(&[0x5f, 0x51]).push1(0x20).op(&[0x01, 0x35]).push1(0x80).op(&[0x52]);
+    c.op(&[0x5f, 0x51]).push1(0x40).op(&[0x01, 0x35]).push1(0xa0).op(&[0x52]);
+    c.push2(0xfd00).push1(0xa0).op(&[0x51]).push1(0x44).op(&[0x01, 0x11]).jumpi("batchFinish");
+    c.push3(0x186a00).op(&[0x5a, 0x10]).jumpi("batchFinish");
+
+    c.push4(0xba7c_0001).push1(0xe0).op(&[0x1b]).push2(0x0100).op(&[0x52]);
+    c.push1(0x60).op(&[0x51]).push2(0x0104).op(&[0x52]);
+    c.push1(0x80).op(&[0x51]).push2(0x0124).op(&[0x52]);
+    c.push1(0xa0)
+        .op(&[0x51, 0x5f, 0x51])
+        .push1(0x60)
+        .op(&[0x01])
+        .push2(0x0144)
+        .op(&[0x37]);
+    c.op(&[0x5f, 0x5f])
+        .push1(0xa0)
+        .op(&[0x51])
+        .push1(0x44)
+        .op(&[0x01])
+        .push2(0x0100)
+        .op(&[0x5f, 0x30])
+        .push2(0xea60)
+        .op(&[0x5a, 0x03, 0xf1]);
+    c.jumpi("batchFinish");
+    c.push1(0x80).op(&[0x3d, 0x10]).jumpi("batchFinish");
+    c.push1(0x20).op(&[0x5f]).push1(0xc0).op(&[0x3e]);
+    c.push1(0xc0).op(&[0x51]).push4(0xba7c_0001).op(&[0x14, 0x15]).jumpi("batchFinish");
+    c.push1(0x40)
+        .op(&[0x51, 0x3d, 0x81, 0x52, 0x3d, 0x5f, 0x82])
+        .push1(0x20)
+        .op(&[0x01, 0x3e]);
+    c.op(&[0x3d]).push1(0x20).op(&[0x01, 0x01]).push1(0x40).op(&[0x52]);
+    c.push1(0x20).op(&[0x51]).push1(0x01).op(&[0x01]).push1(0x20).op(&[0x52]);
+    c.op(&[0x5f, 0x51])
+        .push1(0x60)
+        .op(&[0x01])
+        .push1(0xa0)
+        .op(&[0x51, 0x01, 0x5f, 0x52]);
+    c.jump("batchLoop");
+    c.label("batchFinish");
+    c.push1(0x20).op(&[0x51]).push3(0x010000).op(&[0x52]);
+    c.push3(0x010000).push1(0x40).op(&[0x51, 0x03]).push3(0x010000).op(&[0xf3]);
+    c.finish()
+}
+
+/// Encodes `BotVM::execute(bytes script)` ABI calldata (`0x09c5eabe`).
+pub fn build_botvm_execute_calldata(script: &[u8]) -> Vec<u8> {
+    let padded_len = (script.len() + 31) & !31;
+    let mut out = vec![0u8; 4 + 32 + 32 + padded_len];
+    out[0..4].copy_from_slice(&BOTVM_EXECUTE_SELECTOR);
+    out[35] = 0x20;
+    let len_u32 = script.len() as u32;
+    out[64..68].copy_from_slice(&len_u32.to_be_bytes());
+    out[68..68 + script.len()].copy_from_slice(script);
+    out
+}
+
+/// Encodes `StartupPrefixBatchProbe::runBatch` (`0xba7c0000`) calldata for a single item.
+pub fn encode_startup_batch_single_item(
+    amount_in: U256,
+    gas_cap: u64,
+    execute_calldata: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0u8; 4 + 96 + execute_calldata.len()];
+    out[0..4].copy_from_slice(&BATCH_PROBE_RUN_BATCH_SELECTOR);
+    out[4..36].copy_from_slice(&amount_in.to_be_bytes::<32>());
+    out[36..68].copy_from_slice(&U256::from(gas_cap).to_be_bytes::<32>());
+    let cd_len = execute_calldata.len() as u32;
+    out[96..100].copy_from_slice(&cd_len.to_be_bytes());
+    out[100..].copy_from_slice(execute_calldata);
+    out
+}
+
+/// Single leg inside a `StartupPrefix` probe sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupPrefixLegSpec {
+    pub token_in: Address,
+    pub token_out: Address,
+    pub program_bytes: Vec<u8>,
+}
+
+/// Compiled `StartupPrefixBatchProbe` ready to run on `RevmCoreInner` (`HOT_POOL`).
+#[derive(Debug, Clone)]
+pub struct CompiledStartupPrefixProbe {
+    pub spec: PropAmmR2ProbeSpec,
+    pub recorder: Address,
+    pub diagnostic_flow_hashes: Vec<B256>,
+    pub batch_calldata: Vec<u8>,
+}
+
+/// Computes `runtimeSettlementFlowHash(amount, 0, legs)` byte-for-byte identically to
+/// `listener/src/adapters/runtime-amount-program.ts::runtimeSettlementFlowHash`.
+pub fn compute_runtime_settlement_flow_hash(
+    amount: U256,
+    minimum_return: U256,
+    legs: &[StartupPrefixLegSpec],
+) -> B256 {
+    let n = legs.len();
+    let mut tuples_total = 0usize;
+    for l in legs {
+        let padded = (l.program_bytes.len() + 31) & !31;
+        tuples_total += 128 + padded;
+    }
+    let mut buf = vec![0u8; 128 + n * 32 + tuples_total];
+    buf[0..32].copy_from_slice(&amount.to_be_bytes::<32>());
+    buf[32..64].copy_from_slice(&minimum_return.to_be_bytes::<32>());
+    buf[92..96].copy_from_slice(&96u32.to_be_bytes());
+    buf[124..128].copy_from_slice(&(n as u32).to_be_bytes());
+
+    let mut head_pos = 128usize;
+    let mut body_rel = n * 32;
+    let mut body_pos = 128 + n * 32;
+    for l in legs {
+        let prog_len = l.program_bytes.len();
+        let padded = (prog_len + 31) & !31;
+        buf[head_pos + 28..head_pos + 32].copy_from_slice(&(body_rel as u32).to_be_bytes());
+        buf[body_pos + 12..body_pos + 32].copy_from_slice(l.token_in.as_slice());
+        buf[body_pos + 44..body_pos + 64].copy_from_slice(l.token_out.as_slice());
+        buf[body_pos + 92..body_pos + 96].copy_from_slice(&96u32.to_be_bytes());
+        buf[body_pos + 124..body_pos + 128].copy_from_slice(&(prog_len as u32).to_be_bytes());
+        buf[body_pos + 128..body_pos + 128 + prog_len].copy_from_slice(&l.program_bytes);
+        head_pos += 32;
+        body_rel += 128 + padded;
+        body_pos += 128 + padded;
+    }
+    keccak256(&buf)
+}
+
+/// Compiles a 1..N leg `StartupPrefixBatchProbe` (`0xba7c0000`) probe spec using
+/// `mev-selector-vm`'s `RuntimeAmountProgram` — 100% pure Rust, matching Stage 0 byte-for-byte!
+#[allow(clippy::too_many_arguments)]
+pub fn compile_startup_prefix_batch_probe(
+    edge_id: &str,
+    pool_address: Address,
+    instance_key: &str,
+    executor: Address,
+    owner: Address,
+    amount_in: U256,
+    legs: &[StartupPrefixLegSpec],
+    gas_cap: u64,
+    is_standby: bool,
+    slot_index: Option<u32>,
+    conflict_resources: Vec<String>,
+) -> Result<CompiledStartupPrefixProbe, String> {
+    if legs.is_empty() || amount_in.is_zero() {
+        return Err("startup prefix probe requires non-empty legs and positive amount".into());
+    }
+    if legs[0].token_in != WETH_ADDRESS {
+        return Err(format!(
+            "startup prefix probe legs[0].token_in must be WETH, got {:#x}",
+            legs[0].token_in
+        ));
+    }
+    for (idx, leg) in legs.iter().enumerate() {
+        if idx > 0 && leg.token_in != legs[idx - 1].token_out {
+            return Err(format!("startup prefix leg {idx} token continuity mismatch"));
+        }
+        if leg.program_bytes.len() < 2 || leg.program_bytes[0] != 1 {
+            return Err(format!("startup prefix leg {idx} invalid runtime program header"));
+        }
+    }
+
+    let flow_hash = compute_runtime_settlement_flow_hash(amount_in, U256::ZERO, legs);
+    let mut diagnostic_flow_hashes = Vec::with_capacity(legs.len() + 1);
+    let mut scratch = [0u8; 64];
+    scratch[0..32].copy_from_slice(flow_hash.as_slice());
+    // Hop -1 (initial native -> WETH seed)
+    scratch[32..64].fill(0xff);
+    diagnostic_flow_hashes.push(keccak256(scratch));
+    for idx in 0..legs.len() {
+        scratch[32..64].fill(0);
+        scratch[56..64].copy_from_slice(&(idx as u64).to_be_bytes());
+        diagnostic_flow_hashes.push(keccak256(scratch));
+    }
+
+    let actor_checksum = executor.to_checksum(None);
+    let flow_hex = format!("{flow_hash:#x}");
+    let rec_hash = keccak256(format!("startup-prefix-receipt:{actor_checksum}:{flow_hex}").as_bytes());
+    let recorder = Address::from_slice(&rec_hash.as_slice()[12..32]);
+
+    let weth_str = format!("{WETH_ADDRESS:#x}");
+    let rec_str = format!("{recorder:#x}");
+    let bal_cd = hex_to_bytes_strict(&fast_balance_of_calldata(&format!("{executor:#x}"))?)?;
+    let funding_context = legs.len() as u64;
+
+    let static_opts = RuntimeCallOptions {
+        is_static: true,
+        ..RuntimeCallOptions::default()
+    };
+    let read_asset_bal = |p: &mut RuntimeAmountProgram, asset: Address, reg: u8| -> Result<(), String> {
+        if asset.is_zero() {
+            p.native_balance(reg)?;
+        } else {
+            p.call(&format!("{asset:#x}"), &bal_cd, &static_opts)?;
+            p.load(reg, 0)?;
+        }
+        Ok(())
+    };
+
+    let emit_receipt = |p: &mut RuntimeAmountProgram,
+                        hop: u64,
+                        in_reg: u8,
+                        out_reg: u8,
+                        spent_reg: u8|
+     -> Result<(), String> {
+        let rc_cd = record_calldata_for_hop(hop);
+        let opts = RuntimeCallOptions {
+            patches: vec![(36, in_reg), (68, out_reg), (100, spent_reg)],
+            ..RuntimeCallOptions::default()
+        };
+        p.call(&rec_str, &rc_cd, &opts)?;
+        Ok(())
+    };
+
+    let mut program = RuntimeAmountProgram::new();
+    program.diagnostic_hop(0, &diagnostic_flow_hashes[0].0)?;
+    program.call(&weth_str, &bal_cd, &static_opts)?;
+    program.load(1, 0)?;
+    let deposit_opts = RuntimeCallOptions {
+        value_reg: Some(0),
+        ..RuntimeCallOptions::default()
+    };
+    program.call(&weth_str, &WETH_DEPOSIT_SELECTOR, &deposit_opts)?;
+    program.call(&weth_str, &bal_cd, &static_opts)?;
+    program.load(2, 0)?;
+    program.math(RuntimeMathOp::Sub, 2, 2, 1)?;
+    program.equal(2, 0)?;
+    emit_receipt(&mut program, funding_context, 0, 2, 0)?;
+
+    for (index, leg) in legs.iter().enumerate() {
+        let dfh = diagnostic_flow_hashes[index + 1].0;
+        let mut p = RuntimeAmountProgram::new();
+        p.diagnostic_hop(0, &dfh)?;
+        read_asset_bal(&mut p, leg.token_in, 1)?;
+        p.math(RuntimeMathOp::Sub, 1, 1, 0)?;
+        read_asset_bal(&mut p, leg.token_out, 2)?;
+        p.constant(7, &BigInt::from(0u8))?;
+        p.math(RuntimeMathOp::Add, 7, 0, 7)?;
+        let scoped = with_runtime_hop_context(0, &dfh, &leg.program_bytes)?;
+        p.run(&scoped, 0, 3, false)?;
+        read_asset_bal(&mut p, leg.token_in, 4)?;
+        p.math(RuntimeMathOp::Sub, 4, 4, 1)?;
+        p.math(RuntimeMathOp::Sub, 5, 7, 4)?;
+        read_asset_bal(&mut p, leg.token_out, 4)?;
+        p.math(RuntimeMathOp::Sub, 0, 4, 2)?;
+        emit_receipt(&mut p, index as u64, 7, 0, 5)?;
+        let sub_bytes = p.bytes()?;
+        program.run(&sub_bytes, 0, 0, false)?;
+    }
+
+    let amount_bi = BigInt::from_bytes_be(num_bigint::Sign::Plus, &amount_in.to_be_bytes::<32>());
+    let script_bytes = runtime_program_script(&program.bytes()?, &amount_bi)?;
+    let exec_cd = build_botvm_execute_calldata(&script_bytes);
+    let batch_calldata = encode_startup_batch_single_item(amount_in, gas_cap, &exec_cd);
+
+    let last_leg = &legs[legs.len() - 1];
+    let spec = PropAmmR2ProbeSpec {
+        edge_id: edge_id.to_string(),
+        protocol: ProbeProtocol::StartupPrefixBatchProbe,
+        from: format!("{owner:#x}"),
+        to: format!("{owner:#x}"),
+        data_hex: format!("0x{}", hex::encode(&batch_calldata)),
+        gas_limit: gas_cap.saturating_add(500_000),
+        amount_in_raw: amount_in.to_string(),
+        pool_address: format!("{pool_address:#x}"),
+        instance_key: instance_key.to_string(),
+        token_in: format!("{:#x}", last_leg.token_in),
+        token_out: format!("{:#x}", last_leg.token_out),
+        recorder_address: Some(format!("{recorder:#x}")),
+        diagnostic_key_hex: None,
+        diagnostic_flow_hashes: diagnostic_flow_hashes
+            .iter()
+            .map(|h| format!("{h:#x}"))
+            .collect(),
+        is_standby,
+        slot_index,
+        conflict_resources,
+    };
+
+    Ok(CompiledStartupPrefixProbe {
+        spec,
+        recorder,
+        diagnostic_flow_hashes,
+        batch_calldata,
+    })
+}
+
+/// Compiles a declarative selector-family single-leg `RuntimeAmountProgram` via `mev-selector-vm`
+/// for a real edge (`selector`, `pool_address`, `token_in`, `token_out`, optional `program_id`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_selector_leg_runtime_program(
+    catalog: &SelectorNativeCatalog,
+    selector: &str,
+    pool_address: Address,
+    token_in: Address,
+    token_out: Address,
+    executor: Address,
+    source_block_number: u64,
+    source_block_hash: B256,
+    graph_generation: u64,
+    preferred_program_id: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let sel_lower = normalize_key_lower(selector);
+    let family = catalog
+        .families
+        .get(&sel_lower)
+        .ok_or_else(|| format!("selector family not found in catalog: {sel_lower}"))?;
+    let exec_progs = family.execution_programs();
+    if exec_progs.is_empty() {
+        return Err(format!("selector {sel_lower} has no execution programs"));
+    }
+
+    let pool_str = format!("{pool_address:#x}");
+    let tin_str = format!("{token_in:#x}");
+    let tout_str = format!("{token_out:#x}");
+    let exec_str = format!("{executor:#x}");
+
+    let mut route_obj = IndexMap::new();
+    route_obj.insert("tokenIn".into(), DeclVal::String(tin_str.clone()));
+    route_obj.insert("tokenOut".into(), DeclVal::String(tout_str.clone()));
+    route_obj.insert("target".into(), DeclVal::String(pool_str.clone()));
+    route_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
+
+    let mut desc_obj = IndexMap::new();
+    desc_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("tokenIn".into(), DeclVal::String(tin_str.clone()));
+    desc_obj.insert("tokenOut".into(), DeclVal::String(tout_str.clone()));
+
+    let mut source_obj = IndexMap::new();
+    source_obj.insert("number".into(), DeclVal::Number(source_block_number as f64));
+    source_obj.insert("generation".into(), DeclVal::Number(graph_generation as f64));
+    source_obj.insert("hash".into(), DeclVal::String(format!("{source_block_hash:#x}")));
+
+    let mut input = IndexMap::new();
+    input.insert("executor".into(), DeclVal::String(exec_str.clone()));
+    input.insert("recipient".into(), DeclVal::String(exec_str));
+    input.insert("target".into(), DeclVal::String(pool_str));
+    input.insert("minAmountOut".into(), DeclVal::BigInt(BigInt::from(0u8)));
+    input.insert("externalRecipient".into(), DeclVal::Bool(false));
+    input.insert("directSettlement".into(), DeclVal::Bool(false));
+    input.insert("deferredSettlement".into(), DeclVal::Bool(false));
+    input.insert("settlementRequested".into(), DeclVal::Bool(false));
+    input.insert("route".into(), DeclVal::Object(route_obj));
+    input.insert("descriptor".into(), DeclVal::Object(desc_obj));
+    input.insert("source".into(), DeclVal::Object(source_obj));
+
+    let chosen = preferred_program_id
+        .and_then(|pid| {
+            exec_progs.iter().copied().find(|p| {
+                p.program_id == pid
+                    || p.raw
+                        .as_object()
+                        .and_then(|m| m.get("routes"))
+                        .and_then(|r| r.as_object())
+                        .and_then(|r| r.get("directions"))
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|dir| {
+                                dir.as_object()
+                                    .and_then(|dm| dm.get("id"))
+                                    .and_then(DeclVal::as_str)
+                                    .is_some_and(|id| pid.ends_with(id))
+                            })
+                        })
+            })
+        })
+        .unwrap_or(exec_progs[0]);
+
+    let rt = CompiledSelectorProgramRuntime::compile(family, chosen)?;
+    let opts = DeclarativeExecutionOptions::default();
+    let prog = rt.build_execution_program(&input, Some(&opts))?;
+    prog.bytes()
+}
+
+// ============================================================================
+// 3. R2 Probe Registration & `HOT_POOL` (`HighPriority`) Probe Execution
+// ============================================================================
+
+/// Validated, pre-parsed R2 probe stored lock-free in `R2OverlayCoordinator`.
+#[derive(Debug, Clone)]
+pub struct RegisteredProbeEntry {
+    pub validated: ValidatedProbeSpec,
+    pub pool_address: Address,
+    pub instance_key: String,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub is_standby: bool,
+    pub slot_index: Option<u32>,
+    pub conflict_resources: Vec<String>,
+}
+
+impl RegisteredProbeEntry {
+    pub fn from_spec(spec: &PropAmmR2ProbeSpec) -> Result<Self, String> {
+        let amount_in = parse_u256_strict(&spec.amount_in_raw)
+            .filter(|v| !v.is_zero())
+            .ok_or_else(|| "invalid_probe_spec: invalid amount_in_raw".to_string())?;
+        let pool_address = parse_address_strict(&spec.pool_address)
+            .ok_or_else(|| "invalid_probe_spec: invalid pool_address".to_string())?;
+        let token_in = parse_address_strict(&spec.token_in)
+            .ok_or_else(|| "invalid_probe_spec: invalid token_in".to_string())?;
+        let token_out = parse_address_strict(&spec.token_out)
+            .ok_or_else(|| "invalid_probe_spec: invalid token_out".to_string())?;
+        let (legs_len, funding_context) = if spec.diagnostic_flow_hashes.len() >= 2 {
+            let n = spec.diagnostic_flow_hashes.len() - 1;
+            (n, n as u64)
+        } else {
+            (1, 0)
+        };
+        let validated = parse_probe_spec(&RawProbeSpecInput {
+            edge_id: spec.edge_id.clone(),
+            protocol: spec.protocol,
+            from_hex: Some(spec.from.clone()),
+            to_hex: spec.to.clone(),
+            data_hex: spec.data_hex.clone(),
+            gas_limit: spec.gas_limit,
+            item_gas_cap: Some(spec.gas_limit.min(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP)),
+            value_wei: U256::ZERO,
+            legs_len,
+            funding_context,
+            expected_funding_amount: amount_in,
+            diagnostic_key_hex: spec.diagnostic_key_hex.clone(),
+            diagnostic_flow_hashes_hex: spec.diagnostic_flow_hashes.clone(),
+            recorder_hex: spec.recorder_address.clone(),
+            expected_flow_hash_hex: spec.diagnostic_flow_hashes.last().cloned(),
+            expected_receipt_tag_hex: None,
+            observation_count: 1,
+            output_words: None,
+        })
+        .map_err(|e| e.to_string())?;
+
+        let instance_key = if spec.instance_key.trim().is_empty() {
+            format!("{pool_address:#x}")
+        } else {
+            spec.instance_key.trim().to_string()
+        };
+        Ok(Self {
+            validated,
+            pool_address,
+            instance_key,
+            token_in,
+            token_out,
+            is_standby: spec.is_standby,
+            slot_index: spec.slot_index,
+            conflict_resources: spec.conflict_resources.clone(),
+        })
+    }
+
+    pub fn to_dirty_wire(
+        &self,
+        edge_id: &str,
+        owner_address: Address,
+        gas_price: u64,
+    ) -> WireMdbxDirtyEdgeInput {
+        WireMdbxDirtyEdgeInput {
+            id: Some(edge_id.to_string()),
+            from: self.validated.from.unwrap_or(owner_address),
+            to: self.validated.to,
+            data: Bytes::from(self.validated.calldata.clone()),
+            value: self.validated.value_wei,
+            gas_limit: self.validated.gas_limit,
+            gas_price: Some(gas_price),
+            recorder: self.validated.recorder,
+            recorder_code_bundle_id: None,
+            extra_overrides: Vec::new(),
+        }
+    }
+}
+
+/// Parameters for executing a batch of R2 probes strictly on `HOT_POOL` (`HighPriority`).
+pub struct R2ProbeBatchRequest<'a> {
+    pub chain_id: u64,
+    pub parent_hash: B256,
+    pub graph_generation: u64,
+    pub block_scope_digest: B256,
+    pub target_env: WireTargetEnv,
+    pub owner_address: Address,
+    pub fee_recipient: FeeRecipientSpec,
+    pub snapshot: &'a StreamFrameSnapshot,
+    pub ownership: &'a FrameEdgeOwnership,
+    pub exec_state_diff: &'a CanonicalStateDiff,
+    pub state_diff_digest: B256,
+    pub target_edge_ids: &'a [String],
+    pub probes: &'a HashMap<String, RegisteredProbeEntry>,
+    pub base_r2_overrides: &'a [WireMdbxAccountOverride],
+    pub required_code_bundle_ids: &'a [WireBundleId],
+    pub default_recorder_code_bundle_id: Option<WireBundleId>,
+    pub harness_addresses: &'a [Address],
+    pub deadline_ms_from_now: Option<u64>,
+    pub is_replay: bool,
+}
+
+/// Detailed result of one Stage 2B.2 R2 probe batch execution on `HOT_POOL`.
+#[derive(Debug, Clone)]
+pub struct R2ProbeBatchOutput {
+    pub fresh_positive_quotes: Vec<EdgeQuote>,
+    pub failed_edge_ids: BTreeSet<String>,
+    pub missing_probe_edge_ids: Vec<String>,
+    pub touched_accounts_by_edge: HashMap<String, Vec<Address>>,
+    pub exec_facts: Vec<ExecFact>,
+    pub recorded_quotes: Vec<RecordedR2QuoteFact>,
+    pub cache_hits: u32,
+    pub witness_hits: u32,
+    pub dirty_probed: u32,
+    pub unwitnessed_edges: u32,
+    pub executed_on_hot_pool: bool,
+    pub worker_thread_name: String,
+}
+
+/// Classified error returned when a dirty R2 batch aborts or fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct R2ProbeBatchError {
+    pub class: R2ProbeFailureClass,
+    pub outcome_label: &'static str,
+    pub stall_code: StallCode,
+    pub message: String,
+}
+
+/// Stateful R2 probe executor owning `NativeWitnessQuoteCache` (per stream) and `R2SimRejectCache`.
+pub struct R2ProbeExecutor {
+    revm_core: Arc<RevmCoreInner>,
+    witness_caches: Mutex<HashMap<String, NativeWitnessQuoteCache>>,
+    sim_reject_cache: Mutex<R2SimRejectCache>,
+}
+
+impl R2ProbeExecutor {
+    pub fn new(revm_core: Arc<RevmCoreInner>) -> Self {
+        Self {
+            revm_core,
+            witness_caches: Mutex::new(HashMap::new()),
+            sim_reject_cache: Mutex::new(R2SimRejectCache::default()),
+        }
+    }
+
+    #[inline]
+    pub fn revm_core(&self) -> &Arc<RevmCoreInner> {
+        &self.revm_core
+    }
+
+    pub fn advance_block_scope(&self, head_hash: B256, graph_generation: u64) {
+        lock_unpoisoned(&self.sim_reject_cache).advance_scope(head_hash, graph_generation);
+    }
+
+    pub fn clear_for_new_head(&self) {
+        lock_unpoisoned(&self.sim_reject_cache).clear();
+    }
+
+    pub fn is_pool_rejected(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        instance_key: &str,
+        state_diff_digest: B256,
+    ) -> bool {
+        let key = SimRejectKey::new(instance_key.to_string(), state_diff_digest);
+        lock_unpoisoned(&self.sim_reject_cache).contains(head_hash, graph_generation, &key)
+    }
+
+    pub fn sim_reject_len(&self) -> usize {
+        lock_unpoisoned(&self.sim_reject_cache).len()
+    }
+
+    /// Directly records an `ExecFact` into `R2SimRejectCache` strictly via R-05 authority
+    /// (`ZeroOut`, `Halt`, `TimedOut`, `NotRun`, `InfraError` are NEVER admitted!).
+    pub fn record_reject_if_eligible(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        instance_key: &str,
+        state_diff_digest: B256,
+        fact: &ExecFact,
+        clock: &dyn RuntimeClock,
+    ) -> bool {
+        let now_ms = clock.now_unix_ms();
+        let key = SimRejectKey::new(instance_key.to_string(), state_diff_digest);
+        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+            head_hash,
+            graph_generation,
+            key,
+            fact,
+            now_ms,
+        )
+    }
+
+    /// Executes R2 probes strictly on `HOT_POOL` (`HotPoolTier::HighPriority`, R-29) with:
+    /// - R-04 aligned `fee_recipient` & `dep_digest`;
+    /// - R-05 `ExecFact` sole gatekeeper for `R2SimRejectCache` & negative witness cache;
+    /// - R-06 complete `touched_accounts` preservation on witness cache hits;
+    /// - R-23 `stale_tip:` / superseded-context classification as `Preempted`, NEVER `r2_infra_error`.
+    pub fn execute_batch_on_hot_pool(
+        &self,
+        req: &R2ProbeBatchRequest<'_>,
+        overlay_store: &NativePropAmmOverlayStore,
+        cancel_flag: &AtomicBool,
+        is_context_current: impl Fn() -> bool + Sync,
+        clock: &dyn RuntimeClock,
+    ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        let stream_lower = normalize_key_lower(&req.snapshot.stream_name);
+        let venue_digest_map: BTreeMap<String, B256> = req
+            .snapshot
+            .venues
+            .iter()
+            .map(|v| {
+                (
+                    v.venue_key.clone(),
+                    parse_b256_strict(&v.input_digest)
+                        .unwrap_or_else(|| keccak256(v.input_digest.as_bytes())),
+                )
+            })
+            .collect();
+        let all_acct_digests: Vec<(Address, B256)> = req
+            .exec_state_diff
+            .accounts
+            .iter()
+            .map(|(&a, ac)| (a, ac.compute_direct_digest(a)))
+            .collect();
+        let acct_digest_map: HashMap<Address, B256> = all_acct_digests.iter().copied().collect();
+
+        let mut fresh_positive_quotes = Vec::new();
+        let mut failed_edge_ids = BTreeSet::new();
+        let mut missing_probe_edge_ids = Vec::new();
+        let mut touched_accounts_by_edge: HashMap<String, Vec<Address>> = HashMap::new();
+        let mut exec_facts = Vec::new();
+        let mut recorded_quotes = Vec::new();
+        let mut cache_hits = 0u32;
+        let mut witness_hits = 0u32;
+        let mut unwitnessed_edges = 0u32;
+        let mut dirty_batch: Vec<(String, B256, RegisteredProbeEntry)> = Vec::new();
+
+        {
+            let mut caches = lock_unpoisoned(&self.witness_caches);
+            let wcache = caches
+                .entry(stream_lower.clone())
+                .or_insert_with(|| NativeWitnessQuoteCache::new(&req.snapshot.stream_name));
+            wcache.sync_scope(overlay_store, req.block_scope_digest);
+
+            for eid in req.target_edge_ids {
+                let Some(reg) = req.probes.get(eid) else {
+                    if !missing_probe_edge_ids.contains(eid) {
+                        missing_probe_edge_ids.push(eid.clone());
+                    }
+                    failed_edge_ids.insert(eid.clone());
+                    recorded_quotes.push(r2_quote_fact(
+                        eid,
+                        RecordedR2QuoteSource::Failed,
+                        None,
+                        None,
+                        None,
+                        Some("missing_preregistered_probe_spec".into()),
+                    ));
+                    continue;
+                };
+                let dep_digest = compute_edge_dep_digest(
+                    eid,
+                    reg,
+                    req.fee_recipient,
+                    req.ownership,
+                    &venue_digest_map,
+                    &all_acct_digests,
+                    &acct_digest_map,
+                    req.state_diff_digest,
+                );
+                if let Some(hit) = wcache.lookup(
+                    overlay_store,
+                    eid,
+                    dep_digest,
+                    req.exec_state_diff,
+                    req.fee_recipient,
+                ) {
+                    cache_hits = cache_hits.saturating_add(1);
+                    if hit.is_witness_hit {
+                        witness_hits = witness_hits.saturating_add(1);
+                    }
+                    // R-06: ALWAYS preserve complete touched_accounts on witness cache hit!
+                    if !hit.touched_accounts.is_empty() {
+                        touched_accounts_by_edge.insert(eid.clone(), hit.touched_accounts);
+                    }
+                    match hit.status {
+                        WitnessCachedEdgeStatus::Quoted {
+                            amount_in,
+                            amount_out,
+                        } => {
+                            fresh_positive_quotes.push(EdgeQuote::new(
+                                eid.clone(),
+                                amount_in,
+                                amount_out,
+                            ));
+                            exec_facts.push(ExecFact::PositiveGross {
+                                gross_profit_wei: amount_out,
+                                amount_in_wei: amount_in,
+                                gas_used: 0,
+                                pre_profit_token_balance: None,
+                            });
+                            recorded_quotes.push(r2_quote_fact(
+                                eid,
+                                RecordedR2QuoteSource::Cached,
+                                Some((amount_in, amount_out)),
+                                None,
+                                Some(false),
+                                None,
+                            ));
+                        }
+                        WitnessCachedEdgeStatus::VerifiedRevert { reason } => {
+                            failed_edge_ids.insert(eid.clone());
+                            recorded_quotes.push(r2_quote_fact(
+                                eid,
+                                RecordedR2QuoteSource::Cached,
+                                None,
+                                None,
+                                Some(false),
+                                Some(reason),
+                            ));
+                        }
+                    }
+                } else {
+                    dirty_batch.push((eid.clone(), dep_digest, reg.clone()));
+                }
+            }
+        }
+
+        let dirty_probed = dirty_batch.len() as u32;
+        let mut executed_on_hot_pool = false;
+        let mut worker_thread_name = String::new();
+
+        if !dirty_batch.is_empty() {
+            if cancel_flag.load(Ordering::Acquire) || !is_context_current() {
+                let (class, outcome_label, stall_code) =
+                    classify_r2_probe_error("cancelled_before_r2", is_context_current(), true);
+                return Err(R2ProbeBatchError {
+                    class,
+                    outcome_label,
+                    stall_code,
+                    message: "cancelled_before_r2".into(),
+                });
+            }
+
+            let wire_req = WireMdbxDirtyEdgeReq {
+                chain_id: req.chain_id,
+                parent_hash: req.parent_hash,
+                target_env: req.target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: req.required_code_bundle_ids.to_vec(),
+                shared_state_overrides: merge_r2_overrides_with_state_diff(
+                    req.base_r2_overrides,
+                    req.exec_state_diff,
+                ),
+                default_recorder_code_bundle_id: req.default_recorder_code_bundle_id.clone(),
+                harness_addresses: req.harness_addresses.to_vec(),
+                edges: dirty_batch
+                    .iter()
+                    .map(|(eid, _, reg)| {
+                        reg.to_dirty_wire(eid, req.owner_address, req.target_env.base_fee_per_gas)
+                    })
+                    .collect(),
+                max_threads: Some(hot_pool_threads()),
+                deadline_ms_from_now: if req.is_replay {
+                    None
+                } else {
+                    req.deadline_ms_from_now.map(|d| d.max(1))
+                },
+                skip_witness: false,
+                touched_accounts_aware: true,
+            };
+
+            let revm = Arc::clone(&self.revm_core);
+            // R-29: Execute R2 dirty probes strictly on `HOT_POOL` (`HotPoolTier::HighPriority`).
+            let hot_res = dispatch_on_hot_pool(HotPoolTier::HighPriority, || {
+                let thread_name = std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_string();
+                let resp = revm.run_dirty_edges_inproc(&wire_req, true);
+                (thread_name, resp)
+            })
+            .map_err(|rej| R2ProbeBatchError {
+                class: R2ProbeFailureClass::DeadlineOrAborted,
+                outcome_label: "deadline_or_aborted",
+                stall_code: StallCode::AbortEvalDeadline,
+                message: format!("hot_pool_rejected:{rej:?}"),
+            })?;
+
+            worker_thread_name = hot_res.0;
+            executed_on_hot_pool = worker_thread_name.starts_with("mev-hot-");
+            let resp = match hot_res.1 {
+                Ok(r) if r.ok => r,
+                Ok(r) => {
+                    let msg = r
+                        .fallback_reason
+                        .unwrap_or_else(|| "r2_mdbx_not_ok".to_string());
+                    let (class, outcome_label, stall_code) = classify_r2_probe_error(
+                        &msg,
+                        is_context_current(),
+                        cancel_flag.load(Ordering::Acquire),
+                    );
+                    return Err(R2ProbeBatchError {
+                        class,
+                        outcome_label,
+                        stall_code,
+                        message: msg,
+                    });
+                }
+                Err(msg) => {
+                    let (class, outcome_label, stall_code) = classify_r2_probe_error(
+                        &msg,
+                        is_context_current(),
+                        cancel_flag.load(Ordering::Acquire),
+                    );
+                    return Err(R2ProbeBatchError {
+                        class,
+                        outcome_label,
+                        stall_code,
+                        message: msg,
+                    });
+                }
+            };
+
+            let mut reject_candidates: Vec<(String, ExecFact)> = Vec::new();
+            {
+                let mut caches = lock_unpoisoned(&self.witness_caches);
+                let wcache = caches
+                    .entry(stream_lower)
+                    .or_insert_with(|| NativeWitnessQuoteCache::new(&req.snapshot.stream_name));
+                wcache.sync_scope(overlay_store, req.block_scope_digest);
+
+                for ((eid, dep_digest, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
+                    if let Some(pair) = process_dirty_outcome(
+                        eid,
+                        *dep_digest,
+                        reg,
+                        det,
+                        req.exec_state_diff,
+                        req.fee_recipient,
+                        wcache,
+                        &mut fresh_positive_quotes,
+                        &mut failed_edge_ids,
+                        &mut touched_accounts_by_edge,
+                        &mut exec_facts,
+                        &mut recorded_quotes,
+                        &mut unwitnessed_edges,
+                    ) {
+                        reject_candidates.push(pair);
+                    }
+                }
+            }
+
+            if !reject_candidates.is_empty() {
+                let now_ms = clock.now_unix_ms();
+                let mut rej = lock_unpoisoned(&self.sim_reject_cache);
+                for (inst_key, fact) in reject_candidates {
+                    let _ = rej.record_if_eligible(
+                        req.parent_hash,
+                        req.graph_generation,
+                        SimRejectKey::new(inst_key, req.state_diff_digest),
+                        &fact,
+                        now_ms,
+                    );
+                }
+            }
+        }
+
+        Ok(R2ProbeBatchOutput {
+            fresh_positive_quotes,
+            failed_edge_ids,
+            missing_probe_edge_ids,
+            touched_accounts_by_edge,
+            exec_facts,
+            recorded_quotes,
+            cache_hits,
+            witness_hits,
+            dirty_probed,
+            unwitnessed_edges,
+            executed_on_hot_pool,
+            worker_thread_name,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_dirty_outcome(
+    eid: &str,
+    dep_digest: B256,
+    reg: &RegisteredProbeEntry,
+    det: &DirtyEdgeDetailedOutcome,
+    exec_state_diff: &CanonicalStateDiff,
+    fee_recipient: FeeRecipientSpec,
+    wcache: &mut NativeWitnessQuoteCache,
+    fresh_quotes: &mut Vec<EdgeQuote>,
+    failed_edges: &mut BTreeSet<String>,
+    touched_by_edge: &mut HashMap<String, Vec<Address>>,
+    exec_facts: &mut Vec<ExecFact>,
+    recorded_quotes: &mut Vec<RecordedR2QuoteFact>,
+    unwitnessed_edges: &mut u32,
+) -> Option<(String, ExecFact)> {
+    let wire = &det.wire;
+    if wire.unwitnessed_account_read {
+        *unwitnessed_edges = unwitnessed_edges.saturating_add(1);
+    }
+    if !det.touched_accounts.is_empty() {
+        touched_by_edge.insert(eid.to_string(), det.touched_accounts.clone());
+    }
+    let witness = (wire.ok && !wire.unwitnessed_account_read && !wire.witnessed_slots.is_empty())
+        .then(|| {
+            build_slot_read_witness(
+                &wire.witnessed_slots,
+                exec_state_diff,
+                fee_recipient,
+                &det.touched_accounts,
+            )
+        })
+        .flatten();
+    let w_slots = Some(wire.witnessed_slots.len() as u64);
+
+    if !wire.ok {
+        let msg = wire
+            .error
+            .clone()
+            .unwrap_or_else(|| "r2_probe_infra_error".into());
+        // R-05: TimedOut / InfraError NEVER enter SimRejectCache!
+        let fact = if msg.contains("timeout") {
+            ExecFact::TimedOut
+        } else {
+            ExecFact::InfraError {
+                stage: "r2_probe".into(),
+                code: "dirty_edge_failed".into(),
+                message: msg.clone(),
+            }
+        };
+        exec_facts.push(fact);
+        failed_edges.insert(eid.to_string());
+        recorded_quotes.push(r2_quote_fact(
+            eid,
+            RecordedR2QuoteSource::Failed,
+            None,
+            w_slots,
+            Some(wire.unwitnessed_account_read),
+            Some(msg),
+        ));
+        return None;
+    }
+
+    match dispatch_probe_return(
+        &reg.validated,
+        wire.status_ok,
+        wire.return_data.as_ref(),
+        &[],
+        wire.gas_used,
+    ) {
+        Ok(outcome) => {
+            let fact = ExecFact::from_batch_probe_outcome(
+                &outcome,
+                wire.unwitnessed_account_read,
+                det.touched_accounts.clone(),
+                wire.witnessed_slots.clone(),
+            );
+            let mut rej_out = None;
+            match &outcome {
+                BatchProbeOutcome::Quoted {
+                    amount_in,
+                    amount_out,
+                    ..
+                } => {
+                    fresh_quotes.push(EdgeQuote::new(eid.to_string(), *amount_in, *amount_out));
+                    wcache.commit_quoted_with_touched(
+                        eid.to_string(),
+                        dep_digest,
+                        *amount_in,
+                        *amount_out,
+                        witness,
+                        det.touched_accounts.clone(),
+                    );
+                    recorded_quotes.push(r2_quote_fact(
+                        eid,
+                        RecordedR2QuoteSource::Probed,
+                        Some((*amount_in, *amount_out)),
+                        w_slots,
+                        Some(wire.unwitnessed_account_read),
+                        None,
+                    ));
+                }
+                BatchProbeOutcome::ZeroOut {
+                    amount_in,
+                    amount_out,
+                    ..
+                } => {
+                    // R-05: zero_out NEVER enters SimRejectCache or negative witness cache!
+                    failed_edges.insert(eid.to_string());
+                    recorded_quotes.push(r2_quote_fact(
+                        eid,
+                        RecordedR2QuoteSource::Failed,
+                        Some((*amount_in, *amount_out)),
+                        w_slots,
+                        Some(wire.unwitnessed_account_read),
+                        Some("zero_out".into()),
+                    ));
+                }
+                BatchProbeOutcome::InnerRevert {
+                    revert_data,
+                    near_gas_cap,
+                    ..
+                } => {
+                    failed_edges.insert(eid.to_string());
+                    let is_halt = wire.error.as_deref().is_some_and(|e| e.starts_with("halt"));
+                    // R-05: halt & near_gas_cap NEVER enter SimRejectCache!
+                    if (wire.revert_witness_eligible
+                        || (wire.status_ok && fact.is_negative_cache_eligible()))
+                        && !is_halt
+                    {
+                        let _ = wcache.commit_failure_from_fact(eid, dep_digest, &fact, witness);
+                        if fact.is_negative_cache_eligible() {
+                            rej_out = Some((reg.instance_key.clone(), fact.clone()));
+                        }
+                    }
+                    let rsn = if is_halt {
+                        wire.error.clone().unwrap_or_else(|| "evm_halt".into())
+                    } else if *near_gas_cap {
+                        "near_gas_cap".into()
+                    } else {
+                        summarize_revert_bytes(revert_data)
+                    };
+                    recorded_quotes.push(r2_quote_fact(
+                        eid,
+                        RecordedR2QuoteSource::Failed,
+                        None,
+                        w_slots,
+                        Some(wire.unwitnessed_account_read),
+                        Some(rsn),
+                    ));
+                }
+            }
+            exec_facts.push(fact);
+            rej_out
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            exec_facts.push(ExecFact::InfraError {
+                stage: "r2_decode".into(),
+                code: "batch_probe_decode_error".into(),
+                message: msg.clone(),
+            });
+            failed_edges.insert(eid.to_string());
+            recorded_quotes.push(r2_quote_fact(
+                eid,
+                RecordedR2QuoteSource::Failed,
+                None,
+                w_slots,
+                Some(wire.unwitnessed_account_read),
+                Some(msg),
+            ));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_edge_dep_digest(
+    edge_id: &str,
+    reg: &RegisteredProbeEntry,
+    fee_recipient: FeeRecipientSpec,
+    ownership: &FrameEdgeOwnership,
+    venue_digest_map: &BTreeMap<String, B256>,
+    all_acct_digests: &[(Address, B256)],
+    acct_digest_map: &HashMap<Address, B256>,
+    fallback: B256,
+) -> B256 {
+    let pool_d: Vec<(Address, B256)> = acct_digest_map
+        .get(&reg.pool_address)
+        .map(|&d| (reg.pool_address, d))
+        .into_iter()
+        .collect();
+    let maker_d: Vec<(&str, B256)> = ownership
+        .venue_keys_by_edge
+        .get(edge_id)
+        .into_iter()
+        .flatten()
+        .filter_map(|vk| venue_digest_map.get(vk).map(|&d| (vk.as_str(), d)))
+        .collect();
+    let diff_d: Vec<(Address, B256)> = all_acct_digests
+        .iter()
+        .copied()
+        .filter(|(a, _)| *a != reg.pool_address)
+        .collect();
+    compute_r2_dep_digest(&R2DepDigestInput {
+        edge_id,
+        fee_recipient,
+        pool_direct_digests: &pool_d,
+        maker_direct_digests: &maker_d,
+        diff_direct_digests: &diff_d,
+        fallback_state_diff_digest: fallback,
+    })
+}
+
+pub fn merge_r2_overrides_with_state_diff(
+    base_r2_overrides: &[WireMdbxAccountOverride],
+    exec_state_diff: &CanonicalStateDiff,
+) -> Vec<WireMdbxAccountOverride> {
+    let mut out = base_r2_overrides.to_vec();
+    for (&addr, acct) in &exec_state_diff.accounts {
+        let ov = WireMdbxAccountOverride {
+            address: addr,
+            balance: acct.balance,
+            nonce: acct.nonce,
+            inline_code: acct.code.clone(),
+            code_bundle_id: None,
+            state_clear: acct.state_clear,
+            state_diff: acct
+                .slots
+                .iter()
+                .map(|(k, v)| (U256::from_be_bytes(k.0), U256::from_be_bytes(v.0)))
+                .collect(),
+        };
+        merge_wire_override_into(&mut out, ov);
+    }
+    out
+}
+
+pub fn parse_canonical_hex_diff(
+    raw: &BTreeMap<String, BTreeMap<String, String>>,
+) -> CanonicalStateDiff {
+    let mut accounts = BTreeMap::new();
+    for (addr_s, slots_map) in raw {
+        let Some(addr) = parse_address_strict(addr_s) else {
+            continue;
+        };
+        let mut acct = StateDiffAccountOverride::default();
+        for (slot_s, val_s) in slots_map {
+            if let (Some(slot), Some(val)) = (parse_b256_strict(slot_s), parse_b256_strict(val_s))
+            {
+                acct.slots.insert(slot, val);
+            }
+        }
+        accounts.insert(addr, acct);
+    }
+    CanonicalStateDiff { accounts }
+}
+
+fn summarize_revert_bytes(raw: &[u8]) -> String {
+    // Unwrap BotVM `RuntimeHopFailed(uint256 hop, address target, bytes32 flowHash, bytes reason, bytes32 proof)`
+    // (`0x4189e9b0`) for diagnostic clarity.
+    if raw.len() >= 4 + 192 && raw[0..4] == mev_revm::r2_receipt_decode::runtime_hop_failed_selector()
+    {
+        let body = &raw[4..];
+        let target = Address::from_slice(&body[44..64]);
+        let size_u64 = u64::from_be_bytes([
+            body[184], body[185], body[186], body[187], body[188], body[189], body[190], body[191],
+        ]);
+        if let Ok(size) = usize::try_from(size_u64) {
+            if 192usize.saturating_add(size) <= body.len() {
+                let inner = &body[192..192 + size];
+                let inner_summary = summarize_revert_bytes(inner);
+                return format!("RuntimeHopFailed(target={target:#x}, inner={inner_summary})");
+            }
+        }
+    }
+    match decode_solidity_revert_bytes(raw) {
+        Some(SolidityRevertDecoded::Error(msg)) => format!("Error({msg})"),
+        Some(SolidityRevertDecoded::Panic(code)) => format!("Panic({code:#x})"),
+        None if raw.len() >= 4 => {
+            format!(
+                "revert_0x{:02x}{:02x}{:02x}{:02x}",
+                raw[0], raw[1], raw[2], raw[3]
+            )
+        }
+        None => "revert".into(),
+    }
+}
+
+fn r2_quote_fact(
+    edge_id: &str,
+    source: RecordedR2QuoteSource,
+    amt: Option<(U256, U256)>,
+    witnessed_slot_count: Option<u64>,
+    unwitnessed_account_read: Option<bool>,
+    reason: Option<String>,
+) -> RecordedR2QuoteFact {
+    RecordedR2QuoteFact {
+        edge_id: edge_id.to_string(),
+        source,
+        amount_in: amt.map(|(i, _)| i.to_string()),
+        amount_out: amt.map(|(_, o)| o.to_string()),
+        witnessed_slot_count,
+        unwitnessed_account_read,
+        reason,
+    }
+}
+
+// ============================================================================
+// 4. Read-Only Offline Stage 0 SQLite State Seeder (0 Alchemy CU)
+// ============================================================================
+
+/// Header row loaded from the Stage 0 offline SQLite state fixture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineFixtureHeader {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub parent_hash: B256,
+    pub timestamp: u64,
+    pub base_fee_per_gas: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+}
+
+/// Statistics from seeding `RevmCoreInner` (`StateDb`) from the offline SQLite fixture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineSqliteSeedStats {
+    pub block_number: u64,
+    pub accounts_seeded: usize,
+    pub bytecodes_seeded: usize,
+    pub storage_slots_seeded: usize,
+    pub block_hashes_seeded: usize,
+    pub demand_iterations: usize,
+}
+
+/// Point-in-time account record paired with optional raw contract bytecode.
+pub type FixtureAccountWithCode = (RethAccount, Option<Vec<u8>>);
+
+/// Read-only point-in-time Ethereum state reader backed by the Stage 0 offline SQLite fixture
+/// (`state-snapshot-26708683-26708787.sqlite`, ZERO Alchemy CU).
+pub struct OfflineSqliteStateFixture {
+    conn: Mutex<Connection>,
+    base_block: u64,
+}
+
+impl OfflineSqliteStateFixture {
+    pub fn open_readonly(path: impl AsRef<Path>, base_block: u64) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open readonly sqlite fixture {}: {e}", path.as_ref().display()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            base_block,
+        })
+    }
+
+    /// Reads an exact block header from `headers` table.
+    pub fn read_header(&self, block_number: u64) -> Result<OfflineFixtureHeader, String> {
+        let conn = lock_unpoisoned(&self.conn);
+        let row: (i64, String, String, i64, String, i64, String) = conn
+            .query_row(
+                "SELECT block_number, block_hash, parent_hash, timestamp, \
+                 COALESCE(base_fee_per_gas, '0x0'), gas_limit, header_json \
+                 FROM headers WHERE block_number = ?1",
+                [block_number as i64],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("read_header({block_number}): {e}"))?;
+        let block_hash = parse_b256_strict(&row.1)
+            .ok_or_else(|| format!("invalid header block_hash: {}", row.1))?;
+        let parent_hash = parse_b256_strict(&row.2)
+            .ok_or_else(|| format!("invalid header parent_hash: {}", row.2))?;
+        let base_fee_per_gas = parse_u256_strict(&row.4)
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        let gas_used = serde_json::from_str::<serde_json::Value>(&row.6)
+            .ok()
+            .and_then(|v| v.get("gasUsed").and_then(|g| g.as_str()).map(String::from))
+            .and_then(|s| parse_u256_strict(&s))
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        Ok(OfflineFixtureHeader {
+            block_number: row.0 as u64,
+            block_hash,
+            parent_hash,
+            timestamp: row.3 as u64,
+            base_fee_per_gas,
+            gas_limit: row.5 as u64,
+            gas_used,
+        })
+    }
+
+    /// Reads up to 256 lookback block hashes (`block_number-256 ..= block_number`).
+    pub fn read_lookback_block_hashes(&self, block_number: u64) -> Result<Vec<(u64, B256)>, String> {
+        let lo = block_number.saturating_sub(256);
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT block_number, block_hash FROM headers \
+                 WHERE block_number >= ?1 AND block_number <= ?2 ORDER BY block_number ASC",
+            )
+            .map_err(|e| format!("prepare lookback headers: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![lo as i64, block_number as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("query lookback headers: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (bn, bh_hex) = item.map_err(|e| format!("row lookback headers: {e}"))?;
+            if let Some(bh) = parse_b256_strict(&bh_hex) {
+                out.push((bn as u64, bh));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Point-in-time account + raw bytecode lookup at block `block_number` (per `FIXTURE_SCHEMA.md`).
+    pub fn read_account_and_code(
+        &self,
+        address: Address,
+        block_number: u64,
+    ) -> Result<Option<FixtureAccountWithCode>, String> {
+        let addr_str = format!("{address:#x}");
+        let conn = lock_unpoisoned(&self.conn);
+        let row: Option<(i64, i64, String, String)> = if block_number > self.base_block {
+            conn.query_row(
+                "SELECT exists_flag, nonce, balance_hex, code_hash FROM block_account_deltas \
+                 WHERE address = ?1 AND block_number <= ?2 ORDER BY block_number DESC LIMIT 1",
+                rusqlite::params![&addr_str, block_number as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("block_account_deltas query: {e}"))?
+        } else {
+            None
+        };
+        let row = match row {
+            Some(r) => Some(r),
+            None => conn
+                .query_row(
+                    "SELECT exists_at_base, nonce, balance_hex, code_hash FROM accounts \
+                     WHERE address = ?1",
+                    [&addr_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| format!("accounts query: {e}"))?,
+        };
+        let Some((exists, nonce, balance_hex, code_hash_hex)) = row else {
+            return Ok(None);
+        };
+        if exists == 0 {
+            return Ok(None);
+        }
+        let balance = parse_u256_strict(&balance_hex)
+            .ok_or_else(|| format!("invalid balance_hex {balance_hex}"))?;
+        let code_hash = parse_b256_strict(&code_hash_hex)
+            .ok_or_else(|| format!("invalid code_hash {code_hash_hex}"))?;
+        let keccak_empty = parse_b256_strict(KECCAK_EMPTY_HEX).unwrap_or(B256::ZERO);
+        let raw_code = if code_hash == keccak_empty || code_hash == B256::ZERO {
+            None
+        } else {
+            conn.query_row(
+                "SELECT bytecode FROM bytecodes WHERE code_hash = ?1",
+                [&code_hash_hex],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|e| format!("bytecodes query: {e}"))?
+        };
+        Ok(Some((
+            RethAccount {
+                nonce: nonce as u64,
+                balance,
+                code_hash,
+            },
+            raw_code,
+        )))
+    }
+
+    /// Point-in-time storage slot lookup at block `block_number` (per `FIXTURE_SCHEMA.md`).
+    pub fn read_storage(
+        &self,
+        address: Address,
+        slot: U256,
+        block_number: u64,
+    ) -> Result<U256, String> {
+        let addr_hash = keccak256(address.as_slice());
+        let slot_be = slot.to_be_bytes::<32>();
+        let slot_hash = keccak256(slot_be);
+        let conn = lock_unpoisoned(&self.conn);
+
+        if block_number > self.base_block {
+            let delta: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT value FROM block_storage_deltas \
+                     WHERE addr_hash = ?1 AND slot_hash = ?2 AND block_number <= ?3 \
+                     ORDER BY block_number DESC LIMIT 1",
+                    rusqlite::params![addr_hash.as_slice(), slot_hash.as_slice(), block_number as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("block_storage_deltas query: {e}"))?;
+            if let Some(bytes) = delta {
+                return Ok(if bytes.is_empty() {
+                    U256::ZERO
+                } else {
+                    U256::from_be_slice(&bytes)
+                });
+            }
+        }
+
+        let base_val: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT value FROM storage_hashed WHERE addr_hash = ?1 AND slot_hash = ?2",
+                rusqlite::params![addr_hash.as_slice(), slot_hash.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("storage_hashed query: {e}"))?;
+        if let Some(bytes) = base_val {
+            return Ok(if bytes.is_empty() {
+                U256::ZERO
+            } else {
+                U256::from_be_slice(&bytes)
+            });
+        }
+        let addr_str = format!("{address:#x}");
+        let slot_str = format!("0x{}", hex::encode(slot_be));
+        let plain_val: Option<String> = conn
+            .query_row(
+                "SELECT value_hex FROM storage_plain WHERE address = ?1 AND slot = ?2",
+                rusqlite::params![&addr_str, &slot_str],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("storage_plain query: {e}"))?;
+        if let Some(vh) = plain_val {
+            if let Some(v) = parse_u256_strict(&vh) {
+                return Ok(v);
+            }
+        }
+        Ok(U256::ZERO)
+    }
+
+    /// Uses `mev_revm::inproc_revm::InProcessRevmEngine` miss-learning to discover EVERY account,
+    /// bytecode, and storage slot touched by `probes` at `block_number`, then seeds that exact
+    /// verified state into `revm_core.state_db().seed_verified_block_state(...)` so `RevmCoreInner`
+    /// executes on `HOT_POOL` with full `TrackingDb` witnessing and `0 wei` exact parity!
+    #[allow(clippy::too_many_arguments)]
+    pub fn demand_seed_revm_core(
+        &self,
+        block_number: u64,
+        revm_core: &RevmCoreInner,
+        target_env: &WireTargetEnv,
+        shared_r2_overrides: &[WireMdbxAccountOverride],
+        code_bundles: &[(String, Vec<u8>)],
+        probes: &[WireMdbxDirtyEdgeInput],
+        seed_addresses: &[Address],
+    ) -> Result<OfflineSqliteSeedStats, String> {
+        let header = self.read_header(block_number)?;
+        let lookback_hashes = self.read_lookback_block_hashes(block_number)?;
+
+        let inproc = InProcessRevmEngine::new(Some(hot_pool_threads() as u32), Some(0));
+        let mut wire_bundles = Vec::with_capacity(code_bundles.len());
+        let mut bundle_id_by_name: HashMap<String, WireBundleId> = HashMap::new();
+        for (name, raw_code) in code_bundles {
+            let h = keccak256(raw_code);
+            wire_bundles.push(WireCodeBundle {
+                id: WireBundleId::Hash(h),
+                code: raw_code.clone(),
+            });
+            bundle_id_by_name.insert(normalize_key_lower(name), WireBundleId::Hash(h));
+        }
+
+        let mut learned_accounts: HashMap<Address, Option<RethAccount>> = HashMap::new();
+        let mut learned_codes: HashMap<B256, Vec<u8>> = HashMap::new();
+        let mut learned_storages: HashMap<(Address, U256), U256> = HashMap::new();
+
+        let mut init_base_accounts = Vec::new();
+        let mut seen_init: HashSet<Address> = HashSet::new();
+        for &addr in seed_addresses {
+            if !seen_init.insert(addr) {
+                continue;
+            }
+            if let Some((acct, code_opt)) = self.read_account_and_code(addr, block_number)? {
+                learned_accounts.insert(addr, Some(acct));
+                if let Some(ref c) = code_opt {
+                    learned_codes.insert(acct.code_hash, c.clone());
+                }
+                init_base_accounts.push(WireBaseAccount {
+                    address: addr,
+                    exists: Some(true),
+                    balance: Some(acct.balance),
+                    nonce: Some(acct.nonce),
+                    code: code_opt,
+                    reuse_cached_code: false,
+                });
+            } else {
+                learned_accounts.insert(addr, None);
+                init_base_accounts.push(WireBaseAccount {
+                    address: addr,
+                    exists: Some(false),
+                    balance: None,
+                    nonce: None,
+                    code: None,
+                    reuse_cached_code: false,
+                });
+            }
+        }
+
+        inproc
+            .apply_base_block_typed(WireApplyBaseBlockReq {
+                is_reorg: false,
+                chain_id: 1,
+                parent_hash: header.block_hash,
+                target_env: target_env.clone(),
+                code_bundles: wire_bundles,
+                base_accounts: init_base_accounts,
+                base_storage: Vec::new(),
+                base_block_hashes: lookback_hashes.clone(),
+            })
+            .map_err(|e| format!("inproc apply_base_block failed: {e}"))?;
+
+        let shared_inproc_ov: Vec<WireAccountOverride> = shared_r2_overrides
+            .iter()
+            .map(|o| WireAccountOverride {
+                address: o.address,
+                balance: o.balance,
+                nonce: o.nonce,
+                inline_code: o.inline_code.clone(),
+                code_bundle_id: o.code_bundle_id.as_ref().and_then(|id| {
+                    bundle_id_by_name
+                        .get(&id.normalized_string())
+                        .cloned()
+                        .or_else(|| Some(id.clone()))
+                }),
+                state_diff: o.state_diff.clone(),
+            })
+            .collect();
+
+        let all_envelopes: Vec<WireEnvelope> = probes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut local_overrides = Vec::new();
+                if let Some(rec) = p.recorder {
+                    let rec_bundle = p
+                        .recorder_code_bundle_id
+                        .as_ref()
+                        .and_then(|id| bundle_id_by_name.get(&id.normalized_string()).cloned())
+                        .or_else(|| bundle_id_by_name.get("default_recorder").cloned());
+                    if let Some(bid) = rec_bundle {
+                        local_overrides.push(WireAccountOverride {
+                            address: rec,
+                            balance: None,
+                            nonce: None,
+                            inline_code: None,
+                            code_bundle_id: Some(bid),
+                            state_diff: Vec::new(),
+                        });
+                    }
+                }
+                WireEnvelope {
+                    id: p.id.clone().or_else(|| Some(format!("probe-{i}"))),
+                    local_overrides,
+                    calls: vec![WireCall::Inline {
+                        from: p.from,
+                        to: p.to,
+                        value: p.value,
+                        gas_limit: p.gas_limit,
+                        gas_price: p.gas_price,
+                        data: p.data.clone(),
+                    }],
+                }
+            })
+            .collect();
+
+        let mut pending_indices: Vec<usize> = (0..all_envelopes.len()).collect();
+        let mut demand_iterations = 0usize;
+        const MAX_DEMAND_ITERS: usize = 512;
+
+        while !pending_indices.is_empty() && demand_iterations < MAX_DEMAND_ITERS {
+            demand_iterations += 1;
+            let batch_envs: Vec<WireEnvelope> = pending_indices
+                .iter()
+                .map(|&idx| all_envelopes[idx].clone())
+                .collect();
+            let resp = inproc
+                .execute_envelopes_typed(&WireRunR2Req {
+                    flags: R2_FLAG_SKIP_WITNESS,
+                    chain_id: 1,
+                    parent_hash: header.block_hash,
+                    target_env: target_env.clone(),
+                    session_id: 0,
+                    frame_seq: demand_iterations as u64,
+                    max_threads: Some(hot_pool_threads()),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: Vec::new(),
+                    shared_overrides: WireSharedOverrides::Full(shared_inproc_ov.clone()),
+                    envelopes: batch_envs,
+                })
+                .map_err(|e| format!("inproc execute_envelopes failed: {e}"))?;
+
+            let mut next_pending = Vec::new();
+            let mut new_accts: Vec<WireBaseAccount> = Vec::new();
+            let mut new_storage: Vec<(Address, U256, U256)> = Vec::new();
+            let mut batch_seen_accts: HashSet<Address> = HashSet::new();
+            let mut batch_seen_slots: HashSet<(Address, U256)> = HashSet::new();
+
+            for (&orig_idx, out) in pending_indices.iter().zip(resp.outcomes.iter()) {
+                let Some(ref miss) = out.miss else {
+                    continue;
+                };
+                next_pending.push(orig_idx);
+                match miss.kind {
+                    MISS_KIND_ACCOUNT | MISS_KIND_CODE => {
+                        if let Some(addr) = miss.address {
+                            if batch_seen_accts.insert(addr) {
+                                if let Some((acct, code_opt)) =
+                                    self.read_account_and_code(addr, block_number)?
+                                {
+                                    learned_accounts.insert(addr, Some(acct));
+                                    if let Some(ref c) = code_opt {
+                                        learned_codes.insert(acct.code_hash, c.clone());
+                                    }
+                                    new_accts.push(WireBaseAccount {
+                                        address: addr,
+                                        exists: Some(true),
+                                        balance: Some(acct.balance),
+                                        nonce: Some(acct.nonce),
+                                        code: code_opt,
+                                        reuse_cached_code: false,
+                                    });
+                                } else {
+                                    learned_accounts.insert(addr, None);
+                                    new_accts.push(WireBaseAccount {
+                                        address: addr,
+                                        exists: Some(false),
+                                        balance: None,
+                                        nonce: None,
+                                        code: None,
+                                        reuse_cached_code: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    MISS_KIND_STORAGE => {
+                        if let (Some(addr), Some(slot)) = (miss.address, miss.slot) {
+                            if batch_seen_slots.insert((addr, slot)) {
+                                let val = self.read_storage(addr, slot, block_number)?;
+                                learned_storages.insert((addr, slot), val);
+                                new_storage.push((addr, slot, val));
+                            }
+                        }
+                    }
+                    MISS_KIND_BLOCK_HASH => {
+                        // Already seeded all 256 lookback headers; ignore if outside range.
+                    }
+                    _ => {}
+                }
+            }
+
+            pending_indices = next_pending;
+            if pending_indices.is_empty() || (new_accts.is_empty() && new_storage.is_empty()) {
+                break;
+            }
+            inproc
+                .merge_learned_patch_typed(WireMergeLearnedPatchReq {
+                    parent_hash: header.block_hash,
+                    accounts: new_accts,
+                    storage: new_storage,
+                    block_hashes: Vec::new(),
+                })
+                .map_err(|e| format!("inproc merge_learned_patch failed: {e}"))?;
+        }
+        if !pending_indices.is_empty() {
+            return Err(format!(
+                "demand_seed_revm_core exhausted {demand_iterations} iterations with {} unresolved probes",
+                pending_indices.len()
+            ));
+        }
+
+        // Convert learned state into `StateDb::seed_verified_block_state` using public `mev-revm` helpers.
+        let mut decoded_bytecodes = Vec::with_capacity(learned_codes.len());
+        for (h, raw) in &learned_codes {
+            let compact = encode_compact_bytecode(raw);
+            let bc = decode_compact_bytecode(&compact)
+                .map_err(|e| format!("decode_compact_bytecode({h:#x}): {e}"))?;
+            decoded_bytecodes.push((*h, bc));
+        }
+
+        let accounts_iter = learned_accounts
+            .iter()
+            .map(|(&addr, opt)| (addr, opt.map(RethAccount::to_account_info)));
+        let storages_iter = learned_storages.iter().map(|(&k, &v)| (k, v));
+
+        revm_core.state_db().seed_verified_block_state(
+            block_number,
+            header.block_hash,
+            accounts_iter,
+            storages_iter,
+            decoded_bytecodes,
+            &lookback_hashes,
+        );
+
+        Ok(OfflineSqliteSeedStats {
+            block_number,
+            accounts_seeded: learned_accounts.len(),
+            bytecodes_seeded: learned_codes.len(),
+            storage_slots_seeded: learned_storages.len(),
+            block_hashes_seeded: lookback_hashes.len(),
+            demand_iterations,
+        })
+    }
+}

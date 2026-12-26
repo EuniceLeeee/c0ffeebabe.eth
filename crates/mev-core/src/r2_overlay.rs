@@ -1,25 +1,626 @@
-//! Wave R2 State-Stream R2 overlay & `ArcSwap<BlockSnapshot>` coordination skeleton (`mev-core::r2_overlay`).
+//! Stage 2B — Pure-Rust Canonical State-Stream R2 Overlay Coordinator over Lock-Free
+//! `ArcSwap<BlockSnapshot>` (`mev-core::r2_overlay`).
+//!
+//! Deliverables & Invariants:
+//! 1. **Atomic Block Transition & Lock-Free `ArcSwap<BlockSnapshot>` Lifecycle (`P0-01` / R-10 / R-28)**:
+//!    - `on_new_head(head, clock)`: immediately invalidates old `execution_epoch` (rejecting
+//!      stale-epoch frames & same-height `Hash-A -> Hash-B` reorg frames), cancels active frames,
+//!      clears intra-block temporary state, and returns a read-only snapshot of the prior block's
+//!      bounded `force_refresh_keys` (cap `2,048`, held solely by Rust `SingleLegSelfHealer`) so L0
+//!      pricing runs with them BEFORE publishing the new block context.
+//!    - `commit_block_snapshot(next_snapshot, meta)`: single atomic lock-free `ArcSwap::store`
+//!      reusing `Arc<StaticTopology>` zero-copy across blocks (`Arc::ptr_eq`), advancing self-heal
+//!      while preserving cross-block bounded `force_refresh_keys`.
+//!    - Zero 7-level `RwLock` deadlock surface (R-18): hot readers load `Arc<BlockSnapshot>` and
+//!      registered R2 probes completely lock-free via `ArcSwap::load_full()`.
+//! 2. **Stage 2B.1** (`edge_expansion`): `pricedAddresses`/`stateDiffAddresses` expansion over
+//!    `Arc<StaticTopology>` (178k edges), standby PropAMM wake ONLY on `pricedAddresses` (R-13),
+//!    `fallbackOnly` singleton manager exclusion, `r2Cap == 0`, zero poisoning of healthy public pools.
+//! 3. **Stage 2B.2** (`probe_exec`): R2 probes strictly on `HOT_POOL` (`HighPriority`, R-29),
+//!    witness cache preserving complete `touched_accounts` (R-06), `ExecFact` negative-cache gate
+//!    (R-05), R2/R3a override separation (R-12), `stale_tip:` -> `preempted` (R-23), pure-Rust
+//!    `StartupPrefixBatchProbe` compiler (`mev-selector-vm`), and offline SQLite state seeder.
+//! 4. **Stage 2B.3** (`quote_versions`): monotonic `QuoteVersionTracker` with `0`-sentinel (R-07),
+//!    used-edge-only wave pinning (R-08), keepalive/withdraw/disconnect semantics (R-09), `< 1 µs`
+//!    read-only validation, and guarded Bucket B `GuardedOverlayStore` (R-14).
+//! 5. **Stage 2B.4** (`self_healer`): detached `DetachedSelfHealCoordinator` + read-lock
+//!    `FrozenClosureTable` bound-refresh hook (R-22).
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+pub mod edge_expansion;
+pub mod probe_exec;
+pub mod quote_versions;
+pub mod self_healer;
 
-use mev_contracts::{BlockSnapshot, BlockSnapshotStore};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use alloy_primitives::{Address, B256, U256};
+use arc_swap::ArcSwap;
+use mev_contracts::{
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeOwnershipTracker, ForceRefreshSnapshot,
+    PriorBlockSelfHealSummary, PropAmmR2ProbeSpec, R2ProbeRegistrationAudit,
+    RefreshedBaseQuoteEntry, RuntimeClock, StreamFrameSnapshot,
+};
+use mev_graph_enum::joint_dfs::JointDfsSessionHandle;
+use mev_revm::exec_facts::{
+    OverlayFreshnessQuery, PropAmmPublishInput, PropAmmPublishedOverlay, PublishOverlayOutcome,
+    WitnessCacheEpochToken,
+};
+use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+
+pub use edge_expansion::{
+    compute_effective_disabled_edges_r13, expand_frame_edges, is_excluded_expansion_address,
+    ExpandedFrameEdges, StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES,
+};
+pub use probe_exec::{
+    build_batch_probe_owner_code, build_batch_recorder_code, build_botvm_execute_calldata,
+    classify_r2_probe_error, compile_selector_leg_runtime_program,
+    compile_startup_prefix_batch_probe, compute_runtime_settlement_flow_hash,
+    encode_startup_batch_single_item, merge_r2_overrides_with_state_diff,
+    parse_canonical_hex_diff, resolve_aligned_fee_recipient,
+    resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides,
+    CompiledStartupPrefixProbe, OfflineFixtureHeader, OfflineSqliteSeedStats,
+    OfflineSqliteStateFixture, R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest,
+    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SplitProbeOverrides,
+    StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR, BOTVM_EXECUTE_SELECTOR,
+};
+pub use quote_versions::{
+    compute_contract_slots_digest_b256, ActiveSharedContractVersion, ActiveVenueVersion,
+    GuardedOverlayStore, QuoteDependencyInvalidReason, QuoteDependencySet,
+    QuoteDependencyValidationRequest, QuoteVersionTracker,
+    UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+};
+pub use self_healer::{
+    ClosureBoundRefreshOutcome, DetachedSelfHealCoordinator, DetachedSelfHealReport,
+    DetachedSelfHealVerifyInput, SELF_HEAL_FORCE_REFRESH_CAP,
+};
+
+#[inline]
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[inline]
+fn normalize_stream_key(stream_name: &str) -> String {
+    stream_name.trim().to_ascii_lowercase()
+}
+
+/// Read-only transition receipt returned by [`R2OverlayCoordinator::on_new_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewHeadTransition {
+    pub execution_epoch: u64,
+    pub head_number: u64,
+    pub head_hash: B256,
+    pub invalidated_at_ms: u64,
+    pub cancelled_in_flight_frames: usize,
+    /// Read-only snapshot of prior block's bounded `force_refresh_keys` (cap `2,048`) so L0
+    /// incremental pricing runs with them BEFORE publishing the new block context!
+    pub force_refresh_keys: ForceRefreshSnapshot,
+}
+
+/// Optional metadata supplied to [`R2OverlayCoordinator::commit_block_snapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct CommitSnapshotMeta {
+    pub refreshed_quotes: Vec<RefreshedBaseQuoteEntry>,
+    pub block_touched_state_keys: Vec<String>,
+    pub is_authority_refresh: bool,
+    pub incremental_quotes: bool,
+    pub prop_amm_r2_probes: Vec<PropAmmR2ProbeSpec>,
+    pub pre_commit_failed_probes: Vec<(String, String)>,
+}
+
+/// Result returned by [`R2OverlayCoordinator::commit_block_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSnapshotOutcome {
+    pub execution_epoch: u64,
+    pub self_heal_epoch: u64,
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub graph_generation: u64,
+    /// `true` iff `Arc::ptr_eq(&prev.static_topology, &next.static_topology)` (zero-copy R-28!).
+    pub static_topology_ptr_reused: bool,
+    pub prior_block_self_heal_summary: PriorBlockSelfHealSummary,
+    pub probe_audit: R2ProbeRegistrationAudit,
+}
+
+/// RAII guard unregistering an active frame's preemption cancel flag on drop.
+pub struct ActiveFrameCancelGuard<'a> {
+    registry: &'a Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+    token_id: u64,
+}
+
+impl Drop for ActiveFrameCancelGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.registry).retain(|(id, _)| *id != self.token_id);
+    }
+}
+
+#[derive(Debug, Default)]
+struct HeadTransitionGuard {
+    current_epoch: u64,
+    pending_head: Option<(u64, B256)>,
+}
+
+/// Pure-Rust Stage 2B State-Stream R2 Overlay Coordinator over lock-free `ArcSwap<BlockSnapshot>`.
+///
+/// Zero 7-level `RwLock` deadlock surface (ADR-006 / R-18):
+/// - Hot readers load `Arc<BlockSnapshot>` (`current_snapshot`) and registered R2 probes
+///   (`load_registered_probes`) completely lock-free via `ArcSwap::load_full()`.
+/// - `on_new_head` and `commit_block_snapshot` serialize block transitions under a single
+///   independent transition guard that NEVER nests with hot-reader locks!
 pub struct R2OverlayCoordinator {
     snapshots: Arc<BlockSnapshotStore>,
+    transition_guard: Mutex<HeadTransitionGuard>,
+    current_execution_epoch: AtomicU64,
+    context_committed: AtomicBool,
+    next_cancel_id: AtomicU64,
+    active_cancels: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+    /// Lock-free hot-read probe map (R-18); writers serialize via `probe_write_lock` + copy-on-write `ArcSwap::store`.
+    registered_probes: ArcSwap<HashMap<String, RegisteredProbeEntry>>,
+    probe_write_lock: Mutex<()>,
+    /// Per-stream `EdgeOwnershipTracker` for P0-06 / R-13 `suppressed_ever_priced_diff_edge_ids`.
+    ownership_trackers: Mutex<HashMap<String, EdgeOwnershipTracker>>,
+    /// Stage 2B.2 R2 probe executor (`HOT_POOL` `HighPriority` + witness/reject caches).
+    probe_executor: Option<R2ProbeExecutor>,
+    /// Stage 2B.3 Guarded Bucket B `OverlayStore` + authoritative per-stream `QuoteVersionTracker`.
+    overlay_store: GuardedOverlayStore,
+    /// Stage 2B.4 Detached `SingleLegSelfHealer` + read-lock `FrozenClosureTable` bound-refresh hook.
+    self_healer: DetachedSelfHealCoordinator,
 }
 
 impl R2OverlayCoordinator {
+    /// Creates a coordinator backed by `snapshots` (preserves Wave R0-B constructor signature).
     pub fn new(snapshots: Arc<BlockSnapshotStore>) -> Self {
-        Self { snapshots }
+        let initial = snapshots.load();
+        let init_epoch = initial.execution_epoch;
+        let revm_core = RevmCoreInner::new_memory_only_inproc(hot_pool_threads())
+            .ok()
+            .map(Arc::new);
+        Self::build(snapshots, init_epoch, revm_core)
     }
 
+    /// Creates a coordinator with an explicit `Arc<RevmCoreInner>` (MDBX or offline SQLite seeded).
+    pub fn with_revm(snapshots: Arc<BlockSnapshotStore>, revm_core: Arc<RevmCoreInner>) -> Self {
+        let initial = snapshots.load();
+        let init_epoch = initial.execution_epoch;
+        Self::build(snapshots, init_epoch, Some(revm_core))
+    }
+
+    fn build(
+        snapshots: Arc<BlockSnapshotStore>,
+        init_epoch: u64,
+        revm_core: Option<Arc<RevmCoreInner>>,
+    ) -> Self {
+        Self {
+            snapshots,
+            transition_guard: Mutex::new(HeadTransitionGuard {
+                current_epoch: init_epoch,
+                pending_head: None,
+            }),
+            current_execution_epoch: AtomicU64::new(init_epoch),
+            context_committed: AtomicBool::new(init_epoch > 0),
+            next_cancel_id: AtomicU64::new(1),
+            active_cancels: Mutex::new(Vec::new()),
+            registered_probes: ArcSwap::from_pointee(HashMap::new()),
+            probe_write_lock: Mutex::new(()),
+            ownership_trackers: Mutex::new(HashMap::new()),
+            probe_executor: revm_core.map(R2ProbeExecutor::new),
+            overlay_store: GuardedOverlayStore::new(),
+            self_healer: DetachedSelfHealCoordinator::with_defaults(),
+        }
+    }
+
+    /// Lock-free hot-path load of the active canonical `Arc<BlockSnapshot>` (`ArcSwap::load_full()`).
+    #[inline]
     pub fn current_snapshot(&self) -> Arc<BlockSnapshot> {
         self.snapshots.load()
     }
 
+    /// Low-level atomic snapshot publish (preserves Wave R0-B method signature).
+    #[inline]
     pub fn publish_snapshot(&self, next: Arc<BlockSnapshot>) -> Arc<BlockSnapshot> {
-        self.snapshots.publish(next)
+        let prev = self.snapshots.publish(Arc::clone(&next));
+        self.current_execution_epoch
+            .store(next.execution_epoch, Ordering::Release);
+        self.context_committed.store(true, Ordering::Release);
+        prev
+    }
+
+    #[inline]
+    pub fn current_execution_epoch(&self) -> u64 {
+        self.current_execution_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn current_self_heal_epoch(&self) -> u64 {
+        self.self_healer.current_epoch()
+    }
+
+    #[inline]
+    pub fn is_context_committed(&self) -> bool {
+        self.context_committed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn overlay_store(&self) -> &GuardedOverlayStore {
+        &self.overlay_store
+    }
+
+    #[inline]
+    pub fn self_healer(&self) -> &DetachedSelfHealCoordinator {
+        &self.self_healer
+    }
+
+    #[inline]
+    pub fn probe_executor(&self) -> Option<&R2ProbeExecutor> {
+        self.probe_executor.as_ref()
+    }
+
+    /// Lock-free read of the current registered R2 probe table (zero contention with writers or commits!).
+    #[inline]
+    pub fn load_registered_probes(&self) -> Arc<HashMap<String, RegisteredProbeEntry>> {
+        self.registered_probes.load_full()
+    }
+
+    /// Registers an in-flight frame's cancel flag so `on_new_head` preempts it in `< 0.5 ms` (R-21).
+    pub fn register_active_frame_cancel(&self, flag: Arc<AtomicBool>) -> ActiveFrameCancelGuard<'_> {
+        let token_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.active_cancels).push((token_id, flag));
+        ActiveFrameCancelGuard {
+            registry: &self.active_cancels,
+            token_id,
+        }
+    }
+
+    /// Deliverable 1 (`P0-01` / R-10): Unified block transition Phase 1 (`on_new_head`).
+    ///
+    /// - Immediately invalidates the old `execution_epoch` (advancing monotonically so stale-epoch
+    ///   frames AND same-height `Hash-A -> Hash-B` reorg frames are rejected fail-closed);
+    /// - Cancels all active in-flight frames immediately via `Arc<AtomicBool>`;
+    /// - Clears intra-block temporary state (`overlay_store`, `sim_reject_cache`, `ownership_trackers`);
+    /// - Returns a read-only snapshot of prior block's bounded `force_refresh_keys` (cap `2,048`,
+    ///   held solely by Rust `SingleLegSelfHealer`) so L0 pricing runs with them BEFORE
+    ///   `commit_block_snapshot` publishes the new block context!
+    pub fn on_new_head(
+        &self,
+        head: &BlockHeaderSummary,
+        clock: &dyn RuntimeClock,
+    ) -> NewHeadTransition {
+        let invalidated_at_ms = clock.now_unix_ms();
+        let next_epoch = {
+            let mut g = lock_unpoisoned(&self.transition_guard);
+            let next = g.current_epoch.saturating_add(1).max(1);
+            g.current_epoch = next;
+            g.pending_head = Some((head.number, head.hash));
+            self.context_committed.store(false, Ordering::Release);
+            self.current_execution_epoch.store(next, Ordering::Release);
+            next
+        };
+
+        let flags: Vec<Arc<AtomicBool>> = lock_unpoisoned(&self.active_cancels)
+            .iter()
+            .map(|(_, f)| Arc::clone(f))
+            .collect();
+        let cancelled_in_flight_frames = flags.len();
+        for f in flags {
+            f.store(true, Ordering::Release);
+        }
+
+        let _ = self.overlay_store.clear_for_new_head(next_epoch);
+        if let Some(ref pe) = self.probe_executor {
+            pe.clear_for_new_head();
+        }
+        for tracker in lock_unpoisoned(&self.ownership_trackers).values_mut() {
+            tracker.clear();
+        }
+
+        NewHeadTransition {
+            execution_epoch: next_epoch,
+            head_number: head.number,
+            head_hash: head.hash,
+            invalidated_at_ms,
+            cancelled_in_flight_frames,
+            force_refresh_keys: self.self_healer.force_refresh_snapshot(),
+        }
+    }
+
+    /// Deliverable 1 (`P0-01` / R-10 / R-28): Unified block transition Phase 2 (`commit_block_snapshot`).
+    ///
+    /// - Rejects stale `execution_epoch` OR wrong `(block_number, block_hash)` (e.g., `Hash-A`
+    ///   arriving late after same-height reorg `Hash-B`);
+    /// - Advances `SingleLegSelfHealer` (clearing intra-block temporary state while keeping
+    ///   cross-block bounded `force_refresh_keys` cap `2,048` intact);
+    /// - Registers any supplied R2 probes atomically via lock-free `ArcSwap::store` (fail-closed audit);
+    /// - Performs a single atomic lock-free `ArcSwap::store` via `BlockSnapshotStore::publish`
+    ///   verifying zero-copy `Arc<StaticTopology>` pointer reuse (`Arc::ptr_eq`).
+    pub fn commit_block_snapshot(
+        &self,
+        next_snapshot: Arc<BlockSnapshot>,
+        meta: CommitSnapshotMeta,
+    ) -> Result<CommitSnapshotOutcome, String> {
+        let probe_audit = if !meta.prop_amm_r2_probes.is_empty()
+            || !meta.pre_commit_failed_probes.is_empty()
+        {
+            self.register_probes_with_pre_failed(
+                &meta.prop_amm_r2_probes,
+                &meta.pre_commit_failed_probes,
+                !meta.is_authority_refresh,
+            )
+        } else {
+            R2ProbeRegistrationAudit::default()
+        };
+
+        let (committed_epoch, self_heal_epoch, sh_summary, ptr_reused) = {
+            let mut g = lock_unpoisoned(&self.transition_guard);
+            if g.current_epoch > 0
+                && (next_snapshot.execution_epoch == 0
+                    || next_snapshot.execution_epoch < g.current_epoch)
+            {
+                return Err(format!(
+                    "commit_block_snapshot: stale execution_epoch={} < current={}",
+                    next_snapshot.execution_epoch, g.current_epoch
+                ));
+            }
+            if let Some((expected_num, expected_hash)) = g.pending_head {
+                if next_snapshot.block_number != expected_num
+                    || next_snapshot.block_hash != expected_hash
+                {
+                    return Err(format!(
+                        "commit_block_snapshot: head mismatch expected={expected_num}/{expected_hash:#x} got={}/{:#x}",
+                        next_snapshot.block_number, next_snapshot.block_hash
+                    ));
+                }
+            }
+            if meta.is_authority_refresh {
+                let prev = self.snapshots.load();
+                if !self.context_committed.load(Ordering::Acquire)
+                    || prev.block_number != next_snapshot.block_number
+                    || prev.block_hash != next_snapshot.block_hash
+                {
+                    return Err(
+                        "commit_block_snapshot: authority_refresh rejected for invalidated or mismatched head"
+                            .into(),
+                    );
+                }
+            }
+
+            let (sh_summary, sh_epoch) = self.self_healer.on_commit_block(
+                next_snapshot.block_number,
+                next_snapshot.block_hash,
+                &meta.refreshed_quotes,
+                &meta.block_touched_state_keys,
+                meta.is_authority_refresh,
+                meta.incremental_quotes,
+            );
+
+            if let Some(ref pe) = self.probe_executor {
+                pe.advance_block_scope(next_snapshot.block_hash, next_snapshot.graph_generation);
+            }
+            if !meta.is_authority_refresh {
+                let _ = self.overlay_store.inner_store().clear_overlay(None);
+                for tracker in lock_unpoisoned(&self.ownership_trackers).values_mut() {
+                    tracker.clear();
+                }
+            }
+            let next_epoch = g.current_epoch.max(next_snapshot.execution_epoch);
+            self.overlay_store.set_execution_context_all(
+                next_snapshot.block_hash,
+                next_snapshot.graph_generation,
+                next_epoch,
+            );
+
+            // Single atomic lock-free ArcSwap::store!
+            let prev = self.snapshots.publish(Arc::clone(&next_snapshot));
+            let ptr_reused = Arc::ptr_eq(&prev.static_topology, &next_snapshot.static_topology);
+
+            g.current_epoch = next_epoch;
+            g.pending_head = None;
+            self.current_execution_epoch
+                .store(next_epoch, Ordering::Release);
+            self.context_committed.store(true, Ordering::Release);
+
+            (next_epoch, sh_epoch, sh_summary, ptr_reused)
+        };
+
+        Ok(CommitSnapshotOutcome {
+            execution_epoch: committed_epoch,
+            self_heal_epoch,
+            block_number: next_snapshot.block_number,
+            block_hash: next_snapshot.block_hash,
+            graph_generation: next_snapshot.graph_generation,
+            static_topology_ptr_reused: ptr_reused,
+            prior_block_self_heal_summary: sh_summary,
+            probe_audit,
+        })
+    }
+
+    /// Convenience helper validating whether a frame's `(execution_epoch, head_number, head_hash)`
+    /// matches the currently committed canonical block context (rejecting stale-epoch and
+    /// same-height reorg frames fail-closed — R-10).
+    pub fn validate_frame_context(
+        &self,
+        execution_epoch: u64,
+        parent_block: u64,
+        parent_hash: B256,
+    ) -> Result<Arc<BlockSnapshot>, &'static str> {
+        if !self.is_context_committed() {
+            return Err("execution_context_invalidated_or_uncommitted");
+        }
+        let cur_epoch = self.current_execution_epoch();
+        if execution_epoch != cur_epoch {
+            return Err("stale_execution_epoch");
+        }
+        let snap = self.current_snapshot();
+        if snap.execution_epoch != cur_epoch {
+            return Err("snapshot_epoch_superseded");
+        }
+        if snap.block_number != parent_block || snap.block_hash != parent_hash {
+            return Err("stale_or_reorged_parent_head");
+        }
+        Ok(snap)
+    }
+
+    /// Lock-free hot-read compatible R2 probe registration (copy-on-write `ArcSwap::store`,
+    /// zero contention with readers or block commits — R-18!).
+    pub fn register_probes(&self, specs: &[PropAmmR2ProbeSpec]) -> R2ProbeRegistrationAudit {
+        self.register_probes_with_pre_failed(specs, &[], false)
+    }
+
+    fn register_probes_with_pre_failed(
+        &self,
+        specs: &[PropAmmR2ProbeSpec],
+        pre_failed: &[(String, String)],
+        replace_existing: bool,
+    ) -> R2ProbeRegistrationAudit {
+        let mut audit = R2ProbeRegistrationAudit {
+            failed_edges: pre_failed.len() as u32,
+            failed_reasons: pre_failed.to_vec(),
+            ..R2ProbeRegistrationAudit::default()
+        };
+        let mut parsed = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match RegisteredProbeEntry::from_spec(spec) {
+                Ok(entry) => {
+                    audit.succeeded_edges = audit.succeeded_edges.saturating_add(1);
+                    parsed.push((spec.edge_id.clone(), entry));
+                }
+                Err(reason) => {
+                    audit.failed_edges = audit.failed_edges.saturating_add(1);
+                    audit.failed_reasons.push((spec.edge_id.clone(), reason));
+                }
+            }
+        }
+        audit.target_edges = audit.succeeded_edges.saturating_add(audit.failed_edges);
+
+        let _write_guard = lock_unpoisoned(&self.probe_write_lock);
+        let mut next_map = if replace_existing {
+            HashMap::with_capacity(parsed.len())
+        } else {
+            let cur = self.registered_probes.load_full();
+            let mut cloned = (*cur).clone();
+            cloned.reserve(parsed.len());
+            cloned
+        };
+        for (eid, entry) in parsed {
+            next_map.insert(eid, entry);
+        }
+        self.registered_probes.store(Arc::new(next_map));
+        audit
+    }
+
+    /// Stage 2B.1 convenience entry point expanding one frame's `pricedAddresses` / `stateDiffAddresses`
+    /// using the coordinator's per-stream `EdgeOwnershipTracker` and registered probe table.
+    pub fn expand_frame_edges(
+        &self,
+        index: &StateStreamAddressIndex,
+        snapshot: &StreamFrameSnapshot,
+        base_quotes: &HashMap<String, (U256, U256)>,
+        max_probe_edges: usize,
+    ) -> ExpandedFrameEdges {
+        let probes = self.load_registered_probes();
+        let stream_key = normalize_stream_key(&snapshot.stream_name);
+        let mut trackers = lock_unpoisoned(&self.ownership_trackers);
+        let tracker = trackers.entry(stream_key).or_default();
+        edge_expansion::expand_frame_edges(
+            index,
+            tracker,
+            snapshot,
+            base_quotes,
+            max_probe_edges,
+            |eid| probes.contains_key(eid),
+        )
+    }
+
+    /// Stage 2B.3 guarded Bucket B overlay publication (R-14).
+    pub fn publish_overlay_guarded(
+        &self,
+        input: PropAmmPublishInput,
+        expected_witness_epoch: WitnessCacheEpochToken,
+        cancel_flag: &AtomicBool,
+        clock: &dyn RuntimeClock,
+    ) -> PublishOverlayOutcome {
+        self.overlay_store.publish_overlay_guarded(
+            input,
+            expected_witness_epoch,
+            cancel_flag,
+            || {
+                if self.is_context_committed() {
+                    self.current_execution_epoch()
+                } else {
+                    0
+                }
+            },
+            clock,
+        )
+    }
+
+    /// Stage 2B.3 secondary-validated Bucket B overlay read for Public Mempool / MEV-Blocker consumers (R-14).
+    pub fn read_fresh_overlay_validated(
+        &self,
+        stream_opt: Option<&str>,
+        query: &OverlayFreshnessQuery,
+    ) -> Option<Arc<PropAmmPublishedOverlay>> {
+        if !self.is_context_committed() {
+            return None;
+        }
+        let exec_epoch = self.current_execution_epoch();
+        self.overlay_store
+            .read_fresh_overlay_validated(stream_opt, query, exec_epoch)
+    }
+
+    /// Stage 2B.4 R-22 read-lock `FrozenClosureTable` bound-refresh hook.
+    pub fn refresh_frozen_closure_bounds(
+        &self,
+        session: &JointDfsSessionHandle,
+        edge_slot_map: &HashMap<String, u32>,
+        base_quotes: &HashMap<String, (U256, U256)>,
+    ) -> ClosureBoundRefreshOutcome {
+        self.self_healer.refresh_frozen_closure_bounds(
+            session,
+            edge_slot_map,
+            base_quotes,
+            self.current_self_heal_epoch(),
+        )
+    }
+
+    /// Collects all unique dependency addresses for a wave's used edges (topology pool/tokens/resources
+    /// + complete R2 `touched_accounts` from witness cache hits — R-06/R-07/R-08).
+    pub fn collect_wave_dependency_addresses(
+        &self,
+        edge_ids: &[String],
+        touched_accounts_by_edge: &HashMap<String, Vec<Address>>,
+    ) -> BTreeSet<Address> {
+        let snap = self.current_snapshot();
+        let topo = &snap.static_topology;
+        let probes = self.load_registered_probes();
+        let mut addrs = BTreeSet::new();
+        for eid in edge_ids {
+            if let Some(reg) = probes.get(eid) {
+                addrs.insert(reg.pool_address);
+                addrs.insert(reg.token_in);
+                addrs.insert(reg.token_out);
+            }
+            if let Some(&idx) = topo.edge_index_by_id.get(eid) {
+                let rec = &topo.edges[idx];
+                addrs.insert(rec.pool_address);
+                addrs.insert(rec.token_in);
+                addrs.insert(rec.token_out);
+                if let Some(a) = mev_revm::exec_facts::parse_address_strict(&rec.instance_key) {
+                    addrs.insert(a);
+                }
+                for cr in &rec.conflict_resources {
+                    if let Some(a) = mev_revm::exec_facts::parse_address_strict(cr) {
+                        addrs.insert(a);
+                    }
+                }
+            }
+            if let Some(touched) = touched_accounts_by_edge.get(eid) {
+                addrs.extend(touched.iter().copied());
+            }
+        }
+        addrs
     }
 }
