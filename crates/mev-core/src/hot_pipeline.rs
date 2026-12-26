@@ -1413,8 +1413,16 @@ impl HotPipelineEngine {
             if !reject_candidates.is_empty() {
                 let now_ms = clock.now_unix_ms();
                 let mut rej = lock_unpoisoned(&self.sim_reject_cache);
-                for (inst_key, fact) in reject_candidates {
-                    let _ = rej.record_if_eligible(ctx.head_hash, ctx.graph_generation, SimRejectKey::new(inst_key, state_diff_digest), &fact, now_ms);
+                for (edge_id, fact) in reject_candidates {
+                    // P1-04: key strictly by failing direction (`dir:{edge_id}`) + state_diff_digest,
+                    // matching `r2_overlay/probe_exec.rs` so an A->B revert on pool P NEVER rejects B->A!
+                    let _ = rej.record_if_eligible(
+                        ctx.head_hash,
+                        ctx.graph_generation,
+                        direction_reject_key(&edge_id, state_diff_digest),
+                        &fact,
+                        now_ms,
+                    );
                 }
             }
         }
@@ -1572,12 +1580,34 @@ impl HotPipelineEngine {
         let inc_edges = lock_unpoisoned(&self.incumbents).get(&(normalize_key_lower(&snap.stream_name), ctx.target_block)).cloned();
         let topo_guard = read_unpoisoned(&ctx.topology);
         let candidate_edges = unified_cycles.iter().flat_map(|c| &c.edge_ids).chain(inc_edges.iter().flatten());
-        let rejected_pools = self.rejected_instances(ctx, &topo_guard, candidate_edges, state_diff_digest);
+        let (rejected_dirs, rejected_pools) =
+            self.rejected_directions_and_pools(ctx, &topo_guard, candidate_edges, state_diff_digest);
+        // P1-04: Direction-scoped rejections apply ONLY to the cached failing edge_id (unless
+        // refreshed with a fresh active quote on this frame), NEVER to the opposite direction on
+        // the same pool!
+        let mut effective_disabled_for_selection = effective_disabled.clone();
+        for eid in &rejected_dirs {
+            if !active_quote_map.contains_key(eid) {
+                effective_disabled_for_selection.insert(eid.clone());
+            }
+        }
+        let filtered_cycles: Vec<UnifiedEnumCycle> = if rejected_dirs.is_empty() {
+            unified_cycles
+        } else {
+            unified_cycles
+                .into_iter()
+                .filter(|c| {
+                    !c.edge_ids
+                        .iter()
+                        .any(|eid| !active_quote_map.contains_key(eid) && rejected_dirs.contains(eid))
+                })
+                .collect()
+        };
         let seat_sel = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
-            cycles: &unified_cycles, index: &topo_guard,
+            cycles: &filtered_cycles, index: &topo_guard,
             active_quotes: &active_quote_map, base_quotes: &ctx.base_quotes,
             token_marks: &ctx.token_marks, extra_marks: &extra_marks,
-            weth_address: ctx.weth_address, disabled_edge_ids: &effective_disabled,
+            weth_address: ctx.weth_address, disabled_edge_ids: &effective_disabled_for_selection,
             rejected_pool_instance_keys: &rejected_pools, touched_instance_keys: &touched_instances,
             incumbent_route_edge_ids: inc_edges.as_deref(), max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
             distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
@@ -1790,24 +1820,38 @@ impl HotPipelineEngine {
         self.active_ctx.load().as_ref().is_some_and(|cur| cur.context_epoch == ctx.context_epoch)
     }
 
-    fn rejected_instances<'a>(
+    /// Collects direction-scoped rejected `edge_id`s (`dir:{edge_id}`) and explicit pool-wide
+    /// rejected `instance_key`s (`pool:{instance_key}`) for `(head_hash, graph_generation,
+    /// state_diff_digest)` (`P1-04`).
+    ///
+    /// A deterministic revert on direction `A->B` NEVER populates `rejected_pool_instance_keys`
+    /// and NEVER causes `RejectCachePool` on opposite direction `B->A` of the same pool.
+    fn rejected_directions_and_pools<'a>(
         &self,
         ctx: &ActiveBlockContext,
         topo: &EdgeTopologyIndex,
         edge_ids: impl Iterator<Item = &'a String>,
         state_diff_digest: B256,
-    ) -> HashSet<String> {
+    ) -> (HashSet<String>, HashSet<String>) {
         let rej = lock_unpoisoned(&self.sim_reject_cache);
-        let mut rejected = HashSet::new();
-        if rej.is_empty() { return rejected; }
+        let mut rejected_dirs = HashSet::new();
+        let mut rejected_pools = HashSet::new();
+        if rej.is_empty() {
+            return (rejected_dirs, rejected_pools);
+        }
         for eid in edge_ids {
-            let Some(rec) = topo.get_edge(eid) else { continue };
-            let key = SimRejectKey::new(rec.instance_key.clone(), state_diff_digest);
-            if rej.contains(ctx.head_hash, ctx.graph_generation, &key) {
-                rejected.insert(key.pool_or_instance_key);
+            let dir_key = direction_reject_key(eid, state_diff_digest);
+            if rej.contains(ctx.head_hash, ctx.graph_generation, &dir_key) {
+                rejected_dirs.insert(eid.clone());
+            }
+            if let Some(rec) = topo.get_edge(eid) {
+                let pool_key = pool_wide_reject_key(&rec.instance_key, state_diff_digest);
+                if rej.contains(ctx.head_hash, ctx.graph_generation, &pool_key) {
+                    rejected_pools.insert(rec.instance_key.clone());
+                }
             }
         }
-        rejected
+        (rejected_dirs, rejected_pools)
     }
 
     fn take_recording_facts(&self, acc: &mut FrameEvalAcc) -> RecordedEvaluationFacts {
@@ -2069,6 +2113,16 @@ fn r2_fact(
     }
 }
 
+#[inline]
+fn direction_reject_key(edge_id: &str, state_diff_digest: B256) -> SimRejectKey {
+    SimRejectKey::new(format!("dir:{edge_id}"), state_diff_digest)
+}
+
+#[inline]
+fn pool_wide_reject_key(instance_key: &str, state_diff_digest: B256) -> SimRejectKey {
+    SimRejectKey::new(format!("pool:{instance_key}"), state_diff_digest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_r2_dirty_outcome(
     eid: &str, dep_digest: B256, reg: &RegisteredR2Probe, det: &mev_revm::revm_core::DirtyEdgeDetailedOutcome,
@@ -2109,7 +2163,8 @@ fn record_r2_dirty_outcome(
                     let is_halt = wire.error.as_deref().is_some_and(|e| e.starts_with("halt"));
                     if (wire.revert_witness_eligible || (wire.status_ok && fact.is_negative_cache_eligible())) && !is_halt {
                         let _ = wcache.commit_failure_from_fact(eid, dep_digest, &fact, witness);
-                        if fact.is_negative_cache_eligible() { rej_out = Some((reg.instance_key.clone(), fact.clone())); }
+                        // P1-04: Return the failing direction `edge_id`, NEVER whole-pool `instance_key`!
+                        if fact.is_negative_cache_eligible() { rej_out = Some((eid.to_string(), fact.clone())); }
                     }
                     let rsn = if is_halt { wire.error.clone().unwrap_or_else(|| "evm_halt".into()) } else if *near_gas_cap { "near_gas_cap".into() } else { summarize_revert_bytes(revert_data) };
                     acc.r2_quotes.push(r2_fact(eid, RecordedR2QuoteSource::Failed, None, w_slots, Some(wire.unwitnessed_account_read), Some(rsn)));
@@ -3538,5 +3593,301 @@ mod tests {
             out.reason
         );
         assert_ne!(out.eval_outcome, "r2_infra_error");
+    }
+
+    #[test]
+    fn p1_04_direction_scoped_sim_reject_cache_in_hot_pipeline_never_blocks_opposite_direction() {
+        use alloy_primitives::Bytes;
+        use mev_revm::revm_core::DirtyEdgeDetailedOutcome;
+        use mev_revm::revm_types::WireMdbxDirtyEdgeOutcome;
+
+        let eng = mk_engine(false, None);
+        let shared_pool_inst = "pool-p-shared";
+        let partner_pool_inst = "pool-q-partner";
+
+        let mut commit = mk_commit_req(100, HASH_100, 1);
+        commit.execution_epoch = 1;
+        commit.token_to_weth_ratios = BTreeMap::from([
+            (WETH_HEX.to_string(), ("1".to_string(), "1".to_string())),
+            (USDC_HEX.to_string(), ("1".to_string(), "1".to_string())),
+        ]);
+        let graph = BlockGraphMetadata {
+            edge_topology: vec![
+                BlockEdgeTopologyEntry {
+                    edge_id: "e-p-ab".into(),
+                    instance_key: shared_pool_inst.into(),
+                    token_in: WETH_HEX.into(),
+                    token_out: USDC_HEX.into(),
+                    resources: vec![POOL_A_HEX.into()],
+                    conflict_resources: vec![POOL_A_HEX.into()],
+                    depth_score: Some(1.0),
+                    leaves_standing_position: false,
+                    conversion: true,
+                    is_dynamic_rfq: false,
+                    slot_index: Some(0),
+                    base_amount_in_raw: Some("1000000000000000000".into()),
+                    base_amount_out_raw: Some("1050000000000000000".into()),
+                },
+                BlockEdgeTopologyEntry {
+                    edge_id: "e-p-ba".into(),
+                    instance_key: shared_pool_inst.into(),
+                    token_in: USDC_HEX.into(),
+                    token_out: WETH_HEX.into(),
+                    resources: vec![POOL_A_HEX.into()],
+                    conflict_resources: vec![POOL_A_HEX.into()],
+                    depth_score: Some(1.0),
+                    leaves_standing_position: false,
+                    conversion: true,
+                    is_dynamic_rfq: false,
+                    slot_index: Some(1),
+                    base_amount_in_raw: Some("1000000000000000000".into()),
+                    base_amount_out_raw: Some("1050000000000000000".into()),
+                },
+                BlockEdgeTopologyEntry {
+                    edge_id: "e-q-ab".into(),
+                    instance_key: partner_pool_inst.into(),
+                    token_in: WETH_HEX.into(),
+                    token_out: USDC_HEX.into(),
+                    resources: vec![POOL_B_HEX.into()],
+                    conflict_resources: vec![POOL_B_HEX.into()],
+                    depth_score: Some(1.0),
+                    leaves_standing_position: false,
+                    conversion: true,
+                    is_dynamic_rfq: false,
+                    slot_index: Some(2),
+                    base_amount_in_raw: Some("1000000000000000000".into()),
+                    base_amount_out_raw: Some("1050000000000000000".into()),
+                },
+                BlockEdgeTopologyEntry {
+                    edge_id: "e-q-ba".into(),
+                    instance_key: partner_pool_inst.into(),
+                    token_in: USDC_HEX.into(),
+                    token_out: WETH_HEX.into(),
+                    resources: vec![POOL_B_HEX.into()],
+                    conflict_resources: vec![POOL_B_HEX.into()],
+                    depth_score: Some(1.0),
+                    leaves_standing_position: false,
+                    conversion: true,
+                    is_dynamic_rfq: false,
+                    slot_index: Some(3),
+                    base_amount_in_raw: Some("1000000000000000000".into()),
+                    base_amount_out_raw: Some("1050000000000000000".into()),
+                },
+            ],
+            ..BlockGraphMetadata::default()
+        };
+        eng.commit_block_state_with_graph(commit, graph, None).unwrap();
+        let ctx = eng.active_ctx.load_full().unwrap();
+
+        // Simulate deterministic witnessed authenticated target-leg revert on Pool P direction A->B
+        // (`e-p-ab`) through `record_r2_dirty_outcome` -> `sim_reject_cache` (exact `run_r2_stage` path!).
+        let diag_key = B256::repeat_byte(0x5a);
+        let flow_fund = B256::repeat_byte(0x11);
+        let flow_target = B256::repeat_byte(0x22);
+        let mut spec_ab = mk_probe_spec("e-p-ab", POOL_A_HEX, true);
+        spec_ab.instance_key = shared_pool_inst.into();
+        spec_ab.diagnostic_key_hex = Some(format!("{diag_key:#x}"));
+        spec_ab.diagnostic_flow_hashes = vec![format!("{flow_fund:#x}"), format!("{flow_target:#x}")];
+        let reg_ab = parse_registered_probe(&spec_ab).unwrap();
+        let state_diff_digest = B256::repeat_byte(0x77);
+        let pool_a_addr = parse_address_strict(POOL_A_HEX).unwrap();
+
+        // Build authenticated `RuntimeHopFailed(uint256,address,bytes32,bytes,bytes32)` envelope
+        // targeting logical hop 0 (`flow_target`).
+        let selector = keccak256(b"RuntimeHopFailed(uint256,address,bytes32,bytes,bytes32)");
+        let inner_reason = b"ZERO_OUT_AB";
+        let reason_hash = keccak256(inner_reason);
+        let mut body = vec![0u8; 192 + 32];
+        // body[0..32] = hop = 0
+        body[44..64].copy_from_slice(pool_a_addr.as_slice()); // target address
+        body[64..96].copy_from_slice(flow_target.as_slice()); // flow_hash -> idx 1 => logical_hop 0
+        body[127] = 0xa0; // dynamic bytes offset
+        let mut preimage = [0u8; 160];
+        preimage[0..32].copy_from_slice(diag_key.as_slice());
+        preimage[32..128].copy_from_slice(&body[0..96]);
+        preimage[128..160].copy_from_slice(reason_hash.as_slice());
+        let proof = keccak256(preimage);
+        body[128..160].copy_from_slice(proof.as_slice());
+        body[184..192].copy_from_slice(&(inner_reason.len() as u64).to_be_bytes());
+        body[192..192 + inner_reason.len()].copy_from_slice(inner_reason);
+        let mut envelope_raw = Vec::with_capacity(4 + body.len());
+        envelope_raw.extend_from_slice(&selector[0..4]);
+        envelope_raw.extend_from_slice(&body);
+
+        let det_revert = DirtyEdgeDetailedOutcome {
+            wire: WireMdbxDirtyEdgeOutcome {
+                id: Some("e-p-ab".into()),
+                ok: true,
+                status_ok: false,
+                return_data: Bytes::from(envelope_raw),
+                gas_used: 45_000,
+                error: None,
+                witnessed_slots: vec![(pool_a_addr, B256::ZERO)],
+                touched_accounts: vec![pool_a_addr],
+                unwitnessed_account_read: false,
+                revert_witness_eligible: true,
+            },
+            touched_accounts: vec![pool_a_addr],
+            any_non_harness_basic_read: false,
+            revert_witness_eligible: true,
+        };
+
+        let mut wcache = NativeWitnessQuoteCache::new("bombora");
+        let mut fresh_quotes = Vec::new();
+        let mut raw_disabled = BTreeSet::new();
+        let mut touched_by_edge = HashMap::new();
+        let mut acc = FrameEvalAcc {
+            trace_id: None,
+            source_kind: SourceKind::BomboraStateStream,
+            victim_key: "bombora:1:1".into(),
+            eval_started_at_ms: 1_700_000_005_000,
+            started: Instant::now(),
+            r2_ms: 0.0,
+            enum_ms: 0.0,
+            r3a_ms: 0.0,
+            used_frozen_closure: false,
+            probed_edges_count: 0,
+            overlay_candidates_count: 0,
+            r2_cache_hits: 0,
+            r2_wit_hits: 0,
+            r2_dirty_count: 0,
+            r2_capped_count: 0,
+            r2_unwit_count: 0,
+            funnel: FlightRound2Funnel::default(),
+            r2_quotes: Vec::new(),
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            template_reuses: 0,
+            exec_facts: Vec::new(),
+            diagnostics: None,
+            winning_wave: None,
+            handoff: None,
+            cold_compile: None,
+            missing_probe_edge_ids: Vec::new(),
+            missing_static_self_heal_edge_ids: Vec::new(),
+        };
+        let (rej_key_id, fact) = record_r2_dirty_outcome(
+            "e-p-ab",
+            state_diff_digest,
+            &reg_ab,
+            &det_revert,
+            &ExecCanonicalStateDiff::default(),
+            FeeRecipientSpec::Disabled,
+            &mut wcache,
+            &mut fresh_quotes,
+            &mut raw_disabled,
+            &mut touched_by_edge,
+            &mut acc,
+        )
+        .expect("deterministic witnessed revert on A->B must produce reject candidate");
+        assert_eq!(
+            rej_key_id, "e-p-ab",
+            "P1-04 VIOLATION: record_r2_dirty_outcome must return direction edge_id, NEVER whole-pool instance_key!"
+        );
+        assert!(lock_unpoisoned(&eng.sim_reject_cache).record_if_eligible(
+            ctx.head_hash,
+            ctx.graph_generation,
+            direction_reject_key(&rej_key_id, state_diff_digest),
+            &fact,
+            1_700_000_005_000,
+        ));
+
+        let topo = read_unpoisoned(&ctx.topology);
+        let all_edges = [
+            "e-p-ab".to_string(),
+            "e-p-ba".to_string(),
+            "e-q-ab".to_string(),
+            "e-q-ba".to_string(),
+        ];
+        let (rejected_dirs, rejected_pools) =
+            eng.rejected_directions_and_pools(&ctx, &topo, all_edges.iter(), state_diff_digest);
+        assert!(rejected_dirs.contains("e-p-ab"));
+        assert!(
+            !rejected_dirs.contains("e-p-ba"),
+            "P1-04 VIOLATION: A->B revert rejected opposite direction B->A!"
+        );
+        assert!(
+            rejected_pools.is_empty(),
+            "P1-04 VIOLATION: single-direction revert leaked into whole-pool rejected_pools={rejected_pools:?}!"
+        );
+
+        // Run exact `run_enum_stage` selection with BOTH cycles (`e-p-ab` vs opposite direction `e-p-ba`)
+        // while Pool P is NOT touched/active on this frame:
+        // - Cycle using failing `e-p-ab` IS filtered out;
+        // - Cycle using opposite direction `e-p-ba` on the EXACT SAME pool P is SELECTED (NOT RejectCachePool)!
+        let unified_cycles = vec![
+            UnifiedEnumCycle {
+                hops: 2,
+                edge_slots: vec![0, 3],
+                edge_ids: vec!["e-p-ab".into(), "e-q-ba".into()],
+                spread_num: BigUint::from(110u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 1_000.0,
+            },
+            UnifiedEnumCycle {
+                hops: 2,
+                edge_slots: vec![2, 1],
+                edge_ids: vec!["e-q-ab".into(), "e-p-ba".into()],
+                spread_num: BigUint::from(110u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 1_000.0,
+            },
+        ];
+        let active_quote_map: HashMap<String, (U256, U256)> = HashMap::new();
+        let filtered_cycles: Vec<UnifiedEnumCycle> = unified_cycles
+            .into_iter()
+            .filter(|c| {
+                !c.edge_ids
+                    .iter()
+                    .any(|eid| !active_quote_map.contains_key(eid) && rejected_dirs.contains(eid))
+            })
+            .collect();
+        let mut effective_disabled_sel = BTreeSet::new();
+        for eid in &rejected_dirs {
+            effective_disabled_sel.insert(eid.clone());
+        }
+        let seat_sel = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &filtered_cycles,
+            index: &topo,
+            active_quotes: &active_quote_map,
+            base_quotes: &ctx.base_quotes,
+            token_marks: &ctx.token_marks,
+            extra_marks: &BTreeMap::new(),
+            weth_address: ctx.weth_address,
+            disabled_edge_ids: &effective_disabled_sel,
+            rejected_pool_instance_keys: &rejected_pools,
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: Some(28),
+            use_two_sided_capacity: true,
+        });
+        assert!(
+            !seat_sel.contains_selected_route(&["e-p-ab".into(), "e-q-ba".into()]),
+            "failing direction A->B cycle must be rejected"
+        );
+        assert!(
+            seat_sel.contains_selected_route(&["e-q-ab".into(), "e-p-ba".into()]),
+            "P1-04 VIOLATION: opposite direction B->A on the same pool P was falsely rejected!"
+        );
+        assert!(
+            seat_sel
+                .recorded_facts
+                .iter()
+                .all(|f| f.filter_reason.as_deref() != Some("reject_cache_pool")),
+            "P1-04 VIOLATION: opposite direction B->A hit RejectCachePool!"
+        );
+
+        // Different state_diff_digest MUST NOT reject `e-p-ab` either!
+        let (other_dirs, other_pools) = eng.rejected_directions_and_pools(
+            &ctx,
+            &topo,
+            all_edges.iter(),
+            B256::repeat_byte(0x78),
+        );
+        assert!(other_dirs.is_empty() && other_pools.is_empty());
     }
 }
