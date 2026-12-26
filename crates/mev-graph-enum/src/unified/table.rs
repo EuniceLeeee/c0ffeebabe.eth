@@ -797,40 +797,53 @@ impl UnifiedEnumTable {
             }
         }
         let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let prev = self.load_effective_state();
-        let hub_tokens: Vec<u32> = prev
-            .as_ref()
-            .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
-            .unwrap_or_else(|| self.token_id(&self.weth_address).into_iter().collect());
-        let (prev_gen, prev_dis, prev_patched) = match prev {
-            Some(e) => (
-                e.generation,
-                Arc::clone(&e.disabled_slots),
-                Arc::clone(&e.patched_quotes),
-            ),
-            None => (
-                0u64,
-                Arc::new(FxHashSet::default()),
-                Arc::new(FxHashMap::default()),
-            ),
+        let _merge_guard = guard.lock_effective_state_merge();
+        let eff = loop {
+            let expected_arc = guard.load_effective_state_arc();
+            let prev = expected_arc
+                .as_ref()
+                .as_ref()
+                .filter(|e| e.base_revision == self.base_revision);
+            if let Some(existing) = prev {
+                if existing.allow_protocol_repeats || !allow_protocol_repeats {
+                    break Arc::clone(existing);
+                }
+            }
+            let hub_tokens: Vec<u32> = prev
+                .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
+                .unwrap_or_else(|| self.token_id(&self.weth_address).into_iter().collect());
+            let (prev_gen, prev_dis, prev_patched) = match prev {
+                Some(e) => (
+                    e.generation,
+                    Arc::clone(&e.disabled_slots),
+                    Arc::clone(&e.patched_quotes),
+                ),
+                None => (
+                    0u64,
+                    Arc::new(FxHashSet::default()),
+                    Arc::new(FxHashMap::default()),
+                ),
+            };
+            let rebuilt = Arc::new(FrozenClosureTable::build_with_self_heal_hot(
+                &guard,
+                &hub_tokens,
+                allow_protocol_repeats,
+                5,
+                &prev_dis,
+                &prev_patched,
+                true,
+            )?);
+            let candidate = Arc::new(EffectiveClosureState::new(
+                prev_gen.wrapping_add(1),
+                self.base_revision,
+                rebuilt,
+                prev_dis,
+                prev_patched,
+            ));
+            if guard.compare_and_swap_effective_state(&expected_arc, Arc::clone(&candidate)) {
+                break candidate;
+            }
         };
-        let rebuilt = Arc::new(FrozenClosureTable::build_with_self_heal_hot(
-            &guard,
-            &hub_tokens,
-            allow_protocol_repeats,
-            5,
-            &prev_dis,
-            &prev_patched,
-            true,
-        )?);
-        let eff = Arc::new(EffectiveClosureState::new(
-            prev_gen.wrapping_add(1),
-            self.base_revision,
-            rebuilt,
-            prev_dis,
-            prev_patched,
-        ));
-        guard.store_effective_state(Arc::clone(&eff));
         let closure = eff.closure_for_query(&guard, allow_repeated_pools)?;
         Ok((eff, closure))
     }

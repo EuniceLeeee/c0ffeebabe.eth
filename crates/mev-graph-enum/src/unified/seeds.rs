@@ -39,11 +39,23 @@ use super::workspace::PrefixBounds;
 pub(crate) const SEED_EARLY_BREAK_MARGIN: f64 = 1.0 - 1e-8;
 
 /// Conservative memory charge per materialized explicit ordered `(buy, sell)` seed.
-const EXPLICIT_PAIR_SEED_BYTES: usize = 64;
-/// Conservative memory charge per heap frontier node in `ColdBlockScanPairCursor`.
-const COLD_HEAP_NODE_BYTES: usize = 40;
+const EXPLICIT_PAIR_SEED_BYTES: usize = std::mem::size_of::<OrderedSignalPairSeed>();
+/// Conservative memory charge per hash-table slot in explicit-pair `seen: FxHashSet<(u32, u32)>`.
+/// Accounts for `(u32, u32)` payload (8B) + hashbrown control byte + load-factor headroom.
+const EXPLICIT_SEEN_BUCKET_BYTES: usize = 16;
+/// Exact per-node backing allocation charge for `ColdBlockScanPairCursor`'s per-hub `BinaryHeap`.
+const COLD_HEAP_NODE_BYTES: usize = std::mem::size_of::<HubPairHeapNode>();
+/// Initial pre-allocated node capacity per hub `BinaryHeap` in `ColdBlockScanPairCursor`.
+const COLD_INITIAL_HUB_HEAP_CAP: usize = 4;
+/// Per-entry backing allocation charge for `two_hop_direct: Vec<SpanSignalPairSeed>`.
+const COLD_TWO_HOP_ELEM_BYTES: usize = std::mem::size_of::<SpanSignalPairSeed>();
+/// Per-entry backing allocation charge for `hub_ranked: Vec<(f64, u32)>`.
+const COLD_HUB_RANKED_ELEM_BYTES: usize = std::mem::size_of::<(f64, u32)>();
+/// Per-slot backing allocation charge for `hub_frontiers`.
+const COLD_HUB_FRONTIER_SLOT_BYTES: usize =
+    std::mem::size_of::<(u32, BinaryHeap<HubPairHeapNode>, usize)>();
 /// Conservative memory charge per overlay anchor edge packed into `OverlayAnchorSeedPlan`.
-const OVERLAY_ANCHOR_BYTES: usize = 96;
+const OVERLAY_ANCHOR_BYTES: usize = 128;
 
 /// Validated, conflict-checked, deduplicated explicit ordered BlockScan signal pair
 /// `(buy_slot: u -> m, sell_slot: m -> v)`.
@@ -144,8 +156,10 @@ pub(crate) enum ColdCursorBatch {
 /// 2. Phase 1+: Round-robin hub-striped Young-tableau waves (up to `8` pairs per hub per wave,
 ///    ordered descending by hub top UB) so no single outlier hub can starve healthy WETH/USDC hubs!
 pub struct ColdBlockScanPairCursor {
-    /// Per-hub Young-tableau frontier `(hub_m, per_hub_max_heap)` processed in round-robin waves.
-    hub_frontiers: Vec<(u32, BinaryHeap<HubPairHeapNode>)>,
+    /// Per-hub Young-tableau frontier `(hub_m, per_hub_max_heap, charged_heap_cap)` processed in
+    /// round-robin waves; `charged_heap_cap` tracks the exact allocated capacity accounted for in
+    /// `mem_used` so pops/clears NEVER falsely credit un-freed heap capacity (`P0-05`).
+    hub_frontiers: Vec<(u32, BinaryHeap<HubPairHeapNode>, usize)>,
     hub_cursor: usize,
     /// Direct O(E) 2-hop closing pairs (`u == v`) yielded FIRST before general `(u != v)` waves.
     two_hop_direct: Vec<SpanSignalPairSeed>,
@@ -167,6 +181,7 @@ enum ColdInitAbort {
 
 impl ColdBlockScanPairCursor {
     fn init(
+        session: &JointSessionState,
         closure: &FrozenClosureTable,
         query: &UnifiedEnumQuery<'_>,
         mem_limit: usize,
@@ -180,10 +195,24 @@ impl ColdBlockScanPairCursor {
         let pair_seed_floor =
             min_ratio.powf(2.0 / (max_hops as f64)) * SEED_EARLY_BREAK_MARGIN;
         let effective_proto = query.allow_protocol_repeats && closure.graph_has_protocol();
+        // N02: When a `u -> m -> u` seed can legally extend to 3–6 hops (`allow_repeated_tokens`
+        // or `effective_proto`), outer/inner loop gates MUST use `pair_seed_floor` (Pigeonhole
+        // bound) rather than full-cycle `break_floor`, reserving `break_floor` strictly for
+        // non-extendable pure 2-hop cycles or AFTER multiplying by the remaining-hop upper bound!
+        let can_extend_any = (query.allow_repeated_tokens && max_hops >= 3)
+            || (effective_proto && max_hops >= 4);
+        let phase0_gate_floor = if can_extend_any {
+            pair_seed_floor
+        } else {
+            break_floor
+        };
+        let token_in_proto = session.token_in_protocol_count();
 
         // Phase 0: Direct O(E) 2-hop closing pairs (`u -> m -> u`) — guarantees all 2-hop cycles
-        // (and 4-hop ERC-4626 protocol-repeat seeds) emit in < 2 ms with zero spam-hub starvation!
+        // (and 4–6 hop repeated-token / ERC-4626 protocol-repeat seeds) emit in < 2 ms with zero
+        // spam-hub starvation!
         let mut two_hop_direct: Vec<SpanSignalPairSeed> = Vec::new();
+        let mut two_hop_cap_charged = 0usize;
         let mut mem_used = 0usize;
         let mut ticks = 0u32;
         for m in 0..closure.tokens_len() {
@@ -194,7 +223,10 @@ impl ColdBlockScanPairCursor {
                 continue;
             }
             let max_out = outs[0].span.ub1_f64;
-            if should_prune(mul_ub_admissible(ins[0].span.ub1_f64, max_out), break_floor) {
+            if should_prune(
+                mul_ub_admissible(ins[0].span.ub1_f64, max_out),
+                phase0_gate_floor,
+            ) {
                 continue;
             }
             for in_e in ins {
@@ -210,7 +242,10 @@ impl ColdBlockScanPairCursor {
                         return Err(ColdInitAbort::DeadlineHit);
                     }
                 }
-                if should_prune(mul_ub_admissible(in_e.span.ub1_f64, max_out), break_floor) {
+                if should_prune(
+                    mul_ub_admissible(in_e.span.ub1_f64, max_out),
+                    phase0_gate_floor,
+                ) {
                     break;
                 }
                 let u = in_e.from;
@@ -221,9 +256,12 @@ impl ColdBlockScanPairCursor {
                     continue;
                 };
                 let prod = mul_ub_admissible(in_e.span.ub1_f64, span_s.ub1_f64);
-                let can_extend = query.allow_repeated_tokens
-                    || (effective_proto && (in_e.span.has_proto || span_s.has_proto));
-                let cycle_ub = if can_extend && max_hops >= 4 {
+                let u_has_in_proto = token_in_proto.get(u as usize).copied().unwrap_or(0) > 0;
+                let can_extend = (query.allow_repeated_tokens && max_hops >= 3)
+                    || (effective_proto
+                        && max_hops >= 4
+                        && (in_e.span.has_proto || span_s.has_proto || u_has_in_proto));
+                let cycle_ub = if can_extend {
                     let ext = closure.best_closing_return_ub(u, u, max_hops - 1);
                     mul_ub_admissible(prod, ext.max(1.0))
                 } else {
@@ -232,9 +270,16 @@ impl ColdBlockScanPairCursor {
                 if should_prune(cycle_ub, break_floor) {
                     continue;
                 }
-                mem_used = mem_used.saturating_add(std::mem::size_of::<SpanSignalPairSeed>());
-                if mem_used > mem_limit {
-                    return Err(ColdInitAbort::MemoryLimitHit);
+                if two_hop_direct.len() == two_hop_direct.capacity() {
+                    let next_cap = two_hop_direct.capacity().saturating_mul(2).max(4);
+                    let delta = next_cap
+                        .saturating_sub(two_hop_cap_charged)
+                        .saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
+                    if mem_used.saturating_add(delta) > mem_limit {
+                        return Err(ColdInitAbort::MemoryLimitHit);
+                    }
+                    mem_used = mem_used.saturating_add(delta);
+                    two_hop_cap_charged = next_cap;
                 }
                 two_hop_direct.push(SpanSignalPairSeed {
                     u,
@@ -244,6 +289,15 @@ impl ColdBlockScanPairCursor {
                     span_s,
                     cycle_ub_f64: cycle_ub,
                 });
+                if two_hop_direct.capacity() > two_hop_cap_charged {
+                    let delta = (two_hop_direct.capacity() - two_hop_cap_charged)
+                        .saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
+                    mem_used = mem_used.saturating_add(delta);
+                    two_hop_cap_charged = two_hop_direct.capacity();
+                    if mem_used > mem_limit {
+                        return Err(ColdInitAbort::MemoryLimitHit);
+                    }
+                }
             }
         }
         two_hop_direct.sort_unstable_by(|a, b| {
@@ -254,7 +308,9 @@ impl ColdBlockScanPairCursor {
 
         // Phase 1+: For `3 <= max_hops <= 6`, O(V) per-hub Young-tableau frontiers (at most 1 node
         // per hub initially!) ordered descending by hub degree/UB for zero spam-hub starvation.
+        // P0-05: Pre-charge `hub_ranked` backing capacity on every growth BEFORE pushing!
         let mut hub_ranked: Vec<(f64, u32)> = Vec::new();
+        let mut hub_ranked_cap_charged = 0usize;
         if max_hops >= 3 {
             for m in 0..closure.tokens_len() {
                 if (m & 255) == 0 {
@@ -278,26 +334,66 @@ impl ColdBlockScanPairCursor {
                 if should_prune(top_pair_ub, pair_seed_floor) {
                     continue;
                 }
+                if hub_ranked.len() == hub_ranked.capacity() {
+                    let next_cap = hub_ranked.capacity().saturating_mul(2).max(4);
+                    let delta = next_cap
+                        .saturating_sub(hub_ranked_cap_charged)
+                        .saturating_mul(COLD_HUB_RANKED_ELEM_BYTES);
+                    if mem_used.saturating_add(delta) > mem_limit {
+                        return Err(ColdInitAbort::MemoryLimitHit);
+                    }
+                    mem_used = mem_used.saturating_add(delta);
+                    hub_ranked_cap_charged = next_cap;
+                }
                 hub_ranked.push((top_pair_ub, m_u32));
+                if hub_ranked.capacity() > hub_ranked_cap_charged {
+                    let delta = (hub_ranked.capacity() - hub_ranked_cap_charged)
+                        .saturating_mul(COLD_HUB_RANKED_ELEM_BYTES);
+                    mem_used = mem_used.saturating_add(delta);
+                    hub_ranked_cap_charged = hub_ranked.capacity();
+                    if mem_used > mem_limit {
+                        return Err(ColdInitAbort::MemoryLimitHit);
+                    }
+                }
             }
             hub_ranked.sort_unstable_by(|a, b| cmp_ub_desc(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
         }
 
-        let mut hub_frontiers: Vec<(u32, BinaryHeap<HubPairHeapNode>)> =
+        // P0-05: Pre-charge outer `hub_frontiers` Vec buffer AND exact pre-allocated capacity
+        // (`COLD_INITIAL_HUB_HEAP_CAP * size_of::<HubPairHeapNode>()`) of every hub heap BEFORE allocation!
+        let frontiers_vec_bytes = hub_ranked
+            .len()
+            .saturating_mul(COLD_HUB_FRONTIER_SLOT_BYTES);
+        if mem_used.saturating_add(frontiers_vec_bytes) > mem_limit {
+            return Err(ColdInitAbort::MemoryLimitHit);
+        }
+        mem_used = mem_used.saturating_add(frontiers_vec_bytes);
+
+        let mut hub_frontiers: Vec<(u32, BinaryHeap<HubPairHeapNode>, usize)> =
             Vec::with_capacity(hub_ranked.len());
+        let init_heap_bytes = COLD_INITIAL_HUB_HEAP_CAP.saturating_mul(COLD_HEAP_NODE_BYTES);
         for (top_pair_ub, m_u32) in hub_ranked {
-            mem_used = mem_used.saturating_add(COLD_HEAP_NODE_BYTES);
-            if mem_used > mem_limit {
+            if mem_used.saturating_add(init_heap_bytes) > mem_limit {
                 return Err(ColdInitAbort::MemoryLimitHit);
             }
-            let mut h = BinaryHeap::with_capacity(4);
+            mem_used = mem_used.saturating_add(init_heap_bytes);
+            let mut h = BinaryHeap::with_capacity(COLD_INITIAL_HUB_HEAP_CAP);
+            let mut charged_cap = COLD_INITIAL_HUB_HEAP_CAP;
+            if h.capacity() > charged_cap {
+                let extra = (h.capacity() - charged_cap).saturating_mul(COLD_HEAP_NODE_BYTES);
+                mem_used = mem_used.saturating_add(extra);
+                charged_cap = h.capacity();
+                if mem_used > mem_limit {
+                    return Err(ColdInitAbort::MemoryLimitHit);
+                }
+            }
             h.push(HubPairHeapNode {
                 pair_ub: top_pair_ub,
                 m: m_u32,
                 in_idx: 0,
                 out_idx: 0,
             });
-            hub_frontiers.push((m_u32, h));
+            hub_frontiers.push((m_u32, h, charged_cap));
         }
 
         Ok(Self {
@@ -313,6 +409,11 @@ impl ColdBlockScanPairCursor {
             mem_limit,
             emitted_count: 0,
         })
+    }
+
+    /// Peak / high-water memory bytes charged by this cursor (`P0-05`).
+    pub fn mem_used_bytes(&self) -> usize {
+        self.mem_used
     }
 
     /// Number of initial frontier seeds/hubs queued (strictly O(V + E_2hop), zero Cartesian explosion).
@@ -335,14 +436,47 @@ impl ColdBlockScanPairCursor {
         query: &UnifiedEnumQuery<'_>,
     ) -> ColdCursorBatch {
         let effective_floor = self.break_floor.max(min_active_floor);
-        let mut out: Vec<SpanSignalPairSeed> = Vec::with_capacity(max_batch.min(512));
+        // P0-05: Bound batch output buffer capacity to remaining memory budget (never blind pre-alloc).
+        let rem_for_out = self.mem_limit.saturating_sub(self.mem_used);
+        let max_out_cap_by_mem = rem_for_out / COLD_TWO_HOP_ELEM_BYTES.max(1);
+        let mut out: Vec<SpanSignalPairSeed> =
+            Vec::with_capacity(max_batch.min(512).min(max_out_cap_by_mem));
+        let mut out_cap_checked = out.capacity();
+        let push_out = |out: &mut Vec<SpanSignalPairSeed>,
+                        out_cap_checked: &mut usize,
+                        mem_used: usize,
+                        mem_limit: usize,
+                        item: SpanSignalPairSeed|
+         -> bool {
+            if out.len() == out.capacity() {
+                let next_cap = out.capacity().saturating_mul(2).max(4);
+                let out_bytes = next_cap.saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
+                if mem_used.saturating_add(out_bytes) > mem_limit {
+                    return false;
+                }
+                *out_cap_checked = next_cap;
+            }
+            out.push(item);
+            if out.capacity() > *out_cap_checked {
+                *out_cap_checked = out.capacity();
+                if mem_used
+                    .saturating_add(out.capacity().saturating_mul(COLD_TWO_HOP_ELEM_BYTES))
+                    > mem_limit
+                {
+                    return false;
+                }
+            }
+            true
+        };
 
         // 1. Drain direct O(E) 2-hop closing pairs FIRST (`u == v`).
         while self.two_hop_offset < self.two_hop_direct.len() && out.len() < max_batch {
             let s = self.two_hop_direct[self.two_hop_offset];
             self.two_hop_offset += 1;
-            if !should_prune(s.cycle_ub_f64, effective_floor) {
-                out.push(s);
+            if !should_prune(s.cycle_ub_f64, effective_floor)
+                && !push_out(&mut out, &mut out_cap_checked, self.mem_used, self.mem_limit, s)
+            {
+                return ColdCursorBatch::MemoryLimitHit;
             }
         }
         if !out.is_empty() {
@@ -383,7 +517,7 @@ impl ColdBlockScanPairCursor {
 
             let h_idx = self.hub_cursor % total_hubs;
             self.hub_cursor = (self.hub_cursor + 1) % total_hubs;
-            let (m, ref mut heap) = self.hub_frontiers[h_idx];
+            let (m, ref mut heap, ref mut charged_cap) = self.hub_frontiers[h_idx];
             if heap.is_empty() {
                 empty_hubs_seen += 1;
                 continue;
@@ -403,7 +537,8 @@ impl ColdBlockScanPairCursor {
                     break;
                 };
                 popped_from_hub += 1;
-                self.mem_used = self.mem_used.saturating_sub(COLD_HEAP_NODE_BYTES);
+                // P0-05: `BinaryHeap::pop()` does NOT free its backing Vec allocation -> NEVER
+                // subtract from `self.mem_used`!
 
                 if should_prune(node.pair_ub, self.pair_seed_floor)
                     || should_prune(
@@ -411,11 +546,10 @@ impl ColdBlockScanPairCursor {
                         effective_floor,
                     )
                 {
-                    let dropped = heap.len();
-                    heap.clear();
-                    self.mem_used = self
-                        .mem_used
-                        .saturating_sub(dropped.saturating_mul(COLD_HEAP_NODE_BYTES));
+                    // Drop the exhausted hub heap's backing buffer while keeping `self.mem_used`
+                    // as monotonic high-water allocated capacity (`P0-05`).
+                    *heap = BinaryHeap::new();
+                    *charged_cap = 0;
                     break;
                 }
 
@@ -432,9 +566,20 @@ impl ColdBlockScanPairCursor {
                             effective_floor,
                         )
                     {
-                        self.mem_used = self.mem_used.saturating_add(COLD_HEAP_NODE_BYTES);
-                        if self.mem_used > self.mem_limit {
-                            return ColdCursorBatch::MemoryLimitHit;
+                        if heap.len() == heap.capacity() {
+                            let next_cap = heap
+                                .capacity()
+                                .saturating_mul(2)
+                                .max(COLD_INITIAL_HUB_HEAP_CAP);
+                            if next_cap > *charged_cap {
+                                let delta = (next_cap - *charged_cap)
+                                    .saturating_mul(COLD_HEAP_NODE_BYTES);
+                                if self.mem_used.saturating_add(delta) > self.mem_limit {
+                                    return ColdCursorBatch::MemoryLimitHit;
+                                }
+                                self.mem_used = self.mem_used.saturating_add(delta);
+                                *charged_cap = next_cap;
+                            }
                         }
                         heap.push(HubPairHeapNode {
                             pair_ub: next_ub,
@@ -442,6 +587,15 @@ impl ColdBlockScanPairCursor {
                             in_idx: node.in_idx,
                             out_idx: node.out_idx + 1,
                         });
+                        if heap.capacity() > *charged_cap {
+                            let extra = (heap.capacity() - *charged_cap)
+                                .saturating_mul(COLD_HEAP_NODE_BYTES);
+                            self.mem_used = self.mem_used.saturating_add(extra);
+                            *charged_cap = heap.capacity();
+                            if self.mem_used > self.mem_limit {
+                                return ColdCursorBatch::MemoryLimitHit;
+                            }
+                        }
                     }
                 }
                 if j == 0 && i + 1 < ins.len() {
@@ -452,9 +606,20 @@ impl ColdBlockScanPairCursor {
                             effective_floor,
                         )
                     {
-                        self.mem_used = self.mem_used.saturating_add(COLD_HEAP_NODE_BYTES);
-                        if self.mem_used > self.mem_limit {
-                            return ColdCursorBatch::MemoryLimitHit;
+                        if heap.len() == heap.capacity() {
+                            let next_cap = heap
+                                .capacity()
+                                .saturating_mul(2)
+                                .max(COLD_INITIAL_HUB_HEAP_CAP);
+                            if next_cap > *charged_cap {
+                                let delta = (next_cap - *charged_cap)
+                                    .saturating_mul(COLD_HEAP_NODE_BYTES);
+                                if self.mem_used.saturating_add(delta) > self.mem_limit {
+                                    return ColdCursorBatch::MemoryLimitHit;
+                                }
+                                self.mem_used = self.mem_used.saturating_add(delta);
+                                *charged_cap = next_cap;
+                            }
                         }
                         heap.push(HubPairHeapNode {
                             pair_ub: next_ub,
@@ -462,6 +627,15 @@ impl ColdBlockScanPairCursor {
                             in_idx: node.in_idx + 1,
                             out_idx: 0,
                         });
+                        if heap.capacity() > *charged_cap {
+                            let extra = (heap.capacity() - *charged_cap)
+                                .saturating_mul(COLD_HEAP_NODE_BYTES);
+                            self.mem_used = self.mem_used.saturating_add(extra);
+                            *charged_cap = heap.capacity();
+                            if self.mem_used > self.mem_limit {
+                                return ColdCursorBatch::MemoryLimitHit;
+                            }
+                        }
                     }
                 }
 
@@ -484,14 +658,22 @@ impl ColdBlockScanPairCursor {
                 if should_prune(cycle_ub, effective_floor) {
                     continue;
                 }
-                out.push(SpanSignalPairSeed {
-                    u,
-                    m,
-                    v,
-                    span_b: in_e.span,
-                    span_s: out_e.span,
-                    cycle_ub_f64: cycle_ub,
-                });
+                if !push_out(
+                    &mut out,
+                    &mut out_cap_checked,
+                    self.mem_used,
+                    self.mem_limit,
+                    SpanSignalPairSeed {
+                        u,
+                        m,
+                        v,
+                        span_b: in_e.span,
+                        span_s: out_e.span,
+                        cycle_ub_f64: cycle_ub,
+                    },
+                ) {
+                    return ColdCursorBatch::MemoryLimitHit;
+                }
                 emitted_from_hub += 1;
             }
         }
@@ -579,7 +761,7 @@ impl UnifiedSeedPlanner {
                 signal_pairs: Some(pairs),
             } => Self::plan_explicit_blockscan_pairs(session, closure, pairs, query, mem_limit),
             UnifiedEnumMode::BlockScan { signal_pairs: None } => {
-                match ColdBlockScanPairCursor::init(closure, query, mem_limit) {
+                match ColdBlockScanPairCursor::init(session, closure, query, mem_limit) {
                     Ok(cursor) => SeedDecisionOutcome::Ready(UnifiedSeedPlan::BlockScanColdStream(
                         cursor,
                     )),
@@ -703,9 +885,14 @@ impl UnifiedSeedPlanner {
             bigint_offsets.push(bigint_words.len() as u32);
             bigint_words.extend_from_slice(&adm.rate_den.to_u32_digits());
             bigint_offsets.push(bigint_words.len() as u32);
-            bigint_words.extend_from_slice(&adm.val_num.to_u32_digits());
-            bigint_offsets.push(bigint_words.len() as u32);
-            bigint_words.extend_from_slice(&adm.val_den.to_u32_digits());
+            if adm.val_num.bits() > 0 && adm.val_den.bits() > 0 {
+                bigint_words.extend_from_slice(&adm.val_num.to_u32_digits());
+                bigint_offsets.push(bigint_words.len() as u32);
+                bigint_words.extend_from_slice(&adm.val_den.to_u32_digits());
+            } else {
+                // P0-03: Unvalued raw-quote overlay edge -> empty `val_n/val_d` (`has_val = false`).
+                bigint_offsets.push(bigint_words.len() as u32);
+            }
         }
         for (i, &slot) in disabled_slots.iter().enumerate() {
             if (i & 255) == 0 {
@@ -854,8 +1041,11 @@ impl UnifiedSeedPlanner {
         };
 
         let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
-        let mut out: Vec<OrderedSignalPairSeed> = Vec::with_capacity(pairs.len().min(4096));
+        let mut seen_cap_charged = 0usize;
+        let mut out: Vec<OrderedSignalPairSeed> = Vec::new();
+        let mut out_cap_charged = 0usize;
         let mut bytes_used = 0usize;
+        let token_in_proto = session.token_in_protocol_count();
 
         for (i, &(b, s)) in pairs.iter().enumerate() {
             if (i & 63) == 0 {
@@ -869,7 +1059,41 @@ impl UnifiedSeedPlanner {
                     return SeedDecisionOutcome::DeadlineHit;
                 }
             }
-            if b == s || !seen.insert((b, s)) || !is_live_edge(b) || !is_live_edge(s) {
+            if b == s || seen.contains(&(b, s)) {
+                continue;
+            }
+            // P0-05: Charge `seen` hash-table capacity BEFORE/ON `seen.insert((b, s))` (prior to
+            // edge-validity checks!) so large distinct invalid explicit pair inputs abort cleanly
+            // with `MemoryLimitHit` instead of growing `seen` unbounded with `bytes_used == 0`!
+            let next_seen_slots = if seen.len() >= seen.capacity() {
+                seen.capacity().saturating_mul(2).max(4)
+            } else {
+                seen.capacity()
+            }
+            .max(seen.len().saturating_add(1));
+            if next_seen_slots > seen_cap_charged {
+                let delta = next_seen_slots
+                    .saturating_sub(seen_cap_charged)
+                    .saturating_mul(EXPLICIT_SEEN_BUCKET_BYTES);
+                if bytes_used.saturating_add(delta) > mem_limit {
+                    return SeedDecisionOutcome::MemoryLimitHit;
+                }
+                bytes_used = bytes_used.saturating_add(delta);
+                seen_cap_charged = next_seen_slots;
+            }
+            seen.insert((b, s));
+            let actual_seen_slots = seen.capacity().max(seen.len());
+            if actual_seen_slots > seen_cap_charged {
+                let delta = actual_seen_slots
+                    .saturating_sub(seen_cap_charged)
+                    .saturating_mul(EXPLICIT_SEEN_BUCKET_BYTES);
+                bytes_used = bytes_used.saturating_add(delta);
+                seen_cap_charged = actual_seen_slots;
+                if bytes_used > mem_limit {
+                    return SeedDecisionOutcome::MemoryLimitHit;
+                }
+            }
+            if !is_live_edge(b) || !is_live_edge(s) {
                 continue;
             }
             let eb = &edges[b as usize];
@@ -948,11 +1172,14 @@ impl UnifiedSeedPlanner {
             let (r_s, s_exact_only) = resolve_norm_rate(s);
             let pair_ub = mul_ub_admissible(r_b, r_s);
 
-            let can_extend_u_eq_v = query.allow_repeated_tokens
-                || (effective_proto && (eb.is_protocol || es.is_protocol));
+            let u_has_in_proto = token_in_proto.get(u as usize).copied().unwrap_or(0) > 0;
+            let can_extend_u_eq_v = (query.allow_repeated_tokens && max_hops >= 3)
+                || (effective_proto
+                    && max_hops >= 4
+                    && (eb.is_protocol || es.is_protocol || u_has_in_proto));
             let ret_ub = if u == v {
                 let mut r = 1.0_f64;
-                if can_extend_u_eq_v && max_hops >= 4 {
+                if can_extend_u_eq_v {
                     let ext = closure.best_closing_return_ub(v, u, max_hops - 1);
                     if !ext.is_finite() || ext > r {
                         r = ext;
@@ -970,9 +1197,16 @@ impl UnifiedSeedPlanner {
                 continue;
             }
 
-            bytes_used = bytes_used.saturating_add(EXPLICIT_PAIR_SEED_BYTES);
-            if bytes_used > mem_limit {
-                return SeedDecisionOutcome::MemoryLimitHit;
+            if out.len() == out.capacity() {
+                let next_cap = out.capacity().saturating_mul(2).max(4);
+                let delta = next_cap
+                    .saturating_sub(out_cap_charged)
+                    .saturating_mul(EXPLICIT_PAIR_SEED_BYTES);
+                if bytes_used.saturating_add(delta) > mem_limit {
+                    return SeedDecisionOutcome::MemoryLimitHit;
+                }
+                bytes_used = bytes_used.saturating_add(delta);
+                out_cap_charged = next_cap;
             }
             out.push(OrderedSignalPairSeed {
                 buy_slot: b,
@@ -986,6 +1220,15 @@ impl UnifiedSeedPlanner {
                 s_exact_only,
                 cycle_ub_f64,
             });
+            if out.capacity() > out_cap_charged {
+                let delta = (out.capacity() - out_cap_charged)
+                    .saturating_mul(EXPLICIT_PAIR_SEED_BYTES);
+                bytes_used = bytes_used.saturating_add(delta);
+                out_cap_charged = out.capacity();
+                if bytes_used > mem_limit {
+                    return SeedDecisionOutcome::MemoryLimitHit;
+                }
+            }
         }
 
         out.sort_unstable_by(|a, b| {

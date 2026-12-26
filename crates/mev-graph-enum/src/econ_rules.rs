@@ -712,10 +712,15 @@ pub fn derive_bidirectional_extra_marks(
     extra_marks
 }
 
-/// Overlay edge admission status for enumeration (`backrun-overlay-graph.ts:L4147-L4260`, `P0-C5`, `P0-D2`).
+/// Overlay edge admission status for enumeration (`backrun-overlay-graph.ts:L4147-L4260`, `P0-C5`, `P0-D2`, `P0-03`).
 ///
-/// Any edge whose input or output token lacks a mark in `base_marks ∪ extra_marks` MUST be
-/// classified as `DroppedUnvalued` and excluded from enumeration (**BANNED** fabricating `val_float = 1.0`).
+/// Any overlay edge with a valid positive raw quote (`amount_in > 0 && amount_out > 0` and finite
+/// positive `quote_float`) is admitted (`Admitted`) even when `token_in` or `token_out` lacks a WETH
+/// mark in `base_marks ∪ extra_marks` (`P0-03`): missing marks emit zero valuation sentinel
+/// (`val_num = 0, val_den = 0, val_float = 0.0`, NEVER fabricating `val_float = 1.0`), so
+/// `closure.rs` sets `has_val = false` (conservative prefix-pruning pass), normalizes upper bounds
+/// via Johnson-reweighted `norm_rate(quote_float, scale(from), scale(to))`, and closes using exact
+/// `rate_num / rate_den`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EdgeValuationStatus {
     Admitted {
@@ -729,7 +734,7 @@ pub enum EdgeValuationStatus {
     DroppedDisabled,
     DroppedNoSlot,
     DroppedConflictActive,
-    /// Strictly excluded from enumeration — NEVER fabricates `val_float = 1.0`!
+    /// Retained for compatibility when an overlay quote cannot produce a positive finite raw rate.
     DroppedUnvalued {
         improved: bool,
     },
@@ -752,10 +757,15 @@ impl EdgeValuationStatus {
     }
 }
 
-/// Evaluates a single overlay edge quote against `base_marks ∪ extra_marks` (`P0-C5`).
+/// Evaluates a single overlay edge quote against `base_marks ∪ extra_marks` (`P0-C5`, `P0-03`).
 ///
-/// Strictly refuses to admit unvalued edges (`DroppedUnvalued`); NEVER sets `val_float = 1.0`
-/// for missing marks!
+/// Decouples raw-quote executability from WETH valuation marks (`P0-03`):
+/// - When both endpoints have valid marks, computes exact `(val_num, val_den, val_float)`.
+/// - When either endpoint lacks a valid mark, STILL emits `Admitted` with exact positive
+///   `quote_float` and zero valuation sentinel (`val_num = 0, val_den = 0, val_float = 0.0`) so
+///   `closure.rs` treats the edge as unvalued (`has_val = false`, conservative prefix-pruning pass,
+///   NEVER fabricating `val_float = 1.0`) while normalizing its upper bound via
+///   `norm_rate(quote_float, scale(from), scale(to))` and closing with exact `rate_num / rate_den`.
 pub fn evaluate_overlay_edge_valuation(
     index: &EdgeTopologyIndex,
     quote: &EdgeQuote,
@@ -786,6 +796,13 @@ pub fn evaluate_overlay_edge_valuation(
         _ => true,
     };
 
+    let num_bu = u256_to_biguint(quote.amount_out);
+    let den_bu = u256_to_biguint(quote.amount_in);
+    let quote_float = biguint_ratio_f64(&num_bu, &den_bu);
+    if !quote_float.is_finite() || quote_float <= 0.0 {
+        return EdgeValuationStatus::DroppedUnvalued { improved };
+    }
+
     let m_in = base_marks
         .get(&edge.token_in)
         .or_else(|| extra_marks.get(&edge.token_in));
@@ -793,28 +810,39 @@ pub fn evaluate_overlay_edge_valuation(
         .get(&edge.token_out)
         .or_else(|| extra_marks.get(&edge.token_out));
 
-    let (Some(m_in), Some(m_out)) = (m_in, m_out) else {
-        return EdgeValuationStatus::DroppedUnvalued { improved };
-    };
-    if !m_in.is_valid() || !m_out.is_valid() {
-        return EdgeValuationStatus::DroppedUnvalued { improved };
+    if let (Some(m_in), Some(m_out)) = (m_in, m_out) {
+        if m_in.is_valid() && m_out.is_valid() {
+            let val_num = &num_bu * &m_out.num * &m_in.den;
+            let val_den = &den_bu * &m_out.den * &m_in.num;
+            let val_float = biguint_ratio_f64(&val_num, &val_den);
+            if val_float.is_finite() && val_float > 0.0 {
+                return EdgeValuationStatus::Admitted {
+                    val_num,
+                    val_den,
+                    val_float,
+                    quote_float,
+                    improved,
+                };
+            }
+            // Marks are valid, but f64 valuation overflowed/underflowed: preserve exact
+            // `val_num/val_den` with `val_float = 0.0` so `closure.rs` uses exact BigUint DP.
+            return EdgeValuationStatus::Admitted {
+                val_num,
+                val_den,
+                val_float: 0.0,
+                quote_float,
+                improved,
+            };
+        }
     }
 
-    let num_bu = u256_to_biguint(quote.amount_out);
-    let den_bu = u256_to_biguint(quote.amount_in);
-    let quote_float = biguint_ratio_f64(&num_bu, &den_bu);
-    let val_num = &num_bu * &m_out.num * &m_in.den;
-    let val_den = &den_bu * &m_out.den * &m_in.num;
-    let val_float = biguint_ratio_f64(&val_num, &val_den);
-    if !val_float.is_finite() || val_float <= 0.0 || !quote_float.is_finite() || quote_float <= 0.0
-    {
-        return EdgeValuationStatus::DroppedUnvalued { improved };
-    }
-
+    // P0-03: Valid positive raw-quote overlay edge whose endpoint(s) lack WETH marks MUST still
+    // be admitted for lossless 2-6 hop enumeration (with empty valuation sentinel so `closure.rs`
+    // marks `has_val = false` and never fabricates `val_float = 1.0`).
     EdgeValuationStatus::Admitted {
-        val_num,
-        val_den,
-        val_float,
+        val_num: BigUint::from(0u32),
+        val_den: BigUint::from(0u32),
+        val_float: 0.0,
         quote_float,
         improved,
     }
@@ -2548,7 +2576,8 @@ mod tests {
             other => panic!("expected Admitted for bidirectional token_x, got {other:?}"),
         }
 
-        // Unvalued 1-sided token_y edge MUST return DroppedUnvalued (BANNED val_float = 1.0!)
+        // P0-03: Valid positive raw-quote unvalued 1-sided token_y edge MUST now be Admitted with
+        // exact quote_float and zero valuation sentinel (NEVER DroppedUnvalued, NEVER fabricating val_float = 1.0!)
         let status_y = evaluate_overlay_edge_valuation(
             &index,
             &overlay[2],
@@ -2558,11 +2587,27 @@ mod tests {
             &base_marks,
             &extra,
         );
-        assert!(
-            matches!(status_y, EdgeValuationStatus::DroppedUnvalued { .. }),
-            "unvalued edge MUST be DroppedUnvalued, NEVER admitted with val_float=1.0; got {status_y:?}"
-        );
-        assert!(!status_y.is_admitted());
+        match &status_y {
+            EdgeValuationStatus::Admitted {
+                val_num,
+                val_den,
+                val_float,
+                quote_float,
+                ..
+            } => {
+                assert_eq!(val_num.bits(), 0, "unvalued edge must emit zero val_num sentinel");
+                assert_eq!(val_den.bits(), 0, "unvalued edge must emit zero val_den sentinel");
+                assert_eq!(*val_float, 0.0, "unvalued edge must NEVER fabricate val_float = 1.0");
+                assert!(
+                    (*quote_float - 0.5).abs() < 1e-12,
+                    "expected exact raw quote_float 0.5, got {quote_float}"
+                );
+            }
+            other => panic!(
+                "P0-03: valid-raw-quote unvalued overlay edge MUST be Admitted, got {other:?}"
+            ),
+        }
+        assert!(status_y.is_admitted());
     }
 
     #[test]
@@ -3071,7 +3116,8 @@ mod tests {
             "1-sided T3 must stay unvalued"
         );
 
-        // Edge on T3 MUST be DroppedUnvalued
+        // P0-03: Valid positive raw-quote edge on unvalued T3 MUST be Admitted with empty
+        // valuation sentinel (not DroppedUnvalued, never fabricating val_float = 1.0).
         let t3_val = evaluate_overlay_edge_valuation(
             &index,
             &overlay[4],
@@ -3081,10 +3127,21 @@ mod tests {
             &base_marks,
             &extra,
         );
-        assert!(matches!(
-            t3_val,
-            EdgeValuationStatus::DroppedUnvalued { .. }
-        ));
+        match t3_val {
+            EdgeValuationStatus::Admitted {
+                val_num,
+                val_den,
+                val_float,
+                quote_float,
+                ..
+            } => {
+                assert_eq!(val_num.bits(), 0);
+                assert_eq!(val_den.bits(), 0);
+                assert_eq!(val_float, 0.0);
+                assert!(quote_float.is_finite() && quote_float > 0.0);
+            }
+            other => panic!("P0-03: expected Admitted for valid-raw-quote T3 edge, got {other:?}"),
+        }
 
         // Depth score edge cases: skips NaN and 0.0, uses trunc(250.9) = 250, and clamps 999_999 to 100_000
         let mut all_marks = base_marks;
