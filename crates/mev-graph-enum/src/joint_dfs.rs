@@ -53,20 +53,20 @@ impl Hasher for FxHasher {
 
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        while let Some((head, tail)) = bytes.split_first_chunk::<8>() {
+            let word = u64::from_ne_bytes(*head);
             self.add_to_hash(word);
-            bytes = &bytes[8..];
+            bytes = tail;
         }
-        if bytes.len() >= 4 {
-            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+        if let Some((head, tail)) = bytes.split_first_chunk::<4>() {
+            let word = u32::from_ne_bytes(*head) as u64;
             self.add_to_hash(word);
-            bytes = &bytes[4..];
+            bytes = tail;
         }
-        if bytes.len() >= 2 {
-            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+        if let Some((head, tail)) = bytes.split_first_chunk::<2>() {
+            let word = u16::from_ne_bytes(*head) as u64;
             self.add_to_hash(word);
-            bytes = &bytes[2..];
+            bytes = tail;
         }
         if let Some(&byte) = bytes.first() {
             self.add_to_hash(byte as u64);
@@ -232,23 +232,23 @@ pub struct JointEdge {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct CsrStep {
-    next_tok: u32,
-    pool: u32,
-    id: u32,
+pub(crate) struct CsrStep {
+    pub(crate) next_tok: u32,
+    pub(crate) pool: u32,
+    pub(crate) id: u32,
 }
 
 #[derive(Default)]
-struct CsrAdj {
-    offsets: Vec<u32>,
-    steps: Vec<CsrStep>,
-    val_float: Vec<f64>,
-    val_exact: Vec<u8>,
+pub(crate) struct CsrAdj {
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) steps: Vec<CsrStep>,
+    pub(crate) val_float: Vec<f64>,
+    pub(crate) val_exact: Vec<u8>,
 }
 
 impl CsrAdj {
     #[inline(always)]
-    fn range(&self, tok: usize) -> Range<usize> {
+    pub(crate) fn range(&self, tok: usize) -> Range<usize> {
         self.offsets[tok] as usize..self.offsets[tok + 1] as usize
     }
 
@@ -507,22 +507,22 @@ fn select_top_hop_tokens(
     (fwd, rev, fwd_n, rev_n)
 }
 
-struct TokenAdjOverride {
-    steps: Vec<CsrStep>,
-    val_float: Vec<f64>,
-    val_exact: Vec<u8>,
+pub(crate) struct TokenAdjOverride {
+    pub(crate) steps: Vec<CsrStep>,
+    pub(crate) val_float: Vec<f64>,
+    pub(crate) val_exact: Vec<u8>,
 }
 
 /// 256-bit inline bloom filter (zero heap allocations, 1 CPU cycle probe) to skip
 /// `FxHashMap::get` for untouched base edges and untouched tokens on the DFS hot path.
-#[derive(Clone, Copy, Default)]
-struct OverlayBloom256 {
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct OverlayBloom256 {
     words: [u64; 4],
 }
 
 impl OverlayBloom256 {
     #[inline(always)]
-    fn insert(&mut self, key: usize) {
+    pub(crate) fn insert(&mut self, key: usize) {
         let h = (key as u64).wrapping_mul(FX_K) >> 56; // 8-bit index in 0..256
         let word = (h >> 6) as usize;
         let bit = h & 63;
@@ -530,7 +530,7 @@ impl OverlayBloom256 {
     }
 
     #[inline(always)]
-    fn may_contain(&self, key: usize) -> bool {
+    pub(crate) fn may_contain(&self, key: usize) -> bool {
         let h = (key as u64).wrapping_mul(FX_K) >> 56;
         let word = (h >> 6) as usize;
         let bit = h & 63;
@@ -1841,7 +1841,7 @@ where
                             break;
                         }
                         let next_job = {
-                            let guard = rx_ref.lock().unwrap();
+                            let guard = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
                             guard.recv()
                         };
                         let Ok(job) = next_job else {
@@ -2034,11 +2034,10 @@ where
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
-            let received = in_flight
-                .front()
-                .unwrap()
-                .1
-                .recv_timeout(Duration::from_millis(2));
+            let Some(front_rx) = in_flight.front().map(|entry| &entry.1) else {
+                break;
+            };
+            let received = front_rx.recv_timeout(Duration::from_millis(2));
             match received {
                 Ok(WorkerMsg::Batch(batch)) => {
                     for cycle in batch {
@@ -2067,7 +2066,9 @@ where
                     }
                 }
                 Ok(WorkerMsg::Done { stats, status }) => {
-                    let (is_last, _) = in_flight.pop_front().unwrap();
+                    let Some((is_last, _)) = in_flight.pop_front() else {
+                        break 'drain;
+                    };
                     hot_stats.add_work(&stats);
                     match status {
                         WorkerStatus::Complete => {
@@ -3689,7 +3690,10 @@ impl JointSessionState {
 
             if !was_active {
                 self.slot_active[idx] = true;
-                self.slot_order[idx] = slot_orders_slice.unwrap()[i] as u64;
+                self.slot_order[idx] = slot_orders_slice
+                    .and_then(|orders| orders.get(i).copied())
+                    .map(|ord| ord as u64)
+                    .unwrap_or(((idx as u64) + 1) * SLOT_ORDER_STEP);
                 sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
                 sorted_insert_by_order(&mut self.all_in[to as usize], id_u32, &self.slot_order);
             } else {
@@ -4767,6 +4771,33 @@ impl JointSessionState {
         }
     }
 
+    #[inline]
+    pub(crate) fn outgoing_csr(&self) -> &CsrAdj {
+        &self.outgoing_csr
+    }
+
+    #[inline]
+    pub(crate) fn incoming_csr(&self) -> &CsrAdj {
+        &self.incoming_csr
+    }
+
+    #[inline]
+    pub(crate) fn token_in_protocol_count(&self) -> &[u32] {
+        &self.token_in_protocol_count
+    }
+
+    #[inline]
+    pub(crate) fn hop_tokens_per_step(&self) -> usize {
+        self.hop_tokens_per_step
+    }
+
+    #[inline]
+    pub(crate) fn set_frozen_closure_arc(&self, table: Arc<crate::closure::FrozenClosureTable>) {
+        if let Ok(mut guard) = self.frozen_closure.write() {
+            *guard = Some(table);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn frozen_closure(&self) -> Option<Arc<crate::closure::FrozenClosureTable>> {
         let guard = self.frozen_closure.read().ok()?;
@@ -4931,67 +4962,68 @@ impl JointSessionState {
             None => true,
         };
 
-        let table: Arc<crate::closure::FrozenClosureTable> = if !needs_rebuild {
-            cached.unwrap()
-        } else {
-            // Collect endpoint tokens touched by active overlay edges only when building a fresh
-            // or upgraded table (cold start, `allow_protocol_repeats` upgrade, or `max_base_hops` growth).
-            let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
-            let ov_count = overlay.indices.len();
-            if overlay.has_value.len() == ov_count {
-                for i in 0..ov_count {
-                    if overlay.has_value[i] == 0 {
-                        continue;
-                    }
-                    let idx = overlay.indices[i] as usize;
-                    if idx < self.edges.len() && self.slot_active[idx] {
-                        let e = &self.edges[idx];
-                        required_hubs.push(e.from);
-                        required_hubs.push(e.to);
+        let table: Arc<crate::closure::FrozenClosureTable> = match cached {
+            Some(existing) if !needs_rebuild => existing,
+            cached_opt => {
+                // Collect endpoint tokens touched by active overlay edges only when building a fresh
+                // or upgraded table (cold start, `allow_protocol_repeats` upgrade, or `max_base_hops` growth).
+                let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
+                let ov_count = overlay.indices.len();
+                if overlay.has_value.len() == ov_count {
+                    for i in 0..ov_count {
+                        if overlay.has_value[i] == 0 {
+                            continue;
+                        }
+                        let idx = overlay.indices[i] as usize;
+                        if idx < self.edges.len() && self.slot_active[idx] {
+                            let e = &self.edges[idx];
+                            required_hubs.push(e.from);
+                            required_hubs.push(e.to);
+                        }
                     }
                 }
-            }
-            // NO 64-hub or 128-hub hard cap: strictly preserve EVERY active previously cached hub
-            // AND EVERY intra-block new overlay endpoint hub (A12), adding up to 16 funding hubs
-            // for fast funding coverage without exploding H x H on 200+ cold flash tokens.
-            let mut merged_hubs: Vec<u32> = Vec::with_capacity(
-                cached.as_ref().map_or(0, |t| t.hub_tokens().len())
-                    + required_hubs.len()
-                    + 16,
-            );
-            let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
-            for &tid in &required_hubs {
-                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
-                    merged_hubs.push(tid);
-                }
-            }
-            if let Some(prev) = cached.as_ref() {
-                for &tid in prev.hub_tokens() {
+                // NO 64-hub or 128-hub hard cap: strictly preserve EVERY active previously cached hub
+                // AND EVERY intra-block new overlay endpoint hub (A12), adding up to 16 funding hubs
+                // for fast funding coverage without exploding H x H on 200+ cold flash tokens.
+                let mut merged_hubs: Vec<u32> = Vec::with_capacity(
+                    cached_opt.as_ref().map_or(0, |t| t.hub_tokens().len())
+                        + required_hubs.len()
+                        + 16,
+                );
+                let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
+                for &tid in &required_hubs {
                     if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
                         merged_hubs.push(tid);
                     }
                 }
-            }
-            for &tid in overlay.funding_tokens.iter().take(16) {
-                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
-                    merged_hubs.push(tid);
+                if let Some(prev) = cached_opt.as_ref() {
+                    for &tid in prev.hub_tokens() {
+                        if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
+                            merged_hubs.push(tid);
+                        }
+                    }
                 }
+                for &tid in overlay.funding_tokens.iter().take(16) {
+                    if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
+                        merged_hubs.push(tid);
+                    }
+                }
+                let eff_proto = overlay.allow_protocol_repeats
+                    || cached_opt.as_ref().is_some_and(|t| t.allow_protocol_repeats());
+                let eff_base_hops = cached_opt
+                    .as_ref()
+                    .map_or(needed_base_hops, |t| t.max_base_hops().max(needed_base_hops));
+                let built = Arc::new(crate::closure::FrozenClosureTable::build(
+                    self,
+                    &merged_hubs,
+                    eff_proto,
+                    eff_base_hops,
+                )?);
+                if let Ok(mut guard) = self.frozen_closure.write() {
+                    *guard = Some(Arc::clone(&built));
+                }
+                built
             }
-            let eff_proto = overlay.allow_protocol_repeats
-                || cached.as_ref().is_some_and(|t| t.allow_protocol_repeats());
-            let eff_base_hops = cached
-                .as_ref()
-                .map_or(needed_base_hops, |t| t.max_base_hops().max(needed_base_hops));
-            let built = Arc::new(crate::closure::FrozenClosureTable::build(
-                self,
-                &merged_hubs,
-                eff_proto,
-                eff_base_hops,
-            )?);
-            if let Ok(mut guard) = self.frozen_closure.write() {
-                *guard = Some(Arc::clone(&built));
-            }
-            built
         };
 
         crate::closure::enumerate_with_frozen_closure_slices(self, &table, overlay, emit)

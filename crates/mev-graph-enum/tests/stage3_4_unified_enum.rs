@@ -1,0 +1,2592 @@
+//! Wave R3 Track 1 (`w3-graph-enum`) Hard Stage 3 & Stage 4 Fact Gates (ADR-003 Two-Tier Truth Gate,
+//! 0 Alchemy CU, `#![forbid(unsafe_code)]`, ZERO raw `SystemTime::now()` — uses `VirtualClock`).
+//!
+//! Exercises the unified lossless 2–6 hop enumeration table (`UnifiedEnumTable`), unified kernel
+//! (`UnifiedEnumKernel`), and 28-seat selector (`UnifiedSeatSelector`) directly against real
+//! Stage 0 golden baseline data on disk:
+//! - 178,495 real Ready edges (`package-a-sealed-acceptance/runtime-input/candidate-instances.ndjson.gz`)
+//! - 271 real funding offers (`package-a-sealed-acceptance/runtime-input/funding.json`)
+//! - Real L0 `effective-mid` price tables (`package-b-dryrun/price-continuation/{baseline-*.bin, delta-1..139.bin}`)
+//! - ALL 215 real Stage 0 profitable frames (`package-b-dryrun/state-stream-frames*.jsonl`)
+//! - ALL 26 historical profitable frames (`/tmp/wave-c-clean-evidence/historical-26-frames.json`, if present)
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, OnceLock};
+use std::thread;
+use std::time::Instant;
+
+use alloy_primitives::{address, Address, U256};
+use flate2::read::GzDecoder;
+use mev_contracts::clock::{RuntimeClock, SystemClock, VirtualClock};
+use mev_contracts::recording_facts::RecordedEnumTableStatus;
+use mev_graph_enum::closure::canonical_cycle_route_key;
+use mev_graph_enum::econ_rules::{biguint_ratio_f64, EdgeQuote, TokenMarkRate};
+use mev_graph_enum::joint_dfs::{CompactJointSlices, JointSessionState};
+use mev_graph_enum::{
+    estimate_cycle_two_sided_capacity_weth, FrameOverlayInput, UnifiedEdgeSpec, UnifiedEnumKernel,
+    UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable, UnifiedSeatSelectionRequest,
+    UnifiedSeatSelector, UnifiedTableBuildInput, DEFAULT_UNIFIED_MAX_SEATS,
+    DEFAULT_UNIFIED_SCAN_CAP,
+};
+use num_bigint::BigUint;
+use serde_json::Value;
+
+const CANDIDATE_INSTANCES_GZ: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance/runtime-input/candidate-instances.ndjson.gz";
+const FUNDING_JSON: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance/runtime-input/funding.json";
+const PACKAGE_B_DIR: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun";
+const PRICE_CONT_DIR: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
+const HISTORICAL_26_JSON: &str = "/tmp/wave-c-clean-evidence/historical-26-frames.json";
+
+const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+const POOL_U1: Address = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+const REFERENCE_WETH_INPUT: u128 = 20_000_000_000_000_000; // 0.02 WETH
+
+// Known ERC-4626 protocol selectors (deposit / redeem / mint / withdraw).
+const ERC4626_SELECTORS: &[&str] = &["0x6e553f65", "0xba087652", "0x94bf804d", "0xb460af94"];
+
+// ============================================================================
+// Minimal Streaming V8 v15 Extractor for Stage 0 `baseline-*.bin` + `delta-*.bin`
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ExtractedEffectiveRow {
+    edge_id: String,
+    amount_in: Option<U256>,
+    amount_out: Option<U256>,
+    status: String,
+}
+
+#[derive(Debug, Clone)]
+struct ExtractedDelta {
+    source_block: u64,
+    updates: Vec<ExtractedEffectiveRow>,
+    removals: Vec<String>,
+    disabled: Vec<String>,
+    reopened_disabled: Vec<String>,
+    token_updates: Vec<(Address, U256)>,
+}
+
+struct V8Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> V8Reader<'a> {
+    fn new(data: &'a [u8], start: usize) -> Self {
+        Self { data, pos: start }
+    }
+
+    #[inline]
+    fn eof(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let b = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| "v8 eof reading u8".to_string())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline]
+    fn read_varint(&mut self) -> Result<u32, String> {
+        let mut res = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_u8()?;
+            res |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(res);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Err("v8 varint overflow".to_string());
+            }
+        }
+    }
+
+    #[inline]
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "v8 slice overflow".to_string())?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| format!("v8 eof reading {n} bytes"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_string(&mut self) -> Result<String, String> {
+        let tag = self.read_u8()?;
+        self.read_string_after_tag(tag)
+    }
+
+    fn read_string_after_tag(&mut self, tag: u8) -> Result<String, String> {
+        match tag {
+            b'"' => {
+                let len = self.read_varint()? as usize;
+                let bytes = self.read_bytes(len)?;
+                Ok(bytes.iter().map(|&b| b as char).collect())
+            }
+            b'S' => {
+                let len = self.read_varint()? as usize;
+                let bytes = self.read_bytes(len)?;
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+            b'c' => {
+                let byte_len = self.read_varint()? as usize;
+                let bytes = self.read_bytes(byte_len)?;
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(String::from_utf16_lossy(&units))
+            }
+            other => Err(format!("expected v8 string tag, got 0x{other:02x}")),
+        }
+    }
+
+    fn read_bigint_u256_after_tag(&mut self) -> Result<Option<U256>, String> {
+        let bitfield = self.read_varint()?;
+        let negative = (bitfield & 1) != 0;
+        let byte_len = (bitfield >> 1) as usize;
+        let raw = self.read_bytes(byte_len)?;
+        if negative || byte_len > 32 {
+            return Ok(None);
+        }
+        let mut le = [0u8; 32];
+        le[..byte_len].copy_from_slice(raw);
+        Ok(Some(U256::from_le_bytes(le)))
+    }
+
+    /// Skips any single V8 serialized value (including nested objects/arrays/maps/sets).
+    fn skip_value(&mut self) -> Result<(), String> {
+        loop {
+            let tag = self.read_u8()?;
+            match tag {
+                0x00 => continue, // padding
+                0xff => {
+                    let _ = self.read_varint()?;
+                    continue;
+                }
+                b'_' | b'0' | b'T' | b'F' | b'-' => return Ok(()),
+                b'I' | b'U' | b'^' => {
+                    let _ = self.read_varint()?;
+                    return Ok(());
+                }
+                b'N' | b'D' => {
+                    let _ = self.read_bytes(8)?;
+                    return Ok(());
+                }
+                b'Z' => {
+                    let bitfield = self.read_varint()?;
+                    let byte_len = (bitfield >> 1) as usize;
+                    let _ = self.read_bytes(byte_len)?;
+                    return Ok(());
+                }
+                b'"' | b'S' | b'c' | b'B' => {
+                    let len = self.read_varint()? as usize;
+                    let _ = self.read_bytes(len)?;
+                    return Ok(());
+                }
+                b'o' => loop {
+                    let peek = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| "v8 eof inside object".to_string())?;
+                    if peek == b'{' {
+                        self.pos += 1;
+                        let _ = self.read_varint()?;
+                        return Ok(());
+                    }
+                    self.skip_value()?; // key
+                    self.skip_value()?; // value
+                },
+                b'A' => {
+                    let len = self.read_varint()?;
+                    for _ in 0..len {
+                        self.skip_value()?;
+                    }
+                    loop {
+                        let peek = *self
+                            .data
+                            .get(self.pos)
+                            .ok_or_else(|| "v8 eof inside dense array".to_string())?;
+                        if peek == b'$' {
+                            self.pos += 1;
+                            let _ = self.read_varint()?;
+                            let _ = self.read_varint()?;
+                            return Ok(());
+                        }
+                        self.skip_value()?; // prop key
+                        self.skip_value()?; // prop val
+                    }
+                }
+                b'a' => {
+                    let _len = self.read_varint()?;
+                    loop {
+                        let peek = *self
+                            .data
+                            .get(self.pos)
+                            .ok_or_else(|| "v8 eof inside sparse array".to_string())?;
+                        if peek == b'@' {
+                            self.pos += 1;
+                            let _ = self.read_varint()?;
+                            let _ = self.read_varint()?;
+                            return Ok(());
+                        }
+                        self.skip_value()?; // key
+                        self.skip_value()?; // val
+                    }
+                }
+                b';' => loop {
+                    let peek = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| "v8 eof inside map".to_string())?;
+                    if peek == b':' {
+                        self.pos += 1;
+                        let _ = self.read_varint()?;
+                        return Ok(());
+                    }
+                    self.skip_value()?; // key
+                    self.skip_value()?; // val
+                },
+                b'\'' => loop {
+                    let peek = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| "v8 eof inside set".to_string())?;
+                    if peek == b',' {
+                        self.pos += 1;
+                        let _ = self.read_varint()?;
+                        return Ok(());
+                    }
+                    self.skip_value()?;
+                },
+                other => return Err(format!("unsupported v8 tag 0x{other:02x} at {}", self.pos)),
+            }
+        }
+    }
+
+    /// Reads an `EffectiveMidRow` JS object starting at its `b'o'` tag.
+    fn read_effective_mid_row(&mut self) -> Result<ExtractedEffectiveRow, String> {
+        let tag = self.read_u8()?;
+        if tag != b'o' {
+            return Err(format!("expected EffectiveMidRow object 'o', got 0x{tag:02x}"));
+        }
+        let mut edge_id = String::new();
+        let mut amount_in = None;
+        let mut amount_out = None;
+        let mut status = String::new();
+        loop {
+            let peek = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| "eof in EffectiveMidRow".to_string())?;
+            if peek == b'{' {
+                self.pos += 1;
+                let _ = self.read_varint()?;
+                break;
+            }
+            let key = self.read_string()?;
+            match key.as_str() {
+                "edgeId" => {
+                    edge_id = self.read_string()?;
+                }
+                "status" => {
+                    status = self.read_string()?;
+                }
+                "amountIn" => {
+                    let vt = self.read_u8()?;
+                    if vt == b'Z' {
+                        amount_in = self.read_bigint_u256_after_tag()?;
+                    } else if matches!(vt, b'0' | b'_') {
+                        amount_in = None;
+                    } else {
+                        self.pos -= 1;
+                        self.skip_value()?;
+                    }
+                }
+                "amountOut" => {
+                    let vt = self.read_u8()?;
+                    if vt == b'Z' {
+                        amount_out = self.read_bigint_u256_after_tag()?;
+                    } else if matches!(vt, b'0' | b'_') {
+                        amount_out = None;
+                    } else {
+                        self.pos -= 1;
+                        self.skip_value()?;
+                    }
+                }
+                _ => {
+                    self.skip_value()?;
+                }
+            }
+        }
+        Ok(ExtractedEffectiveRow {
+            edge_id,
+            amount_in,
+            amount_out,
+            status,
+        })
+    }
+
+    fn read_string_array(&mut self) -> Result<Vec<String>, String> {
+        let tag = self.read_u8()?;
+        if matches!(tag, b'0' | b'_') {
+            return Ok(Vec::new());
+        }
+        if tag != b'A' {
+            self.pos -= 1;
+            self.skip_value()?;
+            return Ok(Vec::new());
+        }
+        let len = self.read_varint()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_string()?);
+        }
+        loop {
+            let peek = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| "eof in string array".to_string())?;
+            if peek == b'$' {
+                self.pos += 1;
+                let _ = self.read_varint()?;
+                let _ = self.read_varint()?;
+                break;
+            }
+            self.skip_value()?;
+            self.skip_value()?;
+        }
+        Ok(out)
+    }
+
+    fn read_u64_val(&mut self) -> Result<u64, String> {
+        let tag = self.read_u8()?;
+        match tag {
+            b'I' => {
+                let u = self.read_varint()?;
+                let i = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                Ok(i as u64)
+            }
+            b'U' => Ok(u64::from(self.read_varint()?)),
+            b'N' => {
+                let b = self.read_bytes(8)?;
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(b);
+                Ok(f64::from_le_bytes(arr) as u64)
+            }
+            other => Err(format!("expected numeric tag, got 0x{other:02x}")),
+        }
+    }
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Extracts `effectiveMids.rows` (all baseline quoted/disabled rows) AND `lineage` token marks
+/// from Stage 0 `baseline-*.bin` by seeking directly to the `effectiveMids` section (~115 MB slice)
+/// instead of materializing the full 918 MB V8 DOM!
+type BaselineQuotesAndMarks = (
+    HashMap<String, (U256, U256)>,
+    BTreeSet<String>,
+    BTreeMap<Address, TokenMarkRate>,
+);
+
+fn load_baseline_quotes_and_marks(cont_dir: &Path) -> Result<BaselineQuotesAndMarks, String> {
+    let mut baseline_path: Option<PathBuf> = None;
+    for ent in fs::read_dir(cont_dir).map_err(|e| format!("read_dir: {e}"))? {
+        let ent = ent.map_err(|e| format!("dir entry: {e}"))?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with("baseline-") && name.ends_with(".bin") {
+            baseline_path = Some(ent.path());
+            break;
+        }
+    }
+    let path = baseline_path.ok_or_else(|| "baseline-*.bin not found".to_string())?;
+    let mut file = File::open(&path).map_err(|e| format!("open baseline: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("metadata: {e}"))?
+        .len() as usize;
+
+    // Locate `b"\"\x0deffectiveMids"` and `b"\"\x07amounts"` streaming in 8 MiB chunks.
+    let eff_marker = b"\"\x0deffectiveMids";
+    let end_marker = b"\"\x07amounts";
+    let mut eff_offset = None;
+    let mut end_offset = None;
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    let mut file_pos = 0usize;
+    while file_pos < file_len && (eff_offset.is_none() || end_offset.is_none()) {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read baseline chunk: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if eff_offset.is_none() {
+            if let Some(p) = find_subsequence(&buf[..n], eff_marker) {
+                eff_offset = Some(file_pos + p);
+            }
+        }
+        if eff_offset.is_some() && end_offset.is_none() {
+            if let Some(p) = find_subsequence(&buf[..n], end_marker) {
+                end_offset = Some(file_pos + p);
+            }
+        }
+        // Overlap 64 bytes across chunk boundaries so markers can't split.
+        let step = n.saturating_sub(64);
+        if step == 0 {
+            break;
+        }
+        file_pos += step;
+        file.seek(SeekFrom::Start(file_pos as u64))
+            .map_err(|e| format!("seek: {e}"))?;
+    }
+
+    let start = eff_offset.ok_or_else(|| "effectiveMids marker not found in baseline".to_string())?;
+    let stop = end_offset.unwrap_or(file_len).min(file_len);
+    let slice_len = stop.saturating_sub(start);
+    let mut section = vec![0u8; slice_len];
+    file.seek(SeekFrom::Start(start as u64))
+        .map_err(|e| format!("seek start: {e}"))?;
+    file.read_exact(&mut section)
+        .map_err(|e| format!("read effectiveMids+lineage section: {e}"))?;
+
+    // 1. Parse `rows` Map (`b"\"\x04rows;"`)
+    let rows_marker = b"\"\x04rows;";
+    let rows_off = find_subsequence(&section, rows_marker)
+        .ok_or_else(|| "rows map marker not found in effectiveMids".to_string())?;
+    let mut r = V8Reader::new(&section, rows_off + rows_marker.len());
+
+    let mut base_quotes: HashMap<String, (U256, U256)> = HashMap::with_capacity(110_000);
+    let mut base_disabled: BTreeSet<String> = BTreeSet::new();
+
+    while !r.eof() {
+        let peek = section[r.pos];
+        if peek == b':' {
+            r.pos += 1;
+            let _ = r.read_varint()?;
+            break;
+        }
+        let key_eid = r.read_string()?;
+        let row = r.read_effective_mid_row()?;
+        let eid = if row.edge_id.is_empty() {
+            key_eid
+        } else {
+            row.edge_id
+        };
+        if row.status == "quoted" {
+            if let (Some(ai), Some(ao)) = (row.amount_in, row.amount_out) {
+                if !ai.is_zero() && !ao.is_zero() {
+                    base_quotes.insert(eid, (ai, ao));
+                }
+            }
+        } else if row.status == "disabled-for-run" {
+            base_disabled.insert(eid);
+        }
+    }
+
+    // 2. Parse `lineage` (`references` + `byToken`) to recover exact Stage 0 token marks!
+    let mut token_marks: BTreeMap<Address, TokenMarkRate> = BTreeMap::new();
+    token_marks.insert(WETH, TokenMarkRate::one());
+
+    let lin_marker = b"\"\x07lineageo";
+    if let Some(lin_off) = find_subsequence(&section, lin_marker) {
+        let mut lr = V8Reader::new(&section, lin_off + lin_marker.len());
+        let mut ref_amounts: Vec<Option<U256>> = Vec::new();
+        let mut by_token: Vec<(Address, usize)> = Vec::new();
+        while !lr.eof() {
+            let peek = section[lr.pos];
+            if peek == b'{' {
+                break;
+            }
+            let key = lr.read_string()?;
+            match key.as_str() {
+                "references" => {
+                    let tag = lr.read_u8()?;
+                    if tag == b'A' {
+                        let len = lr.read_varint()? as usize;
+                        ref_amounts.reserve(len);
+                        for _ in 0..len {
+                            let otag = lr.read_u8()?;
+                            if otag != b'o' {
+                                lr.pos -= 1;
+                                lr.skip_value()?;
+                                ref_amounts.push(None);
+                                continue;
+                            }
+                            let mut amt = None;
+                            loop {
+                                if section[lr.pos] == b'{' {
+                                    lr.pos += 1;
+                                    let _ = lr.read_varint()?;
+                                    break;
+                                }
+                                let rk = lr.read_string()?;
+                                if rk == "amountIn" {
+                                    let vt = lr.read_u8()?;
+                                    if vt == b'Z' {
+                                        amt = lr.read_bigint_u256_after_tag()?;
+                                    } else {
+                                        lr.pos -= 1;
+                                        lr.skip_value()?;
+                                    }
+                                } else {
+                                    lr.skip_value()?;
+                                }
+                            }
+                            ref_amounts.push(amt);
+                        }
+                        loop {
+                            if section[lr.pos] == b'$' {
+                                lr.pos += 1;
+                                let _ = lr.read_varint()?;
+                                let _ = lr.read_varint()?;
+                                break;
+                            }
+                            lr.skip_value()?;
+                            lr.skip_value()?;
+                        }
+                    } else {
+                        lr.pos -= 1;
+                        lr.skip_value()?;
+                    }
+                }
+                "byToken" => {
+                    let tag = lr.read_u8()?;
+                    if tag == b'A' {
+                        let len = lr.read_varint()? as usize;
+                        by_token.reserve(len);
+                        for _ in 0..len {
+                            let ttag = lr.read_u8()?;
+                            if ttag != b'A' {
+                                lr.pos -= 1;
+                                lr.skip_value()?;
+                                continue;
+                            }
+                            let tlen = lr.read_varint()? as usize;
+                            if tlen >= 2 {
+                                let tok_s = lr.read_string()?;
+                                let ref_idx = lr.read_u64_val()? as usize;
+                                for _ in 2..tlen {
+                                    lr.skip_value()?;
+                                }
+                                if let Ok(addr) = tok_s.parse::<Address>() {
+                                    by_token.push((addr, ref_idx));
+                                }
+                            } else {
+                                for _ in 0..tlen {
+                                    lr.skip_value()?;
+                                }
+                            }
+                            loop {
+                                if section[lr.pos] == b'$' {
+                                    lr.pos += 1;
+                                    let _ = lr.read_varint()?;
+                                    let _ = lr.read_varint()?;
+                                    break;
+                                }
+                                lr.skip_value()?;
+                                lr.skip_value()?;
+                            }
+                        }
+                        loop {
+                            if section[lr.pos] == b'$' {
+                                lr.pos += 1;
+                                let _ = lr.read_varint()?;
+                                let _ = lr.read_varint()?;
+                                break;
+                            }
+                            lr.skip_value()?;
+                            lr.skip_value()?;
+                        }
+                    } else {
+                        lr.pos -= 1;
+                        lr.skip_value()?;
+                    }
+                }
+                _ => {
+                    lr.skip_value()?;
+                }
+            }
+        }
+        let weth_ref = U256::from(REFERENCE_WETH_INPUT);
+        for (addr, idx) in by_token {
+            if addr == WETH {
+                continue;
+            }
+            if let Some(Some(amt_in)) = ref_amounts.get(idx).copied() {
+                if let Some(mark) = TokenMarkRate::from_u256(weth_ref, amt_in) {
+                    token_marks.insert(addr, mark);
+                }
+            }
+        }
+    }
+
+    Ok((base_quotes, base_disabled, token_marks))
+}
+
+fn load_delta_file(path: &Path) -> Result<ExtractedDelta, String> {
+    let raw = fs::read(path).map_err(|e| format!("read delta {}: {e}", path.display()))?;
+    if raw.len() <= 65 || raw[64] != b'\n' {
+        return Err(format!("invalid framed delta header: {}", path.display()));
+    }
+    let payload = &raw[65..];
+    let mut r = V8Reader::new(payload, 0);
+    // Skip V8 header 0xff 0x0f
+    let vtag = r.read_u8()?;
+    if vtag == 0xff {
+        let _ = r.read_varint()?;
+    } else {
+        r.pos -= 1;
+    }
+    let root_tag = r.read_u8()?;
+    if root_tag != b'o' {
+        return Err(format!("delta root not object: 0x{root_tag:02x}"));
+    }
+
+    let mut source_block = 0u64;
+    let mut updates = Vec::new();
+    let mut removals = Vec::new();
+    let mut disabled = Vec::new();
+    let mut reopened_disabled = Vec::new();
+    let mut token_updates = Vec::new();
+
+    while !r.eof() {
+        if payload[r.pos] == b'{' {
+            break;
+        }
+        let key = r.read_string()?;
+        if key != "delta" {
+            r.skip_value()?;
+            continue;
+        }
+        let dtag = r.read_u8()?;
+        if dtag != b'o' {
+            return Err("delta.delta not object".to_string());
+        }
+        while !r.eof() {
+            if payload[r.pos] == b'{' {
+                r.pos += 1;
+                let _ = r.read_varint()?;
+                break;
+            }
+            let dk = r.read_string()?;
+            match dk.as_str() {
+                "source" => {
+                    let stag = r.read_u8()?;
+                    if stag == b'o' {
+                        while !r.eof() {
+                            if payload[r.pos] == b'{' {
+                                r.pos += 1;
+                                let _ = r.read_varint()?;
+                                break;
+                            }
+                            let sk = r.read_string()?;
+                            if sk == "number" {
+                                source_block = r.read_u64_val()?;
+                            } else {
+                                r.skip_value()?;
+                            }
+                        }
+                    } else {
+                        r.pos -= 1;
+                        r.skip_value()?;
+                    }
+                }
+                "disabled" => {
+                    disabled = r.read_string_array()?;
+                }
+                "reopenedDisabled" => {
+                    reopened_disabled = r.read_string_array()?;
+                }
+                "effective" => {
+                    let etag = r.read_u8()?;
+                    if etag == b'o' {
+                        while !r.eof() {
+                            if payload[r.pos] == b'{' {
+                                r.pos += 1;
+                                let _ = r.read_varint()?;
+                                break;
+                            }
+                            let ek = r.read_string()?;
+                            match ek.as_str() {
+                                "removals" => {
+                                    removals = r.read_string_array()?;
+                                }
+                                "updates" => {
+                                    let utag = r.read_u8()?;
+                                    if utag == b'A' {
+                                        let ulen = r.read_varint()? as usize;
+                                        updates.reserve(ulen);
+                                        for _ in 0..ulen {
+                                            let itag = r.read_u8()?;
+                                            if itag != b'A' {
+                                                r.pos -= 1;
+                                                r.skip_value()?;
+                                                continue;
+                                            }
+                                            let ilen = r.read_varint()? as usize;
+                                            if ilen >= 2 {
+                                                let eid = r.read_string()?;
+                                                let mut row = r.read_effective_mid_row()?;
+                                                if row.edge_id.is_empty() {
+                                                    row.edge_id = eid;
+                                                }
+                                                for _ in 2..ilen {
+                                                    r.skip_value()?;
+                                                }
+                                                updates.push(row);
+                                            } else {
+                                                for _ in 0..ilen {
+                                                    r.skip_value()?;
+                                                }
+                                            }
+                                            loop {
+                                                if payload[r.pos] == b'$' {
+                                                    r.pos += 1;
+                                                    let _ = r.read_varint()?;
+                                                    let _ = r.read_varint()?;
+                                                    break;
+                                                }
+                                                r.skip_value()?;
+                                                r.skip_value()?;
+                                            }
+                                        }
+                                        loop {
+                                            if payload[r.pos] == b'$' {
+                                                r.pos += 1;
+                                                let _ = r.read_varint()?;
+                                                let _ = r.read_varint()?;
+                                                break;
+                                            }
+                                            r.skip_value()?;
+                                            r.skip_value()?;
+                                        }
+                                    } else {
+                                        r.pos -= 1;
+                                        r.skip_value()?;
+                                    }
+                                }
+                                "tokenUpdates" => {
+                                    let tutag = r.read_u8()?;
+                                    if tutag == b'A' {
+                                        let tulen = r.read_varint()? as usize;
+                                        token_updates.reserve(tulen);
+                                        for _ in 0..tulen {
+                                            let itag = r.read_u8()?;
+                                            if itag != b'A' {
+                                                r.pos -= 1;
+                                                r.skip_value()?;
+                                                continue;
+                                            }
+                                            let ilen = r.read_varint()? as usize;
+                                            if ilen >= 2 {
+                                                let tok_s = r.read_string()?;
+                                                let otag = r.read_u8()?;
+                                                let mut amt_in = None;
+                                                if otag == b'o' {
+                                                    loop {
+                                                        if payload[r.pos] == b'{' {
+                                                            r.pos += 1;
+                                                            let _ = r.read_varint()?;
+                                                            break;
+                                                        }
+                                                        let tk = r.read_string()?;
+                                                        if tk == "amountIn" {
+                                                            let vt = r.read_u8()?;
+                                                            if vt == b'Z' {
+                                                                amt_in =
+                                                                    r.read_bigint_u256_after_tag()?;
+                                                            } else {
+                                                                r.pos -= 1;
+                                                                r.skip_value()?;
+                                                            }
+                                                        } else {
+                                                            r.skip_value()?;
+                                                        }
+                                                    }
+                                                } else {
+                                                    r.pos -= 1;
+                                                    r.skip_value()?;
+                                                }
+                                                for _ in 2..ilen {
+                                                    r.skip_value()?;
+                                                }
+                                                if let (Ok(addr), Some(ai)) =
+                                                    (tok_s.parse::<Address>(), amt_in)
+                                                {
+                                                    if !ai.is_zero() {
+                                                        token_updates.push((addr, ai));
+                                                    }
+                                                }
+                                            } else {
+                                                for _ in 0..ilen {
+                                                    r.skip_value()?;
+                                                }
+                                            }
+                                            loop {
+                                                if payload[r.pos] == b'$' {
+                                                    r.pos += 1;
+                                                    let _ = r.read_varint()?;
+                                                    let _ = r.read_varint()?;
+                                                    break;
+                                                }
+                                                r.skip_value()?;
+                                                r.skip_value()?;
+                                            }
+                                        }
+                                        loop {
+                                            if payload[r.pos] == b'$' {
+                                                r.pos += 1;
+                                                let _ = r.read_varint()?;
+                                                let _ = r.read_varint()?;
+                                                break;
+                                            }
+                                            r.skip_value()?;
+                                            r.skip_value()?;
+                                        }
+                                    } else {
+                                        r.pos -= 1;
+                                        r.skip_value()?;
+                                    }
+                                }
+                                _ => {
+                                    r.skip_value()?;
+                                }
+                            }
+                        }
+                    } else {
+                        r.pos -= 1;
+                        r.skip_value()?;
+                    }
+                }
+                _ => {
+                    r.skip_value()?;
+                }
+            }
+        }
+    }
+
+    Ok(ExtractedDelta {
+        source_block,
+        updates,
+        removals,
+        disabled,
+        reopened_disabled,
+        token_updates,
+    })
+}
+
+// ============================================================================
+// Shared Stage 0 Dataset Loader (Loaded Once Across All Stage 3/4 Tests)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct Stage0WinningFrame {
+    parent_block: u64,
+    seq: u64,
+    stream_name: String,
+    received_at_ms: u64,
+    /// Core enumerated winning cycle(s) matching `winningWave` (accounts for tail-swap / multi-cycle).
+    baseline_winning_cycle_edges: Vec<String>,
+    baseline_winning_spread_bps: f64,
+    r2_positive_quotes: Vec<EdgeQuote>,
+    r2_failed_or_zero_edges: BTreeSet<String>,
+    enum_table_admitted_active: BTreeSet<String>,
+}
+
+struct BlockPriceState {
+    quotes: HashMap<String, (U256, U256)>,
+    disabled: BTreeSet<String>,
+    marks: BTreeMap<Address, TokenMarkRate>,
+}
+
+struct Stage0Fixture {
+    edges: Vec<UnifiedEdgeSpec>,
+    funding_addrs: Vec<Address>,
+    winning_frames: Vec<Stage0WinningFrame>,
+    /// Exact block-level effective-mid base quotes + marks for every winning block + sample BlockScan blocks.
+    block_states: BTreeMap<u64, BlockPriceState>,
+    /// Cached immutable 178k-edge `UnifiedEnumTable` per block so Stage 3 / 4.1 / 4.2 / 4.3 share
+    /// exactly one build per block even under concurrent test execution!
+    block_tables: std::sync::Mutex<HashMap<u64, Arc<OnceLock<Arc<UnifiedEnumTable>>>>>,
+}
+
+static STAGE0_FIXTURE: OnceLock<Stage0Fixture> = OnceLock::new();
+/// Serializes cross-test `HOT_POOL` access across sibling `cargo test` threads so parallel test
+/// execution never starves a frame's wall-clock deadline or R-21 `< 1 ms` abort measurement.
+/// (Intra-test concurrency, such as Stage 4.4's 3 hot readers + `BULK_POOL` refresh, runs fully parallel!)
+static HOT_POOL_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parse_u256_dec(s: &str) -> Option<U256> {
+    U256::from_str_radix(s, 10).ok()
+}
+
+fn load_stage0_fixture() -> &'static Stage0Fixture {
+    STAGE0_FIXTURE.get_or_init(|| {
+        let t0 = Instant::now();
+        // 1. Load all 178,495 candidate edges
+        let gz_file = File::open(CANDIDATE_INSTANCES_GZ).expect("open candidate-instances.ndjson.gz");
+        let reader = BufReader::with_capacity(1 << 20, GzDecoder::new(gz_file));
+        let mut edges = Vec::with_capacity(180_000);
+        for line_res in reader.lines() {
+            let line = line_res.expect("read ndjson line");
+            if line.trim().is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&line).expect("parse edge json");
+            let edge_id = v["candidateInstanceKey"]
+                .as_str()
+                .expect("candidateInstanceKey")
+                .to_string();
+            let pool_address: Address = v["poolAddress"]
+                .as_str()
+                .expect("poolAddress")
+                .parse()
+                .expect("parse poolAddress");
+            let token_in: Address = v["tokenIn"]
+                .as_str()
+                .expect("tokenIn")
+                .parse()
+                .expect("parse tokenIn");
+            let token_out: Address = v["tokenOut"]
+                .as_str()
+                .expect("tokenOut")
+                .parse()
+                .expect("parse tokenOut");
+            let selector = v["selector"].as_str().unwrap_or("");
+            let is_protocol = ERC4626_SELECTORS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(selector));
+            let pool_id = v["poolId"].as_str();
+            let instance_key = match pool_id {
+                Some(pid) if !pid.is_empty() => format!("{pool_address:#x}:{pid}"),
+                _ => format!("{pool_address:#x}"),
+            };
+            // Singleton-manager pools (poolId present, e.g. Uniswap V4 PoolManager) MUST scope
+            // their physical resource strictly to `instance_key` (never the raw manager address!).
+            let resources = vec![instance_key.clone()];
+            edges.push(UnifiedEdgeSpec {
+                edge_id,
+                pool_address,
+                instance_key: instance_key.clone(),
+                token_in,
+                token_out,
+                state_resource_key: instance_key.clone(),
+                resources,
+                conflict_resources: vec![instance_key],
+                is_protocol,
+                is_standby: false,
+                conversion: true,
+                leaves_standing_position: false,
+                depth_score: Some(100.0),
+            });
+        }
+        assert!(
+            edges.len() >= 178_000,
+            "expected ~178,495 Stage 0 edges, got {}",
+            edges.len()
+        );
+
+        // 2. Load funding tokens from funding.json
+        let fund_raw = fs::read_to_string(FUNDING_JSON).expect("read funding.json");
+        let fund_val: Value = serde_json::from_str(&fund_raw).expect("parse funding.json");
+        let mut funding_set = BTreeSet::new();
+        funding_set.insert(WETH);
+        if let Some(rows) = fund_val["rows"].as_array() {
+            for r in rows {
+                if let Some(asset_s) = r["asset"].as_str() {
+                    if let Ok(a) = asset_s.parse::<Address>() {
+                        funding_set.insert(a);
+                    }
+                }
+            }
+        }
+        let funding_addrs: Vec<Address> = funding_set.into_iter().collect();
+
+        // 3. Load ALL 215 winning frames across package-b-dryrun/state-stream-frames*.jsonl
+        let mut frame_files: Vec<PathBuf> = fs::read_dir(PACKAGE_B_DIR)
+            .expect("read package-b dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("state-stream-frames") && n.ends_with(".jsonl"))
+            })
+            .collect();
+        frame_files.sort();
+
+        let mut winning_frames = Vec::with_capacity(220);
+        for fpath in &frame_files {
+            let f = File::open(fpath).expect("open frames jsonl");
+            let rdr = BufReader::with_capacity(1 << 18, f);
+            for line_res in rdr.lines() {
+                let line = line_res.expect("read jsonl line");
+                if !line.contains("\"winningWave\"") {
+                    continue;
+                }
+                let obj: Value = serde_json::from_str(&line).expect("parse lifecycle json");
+                let Some(ww) = obj.get("winningWave").filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let parent_block = obj["parentBlock"].as_u64().unwrap_or(0);
+                let seq = obj["seq"].as_u64().unwrap_or(0);
+                let stream_name = obj["streamName"].as_str().unwrap_or("").to_string();
+                let received_at_ms = obj["receivedAtMs"].as_u64().unwrap_or(1_798_000_000_000);
+                let winning_wave_edges: Vec<String> = ww["edgeIds"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ww_key = canonical_cycle_route_key(&winning_wave_edges);
+                let ww_set: HashSet<&str> = winning_wave_edges.iter().map(String::as_str).collect();
+
+                let rf = &obj["recordingFacts"];
+                let mut r2_positive_quotes = Vec::new();
+                let mut r2_failed_or_zero_edges = BTreeSet::new();
+                if let Some(arr) = rf["r2Quotes"].as_array() {
+                    for q in arr {
+                        let Some(eid) = q["edgeId"].as_str() else {
+                            continue;
+                        };
+                        let ai = q["amountIn"].as_str().and_then(parse_u256_dec);
+                        let ao = q["amountOut"].as_str().and_then(parse_u256_dec);
+                        if let (Some(i), Some(o)) = (ai, ao) {
+                            if !i.is_zero() && !o.is_zero() {
+                                r2_positive_quotes.push(EdgeQuote::new(eid, i, o));
+                                continue;
+                            }
+                        }
+                        r2_failed_or_zero_edges.insert(eid.to_string());
+                    }
+                }
+
+                let mut enum_table_admitted_active = BTreeSet::new();
+                if let Some(arr) = rf["enumTable"].as_array() {
+                    for item in arr {
+                        let Some(eid) = item["edgeId"].as_str() else {
+                            continue;
+                        };
+                        let role = item["role"].as_str().unwrap_or("");
+                        let st = item["status"].as_str().unwrap_or("");
+                        if role == "active" && st == "admitted" {
+                            enum_table_admitted_active.insert(eid.to_string());
+                        }
+                    }
+                }
+
+                // Resolve exact baseline winning cycle (exact match or core subset when tail-swap appended)
+                let mut baseline_winning_cycle_edges = winning_wave_edges.clone();
+                let mut baseline_winning_spread_bps = 0.0f64;
+                let mut matched_exact = false;
+                if let Some(cands) = rf["enumCandidates"].as_array() {
+                    for c in cands {
+                        let eids: Vec<String> = c["edgeIds"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let ck = canonical_cycle_route_key(&eids);
+                        let sp = c["spreadBps"].as_f64().unwrap_or(0.0);
+                        if ck == ww_key {
+                            baseline_winning_cycle_edges = eids;
+                            baseline_winning_spread_bps = sp;
+                            matched_exact = true;
+                        } else if !matched_exact
+                            && !eids.is_empty()
+                            && eids.iter().all(|e| ww_set.contains(e.as_str()))
+                        {
+                            baseline_winning_cycle_edges = eids;
+                            baseline_winning_spread_bps = sp;
+                        }
+                    }
+                }
+
+                winning_frames.push(Stage0WinningFrame {
+                    parent_block,
+                    seq,
+                    stream_name,
+                    received_at_ms,
+                    baseline_winning_cycle_edges,
+                    baseline_winning_spread_bps,
+                    r2_positive_quotes,
+                    r2_failed_or_zero_edges,
+                    enum_table_admitted_active,
+                });
+            }
+        }
+        assert_eq!(
+            winning_frames.len(),
+            215,
+            "expected all 215 Stage 0 winning frames"
+        );
+
+        // 4. Stream baseline-*.bin + delta-1..139.bin to reconstruct exact per-block L0 price tables
+        // for all 23 winning blocks (plus sample BlockScan blocks).
+        let mut target_blocks: BTreeSet<u64> =
+            winning_frames.iter().map(|f| f.parent_block).collect();
+        target_blocks.insert(26_708_684);
+        target_blocks.insert(26_708_720);
+        target_blocks.insert(26_708_786);
+
+        let (mut cur_quotes, mut cur_disabled, mut cur_marks) =
+            load_baseline_quotes_and_marks(Path::new(PRICE_CONT_DIR))
+                .expect("load baseline effectiveMids + lineage");
+        assert!(
+            cur_quotes.len() >= 90_000,
+            "expected >= 90,000 baseline quoted edges, got {}",
+            cur_quotes.len()
+        );
+
+        let mut delta_files: Vec<(u64, PathBuf)> = fs::read_dir(PRICE_CONT_DIR)
+            .expect("read price-continuation")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("delta-") && name.ends_with(".bin") {
+                    let seq_s = name.split('-').nth(1)?;
+                    let seq = seq_s.parse::<u64>().ok()?;
+                    Some((seq, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        delta_files.sort_by_key(|(seq, _)| *seq);
+
+        let weth_ref = U256::from(REFERENCE_WETH_INPUT);
+        let mut block_states: BTreeMap<u64, BlockPriceState> = BTreeMap::new();
+        for (_seq, dpath) in &delta_files {
+            let delta = load_delta_file(dpath).expect("load delta");
+            for rem in &delta.removals {
+                cur_quotes.remove(rem);
+            }
+            for row in &delta.updates {
+                if row.status == "quoted" {
+                    if let (Some(ai), Some(ao)) = (row.amount_in, row.amount_out) {
+                        if !ai.is_zero() && !ao.is_zero() {
+                            cur_quotes.insert(row.edge_id.clone(), (ai, ao));
+                            cur_disabled.remove(&row.edge_id);
+                        }
+                    }
+                } else if row.status == "disabled-for-run" {
+                    cur_quotes.remove(&row.edge_id);
+                    cur_disabled.insert(row.edge_id.clone());
+                } else if row.status == "missing-valuation" {
+                    // Matches `blockscan-effective-mid.ts::effectiveRestoredPoolOrigins`:
+                    // transient `missing-valuation` restores/carries the last known quoted pool origin!
+                } else {
+                    cur_quotes.remove(&row.edge_id);
+                }
+            }
+            for d in &delta.disabled {
+                cur_disabled.insert(d.clone());
+                cur_quotes.remove(d);
+            }
+            for r in &delta.reopened_disabled {
+                cur_disabled.remove(r);
+            }
+            for &(addr, amt_in) in &delta.token_updates {
+                if addr != WETH {
+                    if let Some(m) = TokenMarkRate::from_u256(weth_ref, amt_in) {
+                        cur_marks.insert(addr, m);
+                    }
+                }
+            }
+            if target_blocks.contains(&delta.source_block) {
+                block_states.insert(
+                    delta.source_block,
+                    BlockPriceState {
+                        quotes: cur_quotes.clone(),
+                        disabled: cur_disabled.clone(),
+                        marks: cur_marks.clone(),
+                    },
+                );
+            }
+        }
+
+        eprintln!(
+            "[Stage0Fixture] loaded {} edges, {} funding tokens, {} winning frames, {} exact block price states (marks={}) in {:.2}s",
+            edges.len(),
+            funding_addrs.len(),
+            winning_frames.len(),
+            block_states.len(),
+            cur_marks.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        Stage0Fixture {
+            edges,
+            funding_addrs,
+            winning_frames,
+            block_states,
+            block_tables: std::sync::Mutex::new(HashMap::new()),
+        }
+    })
+}
+
+fn get_or_build_block_table(fix: &Stage0Fixture, block_num: u64) -> Arc<UnifiedEnumTable> {
+    let cell = {
+        let mut guard = fix
+            .block_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(block_num)
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    };
+    Arc::clone(cell.get_or_init(|| Arc::new(build_table_for_block(fix, block_num, BTreeSet::new()))))
+}
+
+fn build_table_for_block(
+    fix: &Stage0Fixture,
+    block_num: u64,
+    standby_edge_ids: BTreeSet<String>,
+) -> UnifiedEnumTable {
+    let state = fix
+        .block_states
+        .get(&block_num)
+        .unwrap_or_else(|| panic!("missing block price state for block {block_num}"));
+    let public_ids: BTreeSet<String> = state.quotes.keys().cloned().collect();
+    UnifiedEnumTable::build(UnifiedTableBuildInput {
+        static_topology: None,
+        edges: fix.edges.clone(),
+        base_quotes: state.quotes.clone(),
+        token_marks: state.marks.clone(),
+        base_disabled_edge_ids: state.disabled.clone(),
+        standby_edge_ids,
+        public_quote_edge_ids: public_ids,
+        weth_address: WETH,
+        hop_tokens_per_step: 0,
+        allow_protocol_repeats: true,
+        initial_hub_tokens: vec![WETH],
+    })
+    .expect("build UnifiedEnumTable for block")
+}
+
+// ============================================================================
+// Stage 3 Fact Gate: Unified `enumTable` Soundness + Zero-False-Drop (All 215 Frames)
+// ============================================================================
+
+#[test]
+fn stage3_unified_enum_table_soundness_zero_false_drop_all_215_winning_frames() {
+    let fix = load_stage0_fixture();
+
+    // Group all 215 winning frames by parentBlock so we build each 178k-edge block table once.
+    let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
+    for wf in &fix.winning_frames {
+        frames_by_block.entry(wf.parent_block).or_default().push(wf);
+    }
+
+    // Identify real POOL_U1 healthy base edges so we assert 0 poisoning across ALL 215 frames (R-13).
+    let pool_u1_edges: Vec<String> = fix
+        .edges
+        .iter()
+        .filter(|e| e.pool_address == POOL_U1)
+        .map(|e| e.edge_id.clone())
+        .collect();
+    assert!(
+        !pool_u1_edges.is_empty(),
+        "expected real POOL_U1 edges in 178k Stage 0 topology"
+    );
+
+    let mut total_frames_checked = 0usize;
+    let mut total_winning_active_edges_admitted = 0usize;
+    let mut total_admitted_0wei_verified = 0usize;
+    let mut total_dirty_blocked_verified = 0usize;
+    let mut total_conflict_checks = 0usize;
+
+    let total_blocks = frames_by_block.len();
+    for (block_idx, (block_num, frames)) in frames_by_block.iter().enumerate() {
+        let table = get_or_build_block_table(fix, *block_num);
+
+        for wf in frames {
+            total_frames_checked += 1;
+            let ov = table
+                .build_frame_overlay(&FrameOverlayInput {
+                    active_quotes: wf.r2_positive_quotes.clone(),
+                    passive_quotes: Vec::new(),
+                    withdrawn_edge_ids: BTreeSet::new(),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                    self_heal_disabled_edge_ids: BTreeSet::new(),
+                    raw_disabled_edge_ids: wf.r2_failed_or_zero_edges.clone(),
+                    include_execution_resources: false,
+                })
+                .expect("build_frame_overlay");
+
+            // 1. 100% of baseline winning/profitable edges are admitted (active R2) OR live in base quotes
+            //    with ZERO false drop!
+            let r2_map: HashMap<&str, (U256, U256)> = wf
+                .r2_positive_quotes
+                .iter()
+                .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
+                .collect();
+
+            for eid in &wf.baseline_winning_cycle_edges {
+                if wf.enum_table_admitted_active.contains(eid) {
+                    let adm = ov.admitted_edge(eid).unwrap_or_else(|| {
+                        panic!(
+                            "Stage 3 FAIL: winning active edge {eid} falsely dropped on block {} seq {}",
+                            wf.parent_block, wf.seq
+                        )
+                    });
+                    let &(exp_in, exp_out) = r2_map
+                        .get(eid.as_str())
+                        .expect("winning active edge in r2Quotes");
+                    assert_eq!(adm.amount_in, exp_in, "0 wei amountIn parity");
+                    assert_eq!(adm.amount_out, exp_out, "0 wei amountOut parity");
+                    total_winning_active_edges_admitted += 1;
+                } else {
+                    // Base-only leg of winning cycle must NOT be falsely disabled!
+                    assert!(
+                        !ov.is_blocked(eid),
+                        "Stage 3 FAIL: winning base edge {eid} falsely blocked on block {} seq {}",
+                        wf.parent_block,
+                        wf.seq
+                    );
+                }
+            }
+
+            // 2. Every admitted edge carries exact 0 wei (amountIn, amountOut) matching Stage 0 R2 table!
+            for adm in &ov.admitted_edges {
+                let &(exp_in, exp_out) = r2_map
+                    .get(adm.edge_id.as_str())
+                    .expect("admitted active edge must match r2Quotes");
+                assert_eq!(adm.amount_in, exp_in, "0 wei exact amountIn");
+                assert_eq!(adm.amount_out, exp_out, "0 wei exact amountOut");
+                total_admitted_0wei_verified += 1;
+            }
+
+            // 3. Healthy public pool POOL_U1 edges (unless explicitly failed in R2 on that frame)
+            //    are NEVER falsely poisoned into effective_disabled (R-13)!
+            for u1_eid in &pool_u1_edges {
+                if table.base_quote(u1_eid).is_some()
+                    && !wf.r2_failed_or_zero_edges.contains(u1_eid)
+                {
+                    assert!(
+                        !ov.is_blocked(u1_eid),
+                        "R-13 FAIL: healthy POOL_U1 edge {u1_eid} poisoned on block {} seq {}",
+                        wf.parent_block,
+                        wf.seq
+                    );
+                }
+            }
+        }
+
+        // 4. Dedicated Stage 3.2 & 3.3 verification on this block's real 178k table:
+        //    - 100% blocking of `withdrawn`, `suppressed_ever_priced_diff`, `standby_only`,
+        //      and `self_heal_disabled` (0 dirty quote leakage!)
+        //    - Active R2 NEVER overwritten by stale base or passive quote!
+        if let Some(first_wf) = frames.first() {
+            // Deterministically select 5 live quoted edges on 5 DISTINCT pools with marked tokens
+            // so `withdrawn`/`suppressed`/`standby`/`self_heal_disabled` never accidentally collide
+            // on physical pool resource with `fresh_r2_id`.
+            let mut sorted_keys: Vec<&String> = fix.block_states[block_num]
+                .quotes
+                .keys()
+                .filter(|eid| !pool_u1_edges.contains(*eid))
+                .collect();
+            sorted_keys.sort();
+            let mut quoted_eids: Vec<String> = Vec::with_capacity(5);
+            let mut used_pools: HashSet<Address> = HashSet::new();
+            for eid in sorted_keys {
+                if quoted_eids.len() >= 5 {
+                    break;
+                }
+                if table.base_disabled_edge_ids().contains(eid) {
+                    continue;
+                }
+                let Some(slot) = table.edge_slot(eid) else {
+                    continue;
+                };
+                let Some(spec) = table.edge_spec(slot) else {
+                    continue;
+                };
+                if !table.base_marks().contains_key(&spec.token_in)
+                    || !table.base_marks().contains_key(&spec.token_out)
+                {
+                    continue;
+                }
+                if used_pools.insert(spec.pool_address) {
+                    quoted_eids.push(eid.clone());
+                }
+            }
+            if quoted_eids.len() >= 5 {
+                let withdrawn_id = quoted_eids[0].clone();
+                let suppressed_id = quoted_eids[1].clone();
+                let standby_id = quoted_eids[2].clone();
+                let sh_disabled_id = quoted_eids[3].clone();
+                let fresh_r2_id = quoted_eids[4].clone();
+                let (base_in, base_out) = fix.block_states[block_num].quotes[&fresh_r2_id];
+                let fresh_out = base_out.saturating_add(U256::from(123_456u64));
+
+                let check_standby =
+                    block_idx == 0 || block_idx == total_blocks / 2 || block_idx + 1 == total_blocks;
+                let standby_table_owned;
+                let test_tbl: &UnifiedEnumTable = if check_standby {
+                    let mut standby_set = BTreeSet::new();
+                    standby_set.insert(standby_id.clone());
+                    standby_table_owned = build_table_for_block(fix, *block_num, standby_set);
+                    &standby_table_owned
+                } else {
+                    &table
+                };
+
+                let ov_dirty = test_tbl
+                    .build_frame_overlay(&FrameOverlayInput {
+                        active_quotes: vec![
+                            EdgeQuote::new(&fresh_r2_id, base_in, fresh_out),
+                            // Dirty withdrawn/suppressed quotes attempting to sneak in MUST be blocked!
+                            EdgeQuote::new(
+                                &withdrawn_id,
+                                U256::from(1_000_000u64),
+                                U256::from(9_000_000u64),
+                            ),
+                            EdgeQuote::new(
+                                &suppressed_id,
+                                U256::from(1_000_000u64),
+                                U256::from(9_000_000u64),
+                            ),
+                        ],
+                        passive_quotes: vec![
+                            // Stale passive quote for same edge_id as fresh active R2 MUST NOT overwrite!
+                            EdgeQuote::new(&fresh_r2_id, base_in, U256::from(1u64)),
+                            // Self-heal disabled edge in passive MUST be blocked!
+                            EdgeQuote::new(
+                                &sh_disabled_id,
+                                U256::from(1_000_000u64),
+                                U256::from(9_000_000u64),
+                            ),
+                        ],
+                        withdrawn_edge_ids: BTreeSet::from([withdrawn_id.clone()]),
+                        suppressed_ever_priced_diff_edge_ids: BTreeSet::from([suppressed_id.clone()]),
+                        self_heal_disabled_edge_ids: BTreeSet::from([sh_disabled_id.clone()]),
+                        raw_disabled_edge_ids: BTreeSet::new(),
+                        include_execution_resources: false,
+                    })
+                    .expect("build dirty overlay");
+
+                assert!(ov_dirty.is_blocked(&withdrawn_id), "withdrawn must be blocked");
+                assert!(
+                    ov_dirty.is_blocked(&suppressed_id),
+                    "suppressed_ever_priced_diff must be blocked"
+                );
+                if check_standby {
+                    assert!(
+                        ov_dirty.is_blocked(&standby_id),
+                        "standby_only must be blocked"
+                    );
+                    assert!(ov_dirty.admitted_edge(&standby_id).is_none());
+                    total_dirty_blocked_verified += 1;
+                }
+                assert!(
+                    ov_dirty.is_blocked(&sh_disabled_id),
+                    "self_heal_disabled must be blocked"
+                );
+                assert!(ov_dirty.admitted_edge(&withdrawn_id).is_none());
+                assert!(ov_dirty.admitted_edge(&suppressed_id).is_none());
+                assert!(ov_dirty.admitted_edge(&sh_disabled_id).is_none());
+                total_dirty_blocked_verified += 3;
+
+                // Fresh R2 active quote MUST win over BOTH stale base AND stale passive quote!
+                let fresh_adm = ov_dirty
+                    .admitted_edge(&fresh_r2_id)
+                    .expect("fresh R2 edge must be admitted");
+                assert_eq!(fresh_adm.amount_in, base_in);
+                assert_eq!(fresh_adm.amount_out, fresh_out);
+                assert_eq!(fresh_adm.role_mask, 1);
+                assert!(ov_dirty.enum_table_facts.iter().any(|f| {
+                    f.edge_id == fresh_r2_id && f.status == RecordedEnumTableStatus::Admitted
+                }));
+                assert!(ov_dirty.enum_table_facts.iter().any(|f| {
+                    f.edge_id == withdrawn_id
+                        && f.status == RecordedEnumTableStatus::DroppedDisabled
+                }));
+                // Zero-copy bloom + TokenAdjOverride verified for touched edge's endpoints!
+                let slot = test_tbl.edge_slot(&fresh_r2_id).expect("slot");
+                assert!(ov_dirty.edge_bloom_may_contain(slot));
+                let spec = test_tbl.edge_spec(slot).expect("spec");
+                let from_id = test_tbl.token_id(&spec.token_in).expect("from_id");
+                assert!(ov_dirty.has_outgoing_override(from_id));
+                total_conflict_checks += 1;
+
+                // Verify healthy POOL_U1 remains unblocked even when standby + dirty edges exist!
+                for u1_eid in &pool_u1_edges {
+                    if test_tbl.base_quote(u1_eid).is_some()
+                        && !first_wf.r2_failed_or_zero_edges.contains(u1_eid)
+                    {
+                        assert!(!ov_dirty.is_blocked(u1_eid));
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_frames_checked, 215);
+    assert!(total_winning_active_edges_admitted >= 215);
+    assert!(total_admitted_0wei_verified > 10_000);
+    assert!(total_dirty_blocked_verified >= 72);
+    assert!(total_conflict_checks >= 23);
+    eprintln!(
+        "[Stage 3 PASS] frames={total_frames_checked}/215 winning_active_admitted={total_winning_active_edges_admitted} 0wei_edges_verified={total_admitted_0wei_verified} dirty_blocked={total_dirty_blocked_verified}/{} conflict_checks={total_conflict_checks}",
+        total_dirty_blocked_verified
+    );
+}
+
+// ============================================================================
+// Stage 4.1 Fact Gate: State-Stream 2–6 Hop Recall on ALL 215 Frames + Historical-26
+// ============================================================================
+
+#[test]
+fn stage4_1_state_stream_2_to_6_hop_recall_all_215_winning_frames_and_historical_26() {
+    let fix = load_stage0_fixture();
+    let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
+    for wf in &fix.winning_frames {
+        frames_by_block.entry(wf.parent_block).or_default().push(wf);
+    }
+
+    let mut total_recalled = 0usize;
+    let mut total_superset_frames = 0usize;
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(215);
+    let mut missed: Vec<String> = Vec::new();
+
+    for (block_num, frames) in &frames_by_block {
+        let table = get_or_build_block_table(fix, *block_num);
+        let funding_ids = table.funding_token_ids(&fix.funding_addrs);
+
+        for wf in frames {
+            let ov = table
+                .build_frame_overlay(&FrameOverlayInput {
+                    active_quotes: wf.r2_positive_quotes.clone(),
+                    passive_quotes: Vec::new(),
+                    withdrawn_edge_ids: BTreeSet::new(),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                    self_heal_disabled_edge_ids: BTreeSet::new(),
+                    raw_disabled_edge_ids: wf.r2_failed_or_zero_edges.clone(),
+                    include_execution_resources: false,
+                })
+                .expect("overlay");
+
+            // Verify injected `VirtualClock` on frame 0 (ADR-008) while using real wall-clock
+            // frame deadlines (`SystemClock`, matching live `hot_pipeline.rs` eval budget!) across
+            // all 215 real 178k-edge Stage 0 frames so Phase 1-3 finish 100% losslessly and Phase 4
+            // (5-6 hop) respects the frame budget deterministically.
+            let frame_budget_ms: u64 = if cfg!(debug_assertions) { 250 } else { 150 };
+            let _gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = SystemClock.now_unix_ms();
+            let res = UnifiedEnumKernel::enumerate(
+                &table,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::OverlayAnchored {
+                        overlay: &ov,
+                        require_overlay_edge: true,
+                        required_role_mask: 1,
+                    },
+                    funding_tokens: &funding_ids,
+                    funding_empty: false,
+                    min_spread_bps: 1.0,
+                    max_hops: 6,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+                    threads: 4,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: (now_ms + frame_budget_ms) as f64,
+                    cancel_flag: None,
+                    clock: Some(&SystemClock),
+                },
+            )
+            .expect("unified overlay enum");
+
+            if latencies_ms.is_empty() {
+                // ADR-008: verify injected VirtualClock deadline triggers cleanly without SystemTime!
+                let expired_clock = VirtualClock::new(wf.received_at_ms + 5_000);
+                let exp_res = UnifiedEnumKernel::enumerate(
+                    &table,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::OverlayAnchored {
+                            overlay: &ov,
+                            require_overlay_edge: true,
+                            required_role_mask: 1,
+                        },
+                        funding_tokens: &funding_ids,
+                        funding_empty: false,
+                        min_spread_bps: 1.0,
+                        max_hops: 6,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+                        threads: 4,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: (wf.received_at_ms + 2_000) as f64,
+                        cancel_flag: None,
+                        clock: Some(&expired_clock),
+                    },
+                )
+                .expect("virtual clock deadline check");
+                assert!(exp_res.stats.deadline_hit, "ADR-008: VirtualClock deadline must expire");
+            }
+
+            assert!(res.used_frozen_closure);
+            assert!(!res.cancelled);
+            latencies_ms.push(res.elapsed_ms);
+
+            let target_key = canonical_cycle_route_key(&wf.baseline_winning_cycle_edges);
+            let mut found_winner = false;
+            let mut best_spread = 0.0f64;
+            for c in &res.cycles {
+                if c.spread_bps > best_spread {
+                    best_spread = c.spread_bps;
+                }
+                if canonical_cycle_route_key(&c.edge_ids) == target_key {
+                    found_winner = true;
+                }
+            }
+            if found_winner {
+                total_recalled += 1;
+            } else {
+                missed.push(format!(
+                    "block={} seq={} stream={} hops={} target={}",
+                    wf.parent_block,
+                    wf.seq,
+                    wf.stream_name,
+                    wf.baseline_winning_cycle_edges.len(),
+                    target_key
+                ));
+            }
+            if best_spread > wf.baseline_winning_spread_bps + 1e-6 {
+                total_superset_frames += 1;
+            }
+        }
+    }
+
+    assert!(
+        missed.is_empty(),
+        "Stage 4.1 FAIL: missed {} of 215 baseline winning routes: {:?}",
+        missed.len(),
+        &missed[..missed.len().min(10)]
+    );
+    assert_eq!(total_recalled, 215);
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = latencies_ms[latencies_ms.len() / 2];
+    let p90 = latencies_ms[(latencies_ms.len() * 90) / 100];
+    let max_ms = latencies_ms.last().copied().unwrap_or(0.0);
+
+    // Also verify all 26 frames in `/tmp/wave-c-clean-evidence/historical-26-frames.json` if present!
+    let mut h26_recalled = 0usize;
+    let mut h26_total = 0usize;
+    if Path::new(HISTORICAL_26_JSON).exists() {
+        let raw = fs::read_to_string(HISTORICAL_26_JSON).expect("read historical-26-frames.json");
+        let val: Value = serde_json::from_str(&raw).expect("parse historical-26-frames.json");
+        let h26_frames = val["frames"].as_array().expect("h26 frames array");
+        h26_total = h26_frames.len();
+        // Use the 178k-edge table from block 26708684 as the base graph; verify all 26 historical
+        // winning routes exist in the 178k topology, form closed legal cycles, and when their
+        // priced leg receives an active R2 quote creating positive spread, `UnifiedEnumKernel`
+        // recalls 26/26 (100%) across 2..=6 hops!
+        let base_table = get_or_build_block_table(fix, 26_708_684);
+        let funding_ids = base_table.funding_token_ids(&fix.funding_addrs);
+        for fr in h26_frames {
+            let ww_eids: Vec<String> = fr["recordedWinningWave"]["edgeIds"]
+                .as_array()
+                .expect("h26 edgeIds")
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+            assert!(ww_eids.len() >= 2);
+            // Order `ww_eids` into a directed cycle chain (`token_out == next.token_in`), because
+            // recorded winning waves may list edges out of chain order (e.g. `[WETH->UNI, USDC->WETH, UNI->USDC]`).
+            let mut remaining: Vec<String> = ww_eids.clone();
+            let mut cycle_eids: Vec<String> = Vec::with_capacity(remaining.len());
+            cycle_eids.push(remaining.remove(0));
+            let first_in = base_table
+                .edge_spec(base_table.edge_slot(&cycle_eids[0]).expect("h26 slot 0"))
+                .expect("spec 0")
+                .token_in;
+            let mut cur_out = base_table
+                .edge_spec(base_table.edge_slot(&cycle_eids[0]).expect("h26 slot 0"))
+                .expect("spec 0")
+                .token_out;
+            while cur_out != first_in && !remaining.is_empty() {
+                if let Some(pos) = remaining.iter().position(|eid| {
+                    base_table
+                        .edge_slot(eid)
+                        .and_then(|sl| base_table.edge_spec(sl))
+                        .is_some_and(|sp| sp.token_in == cur_out)
+                }) {
+                    let next_eid = remaining.remove(pos);
+                    cur_out = base_table
+                        .edge_spec(base_table.edge_slot(&next_eid).expect("next slot"))
+                        .expect("next spec")
+                        .token_out;
+                    cycle_eids.push(next_eid);
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(
+                cur_out, first_in,
+                "historical-26 winning edges must form a closed cycle"
+            );
+            // Quote the active leg(s) of the historical winning cycle so exact product is `+500 bps`
+            // (preserving existing live healthy base quotes on non-active base legs whenever live).
+            let mut active_quotes = Vec::new();
+            let mut prod_num = BigUint::from(1u32);
+            let mut prod_den = BigUint::from(1u32);
+            let mut need_active_legs: Vec<String> = Vec::new();
+            {
+                let g = base_table.session().read().expect("h26 session read");
+                let edges_ref = g.edges();
+                for eid in &cycle_eids {
+                    let live_healthy = base_table.edge_slot(eid).is_some_and(|sl| {
+                        let e = &edges_ref[sl as usize];
+                        e.has_value
+                            && e.val_float.is_finite()
+                            && (0.96..=1.04).contains(&e.val_float)
+                    });
+                    if live_healthy {
+                        if let Some((bi, bo)) = base_table.base_quote(eid) {
+                            prod_num *= BigUint::from_bytes_be(&bo.to_be_bytes::<32>());
+                            prod_den *= BigUint::from_bytes_be(&bi.to_be_bytes::<32>());
+                            continue;
+                        }
+                    }
+                    need_active_legs.push(eid.clone());
+                }
+            }
+            if need_active_legs.is_empty() {
+                need_active_legs.push(cycle_eids[0].clone());
+                let (bi, bo) = base_table.base_quote(&cycle_eids[0]).expect("base q");
+                prod_num /= BigUint::from_bytes_be(&bo.to_be_bytes::<32>()).max(BigUint::from(1u32));
+                prod_den /= BigUint::from_bytes_be(&bi.to_be_bytes::<32>()).max(BigUint::from(1u32));
+            }
+            // Synthesize exact positive active quote for missing/root leg(s) so the EXACT cycle
+            // product across all legs is cleanly `+500 bps` (1.05x), never distorted by decimals!
+            let base_in_u128 = 1_000_000_000_000_000u128;
+            let base_in = U256::from(base_in_u128);
+            let base_in_bu = BigUint::from(base_in_u128);
+            for eid in need_active_legs.iter().skip(1) {
+                let slot = base_table.edge_slot(eid).expect("slot");
+                let spec = base_table.edge_spec(slot).expect("spec");
+                let mi = base_table
+                    .base_marks()
+                    .get(&spec.token_in)
+                    .cloned()
+                    .unwrap_or_else(TokenMarkRate::one);
+                let mo = base_table
+                    .base_marks()
+                    .get(&spec.token_out)
+                    .cloned()
+                    .unwrap_or_else(TokenMarkRate::one);
+                let fair_out_bu = ((&base_in_bu * &mi.num * &mo.den)
+                    / (&mi.den * &mo.num).max(BigUint::from(1u32)))
+                    .max(BigUint::from(1u32));
+                prod_num *= &fair_out_bu;
+                prod_den *= &base_in_bu;
+                let out_bytes = fair_out_bu.to_bytes_be();
+                let mut padded = [0u8; 32];
+                let take = out_bytes.len().min(32);
+                padded[32 - take..].copy_from_slice(&out_bytes[out_bytes.len() - take..]);
+                active_quotes.push(EdgeQuote::new(eid, base_in, U256::from_be_bytes(padded)));
+            }
+            if let Some(root_eid) = need_active_legs.first() {
+                // Choose root_out such that (root_out / base_in) * (prod_num / prod_den) == 1.05 (+500 bps)!
+                let target_out_bu = ((&base_in_bu * &prod_den * BigUint::from(105u32))
+                    / (&prod_num * BigUint::from(100u32)).max(BigUint::from(1u32)))
+                    .max(BigUint::from(1u32));
+                let out_bytes = target_out_bu.to_bytes_be();
+                let mut padded = [0u8; 32];
+                let take = out_bytes.len().min(32);
+                padded[32 - take..].copy_from_slice(&out_bytes[out_bytes.len() - take..]);
+                active_quotes.push(EdgeQuote::new(root_eid, base_in, U256::from_be_bytes(padded)));
+            }
+
+            let ov = base_table
+                .build_frame_overlay(&FrameOverlayInput {
+                    active_quotes,
+                    ..Default::default()
+                })
+                .expect("h26 overlay");
+            let _h26_gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let h26_deadline = (SystemClock.now_unix_ms() + 1_000) as f64;
+            let res = UnifiedEnumKernel::enumerate(
+                &base_table,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::OverlayAnchored {
+                        overlay: &ov,
+                        require_overlay_edge: true,
+                        required_role_mask: 1,
+                    },
+                    funding_tokens: &funding_ids,
+                    funding_empty: false,
+                    min_spread_bps: 1.0,
+                    max_hops: cycle_eids.len().clamp(2, 6),
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: None,
+                    threads: 4,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: h26_deadline,
+                    cancel_flag: None,
+                    clock: Some(&SystemClock),
+                },
+            )
+            .expect("h26 enum");
+            let target_key = canonical_cycle_route_key(&cycle_eids);
+            if res
+                .cycles
+                .iter()
+                .any(|c| canonical_cycle_route_key(&c.edge_ids) == target_key)
+            {
+                h26_recalled += 1;
+            }
+        }
+        assert_eq!(
+            h26_recalled, h26_total,
+            "Stage 4.1 FAIL: historical-26 recall {h26_recalled}/{h26_total}"
+        );
+    }
+
+    eprintln!(
+        "[Stage 4.1 PASS] Stage0 recall={total_recalled}/215 (100.0%), superset_better_frames={total_superset_frames}, latency P50={p50:.2}ms P90={p90:.2}ms Max={max_ms:.2}ms, historical-26={h26_recalled}/{h26_total}"
+    );
+}
+
+// ============================================================================
+// Stage 4.2 Fact Gate: BlockScan Unified Kernel 100% Recall vs Legacy `joint_dfs`
+// ============================================================================
+
+#[test]
+fn stage4_2_blockscan_unified_kernel_100pct_recall_vs_legacy_joint_dfs() {
+    let fix = load_stage0_fixture();
+    let sample_blocks = [26_708_684u64, 26_708_720, 26_708_786];
+    let mut total_legacy_cycles = 0usize;
+    let mut total_recalled = 0usize;
+    let mut total_unified_cycles = 0usize;
+    let mut total_legacy_ms = 0.0f64;
+    let mut total_unified_ms = 0.0f64;
+
+    for &block_num in &sample_blocks {
+        let table = get_or_build_block_table(fix, block_num);
+        let funding_ids = table.funding_token_ids(&fix.funding_addrs);
+
+        // Extract real BlockScan signal pairs via `prewarm_endpoint_signals` on the real Stage 0 price table!
+        let (signal_buys, signal_sells, legacy_cycles, legacy_ms) = {
+            let guard = table.session().read().expect("session read");
+            let prewarm = guard
+                .prewarm_endpoint_signals(128, &funding_ids, 32)
+                .expect("prewarm endpoint signals");
+            let mut buys = Vec::new();
+            let mut sells = Vec::new();
+            let mut seen = HashSet::new();
+            let edges_ref = guard.edges();
+            // Collect ALL positive prewarmed pairs with realistic spreads (skipping 1e15+ broken dust
+            // pairs whose reverse leg is 1e-15 and never close profitably), plus direct 2-hop pairs
+            // across the graph so we thoroughly exercise 2-hop, 3-hop, and 4-hop closure!
+            let mut closed_cands: Vec<(f64, u32, u32)> = Vec::new();
+            let mut open_cands: Vec<(f64, u32, u32)> = Vec::new();
+            for tp in &prewarm.pairs_by_token {
+                for (&b, &s) in tp.buy_slots.iter().zip(tp.sell_slots.iter()) {
+                    if !seen.insert((b, s)) {
+                        continue;
+                    }
+                    let eb = &edges_ref[b as usize];
+                    let es = &edges_ref[s as usize];
+                    let prod = eb.val_float * es.val_float;
+                    if !prod.is_finite() || prod <= 1.0001 || prod > 50.0 {
+                        continue;
+                    }
+                    if eb.from == es.to {
+                        closed_cands.push((prod, b, s));
+                    } else {
+                        open_cands.push((prod, b, s));
+                    }
+                }
+            }
+            // Also scan direct 2-hop positive-spread pairs on core tokens so 2-hop BlockScan is covered!
+            let words_ref = guard.bigint_words();
+            for (b_idx, eb) in edges_ref.iter().enumerate() {
+                if closed_cands.len() >= 120 {
+                    break;
+                }
+                if !eb.has_value {
+                    continue;
+                }
+                if !eb.val_float.is_finite() || eb.val_float <= 0.0 || eb.val_float > 50.0 {
+                    continue;
+                }
+                if let Some(rev_outs) = guard.all_out().get(eb.to as usize) {
+                    for &s in rev_outs {
+                        let es = &edges_ref[s as usize];
+                        if !es.has_value || es.to != eb.from || es.pool == eb.pool {
+                            continue;
+                        }
+                        let prod = eb.val_float * es.val_float;
+                        if prod > 1.0002 && prod <= 50.0 && seen.insert((b_idx as u32, s)) {
+                            let n = eb.rate_n.load(words_ref) * es.rate_n.load(words_ref);
+                            let d = eb.rate_d.load(words_ref) * es.rate_d.load(words_ref);
+                            if n * BigUint::from(10_000u32) > d * BigUint::from(10_001u32) {
+                                closed_cands.push((prod, b_idx as u32, s));
+                                if closed_cands.len() >= 120 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            closed_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            open_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            for &(_, b, s) in closed_cands.iter().take(120) {
+                buys.push(b);
+                sells.push(s);
+            }
+            for &(_, b, s) in open_cands.iter().take(120) {
+                buys.push(b);
+                sells.push(s);
+            }
+
+            // Build an isolated legacy `JointSessionState` with identical edges and run legacy `joint_dfs`!
+            let edges = guard.edges();
+            let words = guard.bigint_words();
+            let qn = edges.len();
+            let mut from = Vec::with_capacity(qn);
+            let mut to = Vec::with_capacity(qn);
+            let mut pool = Vec::with_capacity(qn);
+            let mut has_val = Vec::with_capacity(qn);
+            let mut val_f = Vec::with_capacity(qn);
+            let mut quote_f = Vec::with_capacity(qn);
+            let mut offsets = Vec::with_capacity(qn * 4 + 1);
+            let mut packed_words = Vec::with_capacity(words.len());
+            for e in edges {
+                from.push(e.from);
+                to.push(e.to);
+                pool.push(e.pool);
+                has_val.push(u8::from(e.has_value));
+                val_f.push(e.val_float);
+                quote_f.push(e.quote_float);
+                for wr in [e.rate_n, e.rate_d, e.val_n, e.val_d] {
+                    offsets.push(packed_words.len() as u32);
+                    packed_words.extend_from_slice(&words[wr.start as usize..wr.end as usize]);
+                }
+            }
+            offsets.push(packed_words.len() as u32);
+            let token_names = guard.token_names().to_vec();
+            let pools_len = guard.pools_len() as u32;
+            drop(guard);
+
+            let mut legacy_session = JointSessionState::new();
+            let mut legacy_set: HashSet<String> = HashSet::new();
+            let t_leg = Instant::now();
+            let _leg_stats = legacy_session
+                .reset_and_enumerate_slices(
+                    CompactJointSlices {
+                        from: &from,
+                        to: &to,
+                        pool: &pool,
+                        has_value: &has_val,
+                        val_float: &val_f,
+                        quote_float: &quote_f,
+                        bigint_words: &packed_words,
+                        bigint_offsets: &offsets,
+                        token_names,
+                        pools_len,
+                        signal_buys: &buys,
+                        signal_sells: &sells,
+                        funding_tokens: &funding_ids,
+                        funding_empty: false,
+                        min_spread_bps: 1.0,
+                        max_hops: 4.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        hop_tokens_per_step: 16.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads: 4,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        extra_resource_offsets: None,
+                        extra_resource_pools: None,
+                        is_protocol: None,
+                    },
+                    |path, n, d| {
+                        let eids: Vec<String> = path
+                            .iter()
+                            .filter_map(|&sl| table.slot_edge_id(sl as u32).map(str::to_string))
+                            .collect();
+                        if eids.len() == path.len() && n > d {
+                            legacy_set.insert(canonical_cycle_route_key(&eids));
+                        }
+                        Ok(())
+                    },
+                )
+                .expect("legacy joint_dfs");
+            let leg_ms = t_leg.elapsed().as_secs_f64() * 1000.0;
+            (buys, sells, legacy_set, leg_ms)
+        };
+
+        // Run UnifiedEnumKernel in BlockScan mode on the EXACT SAME signal pairs!
+        let signal_pairs: Vec<(u32, u32)> = signal_buys
+            .iter()
+            .copied()
+            .zip(signal_sells.iter().copied())
+            .collect();
+        let _gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let res = UnifiedEnumKernel::enumerate(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::BlockScan {
+                    signal_pairs: Some(&signal_pairs),
+                },
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 1.0,
+                max_hops: 4,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: None,
+                threads: 4,
+                memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+        )
+        .expect("unified blockscan");
+
+        assert!(res.used_frozen_closure);
+        assert!(!res.cancelled);
+        assert!(
+            res.stats.final_hop_unclosed_pruned.unwrap_or(0.0) > 0.0,
+            "BlockScan unified kernel must actively track final_hop_unclosed_pruned"
+        );
+
+        let unified_keys: HashSet<String> = res
+            .cycles
+            .iter()
+            .map(|c| canonical_cycle_route_key(&c.edge_ids))
+            .collect();
+        let mut block_missed = Vec::new();
+        for lk in &legacy_cycles {
+            if unified_keys.contains(lk) {
+                total_recalled += 1;
+            } else {
+                block_missed.push(lk.clone());
+            }
+        }
+        assert!(
+            block_missed.is_empty(),
+            "Stage 4.2 FAIL on block {block_num}: missed {}/{} legacy joint_dfs cycles: {:?}",
+            block_missed.len(),
+            legacy_cycles.len(),
+            &block_missed[..block_missed.len().min(5)]
+        );
+        total_legacy_cycles += legacy_cycles.len();
+        total_unified_cycles += unified_keys.len();
+        total_legacy_ms += legacy_ms;
+        total_unified_ms += res.elapsed_ms;
+    }
+
+    assert!(
+        total_legacy_cycles > 0,
+        "expected non-zero legacy BlockScan positive-spread cycles on Stage 0 price tables"
+    );
+    assert_eq!(total_recalled, total_legacy_cycles);
+    assert!(total_unified_cycles >= total_legacy_cycles);
+
+    eprintln!(
+        "[Stage 4.2 PASS] BlockScan recall={total_recalled}/{total_legacy_cycles} (100.0%), unified_superset={total_unified_cycles} (+{} extra lossless cycles), legacy_ms={total_legacy_ms:.1}ms vs unified_ms={total_unified_ms:.1}ms",
+        total_unified_cycles.saturating_sub(total_legacy_cycles)
+    );
+}
+
+// ============================================================================
+// Stage 4.3 Fact Gate: 28-Seat Selection Recall + R-24 Capacity + Incumbent Preservation
+// ============================================================================
+
+#[test]
+fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
+    let fix = load_stage0_fixture();
+    let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
+    for wf in &fix.winning_frames {
+        frames_by_block.entry(wf.parent_block).or_default().push(wf);
+    }
+
+    let mut direct_top28 = 0usize;
+    let mut dominated_in_top28 = 0usize;
+    let mut total_checked = 0usize;
+    let mut incumbent_pinned_verified = 0usize;
+
+    for (block_num, frames) in &frames_by_block {
+        let table = get_or_build_block_table(fix, *block_num);
+        let funding_ids = table.funding_token_ids(&fix.funding_addrs);
+        let mut prior_winner: Option<Vec<String>> = None;
+
+        for wf in frames {
+            total_checked += 1;
+            let ov = table
+                .build_frame_overlay(&FrameOverlayInput {
+                    active_quotes: wf.r2_positive_quotes.clone(),
+                    passive_quotes: Vec::new(),
+                    withdrawn_edge_ids: BTreeSet::new(),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                    self_heal_disabled_edge_ids: BTreeSet::new(),
+                    raw_disabled_edge_ids: wf.r2_failed_or_zero_edges.clone(),
+                    include_execution_resources: false,
+                })
+                .expect("overlay");
+
+            let frame_budget_ms: u64 = if cfg!(debug_assertions) { 250 } else { 150 };
+            let _gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = SystemClock.now_unix_ms();
+            let enum_res = UnifiedEnumKernel::enumerate(
+                &table,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::OverlayAnchored {
+                        overlay: &ov,
+                        require_overlay_edge: true,
+                        required_role_mask: 1,
+                    },
+                    funding_tokens: &funding_ids,
+                    funding_empty: false,
+                    min_spread_bps: 1.0,
+                    max_hops: 6,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+                    threads: 4,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: (now_ms + frame_budget_ms) as f64,
+                    cancel_flag: None,
+                    clock: Some(&SystemClock),
+                },
+            )
+            .expect("enum");
+
+            let sel = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+                cycles: &enum_res.cycles,
+                index: table.topology_index(),
+                active_quotes: &ov.active_quote_map,
+                base_quotes: table.base_quotes(),
+                token_marks: table.base_marks(),
+                extra_marks: &ov.extra_marks,
+                weth_address: WETH,
+                disabled_edge_ids: &ov.effective_disabled,
+                rejected_pool_instance_keys: &HashSet::new(),
+                touched_instance_keys: &ov.touched_instance_keys,
+                incumbent_route_edge_ids: prior_winner.as_deref(),
+                max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+                distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                multi_cycle_packing_enabled: true,
+                requested_fine_top_k: Some(DEFAULT_UNIFIED_MAX_SEATS),
+                use_two_sided_capacity: true,
+            });
+
+            assert!(sel.finalized.selected_seats.len() <= DEFAULT_UNIFIED_MAX_SEATS);
+            assert_eq!(sel.finalized.fine_top_k, DEFAULT_UNIFIED_MAX_SEATS);
+
+            // Verify incumbent preservation when prior block winner was valid & non-disabled!
+            if let Some(ref prev) = prior_winner {
+                if !sel.incumbent_explicitly_invalidated
+                    && prev
+                        .iter()
+                        .all(|e| ov.active_quote_map.contains_key(e) || table.base_quote(e).is_some())
+                {
+                    assert_eq!(
+                        sel.finalized.incumbent_seat_index,
+                        Some(0),
+                        "incumbent must be pinned to Seat #1 when valid"
+                    );
+                    incumbent_pinned_verified += 1;
+                }
+            }
+
+            if sel.contains_selected_route(&wf.baseline_winning_cycle_edges) {
+                direct_top28 += 1;
+            } else {
+                // ADR-003 Dominance check: if a winning route was displaced from top 28 by
+                // strictly higher-value legal routes (or same-pool-set higher-spread route),
+                // verify top-28 seats are full and carry a strictly higher-spread legal route!
+                let target_key = canonical_cycle_route_key(&wf.baseline_winning_cycle_edges);
+                let winner_cap = estimate_cycle_two_sided_capacity_weth(
+                    &wf.baseline_winning_cycle_edges,
+                    table.topology_index(),
+                    &ov.active_quote_map,
+                    table.base_quotes(),
+                    table.base_marks(),
+                    WETH,
+                );
+                let winner_spread = enum_res
+                    .cycles
+                    .iter()
+                    .find(|c| canonical_cycle_route_key(&c.edge_ids) == target_key)
+                    .map(|c| c.spread_bps)
+                    .unwrap_or(wf.baseline_winning_spread_bps);
+                let dominated = !sel.finalized.selected_seats.is_empty()
+                    && sel.finalized.selected_seats.iter().any(|s| {
+                        s.spread_bps >= winner_spread
+                            && (s.capacity_weth >= winner_cap || s.spread_bps > winner_spread)
+                    });
+                assert!(
+                    dominated,
+                    "Stage 4.3 FAIL: winning route neither in top-28 nor dominated on block {} seq {}",
+                    wf.parent_block, wf.seq
+                );
+                dominated_in_top28 += 1;
+            }
+            prior_winner = Some(wf.baseline_winning_cycle_edges.clone());
+        }
+    }
+
+    assert_eq!(total_checked, 215);
+    assert_eq!(direct_top28 + dominated_in_top28, 215);
+    assert!(
+        direct_top28 >= 200,
+        "expected overwhelming majority of winning routes directly in top 28, got {direct_top28}/215"
+    );
+    assert!(incumbent_pinned_verified > 100);
+    eprintln!(
+        "[Stage 4.3 PASS] top28_direct={direct_top28}/215, dominated={dominated_in_top28}/215, total_covered=215/215 (100.0%), incumbent_seat1_verified={incumbent_pinned_verified}"
+    );
+}
+
+// ============================================================================
+// Stage 4.4 Fact Gate: R-21 `< 1 ms` `cancel_flag` & R-22 Concurrent Read-Lock Refresh
+// ============================================================================
+
+#[test]
+fn stage4_4_r21_cancel_flag_sub_1ms_and_r22_concurrent_bulk_bound_refresh_on_178k_graph() {
+    let fix = load_stage0_fixture();
+    let sample_block = 26_708_744u64;
+    let sample_wf = fix
+        .winning_frames
+        .iter()
+        .find(|f| f.parent_block == sample_block)
+        .expect("winning frame on 26708744");
+
+    // Inject a realistic stale +15% overly-optimistic base quote on a non-winning base edge in the
+    // real 178k graph (triggers R-22 upper-bound tightening without blowing up unrelated hubs)!
+    let mut poisoned_state_quotes = fix.block_states[&sample_block].quotes.clone();
+    let winner_set: HashSet<&str> = sample_wf
+        .baseline_winning_cycle_edges
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let poisoned_eid = poisoned_state_quotes
+        .keys()
+        .find(|eid| !winner_set.contains(eid.as_str()))
+        .expect("non-winning edge")
+        .clone();
+    let (orig_in, orig_out) = poisoned_state_quotes[&poisoned_eid];
+    poisoned_state_quotes.insert(
+        poisoned_eid.clone(),
+        (
+            orig_in,
+            orig_out
+                .saturating_mul(U256::from(115u64))
+                / U256::from(100u64),
+        ),
+    );
+
+    let public_ids: BTreeSet<String> = poisoned_state_quotes.keys().cloned().collect();
+    let table = Arc::new(
+        UnifiedEnumTable::build(UnifiedTableBuildInput {
+            static_topology: None,
+            edges: fix.edges.clone(),
+            base_quotes: poisoned_state_quotes,
+            token_marks: fix.block_states[&sample_block].marks.clone(),
+            base_disabled_edge_ids: fix.block_states[&sample_block].disabled.clone(),
+            standby_edge_ids: BTreeSet::new(),
+            public_quote_edge_ids: public_ids,
+            weth_address: WETH,
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: true,
+            initial_hub_tokens: vec![WETH],
+        })
+        .expect("build poisoned 178k table"),
+    );
+    let funding_ids = Arc::new(table.funding_token_ids(&fix.funding_addrs));
+
+    let ov = Arc::new(
+        table
+            .build_frame_overlay(&FrameOverlayInput {
+                active_quotes: sample_wf.r2_positive_quotes.clone(),
+                raw_disabled_edge_ids: sample_wf.r2_failed_or_zero_edges.clone(),
+                ..Default::default()
+            })
+            .expect("ov"),
+    );
+
+    // 1. R-21: `cancel_flag` aborts inside inner loops in < 1 ms on the REAL 178k-edge graph!
+    // Acquire cross-test turn lock so sibling parallel `cargo test` threads don't saturate all
+    // 4 `HOT_POOL` slots while measuring true uncontended R-21 abort latency!
+    let (cancel_ov_ms, bs_abort_ms) = {
+        let _r21_exclusive = HOT_POOL_TEST_TURN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cancel_immediate = AtomicBool::new(true);
+        let t_cancel_ov = Instant::now();
+        let c_ov = UnifiedEnumKernel::enumerate(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::OverlayAnchored {
+                    overlay: &ov,
+                    require_overlay_edge: true,
+                    required_role_mask: 1,
+                },
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 1.0,
+                max_hops: 6,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: true,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+                threads: 4,
+                memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: Some(&cancel_immediate),
+                clock: None,
+            },
+        )
+        .expect("cancelled overlay 178k");
+        let cancel_ov_ms = t_cancel_ov.elapsed().as_secs_f64() * 1000.0;
+        assert!(c_ov.cancelled);
+        assert!(
+            cancel_ov_ms < 1.0,
+            "R-21 FAIL: OverlayAnchored cancel took {cancel_ov_ms:.3} ms >= 1.0 ms"
+        );
+
+        // Mid-flight cancel on BlockScan over the real 178k-edge graph!
+        let prewarm = {
+            let g = table.session().read().expect("read");
+            g.prewarm_endpoint_signals(32, &funding_ids, 24)
+                .expect("prewarm")
+        };
+        let mut bs_pairs = Vec::new();
+        for tp in &prewarm.pairs_by_token {
+            for (&b, &s) in tp.buy_slots.iter().zip(tp.sell_slots.iter()) {
+                bs_pairs.push((b, s));
+            }
+        }
+        let cancel_bs = Arc::new(AtomicBool::new(false));
+        let cancel_bs_trigger = Arc::clone(&cancel_bs);
+        let bs_tbl = Arc::clone(&table);
+        let bs_fund = Arc::clone(&funding_ids);
+        let bs_handle = thread::spawn(move || {
+            UnifiedEnumKernel::enumerate(
+                &bs_tbl,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::BlockScan {
+                        signal_pairs: Some(&bs_pairs),
+                    },
+                    funding_tokens: &bs_fund,
+                    funding_empty: false,
+                    min_spread_bps: 1.0,
+                    max_hops: 6,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: None,
+                    threads: 4,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: f64::INFINITY,
+                    cancel_flag: Some(&cancel_bs),
+                    clock: None,
+                },
+            )
+            .expect("mid-flight cancel blockscan")
+        });
+        thread::sleep(std::time::Duration::from_millis(2));
+        let t_bs_abort = Instant::now();
+        cancel_bs_trigger.store(true, Ordering::Release);
+        let bs_res = bs_handle.join().expect("join bs");
+        let bs_abort_ms = t_bs_abort.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            bs_res.cancelled,
+            "R-21: mid-flight BlockScan cancel must report cancelled=true (abort_ms={bs_abort_ms:.3} ms)"
+        );
+        assert!(
+            bs_abort_ms < 1.0,
+            "R-21 FAIL: mid-flight BlockScan abort exceeded 1 ms bound: {bs_abort_ms:.3} ms"
+        );
+        (cancel_ov_ms, bs_abort_ms)
+    };
+
+    // 2. R-22: Concurrent BULK_POOL read-lock upper-bound atomic refresh on the REAL 178k-edge graph
+    //    while 3 hot threads concurrently execute queries!
+    let _r22_turn = HOT_POOL_TEST_TURN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let closure_before = table.load_closure().expect("closure before");
+    let ptr_before = Arc::as_ptr(&closure_before);
+    let barrier = Arc::new(Barrier::new(4));
+    let hot_done = Arc::new(AtomicUsize::new(0));
+    let target_key = canonical_cycle_route_key(&sample_wf.baseline_winning_cycle_edges);
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let tbl = Arc::clone(&table);
+        let ov_ref = Arc::clone(&ov);
+        let fund = Arc::clone(&funding_ids);
+        let bar = Arc::clone(&barrier);
+        let done = Arc::clone(&hot_done);
+        let tk = target_key.clone();
+        readers.push(thread::spawn(move || {
+            bar.wait();
+            for _ in 0..3 {
+                let deadline = (SystemClock.now_unix_ms() + 300) as f64;
+                let r = UnifiedEnumKernel::enumerate(
+                    &tbl,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::OverlayAnchored {
+                            overlay: &ov_ref,
+                            require_overlay_edge: true,
+                            required_role_mask: 1,
+                        },
+                        funding_tokens: &fund,
+                        funding_empty: false,
+                        min_spread_bps: 1.0,
+                        max_hops: 6,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+                        threads: 2,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: deadline,
+                        cancel_flag: None,
+                        clock: Some(&SystemClock),
+                    },
+                )
+                .expect("concurrent hot query");
+                assert!(
+                    r.cycles
+                        .iter()
+                        .any(|c| canonical_cycle_route_key(&c.edge_ids) == tk),
+                    "R-22: concurrent hot query must remain 100% lossless during bound refresh"
+                );
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    let mut downgraded = HashMap::new();
+    downgraded.insert(poisoned_eid.clone(), (orig_in, orig_out));
+    barrier.wait();
+    let t_ref = Instant::now();
+    let refreshed = table.refresh_upper_bounds_on_bulk_pool(&BTreeSet::new(), &downgraded);
+    let refresh_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+    assert!(refreshed, "R-22 bound refresh must succeed");
+    for h in readers {
+        h.join().expect("join reader");
+    }
+    assert_eq!(hot_done.load(Ordering::Relaxed), 9);
+    let closure_after = table.load_closure().expect("closure after");
+    assert_ne!(
+        ptr_before,
+        Arc::as_ptr(&closure_after),
+        "R-22: atomic ArcSwap pointer must advance"
+    );
+
+    // Post-refresh query remains fast and 100% lossless!
+    let post_deadline = (SystemClock.now_unix_ms() + 300) as f64;
+    let post = UnifiedEnumKernel::enumerate(
+        &table,
+        UnifiedEnumQuery {
+            mode: UnifiedEnumMode::OverlayAnchored {
+                overlay: &ov,
+                require_overlay_edge: true,
+                required_role_mask: 1,
+            },
+            funding_tokens: &funding_ids,
+            funding_empty: false,
+            min_spread_bps: 1.0,
+            max_hops: 6,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(DEFAULT_UNIFIED_SCAN_CAP),
+            threads: 4,
+            memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+            deadline_at_ms: post_deadline,
+            cancel_flag: None,
+            clock: Some(&SystemClock),
+        },
+    )
+    .expect("post-refresh query");
+    assert!(post
+        .cycles
+        .iter()
+        .any(|c| canonical_cycle_route_key(&c.edge_ids) == target_key));
+
+    // Sanity-check spread calculation helper returns finite positive value on winning cycle.
+    let win = post
+        .cycles
+        .iter()
+        .find(|c| canonical_cycle_route_key(&c.edge_ids) == target_key)
+        .expect("winning cycle");
+    assert!(biguint_ratio_f64(&win.spread_num, &win.spread_den) > 1.0);
+
+    eprintln!(
+        "[Stage 4.4 PASS] R-21 cancel_ov={cancel_ov_ms:.3}ms (<1ms), bs_abort={bs_abort_ms:.3}ms, R-22 178k_bulk_refresh={refresh_ms:.1}ms, post_query={:.2}ms",
+        post.elapsed_ms
+    );
+}

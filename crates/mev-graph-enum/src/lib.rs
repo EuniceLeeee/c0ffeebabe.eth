@@ -8,6 +8,16 @@ pub mod closure;
 pub mod deadline_grid_abi;
 pub mod econ_rules;
 pub mod joint_dfs;
+pub mod unified;
+
+pub use unified::{
+    estimate_cycle_two_sided_capacity_weth, AdmittedOverlayEdge, FrameOverlayInput,
+    FrameOverlayLayer, PrefixBounds, PrefixCheckOutcome, UnifiedEdgeSpec, UnifiedEnumCycle,
+    UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumResult, UnifiedEnumTable,
+    UnifiedSeatSelectionRequest, UnifiedSeatSelectionResult, UnifiedSeatSelector,
+    UnifiedTableBuildInput, UnifiedWorkerState, DEFAULT_UNIFIED_MAX_SEATS,
+    DEFAULT_UNIFIED_SCAN_CAP,
+};
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -157,8 +167,29 @@ pub(crate) fn now_unix_ms() -> f64 {
     SystemClock.now_unix_ms() as f64
 }
 
+/// Reads current time in milliseconds from an injected `RuntimeClock` (ADR-008), falling back to
+/// `SystemClock` only when no explicit clock was provided.
+#[inline]
+pub(crate) fn now_unix_ms_with_clock(clock: Option<&dyn RuntimeClock>) -> f64 {
+    match clock {
+        Some(c) => c.now_unix_ms() as f64,
+        None => SystemClock.now_unix_ms() as f64,
+    }
+}
+
 pub(crate) fn deadline_expired(deadline_at_ms: f64) -> bool {
     now_unix_ms() >= deadline_at_ms
+}
+
+#[inline]
+pub(crate) fn deadline_expired_with_clock(
+    deadline_at_ms: f64,
+    clock: Option<&dyn RuntimeClock>,
+) -> bool {
+    if !deadline_at_ms.is_finite() {
+        return false;
+    }
+    now_unix_ms_with_clock(clock) >= deadline_at_ms
 }
 
 pub(crate) fn above_spread(n: &BigUint, d: &BigUint, threshold: &BigUint) -> bool {

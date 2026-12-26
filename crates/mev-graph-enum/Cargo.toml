@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+arc-swap.workspace = true
 mev-contracts.workspace = true
 mev-revm.workspace = true
 num-bigint.workspace = true
@@ -13,3 +14,6 @@ num-integer.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
