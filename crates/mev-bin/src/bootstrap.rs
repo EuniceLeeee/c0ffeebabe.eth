@@ -7,43 +7,58 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use alloy_primitives::{hex, B256, U256};
-use mev_botvm::{
-    exit_edges_from_block_snapshot, select_claim_exit_paths,
-    value_token_in_weth_from_block_snapshot, BribePaymentMode,
-};
+use alloy_primitives::{hex, Address, B256, U256};
 use mev_contracts::{
-    BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode, JournalRunIdentity,
-    LiveSafetyConfig, OpportunitySource, OpportunityTask, OrderflowFeed, QuoteOverlay,
-    RunDirContract, RuntimeClock, SqlTraceEventRow, StaticTopology, TelemetryAndJournal,
-    WaveChannelKind, WaveSink,
+    BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode, FeeRecipientSpec,
+    HotInternalAccountOverrideWire, JournalRunIdentity, LiveSafetyConfig, OrderflowFeed,
+    OrderflowStreamKind, QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay,
+    RunDirContract, RuntimeClock, SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology,
+    TelemetryAndJournal, WaveChannelKind, WaveSink,
+};
+use mev_core::evaluator::{
+    build_backrun_route_compiler_from_ready, PreSizingStateSeeder, UnifiedEvaluatorConfig,
+    UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
-use mev_core::r2_overlay::R2OverlayCoordinator;
+use mev_core::r2_overlay::{
+    OfflineSqliteStateFixture, R2OverlayCoordinator, StateStreamAddressIndex,
+};
 use mev_core::ready::{
     build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyLoadConfig,
-    SealedPackageLoadOptions,
+    SealedPackageLoadOptions, WETH_ADDRESS,
 };
-use mev_core::searcher_core::{
-    OpportunityEvalContext, OpportunityEvalOutcome, OpportunityEvaluator,
-};
+use mev_core::searcher_core::OpportunityEvaluator;
+use mev_core::sizing::build_r3a_overrides_r12_clean;
 use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
     sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
     EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
 };
+use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+use mev_revm::revm_types::{WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv};
+use mev_revm::state_db::{MdbxOpenMode, StateDb, StateDbConfig};
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
-use mev_streams::UnifiedOrderflowFeed;
-use mev_submitter::safety::{assert_pending_bounded_live_session, validate_live_envelope};
-use mev_submitter::DryRunWaveSink;
+use mev_streams::orderflow::{
+    ClaimFeedConfig, ClaimOrderflowFeed, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
+    MevShareFeedConfig, MevShareOrderflowFeed, PublicMempoolFeedConfig, PublicMempoolOrderflowFeed,
+    ReplayOrderflowFeed, ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed,
+    StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
+    DEFAULT_MEV_BLOCKER_WS_URL, DEFAULT_MEV_SHARE_SSE_URL, DEFAULT_SERVO_WS_URL,
+};
+use mev_submitter::safety::{
+    assert_pending_bounded_live_session, validate_live_envelope, LiveSafetyRuntimeState,
+    COINBASE_TIPPER_RUNTIME_BYTES,
+};
+use mev_submitter::{
+    BuilderEndpointConfig, DryRunWaveSink, FnQuoteDependencyValidator, LiveMultiChannelWaveSink,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1088,23 +1103,96 @@ pub fn bootstrap_ready_and_telemetry(
 const DRY_RUN_SIGNING_TEST_KEY: &str =
     "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-const WETH_MAINNET_HEX: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+/// Builds the live `< 1 µs` [`FnQuoteDependencyValidator`] wired directly against
+/// [`R2OverlayCoordinator::overlay_store`] (and atomic `CommittedBlockBundle`) for BOTH
+/// [`DryRunWaveSink`] and [`LiveMultiChannelWaveSink`] (R-07/R-08/R-09).
+fn build_r2_quote_dependency_validator(
+    r2_overlay: Arc<R2OverlayCoordinator>,
+    clock: Arc<dyn RuntimeClock>,
+    require_trusted_metadata: bool,
+) -> Arc<dyn mev_submitter::QuoteDependencyValidator> {
+    Arc::new(FnQuoteDependencyValidator(
+        move |req: &QuoteDependencyCheckRequest| -> QuoteDependencyCheckResult {
+            let now_ms = req.now_ms.unwrap_or_else(|| clock.now_unix_ms());
+            if now_ms > 0 {
+                if req.quote_expiry_ms > 0 && now_ms >= req.quote_expiry_ms {
+                    return QuoteDependencyCheckResult::invalid(
+                        "quote_expired",
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                if req.frame_deadline_ms > 0 && now_ms >= req.frame_deadline_ms {
+                    return QuoteDependencyCheckResult::invalid(
+                        "frame_deadline_exceeded",
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+            }
+            if let Some(res) = r2_overlay.overlay_store().with_tracker(&req.stream_name, |t| {
+                t.validate_check_request(req, require_trusted_metadata, clock.as_ref())
+            }) {
+                return res;
+            }
+            // Non-State-Stream streams (`BlockScan`, `Claim`, `PublicMempool`, etc.) without a
+            // registered State-Stream quote tracker verify head_hash + graph_generation against
+            // the atomic `CommittedBlockBundle`.
+            let bundle = r2_overlay.current_committed_bundle();
+            if r2_overlay.is_context_committed()
+                && bundle.snapshot.block_number > 0
+                && !req.head_hash.is_empty()
+            {
+                let expected_hash = format!("{:#x}", bundle.snapshot.block_hash);
+                if !expected_hash.eq_ignore_ascii_case(req.head_hash.trim()) {
+                    return QuoteDependencyCheckResult::invalid(
+                        "stale_head_hash",
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                if req.graph_generation > 0 && req.graph_generation != bundle.snapshot.graph_generation
+                {
+                    return QuoteDependencyCheckResult::invalid(
+                        "stale_graph_generation",
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+            }
+            QuoteDependencyCheckResult::ok()
+        },
+    ))
+}
 
-/// Single Wave R4 production `WaveSink` builder (`DryRunWaveSink` for dry-run / replay / accept,
-/// strictly Stage-6.5-gated 4-channel `LiveMultiChannelWaveSink` wiring point for `--broadcast`).
+/// Single Wave R4 production `WaveSink` builder constructing:
+/// - [`DryRunWaveSink`] for `live --dry-run`, `replay`, and `accept` (real `fast_sign` EIP-1559
+///   signing + live `< 1 µs` `QuoteDependencyValidator` against `r2_overlay.overlay_store()`);
+/// - Stage-6.5-gated 4-channel [`LiveMultiChannelWaveSink`] (`BuilderBundle`, `MevShare`,
+///   `MevBlocker`, `Servo`) over pure `reqwest` + `rustls (ring)` for `--broadcast`.
 pub fn build_production_wave_sink(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
+    r2_overlay: Arc<R2OverlayCoordinator>,
 ) -> Result<Arc<dyn WaveSink>, String> {
+    let validator = build_r2_quote_dependency_validator(
+        r2_overlay,
+        Arc::clone(&boot.clock),
+        boot.safety_config.require_trusted_metadata_for_wave,
+    );
+
     if cfg.dry_run && !cfg.broadcast_enabled {
-        return Ok(Arc::new(DryRunWaveSink::new(
-            boot.chain_id,
-            DRY_RUN_SIGNING_TEST_KEY,
-            boot.safety_config.clone(),
-        )));
+        return Ok(Arc::new(
+            DryRunWaveSink::new(
+                boot.chain_id,
+                DRY_RUN_SIGNING_TEST_KEY,
+                boot.safety_config.clone(),
+            )
+            .with_quote_validator(validator),
+        ));
     }
 
-    // Defense-in-depth Stage 6.5 live broadcast verification right before sink construction.
+    // Defense-in-depth Stage 6.5 live broadcast verification right before live sink construction.
     validate_live_envelope(
         &boot.safety_config,
         boot.safety_config.min_owner_eth_balance_wei,
@@ -1119,144 +1207,482 @@ pub fn build_production_wave_sink(
     )
     .map_err(|e| format!("Stage 6.5 broadcast session guard failed: {e}"))?;
 
-    // Wave R4 merge plug-in point (`w4-submitter-safety`):
-    // Construct the 4-channel `LiveMultiChannelWaveSink` across `cfg.enabled_channels`
-    // (`BuilderBundle`, `MevShare`, `MevBlocker`, `Servo`) here after `@integrator-2` merges all 4
-    // Wave R4 branches. Fail closed cleanly until the live 4-channel submitter is attached.
-    let channels_desc: Vec<String> = cfg
+    let signer_pk = std::env::var("SEARCHER_PRIVATE_KEY")
+        .or_else(|_| std::env::var("PRIVATE_KEY"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Stage 6.5 live broadcast guard: SEARCHER_PRIVATE_KEY (or PRIVATE_KEY) is required"
+                .to_string()
+        })?;
+
+    let primary_channel = cfg
         .enabled_channels
-        .iter()
-        .map(|c| format!("{c:?}"))
-        .collect();
-    Err(format!(
-        "Stage 6.5 live broadcast channels [{}] await Wave R4 4-channel LiveMultiChannelWaveSink merge",
-        channels_desc.join(",")
-    ))
-}
-
-/// Single Wave R4 production `OrderflowFeed` builder covering all 6 streams (`StateStream`,
-/// `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`) across `live | replay | accept`.
-pub fn build_production_orderflow_feed(
-    cfg: &ResolvedRuntimeConfig,
-    _boot: &BootstrappedRuntime,
-) -> Result<Box<dyn OrderflowFeed>, String> {
-    // Wave R4 merge plug-in point (`w4-orderflow-core`):
-    // - `EntryMode::Live`: attach the 6 live Tokio feeds filtered by `cfg.enabled_streams`
-    // - `EntryMode::Replay`: attach `ReplayOrderflowFeed` reading `cfg.replay_frames_dir` and
-    //   `cfg.orderflow_journal_dir` under `cfg.replay_timing` (`Sequential | EventOverlap | Wall1x`)
-    // - `EntryMode::Accept`: empty/anchor orderflow feed
-    Ok(Box::new(UnifiedOrderflowFeed::from_events(
-        cfg.enabled_streams.clone(),
-        Vec::new(),
-    )))
-}
-
-/// Unified Wave R4 production `OpportunityEvaluator` wiring shell shared across `BlockScan`,
-/// all 5 Swap Backrun modes (`StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`),
-/// and `Claim` (`D2`).
-///
-/// Right after `@integrator-2` merges all 4 Wave R4 branches, `w4-sizing-settle`'s `SizingEngine`
-/// and `SettlementAndPacker` plug straight into this single struct with ZERO duplicate glue in
-/// `main.rs` or `SearcherCore`.
-pub struct ProductionOpportunityEvaluator {
-    pub entry_mode: EntryMode,
-    pub max_hops: u32,
-    pub bribe_bps: u32,
-    pub enabled_channels: Vec<WaveChannelKind>,
-    pub r2_overlay: Arc<R2OverlayCoordinator>,
-    pub wave_sink: Arc<dyn WaveSink>,
-    pub loaded_runtime: Option<Arc<LoadedReadyRuntime>>,
-    pub selector_catalog: Option<Arc<SelectorNativeCatalog>>,
-    pub folding_policy: Option<Arc<FamilyCallFoldingPolicy>>,
-    pub package_b_state_fixture: Option<PathBuf>,
-    pub seed_continuation_dir: Option<PathBuf>,
-    pub mdbx_path: Option<PathBuf>,
-}
-
-impl OpportunityEvaluator for ProductionOpportunityEvaluator {
-    fn evaluate_opportunity_task(
-        &self,
-        task: &OpportunityTask,
-        ctx: &OpportunityEvalContext<'_>,
-    ) -> Result<OpportunityEvalOutcome, String> {
-        if task.cancel_token.load(Ordering::Acquire) {
-            return Ok(OpportunityEvalOutcome {
-                evaluated: false,
-                skipped_cancelled: true,
-                waves_submitted: 0,
-                reason: Some("cancelled_before_eval".to_string()),
-            });
+        .first()
+        .copied()
+        .unwrap_or(WaveChannelKind::BuilderBundle);
+    let primary_endpoint = match primary_channel {
+        WaveChannelKind::BuilderBundle => std::env::var("FLASHBOTS_RELAY_URL")
+            .unwrap_or_else(|_| "https://relay.flashbots.net".to_string()),
+        WaveChannelKind::MevShare => std::env::var("MEV_SHARE_RELAY_URL")
+            .unwrap_or_else(|_| "https://relay.flashbots.net".to_string()),
+        WaveChannelKind::MevBlocker => std::env::var("MEV_BLOCKER_RPC_URL")
+            .unwrap_or_else(|_| "https://rpc.mevblocker.io".to_string()),
+        WaveChannelKind::Servo => std::env::var("SERVO_RPC_URL")
+            .unwrap_or_else(|_| "https://ethereum-rpc.servo.auction".to_string()),
+        WaveChannelKind::DryRun => {
+            return Err(
+                "Stage 6.5 live broadcast guard: DryRun channel forbidden when --broadcast is set"
+                    .to_string(),
+            );
         }
+    };
 
-        // Unified Claim exit-path pre-check sharing `Arc<BlockSnapshot>` (`D1-H` / `D9`).
-        if task.source == OpportunitySource::Claim {
-            let exit_edges = exit_edges_from_block_snapshot(&task.block_snapshot, None);
-            if !exit_edges.is_empty() {
-                let settlement_tokens = BTreeSet::from([WETH_MAINNET_HEX.to_string()]);
-                let _cands = select_claim_exit_paths(
-                    &exit_edges[0].token_in,
-                    &exit_edges[0].amount_in,
-                    &settlement_tokens,
-                    &exit_edges,
-                    BribePaymentMode::CoinbaseTransfer,
-                    self.max_hops.min(4) as usize,
-                    |tok, amt| value_token_in_weth_from_block_snapshot(&task.block_snapshot, tok, amt),
-                );
+    let mut sink =
+        LiveMultiChannelWaveSink::new(primary_channel, primary_endpoint, boot.safety_config.clone())?
+            .with_signer_private_key(signer_pk)
+            .with_quote_validator(validator);
+
+    if primary_channel == WaveChannelKind::BuilderBundle {
+        let mut endpoints = vec![
+            BuilderEndpointConfig::flashbots("https://relay.flashbots.net"),
+            BuilderEndpointConfig::titan("https://rpc.titanbuilder.xyz"),
+            BuilderEndpointConfig::beaverbuild("https://rpc.beaverbuild.org"),
+            BuilderEndpointConfig::rsync("https://rsync-builder.xyz"),
+        ];
+        if let Ok(bombora_url) = std::env::var("BOMBORA_RELAY_URL") {
+            let trimmed = bombora_url.trim();
+            if !trimmed.is_empty() {
+                endpoints.push(BuilderEndpointConfig::bombora(trimmed));
             }
         }
+        sink = sink.with_builder_endpoints(endpoints);
+    }
 
-        // Single dispatch boundary for `BlockScan`, all 5 Swap Backrun modes, and `Claim`:
-        // Wave R4 merge attaches `SizingEngine` + `SettlementAndPacker` here and emits settled
-        // `WaveCandidate`s through `ctx.wave_sink.submit_wave(...)` ->
-        // `ctx.telemetry.record_wave_disposition(...)` (SOLE profitable `frame_lifecycle` writer).
-        let _ = (
-            self.entry_mode,
-            ctx.entry_mode,
-            ctx.clock.now_unix_ms(),
-            ctx.r2_overlay.current_execution_epoch(),
-            ctx.wave_sink.channel_kind(),
-            ctx.telemetry.run_dir_contract(),
-            self.bribe_bps,
-            &self.enabled_channels,
-            &self.r2_overlay,
-            &self.wave_sink,
-            &self.loaded_runtime,
-            &self.selector_catalog,
-            &self.folding_policy,
-            &self.package_b_state_fixture,
-            &self.seed_continuation_dir,
-            &self.mdbx_path,
-        );
+    let mut safety_state = LiveSafetyRuntimeState::for_dry_run(&boot.safety_config);
+    safety_state.bounded_session = cfg.bounded_live_session.clone();
+    safety_state.coinbase_tipper_bytecode = COINBASE_TIPPER_RUNTIME_BYTES.to_vec();
+    sink = sink.with_safety_state(safety_state);
 
-        Ok(OpportunityEvalOutcome {
-            evaluated: true,
-            skipped_cancelled: false,
-            waves_submitted: 0,
-            reason: None,
-        })
+    Ok(Arc::new(sink))
+}
+
+fn resolve_replay_frames_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
+    for base in [cfg.replay_frames_dir.as_ref(), cfg.corpus_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if base.is_file() {
+            return Some(base.clone());
+        }
+        let candidate = base.join("state-stream-frames.jsonl");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_replay_orderflow_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
+    for base in [cfg.orderflow_journal_dir.as_ref(), cfg.corpus_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if base.is_file() {
+            return Some(base.clone());
+        }
+        let nested = base.join("orderflow-journal");
+        if nested.is_dir() {
+            return Some(nested);
+        }
+        if base.is_dir()
+            && fs::read_dir(base)
+                .ok()
+                .is_some_and(|mut it| {
+                    it.any(|e| {
+                        e.ok()
+                            .and_then(|de| de.file_name().into_string().ok())
+                            .is_some_and(|n| n.starts_with("segment-") && n.ends_with(".bin"))
+                    })
+                })
+        {
+            return Some(base.clone());
+        }
+    }
+    None
+}
+
+fn parse_env_state_stream_endpoints() -> Vec<StateStreamEndpointConfig> {
+    let mut endpoints = Vec::new();
+    for (name, var) in [
+        ("bombora", "BOMBORA_STATE_STREAM_WS_URL"),
+        ("titan-eu", "TITAN_STATE_STREAM_WS_URL"),
+    ] {
+        if let Ok(url) = std::env::var(var) {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                endpoints.push(StateStreamEndpointConfig {
+                    stream_name: name.to_string(),
+                    ws_url: trimmed.to_string(),
+                    ws_headers: BTreeMap::new(),
+                    fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+                    venue_ttl_ms: 1_500,
+                    strict_wire_protocol: true,
+                });
+            }
+        }
+    }
+    endpoints
+}
+
+/// Single Wave R4 production `OrderflowFeed` builder covering ALL 6 live Tokio streams
+/// (`StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`) and offline
+/// [`ReplayOrderflowFeed`] (`Sequential | EventOverlap | Wall1x`) across `live | replay | accept`.
+pub fn build_production_orderflow_feed(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+) -> Result<Box<dyn OrderflowFeed>, String> {
+    match cfg.entry_mode {
+        EntryMode::Accept => Ok(Box::new(UnifiedOrderflowFeed::from_events(
+            Vec::new(),
+            Vec::new(),
+        ))),
+        EntryMode::Replay => {
+            let frames_path = resolve_replay_frames_path(cfg);
+            let journal_path = resolve_replay_orderflow_dir(cfg);
+            if frames_path.is_none() && journal_path.is_none() {
+                return Ok(Box::new(UnifiedOrderflowFeed::from_events(
+                    cfg.enabled_streams.clone(),
+                    Vec::new(),
+                )));
+            }
+            let replay_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+                state_stream_frames_path: frames_path,
+                orderflow_journal_path: journal_path,
+                timing_mode: cfg.replay_timing,
+                from_block: cfg.replay_from_block,
+                to_block: cfg.replay_to_block,
+                ..ReplayOrderflowOptions::default()
+            })?;
+            Ok(Box::new(UnifiedOrderflowFeed::from_feeds(vec![Box::new(
+                replay_feed,
+            )])))
+        }
+        EntryMode::Live => {
+            let mut builder = UnifiedOrderflowFeed::builder();
+            for stream in &cfg.enabled_streams {
+                match stream {
+                    OrderflowStreamKind::StateStream => {
+                        let endpoints = parse_env_state_stream_endpoints();
+                        if !endpoints.is_empty() {
+                            let feed = StateStreamOrderflowFeed::new(
+                                StateStreamFeedConfig {
+                                    endpoints,
+                                    protected_addresses: boot
+                                        .safety_config
+                                        .protected_addresses
+                                        .iter()
+                                        .map(|a| format!("{a:#x}"))
+                                        .collect(),
+                                    require_trusted_metadata_for_wave: boot
+                                        .safety_config
+                                        .require_trusted_metadata_for_wave,
+                                    ..StateStreamFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )?;
+                            builder = builder.add_feed(Box::new(feed));
+                        }
+                    }
+                    OrderflowStreamKind::PublicMempool => {
+                        if !cfg.reth_ws_url.trim().is_empty() {
+                            let feed = PublicMempoolOrderflowFeed::new(
+                                PublicMempoolFeedConfig {
+                                    ws_url: cfg.reth_ws_url.clone(),
+                                    el_rpc_url: cfg.rpc_url.clone(),
+                                    ..PublicMempoolFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )?;
+                            builder = builder.add_feed(Box::new(feed));
+                        }
+                    }
+                    OrderflowStreamKind::MevBlocker => {
+                        if let Ok(api_key) = std::env::var("MEV_BLOCKER_API_KEY") {
+                            let trimmed = api_key.trim();
+                            if !trimmed.is_empty() {
+                                let url = std::env::var("MEV_BLOCKER_WS_URL")
+                                    .unwrap_or_else(|_| DEFAULT_MEV_BLOCKER_WS_URL.to_string());
+                                let feed = MevBlockerOrderflowFeed::new(
+                                    MevBlockerFeedConfig {
+                                        endpoint_url: url,
+                                        api_key: trimmed.to_string(),
+                                        ..MevBlockerFeedConfig::default()
+                                    },
+                                    Arc::clone(&boot.clock),
+                                )?;
+                                builder = builder.add_feed(Box::new(feed));
+                            }
+                        }
+                    }
+                    OrderflowStreamKind::Servo => {
+                        if let Ok(api_key) = std::env::var("SERVO_API_KEY") {
+                            let trimmed = api_key.trim();
+                            if !trimmed.is_empty() {
+                                let url = std::env::var("SERVO_WS_URL")
+                                    .unwrap_or_else(|_| DEFAULT_SERVO_WS_URL.to_string());
+                                let feed = ServoOrderflowFeed::new(
+                                    ServoFeedConfig {
+                                        ws_url: url,
+                                        api_key: trimmed.to_string(),
+                                        ..ServoFeedConfig::default()
+                                    },
+                                    Arc::clone(&boot.clock),
+                                )?;
+                                builder = builder.add_feed(Box::new(feed));
+                            }
+                        }
+                    }
+                    OrderflowStreamKind::MevShare => {
+                        let url = std::env::var("MEV_SHARE_SSE_URL")
+                            .unwrap_or_else(|_| DEFAULT_MEV_SHARE_SSE_URL.to_string());
+                        let feed = MevShareOrderflowFeed::new(
+                            MevShareFeedConfig {
+                                sse_url: url,
+                                ..MevShareFeedConfig::default()
+                            },
+                            Arc::clone(&boot.clock),
+                        )?;
+                        builder = builder.add_feed(Box::new(feed));
+                    }
+                    OrderflowStreamKind::Claim => {
+                        let feed = if let Some(ctb) = boot
+                            .ready_report
+                            .loaded_runtime
+                            .as_ref()
+                            .and_then(|rt| rt.topology.claim_touch_bindings.as_ref())
+                        {
+                            ClaimOrderflowFeed::from_claim_touch_bindings(
+                                ctb,
+                                ClaimFeedConfig {
+                                    ws_url: (!cfg.reth_ws_url.trim().is_empty())
+                                        .then(|| cfg.reth_ws_url.clone()),
+                                    ..ClaimFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )
+                        } else {
+                            ClaimOrderflowFeed::new(
+                                ClaimFeedConfig {
+                                    ws_url: (!cfg.reth_ws_url.trim().is_empty())
+                                        .then(|| cfg.reth_ws_url.clone()),
+                                    ..ClaimFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )
+                        };
+                        builder = builder.add_feed(Box::new(feed));
+                    }
+                }
+            }
+            Ok(Box::new(builder.build()))
+        }
     }
 }
 
-/// Clean Wave R4 wiring point constructing the unified `OpportunityEvaluator` (BlockScan + 5 Swap
-/// Backrun modes + Claim) from bootstrapped Ready, SelectorVM, R2Overlay, and WaveSink handles.
+/// Offline read-only SQLite demand seeder bridging `--package-b-state-fixture` into
+/// [`UnifiedOpportunityEvaluator`] with 0 Alchemy CU.
+struct OfflineSqlitePreSizingSeeder {
+    fixture_path: PathBuf,
+    default_block: u64,
+}
+
+impl PreSizingStateSeeder for OfflineSqlitePreSizingSeeder {
+    fn seed_before_sizing(
+        &self,
+        parent_block: u64,
+        _parent_hash: B256,
+        target_env: &WireTargetEnv,
+        r3a_overrides: &[WireMdbxAccountOverride],
+        revm_core: &RevmCoreInner,
+        seed_inputs: &[WireMdbxDirtyEdgeInput],
+        seed_addresses: &[Address],
+    ) -> Result<(), String> {
+        let sqlite = OfflineSqliteStateFixture::open_readonly(
+            &self.fixture_path,
+            parent_block.max(self.default_block),
+        )?;
+        let _stats = sqlite.demand_seed_revm_core(
+            parent_block,
+            revm_core,
+            target_env,
+            r3a_overrides,
+            &[],
+            seed_inputs,
+            seed_addresses,
+        )?;
+        Ok(())
+    }
+}
+
+fn locate_sqlite_state_fixture(path: &Path) -> Option<PathBuf> {
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Single Wave R4 production `OpportunityEvaluator` builder constructing the real canonical
+/// [`UnifiedOpportunityEvaluator`] wired identically for ALL 7 modes (`BlockScan`, `StateStream`,
+/// `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, and `Claim` — ZERO no-op evaluator stubs!).
 pub fn build_production_opportunity_evaluator(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
-    r2_overlay: Arc<R2OverlayCoordinator>,
-    wave_sink: Arc<dyn WaveSink>,
+    _r2_overlay: Arc<R2OverlayCoordinator>,
+    _wave_sink: Arc<dyn WaveSink>,
 ) -> Result<Arc<dyn OpportunityEvaluator>, String> {
-    Ok(Arc::new(ProductionOpportunityEvaluator {
-        entry_mode: boot.entry_mode,
-        max_hops: cfg.max_hops,
-        bribe_bps: cfg.bribe_bps,
-        enabled_channels: cfg.enabled_channels.clone(),
-        r2_overlay,
-        wave_sink,
-        loaded_runtime: boot.ready_report.loaded_runtime.clone(),
-        selector_catalog: boot.selector_report.catalog.clone(),
-        folding_policy: boot.selector_report.folding_policy.clone(),
-        package_b_state_fixture: cfg.package_b_state_fixture.clone(),
-        seed_continuation_dir: cfg.seed_continuation_dir.clone(),
-        mdbx_path: cfg.mdbx_path.clone(),
-    }))
+    let revm_core = if let Some(ref mdbx_dir) = cfg.mdbx_path {
+        if mdbx_dir.is_dir() {
+            let state_db = Arc::new(
+                StateDb::open_mdbx(mdbx_dir, MdbxOpenMode::Auto, StateDbConfig::default())
+                    .map_err(|e| format!("open mdbx '{}': {e}", mdbx_dir.display()))?,
+            );
+            Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?)
+        } else {
+            Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?)
+        }
+    } else {
+        Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?)
+    };
+
+    let sqlite_fixture_path = cfg
+        .package_b_state_fixture
+        .as_deref()
+        .and_then(locate_sqlite_state_fixture);
+    let executor_code_hex = sqlite_fixture_path.as_ref().and_then(|p| {
+        let anchor = boot.ready_report.anchor_block.max(26_708_683);
+        let sqlite = OfflineSqliteStateFixture::open_readonly(p, anchor).ok()?;
+        let (_, code_opt) = sqlite
+            .read_account_and_code(boot.safety_config.executor_address, anchor)
+            .ok()??;
+        code_opt.map(|c| format!("0x{}", hex::encode(&c)))
+    });
+
+    let (route_compiler, leg_session) = match (
+        boot.ready_report.loaded_runtime.as_ref(),
+        boot.selector_report.catalog.as_ref(),
+    ) {
+        (Some(ready_rt), Some(catalog)) => {
+            let (compiler, sess) = build_backrun_route_compiler_from_ready(
+                boot.safety_config.executor_address,
+                boot.safety_config.owner_address,
+                executor_code_hex,
+                Arc::clone(catalog),
+                ready_rt,
+                1_024,
+            );
+            (Some(compiler), Some(sess))
+        }
+        _ => (None, None),
+    };
+
+    let split_overrides = build_r3a_overrides_r12_clean(
+        boot.safety_config.owner_address,
+        boot.safety_config.executor_address,
+        &[boot.safety_config.owner_address],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{:#x}", boot.safety_config.owner_address),
+            balance: Some("10000000000000000000".to_string()),
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        }],
+        &[],
+    )?;
+
+    let funding_tokens = boot
+        .ready_report
+        .loaded_runtime
+        .as_ref()
+        .map(|rt| rt.topology.funding_tokens.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![WETH_ADDRESS]);
+
+    let eval_cfg = UnifiedEvaluatorConfig {
+        chain_id: boot.chain_id,
+        executor_address: boot.safety_config.executor_address,
+        owner_address: boot.safety_config.owner_address,
+        weth_address: WETH_ADDRESS,
+        max_hops: cfg.max_hops as usize,
+        eval_budget_ms: cfg.state_stream_eval_timeout_ms,
+        max_r2_probe_edges: cfg.state_stream_max_probe_edges as usize,
+        bribe_bps: u64::from(cfg.bribe_bps),
+        min_net_profit_wei: boot.safety_config.min_net_profit_wei,
+        require_trusted_metadata_for_wave: boot.safety_config.require_trusted_metadata_for_wave,
+        base_r2_overrides: split_overrides.base_r2_overrides,
+        base_r3a_overrides: split_overrides.base_r3a_overrides,
+        required_code_bundle_ids: split_overrides.r3a_required_code_bundle_ids,
+        wallet_balance_wei: Some(boot.safety_config.min_owner_eth_balance_wei),
+        funding_tokens,
+        ..UnifiedEvaluatorConfig::default()
+    };
+
+    let mut evaluator = UnifiedOpportunityEvaluator::new(
+        eval_cfg,
+        revm_core,
+        route_compiler,
+        leg_session,
+        boot.selector_report.catalog.clone(),
+    )
+    .with_telemetry_sink(Arc::clone(&boot.telemetry));
+
+    if !boot.ready_report.topology.edges.is_empty() {
+        let extra_targets = boot
+            .ready_report
+            .loaded_runtime
+            .as_ref()
+            .map(|rt| &rt.topology.verified_call_targets);
+        let addr_index = StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&boot.ready_report.topology),
+            BTreeSet::new(),
+            extra_targets,
+        );
+        evaluator = evaluator.with_address_index(Arc::new(addr_index));
+    }
+
+    if let Some(sqlite_path) = cfg
+        .package_b_state_fixture
+        .as_deref()
+        .and_then(locate_sqlite_state_fixture)
+    {
+        evaluator = evaluator.with_pre_sizing_seeder(Arc::new(OfflineSqlitePreSizingSeeder {
+            fixture_path: sqlite_path,
+            default_block: boot.ready_report.anchor_block.max(26_708_683),
+        }));
+    }
+
+    Ok(Arc::new(evaluator))
 }

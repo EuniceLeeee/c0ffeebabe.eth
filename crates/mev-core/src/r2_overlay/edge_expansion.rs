@@ -30,7 +30,7 @@ use crate::ready::{ReadyTopologyBundle, WETH_ADDRESS};
 use crate::touch::bindings::is_evm_precompile_address;
 use crate::touch::refresh_index::{TouchIndex, TouchObservation};
 
-/// Default maximum R2 probes per State-Stream frame (`hot_pipeline::DEFAULT_R2_MAX_PROBE_EDGES`).
+/// Default maximum R2 probes per State-Stream frame (`400`).
 pub const DEFAULT_MAX_R2_PROBE_EDGES: usize = 400;
 
 /// Returns `true` if `addr` is excluded from State-Stream address expansion

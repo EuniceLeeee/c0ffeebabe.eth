@@ -1700,4 +1700,94 @@ mod tests {
             .iter()
             .any(|r| r.target_block == 100 && r.role == ObservedAddressRole::Withdrawn && r.address == qa));
     }
+
+    /// Stage 7A / R-20 Mandatory No-Rayon-Pinning Contract (exercised directly on
+    /// canonical `StateStreamOrderflowFeed` + `mev_revm::shared_hot_pool()`):
+    /// Continuous dual-stream frame flood across `bombora` & `titan-eu` MUST NEVER pin
+    /// `shared_hot_pool()` or spike tail ingress latency.
+    #[test]
+    fn r20_dual_stream_continuous_flood_never_pins_rayon_tail_latency() {
+        use crate::orderflow::{StateStreamFeedConfig, StateStreamOrderflowFeed};
+        use mev_revm::revm_core::shared_hot_pool;
+
+        let clock = Arc::new(VirtualClock::new(1_798_300_000_000));
+        let feed = Arc::new(
+            StateStreamOrderflowFeed::new(
+                StateStreamFeedConfig {
+                    endpoints: vec![
+                        StateStreamEndpointConfig {
+                            stream_name: "bombora".into(),
+                            ws_url: "wss://bombora.local/ws".into(),
+                            ws_headers: BTreeMap::new(),
+                            fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+                            venue_ttl_ms: 5_000,
+                            strict_wire_protocol: false,
+                        },
+                        StateStreamEndpointConfig {
+                            stream_name: "titan-eu".into(),
+                            ws_url: "wss://titan.local/ws".into(),
+                            ws_headers: BTreeMap::new(),
+                            fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+                            venue_ttl_ms: 5_000,
+                            strict_wire_protocol: false,
+                        },
+                    ],
+                    protected_addresses: Vec::new(),
+                    reconnect_base_ms: 50,
+                    reconnect_max_ms: 200,
+                    handshake_timeout_ms: 5_000,
+                    watchdog_timeout_ms: 0,
+                    custom_tls_ca_pem: None,
+                    require_trusted_metadata_for_wave: false,
+                },
+                Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            )
+            .expect("construct StateStreamOrderflowFeed"),
+        );
+        let _ = feed.on_new_head(26_708_684, B256::repeat_byte(0xaa), 1, 1);
+
+        let frames_per_stream = 40usize;
+        let mut handles = Vec::new();
+        for stream_name in ["bombora", "titan-eu"] {
+            let f = Arc::clone(&feed);
+            let clk = Arc::clone(&clock);
+            let sname = stream_name.to_string();
+            handles.push(std::thread::spawn(move || {
+                let mut latencies_us = Vec::with_capacity(frames_per_stream);
+                for seq in 1..=(frames_per_stream as u64) {
+                    let t0 = Instant::now();
+                    let raw = format!(
+                        r#"{{"type":"quote","targetBlock":26708685,"venues":[{{"quoteAddress":"0x1111111111111111111111111111111111111111","stateDiff":{{"0x1111111111111111111111111111111111111111":{{"0x0000000000000000000000000000000000000000000000000000000000000001":"0x{:064x}"}}}}}}]}}"#,
+                        seq
+                    );
+                    let _ = f.ingest_raw_payload(&sname, &raw, clk.now_unix_ms());
+                    latencies_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                latencies_us
+            }));
+        }
+
+        let mut all_latencies_us = Vec::new();
+        for h in handles {
+            all_latencies_us.extend(h.join().expect("flood worker"));
+        }
+
+        let probe_t0 = Instant::now();
+        let probe_val = shared_hot_pool().install(|| 42u32);
+        let probe_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(probe_val, 42);
+        assert!(
+            probe_ms < 50.0,
+            "R-20 violation: shared_hot_pool() stalled during dual-stream flood: {probe_ms:.2}ms"
+        );
+
+        all_latencies_us.sort_unstable();
+        let p50_us = all_latencies_us[all_latencies_us.len() / 2].max(100);
+        let max_us = all_latencies_us.last().copied().unwrap_or(0);
+        assert!(
+            max_us < 50_000 && max_us <= p50_us.saturating_mul(50).max(20_000),
+            "R-20 violation: dual-stream ingest tail latency spiked (p50={p50_us}us, max={max_us}us)"
+        );
+    }
 }

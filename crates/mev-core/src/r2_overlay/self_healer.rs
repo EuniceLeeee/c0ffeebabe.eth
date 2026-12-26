@@ -1,7 +1,7 @@
 //! Stage 2B.4 — Standalone Authoritative `SingleLegSelfHealer`, Detached Coordinator,
 //! & Single-Authority `UnifiedEnumTable` Bound-Refresh Hook (`D5`, `P0-06`, R-03, R-10, R-22).
 //!
-//! Zero imports from `hot_pipeline.rs`:
+//! Standalone detached self-heal coordinator:
 //! - Owns the single authoritative Rust [`SingleLegSelfHealer`] preserving ALL live optimizations:
 //!   * `2,048` hard cap on cross-block `force_refresh_keys` with deterministic oldest-flagged eviction;
 //!   * `10 bps` silent drift detection strictly on pools absent from `block_touched_state_keys`;
@@ -39,7 +39,7 @@ use crate::state_stream_journal::core::RecordedSelfHealFacts;
 
 /// Hard cap on cross-block `force_refresh_keys` held solely by Rust [`SingleLegSelfHealer`].
 pub const SELF_HEAL_FORCE_REFRESH_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
-/// Canonical alias matching `hot_pipeline` constant name (`2,048` cap).
+/// Canonical alias for the bounded force-refresh cap (`2,048` cap).
 pub const FORCE_REFRESH_LIST_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
 /// Default silent-drift threshold (`10 bps`) for flagging untouched pools into `force_refresh`.
 pub const DEFAULT_SELF_HEAL_DRIFT_BPS: u64 = 10;

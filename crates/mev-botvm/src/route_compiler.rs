@@ -43,7 +43,7 @@ use num_integer::Integer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 pub const DEFAULT_QUOTE_PROBE_WETH: u128 = 20_000_000_000_000_000; // 0.02 WETH
 pub const MIN_NON_DUST_FLASH_WETH: u128 = 10_000_000_000_000_000; // 0.01 WETH
@@ -568,7 +568,7 @@ pub struct BackrunRouteCompiler {
     pub template_cache: Arc<CycleTemplateCache>,
     edges_by_id: BTreeMap<String, RouteEdgeDescriptor>,
     funding_by_token: BTreeMap<String, Vec<FundingChoice>>,
-    valuation_ratios: BTreeMap<String, TokenValuationRatio>,
+    valuation_ratios: RwLock<BTreeMap<String, TokenValuationRatio>>,
     leg_session: Arc<dyn ExecutionLegSession>,
     leg_version_by_edge_id: Mutex<BTreeMap<String, String>>,
     warm_allowances: BTreeSet<String>,
@@ -594,7 +594,7 @@ impl BackrunRouteCompiler {
             template_cache,
             edges_by_id: BTreeMap::new(),
             funding_by_token: BTreeMap::new(),
-            valuation_ratios: BTreeMap::new(),
+            valuation_ratios: RwLock::new(BTreeMap::new()),
             leg_session,
             leg_version_by_edge_id: Mutex::new(BTreeMap::new()),
             warm_allowances: BTreeSet::new(),
@@ -613,15 +613,41 @@ impl BackrunRouteCompiler {
     }
 
     pub fn set_token_valuation_ratio(&mut self, token: &str, num: BigUint, den: BigUint) {
+        self.set_token_valuation_ratio_shared(token, num, den);
+    }
+
+    pub fn set_token_valuation_ratio_shared(&self, token: &str, num: BigUint, den: BigUint) {
         if num.bits() > 0 && den.bits() > 0 {
             let g = num.gcd(&den);
-            self.valuation_ratios.insert(
-                token.to_ascii_lowercase(),
-                TokenValuationRatio {
-                    num: num / &g,
-                    den: den / g,
-                },
-            );
+            self.valuation_ratios
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    token.to_ascii_lowercase(),
+                    TokenValuationRatio {
+                        num: num / &g,
+                        den: den / g,
+                    },
+                );
+        }
+    }
+
+    pub fn sync_token_valuation_ratios(&self, ratios: &[(String, BigUint, BigUint)]) {
+        let mut guard = self
+            .valuation_ratios
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (tok, num, den) in ratios {
+            if num.bits() > 0 && den.bits() > 0 {
+                let g = num.gcd(den);
+                guard.insert(
+                    tok.to_ascii_lowercase(),
+                    TokenValuationRatio {
+                        num: num / &g,
+                        den: den / g,
+                    },
+                );
+            }
         }
     }
 
@@ -653,6 +679,8 @@ impl BackrunRouteCompiler {
         let tok_low = token.to_ascii_lowercase();
         let direct = self
             .valuation_ratios
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
             .get(&tok_low)
             .map(|r| (r.num.clone(), r.den.clone()));
         compute_exact_token_to_weth_ratio(&tok_low, direct, |_, _| None)

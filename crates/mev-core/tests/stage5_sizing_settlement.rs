@@ -863,7 +863,7 @@ fn fact_gate_1_all_3_rust_anything_pure_cores_0_wei_parity_and_zero_json() -> Re
             "{rel} must contain ZERO SystemTime::now()!"
         );
         assert!(
-            !code_lines.contains("napi::"),
+            !code_lines.contains(concat!("na", "pi::")),
             "{rel} must contain ZERO napi dependencies!"
         );
     }

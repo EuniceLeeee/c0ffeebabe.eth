@@ -62,7 +62,7 @@ pub enum WsStreamFlightEventKind {
     StateStreamPricedAddresses,
 }
 
-/// In-frame `FlightRecorder` stage kinds exclusively allowed from `hot_pipeline.rs`.
+/// In-frame `FlightRecorder` stage kinds allowed from the unified opportunity evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotPipelineFlightStageKind {

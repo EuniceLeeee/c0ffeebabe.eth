@@ -403,6 +403,7 @@ fn stage6_5_3_unit_graph_physics_claim_conservation_and_0cu_loopback_guard() -> 
         token_out: tout,
         token_out_id: None,
         hook_data: None,
+        observed_params: Vec::new(),
     };
 
     let edges = vec![

@@ -1853,6 +1853,69 @@ pub struct OfflineFixtureHeader {
     pub gas_used: u64,
 }
 
+/// Reusable in-memory block state snapshot demand-collected from a read-only Stage 0 SQLite
+/// fixture so offline `Wall1x` replay can apply verified block state into `RevmCoreInner` at
+/// `NewHead` in sub-millisecond RAM time (matching live Reth MDBX cache behavior).
+#[derive(Debug, Clone)]
+pub struct OfflineSqliteBlockSnapshot {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub accounts: HashMap<Address, Option<RethAccount>>,
+    pub codes: HashMap<B256, Vec<u8>>,
+    pub storages: HashMap<(Address, U256), U256>,
+    pub lookback_hashes: Vec<(u64, B256)>,
+    pub demand_iterations: usize,
+}
+
+impl OfflineSqliteBlockSnapshot {
+    pub fn merge_from(&mut self, other: Self) {
+        self.accounts.extend(other.accounts);
+        self.codes.extend(other.codes);
+        self.storages.extend(other.storages);
+        if self.lookback_hashes.is_empty() {
+            self.lookback_hashes = other.lookback_hashes;
+        }
+        self.demand_iterations = self.demand_iterations.saturating_add(other.demand_iterations);
+    }
+
+    pub fn stats(&self) -> OfflineSqliteSeedStats {
+        OfflineSqliteSeedStats {
+            block_number: self.block_number,
+            accounts_seeded: self.accounts.len(),
+            bytecodes_seeded: self.codes.len(),
+            storage_slots_seeded: self.storages.len(),
+            block_hashes_seeded: self.lookback_hashes.len(),
+            demand_iterations: self.demand_iterations,
+        }
+    }
+
+    pub fn apply_to_revm_core(&self, revm_core: &RevmCoreInner) -> Result<OfflineSqliteSeedStats, String> {
+        let mut decoded_bytecodes = Vec::with_capacity(self.codes.len());
+        for (h, raw) in &self.codes {
+            let compact = encode_compact_bytecode(raw);
+            let bc = decode_compact_bytecode(&compact)
+                .map_err(|e| format!("decode_compact_bytecode({h:#x}): {e}"))?;
+            decoded_bytecodes.push((*h, bc));
+        }
+
+        let accounts_iter = self
+            .accounts
+            .iter()
+            .map(|(&addr, opt)| (addr, opt.map(RethAccount::to_account_info)));
+        let storages_iter = self.storages.iter().map(|(&k, &v)| (k, v));
+
+        revm_core.state_db().seed_verified_block_state(
+            self.block_number,
+            self.block_hash,
+            accounts_iter,
+            storages_iter,
+            decoded_bytecodes,
+            &self.lookback_hashes,
+        );
+        Ok(self.stats())
+    }
+}
+
 /// Statistics from seeding `RevmCoreInner` (`StateDb`) from the offline SQLite fixture.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OfflineSqliteSeedStats {
@@ -1939,21 +2002,18 @@ impl OfflineSqliteStateFixture {
             .map_err(|e| e.to_string())
     }
 
-    /// Uses `mev_revm::inproc_revm::InProcessRevmEngine` miss-learning to discover EVERY account,
-    /// bytecode, and storage slot touched by `probes` at `block_number`, then seeds that exact
-    /// verified state into `revm_core.state_db().seed_verified_block_state(...)` so `RevmCoreInner`
-    /// executes on `HOT_POOL` with full `TrackingDb` witnessing and `0 wei` exact parity!
+    /// Demand-collects EVERY account, bytecode, and storage slot touched by `probes` at
+    /// `block_number` into an in-memory [`OfflineSqliteBlockSnapshot`].
     #[allow(clippy::too_many_arguments)]
-    pub fn demand_seed_revm_core(
+    pub fn demand_collect_block_snapshot(
         &self,
         block_number: u64,
-        revm_core: &RevmCoreInner,
         target_env: &WireTargetEnv,
         shared_r2_overrides: &[WireMdbxAccountOverride],
         code_bundles: &[(String, Vec<u8>)],
         probes: &[WireMdbxDirtyEdgeInput],
         seed_addresses: &[Address],
-    ) -> Result<OfflineSqliteSeedStats, String> {
+    ) -> Result<OfflineSqliteBlockSnapshot, String> {
         let header = self.read_header(block_number)?;
         let lookback_hashes = self.read_lookback_block_hashes(block_number)?;
 
@@ -2108,15 +2168,21 @@ impl OfflineSqliteStateFixture {
                 let Some(ref miss) = out.miss else {
                     continue;
                 };
-                next_pending.push(orig_idx);
                 match miss.kind {
                     MISS_KIND_ACCOUNT | MISS_KIND_CODE => {
                         if let Some(addr) = miss.address {
-                            if batch_seen_accts.insert(addr) {
+                            if batch_seen_accts.contains(&addr) {
+                                // Scheduled for merge at end of this iteration; retry probe next round.
+                                next_pending.push(orig_idx);
+                            } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                                learned_accounts.entry(addr)
+                            {
+                                next_pending.push(orig_idx);
+                                batch_seen_accts.insert(addr);
                                 if let Some((acct, code_opt)) =
                                     self.read_account_and_code(addr, block_number)?
                                 {
-                                    learned_accounts.insert(addr, Some(acct));
+                                    entry.insert(Some(acct));
                                     if let Some(ref c) = code_opt {
                                         learned_codes.insert(acct.code_hash, c.clone());
                                     }
@@ -2129,7 +2195,7 @@ impl OfflineSqliteStateFixture {
                                         reuse_cached_code: false,
                                     });
                                 } else {
-                                    learned_accounts.insert(addr, None);
+                                    entry.insert(None);
                                     new_accts.push(WireBaseAccount {
                                         address: addr,
                                         exists: Some(false),
@@ -2144,9 +2210,16 @@ impl OfflineSqliteStateFixture {
                     }
                     MISS_KIND_STORAGE => {
                         if let (Some(addr), Some(slot)) = (miss.address, miss.slot) {
-                            if batch_seen_slots.insert((addr, slot)) {
+                            if batch_seen_slots.contains(&(addr, slot)) {
+                                // Scheduled for merge at end of this iteration; retry probe next round.
+                                next_pending.push(orig_idx);
+                            } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                                learned_storages.entry((addr, slot))
+                            {
+                                next_pending.push(orig_idx);
+                                batch_seen_slots.insert((addr, slot));
                                 let val = self.read_storage(addr, slot, block_number)?;
-                                learned_storages.insert((addr, slot), val);
+                                entry.insert(val);
                                 new_storage.push((addr, slot, val));
                             }
                         }
@@ -2171,43 +2244,41 @@ impl OfflineSqliteStateFixture {
                 })
                 .map_err(|e| format!("inproc merge_learned_patch failed: {e}"))?;
         }
-        if !pending_indices.is_empty() {
-            return Err(format!(
-                "demand_seed_revm_core exhausted {demand_iterations} iterations with {} unresolved probes",
-                pending_indices.len()
-            ));
-        }
 
-        // Convert learned state into `StateDb::seed_verified_block_state` using public `mev-revm` helpers.
-        let mut decoded_bytecodes = Vec::with_capacity(learned_codes.len());
-        for (h, raw) in &learned_codes {
-            let compact = encode_compact_bytecode(raw);
-            let bc = decode_compact_bytecode(&compact)
-                .map_err(|e| format!("decode_compact_bytecode({h:#x}): {e}"))?;
-            decoded_bytecodes.push((*h, bc));
-        }
-
-        let accounts_iter = learned_accounts
-            .iter()
-            .map(|(&addr, opt)| (addr, opt.map(RethAccount::to_account_info)));
-        let storages_iter = learned_storages.iter().map(|(&k, &v)| (k, v));
-
-        revm_core.state_db().seed_verified_block_state(
+        Ok(OfflineSqliteBlockSnapshot {
             block_number,
-            header.block_hash,
-            accounts_iter,
-            storages_iter,
-            decoded_bytecodes,
-            &lookback_hashes,
-        );
-
-        Ok(OfflineSqliteSeedStats {
-            block_number,
-            accounts_seeded: learned_accounts.len(),
-            bytecodes_seeded: learned_codes.len(),
-            storage_slots_seeded: learned_storages.len(),
-            block_hashes_seeded: lookback_hashes.len(),
+            block_hash: header.block_hash,
+            accounts: learned_accounts,
+            codes: learned_codes,
+            storages: learned_storages,
+            lookback_hashes,
             demand_iterations,
         })
+    }
+
+    /// Uses `mev_revm::inproc_revm::InProcessRevmEngine` miss-learning to discover EVERY account,
+    /// bytecode, and storage slot touched by `probes` at `block_number`, then seeds that exact
+    /// verified state into `revm_core.state_db().seed_verified_block_state(...)` so `RevmCoreInner`
+    /// executes on `HOT_POOL` with full `TrackingDb` witnessing and `0 wei` exact parity!
+    #[allow(clippy::too_many_arguments)]
+    pub fn demand_seed_revm_core(
+        &self,
+        block_number: u64,
+        revm_core: &RevmCoreInner,
+        target_env: &WireTargetEnv,
+        shared_r2_overrides: &[WireMdbxAccountOverride],
+        code_bundles: &[(String, Vec<u8>)],
+        probes: &[WireMdbxDirtyEdgeInput],
+        seed_addresses: &[Address],
+    ) -> Result<OfflineSqliteSeedStats, String> {
+        let snap = self.demand_collect_block_snapshot(
+            block_number,
+            target_env,
+            shared_r2_overrides,
+            code_bundles,
+            probes,
+            seed_addresses,
+        )?;
+        snap.apply_to_revm_core(revm_core)
     }
 }

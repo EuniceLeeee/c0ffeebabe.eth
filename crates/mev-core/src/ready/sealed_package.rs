@@ -126,6 +126,9 @@ pub struct SqlPriceEdge {
     pub token_out: Address,
     pub token_out_id: Option<String>,
     pub hook_data: Option<String>,
+    /// Observed static descriptor parameters from `executionParamEvidence.recipes[0].observed`
+    /// (e.g. `descriptor.token0`, `descriptor.poolKey.currency0`, `descriptor.poolKey.fee`).
+    pub observed_params: Vec<(String, String)>,
 }
 
 /// Validated `fixed-edge-manifest.json` metadata.
@@ -462,6 +465,27 @@ struct RawFixedEdgeManifest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawObservedParam {
+    key: String,
+    value: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExecutionParamRecipe {
+    #[serde(default)]
+    observed: Vec<RawObservedParam>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExecutionParamEvidence {
+    #[serde(default)]
+    recipes: Vec<RawExecutionParamRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawSqlEdgeRow {
     candidate_instance_key: String,
     chain_id: u64,
@@ -475,6 +499,8 @@ struct RawSqlEdgeRow {
     token_out_id: Option<String>,
     #[serde(default)]
     hook_data: Option<String>,
+    #[serde(default)]
+    execution_param_evidence: Option<RawExecutionParamEvidence>,
 }
 
 /// Exact port of `loadSqlPriceEdges` (`sql-edge-price-index.ts:L94`).
@@ -608,6 +634,20 @@ fn parse_sql_edge_row(line: &str) -> Result<SqlPriceEdge, String> {
             return Err("invalid SQL edge hookData bytes".into());
         }
     }
+    let mut observed_params = Vec::new();
+    if let Some(ev) = r.execution_param_evidence {
+        if let Some(first_recipe) = ev.recipes.into_iter().next() {
+            for item in first_recipe.observed {
+                let val_str = match item.value {
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    other => other.to_string(),
+                };
+                observed_params.push((item.key, val_str));
+            }
+        }
+    }
     Ok(SqlPriceEdge {
         candidate_instance_key: r.candidate_instance_key,
         chain_id: r.chain_id,
@@ -620,6 +660,7 @@ fn parse_sql_edge_row(line: &str) -> Result<SqlPriceEdge, String> {
         token_out,
         token_out_id: r.token_out_id,
         hook_data: r.hook_data,
+        observed_params,
     })
 }
 

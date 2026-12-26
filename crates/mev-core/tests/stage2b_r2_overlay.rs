@@ -3451,3 +3451,145 @@ fn e2e7_p0_10_cross_call_validate_then_expand_strictly_uses_g1_probes_after_g2_r
 
     Ok(())
 }
+
+/// Stage 7A / R0-B Mandatory Concurrency Contract (migrated off deleted `hot_pipeline.rs` onto
+/// canonical `R2OverlayCoordinator` + `StateStreamAddressIndex`):
+/// Concurrent R2 frame validation/expansion + self-heal snapshots vs live probe registration and
+/// intra-block authority refreshes MUST NEVER deadlock or stall (< 10s).
+#[test]
+fn concurrent_r2_enum_and_probe_registration_never_deadlocks() {
+    let clock = VirtualClock::new(1_798_300_005_000);
+    let topo = build_synthetic_topology();
+    let init_snap = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(init_snap));
+    let coord = Arc::new(R2OverlayCoordinator::new(store));
+    let index = Arc::new(StateStreamAddressIndex::from_static_topology(
+        Arc::clone(&topo),
+        BTreeSet::from([UNIV4_POOL_MANAGER]),
+        None,
+    ));
+
+    let tr = coord.on_new_head(&make_header(100, HASH_100, B256::ZERO), &clock);
+    coord
+        .commit_block_snapshot(
+            make_snapshot(
+                Arc::clone(&topo),
+                tr.execution_epoch,
+                1,
+                100,
+                HASH_100,
+                B256::ZERO,
+            ),
+            CommitSnapshotMeta {
+                prop_amm_r2_probes: vec![make_synthetic_probe_spec(
+                    "edge-prop-a-weth-usdc",
+                    POOL_PROP_A,
+                    false,
+                )],
+                probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                ..CommitSnapshotMeta::default()
+            },
+        )
+        .expect("initial commit");
+
+    let t0 = Instant::now();
+    let mut threads = Vec::new();
+    for worker_id in 0..3u64 {
+        let c = Arc::clone(&coord);
+        let idx = Arc::clone(&index);
+        let ep = tr.execution_epoch;
+        threads.push(std::thread::spawn(move || {
+            for seq in 1..=60u64 {
+                if let Ok(bundle) = c.validate_frame_context(ep, 100, HASH_100) {
+                    let frame = make_stream_snapshot(
+                        "bombora",
+                        1,
+                        seq + worker_id * 100,
+                        101,
+                        1_798_300_005_000 + seq,
+                        5_000,
+                        vec![],
+                        vec![format!("{POOL_PROP_A:#x}")],
+                        vec![format!("{POOL_PROP_STANDBY:#x}")],
+                        BTreeMap::new(),
+                    );
+                    let _ = c.expand_frame_edges(
+                        &bundle,
+                        &idx,
+                        &frame,
+                        &HashMap::new(),
+                        DEFAULT_MAX_R2_PROBE_EDGES,
+                    );
+                    let _ = c.self_healer().force_refresh_snapshot();
+                }
+            }
+        }));
+    }
+    {
+        let c = Arc::clone(&coord);
+        let topo_w = Arc::clone(&topo);
+        let ep = tr.execution_epoch;
+        threads.push(std::thread::spawn(move || {
+            for i in 1..=60u64 {
+                let mut sp = make_synthetic_probe_spec(
+                    &format!("edge-conc-{i}"),
+                    POOL_PROP_STANDBY,
+                    i % 2 == 0,
+                );
+                sp.slot_index = Some(i as u32);
+                let _ = c.register_probes(&[sp]);
+                let _ = c.commit_block_snapshot(
+                    make_snapshot(Arc::clone(&topo_w), ep, i + 1, 100, HASH_100, B256::ZERO),
+                    CommitSnapshotMeta {
+                        is_authority_refresh: true,
+                        incremental_quotes: true,
+                        ..CommitSnapshotMeta::default()
+                    },
+                );
+            }
+        }));
+    }
+
+    for h in threads {
+        h.join().expect("concurrency worker must not panic");
+    }
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "ABBA deadlock or stall detected across concurrent R2 expansion & probe registration"
+    );
+}
+
+/// Stage 7A / R-23 Mandatory Stale-Tip Contract (migrated off deleted `hot_pipeline.rs` onto
+/// canonical `r2_overlay::classify_r2_probe_error` + `R2OverlayCoordinator`):
+/// `stale_tip:` and superseded-context failures MUST classify as `Preempted` / `preempted` /
+/// `StallCode::DropR2Preempted`, NEVER as `r2_infra_error`.
+#[test]
+fn r23_stale_tip_classified_as_preempted_never_r2_infra_error() {
+    let (cls, outcome, stall) =
+        classify_r2_probe_error("stale_tip:parent=0xaaaa,mdbx_block=26708683", true, false);
+    assert_eq!(cls, R2ProbeFailureClass::Preempted);
+    assert_eq!(outcome, "preempted");
+    assert_eq!(stall, StallCode::DropR2Preempted);
+
+    let (cls_parent, outcome_parent, stall_parent) = classify_r2_probe_error(
+        "parent_state_unavailable:stale_tip:parent=0xbbbb,mdbx_block=0",
+        true,
+        false,
+    );
+    assert_eq!(cls_parent, R2ProbeFailureClass::Preempted);
+    assert_eq!(outcome_parent, "preempted");
+    assert_eq!(stall_parent, StallCode::DropR2Preempted);
+
+    let (cls_superseded, outcome_superseded, stall_superseded) =
+        classify_r2_probe_error("mdbx_read_txn_error: io_fault", false, false);
+    assert_eq!(cls_superseded, R2ProbeFailureClass::Preempted);
+    assert_eq!(outcome_superseded, "preempted");
+    assert_eq!(stall_superseded, StallCode::DropR2Preempted);
+
+    let (cls_err, outcome_err, stall_err) =
+        classify_r2_probe_error("mdbx_read_txn_error: io_fault", true, false);
+    assert_eq!(cls_err, R2ProbeFailureClass::InfraError);
+    assert_eq!(outcome_err, "r2_infra_error");
+    assert_eq!(stall_err, StallCode::OtherRpcError);
+    assert_ne!(outcome, "r2_infra_error");
+}

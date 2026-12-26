@@ -291,7 +291,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let ready_provider = SealedStage0ReadyProvider;
     let selector_provider = WorkspaceSelectorVmProvider;
     let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)?;
-    let wave_sink = build_production_wave_sink(&cfg, &boot)?;
+    let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+    let wave_sink = build_production_wave_sink(&cfg, &boot, Arc::clone(&r2_overlay))?;
 
     if cfg.verify_ready_only {
         let telemetry = Arc::clone(&boot.telemetry);
@@ -442,7 +443,6 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     );
 
     let telemetry = Arc::clone(&boot.telemetry);
-    let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
     let evaluator = build_production_opportunity_evaluator(
         &cfg,
         &boot,

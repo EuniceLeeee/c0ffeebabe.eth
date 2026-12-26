@@ -140,6 +140,7 @@ struct UnifiedOverlayCache {
 pub struct FrameOverlayLayer {
     pub base_revision: u64,
     pub effective_disabled: BTreeSet<String>,
+    pub(crate) base_disabled_and_standby: Arc<BTreeSet<String>>,
     pub disabled_slots: Vec<u32>,
     pub extra_marks: BTreeMap<Address, TokenMarkRate>,
     pub admitted_edges: Vec<AdmittedOverlayEdge>,
@@ -163,10 +164,15 @@ impl FrameOverlayLayer {
         self.admitted_edges.get(idx)
     }
 
-    /// Returns true if `edge_id` is blocked by `effective_disabled` and NOT positively admitted.
+    /// Returns true if `edge_id` is blocked by `effective_disabled` or immutable
+    /// `base_disabled_and_standby` and NOT positively admitted.
     #[inline]
     pub fn is_blocked(&self, edge_id: &str) -> bool {
-        self.effective_disabled.contains(edge_id) && !self.admitted_by_edge_id.contains_key(edge_id)
+        if self.admitted_by_edge_id.contains_key(edge_id) {
+            return false;
+        }
+        self.effective_disabled.contains(edge_id)
+            || self.base_disabled_and_standby.contains(edge_id)
     }
 
     /// Returns true if token `tok_id` has a zero-copy outgoing `TokenAdjOverride` (bloom-gated).
@@ -225,6 +231,10 @@ pub struct UnifiedEnumTable {
     base_marks: BTreeMap<Address, TokenMarkRate>,
     base_disabled_edge_ids: BTreeSet<String>,
     standby_edge_ids: BTreeSet<String>,
+    /// Precomputed immutable union `base_disabled_edge_ids ∪ standby_edge_ids` (all already have
+    /// `has_value == false` in `JointSessionState::edges()`) so hot `build_frame_overlay()` NEVER
+    /// clones tens of thousands of `String`s per State-Stream frame!
+    base_disabled_and_standby: Arc<BTreeSet<String>>,
     public_quote_edge_ids: BTreeSet<String>,
     weth_address: Address,
     session: Arc<JointDfsSessionHandle>,
@@ -634,6 +644,10 @@ impl UnifiedEnumTable {
         session.store_effective_state(initial_eff);
         let effective_state = session.effective_state_handle();
 
+        let mut base_disabled_and_standby = input.base_disabled_edge_ids.clone();
+        base_disabled_and_standby.extend(standby_edge_ids.iter().cloned());
+        let base_disabled_and_standby = Arc::new(base_disabled_and_standby);
+
         Ok(Self {
             base_revision,
             static_topology: input.static_topology,
@@ -648,6 +662,7 @@ impl UnifiedEnumTable {
             base_marks,
             base_disabled_edge_ids: input.base_disabled_edge_ids,
             standby_edge_ids,
+            base_disabled_and_standby,
             public_quote_edge_ids: input.public_quote_edge_ids,
             weth_address: input.weth_address,
             session: Arc::new(RwLock::new(session)),
@@ -657,6 +672,12 @@ impl UnifiedEnumTable {
                 entries: FxHashMap::default(),
             }),
         })
+    }
+
+    /// Returns true if `edge_id` is in the block-level immutable `base_disabled_edge_ids ∪ standby_edge_ids`.
+    #[inline]
+    pub fn is_base_disabled_or_standby(&self, edge_id: &str) -> bool {
+        self.base_disabled_and_standby.contains(edge_id)
     }
 
     #[inline]
@@ -954,18 +975,17 @@ impl UnifiedEnumTable {
                 }
             }
         }
-        // Base disabled edges remain blocked unless refreshed by a fresh positive active R2 quote
-        // (and not explicitly withdrawn/suppressed).
-        for eid in &self.base_disabled_edge_ids {
-            if !active_edge_set.contains(eid) || explicit_hard_disabled.contains(eid) {
-                effective_disabled.insert(eid.clone());
-            }
-        }
-        // R-13: Unquoted dormant standby PropAMM edges are blocked; healthy base public pools
-        // (absent from `standby_edge_ids`) are NEVER poisoned!
-        for eid in &self.standby_edge_ids {
-            if !active_edge_set.contains(eid) || explicit_hard_disabled.contains(eid) {
-                effective_disabled.insert(eid.clone());
+        // R-13: Base disabled and dormant standby edges ALREADY have `has_value == false` in
+        // `JointSessionState::edges()` and are referenced O(1) via `self.base_disabled_and_standby`.
+        // Only project passive quotes that touch `base_disabled_and_standby` into dynamic
+        // `effective_disabled` so `filter_passive_edges_against_active` drops them identically as
+        // `DroppedDisabled` without cloning tens of thousands of base-disabled `String`s per frame!
+        for q in &input.passive_quotes {
+            if self.base_disabled_and_standby.contains(&q.edge_id)
+                && (!active_edge_set.contains(&q.edge_id)
+                    || explicit_hard_disabled.contains(&q.edge_id))
+            {
+                effective_disabled.insert(q.edge_id.clone());
             }
         }
 
@@ -1005,6 +1025,11 @@ impl UnifiedEnumTable {
                     for &slot in outs {
                         if seen_slots.insert(slot) {
                             if let Some(eid) = self.slot_edge_id(slot) {
+                                if self.base_disabled_and_standby.contains(eid)
+                                    && !active_edge_set.contains(eid)
+                                {
+                                    continue;
+                                }
                                 if let Some(&(amt_in, amt_out)) = self.base_quotes.get(eid) {
                                     incident_base_quotes.push(EdgeQuote::new(eid, amt_in, amt_out));
                                 }
@@ -1016,6 +1041,11 @@ impl UnifiedEnumTable {
                     for &slot in ins {
                         if seen_slots.insert(slot) {
                             if let Some(eid) = self.slot_edge_id(slot) {
+                                if self.base_disabled_and_standby.contains(eid)
+                                    && !active_edge_set.contains(eid)
+                                {
+                                    continue;
+                                }
                                 if let Some(&(amt_in, amt_out)) = self.base_quotes.get(eid) {
                                     incident_base_quotes.push(EdgeQuote::new(eid, amt_in, amt_out));
                                 }
@@ -1155,11 +1185,22 @@ impl UnifiedEnumTable {
         }
 
         let admitted_slot_set: HashSet<u32> = admitted_edges.iter().map(|e| e.slot).collect();
-        let mut disabled_slots: Vec<u32> = effective_disabled
-            .iter()
-            .filter_map(|eid| self.edge_slot(eid))
-            .filter(|slot| !admitted_slot_set.contains(slot))
-            .collect();
+        let mut disabled_slots: Vec<u32> = {
+            let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+            let base_edges = guard.edges();
+            let slot_active = guard.slot_active();
+            effective_disabled
+                .iter()
+                .filter_map(|eid| self.edge_slot(eid))
+                .filter(|&slot| {
+                    let idx = slot as usize;
+                    !admitted_slot_set.contains(&slot)
+                        && idx < base_edges.len()
+                        && slot_active[idx]
+                        && base_edges[idx].has_value
+                })
+                .collect()
+        };
         disabled_slots.sort_unstable();
         disabled_slots.dedup();
 
@@ -1172,6 +1213,7 @@ impl UnifiedEnumTable {
         Ok(FrameOverlayLayer {
             base_revision: self.base_revision,
             effective_disabled,
+            base_disabled_and_standby: Arc::clone(&self.base_disabled_and_standby),
             disabled_slots,
             extra_marks,
             admitted_edges,

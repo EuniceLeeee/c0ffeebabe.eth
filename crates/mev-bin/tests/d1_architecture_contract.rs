@@ -238,39 +238,61 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "joint_dfs.rs must expose clock-injected enumerate_with_frozen_closure_slices_with_clock"
     );
 
-    // 2. If legacy `hot_pipeline.rs` has not yet been physically deleted on Wave R4 merge,
-    //    verify it routes overlay seed packing through `UnifiedSeedPlanner`, forwards
-    //    `RuntimeClock` via `enumerate_with_frozen_closure_slices_with_clock`, uses
-    //    `UnifiedSeatSelector::select`, and never calls unclocked `enumerate_with_frozen_closure_slices(`.
-    //    Once `@integrator-2` deletes `hot_pipeline.rs`, this guard stays cleanly green with zero edits!
+    // 2. Wave R4 (`D2` + `P1-04` gone forever): retired `hot_pipeline.rs` MUST NOT exist on disk,
+    //    and ZERO references to `hot_pipeline` may exist anywhere in `crates/*/src/`.
     let hot_path = root.join("crates/mev-core/src/hot_pipeline.rs");
-    if hot_path.is_file() {
-        let hot_lines = production_code_lines(&hot_path);
-        let hot_joined: String = hot_lines
-            .iter()
-            .map(|(_, l)| l.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            hot_joined.contains("UnifiedSeedPlanner::plan_overlay_anchors_from_slots"),
-            "hot_pipeline.rs must route overlay seed planning through UnifiedSeedPlanner"
-        );
-        assert!(
-            hot_joined.contains("enumerate_with_frozen_closure_slices_with_clock(slices, Some(clock)"),
-            "hot_pipeline.rs must forward injected RuntimeClock into closure enumeration"
-        );
-        assert!(
-            !hot_joined.contains(".enumerate_with_frozen_closure_slices("),
-            "hot_pipeline.rs must not bypass RuntimeClock with unclocked enumerate_with_frozen_closure_slices"
-        );
-        assert!(
-            hot_joined.contains("UnifiedSeatSelector::select"),
-            "hot_pipeline.rs must route seat selection through UnifiedSeatSelector"
-        );
+    assert!(
+        !hot_path.exists(),
+        "retired crates/mev-core/src/hot_pipeline.rs MUST be physically deleted in Wave R4!"
+    );
+    for path in &prod_files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("strip root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (lineno, line) in production_code_lines(path) {
+            assert!(
+                !line.contains("hot_pipeline"),
+                "zero references to retired hot_pipeline allowed in production src ({rel}:{lineno}: {line})"
+            );
+        }
     }
 
-    // 3. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**` so `@integrator-2`
-    //    can physically delete `hot_pipeline.rs` on Wave R4 merge without breaking `mev-bin`.
+    // 3. ZERO `NoopOpportunityEvaluator` in production `crates/mev-bin/src/{main.rs,bootstrap.rs}`:
+    //    production `live | replay` paths MUST wire real `UnifiedOpportunityEvaluator`,
+    //    `LiveMultiChannelWaveSink` / `DryRunWaveSink`, and 6-stream / Replay `OrderflowFeed`s!
+    for rel in ["crates/mev-bin/src/main.rs", "crates/mev-bin/src/bootstrap.rs"] {
+        let lines = production_code_lines(&root.join(rel));
+        let joined: String = lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            !joined.contains("NoopOpportunityEvaluator"),
+            "{rel} must have ZERO NoopOpportunityEvaluator in production code"
+        );
+        assert!(
+            !joined.contains(".run_until_complete()"),
+            "{rel} must dispatch via run_until_complete_with_evaluator, never un-evaluated run_until_complete()"
+        );
+    }
+    let boot_joined: String = production_code_lines(&root.join("crates/mev-bin/src/bootstrap.rs"))
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        boot_joined.contains("UnifiedOpportunityEvaluator::new("),
+        "bootstrap.rs must construct real UnifiedOpportunityEvaluator"
+    );
+    assert!(
+        boot_joined.contains("LiveMultiChannelWaveSink::new("),
+        "bootstrap.rs must construct real LiveMultiChannelWaveSink for Stage-6.5-gated broadcast"
+    );
+    assert!(
+        boot_joined.contains("ReplayOrderflowFeed::from_options("),
+        "bootstrap.rs must wire real ReplayOrderflowFeed for replay mode"
+    );
+
+    // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.
     let mut bin_all_rs = Vec::new();
     collect_rs_files(&root.join("crates/mev-bin"), &mut bin_all_rs);
     for path in &bin_all_rs {
@@ -719,5 +741,229 @@ async fn d1_h_all_seven_modes_and_claim_share_one_searcher_core_block_snapshot_a
         vec!["edge-claim-usdc-weth".to_string()]
     );
 
+    // Also drive ALL 7 modes through the REAL production `mev_core::UnifiedOpportunityEvaluator`
+    // sharing the EXACT SAME `SearcherCore`, `BlockSnapshotStore`, `R2OverlayCoordinator`,
+    // `DryRunWaveSink`, and `UnifiedTelemetrySink`!
+    let revm_core = Arc::new(
+        mev_revm::revm_core::RevmCoreInner::new_memory_only_inproc(2).expect("inproc revm"),
+    );
+    let unified_eval = mev_core::UnifiedOpportunityEvaluator::new(
+        mev_core::UnifiedEvaluatorConfig {
+            chain_id: 1,
+            executor_address: executor,
+            owner_address: owner,
+            weth_address: weth,
+            funding_tokens: vec![weth],
+            ..mev_core::UnifiedEvaluatorConfig::default()
+        },
+        revm_core,
+        None,
+        None,
+        None,
+    );
+    let snapshots2 = Arc::new(BlockSnapshotStore::new(Arc::clone(&init_snap)));
+    let r2_overlay2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots2)));
+    let block_feed2 = ReplayBlockFeed::from_headers_with_options(
+        vec![BlockHeaderSummary {
+            number: 26_708_701,
+            hash: next_hash,
+            parent_hash: base_hash,
+            timestamp_sec: 1_798_200_012,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(11_000_001),
+        }],
+        ReplayBlockFeedOptions {
+            timing_mode: ReplayTimingMode::Sequential,
+            validate_parent_chain: false,
+            allow_synthetic_reorgs: false,
+            ..ReplayBlockFeedOptions::default()
+        },
+    )
+    .expect("build replay block feed 2");
+    let orderflow_feed2 = UnifiedOrderflowFeed::from_events(
+        vec![
+            OrderflowStreamKind::StateStream,
+            OrderflowStreamKind::PublicMempool,
+            OrderflowStreamKind::MevBlocker,
+            OrderflowStreamKind::Servo,
+            OrderflowStreamKind::MevShare,
+            OrderflowStreamKind::Claim,
+        ],
+        vec![
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::StateStream,
+                stream_name: "bombora".into(),
+                tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 11,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::StateStream(Box::new(StreamFrameSnapshot {
+                    stream_name: "bombora".into(),
+                    ws_url: "wss://example.invalid".into(),
+                    connection_epoch: 1,
+                    seq: 11,
+                    target_block: Some(26_708_702),
+                    target_slot: Some(11_000_002),
+                    fee_recipient: None,
+                    has_trusted_metadata: true,
+                    received_at_ms: now_ms as f64,
+                    earliest_expires_at_ms: (now_ms + 5_000) as f64,
+                    active_venue_count: 1,
+                    venues: Vec::new(),
+                    priced_addresses: vec![format!("{pool:#x}")],
+                    state_diff_addresses: Vec::new(),
+                    withdrawn_addresses: Vec::new(),
+                    conflicting_addresses: Vec::new(),
+                    merged_state_diff: BTreeMap::new(),
+                    state_diff_digest: format!("{:#x}", B256::repeat_byte(0x01)),
+                    slot_count: 0,
+                    venue_input_digests: None,
+                })),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::PublicMempool,
+                stream_name: "public-mempool".into(),
+                tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 12,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::PublicMempool {
+                    tx_hash: B256::repeat_byte(0x31),
+                    from: owner,
+                    to: Some(pool),
+                    raw_tx: Bytes::from_static(&[0x02, 0xc0]),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::MevBlocker,
+                stream_name: "mev-blocker".into(),
+                tier: OrderflowStreamKind::MevBlocker.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 13,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::MevBlocker {
+                    tx_hash: B256::repeat_byte(0x32),
+                    hint_json: "{}".into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::Servo,
+                stream_name: "servo".into(),
+                tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 14,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::Servo {
+                    order_id: "servo-2".into(),
+                    target_block: 26_708_702,
+                    raw_payload: "{}".into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::MevShare,
+                stream_name: "mev-share".into(),
+                tier: OrderflowStreamKind::MevShare.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 15,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::MevShare {
+                    hint_hash: B256::repeat_byte(0x33),
+                    logs_json: "[]".into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+            OrderflowEvent {
+                stream_kind: OrderflowStreamKind::Claim,
+                stream_name: "claim".into(),
+                tier: OrderflowStreamKind::Claim.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: 16,
+                target_block: Some(26_708_702),
+                received_at_ms: now_ms,
+                payload: OrderflowPayload::Claim {
+                    claim_id: "claim-2".into(),
+                    target_contract: pool,
+                    target_block: 26_708_702,
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            },
+        ],
+    );
+    let mut run_dir2 = std::env::temp_dir();
+    run_dir2.push(format!("mev_d1_contract_7mode_unified_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&run_dir2);
+    fs::create_dir_all(&run_dir2).expect("mkdir run_dir2");
+    let mut telemetry_cfg2 = UnifiedTelemetryConfig::full_for_mode(
+        RunDirContract::from_run_dir(&run_dir2),
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "d1-contract-7mode-unified".to_string(),
+        1,
+    );
+    telemetry_cfg2.enable_flight_recorder_bin = false;
+    let telemetry2 =
+        Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg2).expect("open telemetry2"));
+    let safety_config2 = LiveSafetyConfig {
+        chain_id: 1,
+        dry_run: true,
+        broadcast_enabled: false,
+        max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+        min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+        max_gas_price_wei: U256::from(100_000_000_000u128),
+        min_net_profit_wei: U256::from(1_000_000_000_000_000u128),
+        require_pending_bounded_live_session: false,
+        require_coinbase_tipper_deployed: false,
+        enforce_standing_position_safety: true,
+        require_trusted_metadata_for_wave: true,
+        executor_address: executor,
+        owner_address: owner,
+        coinbase_tipper_address: tipper,
+        authorized_run_dir: run_dir2.to_string_lossy().into_owned(),
+        protected_addresses: vec![executor, owner],
+    };
+    let wave_sink2 = Arc::new(DryRunWaveSink::new(
+        1,
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        safety_config2.clone(),
+    ));
+    let mut core2 = SearcherCore {
+        entry_mode: EntryMode::Replay,
+        safety_config: safety_config2,
+        clock: Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        snapshots: snapshots2,
+        r2_overlay: r2_overlay2,
+        block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+        block_feed: Box::new(block_feed2),
+        orderflow_feed: Box::new(orderflow_feed2),
+        wave_sink: wave_sink2,
+        telemetry: telemetry2,
+    };
+    let summary2 = core2
+        .run_until_complete_with_evaluator(&unified_eval)
+        .await
+        .expect("SearcherCore 7-mode run with REAL UnifiedOpportunityEvaluator");
+    assert_eq!(summary2.opportunity_tasks_dispatched, 7);
+    let unified_sources: BTreeSet<OpportunitySource> = unified_eval
+        .metrics()
+        .snapshot_records()
+        .into_iter()
+        .map(|r| r.source)
+        .collect();
+    assert_eq!(
+        unified_sources, expected_all_7,
+        "all 7 modes MUST execute through REAL UnifiedOpportunityEvaluator"
+    );
+
+    let _ = fs::remove_dir_all(&run_dir2);
     let _ = fs::remove_dir_all(&run_dir);
 }

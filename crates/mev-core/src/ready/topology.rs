@@ -66,6 +66,8 @@ pub struct ReadyEdgeMeta {
     pub conflict_key: String,
     pub conflict_resources: Vec<String>,
     pub is_standby: bool,
+    pub hook_data: Option<String>,
+    pub observed_params: Vec<(String, String)>,
 }
 
 /// Complete immutable Ready startup bundle producing a zero-copy `Arc<StaticTopology>` (ADR-006 / R-28)
@@ -900,6 +902,8 @@ pub fn build_ready_topology_bundle(
                 resources,
                 instance_key,
                 is_standby,
+                hook_data: edge.hook_data.clone(),
+                observed_params: edge.observed_params.clone(),
             })))
         })
         .collect();

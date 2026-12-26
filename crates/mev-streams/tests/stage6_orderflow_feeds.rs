@@ -239,6 +239,9 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
     let qa2 = "0x77047af6cd8f7f84d96a020a2833d24916b75fde";
     let orc = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
 
+    let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+    let base_ts = clock.now_unix_ms();
+
     // Concurrent TLS server #2 ("titan-eu") continuously blasting 200 frames in parallel on the same runtime!
     let load_thread = thread::spawn(move || {
         let Ok((tcp, _)) = listener2.accept() else {
@@ -254,7 +257,6 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
         else {
             return;
         };
-        let base_ts = 1_798_300_000_000u64;
         for i in 1u64..=200 {
             let frame = make_state_stream_wire_frame(26_708_700, base_ts + i, qa2, "M2", orc, i);
             if ws.send(Message::Text(frame.into())).is_err() || ws.flush().is_err() {
@@ -286,7 +288,6 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
             return;
         };
 
-        let base_ts = 1_798_300_000_000u64;
         for i in 1u64..=100 {
             let frame = make_state_stream_wire_frame(26_708_700, base_ts + i, qa, "M1", orc, i);
             if ws.send(Message::Text(frame.into())).is_err() || ws.flush().is_err() {
@@ -319,7 +320,6 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
         let _ = ws.close(None);
     });
 
-    let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     let mut feed = StateStreamOrderflowFeed::new(
         StateStreamFeedConfig {
             endpoints: vec![
@@ -357,7 +357,9 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
     let mut received_events = Vec::new();
     let mut first_cancel_token: Option<Arc<AtomicBool>> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && pongs_matched.load(Ordering::Relaxed) < 20 {
+    while Instant::now() < deadline
+        && (pongs_matched.load(Ordering::Relaxed) < 20 || received_events.is_empty())
+    {
         if let Ok(Some(ev)) =
             tokio::time::timeout(Duration::from_millis(150), feed.next_event(clock.as_ref())).await
         {

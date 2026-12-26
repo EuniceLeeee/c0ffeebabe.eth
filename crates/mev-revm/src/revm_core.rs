@@ -8187,7 +8187,7 @@ impl RevmCoreInner {
     }
 
     // -----------------------------------------------------------------------
-    // Pure-Rust In-Process Accessors for `hot_pipeline.rs` & `ws_stream.rs`
+    // Pure-Rust In-Process Accessors for `mev-core` & `mev-streams`
     // (100% outside `mod napi_bindings` -> works under `--no-default-features`)
     // -----------------------------------------------------------------------
 
