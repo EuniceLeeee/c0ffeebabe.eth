@@ -23,20 +23,19 @@ use std::sync::Arc;
 
 use alloy_primitives::{B256, U256};
 use clap::Parser;
-use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode};
+use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, TelemetryAndJournal};
 use mev_core::accept::{
     evaluate_enforce_active_baseline, run_protocol_acceptance, ProtocolAcceptanceConfig,
 };
-use mev_core::r2_overlay::R2OverlayCoordinator;
-use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
+use mev_core::SearcherCore;
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
 use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 
 use crate::bootstrap::{
-    bootstrap_ready_and_telemetry, build_production_opportunity_evaluator,
-    build_production_orderflow_feed, build_production_wave_sink, resolve_selector_native_root,
-    SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
+    aggregate_replay_gap_and_recall_metrics, bootstrap_ready_and_telemetry,
+    build_production_orderflow_feed, build_production_runtime_components,
+    resolve_selector_native_root, SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
 use crate::env_config::{
@@ -291,8 +290,6 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let ready_provider = SealedStage0ReadyProvider;
     let selector_provider = WorkspaceSelectorVmProvider;
     let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)?;
-    let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
-    let wave_sink = build_production_wave_sink(&cfg, &boot, Arc::clone(&r2_overlay))?;
 
     if cfg.verify_ready_only {
         let telemetry = Arc::clone(&boot.telemetry);
@@ -357,6 +354,12 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         return Ok(());
     }
 
+    let components = build_production_runtime_components(&cfg, &boot)?;
+    let initial_quotes_loaded = components.initial_quotes_loaded;
+    let registered_r2_probes = components.registered_probe_audit.succeeded_edges;
+    let claim_provider_attached = components.claim_provider_attached;
+    let reference_weth_input_wei = components.reference_weth_input_wei;
+    let shared_mdbx_active = components.shared_revm_core.state_db().has_mdbx();
     let mut live_shutdown_handle = None;
     let orderflow_feed = build_production_orderflow_feed(&cfg, &boot)?;
     let block_feed: Box<dyn BlockFeed> = match cfg.entry_mode {
@@ -443,22 +446,20 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     );
 
     let telemetry = Arc::clone(&boot.telemetry);
-    let evaluator = build_production_opportunity_evaluator(
-        &cfg,
-        &boot,
-        Arc::clone(&r2_overlay),
-        Arc::clone(&wave_sink),
-    )?;
+    let clock_for_metrics = Arc::clone(&boot.clock);
+    let run_start_ms = clock_for_metrics.now_unix_ms();
+    let evaluator = components.evaluator;
+    let evaluator_for_metrics = Arc::clone(&evaluator);
     let mut core = SearcherCore {
         entry_mode: boot.entry_mode,
         safety_config: boot.safety_config,
         clock: boot.clock,
         snapshots: boot.snapshots,
-        r2_overlay,
-        block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+        r2_overlay: components.r2_overlay,
+        block_pricer: components.block_pricer,
         block_feed,
         orderflow_feed,
-        wave_sink,
+        wave_sink: components.wave_sink,
         telemetry: Arc::clone(&telemetry) as Arc<dyn mev_contracts::TelemetryAndJournal>,
     };
 
@@ -479,45 +480,55 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     )
     .await?;
 
-    if cfg.entry_mode == EntryMode::Replay && cfg.emit_gap_report {
-        let first_block = cfg
-            .replay_from_block
-            .unwrap_or_else(|| boot.ready_report.anchor_block.max(1));
-        let last_block = cfg.replay_to_block.unwrap_or_else(|| {
-            first_block.saturating_add(
-                core_summary
-                    .as_ref()
-                    .map(|s| s.block_events_processed.saturating_sub(1))
-                    .unwrap_or(0),
-            )
-        });
-        let _ = telemetry.write_gap_report_v2(first_block, last_block, 1, 0, 0, 0)?;
-    }
-    if cfg.entry_mode == EntryMode::Replay && cfg.emit_wide_cap_recall {
-        let first_block = cfg
-            .replay_from_block
-            .unwrap_or_else(|| boot.ready_report.anchor_block.max(1));
-        let last_block = cfg.replay_to_block.unwrap_or_else(|| {
-            first_block.saturating_add(
-                core_summary
-                    .as_ref()
-                    .map(|s| s.block_events_processed.saturating_sub(1))
-                    .unwrap_or(0),
-            )
-        });
-        let _ = telemetry.write_wide_cap_2000_recall(
-            boot.ready_report.package_root.as_deref(),
-            first_block,
-            last_block,
-            Vec::new(),
-            Vec::new(),
-        )?;
-    }
-
     let block_events = core_summary
         .as_ref()
         .map(|s| s.block_events_processed)
         .unwrap_or(0);
+    let elapsed_wall_ms = clock_for_metrics
+        .now_unix_ms()
+        .saturating_sub(run_start_ms);
+    let eval_records = evaluator_for_metrics.metrics().snapshot_records();
+
+    if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
+        let agg = aggregate_replay_gap_and_recall_metrics(
+            &eval_records,
+            cfg.replay_from_block,
+            cfg.replay_to_block,
+            boot.ready_report.anchor_block,
+            block_events,
+            elapsed_wall_ms,
+        );
+        let _ = telemetry.emit_live_log_line(&format!(
+            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} opportunities={} submitted={} profitableWaves={} missed={}",
+            agg.first_block,
+            agg.last_block,
+            agg.total_blocks,
+            agg.scan_wall_ms,
+            agg.atomic_denominator,
+            agg.submitted_total,
+            agg.profitable_waves,
+            agg.missed_opportunities,
+        ));
+        if cfg.emit_gap_report {
+            let _ = telemetry.write_gap_report_v2(
+                agg.first_block,
+                agg.last_block,
+                agg.scan_wall_ms,
+                agg.atomic_denominator,
+                agg.submitted_total,
+                agg.profitable_waves,
+            )?;
+        }
+        if cfg.emit_wide_cap_recall {
+            let _ = telemetry.write_wide_cap_2000_recall(
+                boot.ready_report.package_root.as_deref(),
+                agg.first_block,
+                agg.last_block,
+                agg.recall_opportunities,
+                agg.non_adapted_or_unresolved,
+            )?;
+        }
+    }
     if cfg.json_output {
         let out = serde_json::json!({
             "mode": format!("{:?}", boot.entry_mode).to_ascii_lowercase(),
@@ -526,6 +537,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "replayTiming": format!("{:?}", cfg.replay_timing),
             "anchorBlock": boot.ready_report.anchor_block,
             "blockEvents": block_events,
+            "initialQuotesLoaded": initial_quotes_loaded,
+            "registeredR2Probes": registered_r2_probes,
+            "claimProviderAttached": claim_provider_attached,
+            "referenceWethInputWei": reference_weth_input_wei.to_string(),
+            "sharedMdbxActive": shared_mdbx_active,
             "exitTrigger": trigger.as_str(),
             "shutdownPhases": shutdown_report.phases.len(),
             "hadGap": shutdown_report.had_gap,
