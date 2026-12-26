@@ -2532,6 +2532,63 @@ fn stage5_1_rfq_rejection_and_6d_cache_invalidation() {
         compiler.template_cache.is_empty(),
         "Authority epoch refresh MUST immediately evict stale templates"
     );
+
+    // Fail-closed Single-Flight 6D key integrity: if compile_fn returns an entry whose
+    // validated 6D key differs from the requested key (drifted epoch or max_amount_in),
+    // get_or_compile_single_flight MUST reject with compiled_template_key_mismatch and
+    // NEVER overwrite validated.key or pollute the cache!
+    let mismatched_epoch_key = CycleTemplateKey {
+        funding_source: valid_entry.funding_source.clone(),
+        funding_id: valid_entry.funding_id.clone(),
+        action_adapter_id: valid_entry.action_adapter_id.clone(),
+        execution_adapter: valid_entry.execution_adapter.clone(),
+        route_key: canonical_cycle_route_key(&valid_edges),
+        leg_versions: valid_entry.leg_versions.clone(),
+        block_identity: valid_entry.block_identity.clone(),
+        max_amount_in_dec: valid_entry.max_amount_in.clone(),
+        compiler_authority_epoch: 99, // differs from valid_entry's epoch 7
+    };
+    let mismatch_out = compiler
+        .template_cache
+        .get_or_compile_single_flight(mismatched_epoch_key, &clock, None, |_| {
+            Ok(Some(valid_entry.clone()))
+        })
+        .expect("single-flight mismatch epoch");
+    assert_eq!(mismatch_out.kind, ColdWaitOutcomeKind::NotCacheable);
+    assert!(mismatch_out.template.is_none());
+    assert_eq!(
+        mismatch_out.reason.as_deref(),
+        Some("compiled_template_key_mismatch")
+    );
+    assert!(compiler.template_cache.is_empty());
+
+    let mismatched_cap_key = CycleTemplateKey {
+        funding_source: valid_entry.funding_source.clone(),
+        funding_id: valid_entry.funding_id.clone(),
+        action_adapter_id: valid_entry.action_adapter_id.clone(),
+        execution_adapter: valid_entry.execution_adapter.clone(),
+        route_key: canonical_cycle_route_key(&valid_edges),
+        leg_versions: valid_entry.leg_versions.clone(),
+        block_identity: valid_entry.block_identity.clone(),
+        max_amount_in_dec: "999999999999999999999999999".to_string(),
+        compiler_authority_epoch: 7,
+    };
+    let mismatch_cap_out = compiler
+        .template_cache
+        .get_or_compile_single_flight(mismatched_cap_key, &clock, None, |_| {
+            Ok(Some(valid_entry.clone()))
+        })
+        .expect("single-flight mismatch cap");
+    assert_eq!(mismatch_cap_out.kind, ColdWaitOutcomeKind::NotCacheable);
+    assert!(mismatch_cap_out.template.is_none());
+    assert_eq!(
+        mismatch_cap_out.reason.as_deref(),
+        Some("compiled_template_key_mismatch")
+    );
+    assert!(
+        compiler.template_cache.is_empty(),
+        "Mismatched 6D key MUST NEVER enter CycleTemplateCache"
+    );
 }
 
 // ===========================================================================

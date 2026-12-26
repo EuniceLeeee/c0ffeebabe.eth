@@ -321,8 +321,15 @@ pub struct SingleFlightOutcome {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+enum InFlightOutcome {
+    Compiled(Box<CachedCycleTemplate>),
+    NotCacheable(String),
+    Failed(String),
+}
+
 struct InFlightSlot {
-    state: Mutex<Option<Result<Option<CachedCycleTemplate>, String>>>,
+    state: Mutex<Option<InFlightOutcome>>,
     cv: Condvar,
 }
 
@@ -752,7 +759,9 @@ impl CycleTemplateCache {
                     if !self.completed {
                         let mut st = lock_unpoisoned(&self.slot.state);
                         if st.is_none() {
-                            *st = Some(Err("single_flight_leader_aborted".to_string()));
+                            *st = Some(InFlightOutcome::Failed(
+                                "single_flight_leader_aborted".to_string(),
+                            ));
                             self.slot.cv.notify_all();
                         }
                         drop(st);
@@ -767,47 +776,48 @@ impl CycleTemplateCache {
                 completed: false,
             };
 
-            let mut reject_reason: Option<String> = None;
-            let compiled_res: Result<Option<CachedCycleTemplate>, String> = match compile_fn(&key) {
+            let outcome = match compile_fn(&key) {
                 Ok(Some(entry)) => match Self::validate_entry(&entry) {
-                    Ok(mut validated) => {
-                        validated.key = key.clone();
-                        self.insert_cached(validated.clone());
-                        Ok(Some(validated))
+                    Ok(validated) => {
+                        if validated.key != key {
+                            // Fail-closed: NEVER overwrite validated.key; reject mismatched 6D key.
+                            InFlightOutcome::NotCacheable(
+                                "compiled_template_key_mismatch".to_string(),
+                            )
+                        } else {
+                            self.insert_cached(validated.clone());
+                            InFlightOutcome::Compiled(Box::new(validated))
+                        }
                     }
                     Err(reason) => {
                         // Fail-closed: dynamic RFQ / standing-position / non-cacheable never enters cache.
-                        reject_reason = Some(reason);
-                        Ok(None)
+                        InFlightOutcome::NotCacheable(reason)
                     }
                 },
-                Ok(None) => {
-                    reject_reason = Some("compile_returned_none".to_string());
-                    Ok(None)
-                }
-                Err(e) => Err(e),
+                Ok(None) => InFlightOutcome::NotCacheable("compile_returned_none".to_string()),
+                Err(e) => InFlightOutcome::Failed(e),
             };
 
             {
                 let mut st = lock_unpoisoned(&slot.state);
-                *st = Some(compiled_res.clone());
+                *st = Some(outcome.clone());
                 slot.cv.notify_all();
             }
             lock_unpoisoned(&self.inner).in_flight.remove(&key);
             guard.completed = true;
 
-            return match compiled_res {
-                Ok(Some(tpl)) => Ok(SingleFlightOutcome {
+            return match outcome {
+                InFlightOutcome::Compiled(tpl) => Ok(SingleFlightOutcome {
                     kind: ColdWaitOutcomeKind::CompiledLeader,
-                    template: Some(tpl),
+                    template: Some(*tpl),
                     reason: None,
                 }),
-                Ok(None) => Ok(SingleFlightOutcome {
+                InFlightOutcome::NotCacheable(reason) => Ok(SingleFlightOutcome {
                     kind: ColdWaitOutcomeKind::NotCacheable,
                     template: None,
-                    reason: reject_reason,
+                    reason: Some(reason),
                 }),
-                Err(e) => Err(e),
+                InFlightOutcome::Failed(e) => Err(e),
             };
         }
 
@@ -816,17 +826,17 @@ impl CycleTemplateCache {
         loop {
             if let Some(ref done) = *st {
                 return match done {
-                    Ok(Some(tpl)) => Ok(SingleFlightOutcome {
+                    InFlightOutcome::Compiled(tpl) => Ok(SingleFlightOutcome {
                         kind: ColdWaitOutcomeKind::CoalescedPeer,
-                        template: Some(tpl.clone()),
+                        template: Some((**tpl).clone()),
                         reason: None,
                     }),
-                    Ok(None) => Ok(SingleFlightOutcome {
+                    InFlightOutcome::NotCacheable(reason) => Ok(SingleFlightOutcome {
                         kind: ColdWaitOutcomeKind::NotCacheable,
                         template: None,
-                        reason: Some("dynamic_or_non_cacheable".to_string()),
+                        reason: Some(reason.clone()),
                     }),
-                    Err(e) => Err(e.clone()),
+                    InFlightOutcome::Failed(e) => Err(e.clone()),
                 };
             }
             match wait_deadline_ms {
