@@ -44,8 +44,9 @@ use crate::pricing::state_backend::{
 };
 use crate::ready::canonical::format_addr_lower;
 
+use super::claims::CLAIM_ACCEPTANCE_SCHEMA_VERSION;
 use super::continuation_loader::OfflineContinuationSnapshot;
-use super::rule1_catalog::AdaptedFamilyInfo;
+use super::rule1_catalog::{AdaptedFamilyInfo, PRICING_HASH_SCHEMA_VERSION};
 use super::rule2_funnel::Rule2FunnelReport;
 
 const DEFAULT_BOTVM_EXECUTOR: &str = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
@@ -230,6 +231,8 @@ pub struct CachedBackrunProof {
     #[serde(default)]
     pub semantic_digest: Option<String>,
     #[serde(default)]
+    pub semantic_version: Option<u32>,
+    #[serde(default)]
     pub compiler_fingerprint: Option<String>,
     pub selector: String,
     pub program_key: String,
@@ -249,6 +252,7 @@ pub struct CachedBackrunProof {
 
 #[derive(Debug, Clone, Default)]
 pub struct BackrunReplayCache {
+    pub format_valid: bool,
     pub entries: BTreeMap<String, CachedBackrunProof>,
 }
 
@@ -258,15 +262,144 @@ impl BackrunReplayCache {
             .map_err(|e| format!("read backrun-replay-cache '{}': {e}", path.display()))?;
         let parsed: Value = serde_json::from_str(&text)
             .map_err(|e| format!("parse backrun-replay-cache '{}': {e}", path.display()))?;
+        let format_valid = parsed.get("format").and_then(Value::as_str)
+            == Some("backrun-replay-cache/v1");
         let mut entries = BTreeMap::new();
-        if let Some(obj) = parsed.get("entries").and_then(Value::as_object) {
-            for (k, v) in obj {
-                if let Ok(entry) = serde_json::from_value::<CachedBackrunProof>(v.clone()) {
-                    entries.insert(k.clone(), entry);
+        if format_valid {
+            if let Some(obj) = parsed.get("entries").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Ok(entry) = serde_json::from_value::<CachedBackrunProof>(v.clone()) {
+                        entries.insert(k.clone(), entry);
+                    }
                 }
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            format_valid,
+            entries,
+        })
+    }
+}
+
+/// Authoritative identity of an execution program being verified by Rule 3 (P0-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramVerificationIdentity<'a> {
+    pub selector: &'a str,
+    pub program_id: &'a str,
+    pub program_key: &'a str,
+    pub program_hash: &'a str,
+    /// Required semantic schema version (`PRICING_HASH_SCHEMA_VERSION == 2` for swap/protocol/credit,
+    /// `CLAIM_ACCEPTANCE_SCHEMA_VERSION == 2` for claim).
+    pub semantic_version: u32,
+}
+
+/// Unified historical program verification evidence record normalized from EITHER local
+/// `backrun-replay-cache.json` OR sealed historical `protocol-acceptance-receipt.json` (P0-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalProgramEvidence<'a> {
+    pub source_label: &'a str,
+    pub selector: &'a str,
+    pub program_id: &'a str,
+    pub program_key: &'a str,
+    pub program_hash: Option<&'a str>,
+    pub semantic_version: Option<u32>,
+    pub passed: bool,
+    pub standby_zero_hit: bool,
+    pub witness_tx_hash: Option<&'a str>,
+    pub pre_state_exact_match: bool,
+    pub post_victim_backrun_ok: bool,
+    pub failure_reason: Option<&'a str>,
+}
+
+/// Unified verdict returned by [`verify_historical_program_evidence`] (P0-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoricalIdentityMatch {
+    /// Exact match on `(selector, program_id, program_key, program_hash, semantic_version)` with `passed == true`.
+    VerifiedPass,
+    /// Exact match on `(selector, program_id, program_key, program_hash, semantic_version)` with `standby_zero_hit == true`.
+    VerifiedStandbyZeroHit,
+    /// Record targeted this program, but `program_id`/`program_key`/`program_hash`/`semantic_version`
+    /// did not match the current identity — MUST fail closed and NEVER inherit stale PASS!
+    IdentityMismatch { reason: String },
+    /// Exact identity matched, but the historical record itself recorded failure.
+    RecordedFail { reason: String },
+    /// Evidence record belongs to a different `(selector, program)`.
+    NotApplicable,
+}
+
+/// Single authoritative historical program identity verifier shared identically by BOTH local
+/// `backrun-replay-cache.json` AND sealed historical receipt program records (P0-16).
+///
+/// Enforces exact match on `(selector, program_id, program_key, current program_hash, semantic_version)`.
+/// If `program_hash` changed (`H1 -> H2`), returns `IdentityMismatch` and NEVER inherits `H1`'s PASS.
+pub fn verify_historical_program_evidence(
+    expected: &ProgramVerificationIdentity<'_>,
+    evidence: &HistoricalProgramEvidence<'_>,
+) -> HistoricalIdentityMatch {
+    if !evidence.selector.eq_ignore_ascii_case(expected.selector) {
+        return HistoricalIdentityMatch::NotApplicable;
+    }
+    let id_matches = evidence.program_id == expected.program_id;
+    let key_matches = evidence.program_key == expected.program_key;
+    if !id_matches && !key_matches {
+        return HistoricalIdentityMatch::NotApplicable;
+    }
+    if !id_matches || !key_matches {
+        return HistoricalIdentityMatch::IdentityMismatch {
+            reason: format!(
+                "{} program identity mismatch for {}: expected (id={}, key={}), found (id={}, key={})",
+                evidence.source_label,
+                expected.selector,
+                expected.program_id,
+                expected.program_key,
+                evidence.program_id,
+                evidence.program_key,
+            ),
+        };
+    }
+    if evidence.semantic_version != Some(expected.semantic_version) {
+        return HistoricalIdentityMatch::IdentityMismatch {
+            reason: format!(
+                "{} semantic version mismatch for {}/{}: expected v{}, found {:?}",
+                evidence.source_label,
+                expected.selector,
+                expected.program_id,
+                expected.semantic_version,
+                evidence.semantic_version,
+            ),
+        };
+    }
+    let ev_hash = evidence.program_hash.map(str::trim).unwrap_or("");
+    let exp_hash = expected.program_hash.trim();
+    if ev_hash.is_empty() || exp_hash.is_empty() || !ev_hash.eq_ignore_ascii_case(exp_hash) {
+        return HistoricalIdentityMatch::IdentityMismatch {
+            reason: format!(
+                "{} program_hash mismatch for {}/{}: expected {exp_hash}, found {} (refusing stale PASS inheritance)",
+                evidence.source_label,
+                expected.selector,
+                expected.program_id,
+                if ev_hash.is_empty() { "<missing>" } else { ev_hash },
+            ),
+        };
+    }
+    if let Some(reason) = evidence.failure_reason {
+        if !reason.trim().is_empty() {
+            return HistoricalIdentityMatch::RecordedFail {
+                reason: reason.to_string(),
+            };
+        }
+    }
+    if evidence.passed {
+        return HistoricalIdentityMatch::VerifiedPass;
+    }
+    if evidence.standby_zero_hit {
+        return HistoricalIdentityMatch::VerifiedStandbyZeroHit;
+    }
+    HistoricalIdentityMatch::RecordedFail {
+        reason: format!(
+            "{} recorded unverified program {}/{} (backrunReplayOk=false)",
+            evidence.source_label, expected.selector, expected.program_id
+        ),
     }
 }
 
@@ -953,9 +1086,17 @@ pub fn evaluate_rule3_witness_replay(
         }
     }
 
-    let sealed_families = sealed_receipt_json
-        .and_then(|v| v.get("families"))
-        .and_then(Value::as_object);
+    let sealed_schema_ok = sealed_receipt_json
+        .and_then(|v| v.get("schemaVersion"))
+        .and_then(Value::as_u64)
+        == Some(1);
+    let sealed_families = if sealed_schema_ok {
+        sealed_receipt_json
+            .and_then(|v| v.get("families"))
+            .and_then(Value::as_object)
+    } else {
+        None
+    };
 
     let mut evaluations = BTreeMap::new();
     let mut passed_count = 0usize;
@@ -964,7 +1105,37 @@ pub fn evaluate_rule3_witness_replay(
 
     for fam in adapted_families {
         let sel = &fam.selector;
+        let is_claim = fam.domain == SelectorFamilyDomain::Claim;
+        let expected_semantic_version = if is_claim {
+            CLAIM_ACCEPTANCE_SCHEMA_VERSION
+        } else {
+            PRICING_HASH_SCHEMA_VERSION
+        };
         let sealed_rec = sealed_families.and_then(|m| m.get(sel));
+        let sealed_rec_selector = sealed_rec
+            .and_then(|r| r.get("selector"))
+            .and_then(Value::as_str)
+            .unwrap_or(sel.as_str());
+        let sealed_semantic_version: Option<u32> = sealed_rec.and_then(|r| {
+            let pv = r
+                .get("pricingHashVersion")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            if is_claim {
+                let cv = r
+                    .get("metrics")
+                    .and_then(|m| m.get("claimAcceptanceSchemaVersion"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                if pv == Some(PRICING_HASH_SCHEMA_VERSION) {
+                    cv
+                } else {
+                    None
+                }
+            } else {
+                pv
+            }
+        });
         let sealed_progs = sealed_rec
             .and_then(|r| r.get("programs"))
             .and_then(Value::as_array);
@@ -978,12 +1149,21 @@ pub fn evaluate_rule3_witness_replay(
             let pid = &fam.program_ids[idx];
             let pkey = fam.program_keys.get(idx).cloned().unwrap_or_default();
             let phash = fam.program_hashes.get(idx).cloned().unwrap_or_default();
-            let cache_key = format!("{sel}:{phash}");
+            let expected_id = ProgramVerificationIdentity {
+                selector: sel.as_str(),
+                program_id: pid.as_str(),
+                program_key: pkey.as_str(),
+                program_hash: phash.as_str(),
+                semantic_version: expected_semantic_version,
+            };
 
-            let sealed_p = sealed_progs.and_then(|arr| {
+            let exact_sealed_p = sealed_progs.and_then(|arr| {
                 arr.iter().find(|p| {
-                    p.get("programKey").and_then(Value::as_str) == Some(pkey.as_str())
-                        || p.get("programId").and_then(Value::as_str) == Some(pid.as_str())
+                    p.get("programId").and_then(Value::as_str) == Some(pid.as_str())
+                        && p.get("programKey").and_then(Value::as_str) == Some(pkey.as_str())
+                        && p.get("programHash")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&phash))
                 })
             });
 
@@ -994,7 +1174,7 @@ pub fn evaluate_rule3_witness_replay(
                     if fam.program_ids.len() == 1 {
                         r2_row.map(|r| r.quoted).unwrap_or(0)
                     } else {
-                        sealed_p
+                        exact_sealed_p
                             .and_then(|p| p.get("quotedEdges"))
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as usize
@@ -1029,17 +1209,149 @@ pub fn evaluate_rule3_witness_replay(
                 }
             }
 
-            // 2. Check cached backrun proof or sealed receipt program proof for historical witnesses
-            //    that are older than the local fixture/Reth floor (`PrunedOutOfWindow`).
-            let cached = backrun_cache.and_then(|c| c.entries.get(&cache_key));
-            let witness_tx = cached
-                .and_then(|c| c.witness_tx_hash.clone())
-                .or_else(|| {
-                    sealed_p
-                        .and_then(|p| p.get("witnessTxHash"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
+            // 2. Unified P0-16 historical program evidence verifier: evaluate BOTH local
+            //    `backrun-replay-cache.json` AND sealed historical receipt records through the
+            //    EXACT SAME `verify_historical_program_evidence` gate requiring exact match on
+            //    `(selector, program_id, program_key, current program_hash, semantic_version)`.
+            let mut verified_pass_source: Option<(Option<String>, bool, bool)> = None;
+            let mut verified_standby = false;
+            let mut recorded_fail_reason: Option<String> = None;
+            let mut identity_mismatch_reason: Option<String> = None;
+
+            // 2a. Evaluate sealed historical receipt program records.
+            if let Some(arr) = sealed_progs {
+                for p in arr {
+                    let ev = HistoricalProgramEvidence {
+                        source_label: "sealed-receipt",
+                        selector: sealed_rec_selector,
+                        program_id: p.get("programId").and_then(Value::as_str).unwrap_or(""),
+                        program_key: p.get("programKey").and_then(Value::as_str).unwrap_or(""),
+                        program_hash: p.get("programHash").and_then(Value::as_str),
+                        semantic_version: sealed_semantic_version,
+                        passed: p
+                            .get("backrunReplayOk")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        standby_zero_hit: p
+                            .get("standbyZeroHit")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        witness_tx_hash: p.get("witnessTxHash").and_then(Value::as_str),
+                        pre_state_exact_match: p
+                            .get("preStateExactMatch")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        post_victim_backrun_ok: p
+                            .get("postVictimBackrunOk")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        failure_reason: p.get("failureReason").and_then(Value::as_str),
+                    };
+                    match verify_historical_program_evidence(&expected_id, &ev) {
+                        HistoricalIdentityMatch::VerifiedPass => {
+                            verified_pass_source = Some((
+                                ev.witness_tx_hash.map(str::to_string),
+                                ev.pre_state_exact_match,
+                                ev.post_victim_backrun_ok,
+                            ));
+                        }
+                        HistoricalIdentityMatch::VerifiedStandbyZeroHit => {
+                            verified_standby = true;
+                        }
+                        HistoricalIdentityMatch::RecordedFail { reason } => {
+                            if recorded_fail_reason.is_none() {
+                                recorded_fail_reason = Some(reason);
+                            }
+                        }
+                        HistoricalIdentityMatch::IdentityMismatch { reason } => {
+                            if identity_mismatch_reason.is_none() {
+                                identity_mismatch_reason = Some(reason);
+                            }
+                        }
+                        HistoricalIdentityMatch::NotApplicable => {}
+                    }
+                }
+            }
+
+            // 2b. Evaluate local `backrun-replay-cache.json` through the EXACT same verifier
+            //     (only when non-claim and no explicit exact-identity recorded failure).
+            if !is_claim {
+                if let Some(cache) = backrun_cache.filter(|c| c.format_valid) {
+                    let cache_key = format!("{sel}:{phash}");
+                    let direct_entry = cache.entries.get(&cache_key);
+                    let mut checked_direct = false;
+                    let candidate_entries = direct_entry.into_iter().chain(
+                        cache.entries.values().filter(|c| {
+                            c.selector.eq_ignore_ascii_case(sel)
+                                && (c.program_id == *pid || c.program_key == pkey)
+                        }),
+                    );
+                    for c in candidate_entries {
+                        if let Some(d) = direct_entry {
+                            if std::ptr::eq(c, d) {
+                                if checked_direct {
+                                    continue;
+                                }
+                                checked_direct = true;
+                            }
+                        }
+                        let ev = HistoricalProgramEvidence {
+                            source_label: "backrun-replay-cache",
+                            selector: c.selector.as_str(),
+                            program_id: c.program_id.as_str(),
+                            program_key: c.program_key.as_str(),
+                            program_hash: Some(c.program_hash.as_str()),
+                            semantic_version: Some(
+                                c.semantic_version.unwrap_or(PRICING_HASH_SCHEMA_VERSION),
+                            ),
+                            passed: c.passed,
+                            standby_zero_hit: false,
+                            witness_tx_hash: c.witness_tx_hash.as_deref(),
+                            pre_state_exact_match: c.pre_state_exact_match,
+                            post_victim_backrun_ok: c.post_victim_backrun_ok,
+                            failure_reason: c.failure_reason.as_deref(),
+                        };
+                        match verify_historical_program_evidence(&expected_id, &ev) {
+                            HistoricalIdentityMatch::VerifiedPass => {
+                                if verified_pass_source.is_none() {
+                                    verified_pass_source = Some((
+                                        ev.witness_tx_hash.map(str::to_string),
+                                        ev.pre_state_exact_match,
+                                        ev.post_victim_backrun_ok,
+                                    ));
+                                }
+                            }
+                            HistoricalIdentityMatch::VerifiedStandbyZeroHit => {
+                                verified_standby = true;
+                            }
+                            HistoricalIdentityMatch::RecordedFail { reason } => {
+                                if recorded_fail_reason.is_none() {
+                                    recorded_fail_reason = Some(reason);
+                                }
+                            }
+                            HistoricalIdentityMatch::IdentityMismatch { reason } => {
+                                if identity_mismatch_reason.is_none() {
+                                    identity_mismatch_reason = Some(reason);
+                                }
+                            }
+                            HistoricalIdentityMatch::NotApplicable => {}
+                        }
+                    }
+                }
+            }
+
+            let has_exact_pass = verified_pass_source.is_some() && recorded_fail_reason.is_none();
+            let has_exact_standby =
+                !is_claim && live_quoted == 0 && verified_standby && recorded_fail_reason.is_none();
+            let verified_ok = has_exact_pass || has_exact_standby;
+
+            let (witness_tx, pre_state_exact_match, post_victim_backrun_ok) =
+                if let Some((wtx, pre_ok, post_ok)) = verified_pass_source.filter(|_| has_exact_pass)
+                {
+                    (wtx, pre_ok, post_ok)
+                } else {
+                    (None, false, false)
+                };
             let witness_block = witness_tx
                 .as_deref()
                 .and_then(|tx| witness_store.and_then(|s| s.get_index_entry(tx)))
@@ -1052,29 +1364,7 @@ pub fn evaluate_rule3_witness_replay(
                 program_pruned_count += 1;
             }
 
-            let sealed_ok = sealed_p
-                .and_then(|p| p.get("backrunReplayOk"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let sealed_standby = sealed_p
-                .and_then(|p| p.get("standbyZeroHit"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let sealed_fail_reason = sealed_p
-                .and_then(|p| p.get("failureReason"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let cache_ok = cached
-                .map(|c| c.passed && c.program_hash == phash)
-                .unwrap_or(false);
-
-            let verified_ok = if fam.domain == SelectorFamilyDomain::Claim {
-                sealed_ok
-            } else if sealed_fail_reason.is_some() {
-                false
-            } else {
-                sealed_ok || cache_ok || (live_quoted == 0 && sealed_standby)
-            };
+            let fail_detail = recorded_fail_reason.or(identity_mismatch_reason);
 
             let witness_status = match witness_block {
                 Some(blk) if !is_block_in_window(blk) => WitnessReplayStatus::PrunedOutOfWindow {
@@ -1083,17 +1373,21 @@ pub fn evaluate_rule3_witness_replay(
                 },
                 _ if verified_ok => WitnessReplayStatus::CachedHistoricalVerified,
                 _ => WitnessReplayStatus::Reverted {
-                    reason: sealed_fail_reason
-                        .clone()
-                        .unwrap_or_else(|| format!("program {pid} has 0 quoted edges")),
+                    reason: fail_detail.clone().unwrap_or_else(|| {
+                        format!(
+                            "program {pid} (hash={phash}) has no verified witness or matching historical proof"
+                        )
+                    }),
                 },
             };
 
             let failure_reason = if verified_ok {
                 None
             } else {
-                let r = sealed_fail_reason.unwrap_or_else(|| {
-                    format!("Rule 3 FAIL: program {pid} has 0 quoted edges")
+                let r = fail_detail.unwrap_or_else(|| {
+                    format!(
+                        "Rule 3 FAIL: program {pid} (hash={phash}) has no verified current-window witness or matching historical proof"
+                    )
                 });
                 let prefixed = if r.starts_with("Rule 3") || r.starts_with("Gate 3") {
                     r
@@ -1110,19 +1404,13 @@ pub fn evaluate_rule3_witness_replay(
                 program_key: pkey,
                 program_hash: phash,
                 quoted_edges: live_quoted,
-                backrun_replay_ok: sealed_ok || cache_ok,
-                standby_zero_hit: sealed_standby.then_some(true),
+                backrun_replay_ok: has_exact_pass,
+                standby_zero_hit: has_exact_standby.then_some(true),
                 witness_tx_hash: witness_tx,
                 witness_block_number: witness_block,
                 witness_status,
-                pre_state_exact_match: sealed_p
-                    .and_then(|p| p.get("preStateExactMatch"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                post_victim_backrun_ok: sealed_p
-                    .and_then(|p| p.get("postVictimBackrunOk"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                pre_state_exact_match,
+                post_victim_backrun_ok,
                 failure_reason,
             });
         }

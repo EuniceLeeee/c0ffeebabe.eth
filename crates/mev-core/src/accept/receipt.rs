@@ -82,6 +82,7 @@ pub struct FamilyAcceptanceMetrics {
     pub covered_tx_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fully_covered_tx_count: Option<u64>,
+    #[serde(default)]
     pub tx_discovery_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_tx_discovery_pct: Option<f64>,
@@ -91,6 +92,7 @@ pub struct FamilyAcceptanceMetrics {
     pub objective_excluded_edges: usize,
     pub effective_quotable_edges: usize,
     pub quoted_edges: usize,
+    #[serde(default)]
     pub effective_quoted_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depleted_no_viable_depth: Option<bool>,
@@ -114,6 +116,7 @@ pub struct ProgramAcceptanceRecord {
     pub backrun_replay_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_zero_hit: Option<bool>,
+    #[serde(default)]
     pub witness_tx_hash: Option<String>,
     pub pre_state_exact_match: bool,
     pub post_victim_backrun_ok: bool,
@@ -146,7 +149,9 @@ pub struct ProtocolAcceptanceReceipt {
     pub table_anchor_block_hash: String,
     pub table_updated_at_ms: u64,
     pub refresh_interval_blocks: u64,
+    #[serde(default)]
     pub l1_family_fingerprint: String,
+    #[serde(default)]
     pub quoted_edge_count: usize,
     pub global_touch_integrity: GlobalTouchIntegrity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,7 +307,12 @@ pub fn build_receipt_activation_and_gap(
             quoted_edges: r2.map(|e| e.quoted).unwrap_or(0),
             effective_quoted_pct: r2.and_then(|e| e.effective_quoted_pct),
             depleted_no_viable_depth: r2.and_then(|e| e.depleted_no_viable_depth.then_some(true)),
-            all_programs_verified: r3.map(|e| e.all_programs_verified).unwrap_or(false),
+            all_programs_verified: if is_claim {
+                r3.map(|e| e.all_programs_verified).unwrap_or(false)
+                    && claims.gate3.all_programs_verified
+            } else {
+                r3.map(|e| e.all_programs_verified).unwrap_or(false)
+            },
             claim_acceptance_schema_version: is_claim.then_some(CLAIM_ACCEPTANCE_SCHEMA_VERSION),
             refresh_completeness_ok: r4.map(|e| e.refresh_completeness_ok).unwrap_or(false),
         };
@@ -697,6 +707,19 @@ pub struct ReleaseAdmissionVerdict {
     pub age_blocks: u64,
 }
 
+fn is_valid_nonzero_b256_hex(raw: &str) -> bool {
+    let Some(body) = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+    else {
+        return false;
+    };
+    body.len() == 64
+        && body.bytes().all(|b| b.is_ascii_hexdigit())
+        && body.bytes().any(|b| b != b'0')
+}
+
 /// Pure-local <1ms read-only launch admission check matching
 /// `protocol-acceptance-guard-core.mjs::evaluateAcceptanceReleaseAdmission` (`selectionMode: "auto"`).
 pub fn evaluate_acceptance_release_admission(
@@ -706,6 +729,13 @@ pub fn evaluate_acceptance_release_admission(
     max_age_blocks: u64,
 ) -> ReleaseAdmissionVerdict {
     let mut global_violations = Vec::new();
+    if receipt.table_anchor_block == 0 || !is_valid_nonzero_b256_hex(&receipt.table_anchor_block_hash)
+    {
+        global_violations.push(format!(
+            "invalid receipt anchor identity (block={}, hash={})",
+            receipt.table_anchor_block, receipt.table_anchor_block_hash
+        ));
+    }
     if current_head < receipt.table_anchor_block {
         global_violations.push(format!(
             "currentHead ({current_head}) < receipt.tableAnchorBlock ({})",
@@ -737,10 +767,10 @@ pub fn evaluate_acceptance_release_admission(
             gti.rule43_missing_count, gti.rule43_duplicate_count, gti.rule43_unexpected_count
         ));
     }
-    if !gti.engine_verified {
+    if !gti.engine_verified || (gti.gate4_required && gti.rule43_status != "PASS") {
         global_violations.push(format!(
-            "global touch engine proof not verified (rule43Status={})",
-            gti.rule43_status
+            "global touch engine proof not verified (engineVerified={}, rule43Status={})",
+            gti.engine_verified, gti.rule43_status
         ));
     }
 
@@ -756,6 +786,12 @@ pub fn evaluate_acceptance_release_admission(
                     reasons.push(format!(
                         "{}: semanticDigest changed since acceptance",
                         fam.selector
+                    ));
+                }
+                if rec.pricing_hash_version != PRICING_HASH_SCHEMA_VERSION {
+                    reasons.push(format!(
+                        "{}: pricingHashVersion={} != expected {}",
+                        fam.selector, rec.pricing_hash_version, PRICING_HASH_SCHEMA_VERSION
                     ));
                 }
                 if rec.status != "PASS" {
@@ -789,6 +825,27 @@ pub fn evaluate_acceptance_release_admission(
                             "{}: incomplete metrics in PASS receipt",
                             fam.selector
                         ));
+                    }
+                    // Verify EVERY current execution program in `fam` has an exact matching verified
+                    // record `(program_id, program_key, program_hash)` in `rec.programs` (P0-16).
+                    for idx in 0..fam.program_ids.len() {
+                        let pid = &fam.program_ids[idx];
+                        let pkey = fam.program_keys.get(idx).map(String::as_str).unwrap_or("");
+                        let phash = fam.program_hashes.get(idx).map(String::as_str).unwrap_or("");
+                        let matched = rec.programs.iter().any(|p| {
+                            p.program_id == *pid
+                                && p.program_key == pkey
+                                && !phash.is_empty()
+                                && p.program_hash.eq_ignore_ascii_case(phash)
+                                && p.failure_reason.is_none()
+                                && (p.backrun_replay_ok || p.standby_zero_hit == Some(true))
+                        });
+                        if !matched {
+                            reasons.push(format!(
+                                "{}: program {pid} (hash={phash}) missing exact verified program record in receipt",
+                                fam.selector
+                            ));
+                        }
                     }
                 }
             }

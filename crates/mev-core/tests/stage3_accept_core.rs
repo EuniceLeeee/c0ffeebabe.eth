@@ -586,3 +586,830 @@ fn stage6_5_3_unit_graph_physics_claim_conservation_and_0cu_loopback_guard() -> 
 
     Ok(())
 }
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create dir '{}': {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read dir '{}': {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let ty = entry.file_type().map_err(|e| format!("file_type: {e}"))?;
+        let dest_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest_path)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), &dest_path)
+                .map_err(|e| format!("copy '{}': {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// E2E #9: Full Negative Acceptance Matrix (`P0-14`..`P0-19`) proving EVERY fail-closed gate
+/// rejects tampered, stale, missing, mismatched, or unverified acceptance evidence!
+#[test]
+fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> {
+    use mev_core::accept::{
+        BackrunReplayCache, CLAIM_ACCEPTANCE_SCHEMA_VERSION, ClaimProgramVerificationEvidence,
+        HistoricalIdentityMatch, HistoricalProgramEvidence, PRICING_HASH_SCHEMA_VERSION,
+        ProgramVerificationIdentity, Rule2FunnelReport, Rule43ObligationPolicy,
+        collect_rule43_causal_obligations, discover_adapted_families,
+        evaluate_claim_acceptance_gates, evaluate_enforce_active_baseline,
+        evaluate_rule3_witness_replay, evaluate_rule4_touch_integrity,
+        verify_historical_program_evidence, verify_venues_root_against_release_files,
+    };
+    use mev_core::ready::{SealedPackageLoadOptions, load_ready_runtime, load_sealed_ready_package};
+    use mev_selector_vm::definition::{SelectorFamilyDomain, SelectorNativeCatalog};
+
+    let sealed_dir = Path::new(SEALED_PKG_DIR);
+    let cont_dir = Path::new(STAGE0_CONT_DIR);
+    let pkg_a3_dir = Path::new(PACKAGE_A3_DIR);
+    let rec_100b_logs = Path::new(RECENT_100B_LOGS_DIR).join("logs.jsonl");
+    let venues_dir = selector_native_root();
+    assert!(sealed_dir.is_dir());
+    assert!(cont_dir.is_dir());
+    assert!(venues_dir.is_dir());
+
+    let scratch = std::env::temp_dir().join(format!(
+        "stage3-e2e9-neg-matrix-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(&scratch).map_err(|e| format!("create scratch: {e}"))?;
+
+    let clock = VirtualClock::new(1_798_230_000_000);
+    let load_opts = SealedPackageLoadOptions {
+        expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+        require_all_listed_release_files: false,
+        enforce_touch_engine_fingerprint: None,
+    };
+    let ready_runtime = load_ready_runtime(sealed_dir, &venues_dir, &load_opts, &clock)?;
+    let (sealed_pkg, _) = load_sealed_ready_package(sealed_dir, &venues_dir, &load_opts)?;
+    let selector_catalog = SelectorNativeCatalog::load_from_dir(&venues_dir)?;
+    let adapted_families = discover_adapted_families(
+        &selector_catalog,
+        &ready_runtime.topology.activation.family_env,
+    )?;
+    let sealed_receipt_text = fs::read_to_string(
+        sealed_dir.join("acceptance/protocol-acceptance-receipt.json"),
+    )
+    .map_err(|e| format!("read sealed receipt: {e}"))?;
+    let sealed_receipt_json: serde_json::Value = serde_json::from_str(&sealed_receipt_text)
+        .map_err(|e| format!("parse sealed receipt: {e}"))?;
+
+    // ── P0-14: `--enforce-active` baseline (`prior_active ∩ explicit_selector_filter`) ──
+    {
+        let prior: BTreeSet<String> = ["0x022c0d9f", "0x48c89491", "0xdeadbeef"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Missing selector (`0xdeadbeef`), unrun selector (`0x48c89491`), passing selector (`0x022c0d9f`):
+        let statuses = [("0x022c0d9f", "PASS"), ("0x48c89491", "UNRUN")];
+        let failed = evaluate_enforce_active_baseline(statuses.iter().copied(), &prior, &[]);
+        assert_eq!(
+            failed,
+            vec!["0x48c89491".to_string(), "0xdeadbeef".to_string()],
+            "missing & unrun prior-active selectors MUST enter failed list"
+        );
+        // Filtered baseline (`prior ∩ [0x022c0d9f, 0xdeadbeef]`): missing selector still fails!
+        let failed_filtered = evaluate_enforce_active_baseline(
+            statuses.iter().copied(),
+            &prior,
+            &["0x022c0d9f".to_string(), "0xdeadbeef".to_string()],
+        );
+        assert_eq!(failed_filtered, vec!["0xdeadbeef".to_string()]);
+        // Filtered baseline (`prior ∩ [0x022c0d9f]`): passes cleanly!
+        let ok_filtered = evaluate_enforce_active_baseline(
+            statuses.iter().copied(),
+            &prior,
+            &["0x022c0d9f".to_string()],
+        );
+        assert!(ok_filtered.is_empty());
+    }
+
+    // ── P0-15: Bad `expected_release_sha256` & tampered/missing/extra `--venues-root` ──
+    {
+        // 1. Positive verification against real Stage 0 `release.json` `files` passes:
+        verify_venues_root_against_release_files(&venues_dir, &sealed_pkg.release.files)?;
+
+        // 2. Copy venues_root and tamper 1 byte -> MUST FAIL CLOSED!
+        let venues_copy = scratch.join("venues-tampered");
+        copy_dir_recursive(&venues_dir, &venues_copy)?;
+        let target_file = venues_copy.join("selector-022c0d9f-family/touched.json");
+        let orig_bytes = fs::read(&target_file).map_err(|e| format!("read touched: {e}"))?;
+        let mut mutated = orig_bytes.clone();
+        mutated.push(b' ');
+        fs::write(&target_file, &mutated).map_err(|e| format!("write tampered touched: {e}"))?;
+        let err_tamper =
+            verify_venues_root_against_release_files(&venues_copy, &sealed_pkg.release.files)
+                .expect_err("tampered venues-root file MUST fail closed");
+        assert!(err_tamper.contains("SHA-256 mismatch"), "err={err_tamper}");
+
+        // 3. Restore file, then delete it -> MUST FAIL CLOSED!
+        fs::remove_file(&target_file).map_err(|e| format!("rm touched: {e}"))?;
+        let err_missing =
+            verify_venues_root_against_release_files(&venues_copy, &sealed_pkg.release.files)
+                .expect_err("missing venues-root file MUST fail closed");
+        assert!(
+            err_missing.contains("missing sealed selector file"),
+            "err={err_missing}"
+        );
+
+        // 4. Restore file, then inject an extra unsealed file -> MUST FAIL CLOSED!
+        fs::write(&target_file, &orig_bytes).map_err(|e| format!("restore touched: {e}"))?;
+        fs::write(
+            venues_copy.join("selector-022c0d9f-family/unsealed-extra.json"),
+            b"{}\n",
+        )
+        .map_err(|e| format!("write extra: {e}"))?;
+        let err_extra =
+            verify_venues_root_against_release_files(&venues_copy, &sealed_pkg.release.files)
+                .expect_err("unexpected unsealed file in venues-root MUST fail closed");
+        assert!(
+            err_extra.contains("unexpected/unsealed file"),
+            "err={err_extra}"
+        );
+
+        // 5. `run_protocol_acceptance` with bad `expected_release_sha256` -> MUST FAIL CLOSED!
+        let bad_sha_cfg = ProtocolAcceptanceConfig {
+            sealed_package_dir: sealed_dir.to_path_buf(),
+            venues_root: venues_dir.clone(),
+            continuation_dir: cont_dir.to_path_buf(),
+            output_dir: scratch.join("out-bad-sha"),
+            expected_release_sha256: Some("0".repeat(64)),
+            package_b_state_fixture_dir: None,
+            recent_100b_logs_fixture_dir: None,
+            exclusions_cache_path: None,
+            fallback_exclusions_cache_path: None,
+            selector_tx_counts_path: None,
+            witness_sources_dir: None,
+            backrun_replay_cache_path: None,
+            rule4_causal_cache_path: None,
+            local_reth_rpc_url: None,
+            extra_in_window_witnesses: Vec::new(),
+            anchor_block_override: None,
+        };
+        let bad_sha_err = run_protocol_acceptance(&bad_sha_cfg, &clock)
+            .expect_err("wrong expected_release_sha256 MUST fail closed");
+        assert!(
+            bad_sha_err.to_ascii_lowercase().contains("sha256")
+                || bad_sha_err.to_ascii_lowercase().contains("mismatch"),
+            "bad_sha_err={bad_sha_err}"
+        );
+    }
+
+    // ── P0-16: Rule 3 Unified Program Identity & `program_hash` Verification (`H1 -> H2`) ──
+    {
+        // Pick a real non-in-window swap family that has a sealed PASS record in Stage 0!
+        let orig_fam = adapted_families
+            .iter()
+            .find(|f| {
+                f.domain == SelectorFamilyDomain::Swap
+                    && f.selector != "0x022c0d9f"
+                    && f.selector != "0x48c89491"
+                    && !f.program_ids.is_empty()
+                    && sealed_receipt_json
+                        .get("families")
+                        .and_then(|m| m.get(&f.selector))
+                        .and_then(|r| r.get("status"))
+                        .and_then(|s| s.as_str())
+                        == Some("PASS")
+            })
+            .ok_or_else(|| "expected a PASS swap family in Stage 0 receipt".to_string())?;
+        let orig_prog_id = &orig_fam.program_ids[0];
+        let orig_prog_key = &orig_fam.program_keys[0];
+        let orig_prog_hash = &orig_fam.program_hashes[0];
+        let mutated_hash = "deadbeef".repeat(8);
+        assert_ne!(mutated_hash, *orig_prog_hash);
+
+        // 1. Direct unified verifier rejects mutated program_hash, key mismatch, and version mismatch
+        //    for BOTH `"sealed_receipt"` AND `"backrun_replay_cache"`!
+        let exp_h2 = ProgramVerificationIdentity {
+            selector: &orig_fam.selector,
+            program_id: orig_prog_id,
+            program_key: orig_prog_key,
+            program_hash: &mutated_hash,
+            semantic_version: PRICING_HASH_SCHEMA_VERSION,
+        };
+        for src in ["sealed_receipt", "backrun_replay_cache"] {
+            let stale_h1_ev = HistoricalProgramEvidence {
+                source_label: src,
+                selector: &orig_fam.selector,
+                program_id: orig_prog_id,
+                program_key: orig_prog_key,
+                program_hash: Some(orig_prog_hash),
+                semantic_version: Some(PRICING_HASH_SCHEMA_VERSION),
+                passed: true,
+                standby_zero_hit: false,
+                witness_tx_hash: Some("0x1111111111111111111111111111111111111111111111111111111111111111"),
+                pre_state_exact_match: true,
+                post_victim_backrun_ok: true,
+                failure_reason: None,
+            };
+            let verdict = verify_historical_program_evidence(&exp_h2, &stale_h1_ev);
+            assert!(
+                matches!(verdict, HistoricalIdentityMatch::IdentityMismatch { .. }),
+                "source={src} MUST reject stale H1 PASS when current program_hash is H2, got {verdict:?}"
+            );
+
+            let bad_ver_ev = HistoricalProgramEvidence {
+                program_hash: Some(&mutated_hash),
+                semantic_version: Some(1),
+                ..stale_h1_ev
+            };
+            assert!(matches!(
+                verify_historical_program_evidence(&exp_h2, &bad_ver_ev),
+                HistoricalIdentityMatch::IdentityMismatch { .. }
+            ));
+        }
+
+        // 2. Full `evaluate_rule3_witness_replay` with mutated `program_hash = H2` against REAL
+        //    Stage 0 `sealed_receipt_json` (which has `backrunReplayOk=true` for H1) + REAL
+        //    `backrun-replay-cache.json` MUST FAIL explicitly and NEVER inherit H1's PASS!
+        let mut mutated_fam = orig_fam.clone();
+        mutated_fam.program_hashes[0] = mutated_hash.clone();
+        let replay_cache =
+            BackrunReplayCache::load_from_file(&pkg_a3_dir.join("backrun-replay-cache.json"))?;
+        let empty_cont = OfflineContinuationSnapshot {
+            identity: "neg-p016".to_string(),
+            source: BlockSourceAnchor {
+                number: 26_708_786,
+                hash: B256::repeat_byte(0xab),
+                generation: 1,
+            },
+            baseline_file: "baseline.bin".to_string(),
+            baseline_block: 26_708_589,
+            delta_count: 0,
+            max_input_path_hops: 4,
+            reference_weth_input: U256::from(20_000_000_000_000_000u128),
+            entry_tokens: BTreeSet::new(),
+            quoted_rows: BTreeMap::new(),
+            row_status_by_edge_id: HashMap::new(),
+            continuation_rows_by_selector: BTreeMap::new(),
+            disabled_edge_ids: HashSet::new(),
+            sim_reject_pools: HashSet::new(),
+            startup_observations: HashMap::new(),
+            recent_delta_quotes: Vec::new(),
+        };
+        let empty_r2 = Rule2FunnelReport {
+            total_discovered: 0,
+            total_quoted: 0,
+            total_graph_excluded: 0,
+            total_cache_excluded: 0,
+            total_onchain_excluded: 0,
+            total_objective_excluded: 0,
+            total_effective_denominator: 0,
+            total_effective_gap: 0,
+            universal_checks_total: 0,
+            universal_checks_done: 0,
+            rows_by_selector: BTreeMap::new(),
+            objective_excluded_edge_ids: HashSet::new(),
+            passed_count: 0,
+            failed_count: 0,
+        };
+        let r3_report = evaluate_rule3_witness_replay(
+            &selector_catalog,
+            &[mutated_fam.clone()],
+            &empty_r2,
+            &empty_cont,
+            None,
+            Some(&replay_cache),
+            Some(&sealed_receipt_json),
+            None,
+            None,
+            None,
+            &[],
+            &clock,
+        )?;
+        let eval = r3_report
+            .evaluations
+            .get(&mutated_fam.selector)
+            .ok_or_else(|| "missing Rule 3 eval for mutated family".to_string())?;
+        assert!(
+            !eval.passed && !eval.all_programs_verified,
+            "Rule 3 MUST fail when program_hash mutated H1 -> H2! eval={eval:?}"
+        );
+        assert!(
+            eval.failure_reasons
+                .iter()
+                .any(|r| r.contains("program_hash mismatch") || r.contains("refusing stale PASS")),
+            "expected explicit program_hash mismatch failure reason, got {:?}",
+            eval.failure_reasons
+        );
+
+        // 3. `evaluate_acceptance_release_admission` rejects receipt when adapted catalog has H2
+        //    while receipt's `rec.programs` only verified H1!
+        let mut parsed_receipt: ProtocolAcceptanceReceipt =
+            serde_json::from_str(&sealed_receipt_text)
+                .map_err(|e| format!("parse ProtocolAcceptanceReceipt: {e}"))?;
+        // Ensure receipt's family pricing_hash matches `mutated_fam` so ONLY per-program
+        // `program_hash` differs, proving per-program identity verification catches it!
+        if let Some(rec) = parsed_receipt.families.get_mut(&mutated_fam.selector) {
+            rec.pricing_hash = mutated_fam.pricing_hash.clone();
+            rec.discovery_hash = mutated_fam.discovery_hash.clone();
+        }
+        let admission = evaluate_acceptance_release_admission(
+            &parsed_receipt,
+            &[mutated_fam.clone()],
+            parsed_receipt.table_anchor_block + 10,
+            ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+        );
+        assert!(
+            !admission.allowed_selectors.contains(&mutated_fam.selector),
+            "release admission MUST reject selector whose program_hash mutated H1 -> H2"
+        );
+        let rej = admission
+            .excluded_by_selector
+            .get(&mutated_fam.selector)
+            .ok_or_else(|| "expected excluded selector entry for mutated program_hash".to_string())?;
+        assert!(
+            rej.iter()
+                .any(|r| r.contains(&mutated_hash) && r.contains("missing exact verified program record")),
+            "expected missing exact verified program record rejection for mutated hash, got {rej:?}"
+        );
+    }
+
+    // ── P0-17: CLI `--anchor-block` mismatching continuation block & zero anchor hash ──
+    {
+        let mismatch_cfg = ProtocolAcceptanceConfig {
+            sealed_package_dir: sealed_dir.to_path_buf(),
+            venues_root: venues_dir.clone(),
+            continuation_dir: cont_dir.to_path_buf(),
+            output_dir: scratch.join("out-anchor-mismatch"),
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+            package_b_state_fixture_dir: None,
+            recent_100b_logs_fixture_dir: None,
+            exclusions_cache_path: None,
+            fallback_exclusions_cache_path: None,
+            selector_tx_counts_path: None,
+            witness_sources_dir: None,
+            backrun_replay_cache_path: None,
+            rule4_causal_cache_path: None,
+            local_reth_rpc_url: None,
+            extra_in_window_witnesses: Vec::new(),
+            anchor_block_override: Some(26_708_785), // Stage 0 continuation is 26_708_786!
+        };
+        let err = run_protocol_acceptance(&mismatch_cfg, &clock)
+            .expect_err("mismatched anchor_block_override MUST return explicit Err");
+        assert!(
+            err.contains("anchor block mismatch") && err.contains("26708785") && err.contains("26708786"),
+            "unexpected anchor mismatch err={err}"
+        );
+
+        // Receipt with zero anchor hash MUST be rejected by launch admission guard!
+        let mut zero_hash_receipt: ProtocolAcceptanceReceipt =
+            serde_json::from_str(&sealed_receipt_text)
+                .map_err(|e| format!("parse receipt: {e}"))?;
+        zero_hash_receipt.table_anchor_block_hash = format!("{:#x}", B256::ZERO);
+        let adm = evaluate_acceptance_release_admission(
+            &zero_hash_receipt,
+            &adapted_families,
+            zero_hash_receipt.table_anchor_block + 10,
+            ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+        );
+        assert!(
+            !adm.passed
+                && adm
+                    .global_violations
+                    .iter()
+                    .any(|v| v.contains("anchor identity")),
+            "zero anchor block hash must fail release admission: {:?}",
+            adm.global_violations
+        );
+    }
+
+    // ── P0-18: Rule 4 Complete `(selector, contract)` Causal Obligation Reconciliation ──
+    {
+        let full_tb = Some(&sealed_pkg.edge_touch_bindings);
+        let active_edge_ids: HashSet<String> = sealed_pkg
+            .program_bindings
+            .keys()
+            .cloned()
+            .collect();
+        let stage0_cache_path = pkg_a3_dir.join("rule4-causal-replay-cache.json");
+        let policy = Rule43ObligationPolicy::default();
+
+        // Slice first 3 real Stage 0 mainnet blocks from `recent-100b-logs-fixture/logs.jsonl`
+        // so all 6 negative Rule 4 matrix cases execute real TouchIndex replay fast (<5s total).
+        let logs_3b_path = scratch.join("stage0-logs-3b.jsonl");
+        {
+            use std::io::{BufRead, BufReader};
+            let f = fs::File::open(&rec_100b_logs).map_err(|e| format!("open logs.jsonl: {e}"))?;
+            let lines: Vec<String> = BufReader::new(f)
+                .lines()
+                .take(3)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read 3b logs: {e}"))?;
+            fs::write(&logs_3b_path, format!("{}\n", lines.join("\n")))
+                .map_err(|e| format!("write 3b logs: {e}"))?;
+        }
+
+        // Discover the non-empty structural obligations for Stage 0 so we can tamper with a real one.
+        let struct_idx = collect_rule43_causal_obligations(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+        );
+        assert!(
+            !struct_idx.active_obligations_candidates.is_empty(),
+            "Stage 0 must yield non-empty structural shared-contract obligations"
+        );
+
+        // (a) Missing `rule4_causal_cache_path = None` with non-empty obligations -> FAIL CLOSED!
+        let r4_no_cache = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_3b_path),
+            None,
+            &policy,
+        )?;
+        assert_eq!(r4_no_cache.global_touch_integrity.rule43_status, "FAIL");
+        assert!(!r4_no_cache.global_touch_integrity.engine_verified);
+        assert!(
+            r4_no_cache.global_touch_integrity.rule43_missing_count > 0,
+            "missing cache must record missing causal obligations, got {:?}",
+            r4_no_cache.global_touch_integrity
+        );
+
+        // (b) Missing `logs_jsonl_path = None` with non-empty shared contracts -> FAIL CLOSED!
+        let r4_no_logs = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            None,
+            Some(&stage0_cache_path),
+            &policy,
+        )?;
+        assert_eq!(r4_no_logs.global_touch_integrity.rule43_status, "FAIL");
+        assert!(
+            r4_no_logs
+                .global_touch_integrity
+                .global_singleton_violations
+                .iter()
+                .any(|v| v.contains("missing logs_jsonl_path")),
+            "missing logs_jsonl_path must fail closed: {:?}",
+            r4_no_logs.global_touch_integrity.global_singleton_violations
+        );
+
+        // (c) Empty causal cache (valid schema v2, zero entries) -> FAIL CLOSED!
+        let empty_cache_path = scratch.join("rule4-empty-cache.json");
+        fs::write(
+            &empty_cache_path,
+            r#"{"format":"rule4-causal-replay-cache/v2","entries":{}}"#,
+        )
+        .map_err(|e| format!("write empty cache: {e}"))?;
+        let r4_empty = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_3b_path),
+            Some(&empty_cache_path),
+            &policy,
+        )?;
+        assert_eq!(r4_empty.global_touch_integrity.rule43_status, "FAIL");
+        assert!(r4_empty.global_touch_integrity.rule43_missing_count > 0);
+
+        // (d) Delete ONE required `(contract, selector)` proof from the real Stage 0 cache -> FAIL CLOSED!
+        let raw_cache_text = fs::read_to_string(&stage0_cache_path)
+            .map_err(|e| format!("read stage0 causal cache: {e}"))?;
+        let mut cache_missing: serde_json::Value = serde_json::from_str(&raw_cache_text)
+            .map_err(|e| format!("parse stage0 causal cache: {e}"))?;
+        let (removed_contract, removed_selector) = {
+            let entries = cache_missing
+                .get_mut("entries")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| "missing entries object in stage0 causal cache".to_string())?;
+            let target_ob = r4_no_cache
+                .required_obligations
+                .iter()
+                .find(|ob| {
+                    entries.values().any(|v| {
+                        v.get("selector")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&ob.selector))
+                            && v.get("contractAddress")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|a| a.eq_ignore_ascii_case(&ob.contract_address))
+                    })
+                })
+                .ok_or_else(|| {
+                    "expected a required obligation present in stage0 causal cache".to_string()
+                })?;
+            let contract_low = target_ob.contract_address.to_ascii_lowercase();
+            let selector_low = target_ob.selector.to_ascii_lowercase();
+            entries.retain(|_, v| {
+                let s_eq = v
+                    .get("selector")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&selector_low));
+                let a_eq = v
+                    .get("contractAddress")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&contract_low));
+                !(s_eq && a_eq)
+            });
+            (contract_low, selector_low)
+        };
+        let missing_one_path = scratch.join("rule4-missing-one.json");
+        fs::write(
+            &missing_one_path,
+            serde_json::to_string(&cache_missing).map_err(|e| format!("ser: {e}"))?,
+        )
+        .map_err(|e| format!("write missing-one cache: {e}"))?;
+        let r4_missing_one = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_3b_path),
+            Some(&missing_one_path),
+            &Rule43ObligationPolicy {
+                explicit_obligations: Some(vec![(
+                    removed_contract.clone(),
+                    removed_selector.clone(),
+                )]),
+                ..Rule43ObligationPolicy::default()
+            },
+        )?;
+        assert_eq!(r4_missing_one.global_touch_integrity.rule43_status, "FAIL");
+        assert_eq!(r4_missing_one.global_touch_integrity.rule43_missing_count, 1);
+        assert!(
+            !r4_missing_one
+                .evaluations
+                .get(&removed_selector)
+                .map(|e| e.passed)
+                .unwrap_or(true),
+            "owning family {removed_selector} MUST fail Rule 4 when required causal proof is missing"
+        );
+
+        // (e) Duplicate proof entry -> FAIL CLOSED (`rule43_duplicate_count == 1`)!
+        let mut cache_dup: serde_json::Value = serde_json::from_str(&raw_cache_text)
+            .map_err(|e| format!("parse cache for dup: {e}"))?;
+        {
+            let entries = cache_dup
+                .get_mut("entries")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| "entries object".to_string())?;
+            let first_val = entries
+                .values()
+                .next()
+                .cloned()
+                .ok_or_else(|| "non-empty entries".to_string())?;
+            entries.insert("synthetic-duplicate-key".to_string(), first_val);
+        }
+        let dup_path = scratch.join("rule4-dup.json");
+        fs::write(
+            &dup_path,
+            serde_json::to_string(&cache_dup).map_err(|e| format!("ser: {e}"))?,
+        )
+        .map_err(|e| format!("write dup cache: {e}"))?;
+        let r4_dup = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_3b_path),
+            Some(&dup_path),
+            &policy,
+        )?;
+        assert_eq!(r4_dup.global_touch_integrity.rule43_status, "FAIL");
+        assert_eq!(r4_dup.global_touch_integrity.rule43_duplicate_count, 1);
+
+        // (f) Misattributed/unexpected proof entry -> FAIL CLOSED (`rule43_unexpected_count == 1`)!
+        let mut cache_unexp: serde_json::Value = serde_json::from_str(&raw_cache_text)
+            .map_err(|e| format!("parse cache for unexp: {e}"))?;
+        {
+            let entries = cache_unexp
+                .get_mut("entries")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| "entries object".to_string())?;
+            entries.insert(
+                "synthetic-misattributed".to_string(),
+                serde_json::json!({
+                    "schemaVersion": 2,
+                    "contractAddress": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                    "selector": "0x022c0d9f",
+                    "status": "PASS",
+                    "passed": true
+                }),
+            );
+        }
+        let unexp_path = scratch.join("rule4-unexp.json");
+        fs::write(
+            &unexp_path,
+            serde_json::to_string(&cache_unexp).map_err(|e| format!("ser: {e}"))?,
+        )
+        .map_err(|e| format!("write unexp cache: {e}"))?;
+        let r4_unexp = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_3b_path),
+            Some(&unexp_path),
+            &policy,
+        )?;
+        assert_eq!(r4_unexp.global_touch_integrity.rule43_status, "FAIL");
+        assert_eq!(r4_unexp.global_touch_integrity.rule43_unexpected_count, 1);
+
+        // (g) Positive zero-obligation case: protocol with genuinely ZERO shared-contract
+        //     obligations passes cleanly even without a causal cache or log replay!
+        let v2_fam = adapted_families
+            .iter()
+            .find(|f| f.selector == "0x022c0d9f")
+            .ok_or_else(|| "expected 0x022c0d9f family".to_string())?;
+        let r4_zero_ob = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            std::slice::from_ref(v2_fam),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            &policy,
+        )?;
+        assert_eq!(r4_zero_ob.global_touch_integrity.rule43_status, "PASS");
+        assert!(r4_zero_ob.global_touch_integrity.engine_verified);
+        assert_eq!(r4_zero_ob.global_touch_integrity.rule43_missing_count, 0);
+        assert_eq!(r4_zero_ob.global_touch_integrity.rule43_duplicate_count, 0);
+        assert_eq!(r4_zero_ob.global_touch_integrity.rule43_unexpected_count, 0);
+        assert_eq!(r4_zero_ob.passed_count, 1);
+    }
+
+    // ── P0-19: Claim Gate 3 Strictly Separates Conservation Self-Test from Per-Program Evidence ──
+    {
+        let claim_manifest = sealed_dir.join("runtime-input/claim-manifest.json");
+        let adapted_claims: Vec<&mev_core::accept::AdaptedFamilyInfo> = adapted_families
+            .iter()
+            .filter(|f| f.domain == SelectorFamilyDomain::Claim)
+            .collect();
+        assert!(!adapted_claims.is_empty(), "expected adapted claim family");
+        let claim_fam = adapted_claims[0];
+        let claim_prog_id = &claim_fam.program_ids[0];
+        let claim_prog_key = &claim_fam.program_keys[0];
+        let claim_prog_hash = &claim_fam.program_hashes[0];
+
+        // (a) Empty program_evidences -> internal self-test passes, YET `all_programs_verified`
+        //     and `gate3.passed` and overall `report.passed` MUST ALL BE FALSE!
+        let rep_empty = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(
+            rep_empty.gate3.conservation_self_test_passed,
+            "internal conservation math self-test stays independent and true"
+        );
+        assert!(
+            !rep_empty.gate3.all_programs_verified,
+            "all_programs_verified MUST be false when no real per-program evidence exists"
+        );
+        assert!(!rep_empty.gate3.passed);
+        assert!(!rep_empty.passed);
+        assert!(
+            rep_empty
+                .gate3
+                .unverified_program_ids
+                .contains(claim_prog_id),
+            "unverified_program_ids={:?}",
+            rep_empty.gate3.unverified_program_ids
+        );
+
+        // (b) Stale program_hash (`H1 -> H2`) in ClaimProgramVerificationEvidence -> FAIL CLOSED!
+        let stale_ev = ClaimProgramVerificationEvidence {
+            selector: claim_fam.selector.clone(),
+            program_id: claim_prog_id.clone(),
+            program_key: claim_prog_key.clone(),
+            program_hash: "0".repeat(64),
+            claim_schema_version: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+            natural_surplus_raw: Some("1000".to_string()),
+            actual_claimed_raw: Some("1000".to_string()),
+            max_rounding_raw_units: Some("2".to_string()),
+            balance_delta_verified: true,
+            backrun_replay_ok: true,
+            pre_state_exact_match: true,
+            post_victim_backrun_ok: true,
+            witness_tx_hash: Some(format!("0x{}", "22".repeat(32))),
+            failure_reason: None,
+        };
+        let rep_stale = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[stale_ev],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(!rep_stale.gate3.all_programs_verified && !rep_stale.gate3.passed);
+
+        // (c) `balance_delta_verified == false` -> FAIL CLOSED!
+        let no_delta_ev = ClaimProgramVerificationEvidence {
+            selector: claim_fam.selector.clone(),
+            program_id: claim_prog_id.clone(),
+            program_key: claim_prog_key.clone(),
+            program_hash: claim_prog_hash.clone(),
+            claim_schema_version: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+            natural_surplus_raw: Some("1000".to_string()),
+            actual_claimed_raw: Some("1000".to_string()),
+            max_rounding_raw_units: Some("2".to_string()),
+            balance_delta_verified: false,
+            backrun_replay_ok: true,
+            pre_state_exact_match: true,
+            post_victim_backrun_ok: true,
+            witness_tx_hash: None,
+            failure_reason: None,
+        };
+        let rep_no_delta = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[no_delta_ev],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(!rep_no_delta.gate3.all_programs_verified && !rep_no_delta.gate3.passed);
+
+        // (d) Overclaim conservation mismatch (`actualClaimed=1005 > naturalSurplus=1000`) -> FAIL CLOSED!
+        let overclaim_ev = ClaimProgramVerificationEvidence {
+            selector: claim_fam.selector.clone(),
+            program_id: claim_prog_id.clone(),
+            program_key: claim_prog_key.clone(),
+            program_hash: claim_prog_hash.clone(),
+            claim_schema_version: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+            natural_surplus_raw: Some("1000".to_string()),
+            actual_claimed_raw: Some("1005".to_string()),
+            max_rounding_raw_units: Some("2".to_string()),
+            balance_delta_verified: true,
+            backrun_replay_ok: true,
+            pre_state_exact_match: true,
+            post_victim_backrun_ok: true,
+            witness_tx_hash: None,
+            failure_reason: None,
+        };
+        let rep_overclaim = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[overclaim_ev],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(!rep_overclaim.gate3.all_programs_verified && !rep_overclaim.gate3.passed);
+
+        // (e) Valid real conservation + balance-delta proof matching exact program identity -> PASS!
+        let valid_ev = ClaimProgramVerificationEvidence {
+            selector: claim_fam.selector.clone(),
+            program_id: claim_prog_id.clone(),
+            program_key: claim_prog_key.clone(),
+            program_hash: claim_prog_hash.clone(),
+            claim_schema_version: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+            natural_surplus_raw: Some("1000".to_string()),
+            actual_claimed_raw: Some("999".to_string()),
+            max_rounding_raw_units: Some("2".to_string()),
+            balance_delta_verified: true,
+            backrun_replay_ok: true,
+            pre_state_exact_match: true,
+            post_victim_backrun_ok: true,
+            witness_tx_hash: None,
+            failure_reason: None,
+        };
+        let rep_valid = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[valid_ev],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(
+            rep_valid.gate3.all_programs_verified && rep_valid.gate3.passed && rep_valid.passed,
+            "valid per-program claim evidence must PASS: {:?}",
+            rep_valid.failure_reasons
+        );
+        assert_eq!(
+            rep_valid.gate3.verified_program_ids,
+            vec![claim_prog_id.clone()]
+        );
+    }
+
+    let _ = fs::remove_dir_all(&scratch);
+    Ok(())
+}

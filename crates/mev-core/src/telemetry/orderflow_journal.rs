@@ -693,6 +693,7 @@ pub struct OrderflowJournalCloseReceipt {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone)]
 struct BlockIntegrityState {
     hasher: Sha256,
     record_count: u32,
@@ -810,6 +811,7 @@ pub struct OrderflowJournalWriter {
     last_error: Option<String>,
     closed: bool,
     final_receipt: Option<OrderflowJournalCloseReceipt>,
+    final_close_error: Option<String>,
 }
 
 impl OrderflowJournalWriter {
@@ -839,7 +841,19 @@ impl OrderflowJournalWriter {
             last_error: None,
             closed: false,
             final_receipt: None,
+            final_close_error: None,
         })
+    }
+
+    /// Returns the last persisted close receipt (including honest gap receipts produced when
+    /// final `flush()` failed during `close_and_persist_receipts`).
+    pub fn final_receipt(&self) -> Option<&OrderflowJournalCloseReceipt> {
+        self.final_receipt.as_ref()
+    }
+
+    /// Returns the number of segments currently buffered in memory awaiting disk persistence.
+    pub fn pending_segment_count(&self) -> usize {
+        self.pending_by_seg.len()
     }
 
     pub fn directory(&self) -> &Path {
@@ -1068,24 +1082,60 @@ impl OrderflowJournalWriter {
         Ok(())
     }
 
+    fn collect_chunk_blocks(chunks: &[[u8; ORDERFLOW_RECORD_BYTES]]) -> Vec<u64> {
+        let mut blocks = Vec::new();
+        for chunk in chunks {
+            if chunk[1] == KIND_BLOCK_WINDOW_INTEGRITY {
+                continue;
+            }
+            let blk = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            blocks.push(u64::from(blk));
+        }
+        blocks
+    }
+
     /// Flushes all pending 48B chunks to `segment-<base>.bin`, computing rolling SHA-256 `kind=7`
     /// integrity seals right alongside `kind=6` `block_window_sealed`.
+    ///
+    /// Fail-closed gap accounting (`P1-06`): if directory creation or any segment write fails,
+    /// ALL unwritten segments (the failed segment AND every subsequent segment) are preserved in
+    /// `pending_by_seg` AND EVERY block across ALL remaining unpersisted segments is explicitly
+    /// registered in `unpersisted_gap_blocks` — NEVER silently dropping later segments!
     pub fn flush(&mut self) -> Result<(), String> {
         if self.pending_by_seg.is_empty() {
             return Ok(());
         }
-        fs::create_dir_all(&self.directory)
-            .map_err(|e| format!("create orderflow-journal dir {}: {e}", self.directory.display()))?;
+        if let Err(e) = fs::create_dir_all(&self.directory) {
+            self.flush_errors = self.flush_errors.saturating_add(1);
+            let msg = format!(
+                "create orderflow-journal dir {}: {e}",
+                self.directory.display()
+            );
+            self.last_error = Some(msg.clone());
+            for chunks in self.pending_by_seg.values() {
+                for b in Self::collect_chunk_blocks(chunks) {
+                    self.unpersisted_gap_blocks.insert(b);
+                }
+            }
+            return Err(msg);
+        }
+
         let batch = std::mem::take(&mut self.pending_by_seg);
-        for (seg_base, chunks) in batch {
+        let mut iter = batch.into_iter();
+        while let Some((seg_base, chunks)) = iter.next() {
             if chunks.is_empty() {
                 continue;
             }
             let mut out_bytes: Vec<u8> = Vec::with_capacity(chunks.len() * ORDERFLOW_RECORD_BYTES);
             let mut written_count = 0u64;
+            let mut integrity_chunks_added = 0u64;
             let mut blocks_in_seg: Vec<u64> = Vec::new();
-            for chunk in chunks {
-                out_bytes.extend_from_slice(&chunk);
+            // Stage rolling SHA-256 updates on cloned per-head state so a failed disk write never
+            // corrupts `self.integrity_by_head` on retry.
+            let mut staged_integrity: HashMap<u32, Option<BlockIntegrityState>> = HashMap::new();
+
+            for chunk in &chunks {
+                out_bytes.extend_from_slice(chunk);
                 written_count += 1;
                 let kind_code = chunk[1];
                 if kind_code == KIND_BLOCK_WINDOW_INTEGRITY {
@@ -1093,10 +1143,19 @@ impl OrderflowJournalWriter {
                 }
                 let blk = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
                 blocks_in_seg.push(u64::from(blk));
-                let state = self
-                    .integrity_by_head
-                    .entry(blk)
-                    .or_insert_with(|| BlockIntegrityState::new(&self.run_id_hash64_bytes, blk));
+                let entry = staged_integrity.entry(blk).or_insert_with(|| {
+                    Some(
+                        self.integrity_by_head
+                            .get(&blk)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                BlockIntegrityState::new(&self.run_id_hash64_bytes, blk)
+                            }),
+                    )
+                });
+                let state = entry.get_or_insert_with(|| {
+                    BlockIntegrityState::new(&self.run_id_hash64_bytes, blk)
+                });
                 state.hasher.update(chunk);
                 state.record_count = state.record_count.saturating_add(1);
                 if kind_code == KIND_BLOCK_WINDOW_SEALED {
@@ -1114,9 +1173,9 @@ impl OrderflowJournalWriter {
                             content_digest28,
                         });
                     out_bytes.extend_from_slice(&integrity_chunk);
-                    self.records_queued = self.records_queued.saturating_add(1);
+                    integrity_chunks_added = integrity_chunks_added.saturating_add(1);
                     written_count += 1;
-                    self.integrity_by_head.remove(&blk);
+                    *entry = None;
                 }
             }
 
@@ -1125,6 +1184,17 @@ impl OrderflowJournalWriter {
                 .and_then(|mut f| f.write_all(&out_bytes).and_then(|_| f.sync_data()))
             {
                 Ok(()) => {
+                    for (blk, maybe_state) in staged_integrity {
+                        match maybe_state {
+                            Some(st) => {
+                                self.integrity_by_head.insert(blk, st);
+                            }
+                            None => {
+                                self.integrity_by_head.remove(&blk);
+                            }
+                        }
+                    }
+                    self.records_queued = self.records_queued.saturating_add(integrity_chunks_added);
                     self.records_written = self.records_written.saturating_add(written_count);
                     for b in blocks_in_seg {
                         self.unpersisted_gap_blocks.remove(&b);
@@ -1136,6 +1206,18 @@ impl OrderflowJournalWriter {
                     self.last_error = Some(msg.clone());
                     for b in blocks_in_seg {
                         self.unpersisted_gap_blocks.insert(b);
+                    }
+                    // Preserve the failed segment AND ALL subsequent unwritten segments, and
+                    // explicitly register EVERY remaining unpersisted block into the gap set.
+                    self.pending_by_seg.entry(seg_base).or_default().extend(chunks);
+                    for (rem_seg_base, rem_chunks) in iter {
+                        for b in Self::collect_chunk_blocks(&rem_chunks) {
+                            self.unpersisted_gap_blocks.insert(b);
+                        }
+                        self.pending_by_seg
+                            .entry(rem_seg_base)
+                            .or_default()
+                            .extend(rem_chunks);
                     }
                     return Err(msg);
                 }
@@ -1172,12 +1254,18 @@ impl OrderflowJournalWriter {
 
     /// Seals the last open block (`clean_shutdown`), flushes & fsyncs all segments, and writes
     /// `orderflow-journal-close-receipt.json` atomically to both `receipt_paths`.
+    ///
+    /// Propagates any final `flush()` error fail-closed (`P1-06`) AFTER recording all remaining
+    /// unpersisted gap blocks and writing the honest `clean=false` close receipt to disk.
     pub fn close_and_persist_receipts(
         &mut self,
         now_ms: u64,
         external_had_gap: bool,
         receipt_paths: &[&Path],
     ) -> Result<OrderflowJournalCloseReceipt, String> {
+        if let Some(ref err) = self.final_close_error {
+            return Err(err.clone());
+        }
         if let Some(ref existing) = self.final_receipt {
             return Ok(existing.clone());
         }
@@ -1194,16 +1282,35 @@ impl OrderflowJournalWriter {
             }
         }
         self.closed = true;
-        let _ = self.flush();
+        let flush_err = self.flush().err();
         let receipt = self.health_receipt(now_ms, external_had_gap);
         let serialized = serde_json::to_string_pretty(&receipt)
             .map_err(|e| format!("serialize orderflow close receipt failed: {e}"))?;
         let bytes = format!("{serialized}\n");
         let suffix = format!("{}-{}", std::process::id(), now_ms);
+        let mut receipt_write_err: Option<String> = None;
         for target in receipt_paths {
-            write_atomic_0600(target, bytes.as_bytes(), &suffix)?;
+            if let Err(e) = write_atomic_0600(target, bytes.as_bytes(), &suffix) {
+                if receipt_write_err.is_none() {
+                    receipt_write_err = Some(e);
+                }
+            }
         }
         self.final_receipt = Some(receipt.clone());
+        if let Some(err) = flush_err {
+            let full_err = match receipt_write_err {
+                Some(re) => {
+                    format!("orderflow journal final flush failed: {err}; receipt write failed: {re}")
+                }
+                None => format!("orderflow journal final flush failed: {err}"),
+            };
+            self.final_close_error = Some(full_err.clone());
+            return Err(full_err);
+        }
+        if let Some(re) = receipt_write_err {
+            self.final_close_error = Some(re.clone());
+            return Err(re);
+        }
         Ok(receipt)
     }
 }

@@ -180,6 +180,9 @@ pub struct ResolvedRuntimeConfig {
     pub diagnostic_overrides: Vec<String>,
     pub ready_dir: Option<PathBuf>,
     pub release_dir: Option<PathBuf>,
+    /// External fail-closed SHA-256 identity lock for `release.json` (`--expected-release-sha256` /
+    /// `MEV_EXPECTED_RELEASE_SHA256`, P0-15).
+    pub expected_release_sha256: Option<String>,
     pub acceptance_root: Option<PathBuf>,
     pub venues_root: Option<PathBuf>,
     pub corpus_dir: Option<PathBuf>,
@@ -234,6 +237,7 @@ impl ResolvedRuntimeConfig {
             "runtimeSource": format!("{:?}", self.runtime_source),
             "diagnosticOverrides": self.diagnostic_overrides,
             "hasVenuesRoot": self.venues_root.is_some(),
+            "hasExpectedReleaseSha256": self.expected_release_sha256.is_some(),
             "hasCorpusDir": self.corpus_dir.is_some(),
             "hasTouchBindings": self.touch_bindings_path.is_some() || self.touch_bindings_sha256.is_some(),
             "hasClaimBindings": self.claim_bindings_path.is_some() || self.claim_bindings_sha256.is_some(),
@@ -256,6 +260,7 @@ impl ResolvedRuntimeConfig {
 struct SharedResolvedFields {
     run_dir: PathBuf,
     chain_id: u64,
+    expected_release_sha256: Option<String>,
     safety_config: LiveSafetyConfig,
     max_hops: u32,
     bribe_bps: u32,
@@ -346,6 +351,20 @@ fn parse_eth_to_wei_strict(name: &str, raw: &str) -> Result<U256, String> {
         .checked_mul(ten18)
         .and_then(|w| w.checked_add(frac))
         .ok_or_else(|| format!("overflow in {name}='{raw}'"))
+}
+
+fn parse_sha256_strict(name: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid 64-hex SHA-256 digest for {name}='{raw}'"
+        ));
+    }
+    Ok(body.to_ascii_lowercase())
 }
 
 fn parse_address_strict(name: &str, raw: &str) -> Result<Address, String> {
@@ -454,6 +473,16 @@ fn resolve_shared_fields(
     if chain_id == 0 {
         return Err("chain_id must be > 0".to_string());
     }
+
+    let expected_release_sha256 = match non_empty(common.expected_release_sha256.clone())
+        .or_else(|| non_empty(env.get("MEV_EXPECTED_RELEASE_SHA256")))
+    {
+        Some(raw) => Some(parse_sha256_strict(
+            "--expected-release-sha256/MEV_EXPECTED_RELEASE_SHA256",
+            &raw,
+        )?),
+        None => None,
+    };
 
     let max_hops = match common.max_hops {
         Some(h) => h,
@@ -588,6 +617,7 @@ fn resolve_shared_fields(
     Ok(SharedResolvedFields {
         run_dir,
         chain_id,
+        expected_release_sha256,
         safety_config,
         max_hops,
         bribe_bps,
@@ -708,6 +738,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
             .release_dir
             .clone()
             .or_else(|| non_empty(env.get("SEARCHER_DELEGATED_RELEASE_DIR")).map(PathBuf::from)),
+        expected_release_sha256: shared.expected_release_sha256,
         acceptance_root: args.common.acceptance_root.clone().or_else(|| {
             non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
         }),
@@ -901,6 +932,7 @@ pub fn resolve_replay_config(
             .clone()
             .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from)),
         release_dir,
+        expected_release_sha256: shared.expected_release_sha256,
         acceptance_root: args.common.acceptance_root.clone().or_else(|| {
             non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
         }),
@@ -1009,12 +1041,41 @@ pub fn resolve_accept_config(
         None => None,
     };
 
+    // P0-14: `--enforce-active` MUST run formal protocol acceptance (Rules 1-4) and NEVER exit
+    // cleanly via bootstrap or `--verify-ready-only` without evaluating Rules 1-4!
+    if args.enforce_active {
+        if args.common.verify_ready_only {
+            return Err(
+                "--enforce-active cannot be combined with --verify-ready-only: formal protocol acceptance (Rules 1-4) is required"
+                    .to_string(),
+            );
+        }
+        if args.seed_continuation_dir.is_none() {
+            return Err(
+                "--enforce-active requires --seed-continuation-dir so formal protocol acceptance (Rules 1-4) runs"
+                    .to_string(),
+            );
+        }
+    }
+
     let shared = resolve_shared_fields(EntryMode::Accept, &args.common, None, true, false, env)?;
 
-    let anchor_block = args.anchor_block.or(args.head).unwrap_or(26_708_786);
-    if anchor_block == 0 {
-        return Err("accept requires anchor_block > 0".to_string());
+    // P0-17: Remove hardcoded default `anchor_block = 26_708_786` override!
+    // When omitted, `anchor_block == 0` signals that `(anchor_block, anchor_block_hash)` MUST be
+    // derived strictly from the single verified continuation / sealed identity. When provided,
+    // `--anchor-block` / `--head` acts strictly as an equality assertion against that identity.
+    if let (Some(a), Some(h)) = (args.anchor_block, args.head) {
+        if a != h {
+            return Err(format!(
+                "contradictory accept anchor flags: --anchor-block ({a}) != --head ({h})"
+            ));
+        }
     }
+    let anchor_block = match args.anchor_block.or(args.head) {
+        Some(0) => return Err("accept requires --anchor-block / --head > 0".to_string()),
+        Some(b) => b,
+        None => 0,
+    };
 
     let run_id = non_empty(env.get("SEARCHER_LIVE_SESSION_ID"))
         .unwrap_or_else(|| format!("accept-{}", mev_core::telemetry::new_run_uuid()));
@@ -1039,6 +1100,7 @@ pub fn resolve_accept_config(
             .clone()
             .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from)),
         release_dir: args.common.release_dir.clone(),
+        expected_release_sha256: shared.expected_release_sha256,
         acceptance_root: args.common.acceptance_root.clone().or_else(|| {
             non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
         }),

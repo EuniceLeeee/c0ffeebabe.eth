@@ -50,6 +50,10 @@ pub struct CommonBootstrapArgs {
     /// Sealed release package directory (`release.json`, `profile.json`, `runtime-input/`, `acceptance/`)
     #[arg(long)]
     pub release_dir: Option<PathBuf>,
+    /// External fail-closed SHA-256 identity lock for `<release_dir>/release.json`
+    /// (`MEV_EXPECTED_RELEASE_SHA256`)
+    #[arg(long)]
+    pub expected_release_sha256: Option<String>,
     /// Protocol acceptance root directory
     #[arg(long)]
     pub acceptance_root: Option<PathBuf>,

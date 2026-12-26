@@ -958,3 +958,216 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p1_06_orderflow_multi_segment_flush_failure_preserves_segments_records_all_gaps_and_propagates_close_err()
+{
+    // 1. Multi-segment flush failure on segment 1 MUST preserve ALL unwritten segments (1, 2, 3),
+    //    register ALL blocks across ALL 3 segments into `unpersisted_gap_blocks`, allow clean
+    //    recovery if the obstacle clears before close, AND propagate final flush errors from
+    //    `close_and_persist_receipts()`!
+    let dir = unique_temp_dir("p1_06_multi_seg");
+    let of_dir = dir.join("orderflow-journal");
+    fs::create_dir_all(&of_dir).expect("create orderflow dir");
+
+    let seg1_block: u64 = 26_708_608; // exact multiple of ORDERFLOW_SEGMENT_BLOCKS (64)
+    let seg2_block: u64 = seg1_block + 64;
+    let seg3_block: u64 = seg1_block + 128;
+
+    // Pre-create a directory at segment 1's exact path so opening segment-26708608.bin fails with EISDIR!
+    let blocking_seg1_dir = of_dir.join(format!("segment-{seg1_block}.bin"));
+    fs::create_dir_all(&blocking_seg1_dir).expect("create blocking dir for seg1");
+
+    // Part A: Failed flush preserves all 3 segments and records ALL 3 blocks in unpersisted_gap_blocks;
+    // removing the obstacle allows clean recovery without corrupting rolling SHA-256 seals.
+    {
+        let mut writer =
+            OrderflowJournalWriter::open(of_dir.clone(), "run-p1-06-recover".to_string())
+                .expect("open writer");
+        for (idx, &blk) in [seg1_block, seg2_block, seg3_block].iter().enumerate() {
+            writer
+                .record_head_observed(
+                    blk,
+                    [0x10 + idx as u8; 32],
+                    OrderflowHeadFlags::default(),
+                    1_798_200_000_000 + (idx as u64) * 12_000,
+                )
+                .expect("record head");
+            writer
+                .record_tx_admitted(
+                    blk,
+                    OrderflowTxSource::MevBlocker,
+                    [0x20 + idx as u8; 32],
+                    1_798_200_000_100 + (idx as u64) * 12_000,
+                )
+                .expect("record tx");
+        }
+        assert_eq!(writer.pending_segment_count(), 3);
+
+        let err = writer
+            .flush()
+            .expect_err("flush must fail when segment 1 is blocked by a directory");
+        assert!(err.contains("segment-26708608.bin"), "err={err}");
+
+        // ALL 3 segments MUST remain preserved in pending_by_seg (never dropped silently!).
+        assert_eq!(
+            writer.pending_segment_count(),
+            3,
+            "failed flush must preserve segment 1 AND unwritten segments 2 and 3"
+        );
+        let mid_receipt = writer.health_receipt(1_798_200_050_000, false);
+        assert!(!mid_receipt.clean);
+        assert_eq!(mid_receipt.flush_errors, 1);
+        assert_eq!(
+            mid_receipt.unpersisted_gap_blocks,
+            vec![seg1_block, seg2_block, seg3_block],
+            "ALL remaining unpersisted blocks across segments 1, 2, 3 must be registered as gaps"
+        );
+
+        // Remove the blocking directory and retry flush: ALL 3 segments must now persist intact!
+        fs::remove_dir(&blocking_seg1_dir).expect("remove blocking dir");
+        writer
+            .flush()
+            .expect("retry flush after clearing obstacle must succeed");
+        assert_eq!(writer.pending_segment_count(), 0);
+        let after_retry = writer.health_receipt(1_798_200_060_000, false);
+        assert!(
+            after_retry.unpersisted_gap_blocks.is_empty(),
+            "gap blocks cleared after full retry persistence"
+        );
+        let read_back = read_orderflow_journal_dir(&of_dir).expect("read recovered segments");
+        assert_eq!(read_back.truncated_tail_bytes, 0);
+        assert_eq!(read_back.invalid_records_skipped, 0);
+        // 3 heads + 3 txs + 2 head-advanced seals + 2 integrity seals = 10 records
+        assert!(
+            read_back.records.len() >= 10,
+            "expected all 3 segments persisted after retry, got {} records",
+            read_back.records.len()
+        );
+    }
+
+    // Part B: Persistent failure through `close_and_persist_receipts()` MUST propagate Err AND
+    // write an honest `clean=false` close receipt containing all 3 unpersisted gap blocks!
+    let dir_close = unique_temp_dir("p1_06_close_err");
+    let of_dir_close = dir_close.join("orderflow-journal");
+    fs::create_dir_all(of_dir_close.join(format!("segment-{seg1_block}.bin")))
+        .expect("block seg1 for close test");
+    let receipt_top = dir_close.join("orderflow-journal-close-receipt.json");
+    let receipt_nested = of_dir_close.join("orderflow-journal-close-receipt.json");
+
+    {
+        let mut writer =
+            OrderflowJournalWriter::open(of_dir_close.clone(), "run-p1-06-close".to_string())
+                .expect("open writer");
+        for (idx, &blk) in [seg1_block, seg2_block, seg3_block].iter().enumerate() {
+            writer
+                .record_head_observed(
+                    blk,
+                    [0x30 + idx as u8; 32],
+                    OrderflowHeadFlags::default(),
+                    1_798_210_000_000 + (idx as u64) * 12_000,
+                )
+                .expect("record head");
+        }
+        let close_err = writer
+            .close_and_persist_receipts(
+                1_798_210_100_000,
+                false,
+                &[receipt_top.as_path(), receipt_nested.as_path()],
+            )
+            .expect_err("close_and_persist_receipts MUST propagate final flush Err");
+        assert!(
+            close_err.contains("orderflow journal final flush failed"),
+            "close_err={close_err}"
+        );
+        // Calling close a second time stays fail-closed (never silently returns Ok!).
+        assert!(writer
+            .close_and_persist_receipts(
+                1_798_210_101_000,
+                false,
+                &[receipt_top.as_path(), receipt_nested.as_path()],
+            )
+            .is_err());
+
+        let final_rec = writer
+            .final_receipt()
+            .expect("honest final_receipt must still be recorded");
+        assert!(!final_rec.clean);
+        assert_eq!(final_rec.flush_errors, 1);
+        assert_eq!(
+            final_rec.unpersisted_gap_blocks,
+            vec![seg1_block, seg2_block, seg3_block]
+        );
+
+        let disk_rec: OrderflowJournalCloseReceipt = serde_json::from_str(
+            &fs::read_to_string(&receipt_top).expect("read persisted close receipt"),
+        )
+        .expect("parse close receipt");
+        assert!(!disk_rec.clean);
+        assert_eq!(
+            disk_rec.unpersisted_gap_blocks,
+            vec![seg1_block, seg2_block, seg3_block]
+        );
+        assert!(receipt_nested.is_file());
+    }
+
+    // Part C: End-to-end UnifiedTelemetrySink 5-step shutdown propagates orderflow flush failure
+    // into `OrderedShutdownReport.flush_errors` + `had_gap = true` while STILL completing Step 4 SQLite!
+    let dir_sink = unique_temp_dir("p1_06_unified_shutdown");
+    let clock = Arc::new(VirtualClock::new(1_798_220_000_000));
+    let contract = RunDirContract::from_run_dir(&dir_sink);
+    let cfg = UnifiedTelemetryConfig::full_for_mode(
+        contract,
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "run-p1-06-unified".to_string(),
+        1,
+    );
+    let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open unified sink");
+    // Block segment 1 inside the unified sink's orderflow-journal directory!
+    fs::create_dir_all(
+        dir_sink
+            .join("orderflow-journal")
+            .join(format!("segment-{seg1_block}.bin")),
+    )
+    .expect("block seg1 in unified sink");
+
+    for (idx, &blk) in [seg1_block, seg2_block, seg3_block].iter().enumerate() {
+        sink.record_orderflow_head_observed(
+            blk,
+            [0x50 + idx as u8; 32],
+            OrderflowHeadFlags::default(),
+        )
+        .expect("enqueue head into unified sink");
+    }
+
+    let shutdown_report = sink
+        .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+        .expect("5-step shutdown completes all phases and reports flush_errors");
+    assert_eq!(
+        shutdown_report.phases.as_slice(),
+        &ShutdownPhase::ORDERED_SEQUENCE,
+        "all 5 shutdown phases (incl. Step 4 SQLite checkpoint) must still execute"
+    );
+    assert!(
+        shutdown_report.had_gap,
+        "shutdown_report.had_gap must be true when orderflow final flush failed"
+    );
+    assert!(
+        !shutdown_report.flush_errors.is_empty(),
+        "shutdown_report.flush_errors must capture the propagated orderflow close error"
+    );
+    let of_rec = shutdown_report
+        .orderflow_receipt
+        .as_ref()
+        .expect("orderflow_receipt must be populated even on flush error");
+    assert!(!of_rec.clean);
+    assert_eq!(
+        of_rec.unpersisted_gap_blocks,
+        vec![seg1_block, seg2_block, seg3_block]
+    );
+    assert!(dir_sink.join("flight-recorder/index.sqlite").is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_close);
+    let _ = fs::remove_dir_all(&dir_sink);
+}

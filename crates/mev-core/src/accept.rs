@@ -38,12 +38,13 @@ pub mod rule2_funnel;
 pub mod rule3_witness;
 pub mod rule4_touch;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use alloy_primitives::B256;
 use mev_contracts::RuntimeClock;
-use mev_selector_vm::definition::SelectorNativeCatalog;
+use mev_selector_vm::definition::{SelectorFamilyDomain, SelectorNativeCatalog};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,8 +54,9 @@ use crate::ready::{SealedPackageLoadOptions, SqlPriceEdge, load_ready_runtime};
 
 pub use claims::{
     CLAIM_ACCEPTANCE_SCHEMA_VERSION, ClaimAcceptanceReport, ClaimGate1Report, ClaimGate2Report,
-    ClaimGate3Report, ClaimGate4Report, evaluate_claim_acceptance_gates,
-    evaluate_claim_conservation,
+    ClaimGate3Report, ClaimGate4Report, ClaimProgramVerificationEvidence,
+    evaluate_claim_acceptance_gates, evaluate_claim_conservation,
+    extract_claim_program_evidences_from_sealed_receipt,
 };
 pub use continuation_loader::{
     DEFAULT_MAX_INPUT_PATH_HOPS, DEFAULT_REFERENCE_WETH_INPUT_WEI, OfflineContinuationSnapshot,
@@ -74,6 +76,7 @@ pub use rule1_catalog::{
     SelectorTxCensusEntry, compute_family_discovery_hash, compute_family_pricing_hash,
     discover_adapted_families, evaluate_rule1_catalog_and_coverage,
     extract_census_from_sealed_receipt, load_selector_tx_counts_json,
+    verify_venues_root_against_release_files,
 };
 pub use rule2_funnel::{
     ACCEPTANCE_GATE2_MIN_QUOTED_PCT, ACCEPTANCE_REFRESH_INTERVAL_BLOCKS, CachedExclusionEntry,
@@ -82,17 +85,65 @@ pub use rule2_funnel::{
     evaluate_rule2_quoted_edge_funnel,
 };
 pub use rule3_witness::{
-    BackrunReplayCache, CachedBackrunProof, InWindowProgramVerdict, InWindowWitnessCase,
-    InWindowWitnessResult, ProgramVerificationOutcome, ReplayStateWindow, Rule3FamilyEvaluation,
-    Rule3WitnessReport, WitnessReceiptRecord, WitnessReplayStatus, WitnessSourceIndexEntry,
-    WitnessSourceRecord, WitnessSourceStore, WitnessTxRecord, aggregate_in_window_program_verdict,
+    BackrunReplayCache, CachedBackrunProof, HistoricalIdentityMatch, HistoricalProgramEvidence,
+    InWindowProgramVerdict, InWindowWitnessCase, InWindowWitnessResult, ProgramVerificationIdentity,
+    ProgramVerificationOutcome, ReplayStateWindow, Rule3FamilyEvaluation, Rule3WitnessReport,
+    WitnessReceiptRecord, WitnessReplayStatus, WitnessSourceIndexEntry, WitnessSourceRecord,
+    WitnessSourceStore, WitnessTxRecord, aggregate_in_window_program_verdict,
     build_default_stage0_in_window_witnesses, evaluate_rule3_witness_replay,
-    probe_local_reth_head_readonly,
+    probe_local_reth_head_readonly, verify_historical_program_evidence,
 };
 pub use rule4_touch::{
-    CachedRule43Proof, GlobalTouchIntegrity, LogWindowTouchMetrics, Rule4FamilyEvaluation,
-    Rule4TouchReport, evaluate_rule4_touch_integrity, replay_touch_index_over_logs_jsonl,
+    CachedRule43Proof, GlobalTouchIntegrity, KnownScopedVaultSets, LogWindowTouchMetrics,
+    Rule43CausalObligation, Rule43ObligationPolicy, Rule4FamilyEvaluation, Rule4TouchReport,
+    StructuralSharedContractIndex, collect_rule43_causal_obligations,
+    derive_known_scoped_vault_sets, evaluate_rule4_touch_integrity,
+    replay_touch_index_over_logs_jsonl, replay_touch_index_over_logs_jsonl_with_counts,
 };
+
+/// Evaluates fail-closed `--enforce-active` failures against the EXACT required baseline
+/// (`prior_active_selectors ∩ explicit_selector_filter`) (P0-14).
+///
+/// Any prior-active selector in the required baseline that is MISSING from `statuses`, unrun,
+/// or has any status other than `"PASS"` MUST enter the returned failure list (sorted
+/// deterministically).
+pub fn evaluate_enforce_active_baseline<'a, I>(
+    statuses: I,
+    prior_active: &BTreeSet<String>,
+    selector_filters: &[String],
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut status_by_selector: BTreeMap<String, &str> = BTreeMap::new();
+    for (sel, status) in statuses {
+        status_by_selector.insert(sel.trim().to_ascii_lowercase(), status);
+    }
+
+    let filter_set: BTreeSet<String> = selector_filters
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut failed = Vec::new();
+    for raw_sel in prior_active {
+        let sel = raw_sel.trim().to_ascii_lowercase();
+        if sel.is_empty() {
+            continue;
+        }
+        if !filter_set.is_empty() && !filter_set.contains(&sel) {
+            continue;
+        }
+        match status_by_selector.get(&sel).copied() {
+            Some("PASS") => {}
+            _ => failed.push(sel),
+        }
+    }
+    failed.sort();
+    failed.dedup();
+    failed
+}
 
 /// Preserved canonical summary struct returned by `mev_core::accept::run_protocol_acceptance`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +195,9 @@ pub struct ProtocolAcceptanceConfig {
     pub local_reth_rpc_url: Option<String>,
     /// Optional caller-supplied extra in-window witness replay cases.
     pub extra_in_window_witnesses: Vec<InWindowWitnessCase>,
-    /// Optional explicit anchor block override (defaults to `continuation.source.number`).
+    /// Optional explicit anchor block equality assertion against `continuation.source.number` (P0-17).
+    /// NEVER overrides the continuation's block number; returns an explicit mismatch `Err` if it
+    /// differs from the verified continuation block identity.
     pub anchor_block_override: Option<u64>,
 }
 
@@ -261,10 +314,25 @@ pub fn run_protocol_acceptance(
         .collect();
 
     // 2. Stream ALL 95,581+ quoted edges from `price-continuation/` (`baseline-*.bin` + `delta-*.bin`).
+    //    Derive `(anchor_block, anchor_block_hash)` strictly from the SAME verified continuation
+    //    identity (P0-17). Any CLI/config `anchor_block_override` is strictly an equality assertion
+    //    — NEVER emit a receipt pairing block X with block Y's hash!
     let continuation = load_continuation_snapshot_offline(&config.continuation_dir, &edges_by_id)?;
-    let anchor_block = config
-        .anchor_block_override
-        .unwrap_or(continuation.source.number);
+    if continuation.source.number == 0 || continuation.source.hash == B256::ZERO {
+        return Err(format!(
+            "continuation identity has invalid anchor (block={}, hash={:#x})",
+            continuation.source.number, continuation.source.hash
+        ));
+    }
+    if let Some(expected_anchor) = config.anchor_block_override {
+        if expected_anchor != continuation.source.number {
+            return Err(format!(
+                "anchor block mismatch: CLI/config expected anchor_block={expected_anchor}, but verified continuation identity is block {} (hash {:#x}); refusing mismatched (block, hash) receipt",
+                continuation.source.number, continuation.source.hash
+            ));
+        }
+    }
+    let anchor_block = continuation.source.number;
     let anchor_block_hash = format!("{:#x}", continuation.source.hash);
 
     // Build `quoted_pool_selectors` fact map for Rule 1 cross-family collision exclusions.
@@ -309,6 +377,7 @@ pub fn run_protocol_acceptance(
     }
     let rule1 = evaluate_rule1_catalog_and_coverage(
         &selector_catalog,
+        &config.venues_root,
         &sealed_pkg.release.files,
         sealed_activation.as_ref(),
         &sealed_pkg.program_bindings,
@@ -318,17 +387,29 @@ pub fn run_protocol_acceptance(
         sealed_receipt_json.as_ref(),
     )?;
 
-    // 5. Rule 4: `TouchIndex` over real 100-block logs fixture + `globalTouchIntegrity`.
+    // 5. Rule 4: `TouchIndex` over real 100-block logs fixture + complete `(selector, contract)`
+    //    causal obligation reconciliation (P0-18).
     //    Run before Claims so Claims Gate 4 sees the exact real 100-block `total_claim_touched` count!
     let logs_jsonl_path = config
         .recent_100b_logs_fixture_dir
         .as_ref()
         .map(|d| d.join("logs.jsonl"));
+    let active_bound_edge_ids: HashSet<String> = sealed_pkg
+        .program_bindings
+        .keys()
+        .cloned()
+        .collect();
+    let active_edge_filter = (!active_bound_edge_ids.is_empty()).then_some(&active_bound_edge_ids);
+    let rule4_policy = Rule43ObligationPolicy::default();
     let rule4 = evaluate_rule4_touch_integrity(
         &ready_runtime,
         &rule1.adapted_families,
+        sql_edges,
+        Some(&sealed_pkg.edge_touch_bindings),
+        active_edge_filter,
         logs_jsonl_path.as_deref(),
         config.rule4_causal_cache_path.as_deref(),
+        &rule4_policy,
     )?;
     let live_log_claim_touches = rule4
         .log_metrics
@@ -336,13 +417,25 @@ pub fn run_protocol_acceptance(
         .map(|m| m.total_claim_touched)
         .unwrap_or(0);
 
-    // 6. `claim-acceptance-gates` across all 207 claim instances / 205 bindings / 205 touch rules.
+    // 6. `claim-acceptance-gates` across all 207 claim instances / 205 bindings / 205 touch rules,
+    //    requiring real per-program Gate 3 verification evidence (P0-19).
     let claim_manifest_path = config
         .sealed_package_dir
         .join("runtime-input")
         .join("claim-manifest.json");
+    let adapted_claim_families: Vec<&AdaptedFamilyInfo> = rule1
+        .adapted_families
+        .iter()
+        .filter(|f| f.domain == SelectorFamilyDomain::Claim)
+        .collect();
+    let claim_program_evidences = sealed_receipt_json
+        .as_ref()
+        .map(|rec| extract_claim_program_evidences_from_sealed_receipt(rec, &adapted_claim_families))
+        .unwrap_or_default();
     let claims = evaluate_claim_acceptance_gates(
         &ready_runtime,
+        &adapted_claim_families,
+        &claim_program_evidences,
         Some(&claim_manifest_path),
         package_b_fixture.as_ref(),
         anchor_block,
