@@ -16,6 +16,9 @@ mod env_config;
 mod shutdown;
 mod smoke;
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use alloy_primitives::{B256, U256};
@@ -24,6 +27,7 @@ use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, OrderflowFeed};
 use mev_core::accept::{run_protocol_acceptance, ProtocolAcceptanceConfig};
 use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
+use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
 use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed, UnifiedOrderflowFeed};
 use mev_submitter::DryRunWaveSink;
@@ -41,6 +45,94 @@ use crate::shutdown::{maybe_hold_for_signal, run_with_ordered_sigterm_shutdown};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Resolves the authoritative PRIOR active selector set for `--enforce-active` (matching TS
+/// `protocol-acceptance-test.ts:6678-6691`, NEVER using the current run's post-filter output
+/// `report.activation.active_selectors` which only contains passing selectors!).
+///
+/// Precedence:
+/// 1. `MEV_ACCEPTANCE_ORIG_ACTIVE` env var (when set, even if empty);
+/// 2. Prior input package's `selector-activation.json` / `acceptance/activation.json` (`activeSelectors`);
+/// 3. Enabled adapted catalog families from `venues_root` (`SelectorNativeCatalog`).
+fn resolve_prior_active_selectors(
+    orig_active_env: Option<&BTreeSet<String>>,
+    sealed_package_dir: &Path,
+    acceptance_root: Option<&Path>,
+    venues_root: &Path,
+) -> Result<BTreeSet<String>, String> {
+    if let Some(env_set) = orig_active_env {
+        return Ok(env_set.clone());
+    }
+
+    let mut activation_candidates = Vec::new();
+    if let Some(root) = acceptance_root {
+        activation_candidates.push(root.join("selector-activation.json"));
+        activation_candidates.push(root.join("activation.json"));
+    }
+    activation_candidates.push(sealed_package_dir.join("acceptance").join("selector-activation.json"));
+    activation_candidates.push(sealed_package_dir.join("acceptance").join("activation.json"));
+    activation_candidates.push(sealed_package_dir.join("selector-activation.json"));
+
+    for path in activation_candidates {
+        if path.is_file() {
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("read prior activation '{}': {e}", path.display()))?;
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("parse prior activation '{}': {e}", path.display()))?;
+            if let Some(arr) = val.get("activeSelectors").and_then(serde_json::Value::as_array) {
+                let mut set = BTreeSet::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        set.insert(s.trim().to_ascii_lowercase());
+                    }
+                }
+                return Ok(set);
+            }
+        }
+    }
+
+    let catalog = SelectorNativeCatalog::load_from_dir(venues_root)?;
+    let mut active = BTreeSet::new();
+    for bundle in catalog.families.values() {
+        if bundle.is_adapted()
+            && bundle
+                .activation
+                .as_ref()
+                .map(|a| a.enabled)
+                .unwrap_or(false)
+        {
+            active.insert(bundle.selector.to_ascii_lowercase());
+        }
+    }
+    Ok(active)
+}
+
+/// Evaluates fail-closed `--enforce-active` failures against the PRIOR active set and optional
+/// `--selector` filter list (matching TS `protocol-acceptance-test.ts:6685-6691`).
+fn compute_enforce_active_failures<'a, I>(
+    statuses: I,
+    prior_active: &BTreeSet<String>,
+    selector_filters: &[String],
+    enforce_active: bool,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut failed = Vec::new();
+    for (sel, status) in statuses {
+        let sel_low = sel.to_ascii_lowercase();
+        if !selector_filters.is_empty() && !selector_filters.iter().any(|f| f == &sel_low) {
+            continue;
+        }
+        if enforce_active && !prior_active.contains(&sel_low) {
+            continue;
+        }
+        if status != "PASS" && prior_active.contains(&sel_low) {
+            failed.push(sel_low);
+        }
+    }
+    failed
+}
 
 async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), String> {
     if cfg.stage7a_smoke {
@@ -80,7 +172,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             };
             let accept_cfg = ProtocolAcceptanceConfig {
                 sealed_package_dir: sealed_package_dir.clone(),
-                venues_root,
+                venues_root: venues_root.clone(),
                 continuation_dir: continuation_dir.clone(),
                 output_dir: cfg.run_dir.clone(),
                 expected_release_sha256: None,
@@ -101,19 +193,23 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 extra_in_window_witnesses: Vec::new(),
                 anchor_block_override: (cfg.anchor_block > 0).then_some(cfg.anchor_block),
             };
+            let prior_active = resolve_prior_active_selectors(
+                cfg.accept_orig_active.as_ref(),
+                &sealed_package_dir,
+                cfg.acceptance_root.as_deref(),
+                &venues_root,
+            )?;
             let report = run_protocol_acceptance(&accept_cfg, cfg.clock.as_ref())?;
-            let failed_active: Vec<String> = report
-                .receipt
-                .families
-                .iter()
-                .filter(|(sel, rec)| {
-                    rec.status != "PASS"
-                        && report.activation.active_selectors.iter().any(|a| a == *sel)
-                        && (cfg.accept_selectors.is_empty()
-                            || cfg.accept_selectors.iter().any(|f| f == *sel))
-                })
-                .map(|(sel, _)| sel.clone())
-                .collect();
+            let failed_active = compute_enforce_active_failures(
+                report
+                    .receipt
+                    .families
+                    .iter()
+                    .map(|(sel, rec)| (sel.as_str(), rec.status.as_str())),
+                &prior_active,
+                &cfg.accept_selectors,
+                cfg.enforce_active,
+            );
 
             if cfg.json_output {
                 let summary = serde_json::json!({
@@ -127,6 +223,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                     "rule3Passed": report.summary.rule3_passed,
                     "rule4Passed": report.summary.rule4_passed,
                     "claimsPassed": report.claims.passed,
+                    "priorActiveCount": prior_active.len(),
                     "receiptPath": report.receipt_path,
                     "activationPath": report.activation_path,
                     "gapReportPath": report.gap_report_path,
@@ -775,5 +872,117 @@ mod tests {
         ])
         .expect("all accept flags parse");
         assert!(matches!(accept_all.command, Command::Accept(_)));
+    }
+
+    #[test]
+    fn enforce_active_fails_closed_when_prior_active_selector_fails_and_splits_comma_selectors() {
+        // 1. Comma-separated `--selector` + `MEV_ACCEPTANCE_ORIG_ACTIVE` parsing.
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf",
+            "--selector",
+            "0x022c0d9f,0x48c89491",
+            "--enforce-active",
+        ])
+        .expect("parses comma selectors");
+        let env = MapEnv::default().with("MEV_ACCEPTANCE_ORIG_ACTIVE", "0x022c0d9f,0xdeadbeef");
+        if let Command::Accept(args) = cli.command {
+            let cfg = resolve_accept_config(&args, &env).expect("resolve accept cfg");
+            assert_eq!(
+                cfg.accept_selectors,
+                vec!["0x022c0d9f".to_string(), "0x48c89491".to_string()]
+            );
+            assert!(cfg.enforce_active);
+            let orig = cfg.accept_orig_active.expect("orig active set");
+            assert!(orig.contains("0x022c0d9f"));
+            assert!(orig.contains("0xdeadbeef"));
+        }
+
+        // 2. Malformed selector inside comma-separated `--selector` fails closed.
+        let bad_cli = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf-bad",
+            "--selector",
+            "0x022c0d9f,not-hex",
+        ])
+        .expect("clap parses");
+        if let Command::Accept(args) = bad_cli.command {
+            assert!(resolve_accept_config(&args, &MapEnv::default()).is_err());
+        }
+
+        // 3. Prior-active selector that FAILS current run MUST be flagged by `--enforce-active`
+        //    (even though post-run `report.activation.active_selectors` excludes failed selectors!).
+        let statuses = [
+            ("0x022c0d9f", "FAIL"),
+            ("0x48c89491", "PASS"),
+            ("0x11111111", "FAIL"),
+        ];
+        let prior_active = BTreeSet::from(["0x022c0d9f".to_string(), "0x48c89491".to_string()]);
+
+        // Unfiltered `--enforce-active`: flags 0x022c0d9f (prior-active FAIL), ignores 0x11111111 (not prior-active).
+        let failed_all = compute_enforce_active_failures(statuses, &prior_active, &[], true);
+        assert_eq!(failed_all, vec!["0x022c0d9f".to_string()]);
+
+        // Filtered `--selector 0x48c89491 --enforce-active`: passing selector -> empty failures!
+        let failed_filtered_ok = compute_enforce_active_failures(
+            statuses,
+            &prior_active,
+            &["0x48c89491".to_string()],
+            true,
+        );
+        assert!(failed_filtered_ok.is_empty());
+
+        // Filtered `--selector 0x022c0d9f --enforce-active`: failing prior-active selector -> fails closed!
+        let failed_filtered_bad = compute_enforce_active_failures(
+            statuses,
+            &prior_active,
+            &["0x022c0d9f".to_string()],
+            true,
+        );
+        assert_eq!(failed_filtered_bad, vec!["0x022c0d9f".to_string()]);
+
+        // 4. `resolve_prior_active_selectors` respects precedence:
+        //    MEV_ACCEPTANCE_ORIG_ACTIVE > prior selector-activation.json > catalog enabled adapted families.
+        let tmp = std::env::temp_dir().join(format!("mev_prior_active_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        fs::write(
+            tmp.join("selector-activation.json"),
+            r#"{"activeSelectors":["0xaaaaaaaa","0xbbbbbbbb"]}"#,
+        )
+        .expect("write prior activation");
+        let venues = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("listener/src/searcher/venues/selector-native");
+
+        let from_env = resolve_prior_active_selectors(
+            Some(&prior_active),
+            &tmp,
+            Some(&tmp),
+            &venues,
+        )
+        .expect("env wins");
+        assert_eq!(from_env, prior_active);
+
+        let from_file = resolve_prior_active_selectors(None, &tmp, Some(&tmp), &venues)
+            .expect("prior file wins");
+        assert_eq!(
+            from_file,
+            BTreeSet::from(["0xaaaaaaaa".to_string(), "0xbbbbbbbb".to_string()])
+        );
+
+        let _ = fs::remove_file(tmp.join("selector-activation.json"));
+        let from_catalog =
+            resolve_prior_active_selectors(None, &tmp, Some(&tmp), &venues).expect("catalog fallback");
+        assert!(
+            from_catalog.len() >= 100,
+            "expected >= 100 enabled adapted families in catalog fallback, got {}",
+            from_catalog.len()
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

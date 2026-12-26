@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -188,6 +188,8 @@ pub struct ResolvedRuntimeConfig {
     pub recent_100b_logs_fixture: Option<PathBuf>,
     pub enforce_active: bool,
     pub accept_selectors: Vec<String>,
+    /// Explicit prior-active selector set from `MEV_ACCEPTANCE_ORIG_ACTIVE` (matching TS `!== undefined`).
+    pub accept_orig_active: Option<BTreeSet<String>>,
     pub sql_live_input_path: Option<PathBuf>,
     pub sql_live_input_sha256: Option<String>,
     pub touch_bindings_path: Option<PathBuf>,
@@ -716,6 +718,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         recent_100b_logs_fixture: None,
         enforce_active: false,
         accept_selectors: Vec::new(),
+        accept_orig_active: None,
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),
@@ -908,6 +911,7 @@ pub fn resolve_replay_config(
         recent_100b_logs_fixture: None,
         enforce_active: false,
         accept_selectors: Vec::new(),
+        accept_orig_active: None,
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),
@@ -963,15 +967,47 @@ pub fn resolve_accept_config(
         }
     }
 
-    for sel in &args.selector {
-        let s = sel.trim().to_ascii_lowercase();
-        let valid = s.len() == 10
-            && s.starts_with("0x")
-            && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
-        if !valid {
-            return Err(format!("invalid --selector '{sel}' (expected 0x + 8 hex chars)"));
+    let mut accept_selectors = Vec::new();
+    for raw in &args.selector {
+        for part in raw.split(',') {
+            let s = part.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                continue;
+            }
+            let valid = s.len() == 10
+                && s.starts_with("0x")
+                && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
+            if !valid {
+                return Err(format!(
+                    "invalid --selector '{part}' (expected 0x + 8 hex chars)"
+                ));
+            }
+            accept_selectors.push(s);
         }
     }
+
+    let accept_orig_active = match env.get("MEV_ACCEPTANCE_ORIG_ACTIVE") {
+        Some(raw) => {
+            let mut set = BTreeSet::new();
+            for part in raw.split(',') {
+                let s = part.trim().to_ascii_lowercase();
+                if s.is_empty() {
+                    continue;
+                }
+                let valid = s.len() == 10
+                    && s.starts_with("0x")
+                    && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
+                if !valid {
+                    return Err(format!(
+                        "invalid selector '{part}' in MEV_ACCEPTANCE_ORIG_ACTIVE (expected 0x + 8 hex chars)"
+                    ));
+                }
+                set.insert(s);
+            }
+            Some(set)
+        }
+        None => None,
+    };
 
     let shared = resolve_shared_fields(EntryMode::Accept, &args.common, None, true, false, env)?;
 
@@ -1012,11 +1048,8 @@ pub fn resolve_accept_config(
         package_b_state_fixture: args.package_b_state_fixture.clone(),
         recent_100b_logs_fixture: args.recent_100b_logs_fixture.clone(),
         enforce_active: args.enforce_active,
-        accept_selectors: args
-            .selector
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect(),
+        accept_selectors,
+        accept_orig_active,
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),

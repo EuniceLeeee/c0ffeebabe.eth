@@ -63,31 +63,32 @@ pub fn estimate_cycle_two_sided_capacity_weth(
             continue;
         };
         if amt_in.is_zero() || amt_out.is_zero() {
-            continue;
+            return BigUint::from(0u32);
         }
         let in_weth = convert_token_amount_to_weth_wei(
             edge_rec.token_in,
             amt_in,
             token_marks.get(&edge_rec.token_in),
             weth_address,
-        )
-        .unwrap_or(U256::ZERO);
+        );
         let out_weth = convert_token_amount_to_weth_wei(
             edge_rec.token_out,
             amt_out,
             token_marks.get(&edge_rec.token_out),
             weth_address,
-        )
-        .unwrap_or(U256::ZERO);
+        );
 
-        let leg_weth = match (!in_weth.is_zero(), !out_weth.is_zero()) {
-            (true, true) => in_weth.min(out_weth),
-            (true, false) => in_weth,
-            (false, true) => out_weth,
-            (false, false) => U256::ZERO,
+        let leg_weth_opt = match (in_weth, out_weth) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(leg_weth) = leg_weth_opt else {
+            continue;
         };
         if leg_weth.is_zero() {
-            continue;
+            return BigUint::from(0u32);
         }
         bottleneck = Some(match bottleneck {
             None => leg_weth,
@@ -339,5 +340,136 @@ impl UnifiedSeatSelector {
             distinct_pool_count: seat_out.distinct_pool_count,
             incumbent_explicitly_invalidated: prep.incumbent_explicitly_invalidated,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::econ_rules::EdgeTopologyRecord;
+
+    #[test]
+    fn r24_two_sided_capacity_zeroes_marked_sub_wei_dust_legs_never_falls_back_to_deep_side() {
+        let weth = Address::repeat_byte(0xc0);
+        let tok_marked_dust = Address::repeat_byte(0xd1);
+        let tok_marked_dust_2 = Address::repeat_byte(0xd2);
+        let tok_unmarked = Address::repeat_byte(0xe1);
+
+        // Mark rate: 1 unit of dust token = 1 / 1_000_000 WETH wei, so amt=100 floor-converts to Some(0)!
+        let tiny_mark = TokenMarkRate {
+            num: BigUint::from(1u64),
+            den: BigUint::from(1_000_000u64),
+        };
+        let mut marks = BTreeMap::new();
+        marks.insert(tok_marked_dust, tiny_mark.clone());
+        marks.insert(tok_marked_dust_2, tiny_mark);
+
+        let edges = vec![
+            EdgeTopologyRecord {
+                edge_id: "leg-in-deep-out-dust".to_string(),
+                instance_key: "pool-1".to_string(),
+                token_in: weth,
+                token_out: tok_marked_dust,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool-1".to_string()],
+                conflict_resources: vec!["pool-1".to_string()],
+                depth_score: Some(10.0),
+            },
+            EdgeTopologyRecord {
+                edge_id: "leg-both-marked-dust".to_string(),
+                instance_key: "pool-2".to_string(),
+                token_in: tok_marked_dust,
+                token_out: tok_marked_dust_2,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool-2".to_string()],
+                conflict_resources: vec!["pool-2".to_string()],
+                depth_score: Some(10.0),
+            },
+            EdgeTopologyRecord {
+                edge_id: "leg-deep-healthy".to_string(),
+                instance_key: "pool-3".to_string(),
+                token_in: weth,
+                token_out: tok_unmarked,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool-3".to_string()],
+                conflict_resources: vec!["pool-3".to_string()],
+                depth_score: Some(5.0),
+            },
+            EdgeTopologyRecord {
+                edge_id: "leg-both-unmarked".to_string(),
+                instance_key: "pool-4".to_string(),
+                token_in: tok_unmarked,
+                token_out: Address::repeat_byte(0xe2),
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool-4".to_string()],
+                conflict_resources: vec!["pool-4".to_string()],
+                depth_score: None,
+            },
+        ];
+        let index = EdgeTopologyIndex::from_records(edges);
+
+        let deep_weth = U256::from(10_000_000_000_000_000_000u128); // 10 WETH
+        let sub_wei_dust_amt = U256::from(100u64); // 100 * 1 / 1_000_000 == 0 wei (marked Some(0))
+
+        let mut quotes = HashMap::new();
+        quotes.insert("leg-in-deep-out-dust".to_string(), (deep_weth, sub_wei_dust_amt));
+        quotes.insert(
+            "leg-both-marked-dust".to_string(),
+            (sub_wei_dust_amt, sub_wei_dust_amt),
+        );
+        quotes.insert("leg-deep-healthy".to_string(), (deep_weth, deep_weth));
+        quotes.insert("leg-both-unmarked".to_string(), (deep_weth, deep_weth));
+        let empty_base = HashMap::new();
+
+        // Case 1: marked out_weth == Some(0) with deep in_weth -> MUST return 0, NOT fall back to 10 WETH!
+        let cap1 = estimate_cycle_two_sided_capacity_weth(
+            &["leg-in-deep-out-dust".to_string()],
+            &index,
+            &quotes,
+            &empty_base,
+            &marks,
+            weth,
+        );
+        assert_eq!(
+            cap1,
+            BigUint::from(0u32),
+            "marked sub-wei dust out_weth=Some(0) must cap cycle capacity at 0"
+        );
+
+        // Case 2: marked Some(0)/Some(0) dust leg alongside deep healthy leg -> MUST return 0!
+        let cap2 = estimate_cycle_two_sided_capacity_weth(
+            &[
+                "leg-deep-healthy".to_string(),
+                "leg-both-marked-dust".to_string(),
+            ],
+            &index,
+            &quotes,
+            &empty_base,
+            &marks,
+            weth,
+        );
+        assert_eq!(
+            cap2,
+            BigUint::from(0u32),
+            "marked Some(0)/Some(0) dust leg must NOT be skipped to inherit deep leg's capacity"
+        );
+
+        // Case 3: genuinely unmarked None/None leg paired with marked deep leg -> skips None leg, keeps 10 WETH * 5!
+        let cap3 = estimate_cycle_two_sided_capacity_weth(
+            &[
+                "leg-deep-healthy".to_string(),
+                "leg-both-unmarked".to_string(),
+            ],
+            &index,
+            &quotes,
+            &empty_base,
+            &marks,
+            weth,
+        );
+        assert_eq!(cap3, u256_to_biguint(deep_weth) * BigUint::from(5u64));
     }
 }
