@@ -886,11 +886,20 @@ impl UnifiedTelemetrySink {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn step3_flush_journals_and_close_receipts(
         &self,
         effective_had_gap: bool,
-    ) -> Result<(Option<DiskWriterMetrics>, Option<OrderflowJournalCloseReceipt>), String> {
+    ) -> Result<
+        (
+            Option<DiskWriterMetrics>,
+            Option<OrderflowJournalCloseReceipt>,
+            Vec<String>,
+        ),
+        String,
+    > {
         let now_ms = self.clock.now_unix_ms();
+        let mut flush_errors = Vec::new();
 
         // 3a. Flush & close `JournalActor` (`state-stream-frames*.jsonl` -> `recorder_close` truth table)
         let journal_metrics = {
@@ -914,7 +923,8 @@ impl UnifiedTelemetrySink {
             .unwrap_or(false);
         let receipt_had_gap = effective_had_gap || journal_had_gap;
 
-        // 3b. Flush & close `OrderflowJournalWriter` + persist `orderflow-journal-close-receipt.json`
+        // 3b. Flush & close `OrderflowJournalWriter` + persist `orderflow-journal-close-receipt.json`.
+        // Propagate any final flush error into `flush_errors` (P1-06) WITHOUT skipping Step 3c / Step 4.
         let nested_receipt_path = self
             .contract
             .orderflow_journal_dir
@@ -925,15 +935,20 @@ impl UnifiedTelemetrySink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut of) = *guard {
-                let receipt = of.close_and_persist_receipts(
+                match of.close_and_persist_receipts(
                     now_ms,
                     receipt_had_gap,
                     &[
                         self.contract.orderflow_journal_close_receipt.as_path(),
                         nested_receipt_path.as_path(),
                     ],
-                )?;
-                Some(receipt)
+                ) {
+                    Ok(receipt) => Some(receipt),
+                    Err(err) => {
+                        flush_errors.push(err);
+                        of.final_receipt().cloned()
+                    }
+                }
             } else {
                 let (_, hash64) = compute_orderflow_run_id_hash64(&self.run_id);
                 let receipt = OrderflowJournalCloseReceipt {
@@ -976,7 +991,9 @@ impl UnifiedTelemetrySink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut writer) = *guard {
-                writer.close()?;
+                if let Err(err) = writer.close() {
+                    flush_errors.push(format!("routes.jsonl close failed: {err}"));
+                }
             }
         }
         {
@@ -985,11 +1002,13 @@ impl UnifiedTelemetrySink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut writer) = *guard {
-                writer.flush()?;
+                if let Err(err) = writer.flush() {
+                    flush_errors.push(format!("shadow.jsonl flush failed: {err}"));
+                }
             }
         }
 
-        Ok((journal_metrics, orderflow_receipt))
+        Ok((journal_metrics, orderflow_receipt, flush_errors))
     }
 
     fn step4_commit_flight_recorder_sqlite(&self) -> Result<i64, String> {

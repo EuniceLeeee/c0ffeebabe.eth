@@ -31,7 +31,9 @@ use crate::pricing::state_backend::{OfflineSqliteStateFixture, PinnedStateProvid
 use crate::ready::canonical::format_addr_lower;
 use crate::ready::LoadedReadyRuntime;
 
-use super::rule1_catalog::CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT;
+use super::rule1_catalog::{
+    AdaptedFamilyInfo, CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT, PRICING_HASH_SCHEMA_VERSION,
+};
 use super::rule2_funnel::ACCEPTANCE_GATE2_MIN_QUOTED_PCT;
 
 pub const CLAIM_ACCEPTANCE_SCHEMA_VERSION: u32 = 2;
@@ -91,11 +93,145 @@ pub struct ClaimGate2Report {
     pub failure_reasons: Vec<String>,
 }
 
+/// Real per-program Claim Gate 3 verification evidence (P0-19).
+///
+/// Strictly separated from the internal conservation math self-test: `all_programs_verified`
+/// may ONLY be `true` when EVERY required bound claim program has real verified conservation/delta
+/// or exact-identity replay proof evidence matching `(selector, program_id, program_key, program_hash, schemaVersion)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimProgramVerificationEvidence {
+    pub selector: String,
+    pub program_id: String,
+    pub program_key: String,
+    pub program_hash: String,
+    pub claim_schema_version: u32,
+    #[serde(default)]
+    pub natural_surplus_raw: Option<String>,
+    #[serde(default)]
+    pub actual_claimed_raw: Option<String>,
+    #[serde(default)]
+    pub max_rounding_raw_units: Option<String>,
+    /// True only when actual balance delta evidence (ERC-20 token delta or native ETH delta) was verified.
+    pub balance_delta_verified: bool,
+    pub backrun_replay_ok: bool,
+    pub pre_state_exact_match: bool,
+    pub post_victim_backrun_ok: bool,
+    #[serde(default)]
+    pub witness_tx_hash: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+/// Extracts real per-program Claim Gate 3 verification evidence from a verified sealed receipt
+/// (`protocol-acceptance-receipt.json`) for all adapted Claim families (P0-19).
+pub fn extract_claim_program_evidences_from_sealed_receipt(
+    sealed_receipt_json: &Value,
+    adapted_claim_families: &[&AdaptedFamilyInfo],
+) -> Vec<ClaimProgramVerificationEvidence> {
+    let mut out = Vec::new();
+    if sealed_receipt_json
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        != Some(1)
+    {
+        return out;
+    }
+    let Some(families) = sealed_receipt_json
+        .get("families")
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for fam in adapted_claim_families {
+        let sel = fam.selector.to_ascii_lowercase();
+        let Some(rec) = families.get(&sel) else {
+            continue;
+        };
+        let pv = rec
+            .get("pricingHashVersion")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        if pv != Some(PRICING_HASH_SCHEMA_VERSION) {
+            continue;
+        }
+        let claim_schema_version = rec
+            .get("metrics")
+            .and_then(|m| m.get("claimAcceptanceSchemaVersion"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let Some(progs) = rec.get("programs").and_then(Value::as_array) else {
+            continue;
+        };
+        for p in progs {
+            let pid = p
+                .get("programId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pkey = p
+                .get("programKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let phash = p
+                .get("programHash")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let backrun_ok = p
+                .get("backrunReplayOk")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pre_ok = p
+                .get("preStateExactMatch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let post_ok = p
+                .get("postVictimBackrunOk")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let witness_tx_hash = p
+                .get("witnessTxHash")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let failure_reason = p
+                .get("failureReason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let balance_delta_verified =
+                backrun_ok && pre_ok && post_ok && witness_tx_hash.is_some() && failure_reason.is_none();
+            out.push(ClaimProgramVerificationEvidence {
+                selector: sel.clone(),
+                program_id: pid,
+                program_key: pkey,
+                program_hash: phash,
+                claim_schema_version,
+                natural_surplus_raw: None,
+                actual_claimed_raw: None,
+                max_rounding_raw_units: None,
+                balance_delta_verified,
+                backrun_replay_ok: backrun_ok,
+                pre_state_exact_match: pre_ok,
+                post_victim_backrun_ok: post_ok,
+                witness_tx_hash,
+                failure_reason,
+            });
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimGate3Report {
     pub program_ids: Vec<String>,
     pub conservation_self_test_passed: bool,
+    #[serde(default)]
+    pub verified_program_ids: Vec<String>,
+    #[serde(default)]
+    pub unverified_program_ids: Vec<String>,
     pub all_programs_verified: bool,
     pub passed: bool,
     pub failure_reasons: Vec<String>,
@@ -172,9 +308,13 @@ fn parse_claim_census_from_manifest(
 }
 
 /// Runs all 4 `claim-acceptance-gates` against the sealed Ready package's claim instances,
-/// bindings, touch bindings, manifest census, and optional `OfflineSqliteStateFixture`.
+/// bindings, touch bindings, manifest census, real per-program Gate 3 verification evidence (P0-19),
+/// and optional `OfflineSqliteStateFixture`.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_claim_acceptance_gates(
     ready_runtime: &LoadedReadyRuntime,
+    adapted_claim_families: &[&AdaptedFamilyInfo],
+    program_evidences: &[ClaimProgramVerificationEvidence],
     claim_manifest_path: Option<&Path>,
     state_fixture: Option<&Arc<OfflineSqliteStateFixture>>,
     anchor_block: u64,
@@ -260,6 +400,7 @@ pub fn evaluate_claim_acceptance_gates(
     let mut g2_fails = Vec::new();
     let mut valid_bound_keys: BTreeSet<String> = BTreeSet::new();
     let mut program_ids_set: BTreeSet<String> = BTreeSet::new();
+    let mut bound_program_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut bound_targets: BTreeSet<Address> = BTreeSet::new();
 
     if let Some(b_store) = bindings_doc {
@@ -273,6 +414,11 @@ pub fn evaluate_claim_acceptance_gates(
                 {
                     valid_bound_keys.insert(key.clone());
                     program_ids_set.insert(entry.program_id.clone());
+                    bound_program_triples.insert((
+                        entry.selector.to_ascii_lowercase(),
+                        entry.program_id.clone(),
+                        entry.program_key.clone(),
+                    ));
                     bound_targets.insert(inst.target);
                 } else {
                     g2_fails.push(format!(
@@ -345,28 +491,165 @@ pub fn evaluate_claim_acceptance_gates(
         failure_reasons: g2_fails,
     };
 
-    // ── Gate 3: Claim Conservation & Program Proof Verification
+    // ── Gate 3: Claim Conservation & Real Per-Program Proof Verification (P0-19)
+    // Strictly separate the internal conservation math self-test from real per-program
+    // verification evidence! `all_programs_verified` is `true` ONLY when EVERY required claim
+    // program has real verified conservation/delta + exact-identity proof evidence.
     let mut g3_fails = Vec::new();
     let tol = U256::from(DEFAULT_EXECUTION_ROUNDING_RAW_UNITS);
-    let exact_ok = evaluate_claim_conservation(U256::from(10_000u64), U256::from(10_000u64), tol).is_ok();
-    let rounded_ok = evaluate_claim_conservation(U256::from(10_000u64), U256::from(9_998u64), tol).is_ok();
-    let overclaim_rejected = evaluate_claim_conservation(U256::from(10_000u64), U256::from(10_001u64), tol).is_err();
-    let zero_rejected = evaluate_claim_conservation(U256::from(10_000u64), U256::ZERO, tol).is_err();
-    let excess_loss_rejected = evaluate_claim_conservation(U256::from(10_000u64), U256::from(9_990u64), tol).is_err();
+    let exact_ok =
+        evaluate_claim_conservation(U256::from(10_000u64), U256::from(10_000u64), tol).is_ok();
+    let rounded_ok =
+        evaluate_claim_conservation(U256::from(10_000u64), U256::from(9_998u64), tol).is_ok();
+    let overclaim_rejected =
+        evaluate_claim_conservation(U256::from(10_000u64), U256::from(10_001u64), tol).is_err();
+    let zero_rejected =
+        evaluate_claim_conservation(U256::from(10_000u64), U256::ZERO, tol).is_err();
+    let excess_loss_rejected =
+        evaluate_claim_conservation(U256::from(10_000u64), U256::from(9_990u64), tol).is_err();
     let conservation_self_test_passed =
         exact_ok && rounded_ok && overclaim_rejected && zero_rejected && excess_loss_rejected;
     if !conservation_self_test_passed {
         g3_fails.push("Claim Gate 3 FAIL: conservation invariant self-check failed".to_string());
     }
-    if total_claim_instances > 0 && program_ids_set.is_empty() {
+
+    // Build authoritative required claim programs map `(selector, program_id, program_key) -> expected_program_hash`.
+    let mut catalog_program_hash: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for fam in adapted_claim_families {
+        let sel = fam.selector.to_ascii_lowercase();
+        for idx in 0..fam.program_ids.len() {
+            let pid = &fam.program_ids[idx];
+            let pkey = fam.program_keys.get(idx).cloned().unwrap_or_default();
+            let phash = fam.program_hashes.get(idx).cloned().unwrap_or_default();
+            catalog_program_hash.insert((sel.clone(), pid.clone(), pkey), phash);
+        }
+    }
+
+    let mut verified_program_ids: Vec<String> = Vec::new();
+    let mut unverified_program_ids: Vec<String> = Vec::new();
+
+    if total_claim_instances > 0 && bound_program_triples.is_empty() {
         g3_fails.push("Claim Gate 3 FAIL: no verified claim programs bound".to_string());
     }
+
+    for (sel, pid, pkey) in &bound_program_triples {
+        let Some(expected_hash) = catalog_program_hash.get(&(sel.clone(), pid.clone(), pkey.clone()))
+        else {
+            unverified_program_ids.push(pid.clone());
+            g3_fails.push(format!(
+                "Claim Gate 3 FAIL: bound claim program {sel}/{pid} ({pkey}) missing from adapted claim catalog"
+            ));
+            continue;
+        };
+
+        let matching_ev = program_evidences.iter().find(|ev| {
+            ev.selector.eq_ignore_ascii_case(sel)
+                && ev.program_id == *pid
+                && ev.program_key == *pkey
+                && !expected_hash.is_empty()
+                && ev.program_hash.eq_ignore_ascii_case(expected_hash)
+                && ev.claim_schema_version == CLAIM_ACCEPTANCE_SCHEMA_VERSION
+        });
+
+        let Some(ev) = matching_ev else {
+            unverified_program_ids.push(pid.clone());
+            g3_fails.push(format!(
+                "Claim Gate 3 FAIL: missing real per-program verification evidence for {sel}/{pid} (expected programHash={expected_hash}, schemaVersion={CLAIM_ACCEPTANCE_SCHEMA_VERSION})"
+            ));
+            continue;
+        };
+
+        if let Some(ref fail) = ev.failure_reason {
+            unverified_program_ids.push(pid.clone());
+            g3_fails.push(format!(
+                "Claim Gate 3 FAIL: claim program {sel}/{pid} verification failed: {fail}"
+            ));
+            continue;
+        }
+        if !ev.balance_delta_verified {
+            unverified_program_ids.push(pid.clone());
+            g3_fails.push(format!(
+                "Claim Gate 3 FAIL: claim program {sel}/{pid} lacks verified balance/native delta proof"
+            ));
+            continue;
+        }
+
+        // If direct conservation deltas were supplied, verify them strictly via `evaluate_claim_conservation`.
+        let direct_deltas_ok = match (&ev.natural_surplus_raw, &ev.actual_claimed_raw) {
+            (Some(ns_raw), Some(ac_raw)) => {
+                let ns = U256::from_str_radix(ns_raw.trim(), 10).map_err(|_| {
+                    format!("invalid naturalSurplusRaw '{ns_raw}' on claim program {sel}/{pid}")
+                })?;
+                let ac = U256::from_str_radix(ac_raw.trim(), 10).map_err(|_| {
+                    format!("invalid actualClaimedRaw '{ac_raw}' on claim program {sel}/{pid}")
+                })?;
+                let max_tol = match &ev.max_rounding_raw_units {
+                    Some(t) => U256::from_str_radix(t.trim(), 10).map_err(|_| {
+                        format!("invalid maxRoundingRawUnits '{t}' on claim program {sel}/{pid}")
+                    })?,
+                    None => tol,
+                };
+                match evaluate_claim_conservation(ns, ac, max_tol) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        unverified_program_ids.push(pid.clone());
+                        g3_fails.push(format!(
+                            "Claim Gate 3 FAIL: conservation violation on {sel}/{pid}: {e}"
+                        ));
+                        false
+                    }
+                }
+            }
+            (None, None) => {
+                let replay_ok = ev.backrun_replay_ok
+                    && ev.pre_state_exact_match
+                    && ev.post_victim_backrun_ok
+                    && ev
+                        .witness_tx_hash
+                        .as_deref()
+                        .is_some_and(|h| !h.trim().is_empty());
+                if !replay_ok {
+                    unverified_program_ids.push(pid.clone());
+                    g3_fails.push(format!(
+                        "Claim Gate 3 FAIL: claim program {sel}/{pid} lacks verified witness conservation/replay proof (backrunReplayOk={}, preStateExactMatch={}, postVictimBackrunOk={}, hasWitness={})",
+                        ev.backrun_replay_ok,
+                        ev.pre_state_exact_match,
+                        ev.post_victim_backrun_ok,
+                        ev.witness_tx_hash.is_some(),
+                    ));
+                }
+                replay_ok
+            }
+            _ => {
+                unverified_program_ids.push(pid.clone());
+                g3_fails.push(format!(
+                    "Claim Gate 3 FAIL: incomplete conservation delta pair on {sel}/{pid}"
+                ));
+                false
+            }
+        };
+
+        if direct_deltas_ok {
+            verified_program_ids.push(pid.clone());
+        }
+    }
+
+    let all_programs_verified = if total_claim_instances == 0 && bound_program_triples.is_empty() {
+        true
+    } else {
+        !bound_program_triples.is_empty()
+            && unverified_program_ids.is_empty()
+            && verified_program_ids.len() == bound_program_triples.len()
+    };
+
     all_failures.extend(g3_fails.iter().cloned());
     let gate3 = ClaimGate3Report {
         program_ids: program_ids_set.into_iter().collect(),
         conservation_self_test_passed,
-        all_programs_verified: g3_fails.is_empty(),
-        passed: g3_fails.is_empty(),
+        verified_program_ids,
+        unverified_program_ids,
+        all_programs_verified,
+        passed: conservation_self_test_passed && all_programs_verified && g3_fails.is_empty(),
         failure_reasons: g3_fails,
     };
 

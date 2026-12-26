@@ -46,7 +46,7 @@ struct InFlightState {
     drained_cv: Condvar,
 }
 
-/// Summary produced by [`ShutdownCoordinator::execute_5_step_shutdown`].
+/// Summary produced by [`ShutdownCoordinator::execute_5_step`].
 #[derive(Debug, Clone)]
 pub struct OrderedShutdownReport {
     pub phases: Vec<ShutdownPhase>,
@@ -56,6 +56,8 @@ pub struct OrderedShutdownReport {
     pub journal_metrics: Option<DiskWriterMetrics>,
     pub orderflow_receipt: Option<OrderflowJournalCloseReceipt>,
     pub sqlite_event_count: i64,
+    /// Non-empty when any Step 3 journal flush/close (e.g. orderflow-journal final `flush()`) failed (`P1-06`).
+    pub flush_errors: Vec<String>,
 }
 
 /// Pure-Rust Stage 6.5.4 5-step shutdown state machine driven by `mev-bin`'s Tokio `SIGTERM` handler
@@ -146,7 +148,7 @@ impl ShutdownCoordinator {
     }
 
     /// Executes the exact 5-step Stage 6.5.4 shutdown sequence idempotently.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn execute_5_step<F1, F2, F3, F4>(
         &self,
         had_external_gap: bool,
@@ -159,7 +161,16 @@ impl ShutdownCoordinator {
     where
         F1: FnOnce(),
         F2: FnOnce(usize) -> Result<(), String>,
-        F3: FnOnce(bool) -> Result<(Option<DiskWriterMetrics>, Option<OrderflowJournalCloseReceipt>), String>,
+        F3: FnOnce(
+            bool,
+        ) -> Result<
+            (
+                Option<DiskWriterMetrics>,
+                Option<OrderflowJournalCloseReceipt>,
+                Vec<String>,
+            ),
+            String,
+        >,
         F4: FnOnce() -> Result<i64, String>,
     {
         if let Some(existing) = self
@@ -188,7 +199,11 @@ impl ShutdownCoordinator {
         self.record_phase(ShutdownPhase::DrainInFlightFrames);
 
         // Step 3: Flush `recorder_close` & `orderflow-journal-close-receipt.json` & companion files.
-        let (journal_metrics, orderflow_receipt) = step3_flush_journals(effective_had_gap)?;
+        let (journal_metrics, orderflow_receipt, flush_errors) =
+            step3_flush_journals(effective_had_gap)?;
+        let final_had_gap = effective_had_gap
+            || !flush_errors.is_empty()
+            || orderflow_receipt.as_ref().is_some_and(|r| !r.clean);
         phases.push(ShutdownPhase::FlushJournalsAndCloseReceipts);
         self.record_phase(ShutdownPhase::FlushJournalsAndCloseReceipts);
 
@@ -203,12 +218,13 @@ impl ShutdownCoordinator {
 
         let report = OrderedShutdownReport {
             phases,
-            had_gap: effective_had_gap,
+            had_gap: final_had_gap,
             drain_timed_out,
             remaining_in_flight,
             journal_metrics,
             orderflow_receipt,
             sqlite_event_count,
+            flush_errors,
         };
         *self.final_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
         Ok(report)

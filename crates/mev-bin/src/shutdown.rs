@@ -36,7 +36,8 @@ impl ExitTrigger {
 }
 
 /// Runs `workload` while listening for POSIX `SIGTERM` and `SIGINT`, guaranteeing that the
-/// exact 5-step Stage 6.5.4 graceful shutdown runs on both signal interruption and normal exit.
+/// exact 5-step Stage 6.5.4 graceful shutdown runs on signal interruption, normal exit, AND
+/// workload `Err` exit (P1-05) — NEVER returning early via `res?` before executing the 5-step drain!
 pub async fn run_with_ordered_sigterm_shutdown<F, T, S>(
     telemetry: Arc<UnifiedTelemetrySink>,
     stop_ingress_hook: S,
@@ -47,7 +48,7 @@ where
     S: FnOnce(),
 {
     #[cfg(unix)]
-    let (trigger, workload_result) = {
+    let (trigger, workload_outcome): (ExitTrigger, Option<Result<T, String>>) = {
         use tokio::signal::unix::{signal, SignalKind};
 
         let mut sigterm = signal(SignalKind::terminate())
@@ -66,29 +67,50 @@ where
                 (ExitTrigger::SigInt, None)
             }
             res = workload => {
-                (ExitTrigger::Completed, Some(res?))
+                if let Err(ref err) = res {
+                    let _ = telemetry.emit_live_log_line(&format!(
+                        "[searcher/shutdown] workload returned error ({err}); executing Stage 6.5.4 5-step drain before exiting"
+                    ));
+                }
+                (ExitTrigger::Completed, Some(res))
             }
         }
     };
 
     #[cfg(not(unix))]
-    let (trigger, workload_result) = {
+    let (trigger, workload_outcome): (ExitTrigger, Option<Result<T, String>>) = {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => (ExitTrigger::SigInt, None),
-            res = workload => (ExitTrigger::Completed, Some(res?)),
+            res = workload => (ExitTrigger::Completed, Some(res)),
         }
     };
 
-    // Execute the exact 5-step Stage 6.5.4 shutdown sequence synchronously via `spawn_blocking`
-    // so SQLite checkpoint & journal fsync never block Tokio I/O workers (`R-26`).
+    // ALWAYS execute the exact 5-step Stage 6.5.4 shutdown sequence (stop ingress -> drain ->
+    // flush journals & close receipts -> SQLite checkpoint -> clean exit) BEFORE propagating any
+    // workload `Err` (P1-05).
     let telemetry_for_drain = Arc::clone(&telemetry);
-    let report = telemetry_for_drain.execute_ordered_shutdown_with_hooks(
+    let shutdown_res = telemetry_for_drain.execute_ordered_shutdown_with_hooks(
         false,
         stop_ingress_hook,
         |_remaining| Ok(()),
-    )?;
+    );
 
-    Ok((trigger, workload_result, report))
+    match workload_outcome {
+        Some(Err(workload_err)) => match shutdown_res {
+            Ok(_) => Err(workload_err),
+            Err(shutdown_err) => Err(format!(
+                "{workload_err}; ordered shutdown also failed: {shutdown_err}"
+            )),
+        },
+        Some(Ok(val)) => {
+            let report = shutdown_res?;
+            Ok((trigger, Some(val), report))
+        }
+        None => {
+            let report = shutdown_res?;
+            Ok((trigger, None, report))
+        }
+    }
 }
 
 /// Optional bounded wait used by `--verify-ready-only --hold-for-signal-ms <N>` to allow
@@ -106,4 +128,138 @@ pub async fn maybe_hold_for_signal(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use mev_contracts::{
+        EntryMode, RunDirContract, RuntimeClock, ShutdownPhase, SystemClock, VirtualClock,
+        HARNESS_OWNED_ARTIFACTS,
+    };
+    use mev_core::telemetry::{FlightRecorderSqlite, UnifiedTelemetryConfig};
+
+    #[tokio::test]
+    async fn p1_05_workload_error_still_executes_ordered_5_step_shutdown_and_returns_original_err() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_bin_p1_05_err_shutdown_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Pre-populate all 7 harness-owned artifacts to ensure ordered shutdown never touches them.
+        for rel in HARNESS_OWNED_ARTIFACTS {
+            fs::write(dir.join(rel), format!("{{\"sentinel\":\"{rel}\"}}\n"))
+                .expect("write harness sentinel");
+        }
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_250_000_000));
+        let contract = RunDirContract::from_run_dir(&dir);
+        let cfg = UnifiedTelemetryConfig::full_for_mode(
+            contract,
+            Arc::clone(&clock),
+            "p1-05-err-shutdown".to_string(),
+            1,
+        );
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(cfg).expect("open telemetry"));
+        telemetry
+            .emit_bootstrap_mode_marker(EntryMode::Live, true)
+            .expect("emit bootstrap marker");
+        let ident = mev_contracts::JournalRunIdentity {
+            release_commit: "729c7db18cdd87782a9bab4267bd07263314796a".to_string(),
+            l0_pricing_kernel_id: "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562"
+                .to_string(),
+            l1_family_fingerprint: "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167"
+                .to_string(),
+            runtime_input_edge_sha256:
+                "f6cc3ed070b7b8de72e09330cc8ebc63b5e09c03a2b62ec80fab5ff7e7914930".to_string(),
+            botvm_address: "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9".to_string(),
+            botvm_code_hash:
+                "0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914".to_string(),
+        };
+        telemetry
+            .emit_state_stream_policy(&ident, Some("bombora"), None)
+            .expect("emit state-stream policy");
+
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let stop_called_hook = Arc::clone(&stop_called);
+
+        let res: Result<(ExitTrigger, Option<()>, OrderedShutdownReport), String> =
+            run_with_ordered_sigterm_shutdown(
+                Arc::clone(&telemetry),
+                move || {
+                    stop_called_hook.store(true, Ordering::Release);
+                },
+                async { Err("synthetic workload boom: fatal feed disconnect".to_string()) },
+            )
+            .await;
+
+        // 1. Original workload error MUST be returned verbatim!
+        let err = res.expect_err("workload error must propagate after ordered shutdown");
+        assert_eq!(err, "synthetic workload boom: fatal feed disconnect");
+
+        // 2. Step 1: stop_ingress_hook MUST have been invoked and ingress stopped!
+        assert!(
+            stop_called.load(Ordering::Acquire),
+            "stop_ingress_hook must run even when workload returns Err"
+        );
+        assert!(telemetry.shutdown_coordinator().is_ingress_stopped());
+
+        // 3. All 5 ordered shutdown phases MUST have completed in exact sequence!
+        let completed = telemetry.shutdown_coordinator().completed_phases();
+        assert_eq!(
+            completed.as_slice(),
+            &ShutdownPhase::ORDERED_SEQUENCE,
+            "all 5 ordered shutdown phases must execute on workload Err"
+        );
+
+        // 4. Step 3: journals flushed & close receipts persisted cleanly; routes lock removed!
+        let ss_jsonl =
+            fs::read_to_string(dir.join("state-stream-frames.jsonl")).expect("read frames jsonl");
+        let last_line = ss_jsonl.lines().last().expect("expected recorder_close line");
+        let last_json: serde_json::Value =
+            serde_json::from_str(last_line).expect("parse recorder_close");
+        assert_eq!(last_json["type"], "recorder_close");
+        assert_eq!(last_json["clean"], true);
+
+        let of_receipt: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("orderflow-journal-close-receipt.json"))
+                .expect("read orderflow close receipt"),
+        )
+        .expect("parse orderflow close receipt");
+        assert_eq!(of_receipt["schema"], "orderflow-journal-close-receipt/v1");
+        assert_eq!(of_receipt["clean"], true);
+        assert!(
+            !dir.join("routes.jsonl.lock").exists(),
+            "routes.jsonl.lock must be removed during Step 3 shutdown"
+        );
+
+        // 5. Step 4: SQLite flight-recorder index checkpointed and readable!
+        let sqlite_path = dir.join("flight-recorder/index.sqlite");
+        assert!(sqlite_path.is_file(), "index.sqlite must exist after Step 4");
+        let sqlite =
+            FlightRecorderSqlite::open(&sqlite_path).expect("open sqlite after ordered shutdown");
+        let _cnt = sqlite.count_events().expect("query trace_events count");
+
+        // 6. live.log records the error-triggered 5-step drain and harness-owned files are untouched!
+        let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        assert!(
+            live_log.contains("workload returned error (synthetic workload boom: fatal feed disconnect)"),
+            "live.log missing error drain trace: {live_log}"
+        );
+        for rel in HARNESS_OWNED_ARTIFACTS {
+            let got = fs::read_to_string(dir.join(rel)).expect("read harness sentinel");
+            assert_eq!(
+                got,
+                format!("{{\"sentinel\":\"{rel}\"}}\n"),
+                "harness-owned artifact {rel} must stay untouched"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

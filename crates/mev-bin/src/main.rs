@@ -24,7 +24,9 @@ use std::sync::Arc;
 use alloy_primitives::{B256, U256};
 use clap::Parser;
 use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, OrderflowFeed};
-use mev_core::accept::{run_protocol_acceptance, ProtocolAcceptanceConfig};
+use mev_core::accept::{
+    evaluate_enforce_active_baseline, run_protocol_acceptance, ProtocolAcceptanceConfig,
+};
 use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
 use mev_selector_vm::definition::SelectorNativeCatalog;
@@ -107,36 +109,43 @@ fn resolve_prior_active_selectors(
     Ok(active)
 }
 
-/// Evaluates fail-closed `--enforce-active` failures against the PRIOR active set and optional
-/// `--selector` filter list (matching TS `protocol-acceptance-test.ts:6685-6691`).
+/// Evaluates fail-closed `--enforce-active` failures against the EXACT required baseline
+/// (`prior_active_selectors ∩ explicit_selector_filter`) (P0-14).
+///
+/// Any prior-active selector in the required baseline that is MISSING from the report, unrun,
+/// or not `"PASS"` MUST enter `failed` and exit non-zero!
 fn compute_enforce_active_failures<'a, I>(
     statuses: I,
     prior_active: &BTreeSet<String>,
     selector_filters: &[String],
-    enforce_active: bool,
+    _enforce_active: bool,
 ) -> Vec<String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let mut failed = Vec::new();
-    for (sel, status) in statuses {
-        let sel_low = sel.to_ascii_lowercase();
-        if !selector_filters.is_empty() && !selector_filters.iter().any(|f| f == &sel_low) {
-            continue;
-        }
-        if enforce_active && !prior_active.contains(&sel_low) {
-            continue;
-        }
-        if status != "PASS" && prior_active.contains(&sel_low) {
-            failed.push(sel_low);
-        }
-    }
-    failed
+    evaluate_enforce_active_baseline(statuses, prior_active, selector_filters)
 }
 
 async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), String> {
     if cfg.stage7a_smoke {
         return smoke::run_stage7a_offline_smoke(&cfg).await;
+    }
+
+    // P0-14 defense-in-depth: `--enforce-active` MUST run formal protocol acceptance (Rules 1-4)
+    // and NEVER silently fall through to bootstrap or `--verify-ready-only`!
+    if cfg.entry_mode == EntryMode::Accept && cfg.enforce_active {
+        if cfg.verify_ready_only {
+            return Err(
+                "--enforce-active cannot be combined with --verify-ready-only: formal protocol acceptance (Rules 1-4) is required"
+                    .to_string(),
+            );
+        }
+        if cfg.seed_continuation_dir.is_none() {
+            return Err(
+                "--enforce-active requires --seed-continuation-dir so formal protocol acceptance (Rules 1-4) runs"
+                    .to_string(),
+            );
+        }
     }
 
     if cfg.entry_mode == EntryMode::Accept && !cfg.verify_ready_only {
@@ -175,7 +184,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 venues_root: venues_root.clone(),
                 continuation_dir: continuation_dir.clone(),
                 output_dir: cfg.run_dir.clone(),
-                expected_release_sha256: None,
+                expected_release_sha256: cfg.expected_release_sha256.clone(),
                 package_b_state_fixture_dir: cfg.package_b_state_fixture.clone(),
                 recent_100b_logs_fixture_dir: cfg.recent_100b_logs_fixture.clone(),
                 exclusions_cache_path: opt_file("tables/prices/exclusions-cache.json")
@@ -391,7 +400,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                     match AcceptBlockFeed::from_sealed_acceptance_dir(root) {
                         Ok(f) => f,
                         Err(_) => AcceptBlockFeed::new(BlockHeaderSummary {
-                            number: boot.ready_report.anchor_block.max(cfg.anchor_block),
+                            number: boot.ready_report.anchor_block,
                             hash: boot.ready_report.cutoff_hash,
                             parent_hash: B256::repeat_byte(0xaa),
                             timestamp_sec: boot.clock.now_unix_ms() / 1_000,
@@ -403,7 +412,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                     }
                 } else {
                     AcceptBlockFeed::new(BlockHeaderSummary {
-                        number: boot.ready_report.anchor_block.max(cfg.anchor_block),
+                        number: boot.ready_report.anchor_block,
                         hash: boot.ready_report.cutoff_hash,
                         parent_hash: B256::repeat_byte(0xaa),
                         timestamp_sec: boot.clock.now_unix_ms() / 1_000,
@@ -876,12 +885,14 @@ mod tests {
 
     #[test]
     fn enforce_active_fails_closed_when_prior_active_selector_fails_and_splits_comma_selectors() {
-        // 1. Comma-separated `--selector` + `MEV_ACCEPTANCE_ORIG_ACTIVE` parsing.
+        // 1. Comma-separated `--selector` + `MEV_ACCEPTANCE_ORIG_ACTIVE` parsing with required continuation dir.
         let cli = Cli::try_parse_from([
             "mev-searcher",
             "accept",
             "--run-dir",
             "/tmp/acc-enf",
+            "--seed-continuation-dir",
+            "/tmp/cont",
             "--selector",
             "0x022c0d9f,0x48c89491",
             "--enforce-active",
@@ -895,9 +906,37 @@ mod tests {
                 vec!["0x022c0d9f".to_string(), "0x48c89491".to_string()]
             );
             assert!(cfg.enforce_active);
+            assert_eq!(cfg.anchor_block, 0, "P0-17: anchor_block must NOT default to hardcoded 26708786");
             let orig = cfg.accept_orig_active.expect("orig active set");
             assert!(orig.contains("0x022c0d9f"));
             assert!(orig.contains("0xdeadbeef"));
+        }
+
+        // 1b. P0-14: `--enforce-active` WITHOUT `--seed-continuation-dir` OR WITH `--verify-ready-only` MUST fail closed!
+        let cli_no_cont = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf-nocont",
+            "--enforce-active",
+        ])
+        .expect("parses");
+        if let Command::Accept(args) = cli_no_cont.command {
+            assert!(resolve_accept_config(&args, &MapEnv::default()).is_err());
+        }
+        let cli_vro = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf-vro",
+            "--seed-continuation-dir",
+            "/tmp/cont",
+            "--verify-ready-only",
+            "--enforce-active",
+        ])
+        .expect("parses");
+        if let Command::Accept(args) = cli_vro.command {
+            assert!(resolve_accept_config(&args, &MapEnv::default()).is_err());
         }
 
         // 2. Malformed selector inside comma-separated `--selector` fails closed.
@@ -914,8 +953,7 @@ mod tests {
             assert!(resolve_accept_config(&args, &MapEnv::default()).is_err());
         }
 
-        // 3. Prior-active selector that FAILS current run MUST be flagged by `--enforce-active`
-        //    (even though post-run `report.activation.active_selectors` excludes failed selectors!).
+        // 3. Prior-active selector that FAILS OR IS MISSING from current report MUST be flagged by `--enforce-active`!
         let statuses = [
             ("0x022c0d9f", "FAIL"),
             ("0x48c89491", "PASS"),
@@ -926,6 +964,19 @@ mod tests {
         // Unfiltered `--enforce-active`: flags 0x022c0d9f (prior-active FAIL), ignores 0x11111111 (not prior-active).
         let failed_all = compute_enforce_active_failures(statuses, &prior_active, &[], true);
         assert_eq!(failed_all, vec!["0x022c0d9f".to_string()]);
+
+        // P0-14: Prior-active selector MISSING from report MUST enter failed!
+        let prior_with_missing = BTreeSet::from([
+            "0x022c0d9f".to_string(),
+            "0x48c89491".to_string(),
+            "0xdeadbeef".to_string(),
+        ]);
+        let failed_missing =
+            compute_enforce_active_failures([("0x48c89491", "PASS")], &prior_with_missing, &[], true);
+        assert_eq!(
+            failed_missing,
+            vec!["0x022c0d9f".to_string(), "0xdeadbeef".to_string()]
+        );
 
         // Filtered `--selector 0x48c89491 --enforce-active`: passing selector -> empty failures!
         let failed_filtered_ok = compute_enforce_active_failures(
