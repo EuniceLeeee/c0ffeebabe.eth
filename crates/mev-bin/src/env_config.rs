@@ -183,6 +183,9 @@ pub struct ResolvedRuntimeConfig {
     /// External fail-closed SHA-256 identity lock for `release.json` (`--expected-release-sha256` /
     /// `MEV_EXPECTED_RELEASE_SHA256`, P0-15).
     pub expected_release_sha256: Option<String>,
+    /// Explicit local/dev diagnostic opt-in allowing unpinned sealed package loading (default:
+    /// `false`; forbidden in `live`, `accept --enforce-active`, and `replay --replay-mode=production`).
+    pub allow_unpinned_release: bool,
     pub acceptance_root: Option<PathBuf>,
     pub venues_root: Option<PathBuf>,
     pub corpus_dir: Option<PathBuf>,
@@ -238,6 +241,7 @@ impl ResolvedRuntimeConfig {
             "diagnosticOverrides": self.diagnostic_overrides,
             "hasVenuesRoot": self.venues_root.is_some(),
             "hasExpectedReleaseSha256": self.expected_release_sha256.is_some(),
+            "allowUnpinnedRelease": self.allow_unpinned_release,
             "hasCorpusDir": self.corpus_dir.is_some(),
             "hasTouchBindings": self.touch_bindings_path.is_some() || self.touch_bindings_sha256.is_some(),
             "hasClaimBindings": self.claim_bindings_path.is_some() || self.claim_bindings_sha256.is_some(),
@@ -261,6 +265,7 @@ struct SharedResolvedFields {
     run_dir: PathBuf,
     chain_id: u64,
     expected_release_sha256: Option<String>,
+    allow_unpinned_release: bool,
     safety_config: LiveSafetyConfig,
     max_hops: u32,
     bribe_bps: u32,
@@ -483,6 +488,7 @@ fn resolve_shared_fields(
         )?),
         None => None,
     };
+    let allow_unpinned_release = common.allow_unpinned_release;
 
     let max_hops = match common.max_hops {
         Some(h) => h,
@@ -618,6 +624,7 @@ fn resolve_shared_fields(
         run_dir,
         chain_id,
         expected_release_sha256,
+        allow_unpinned_release,
         safety_config,
         max_hops,
         bribe_bps,
@@ -693,6 +700,37 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
 
     let shared = resolve_shared_fields(EntryMode::Live, &args.common, None, dry_run, false, env)?;
 
+    let ready_dir = args
+        .common
+        .ready_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from));
+    let release_dir = args
+        .common
+        .release_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_DELEGATED_RELEASE_DIR")).map(PathBuf::from));
+    let acceptance_root = args.common.acceptance_root.clone().or_else(|| {
+        non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
+    });
+
+    // P0-15: Sealed `live` mode strictly requires an external `--expected-release-sha256` /
+    // `MEV_EXPECTED_RELEASE_SHA256` identity lock by default and forbids `--allow-unpinned-release`!
+    if shared.allow_unpinned_release {
+        return Err(
+            "fail-closed sealed identity guard (P0-15): `live` mode forbids --allow-unpinned-release; pass --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
+                .to_string(),
+        );
+    }
+    let has_sealed_live_pkg =
+        ready_dir.is_some() || release_dir.is_some() || acceptance_root.is_some();
+    if has_sealed_live_pkg && shared.expected_release_sha256.is_none() {
+        return Err(
+            "fail-closed sealed identity guard (P0-15): sealed `live` mode requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
+                .to_string(),
+        );
+    }
+
     let beacon_sse_url = args
         .beacon_sse_url
         .clone()
@@ -728,20 +766,11 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         replay_execution_mode: ReplayExecutionMode::Production,
         runtime_source: RuntimeCodeSourceMode::Workspace,
         diagnostic_overrides: Vec::new(),
-        ready_dir: args
-            .common
-            .ready_dir
-            .clone()
-            .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from)),
-        release_dir: args
-            .common
-            .release_dir
-            .clone()
-            .or_else(|| non_empty(env.get("SEARCHER_DELEGATED_RELEASE_DIR")).map(PathBuf::from)),
+        ready_dir,
+        release_dir,
         expected_release_sha256: shared.expected_release_sha256,
-        acceptance_root: args.common.acceptance_root.clone().or_else(|| {
-            non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
-        }),
+        allow_unpinned_release: shared.allow_unpinned_release,
+        acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
         seed_continuation_dir: None,
@@ -872,6 +901,9 @@ pub fn resolve_replay_config(
             }
         }
     }
+    if args.common.allow_unpinned_release {
+        diagnostic_overrides.push("allowUnpinnedRelease=true".to_string());
+    }
     if replay_execution_mode == ReplayExecutionMode::Production && !diagnostic_overrides.is_empty() {
         return Err(format!(
             "--replay-mode=production forbids diagnostic overrides ({}); use --replay-mode=diagnostic",
@@ -895,6 +927,28 @@ pub fn resolve_replay_config(
         false,
         env,
     )?;
+
+    let ready_dir = args
+        .common
+        .ready_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from));
+    let acceptance_root = args.common.acceptance_root.clone().or_else(|| {
+        non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
+    });
+    let has_sealed_replay_pkg = ready_dir.is_some()
+        || release_dir.is_some()
+        || acceptance_root.is_some()
+        || runtime_source == RuntimeCodeSourceMode::Release;
+    if has_sealed_replay_pkg
+        && shared.expected_release_sha256.is_none()
+        && !shared.allow_unpinned_release
+    {
+        return Err(
+            "fail-closed sealed identity guard (P0-15): sealed `replay` requires --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256 (pass --allow-unpinned-release only for non-production local diagnostics)"
+                .to_string(),
+        );
+    }
 
     // Mandatory Replay clock selection:
     // - `Wall1x` => `RebasedWall1xClock`
@@ -926,16 +980,11 @@ pub fn resolve_replay_config(
         replay_execution_mode,
         runtime_source,
         diagnostic_overrides,
-        ready_dir: args
-            .common
-            .ready_dir
-            .clone()
-            .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from)),
+        ready_dir,
         release_dir,
         expected_release_sha256: shared.expected_release_sha256,
-        acceptance_root: args.common.acceptance_root.clone().or_else(|| {
-            non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
-        }),
+        allow_unpinned_release: shared.allow_unpinned_release,
+        acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: args.corpus_dir.clone(),
         seed_continuation_dir: None,
@@ -1060,6 +1109,44 @@ pub fn resolve_accept_config(
 
     let shared = resolve_shared_fields(EntryMode::Accept, &args.common, None, true, false, env)?;
 
+    let ready_dir = args
+        .common
+        .ready_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from));
+    let release_dir = args.common.release_dir.clone();
+    let acceptance_root = args.common.acceptance_root.clone().or_else(|| {
+        non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
+    });
+
+    // P0-15: `accept --enforce-active` ALWAYS requires an external `--expected-release-sha256` /
+    // `MEV_EXPECTED_RELEASE_SHA256` lock and FORBIDS `--allow-unpinned-release`!
+    if args.enforce_active {
+        if shared.allow_unpinned_release {
+            return Err(
+                "fail-closed sealed identity guard (P0-15): `accept --enforce-active` forbids --allow-unpinned-release; pass --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
+                    .to_string(),
+            );
+        }
+        if shared.expected_release_sha256.is_none() {
+            return Err(
+                "fail-closed sealed identity guard (P0-15): `accept --enforce-active` requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
+                    .to_string(),
+            );
+        }
+    }
+    let has_sealed_accept_pkg =
+        ready_dir.is_some() || release_dir.is_some() || acceptance_root.is_some();
+    if has_sealed_accept_pkg
+        && shared.expected_release_sha256.is_none()
+        && !shared.allow_unpinned_release
+    {
+        return Err(
+            "fail-closed sealed identity guard (P0-15): sealed `accept` requires --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256 (pass --allow-unpinned-release only for non-enforced local diagnostics)"
+                .to_string(),
+        );
+    }
+
     // P0-17: Remove hardcoded default `anchor_block = 26_708_786` override!
     // When omitted, `anchor_block == 0` signals that `(anchor_block, anchor_block_hash)` MUST be
     // derived strictly from the single verified continuation / sealed identity. When provided,
@@ -1094,16 +1181,11 @@ pub fn resolve_accept_config(
         replay_execution_mode: ReplayExecutionMode::Production,
         runtime_source: RuntimeCodeSourceMode::Workspace,
         diagnostic_overrides: Vec::new(),
-        ready_dir: args
-            .common
-            .ready_dir
-            .clone()
-            .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from)),
-        release_dir: args.common.release_dir.clone(),
+        ready_dir,
+        release_dir,
         expected_release_sha256: shared.expected_release_sha256,
-        acceptance_root: args.common.acceptance_root.clone().or_else(|| {
-            non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
-        }),
+        allow_unpinned_release: shared.allow_unpinned_release,
+        acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
         seed_continuation_dir: args.seed_continuation_dir.clone(),

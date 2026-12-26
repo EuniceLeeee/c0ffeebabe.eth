@@ -95,9 +95,11 @@ pub struct ClaimGate2Report {
 
 /// Real per-program Claim Gate 3 verification evidence (P0-19).
 ///
-/// Strictly separated from the internal conservation math self-test: `all_programs_verified`
-/// may ONLY be `true` when EVERY required bound claim program has real verified conservation/delta
-/// or exact-identity replay proof evidence matching `(selector, program_id, program_key, program_hash, schemaVersion)`.
+/// Strictly separates real numeric conservation + balance/native delta proof from legacy
+/// historical replay flags: `all_programs_verified` may ONLY be `true` when EVERY required bound
+/// claim program has verified numeric conservation evidence (`natural_surplus_raw` &
+/// `actual_claimed_raw` satisfying `evaluate_claim_conservation` within rounding bounds) AND
+/// `balance_delta_verified == true` matching `(selector, program_id, program_key, program_hash, schemaVersion)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaimProgramVerificationEvidence {
@@ -112,8 +114,17 @@ pub struct ClaimProgramVerificationEvidence {
     pub actual_claimed_raw: Option<String>,
     #[serde(default)]
     pub max_rounding_raw_units: Option<String>,
-    /// True only when actual balance delta evidence (ERC-20 token delta or native ETH delta) was verified.
+    /// True ONLY when `natural_surplus_raw` AND `actual_claimed_raw` are both `Some`, parse as
+    /// `U256`, and satisfy `evaluate_claim_conservation` within rounding bounds (P0-19).
+    #[serde(default)]
+    pub numeric_conservation_verified: bool,
+    /// True ONLY when actual balance/native delta evidence was verified alongside numeric
+    /// conservation evidence — NEVER synthesized from replay booleans alone (P0-19).
     pub balance_delta_verified: bool,
+    /// Honestly marks frozen historical receipts (e.g. `729c7db1`) that carry replay booleans +
+    /// witness hash WITHOUT numeric conservation / balance-delta fields (`unverified_numeric_conservation`).
+    #[serde(default)]
+    pub legacy_replay_flags_only: bool,
     pub backrun_replay_ok: bool,
     pub pre_state_exact_match: bool,
     pub post_victim_backrun_ok: bool,
@@ -123,8 +134,13 @@ pub struct ClaimProgramVerificationEvidence {
     pub failure_reason: Option<String>,
 }
 
-/// Extracts real per-program Claim Gate 3 verification evidence from a verified sealed receipt
+/// Extracts per-program Claim Gate 3 verification evidence from a verified sealed receipt
 /// (`protocol-acceptance-receipt.json`) for all adapted Claim families (P0-19).
+///
+/// NEVER synthesizes `balance_delta_verified = true` or `numeric_conservation_verified = true`
+/// when `naturalSurplusRaw` / `actualClaimedRaw` are absent! Historical receipts that only record
+/// replay booleans + witness hash are honestly flagged with `legacy_replay_flags_only = true`,
+/// `numeric_conservation_verified = false`, and `balance_delta_verified = false`.
 pub fn extract_claim_program_evidences_from_sealed_receipt(
     sealed_receipt_json: &Value,
     adapted_claim_families: &[&AdaptedFamilyInfo],
@@ -143,6 +159,7 @@ pub fn extract_claim_program_evidences_from_sealed_receipt(
     else {
         return out;
     };
+    let default_tol = U256::from(DEFAULT_EXECUTION_ROUNDING_RAW_UNITS);
     for fam in adapted_claim_families {
         let sel = fam.selector.to_ascii_lowercase();
         let Some(rec) = families.get(&sel) else {
@@ -200,18 +217,76 @@ pub fn extract_claim_program_evidences_from_sealed_receipt(
                 .get("failureReason")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let natural_surplus_raw = p
+                .get("naturalSurplusRaw")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let actual_claimed_raw = p
+                .get("actualClaimedRaw")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let max_rounding_raw_units = p
+                .get("maxRoundingRawUnits")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            // P0-19: `numeric_conservation_verified` is true ONLY when BOTH numeric conservation
+            // fields are present and satisfy `evaluate_claim_conservation` within rounding bounds!
+            let numeric_conservation_verified = match (&natural_surplus_raw, &actual_claimed_raw) {
+                (Some(ns_raw), Some(ac_raw)) => {
+                    let tol = match &max_rounding_raw_units {
+                        Some(t) => U256::from_str_radix(t.trim(), 10).ok(),
+                        None => Some(default_tol),
+                    };
+                    match (
+                        U256::from_str_radix(ns_raw.trim(), 10),
+                        U256::from_str_radix(ac_raw.trim(), 10),
+                        tol,
+                    ) {
+                        (Ok(ns), Ok(ac), Some(max_tol)) => {
+                            evaluate_claim_conservation(ns, ac, max_tol).is_ok()
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+
+            // P0-19: NEVER set `balance_delta_verified = true` when numeric conservation fields
+            // are missing or unverified, and NEVER derive it from replay booleans alone!
+            let explicit_delta_verified = p
+                .get("balanceDeltaVerified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let balance_delta_verified =
-                backrun_ok && pre_ok && post_ok && witness_tx_hash.is_some() && failure_reason.is_none();
+                numeric_conservation_verified && explicit_delta_verified && failure_reason.is_none();
+
+            let has_legacy_replay_flags = backrun_ok
+                && pre_ok
+                && post_ok
+                && witness_tx_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty())
+                && failure_reason.is_none();
+            let legacy_replay_flags_only = !numeric_conservation_verified
+                && !balance_delta_verified
+                && has_legacy_replay_flags;
+
             out.push(ClaimProgramVerificationEvidence {
                 selector: sel.clone(),
                 program_id: pid,
                 program_key: pkey,
                 program_hash: phash,
                 claim_schema_version,
-                natural_surplus_raw: None,
-                actual_claimed_raw: None,
-                max_rounding_raw_units: None,
+                natural_surplus_raw,
+                actual_claimed_raw,
+                max_rounding_raw_units,
+                numeric_conservation_verified,
                 balance_delta_verified,
+                legacy_replay_flags_only,
                 backrun_replay_ok: backrun_ok,
                 pre_state_exact_match: pre_ok,
                 post_victim_backrun_ok: post_ok,
@@ -232,6 +307,10 @@ pub struct ClaimGate3Report {
     pub verified_program_ids: Vec<String>,
     #[serde(default)]
     pub unverified_program_ids: Vec<String>,
+    /// Claim programs whose historical receipt carried only legacy replay booleans without
+    /// numeric conservation evidence (`unverified_numeric_conservation`, P0-19).
+    #[serde(default)]
+    pub legacy_unverified_numeric_conservation_program_ids: Vec<String>,
     pub all_programs_verified: bool,
     pub passed: bool,
     pub failure_reasons: Vec<String>,
@@ -527,6 +606,7 @@ pub fn evaluate_claim_acceptance_gates(
 
     let mut verified_program_ids: Vec<String> = Vec::new();
     let mut unverified_program_ids: Vec<String> = Vec::new();
+    let mut legacy_unverified_numeric_conservation_program_ids: Vec<String> = Vec::new();
 
     if total_claim_instances > 0 && bound_program_triples.is_empty() {
         g3_fails.push("Claim Gate 3 FAIL: no verified claim programs bound".to_string());
@@ -566,15 +646,22 @@ pub fn evaluate_claim_acceptance_gates(
             ));
             continue;
         }
-        if !ev.balance_delta_verified {
-            unverified_program_ids.push(pid.clone());
-            g3_fails.push(format!(
-                "Claim Gate 3 FAIL: claim program {sel}/{pid} lacks verified balance/native delta proof"
-            ));
-            continue;
-        }
 
-        // If direct conservation deltas were supplied, verify them strictly via `evaluate_claim_conservation`.
+        // P0-19: Strictly require BOTH real numeric conservation fields (`natural_surplus_raw`
+        // AND `actual_claimed_raw`) satisfying `evaluate_claim_conservation` AND real
+        // `numeric_conservation_verified && balance_delta_verified`! NEVER pass Gate 3 on legacy
+        // replay booleans alone when numeric conservation evidence is absent.
+        let is_legacy_replay_only = ev.legacy_replay_flags_only
+            || (ev.natural_surplus_raw.is_none()
+                && ev.actual_claimed_raw.is_none()
+                && ev.backrun_replay_ok
+                && ev.pre_state_exact_match
+                && ev.post_victim_backrun_ok
+                && ev
+                    .witness_tx_hash
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty()));
+
         let direct_deltas_ok = match (&ev.natural_surplus_raw, &ev.actual_claimed_raw) {
             (Some(ns_raw), Some(ac_raw)) => {
                 let ns = U256::from_str_radix(ns_raw.trim(), 10).map_err(|_| {
@@ -590,7 +677,23 @@ pub fn evaluate_claim_acceptance_gates(
                     None => tol,
                 };
                 match evaluate_claim_conservation(ns, ac, max_tol) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        if !ev.numeric_conservation_verified {
+                            unverified_program_ids.push(pid.clone());
+                            g3_fails.push(format!(
+                                "Claim Gate 3 FAIL: claim program {sel}/{pid} has numeric_conservation_verified=false"
+                            ));
+                            false
+                        } else if !ev.balance_delta_verified {
+                            unverified_program_ids.push(pid.clone());
+                            g3_fails.push(format!(
+                                "Claim Gate 3 FAIL: claim program {sel}/{pid} lacks verified balance/native delta proof"
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    }
                     Err(e) => {
                         unverified_program_ids.push(pid.clone());
                         g3_fails.push(format!(
@@ -601,24 +704,18 @@ pub fn evaluate_claim_acceptance_gates(
                 }
             }
             (None, None) => {
-                let replay_ok = ev.backrun_replay_ok
-                    && ev.pre_state_exact_match
-                    && ev.post_victim_backrun_ok
-                    && ev
-                        .witness_tx_hash
-                        .as_deref()
-                        .is_some_and(|h| !h.trim().is_empty());
-                if !replay_ok {
-                    unverified_program_ids.push(pid.clone());
+                unverified_program_ids.push(pid.clone());
+                if is_legacy_replay_only {
+                    legacy_unverified_numeric_conservation_program_ids.push(pid.clone());
                     g3_fails.push(format!(
-                        "Claim Gate 3 FAIL: claim program {sel}/{pid} lacks verified witness conservation/replay proof (backrunReplayOk={}, preStateExactMatch={}, postVictimBackrunOk={}, hasWitness={})",
-                        ev.backrun_replay_ok,
-                        ev.pre_state_exact_match,
-                        ev.post_victim_backrun_ok,
-                        ev.witness_tx_hash.is_some(),
+                        "Claim Gate 3 FAIL: claim program {sel}/{pid} is unverified_numeric_conservation (legacy replay flags only; missing naturalSurplusRaw/actualClaimedRaw numeric conservation and balance-delta proof)"
+                    ));
+                } else {
+                    g3_fails.push(format!(
+                        "Claim Gate 3 FAIL: claim program {sel}/{pid} missing numeric conservation evidence (naturalSurplusRaw/actualClaimedRaw)"
                     ));
                 }
-                replay_ok
+                false
             }
             _ => {
                 unverified_program_ids.push(pid.clone());
@@ -648,6 +745,7 @@ pub fn evaluate_claim_acceptance_gates(
         conservation_self_test_passed,
         verified_program_ids,
         unverified_program_ids,
+        legacy_unverified_numeric_conservation_program_ids,
         all_programs_verified,
         passed: conservation_self_test_passed && all_programs_verified && g3_fails.is_empty(),
         failure_reasons: g3_fails,

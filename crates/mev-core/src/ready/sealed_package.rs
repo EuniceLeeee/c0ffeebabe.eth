@@ -248,40 +248,56 @@ pub struct SealedPackageLoadOptions {
     pub enforce_touch_engine_fingerprint: Option<String>,
 }
 
-/// Exact port of `verifySealedReleaseSha256` (`live-dryrun-replay-cli.ts:L2197`).
+/// Exact port of `verifySealedReleaseSha256` (`live-dryrun-replay-cli.ts:L2197`), hardened for
+/// `P0-15` fail-closed external pinning.
 ///
-/// Computes SHA-256 of `<release_dir>/release.json` and fails closed when
-/// `expected_release_sha256` is supplied and missing, malformed, or mismatched.
+/// Computes SHA-256 of `<release_dir>/release.json` and FAILS CLOSED whenever
+/// `expected_release_sha256` is `None`, malformed, missing on disk, or mismatched.
+/// For explicit local/dev unpinned diagnostics ONLY, callers must explicitly invoke
+/// [`compute_unpinned_release_sha256_diagnostic`].
 pub fn verify_sealed_release_sha256(
     release_dir: &Path,
     expected_release_sha256: Option<&str>,
 ) -> Result<(String, Vec<u8>), String> {
     let manifest_path = release_dir.join("release.json");
-    if let Some(raw_expected) = expected_release_sha256 {
-        let expected = raw_expected.trim().to_ascii_lowercase();
-        if !is_hex_digest64(&expected, false) {
-            return Err(format!(
-                "invalid recorded releaseSha256 for sealed release {}: {raw_expected}",
-                release_dir.display()
-            ));
-        }
-        if !manifest_path.is_file() {
-            return Err(format!(
-                "sealed release {} is missing release.json required to verify releaseSha256 {expected}",
-                release_dir.display()
-            ));
-        }
-        let bytes = fs::read(&manifest_path)
-            .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
-        let actual = sha256_hex(&bytes);
-        if actual != expected {
-            return Err(format!(
-                "sealed release {} release.json sha256 mismatch: expected {expected}, got {actual}",
-                release_dir.display()
-            ));
-        }
-        return Ok((actual, bytes));
+    let raw_expected = expected_release_sha256.ok_or_else(|| {
+        format!(
+            "sealed release {} requires an external expected_release_sha256 lock (P0-15 fail-closed: refusing unpinned release.json)",
+            release_dir.display()
+        )
+    })?;
+    let expected = raw_expected.trim().to_ascii_lowercase();
+    if !is_hex_digest64(&expected, false) {
+        return Err(format!(
+            "invalid recorded releaseSha256 for sealed release {}: {raw_expected}",
+            release_dir.display()
+        ));
     }
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "sealed release {} is missing release.json required to verify releaseSha256 {expected}",
+            release_dir.display()
+        ));
+    }
+    let bytes = fs::read(&manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        return Err(format!(
+            "sealed release {} release.json sha256 mismatch: expected {expected}, got {actual}",
+            release_dir.display()
+        ));
+    }
+    Ok((actual, bytes))
+}
+
+/// Explicit opt-in local/dev diagnostic helper that computes the current SHA-256 of
+/// `<release_dir>/release.json` WITHOUT an external pin (`--allow-unpinned-release`).
+///
+/// MUST NEVER be called in production `live` mode, `accept --enforce-active`, or
+/// `replay --replay-mode=production` (`P0-15`).
+pub fn compute_unpinned_release_sha256_diagnostic(release_dir: &Path) -> Result<String, String> {
+    let manifest_path = release_dir.join("release.json");
     if !manifest_path.is_file() {
         return Err(format!(
             "sealed release {} is missing release.json",
@@ -290,8 +306,7 @@ pub fn verify_sealed_release_sha256(
     }
     let bytes = fs::read(&manifest_path)
         .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
-    let actual = sha256_hex(&bytes);
-    Ok((actual, bytes))
+    Ok(sha256_hex(&bytes))
 }
 
 /// Exact port of `assertReadyInputContainedInRoot` (`sql-live-intake.ts:L127`).

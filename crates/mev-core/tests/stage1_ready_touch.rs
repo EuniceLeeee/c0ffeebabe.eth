@@ -114,6 +114,14 @@ fn stage1_1_release_sha256_fail_closed_tamper_and_strict_ready_validation() -> R
     let (actual_sha, _) = verify_sealed_release_sha256(pkg_dir, Some(EXPECTED_RELEASE_SHA256))?;
     assert_eq!(actual_sha, EXPECTED_RELEASE_SHA256);
 
+    // 1b. P0-15: Omitted expected_release_sha256 (`None`) MUST FAIL CLOSED!
+    let missing_pin_err = verify_sealed_release_sha256(pkg_dir, None)
+        .expect_err("P0-15: omitted expected_release_sha256 must fail closed");
+    assert!(
+        missing_pin_err.contains("expected_release_sha256"),
+        "unexpected error: {missing_pin_err}"
+    );
+
     // 2. Wrong expected releaseSha256 fails closed
     let wrong_sha = format!("0{}", &EXPECTED_RELEASE_SHA256[1..]);
     let err = verify_sealed_release_sha256(pkg_dir, Some(&wrong_sha))
@@ -957,13 +965,28 @@ fn p0_15_verify_selector_dir_matches_manifest_and_fail_closed_tamper() -> Result
         "{wrong_venues_err}"
     );
 
-    // 4. load_sealed_ready_package rejects directory missing release.json without fallback
+    // 4. load_sealed_ready_package rejects unpinned `expected_release_sha256: None` (P0-15)
+    //    AND rejects directory missing release.json without fallback
+    let unpinned_err = load_sealed_ready_package(
+        pkg_dir,
+        &sel_root,
+        &SealedPackageLoadOptions::default(),
+    )
+    .expect_err("P0-15: load_sealed_ready_package without expected_release_sha256 must fail closed");
+    assert!(
+        unpinned_err.contains("expected_release_sha256"),
+        "{unpinned_err}"
+    );
+
     let missing_rel_dir = tmp_root.join("no-release-json");
     fs::create_dir_all(&missing_rel_dir).map_err(|e| format!("mkdir no-release: {e}"))?;
     let no_rel_err = load_sealed_ready_package(
         &missing_rel_dir,
         &sel_root,
-        &SealedPackageLoadOptions::default(),
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+            ..Default::default()
+        },
     )
     .expect_err("missing release.json must fail closed");
     assert!(no_rel_err.contains("missing release.json"), "{no_rel_err}");

@@ -62,6 +62,21 @@ fn bigint_to_u256(v: &BigInt) -> Option<U256> {
     Some(U256::from_be_bytes(bytes))
 }
 
+/// Returns true iff `a` and `b` represent the exact same directed cycle (same length >= 2 and
+/// equal up to cyclic rotation, preserving exact edge order and direction — `N04`).
+fn is_same_directed_cycle(a: &[String], b: &[String]) -> bool {
+    if a.len() < 2 || a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    for rot in 0..n {
+        if (0..n).all(|i| a[(i + rot) % n] == b[i]) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEdgeDescriptor {
     pub edge_id: String,
@@ -1508,16 +1523,24 @@ impl BackrunRouteCompiler {
         Ok((plan, calldata))
     }
 
-    /// Single unified checked compilation/patch entry point (`P0-12`, `P0-13`).
+    /// Single unified checked compilation/patch entry point (`P0-12`, `P0-13`, `N04`).
     ///
-    /// - Strictly rejects `amount_in <= 0`, `amount_in > U256::MAX`, `amount_in + 1` overflow,
-    ///   and any overrun of `route_cap`.
+    /// - Strictly rejects `edge_ids.len() < 2`, `amount_in <= 0`, `amount_in > U256::MAX`, and
+    ///   `amount_in + 1` overflow.
+    /// - `N04`: When `template` is `Some(tpl)`, strictly verifies route identity match:
+    ///   `tpl.rotated_edge_ids` MUST represent the exact same directed cycle as `edge_ids` AND
+    ///   `tpl.tail_conversion_edge_id` MUST match `profit_tail_edge_id`, returning
+    ///   `Err("template route mismatch ...")` otherwise.
+    /// - `P0-13`: Computes `effective_route_cap = min(non-zero route_cap, positive tpl.max_flash_amount)`
+    ///   and enforces `amount_in <= effective_route_cap` BEFORE BOTH template patching AND
+    ///   funding-source re-selection (`compile_cycle_execution_with_funding`).
     /// - When `template` is statically patchable AND `amount_in <= template.max_amount_in`
     ///   (which is bound to `min(chosen0.max_borrow_amount, route_cap, encoding_width_cap)`),
     ///   patches via `patch_cycle_template_bytes_checked` in O(1).
-    /// - Otherwise (including when `amount_in` exceeds `chosen0`'s cap), automatically
-    ///   re-selects a larger non-conflicting funding source via `compile_cycle_execution_with_funding`,
-    ///   or returns `Err` when no funding source satisfies `amount_in`.
+    /// - Otherwise (including when `amount_in` exceeds `chosen0`'s cap while staying within
+    ///   `effective_route_cap`), automatically re-selects a larger non-conflicting funding source
+    ///   via `compile_cycle_execution_with_funding`, or returns `Err` when no funding source
+    ///   satisfies `amount_in`.
     pub fn compile_or_patch_cycle_amount(
         &self,
         template: Option<&CompiledCycleTemplateOnly>,
@@ -1526,18 +1549,58 @@ impl BackrunRouteCompiler {
         route_cap: Option<&BigInt>,
         profit_tail_edge_id: Option<&str>,
     ) -> Result<(Vec<u8>, String, Option<String>), String> {
+        if edge_ids.len() < 2 {
+            return Err("invalid cycle execution input: fewer than 2 edges".to_string());
+        }
         let zero = BigInt::from(0u8);
         if amount_in <= &zero {
             return Err(format!("amount_in must be positive: {amount_in}"));
         }
         let _ = checked_uint256_add_one(amount_in)?;
-        if let Some(cap) = route_cap {
-            if cap > &zero && amount_in > cap {
+
+        let req_tail = profit_tail_edge_id.filter(|s| !s.is_empty());
+
+        // N04: Strictly verify template route identity (same directed cycle + matching profit tail)
+        // before EVER patching or reusing `tpl.rotated_edge_ids`!
+        if let Some(tpl) = template {
+            if !is_same_directed_cycle(&tpl.rotated_edge_ids, edge_ids) {
                 return Err(format!(
-                    "amount_in {amount_in} exceeds route cap {cap}"
+                    "template route mismatch: template cycle {:?} does not match requested edges {:?}",
+                    tpl.rotated_edge_ids, edge_ids
+                ));
+            }
+            let tpl_tail = tpl
+                .tail_conversion_edge_id
+                .as_deref()
+                .filter(|s| !s.is_empty());
+            if tpl_tail != req_tail {
+                return Err(format!(
+                    "template route mismatch: template profit_tail_edge_id {:?} does not match requested {:?}",
+                    tpl_tail, req_tail
                 ));
             }
         }
+
+        // P0-13: Compute `effective_route_cap` as the tighter of positive caller `route_cap` and
+        // positive `tpl.max_flash_amount`, and enforce it BEFORE BOTH patching AND funding re-selection!
+        let caller_cap = route_cap.filter(|c| *c > &zero);
+        let template_cap = template
+            .map(|t| &t.max_flash_amount)
+            .filter(|c| *c > &zero);
+        let effective_route_cap = match (caller_cap, template_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(cap) = effective_route_cap {
+            if amount_in > cap {
+                return Err(format!(
+                    "amount_in {amount_in} exceeds effective route cap {cap}"
+                ));
+            }
+        }
+
         if let Some(tpl) = template {
             if !tpl.dynamic_signed_or_unsupported
                 && !tpl.leaves_standing_position
@@ -1553,7 +1616,7 @@ impl BackrunRouteCompiler {
             .map(|t| t.rotated_edge_ids.as_slice())
             .unwrap_or(edge_ids);
         let (_, calldata, chosen) =
-            self.compile_cycle_execution_with_funding(effective_edges, amount_in, profit_tail_edge_id)?;
+            self.compile_cycle_execution_with_funding(effective_edges, amount_in, req_tail)?;
         let funding_source = chosen
             .funding_id
             .clone()

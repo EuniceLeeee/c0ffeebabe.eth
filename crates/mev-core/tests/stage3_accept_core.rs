@@ -250,11 +250,48 @@ fn stage6_5_3_full_protocol_acceptance_stage0_fact_gate_0_cu() -> Result<(), Str
         report.gap_report.failed_families
     );
 
-    // 7. Claim acceptance gates: all 207 claims / 205 bindings / 205 touch rules PASS!
+    // 7. Claim acceptance gates (P0-19 honest evidence check):
+    //    Gates 1, 2 (205/207 bound), and 4 (205/205 touch rules, 0 quarantined, 386 live touches) PASS!
+    //    Gate 3 honestly marks frozen `729c7db1` historical claim receipt `v2-skim` as
+    //    `unverified_numeric_conservation` because the frozen receipt omits numeric
+    //    `naturalSurplusRaw` / `actualClaimedRaw` conservation fields!
     assert!(
-        report.claims.passed,
-        "claim-acceptance-gates must PASS: {:?}",
-        report.claims.failure_reasons
+        report.claims.gate1.values().all(|g| g.passed),
+        "Claim Gate 1 must PASS: {:?}",
+        report.claims.gate1
+    );
+    assert!(
+        report.claims.gate2.passed,
+        "Claim Gate 2 must PASS: {:?}",
+        report.claims.gate2.failure_reasons
+    );
+    assert!(
+        report.claims.gate4.passed,
+        "Claim Gate 4 must PASS: {:?}",
+        report.claims.gate4.failure_reasons
+    );
+    assert!(report.claims.gate3.conservation_self_test_passed);
+    assert!(
+        !report.claims.gate3.all_programs_verified && !report.claims.gate3.passed && !report.claims.passed,
+        "P0-19: frozen 729c7db1 claim receipt lacks numeric conservation fields and MUST NOT pretend Gate 3 passed!"
+    );
+    assert_eq!(
+        report.claims.gate3.unverified_program_ids,
+        vec!["v2-skim".to_string()]
+    );
+    assert_eq!(
+        report.claims.gate3.legacy_unverified_numeric_conservation_program_ids,
+        vec!["v2-skim".to_string()]
+    );
+    assert!(
+        report
+            .claims
+            .gate3
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("unverified_numeric_conservation")),
+        "expected unverified_numeric_conservation reason, got {:?}",
+        report.claims.gate3.failure_reasons
     );
     assert_eq!(report.claims.total_claim_instances, 207);
     assert_eq!(report.claims.total_claim_bindings, 205);
@@ -754,6 +791,17 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
                 || bad_sha_err.to_ascii_lowercase().contains("mismatch"),
             "bad_sha_err={bad_sha_err}"
         );
+
+        // 6. `run_protocol_acceptance` with omitted `expected_release_sha256: None` -> MUST FAIL CLOSED (P0-15)!
+        let mut unpinned_cfg = bad_sha_cfg;
+        unpinned_cfg.expected_release_sha256 = None;
+        unpinned_cfg.output_dir = scratch.join("out-unpinned-sha");
+        let unpinned_err = run_protocol_acceptance(&unpinned_cfg, &clock)
+            .expect_err("P0-15: omitted expected_release_sha256 MUST fail closed");
+        assert!(
+            unpinned_err.contains("expected_release_sha256"),
+            "unpinned_err={unpinned_err}"
+        );
     }
 
     // ── P0-16: Rule 3 Unified Program Identity & `program_hash` Verification (`H1 -> H2`) ──
@@ -924,6 +972,96 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             rej.iter()
                 .any(|r| r.contains(&mutated_hash) && r.contains("missing exact verified program record")),
             "expected missing exact verified program record rejection for mutated hash, got {rej:?}"
+        );
+
+        // 4. Astra Round 2 exact P0-16 counterexample:
+        //    Historical `backrun-replay-cache.json` entry with matching selector/programId/programKey/programHash
+        //    and `passed=true`, `preStateExactMatch=true`, `postVictimBackrunOk=true`,
+        //    but `semantic_version = None` MUST NOT return VerifiedPass (NEVER auto-backfill to v2)!
+        let mut cache_missing_sv = BackrunReplayCache {
+            format_valid: true,
+            entries: BTreeMap::new(),
+        };
+        for idx in 0..orig_fam.program_ids.len() {
+            let pid = &orig_fam.program_ids[idx];
+            let pkey = &orig_fam.program_keys[idx];
+            let phash = &orig_fam.program_hashes[idx];
+            cache_missing_sv.entries.insert(
+                format!("{}:{phash}", orig_fam.selector),
+                mev_core::accept::CachedBackrunProof {
+                    program_hash: phash.clone(),
+                    semantic_digest: Some(orig_fam.semantic_digest.clone()),
+                    semantic_version: None,
+                    compiler_fingerprint: None,
+                    selector: orig_fam.selector.clone(),
+                    program_key: pkey.clone(),
+                    program_id: pid.clone(),
+                    verified_at_ms: 1_796_000_000_000,
+                    passed: true,
+                    witness_tx_hash: Some(format!("0x{}", "33".repeat(32))),
+                    pre_state_exact_match: true,
+                    post_victim_backrun_ok: true,
+                    failure_reason: None,
+                },
+            );
+        }
+        let r3_missing_sv = evaluate_rule3_witness_replay(
+            &selector_catalog,
+            std::slice::from_ref(orig_fam),
+            &empty_r2,
+            &empty_cont,
+            None,
+            Some(&cache_missing_sv),
+            None, // rely solely on backrun-replay-cache entry!
+            None,
+            None,
+            None,
+            &[],
+            &clock,
+        )?;
+        let eval_missing_sv = r3_missing_sv
+            .evaluations
+            .get(&orig_fam.selector)
+            .ok_or_else(|| "missing Rule 3 eval for P0-16 missing semanticVersion".to_string())?;
+        assert!(
+            !eval_missing_sv.passed && !eval_missing_sv.all_programs_verified,
+            "P0-16: cache entry with semantic_version=None MUST NOT return VerifiedPass! eval={eval_missing_sv:?}"
+        );
+        assert!(
+            eval_missing_sv
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("semantic version mismatch") && r.contains("None")),
+            "P0-16: expected explicit semantic version mismatch with None, got {:?}",
+            eval_missing_sv.failure_reasons
+        );
+
+        // Positive control: supplying explicit `semantic_version: Some(PRICING_HASH_SCHEMA_VERSION)` PASSES!
+        let mut cache_with_sv = cache_missing_sv;
+        for entry in cache_with_sv.entries.values_mut() {
+            entry.semantic_version = Some(PRICING_HASH_SCHEMA_VERSION);
+        }
+        let r3_with_sv = evaluate_rule3_witness_replay(
+            &selector_catalog,
+            std::slice::from_ref(orig_fam),
+            &empty_r2,
+            &empty_cont,
+            None,
+            Some(&cache_with_sv),
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &clock,
+        )?;
+        let eval_with_sv = r3_with_sv
+            .evaluations
+            .get(&orig_fam.selector)
+            .ok_or_else(|| "missing Rule 3 eval for P0-16 valid semanticVersion".to_string())?;
+        assert!(
+            eval_with_sv.passed && eval_with_sv.all_programs_verified,
+            "P0-16 control: cache entry with explicit semanticVersion=2 must PASS, got {eval_with_sv:?}"
         );
     }
 
@@ -1244,6 +1382,124 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
         assert_eq!(r4_zero_ob.global_touch_integrity.rule43_duplicate_count, 0);
         assert_eq!(r4_zero_ob.global_touch_integrity.rule43_unexpected_count, 0);
         assert_eq!(r4_zero_ob.passed_count, 1);
+
+        // (h) Astra Round 2 exact P0-18 counterexample:
+        //     2 real blocks (1 hit on a shared contract with >=4 physical pools -> wake rate >= 1.5)
+        //     vs duplicating the empty block line (which previously diluted `(4-1)*1/2 = 1.5 -> (4-1)*1/3 = 1.0`!).
+        //     Duplicate block_number AND malformed log addresses/topics MUST fail closed with Err!
+        let high_pool_ob = struct_idx
+            .active_obligations_candidates
+            .values()
+            .find(|ob| {
+                ob.total_physical_pools >= 4
+                    && ob.family_physical_pools >= 2
+                    && ob.has_non_rate_oracle_trigger
+            })
+            .ok_or_else(|| {
+                "expected an active Stage 0 shared contract with >=4 physical pools".to_string()
+            })?;
+        let non_erc20_topic = format!("{:#x}", B256::repeat_byte(0x77));
+        let line_hit = serde_json::json!({
+            "blockNumber": 26_711_901u64,
+            "logs": [{
+                "address": high_pool_ob.contract_address,
+                "topics": [non_erc20_topic],
+                "data": "0x"
+            }]
+        })
+        .to_string();
+        let line_empty = serde_json::json!({
+            "blockNumber": 26_711_902u64,
+            "logs": []
+        })
+        .to_string();
+
+        // 2 unique blocks -> wake rate = (total_pools - 1) * 1 / 2 >= 1.5 -> obligation MUST be required!
+        let logs_2b_unique = scratch.join("p018-2b-unique.jsonl");
+        fs::write(&logs_2b_unique, format!("{line_hit}\n{line_empty}\n"))
+            .map_err(|e| format!("write p018 2b logs: {e}"))?;
+        let r4_2b = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_2b_unique),
+            None,
+            &policy,
+        )?;
+        assert_eq!(
+            r4_2b.log_metrics.as_ref().map(|m| m.blocks_processed),
+            Some(2)
+        );
+        assert!(
+            r4_2b.required_obligations.iter().any(|ob| {
+                ob.contract_address == high_pool_ob.contract_address
+                    && ob.selector == high_pool_ob.selector
+            }),
+            "P0-18: 2-block window with 1 hit must trigger required obligation for {:?}",
+            high_pool_ob
+        );
+
+        // Duplicated empty block line (26711902 repeated) -> MUST fail closed with duplicate block_number Err!
+        let logs_dup_blk = scratch.join("p018-dup-block.jsonl");
+        fs::write(
+            &logs_dup_blk,
+            format!("{line_hit}\n{line_empty}\n{line_empty}\n"),
+        )
+        .map_err(|e| format!("write p018 dup logs: {e}"))?;
+        let err_dup_blk = evaluate_rule4_touch_integrity(
+            &ready_runtime,
+            &adapted_families,
+            &sealed_pkg.sql_tables.edges,
+            full_tb,
+            Some(&active_edge_ids),
+            Some(&logs_dup_blk),
+            None,
+            &policy,
+        )
+        .expect_err("P0-18: duplicate block_number in logs.jsonl MUST fail closed (prevent wake-rate dilution)");
+        assert!(
+            err_dup_blk.contains("duplicate block_number"),
+            "expected duplicate block_number error, got: {err_dup_blk}"
+        );
+
+        // Malformed log address -> MUST fail closed instead of silently skipping!
+        let logs_bad_addr = scratch.join("p018-bad-addr.jsonl");
+        fs::write(
+            &logs_bad_addr,
+            "{\"blockNumber\":26711903,\"logs\":[{\"address\":\"not-a-valid-address\",\"topics\":[],\"data\":\"0x\"}]}\n",
+        )
+        .map_err(|e| format!("write p018 bad addr logs: {e}"))?;
+        let err_bad_addr = mev_core::accept::replay_touch_index_over_logs_jsonl_with_counts(
+            &ready_runtime,
+            &logs_bad_addr,
+        )
+        .expect_err("P0-18: malformed log address MUST fail closed");
+        assert!(
+            err_bad_addr.contains("malformed log address"),
+            "expected malformed log address error, got: {err_bad_addr}"
+        );
+
+        // Malformed log topic -> MUST fail closed instead of silently skipping!
+        let logs_bad_topic = scratch.join("p018-bad-topic.jsonl");
+        fs::write(
+            &logs_bad_topic,
+            format!(
+                "{{\"blockNumber\":26711904,\"logs\":[{{\"address\":\"{}\",\"topics\":[\"0xdeadbeef\"],\"data\":\"0x\"}}]}}\n",
+                high_pool_ob.contract_address
+            ),
+        )
+        .map_err(|e| format!("write p018 bad topic logs: {e}"))?;
+        let err_bad_topic = mev_core::accept::replay_touch_index_over_logs_jsonl_with_counts(
+            &ready_runtime,
+            &logs_bad_topic,
+        )
+        .expect_err("P0-18: malformed log topic MUST fail closed");
+        assert!(
+            err_bad_topic.contains("malformed log topic"),
+            "expected malformed log topic error, got: {err_bad_topic}"
+        );
     }
 
     // ── P0-19: Claim Gate 3 Strictly Separates Conservation Self-Test from Per-Program Evidence ──
@@ -1299,7 +1555,9 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             natural_surplus_raw: Some("1000".to_string()),
             actual_claimed_raw: Some("1000".to_string()),
             max_rounding_raw_units: Some("2".to_string()),
+            numeric_conservation_verified: true,
             balance_delta_verified: true,
+            legacy_replay_flags_only: false,
             backrun_replay_ok: true,
             pre_state_exact_match: true,
             post_victim_backrun_ok: true,
@@ -1327,7 +1585,9 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             natural_surplus_raw: Some("1000".to_string()),
             actual_claimed_raw: Some("1000".to_string()),
             max_rounding_raw_units: Some("2".to_string()),
+            numeric_conservation_verified: true,
             balance_delta_verified: false,
+            legacy_replay_flags_only: false,
             backrun_replay_ok: true,
             pre_state_exact_match: true,
             post_victim_backrun_ok: true,
@@ -1355,7 +1615,9 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             natural_surplus_raw: Some("1000".to_string()),
             actual_claimed_raw: Some("1005".to_string()),
             max_rounding_raw_units: Some("2".to_string()),
+            numeric_conservation_verified: false,
             balance_delta_verified: true,
+            legacy_replay_flags_only: false,
             backrun_replay_ok: true,
             pre_state_exact_match: true,
             post_victim_backrun_ok: true,
@@ -1373,7 +1635,94 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
         )?;
         assert!(!rep_overclaim.gate3.all_programs_verified && !rep_overclaim.gate3.passed);
 
-        // (e) Valid real conservation + balance-delta proof matching exact program identity -> PASS!
+        // (e) Astra Round 2 exact P0-19 counterexample:
+        //     Claim program extracted from frozen Stage 0 receipt (and synthetic equivalent) with
+        //     `backrun_ok=pre_ok=post_ok=true`, `witness_tx_hash=Some(...)`, and
+        //     `natural_surplus_raw=None, actual_claimed_raw=None` MUST have
+        //     `numeric_conservation_verified == false`, `balance_delta_verified == false`,
+        //     `legacy_replay_flags_only == true`, AND fail strict Gate 3!
+        let extracted_legacy = mev_core::accept::extract_claim_program_evidences_from_sealed_receipt(
+            &sealed_receipt_json,
+            &adapted_claims,
+        );
+        assert_eq!(extracted_legacy.len(), 1);
+        assert_eq!(extracted_legacy[0].natural_surplus_raw, None);
+        assert_eq!(extracted_legacy[0].actual_claimed_raw, None);
+        assert!(!extracted_legacy[0].numeric_conservation_verified);
+        assert!(!extracted_legacy[0].balance_delta_verified);
+        assert!(extracted_legacy[0].legacy_replay_flags_only);
+        assert!(
+            extracted_legacy[0].backrun_replay_ok
+                && extracted_legacy[0].pre_state_exact_match
+                && extracted_legacy[0].post_victim_backrun_ok
+                && extracted_legacy[0].witness_tx_hash.is_some()
+        );
+        let rep_legacy = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &extracted_legacy,
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(
+            !rep_legacy.gate3.all_programs_verified
+                && !rep_legacy.gate3.passed
+                && !rep_legacy.passed,
+            "P0-19: legacy replay flags without numeric conservation MUST FAIL strict Gate 3!"
+        );
+        assert_eq!(
+            rep_legacy.gate3.legacy_unverified_numeric_conservation_program_ids,
+            vec![claim_prog_id.clone()]
+        );
+        assert!(
+            rep_legacy
+                .gate3
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("unverified_numeric_conservation")),
+            "expected unverified_numeric_conservation reason, got {:?}",
+            rep_legacy.gate3.failure_reasons
+        );
+
+        // Even if a caller manually forces `balance_delta_verified = true` & `numeric_conservation_verified = true`
+        // while `natural_surplus_raw = None, actual_claimed_raw = None`, Gate 3 STILL rejects it fail-closed!
+        let forged_none_ev = ClaimProgramVerificationEvidence {
+            selector: claim_fam.selector.clone(),
+            program_id: claim_prog_id.clone(),
+            program_key: claim_prog_key.clone(),
+            program_hash: claim_prog_hash.clone(),
+            claim_schema_version: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+            natural_surplus_raw: None,
+            actual_claimed_raw: None,
+            max_rounding_raw_units: None,
+            numeric_conservation_verified: true,
+            balance_delta_verified: true,
+            legacy_replay_flags_only: false,
+            backrun_replay_ok: true,
+            pre_state_exact_match: true,
+            post_victim_backrun_ok: true,
+            witness_tx_hash: Some(format!("0x{}", "44".repeat(32))),
+            failure_reason: None,
+        };
+        let rep_forged = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &[forged_none_ev],
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(
+            !rep_forged.gate3.all_programs_verified
+                && !rep_forged.gate3.passed
+                && !rep_forged.passed,
+            "P0-19: missing numeric conservation raw amounts MUST FAIL strict Gate 3 even if booleans are set!"
+        );
+
+        // (f) Valid real conservation + balance-delta proof matching exact program identity -> PASS!
         let valid_ev = ClaimProgramVerificationEvidence {
             selector: claim_fam.selector.clone(),
             program_id: claim_prog_id.clone(),
@@ -1383,7 +1732,9 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
             natural_surplus_raw: Some("1000".to_string()),
             actual_claimed_raw: Some("999".to_string()),
             max_rounding_raw_units: Some("2".to_string()),
+            numeric_conservation_verified: true,
             balance_delta_verified: true,
+            legacy_replay_flags_only: false,
             backrun_replay_ok: true,
             pre_state_exact_match: true,
             post_victim_backrun_ok: true,
@@ -1407,6 +1758,53 @@ fn e2e_9_negative_acceptance_matrix_p0_14_through_p0_19() -> Result<(), String> 
         assert_eq!(
             rep_valid.gate3.verified_program_ids,
             vec![claim_prog_id.clone()]
+        );
+        assert!(
+            rep_valid
+                .gate3
+                .legacy_unverified_numeric_conservation_program_ids
+                .is_empty()
+        );
+
+        // (g) Receipt JSON that carries real numeric conservation + balanceDeltaVerified extracts cleanly and PASSES!
+        let mut numeric_receipt = sealed_receipt_json.clone();
+        if let Some(progs) = numeric_receipt
+            .get_mut("families")
+            .and_then(|f| f.get_mut(&claim_fam.selector))
+            .and_then(|r| r.get_mut("programs"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for p in progs {
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("naturalSurplusRaw".to_string(), serde_json::json!("1000"));
+                    obj.insert("actualClaimedRaw".to_string(), serde_json::json!("999"));
+                    obj.insert("maxRoundingRawUnits".to_string(), serde_json::json!("2"));
+                    obj.insert("balanceDeltaVerified".to_string(), serde_json::json!(true));
+                }
+            }
+        }
+        let extracted_numeric =
+            mev_core::accept::extract_claim_program_evidences_from_sealed_receipt(
+                &numeric_receipt,
+                &adapted_claims,
+            );
+        assert_eq!(extracted_numeric.len(), 1);
+        assert!(extracted_numeric[0].numeric_conservation_verified);
+        assert!(extracted_numeric[0].balance_delta_verified);
+        assert!(!extracted_numeric[0].legacy_replay_flags_only);
+        let rep_extracted_numeric = evaluate_claim_acceptance_gates(
+            &ready_runtime,
+            &adapted_claims,
+            &extracted_numeric,
+            Some(&claim_manifest),
+            None,
+            26_708_786,
+            386,
+        )?;
+        assert!(
+            rep_extracted_numeric.gate3.all_programs_verified
+                && rep_extracted_numeric.gate3.passed
+                && rep_extracted_numeric.passed
         );
     }
 

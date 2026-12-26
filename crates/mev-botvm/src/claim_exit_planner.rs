@@ -106,6 +106,7 @@ pub fn exit_edges_from_block_snapshot(
     let mut edges = Vec::new();
     for rec in &topo.edges {
         if rec.is_standby
+            || !rec.conversion
             || rec.leaves_standing_position
             || topo.standby_edge_ids.contains(&rec.edge_id)
             || overlay.disabled_edge_ids.contains(&rec.edge_id)
