@@ -49,15 +49,19 @@ use crate::state_db::{
     BlockPrestateUnwind, L0Overlay, MdbxBatchTx, PreAccountPatch, StateDb, StateDbError,
     StateDbView, VerifiedReadMode,
 };
+use crate::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use crate::revm_types::{
-    self, WireBundleId, WireCallOutcome, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput,
-    WireMdbxDirtyEdgeOutcome, WireMdbxDirtyEdgeReq, WireMdbxDirtyEdgeResp, WireMdbxR2CallInput,
-    WireMdbxR2EnvelopeInput, WireMdbxR2EnvelopeOutcome, WireMdbxR2Req, WireMdbxR2Resp,
-    WireMdbxR3aBestSummary, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput, WireMdbxR3aCycleOutcome,
-    WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
-    WireMdbxR3aTwoStageConfig, WireMdbxR3aTwoStageSummary, WireR3aAmount, WireR3aExecFields,
-    WireR3aExplicitCall, WireTargetEnv, MAX_TOUCHED_ACCOUNTS, MAX_WITNESSED_SLOTS,
+    self, WireBundleId, WireCallOutcome, WireEnvelopeOutcome, WireMdbxAccountOverride,
+    WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeOutcome, WireMdbxDirtyEdgeReq, WireMdbxDirtyEdgeResp,
+    WireMdbxR2CallInput, WireMdbxR2EnvelopeInput, WireMdbxR2EnvelopeOutcome, WireMdbxR2Req,
+    WireMdbxR2Resp, WireMdbxR3aBestSummary, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
+    WireMdbxR3aCycleOutcome, WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp,
+    WireMdbxR3aTrialOutcome, WireMdbxR3aTwoStageConfig, WireMdbxR3aTwoStageSummary, WireMissInfo,
+    WireR3aAmount, WireR3aExecFields, WireR3aExplicitCall, WireTargetEnv, WireVictimTxLog,
+    WireVictimTxSimOutcome, WireVictimTxSimReq, MAX_TOUCHED_ACCOUNTS, MAX_WITNESSED_SLOTS,
+    MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
 };
+use crate::victim_tx::{build_victim_call_input_tx, decode_revert_reason, decode_signed_raw_tx};
 
 /// 4-core co-hosted unified thread pool budget (v2.5 master spec, P0-05):
 /// - `shared_hot_pool()` (`mev-hot-*`): strictly 4 threads shared across Closure + MDBX R1/R2/R3a + live dirty edges
@@ -3268,6 +3272,38 @@ fn ensure_non_empty_reason(fallback: &'static str, msg: String) -> String {
 #[inline]
 fn format_state_db_err(err: &StateDbError) -> String {
     ensure_non_empty_reason("mdbx_read_txn_error", err.structured_reason())
+}
+
+#[inline]
+fn state_db_error_to_wire_miss(err: &StateDbError) -> Option<WireMissInfo> {
+    match err {
+        StateDbError::MissingSeededState {
+            kind,
+            address,
+            slot,
+        } => {
+            let kind_tag = match *kind {
+                "account" => MISS_KIND_ACCOUNT,
+                "code" => MISS_KIND_CODE,
+                "storage" => MISS_KIND_STORAGE,
+                "block_hash" => MISS_KIND_BLOCK_HASH,
+                _ => return None,
+            };
+            Some(WireMissInfo {
+                kind: kind_tag,
+                message: err.to_string(),
+                address: *address,
+                slot: *slot,
+            })
+        }
+        StateDbError::MissingBlockHash(number) => Some(WireMissInfo {
+            kind: MISS_KIND_BLOCK_HASH,
+            message: format!("missing block hash for block {number}"),
+            address: None,
+            slot: Some(U256::from(*number)),
+        }),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -8217,16 +8253,501 @@ impl RevmCoreInner {
         bundle_id: &str,
         code_hex: &str,
     ) -> std::result::Result<bool, String> {
-        let norm = bundle_id.trim().to_ascii_lowercase();
         let bytes = parse_hex_bytes(code_hex)?;
-        let bc = build_bytecode(bytes)?;
+        self.register_code_bundle_bytes_inproc(bundle_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Register raw contract bytecode bytes under normalized `bundle_id` (and cache by code hash
+    /// in `StateDb`).
+    pub fn register_code_bundle_bytes_inproc(
+        &self,
+        bundle_id: &str,
+        code_bytes: &[u8],
+    ) -> std::result::Result<B256, String> {
+        let norm = bundle_id.trim().to_ascii_lowercase();
+        let bc = build_bytecode(code_bytes.to_vec())?;
         let h = self.state_db.cache_bytecode(bc.clone());
         let mut bundles = self
             .code_bundles
             .write()
             .unwrap_or_else(|e| e.into_inner());
         Arc::make_mut(&mut *bundles).insert(norm, (h, bc));
-        Ok(true)
+        Ok(h)
+    }
+
+    /// Execute a batch of R2 envelopes in parallel on `shared_hot_pool()` against
+    /// `StrictSeededStateDbView`, reporting structured `WireMissInfo` (`MISS_KIND_ACCOUNT`,
+    /// `MISS_KIND_CODE`, `MISS_KIND_STORAGE`, `MISS_KIND_BLOCK_HASH`) whenever an envelope reads
+    /// state not yet seeded into `StateDb`.
+    ///
+    /// Reuses `RevmCoreInner`'s SINGLE `build_block_env_wire`, `SpecId`, `L0Overlay`, `CacheDB`,
+    /// `shared_hot_pool()`, and EVM execution core — ZERO second REVM engine or thread pool.
+    pub fn execute_envelopes_demand_fetch_inproc(
+        &self,
+        req: &WireMdbxR2Req,
+    ) -> std::result::Result<Vec<WireEnvelopeOutcome>, String> {
+        let _hot_guard = HotInFlightGuard::enter();
+        let parent_hash = req.parent_hash;
+        let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
+        let deadline = req
+            .deadline_ms_from_now
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+        let mut shared_l0 = L0Overlay::new();
+        let mut missing_bundles = Vec::new();
+        let bundle_snapshot = self.snapshot_code_bundles();
+        for req_id in &req.required_code_bundle_ids {
+            let norm = req_id.normalized_string();
+            if !bundle_snapshot.contains_key(&norm) {
+                missing_bundles.push(norm);
+            }
+        }
+        apply_wire_overrides_to_l0(
+            &mut shared_l0,
+            &req.shared_state_overrides,
+            &bundle_snapshot,
+            &mut missing_bundles,
+        )?;
+
+        let mut parsed_envs = Vec::with_capacity(req.envelopes.len());
+        for env in &req.envelopes {
+            let env_l0 = if env.state_overrides.is_empty() {
+                None
+            } else {
+                let mut l0 = shared_l0.clone();
+                apply_wire_overrides_to_l0(
+                    &mut l0,
+                    &env.state_overrides,
+                    &bundle_snapshot,
+                    &mut missing_bundles,
+                )?;
+                Some(l0)
+            };
+            parsed_envs.push((env, env_l0));
+        }
+        if !missing_bundles.is_empty() {
+            missing_bundles.sort();
+            missing_bundles.dedup();
+            return Err(format!(
+                "missing_code_bundle:{}",
+                missing_bundles.join(",")
+            ));
+        }
+
+        // Verify strict seeded L1 snapshot exists for parent_hash before dispatching workers.
+        let _ = self
+            .state_db
+            .strict_seeded_view(parent_hash, &shared_l0)
+            .map_err(|e| classify_verify_err(e).2)?;
+
+        let chain_id = req.chain_id;
+        let state_db = Arc::clone(&self.state_db);
+        let threads_used = req
+            .max_threads
+            .unwrap_or(self.max_threads)
+            .clamp(1, self.max_threads);
+
+        let outcomes = run_bounded_parallel_with_init(
+            shared_hot_pool(),
+            parsed_envs.len(),
+            threads_used,
+            || (),
+            |_, env_idx| {
+                let (env, env_l0) = &parsed_envs[env_idx];
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return WireEnvelopeOutcome {
+                        id: env.id.clone(),
+                        ok: false,
+                        timed_out: true,
+                        miss: None,
+                        evm_error: None,
+                        calls: Vec::new(),
+                    };
+                }
+                let base_l0 = env_l0.as_ref().unwrap_or(&shared_l0);
+                let view = match state_db.strict_seeded_view(parent_hash, base_l0) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return WireEnvelopeOutcome {
+                            id: env.id.clone(),
+                            ok: false,
+                            timed_out: false,
+                            miss: state_db_error_to_wire_miss(&err),
+                            evm_error: Some(format_state_db_err(&err)),
+                            calls: Vec::new(),
+                        };
+                    }
+                };
+                let mut db = CacheDB::new(view);
+                let mut out_calls = Vec::with_capacity(env.calls.len());
+                for c in &env.calls {
+                    let intrinsic_gas = tx_intrinsic_gas(c.data.as_ref());
+                    let gas_price = u128::from(c.gas_price.unwrap_or(block_env.basefee));
+                    let tx = TxEnv::builder()
+                        .tx_type(Some(0))
+                        .caller(c.from)
+                        .to(c.to)
+                        .gas_limit(c.gas_limit)
+                        .gas_price(gas_price)
+                        .gas_priority_fee(None)
+                        .value(c.value)
+                        .data(c.data.clone())
+                        .chain_id(Some(chain_id))
+                        .build_fill();
+                    let ctx = Context::mainnet()
+                        .modify_cfg_chained(|cfg| {
+                            cfg.chain_id = chain_id;
+                            cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                            cfg.blob_base_fee_update_fraction = Some(profile.blob_fraction);
+                            cfg.max_blobs_per_tx =
+                                Some(if profile.spec == SpecId::OSAKA { 6 } else { 9 });
+                            cfg.disable_eip3607 = true;
+                            cfg.disable_nonce_check = true;
+                            cfg.tx_chain_id_check = false;
+                        })
+                        .with_block(block_env.clone())
+                        .with_db(&mut db);
+                    let mut evm = ctx.build_mainnet();
+                    match evm.transact(tx) {
+                        Ok(res_and_state) => {
+                            let gas_used = res_and_state.result.tx_gas_used();
+                            let pre_refund_inner = res_and_state
+                                .result
+                                .gas()
+                                .total_gas_spent()
+                                .saturating_sub(intrinsic_gas);
+                            let co = match &res_and_state.result {
+                                ExecutionResult::Success { output, .. } => WireCallOutcome {
+                                    status_ok: true,
+                                    gas_used,
+                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                    return_data: output.data().clone(),
+                                    error: None,
+                                },
+                                ExecutionResult::Revert { output, .. } => WireCallOutcome {
+                                    status_ok: false,
+                                    gas_used,
+                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                    return_data: output.clone(),
+                                    error: Some("revert".to_string()),
+                                },
+                                ExecutionResult::Halt { reason, .. } => WireCallOutcome {
+                                    status_ok: false,
+                                    gas_used,
+                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                    return_data: Bytes::new(),
+                                    error: Some(format!("halt: {reason:?}")),
+                                },
+                            };
+                            db.commit(res_and_state.state);
+                            out_calls.push(co);
+                        }
+                        Err(EVMError::Database(db_err)) => {
+                            if let Some(miss) = state_db_error_to_wire_miss(&db_err) {
+                                return WireEnvelopeOutcome {
+                                    id: env.id.clone(),
+                                    ok: false,
+                                    timed_out: false,
+                                    miss: Some(miss),
+                                    evm_error: None,
+                                    calls: Vec::new(),
+                                };
+                            }
+                            return WireEnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: false,
+                                miss: None,
+                                evm_error: Some(format_state_db_err(&db_err)),
+                                calls: out_calls,
+                            };
+                        }
+                        Err(err) => {
+                            return WireEnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: false,
+                                miss: None,
+                                evm_error: Some(format_evm_err(&err)),
+                                calls: out_calls,
+                            };
+                        }
+                    }
+                }
+                WireEnvelopeOutcome {
+                    id: env.id.clone(),
+                    ok: true,
+                    timed_out: false,
+                    miss: None,
+                    evm_error: None,
+                    calls: out_calls,
+                }
+            },
+        );
+        Ok(outcomes)
+    }
+
+    /// Execute a single envelope iteratively against `StrictSeededStateDbView`, invoking
+    /// `miss_loader(&miss, self.state_db())` on each `WireMissInfo` until all touched accounts,
+    /// bytecodes, storage slots, and block hashes are seeded into `StateDb` or `max_rounds` is
+    /// reached. Returns `(outcome, rounds_executed, missed_storage_slots)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_envelope_demand_fetch<F>(
+        &self,
+        chain_id: u64,
+        parent_hash: B256,
+        target_env: &WireTargetEnv,
+        blob_base_fee: Option<u128>,
+        local_overrides: &[WireMdbxAccountOverride],
+        calls: &[WireMdbxR2CallInput],
+        max_rounds: usize,
+        mut miss_loader: F,
+    ) -> std::result::Result<(WireEnvelopeOutcome, usize, Vec<(Address, U256)>), String>
+    where
+        F: FnMut(&WireMissInfo, &StateDb) -> std::result::Result<bool, String>,
+    {
+        let rounds_cap = max_rounds.max(1);
+        let mut missed_storage_slots = Vec::new();
+        for round in 1..=rounds_cap {
+            let req = WireMdbxR2Req {
+                chain_id,
+                parent_hash,
+                target_env: target_env.clone(),
+                blob_base_fee,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: Vec::new(),
+                envelopes: vec![WireMdbxR2EnvelopeInput {
+                    id: Some("demand-fetch".to_string()),
+                    state_overrides: local_overrides.to_vec(),
+                    calls: calls.to_vec(),
+                }],
+                max_threads: Some(1),
+                deadline_ms_from_now: None,
+            };
+            let outcomes = self.execute_envelopes_demand_fetch_inproc(&req)?;
+            let Some(outcome) = outcomes.into_iter().next() else {
+                return Err("revm_core demand-fetch returned empty outcomes".to_string());
+            };
+            let Some(ref miss) = outcome.miss else {
+                return Ok((outcome, round, missed_storage_slots));
+            };
+            if miss.kind == MISS_KIND_STORAGE {
+                if let (Some(addr), Some(slot)) = (miss.address, miss.slot) {
+                    missed_storage_slots.push((addr, slot));
+                }
+            }
+            let seeded = miss_loader(miss, &self.state_db)?;
+            if !seeded {
+                return Ok((outcome, round, missed_storage_slots));
+            }
+        }
+        Err(format!(
+            "exceeded max demand-fetch rounds ({rounds_cap})"
+        ))
+    }
+
+    /// In-process R1 victim transaction simulation foundation for all 4 non-StateStream backrun
+    /// modes (`PublicMempool`, `MevBlocker`, `Servo`, `MevShare`).
+    ///
+    /// - Decodes EIP-2718 signed raw RLP transactions (legacy, EIP-2930, EIP-1559, EIP-4844,
+    ///   EIP-7702) via `alloy_rlp` + `secp256k1` sender recovery, OR executes pre-decoded
+    ///   `WireVictimCallInput` when `raw_tx` is empty.
+    /// - Enforces optional `enforce_hot_pool_tier` through `shared_hot_pool_dispatcher()` (R-29)
+    ///   so `PublicMempool` `HotPoolTier::BestEffortMempool` never starves `HighPriority` streams.
+    /// - Executes against verified `StateDb` + `L0Overlay` in `CacheDB`, capturing complete
+    ///   `CanonicalStateDiff`, sorted `touched_addresses`, emitted `logs`, and exact `tx_hash`.
+    pub fn simulate_victim_tx_inproc(
+        &self,
+        req: &WireVictimTxSimReq,
+    ) -> std::result::Result<WireVictimTxSimOutcome, String> {
+        self.simulate_victim_tx_with_dispatcher(req, shared_hot_pool_dispatcher())
+    }
+
+    /// Same as [`RevmCoreInner::simulate_victim_tx_inproc`] with an explicit [`HotPoolDispatcher`]
+    /// (used for isolated R-29 admission control verification in tests).
+    pub fn simulate_victim_tx_with_dispatcher(
+        &self,
+        req: &WireVictimTxSimReq,
+        dispatcher: &HotPoolDispatcher,
+    ) -> std::result::Result<WireVictimTxSimOutcome, String> {
+        if let Some(tier) = req.enforce_hot_pool_tier {
+            dispatcher
+                .install(tier, || self.simulate_victim_tx_inproc_inner(req))
+                .map_err(|rejected| format!("hot_pool_rejected:{rejected:?}"))?
+        } else {
+            let _hot_guard = HotInFlightGuard::enter();
+            shared_hot_pool().install(|| self.simulate_victim_tx_inproc_inner(req))
+        }
+    }
+
+    fn simulate_victim_tx_inproc_inner(
+        &self,
+        req: &WireVictimTxSimReq,
+    ) -> std::result::Result<WireVictimTxSimOutcome, String> {
+        let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
+        let decoded = if !req.raw_tx.is_empty() {
+            decode_signed_raw_tx(req.raw_tx.as_ref(), req.chain_id)?
+        } else if let Some(ref call_in) = req.call_input {
+            build_victim_call_input_tx(call_in, req.chain_id, req.parent_hash, block_env.basefee)
+        } else {
+            return Err(
+                "simulate_victim_tx_inproc: both raw_tx and call_input are empty".to_string(),
+            );
+        };
+
+        let mode = self
+            .state_db
+            .verify_tip_for_parent(req.parent_hash)
+            .map_err(|e| classify_verify_err(e).2)?;
+
+        let mut l0 = L0Overlay::new();
+        let mut missing_bundles = Vec::new();
+        {
+            let bundles = self.snapshot_code_bundles();
+            apply_wire_overrides_to_l0(&mut l0, &req.base_overrides, &bundles, &mut missing_bundles)?;
+        }
+        if !missing_bundles.is_empty() {
+            missing_bundles.sort();
+            missing_bundles.dedup();
+            return Err(format!(
+                "missing_code_bundle:{}",
+                missing_bundles.join(",")
+            ));
+        }
+
+        let batch_tx = self
+            .state_db
+            .open_batch_tx(&mode)
+            .map_err(|e| classify_verify_err(e).2)?;
+        let view = self.state_db.view_with_verified_mode_and_tx(
+            req.parent_hash,
+            mode,
+            &l0,
+            batch_tx.as_ref(),
+        );
+        let mut db = CacheDB::new(view);
+
+        let ctx = Context::mainnet()
+            .modify_cfg_chained(|cfg| {
+                cfg.chain_id = req.chain_id;
+                cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                cfg.blob_base_fee_update_fraction = Some(profile.blob_fraction);
+                cfg.max_blobs_per_tx = Some(if profile.spec == SpecId::OSAKA { 6 } else { 9 });
+                cfg.disable_eip3607 = true;
+                cfg.disable_nonce_check = true;
+                cfg.disable_balance_check = true;
+                cfg.disable_base_fee = true;
+                cfg.disable_block_gas_limit = true;
+                cfg.tx_chain_id_check = false;
+            })
+            .with_block(block_env)
+            .with_db(&mut db);
+        let mut evm = ctx.build_mainnet();
+
+        let res_and_state = evm
+            .transact(decoded.tx_env)
+            .map_err(|err| format_evm_err(&err))?;
+        let gas_used = res_and_state.result.tx_gas_used();
+
+        let (status, reverted, revert_reason, raw_logs) = match &res_and_state.result {
+            ExecutionResult::Success { logs, .. } => (true, false, None, logs.as_slice()),
+            ExecutionResult::Revert { output, .. } => (
+                false,
+                true,
+                Some(decode_revert_reason(output.as_ref())),
+                &[][..],
+            ),
+            ExecutionResult::Halt { reason, .. } => (
+                false,
+                false,
+                Some(format!("halt: {reason:?}")),
+                &[][..],
+            ),
+        };
+
+        let mut touched_set: HashSet<Address> = HashSet::new();
+        let mut logs = Vec::with_capacity(raw_logs.len());
+        for l in raw_logs {
+            touched_set.insert(l.address);
+            logs.push(WireVictimTxLog {
+                address: l.address,
+                topics: l.data.topics().to_vec(),
+                data: l.data.data.clone(),
+            });
+        }
+
+        let mut state_diff = CanonicalStateDiff::default();
+        for (&addr, acc) in &res_and_state.state {
+            if !acc.is_touched() {
+                continue;
+            }
+            if acc.is_selfdestructed() {
+                touched_set.insert(addr);
+                state_diff.accounts.insert(
+                    addr,
+                    StateDiffAccountOverride {
+                        slots: BTreeMap::new(),
+                        balance: Some(U256::ZERO),
+                        nonce: Some(0),
+                        code: Some(Vec::new()),
+                        state_clear: true,
+                        has_unknown_override: false,
+                    },
+                );
+                continue;
+            }
+
+            let orig = acc.original_info();
+            let bal_changed = acc.is_created() || acc.info.balance != orig.balance;
+            let nonce_changed = acc.is_created() || acc.info.nonce != orig.nonce;
+            let code_changed = acc.is_created() || acc.info.code_hash != orig.code_hash;
+
+            let mut entry = StateDiffAccountOverride::default();
+            if bal_changed {
+                entry.balance = Some(acc.info.balance);
+            }
+            if nonce_changed {
+                entry.nonce = Some(acc.info.nonce);
+            }
+            if code_changed {
+                if acc.info.code_hash == KECCAK_EMPTY || acc.info.code_hash == B256::ZERO {
+                    entry.code = Some(Vec::new());
+                } else if let Some(ref code) = acc.info.code {
+                    entry.code = Some(code.original_bytes().to_vec());
+                } else if let Ok(code) = db.code_by_hash(acc.info.code_hash) {
+                    entry.code = Some(code.original_bytes().to_vec());
+                }
+            }
+            for (&slot, slot_val) in &acc.storage {
+                if slot_val.is_changed() {
+                    entry.slots.insert(
+                        B256::from(slot.to_be_bytes::<32>()),
+                        B256::from(slot_val.present_value.to_be_bytes::<32>()),
+                    );
+                }
+            }
+
+            if bal_changed || nonce_changed || code_changed || !entry.slots.is_empty() {
+                touched_set.insert(addr);
+                state_diff.accounts.insert(addr, entry);
+            }
+        }
+
+        let mut touched_addresses: Vec<Address> = touched_set.into_iter().collect();
+        touched_addresses.sort_unstable();
+
+        Ok(WireVictimTxSimOutcome {
+            ok: true,
+            status,
+            reverted,
+            gas_used,
+            revert_reason,
+            state_diff,
+            touched_addresses,
+            logs,
+            tx_hash: decoded.tx_hash,
+        })
     }
 
     pub fn run_dirty_edges_inproc(
@@ -15222,5 +15743,565 @@ mod tests {
         let p3 = disp.try_acquire(HotPoolTier::BestEffortMempool).unwrap();
         assert_eq!(p3.tier(), HotPoolTier::BestEffortMempool);
         drop(p3);
+    }
+
+    #[test]
+    fn a1_revm_core_demand_fetch_miss_learning_parity() {
+        let parent_num = 26_700_000u64;
+        let parent_hash = B256::repeat_byte(0x55);
+        let lookback_num = parent_num - 1;
+        let lookback_hash = B256::repeat_byte(0x77);
+
+        let caller = Address::repeat_byte(0x11);
+        let contract = Address::repeat_byte(0x22);
+        let coinbase = Address::repeat_byte(0x33);
+
+        // Contract bytecode:
+        //   slot0 = SLOAD(0)
+        //   slot1 = SLOAD(1)
+        //   bh    = BLOCKHASH(NUMBER - 1)   // reads lookback_num
+        //   sum   = slot0 + slot1 + (bh & 0xffff)
+        //   MSTORE(0, sum); RETURN(0, 32)
+        let mut code = Vec::new();
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x54, // PUSH1 0; SLOAD -> [s0]
+            0x60, 0x01, 0x54, // PUSH1 1; SLOAD -> [s1, s0]
+            0x01,             // ADD            -> [s0+s1]
+            0x60, 0x01, 0x43, 0x03, // PUSH1 1; NUMBER; SUB -> [number-1, s0+s1]
+            0x40,             // BLOCKHASH      -> [bh, s0+s1]
+            0x61, 0xff, 0xff, // PUSH2 0xffff   -> [0xffff, bh, s0+s1]
+            0x16,             // AND            -> [bh&0xffff, s0+s1]
+            0x01,             // ADD            -> [sum]
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 32; PUSH1 0; RETURN
+        ]);
+        let contract_bc = build_bytecode(code.clone()).unwrap();
+        let contract_code_hash = contract_bc.hash_slow();
+
+        // Backing offline store (only discovered on demand via miss_loader!).
+        let mut backing_accounts: HashMap<Address, Option<(AccountInfo, Option<Bytecode>)>> =
+            HashMap::new();
+        backing_accounts.insert(
+            caller,
+            Some((
+                AccountInfo {
+                    balance: U256::from(10_000_000_000_000_000_000u128),
+                    nonce: 3,
+                    code_hash: KECCAK_EMPTY,
+                    code: None,
+                    account_id: None,
+                },
+                None,
+            )),
+        );
+        backing_accounts.insert(
+            contract,
+            Some((
+                AccountInfo {
+                    balance: U256::ZERO,
+                    nonce: 1,
+                    code_hash: contract_code_hash,
+                    code: None,
+                    account_id: None,
+                },
+                Some(contract_bc.clone()),
+            )),
+        );
+        backing_accounts.insert(coinbase, None);
+
+        let mut backing_storage: HashMap<(Address, U256), U256> = HashMap::new();
+        backing_storage.insert((contract, U256::from(0u64)), U256::from(1_000u64));
+        backing_storage.insert((contract, U256::from(1u64)), U256::from(2_500u64));
+
+        let mut backing_hashes: HashMap<u64, B256> = HashMap::new();
+        backing_hashes.insert(lookback_num, lookback_hash);
+
+        let target_env = WireTargetEnv {
+            number: parent_num,
+            timestamp: 1_798_000_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: coinbase,
+            prevrandao: Some(B256::ZERO),
+            excess_blob_gas: 0,
+        };
+        let call = WireMdbxR2CallInput {
+            from: caller,
+            to: contract,
+            data: Bytes::new(),
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            gas_price: Some(1_000_000_000),
+        };
+
+        // 1. Run demand-fetch miss-learning on an EMPTY memory-only RevmCoreInner!
+        let demand_core = RevmCoreInner::new_memory_only_inproc(2).unwrap();
+        demand_core
+            .state_db()
+            .init_memory_block_state(parent_num, parent_hash, &[]);
+
+        let mut acct_misses = Vec::new();
+        let mut slot_misses = Vec::new();
+        let mut bh_misses = Vec::new();
+
+        let (outcome, rounds, observed_slots) = demand_core
+            .execute_envelope_demand_fetch(
+                1,
+                parent_hash,
+                &target_env,
+                None,
+                &[],
+                std::slice::from_ref(&call),
+                32,
+                |miss, state_db| match miss.kind {
+                    MISS_KIND_ACCOUNT => {
+                        let addr = miss.address.expect("account miss address");
+                        acct_misses.push(addr);
+                        let (info_opt, bc_opt) = backing_accounts
+                            .get(&addr)
+                            .and_then(|v| v.clone())
+                            .map(|(i, b)| (Some(i), b))
+                            .unwrap_or((None, None));
+                        state_db
+                            .insert_memory_account(parent_hash, addr, info_opt, bc_opt)
+                            .map_err(|e| e.to_string())?;
+                        Ok(true)
+                    }
+                    MISS_KIND_STORAGE => {
+                        let addr = miss.address.expect("storage miss addr");
+                        let slot = miss.slot.expect("storage miss slot");
+                        slot_misses.push((addr, slot));
+                        let val = backing_storage.get(&(addr, slot)).copied().unwrap_or(U256::ZERO);
+                        state_db
+                            .insert_memory_storage(parent_hash, addr, slot, val)
+                            .map_err(|e| e.to_string())?;
+                        Ok(true)
+                    }
+                    MISS_KIND_BLOCK_HASH => {
+                        let bn = u64::try_from(miss.slot.expect("block hash number")).unwrap();
+                        bh_misses.push(bn);
+                        let h = backing_hashes.get(&bn).copied().unwrap_or(B256::ZERO);
+                        state_db
+                            .insert_memory_block_hash(parent_hash, bn, h)
+                            .map_err(|e| e.to_string())?;
+                        Ok(true)
+                    }
+                    other => Err(format!("unexpected miss kind {other}")),
+                },
+            )
+            .expect("demand-fetch must succeed");
+
+        assert!(outcome.ok);
+        assert!(outcome.miss.is_none());
+        assert!(rounds >= 5, "expected multi-round miss-learning, got {rounds}");
+        assert!(acct_misses.contains(&caller));
+        assert!(acct_misses.contains(&contract));
+        assert_eq!(
+            slot_misses,
+            vec![(contract, U256::from(0u64)), (contract, U256::from(1u64))]
+        );
+        assert_eq!(observed_slots, slot_misses);
+        assert_eq!(bh_misses, vec![lookback_num]);
+
+        let expected_sum = U256::from(1_000u64 + 2_500u64 + 0x7777u64);
+        assert_eq!(outcome.calls.len(), 1);
+        assert!(outcome.calls[0].status_ok);
+        assert_eq!(
+            U256::from_be_slice(&outcome.calls[0].return_data[..32]),
+            expected_sum
+        );
+
+        // 2. Re-running on the same demand_core finishes in 1 round with 0 new misses.
+        let (outcome2, rounds2, observed2) = demand_core
+            .execute_envelope_demand_fetch(
+                1,
+                parent_hash,
+                &target_env,
+                None,
+                &[],
+                std::slice::from_ref(&call),
+                8,
+                |_miss, _| Err("expected zero misses on warm StateDb".to_string()),
+            )
+            .expect("warm re-run must finish with zero misses");
+        assert_eq!(rounds2, 1);
+        assert!(observed2.is_empty());
+        assert_eq!(outcome2.calls[0].return_data, outcome.calls[0].return_data);
+
+        // 3. Exact parity against RevmCoreInner::execute_r2_probes_core on fully pre-seeded StateDb.
+        let full_core = RevmCoreInner::new_memory_only_inproc(2).unwrap();
+        full_core.state_db().seed_verified_block_state(
+            parent_num,
+            parent_hash,
+            backing_accounts
+                .iter()
+                .map(|(&a, v)| (a, v.as_ref().map(|(i, _)| i.clone()))),
+            backing_storage.iter().map(|(&k, &v)| (k, v)),
+            vec![(contract_code_hash, contract_bc)],
+            &[(lookback_num, lookback_hash)],
+        );
+        let full_resp = full_core
+            .execute_r2_probes_core(&WireMdbxR2Req {
+                chain_id: 1,
+                parent_hash,
+                target_env,
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: Vec::new(),
+                envelopes: vec![WireMdbxR2EnvelopeInput {
+                    id: Some("parity".to_string()),
+                    state_overrides: Vec::new(),
+                    calls: vec![call],
+                }],
+                max_threads: Some(1),
+                deadline_ms_from_now: None,
+            })
+            .expect("full_core execute_r2_probes_core must succeed");
+        assert!(full_resp.ok);
+        assert_eq!(
+            full_resp.outcomes[0].calls[0].return_data,
+            outcome.calls[0].return_data
+        );
+        assert_eq!(
+            full_resp.outcomes[0].calls[0].gas_used,
+            outcome.calls[0].gas_used
+        );
+    }
+
+    #[test]
+    fn r1_simulate_victim_tx_inproc_eip1559_diff_logs_touched_and_revert() {
+        use alloy_primitives::{address, b256};
+
+        let parent_num = 26_700_100u64;
+        let parent_hash = B256::repeat_byte(0x99);
+        let sender = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        let pool = Address::repeat_byte(0x22);
+        let reverter = Address::repeat_byte(0x33);
+        let coinbase = Address::repeat_byte(0x44);
+        let log_topic = B256::repeat_byte(0xaa);
+
+        // Pool bytecode:
+        //   val = CALLDATALOAD(4); SSTORE(0, val); MSTORE(0, val);
+        //   LOG1(0, 32, 0xaa..aa); RETURN(0, 32)
+        let mut pool_code = vec![
+            0x60, 0x04, 0x35, // PUSH1 4; CALLDATALOAD
+            0x80, 0x60, 0x00, 0x55, // DUP1; PUSH1 0; SSTORE
+            0x80, 0x60, 0x00, 0x52, // DUP1; PUSH1 0; MSTORE
+            0x7f, // PUSH32 log_topic
+        ];
+        pool_code.extend_from_slice(log_topic.as_slice());
+        pool_code.extend_from_slice(&[
+            0x60, 0x20, 0x60, 0x00, 0xa1, // PUSH1 32; PUSH1 0; LOG1
+            0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 32; PUSH1 0; RETURN
+        ]);
+        let pool_bc = build_bytecode(pool_code).unwrap();
+        let pool_ch = pool_bc.hash_slow();
+
+        // Reverter bytecode: CODECOPY(0, 12, 100) + REVERT(0, 100) with Error("INSUFFICIENT_OUTPUT")
+        let mut rev_code = vec![
+            0x60, 0x64, 0x60, 0x0c, 0x60, 0x00, 0x39, // CODECOPY
+            0x60, 0x64, 0x60, 0x00, 0xfd, // REVERT
+            0x08, 0xc3, 0x79, 0xa0, // Error(string) selector
+        ];
+        rev_code.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        rev_code.extend_from_slice(&U256::from(19u64).to_be_bytes::<32>());
+        let mut msg_word = [0u8; 32];
+        msg_word[..19].copy_from_slice(b"INSUFFICIENT_OUTPUT");
+        rev_code.extend_from_slice(&msg_word);
+        let rev_bc = build_bytecode(rev_code).unwrap();
+        let rev_ch = rev_bc.hash_slow();
+
+        let core = RevmCoreInner::new_memory_only_inproc(2).unwrap();
+        core.state_db().seed_verified_block_state(
+            parent_num,
+            parent_hash,
+            vec![
+                (
+                    sender,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 7,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    pool,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: pool_ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    reverter,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: rev_ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![((pool, U256::ZERO), U256::from(1u64))],
+            vec![(pool_ch, pool_bc), (rev_ch, rev_bc)],
+            &[],
+        );
+
+        let target_env = WireTargetEnv {
+            number: parent_num + 1,
+            timestamp: 1_798_000_012,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: coinbase,
+            prevrandao: Some(B256::ZERO),
+            excess_blob_gas: 0,
+        };
+
+        // 1. Real signed EIP-1559 tx calling `pool` with value 0x123456.
+        let raw_ok = Bytes::from(
+            hex::decode("02f8c9010784773594008506fc23ac0083030d4094222222222222222222222222222222222222222280a4111111110000000000000000000000000000000000000000000000000000000000123456f838f7942222222222222222222222222222222222222222e1a0000000000000000000000000000000000000000000000000000000000000000001a092135b29beeabb8f354e78167f2172569bfd00f054b531c101b026e0d7ca50c7a01f4f169498a8712ebd8292f87a21f3dad56946e93b900a2af62dee9a3b25ad99")
+                .unwrap(),
+        );
+        let out = core
+            .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                chain_id: 1,
+                parent_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                raw_tx: raw_ok,
+                call_input: None,
+                base_overrides: Vec::new(),
+                enforce_hot_pool_tier: Some(HotPoolTier::HighPriority),
+            })
+            .expect("signed EIP-1559 victim tx simulation must succeed");
+
+        assert!(out.ok);
+        assert!(out.status);
+        assert!(!out.reverted);
+        assert!(out.revert_reason.is_none());
+        assert!(out.gas_used > 21_000);
+        assert_eq!(
+            out.tx_hash,
+            b256!("ea886ebf57a61ae04ef61526ccf31ce459c7f93685f3c4698a4f04a647e21e71")
+        );
+
+        let expected_slot_val = B256::from(U256::from(0x123456u64).to_be_bytes::<32>());
+        let pool_diff = out
+            .state_diff
+            .accounts
+            .get(&pool)
+            .expect("pool storage mutation must be captured in CanonicalStateDiff");
+        assert_eq!(pool_diff.slots.get(&B256::ZERO), Some(&expected_slot_val));
+        assert!(
+            !pool_diff.has_non_storage_override(),
+            "pool only mutated storage; balance/nonce/code must remain None for witness compatibility"
+        );
+        let sender_diff = out
+            .state_diff
+            .accounts
+            .get(&sender)
+            .expect("sender nonce/balance mutation must be captured");
+        assert_eq!(sender_diff.nonce, Some(8));
+        assert!(sender_diff.balance.is_some());
+
+        assert_eq!(out.logs.len(), 1);
+        assert_eq!(out.logs[0].address, pool);
+        assert_eq!(out.logs[0].topics, vec![log_topic]);
+        assert_eq!(out.logs[0].data.as_ref(), expected_slot_val.as_slice());
+
+        assert!(out.touched_addresses.contains(&pool));
+        assert!(out.touched_addresses.contains(&sender));
+        assert!(out.touched_addresses.windows(2).all(|w| w[0] < w[1]));
+
+        // 2. Real signed reverting EIP-1559 tx calling `reverter`.
+        let raw_rev = Bytes::from(
+            hex::decode("02f8700108843b9aca008506fc23ac0083030d409433333333333333333333333333333333333333338084deadbeefc080a04f375c4fba2ce5f5f8c18367d16e4019ed6f7a4465702a0f4c8f95c30dbd6856a04647b2ebdd445786cf5862c8c2da25e58af6ab80b48cad75634bfa046b9d34fd")
+                .unwrap(),
+        );
+        let rev_out = core
+            .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                chain_id: 1,
+                parent_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                raw_tx: raw_rev,
+                call_input: None,
+                base_overrides: Vec::new(),
+                enforce_hot_pool_tier: None,
+            })
+            .expect("reverting victim tx must simulate cleanly");
+        assert!(rev_out.ok);
+        assert!(!rev_out.status);
+        assert!(rev_out.reverted);
+        assert_eq!(
+            rev_out.revert_reason.as_deref(),
+            Some("revert: INSUFFICIENT_OUTPUT")
+        );
+        assert!(rev_out.logs.is_empty());
+
+        // 3. Pre-decoded WireVictimCallInput fallback (MEV-Share / simulated hint) with base_overrides.
+        let mut hint_cd = vec![0x11, 0x11, 0x11, 0x11];
+        hint_cd.extend_from_slice(&U256::from(0xabcdefu64).to_be_bytes::<32>());
+        let hint_out = core
+            .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                chain_id: 1,
+                parent_hash,
+                target_env,
+                blob_base_fee: None,
+                raw_tx: Bytes::new(),
+                call_input: Some(revm_types::WireVictimCallInput {
+                    from: sender,
+                    to: Some(pool),
+                    data: Bytes::from(hint_cd),
+                    value: U256::ZERO,
+                    gas_limit: 200_000,
+                    gas_price: Some(15_000_000_000),
+                    nonce: Some(7),
+                }),
+                base_overrides: Vec::new(),
+                enforce_hot_pool_tier: Some(HotPoolTier::HighPriority),
+            })
+            .expect("WireVictimCallInput fallback must succeed");
+        assert!(hint_out.ok && hint_out.status && !hint_out.reverted);
+        assert_eq!(
+            hint_out
+                .state_diff
+                .accounts
+                .get(&pool)
+                .and_then(|a| a.slots.get(&B256::ZERO)),
+            Some(&B256::from(U256::from(0xabcdefu64).to_be_bytes::<32>()))
+        );
+        assert_eq!(hint_out.logs.len(), 1);
+    }
+
+    #[test]
+    fn r29_simulate_victim_tx_inproc_best_effort_rejection_when_saturated() {
+        let parent_num = 26_700_200u64;
+        let parent_hash = B256::repeat_byte(0xab);
+        let sender = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
+        let stop_bc = build_bytecode(vec![0x00]).unwrap();
+        let stop_ch = stop_bc.hash_slow();
+
+        let core = RevmCoreInner::new_memory_only_inproc(2).unwrap();
+        core.state_db().seed_verified_block_state(
+            parent_num,
+            parent_hash,
+            vec![
+                (
+                    sender,
+                    Some(AccountInfo {
+                        balance: U256::from(1_000_000_000_000_000_000u128),
+                        nonce: 0,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    target,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: stop_ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            Vec::new(),
+            vec![(stop_ch, stop_bc)],
+            &[],
+        );
+
+        let mk_req = |tier: HotPoolTier| WireVictimTxSimReq {
+            chain_id: 1,
+            parent_hash,
+            target_env: WireTargetEnv {
+                number: parent_num + 1,
+                timestamp: 1_798_000_012,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 1_000_000_000,
+                fee_recipient: Address::ZERO,
+                prevrandao: Some(B256::ZERO),
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            raw_tx: Bytes::new(),
+            call_input: Some(revm_types::WireVictimCallInput {
+                from: sender,
+                to: Some(target),
+                data: Bytes::new(),
+                value: U256::ZERO,
+                gas_limit: 100_000,
+                gas_price: Some(1_000_000_000),
+                nonce: Some(0),
+            }),
+            base_overrides: Vec::new(),
+            enforce_hot_pool_tier: Some(tier),
+        };
+
+        let disp = HotPoolDispatcher::new_isolated(HotPoolAdmissionConfig {
+            best_effort_max_in_flight: 1,
+            drop_best_effort_when_high_priority_active: true,
+        });
+
+        // 1. Occupy the sole BestEffortMempool permit -> next BestEffort simulation MUST reject immediately!
+        let p_be = disp.try_acquire(HotPoolTier::BestEffortMempool).unwrap();
+        let sat_err = core
+            .simulate_victim_tx_with_dispatcher(&mk_req(HotPoolTier::BestEffortMempool), &disp)
+            .expect_err("saturated BestEffortMempool must reject immediately");
+        assert!(
+            sat_err.contains("BestEffortSaturated"),
+            "expected BestEffortSaturated error, got: {sat_err}"
+        );
+
+        // 2. HighPriority is NEVER starved while BestEffortMempool is saturated.
+        let hp_out = core
+            .simulate_victim_tx_with_dispatcher(&mk_req(HotPoolTier::HighPriority), &disp)
+            .expect("HighPriority must succeed even when BestEffortMempool is saturated");
+        assert!(hp_out.ok && hp_out.status);
+        drop(p_be);
+
+        // 3. While HighPriority is active, BestEffortMempool MUST reject with HighPriorityActive!
+        let p_hp = disp.try_acquire(HotPoolTier::HighPriority).unwrap();
+        let hp_err = core
+            .simulate_victim_tx_with_dispatcher(&mk_req(HotPoolTier::BestEffortMempool), &disp)
+            .expect_err("BestEffortMempool must reject while HighPriority is active");
+        assert!(
+            hp_err.contains("HighPriorityActive"),
+            "expected HighPriorityActive error, got: {hp_err}"
+        );
+        drop(p_hp);
+
+        // 4. Once idle, BestEffortMempool succeeds again.
+        let be_out = core
+            .simulate_victim_tx_with_dispatcher(&mk_req(HotPoolTier::BestEffortMempool), &disp)
+            .expect("BestEffortMempool must succeed when permits are available");
+        assert!(be_out.ok && be_out.status);
+
+        // 5. Verify simulate_victim_tx_inproc wires into shared_hot_pool_dispatcher():
+        //    occupying all BestEffortMempool permits (without touching global HOT_IN_FLIGHT)
+        //    causes immediate non-blocking rejection.
+        let cap = shared_hot_pool_dispatcher().config().best_effort_max_in_flight;
+        let mut held = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            if let Ok(p) = try_acquire_hot_pool_permit(HotPoolTier::BestEffortMempool) {
+                held.push(p);
+            }
+        }
+        let global_err = core
+            .simulate_victim_tx_inproc(&mk_req(HotPoolTier::BestEffortMempool))
+            .expect_err("simulate_victim_tx_inproc must reject BestEffortMempool when saturated");
+        assert!(
+            global_err.contains("BestEffortSaturated") || global_err.contains("HighPriorityActive"),
+            "expected R-29 HotPoolRejected error from shared dispatcher, got: {global_err}"
+        );
+        drop(held);
     }
 }

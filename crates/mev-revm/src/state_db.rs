@@ -3180,6 +3180,309 @@ impl StateDb {
         }
     }
 
+    /// Initialize (or reset) an incremental memory-only block state for demand-fetch miss-learning
+    /// on `parent_hash`. Subsequent missing account/code/storage/block-hash reads through
+    /// [`StateDb::strict_seeded_view`] fail closed with [`StateDbError::MissingSeededState`] /
+    /// [`StateDbError::MissingBlockHash`] until seeded via [`StateDb::insert_memory_account`],
+    /// [`StateDb::insert_memory_storage`], [`StateDb::insert_memory_block_hash`], or
+    /// [`StateDb::merge_memory_state_batch`].
+    pub fn init_memory_block_state(
+        &self,
+        parent_number: u64,
+        parent_hash: B256,
+        block_hashes: &[(u64, B256)],
+    ) {
+        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
+        let new_epoch = self.l1_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        hdr.parent_hash = parent_hash;
+        hdr.parent_number = parent_number;
+        hdr.epoch = new_epoch;
+        hdr.block_hashes.clear();
+        hdr.tip_delta = None;
+        hdr.block_hashes.insert(parent_number, parent_hash);
+        for &(bn, bh) in block_hashes {
+            hdr.block_hashes.insert(bn, bh);
+        }
+        self.l1_seeded_complete.store(true, Ordering::SeqCst);
+        for shard_slot in &self.l1_shards {
+            let mut shard = shard_slot.0.write().unwrap_or_else(|e| e.into_inner());
+            shard.accounts.clear();
+            shard.storages.clear();
+            shard.parent_hash = parent_hash;
+            shard.epoch = new_epoch;
+            shard.seeded_complete = true;
+        }
+        self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Incrementally insert a demand-fetched account (and optional bytecode) into the seeded L1
+    /// state for `parent_hash`. Passing `account = None` explicitly marks `address` as non-existent
+    /// so subsequent strict reads return `Ok(None)` instead of missing again.
+    pub fn insert_memory_account(
+        &self,
+        parent_hash: B256,
+        address: Address,
+        account: Option<AccountInfo>,
+        bytecode: Option<Bytecode>,
+    ) -> Result<(), StateDbError> {
+        if let Some(bc) = bytecode {
+            let computed = bc.hash_slow();
+            let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref info) = account {
+                if info.code_hash != KECCAK_EMPTY
+                    && info.code_hash != B256::ZERO
+                    && info.code_hash != computed
+                {
+                    self.insert_bytecode_locked(&mut bc_cache, info.code_hash, bc.clone());
+                }
+            }
+            self.insert_bytecode_locked(&mut bc_cache, computed, bc);
+        }
+        let mut shard = self.l1_shards[account_shard_idx(address)]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !shard.seeded_complete || shard.parent_hash != parent_hash {
+            return Err(StateDbError::StaleTip {
+                requested_hash: parent_hash,
+                mdbx_persisted_block: 0,
+                tip_delta_head: Some(shard.parent_hash),
+            });
+        }
+        shard.accounts.insert(address, account);
+        Ok(())
+    }
+
+    /// Incrementally insert a demand-fetched storage slot value into the seeded L1 state for `parent_hash`.
+    pub fn insert_memory_storage(
+        &self,
+        parent_hash: B256,
+        address: Address,
+        slot: U256,
+        value: U256,
+    ) -> Result<(), StateDbError> {
+        let mut shard = self.l1_shards[storage_shard_idx(address, slot)]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !shard.seeded_complete || shard.parent_hash != parent_hash {
+            return Err(StateDbError::StaleTip {
+                requested_hash: parent_hash,
+                mdbx_persisted_block: 0,
+                tip_delta_head: Some(shard.parent_hash),
+            });
+        }
+        shard.storages.insert((address, slot), value);
+        Ok(())
+    }
+
+    /// Incrementally insert a demand-fetched block hash into the seeded L1 state for `parent_hash`.
+    pub fn insert_memory_block_hash(
+        &self,
+        parent_hash: B256,
+        number: u64,
+        hash: B256,
+    ) -> Result<(), StateDbError> {
+        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
+        if !self.l1_seeded_complete.load(Ordering::Acquire) || hdr.parent_hash != parent_hash {
+            return Err(StateDbError::StaleTip {
+                requested_hash: parent_hash,
+                mdbx_persisted_block: 0,
+                tip_delta_head: Some(hdr.parent_hash),
+            });
+        }
+        hdr.block_hashes.insert(number, hash);
+        Ok(())
+    }
+
+    /// Batch-merge demand-fetched accounts, bytecodes, storage slots, and block hashes into the
+    /// seeded L1 state for `parent_hash` with minimal lock acquisition.
+    pub fn merge_memory_state_batch(
+        &self,
+        parent_hash: B256,
+        accounts: impl IntoIterator<Item = (Address, Option<AccountInfo>, Option<Bytecode>)>,
+        storages: impl IntoIterator<Item = ((Address, U256), U256)>,
+        block_hashes: &[(u64, B256)],
+    ) -> Result<(), StateDbError> {
+        let mut acc_by_shard: [Vec<(Address, Option<AccountInfo>)>; L1_NUM_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut codes_to_cache: Vec<(B256, Bytecode)> = Vec::new();
+        for (addr, info, bc_opt) in accounts {
+            if let Some(bc) = bc_opt {
+                let computed = bc.hash_slow();
+                if let Some(ref acct) = info {
+                    if acct.code_hash != KECCAK_EMPTY
+                        && acct.code_hash != B256::ZERO
+                        && acct.code_hash != computed
+                    {
+                        codes_to_cache.push((acct.code_hash, bc.clone()));
+                    }
+                }
+                codes_to_cache.push((computed, bc));
+            }
+            acc_by_shard[account_shard_idx(addr)].push((addr, info));
+        }
+
+        let mut sto_by_shard: [Vec<((Address, U256), U256)>; L1_NUM_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (k, v) in storages {
+            sto_by_shard[storage_shard_idx(k.0, k.1)].push((k, v));
+        }
+
+        if !codes_to_cache.is_empty() {
+            let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            for (h, bc) in codes_to_cache {
+                self.insert_bytecode_locked(&mut bc_cache, h, bc);
+            }
+        }
+
+        if !block_hashes.is_empty() {
+            let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
+            if !self.l1_seeded_complete.load(Ordering::Acquire) || hdr.parent_hash != parent_hash {
+                return Err(StateDbError::StaleTip {
+                    requested_hash: parent_hash,
+                    mdbx_persisted_block: 0,
+                    tip_delta_head: Some(hdr.parent_hash),
+                });
+            }
+            for &(bn, bh) in block_hashes {
+                hdr.block_hashes.insert(bn, bh);
+            }
+        }
+
+        for shard_idx in 0..L1_NUM_SHARDS {
+            if acc_by_shard[shard_idx].is_empty() && sto_by_shard[shard_idx].is_empty() {
+                continue;
+            }
+            let mut shard = self.l1_shards[shard_idx]
+                .0
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !shard.seeded_complete || shard.parent_hash != parent_hash {
+                return Err(StateDbError::StaleTip {
+                    requested_hash: parent_hash,
+                    mdbx_persisted_block: 0,
+                    tip_delta_head: Some(shard.parent_hash),
+                });
+            }
+            for (addr, info) in std::mem::take(&mut acc_by_shard[shard_idx]) {
+                shard.accounts.insert(addr, info);
+            }
+            for (k, v) in std::mem::take(&mut sto_by_shard[shard_idx]) {
+                shard.storages.insert(k, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a strict demand-fetch `DatabaseRef` view locked to `parent_hash` and `l0`.
+    /// Any read of an unseeded account, bytecode, storage slot, or block hash fails closed with
+    /// [`StateDbError::MissingSeededState`] / [`StateDbError::MissingBlockHash`].
+    pub fn strict_seeded_view<'a>(
+        &'a self,
+        parent_hash: B256,
+        l0: &'a L0Overlay,
+    ) -> Result<StrictSeededStateDbView<'a>, StateDbError> {
+        let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+        if !self.l1_seeded_complete.load(Ordering::Acquire) || hdr.parent_hash != parent_hash {
+            return Err(StateDbError::StaleTip {
+                requested_hash: parent_hash,
+                mdbx_persisted_block: 0,
+                tip_delta_head: Some(hdr.parent_hash),
+            });
+        }
+        Ok(StrictSeededStateDbView {
+            db: self,
+            l0,
+            parent_hash,
+        })
+    }
+
+    fn read_strict_seeded_account(
+        &self,
+        parent_hash: B256,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateDbError> {
+        let shard = self.l1_shards[account_shard_idx(address)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !shard.seeded_complete || shard.parent_hash != parent_hash {
+            return Err(StateDbError::ConcurrentMutation(
+                "seeded L1 parent_hash changed during strict demand-fetch account lookup".into(),
+            ));
+        }
+        if let Some(acct) = shard.accounts.get(&address) {
+            self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(acct.clone());
+        }
+        Err(StateDbError::MissingSeededState {
+            kind: "account",
+            address: Some(address),
+            slot: None,
+        })
+    }
+
+    fn read_strict_seeded_storage(
+        &self,
+        parent_hash: B256,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, StateDbError> {
+        let shard = self.l1_shards[storage_shard_idx(address, slot)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !shard.seeded_complete || shard.parent_hash != parent_hash {
+            return Err(StateDbError::ConcurrentMutation(
+                "seeded L1 parent_hash changed during strict demand-fetch storage lookup".into(),
+            ));
+        }
+        if let Some(&val) = shard.storages.get(&(address, slot)) {
+            self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(val);
+        }
+        Err(StateDbError::MissingSeededState {
+            kind: "storage",
+            address: Some(address),
+            slot: Some(slot),
+        })
+    }
+
+    fn read_strict_seeded_code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateDbError> {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Bytecode::default());
+        }
+        let bc = self.bytecodes.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(code) = bc.codes.get(&code_hash) {
+            self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(code.clone());
+        }
+        Err(StateDbError::MissingSeededState {
+            kind: "code",
+            address: None,
+            slot: Some(U256::from_be_bytes(code_hash.0)),
+        })
+    }
+
+    fn read_strict_seeded_block_hash(
+        &self,
+        parent_hash: B256,
+        number: u64,
+    ) -> Result<B256, StateDbError> {
+        let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+        if !self.l1_seeded_complete.load(Ordering::Acquire) || hdr.parent_hash != parent_hash {
+            return Err(StateDbError::ConcurrentMutation(
+                "seeded L1 parent_hash changed during strict demand-fetch block_hash lookup".into(),
+            ));
+        }
+        if let Some(&h) = hdr.block_hashes.get(&number) {
+            self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(h);
+        }
+        Err(StateDbError::MissingBlockHash(number))
+    }
+
     /// Cache an immutable bytecode by its hash (content-addressed, safe across blocks).
     pub fn cache_bytecode(&self, code: Bytecode) -> B256 {
         let h = code.hash_slow();
@@ -3948,6 +4251,91 @@ impl<'a> DatabaseRef for StateDbView<'a> {
         }
         self.db
             .read_base_block_hash(self.parent_hash, &self.mode, number, self.batch_tx)
+    }
+}
+
+/// Strict miss-detecting `DatabaseRef` over `L0Overlay` + seeded L1 `StateDb` shards.
+///
+/// Used by `RevmCoreInner`'s demand-fetch miss-learning path to discover every exact account,
+/// bytecode, storage slot, and block hash read during execution against an offline state fixture
+/// or pinned provider without maintaining a second REVM engine.
+pub struct StrictSeededStateDbView<'a> {
+    db: &'a StateDb,
+    l0: &'a L0Overlay,
+    parent_hash: B256,
+}
+
+impl<'a> DatabaseRef for StrictSeededStateDbView<'a> {
+    type Error = StateDbError;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        if let Some(ov) = self.l0.accounts.get(&address) {
+            self.db.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
+            if ov.balance.is_some() && ov.nonce.is_some() && ov.code.is_some() {
+                let code = ov.code.clone();
+                let code_hash = code.as_ref().map(|c| c.hash_slow()).unwrap_or(KECCAK_EMPTY);
+                return Ok(Some(AccountInfo {
+                    balance: ov.balance.unwrap_or(U256::ZERO),
+                    nonce: ov.nonce.unwrap_or(0),
+                    code_hash,
+                    code,
+                    account_id: None,
+                }));
+            }
+            let base = self
+                .db
+                .read_strict_seeded_account(self.parent_hash, address)?
+                .unwrap_or_default();
+            let (code_hash, code) = if let Some(ref c) = ov.code {
+                (c.hash_slow(), Some(c.clone()))
+            } else {
+                (base.code_hash, base.code)
+            };
+            return Ok(Some(AccountInfo {
+                balance: ov.balance.unwrap_or(base.balance),
+                nonce: ov.nonce.unwrap_or(base.nonce),
+                code_hash,
+                code,
+                account_id: None,
+            }));
+        }
+        self.db
+            .read_strict_seeded_account(self.parent_hash, address)
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Bytecode::default());
+        }
+        if let Some(c) = self.l0.codes_by_hash.get(&code_hash) {
+            self.db.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(c.clone());
+        }
+        self.db.read_strict_seeded_code_by_hash(code_hash)
+    }
+
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        if let Some(ov) = self.l0.accounts.get(&address) {
+            if let Some(&v) = ov.state_diff.get(&index) {
+                self.db.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(v);
+            }
+            if ov.state_clear {
+                self.db.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(U256::ZERO);
+            }
+        }
+        self.db
+            .read_strict_seeded_storage(self.parent_hash, address, index)
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        if let Some(&h) = self.l0.block_hashes.get(&number) {
+            self.db.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(h);
+        }
+        self.db
+            .read_strict_seeded_block_hash(self.parent_hash, number)
     }
 }
 

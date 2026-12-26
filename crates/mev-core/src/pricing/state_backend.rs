@@ -6,8 +6,8 @@
 //! - [`OverlayStateDb`]: composable in-memory storage/account overlay on any [`PinnedStateProvider`]
 //!   (used for synthetic reorgs, R-25 zero-log storage drift verification, and state overrides).
 //! - [`PinnedRevmExecutor`]: demand-fetched in-process REVM + `mev-selector-vm` single-leg BotVM
-//!   quoter executing over any [`PinnedStateProvider`] via `mev_revm::inproc_revm::InProcessRevmEngine`
-//!   and `mev_selector_vm::runtime::quote_single_leg_botvm_revm`.
+//!   quoter executing over any [`PinnedStateProvider`] via unified `mev_revm::RevmCoreInner`
+//!   demand-fetch miss-learning and `mev_selector_vm::runtime::quote_single_leg_botvm_revm`.
 //! - [`LiveMdbxStateBackend`]: pinned Reth MDBX backend wrapping `mev_revm::StateDb` and
 //!   strictly enforcing **R-29** (MDBX RO transactions ONLY inside fixed `HOT_POOL`/`BULK_POOL`
 //!   worker threads; Tokio/Journal/SQLite threads are rejected) and **R-03** (`BULK_POOL` yields
@@ -25,18 +25,16 @@ use std::sync::{Arc, RwLock};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use mev_contracts::{BlockHeaderSummary, RuntimeClock};
 use mev_revm::exec_facts::{DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP, ExecFact};
-use mev_revm::inproc_revm::InProcessRevmEngine;
 use mev_revm::revm_types::{
     MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
-    R2_FLAG_SKIP_WITNESS, WireAccountOverride, WireApplyBaseBlockReq, WireBaseAccount, WireCall,
-    WireEnvelope, WireMergeLearnedPatchReq, WireRunR2Req, WireSharedOverrides, WireTargetEnv,
+    WireMdbxAccountOverride, WireMdbxR2CallInput, WireTargetEnv,
 };
 use mev_revm::state_db::{
-    L0Overlay, RethAccount, StateDbConfig, decode_compact_bytecode, encode_compact_bytecode,
+    L0Overlay, RethAccount, decode_compact_bytecode, encode_compact_bytecode,
 };
 use mev_revm::{
     MdbxThreadPolicy, OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture,
-    SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
+    RevmCoreInner, SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
     assert_mdbx_ro_thread_allowed, is_hot_in_flight, shared_bulk_pool, shared_hot_pool,
     yield_if_hot_in_flight,
 };
@@ -435,70 +433,6 @@ pub struct PinnedSingleLegQuote {
     pub demand_fetch_rounds: usize,
 }
 
-#[derive(Default)]
-struct LearnedStateCollector {
-    accounts: HashMap<Address, Option<PinnedAccountState>>,
-    storages: HashMap<(Address, U256), U256>,
-    bytecodes: HashMap<B256, Vec<u8>>,
-    block_hashes: BTreeMap<u64, B256>,
-}
-
-impl LearnedStateCollector {
-    fn record_account(&mut self, addr: Address, state: Option<PinnedAccountState>) {
-        if let Some(ref acct) = state {
-            if let Some(ref code) = acct.code {
-                if !code.is_empty() && acct.code_hash != KECCAK256_EMPTY {
-                    self.bytecodes.entry(acct.code_hash).or_insert_with(|| code.clone());
-                }
-            }
-        }
-        self.accounts.insert(addr, state);
-    }
-
-    fn build_seeded_state_db(
-        &self,
-        block_number: u64,
-        block_hash: B256,
-    ) -> Result<StateDb, PricingStateError> {
-        let state_db = StateDb::new_memory_only(StateDbConfig::default());
-        let mut accounts = Vec::with_capacity(self.accounts.len());
-        for (&addr, maybe_acct) in &self.accounts {
-            let info_opt = maybe_acct.as_ref().map(|a| {
-                let reth = RethAccount {
-                    nonce: a.nonce,
-                    balance: a.balance,
-                    code_hash: if a.code_hash == B256::ZERO {
-                        KECCAK256_EMPTY
-                    } else {
-                        a.code_hash
-                    },
-                };
-                reth.to_account_info()
-            });
-            accounts.push((addr, info_opt));
-        }
-        let mut bytecodes = Vec::with_capacity(self.bytecodes.len());
-        for (&code_hash, raw) in &self.bytecodes {
-            let compact = encode_compact_bytecode(raw);
-            let bc = decode_compact_bytecode(&compact).map_err(PricingStateError::from)?;
-            bytecodes.push((code_hash, bc));
-        }
-        let storages: Vec<((Address, U256), U256)> =
-            self.storages.iter().map(|(&k, &v)| (k, v)).collect();
-        let block_hashes: Vec<(u64, B256)> =
-            self.block_hashes.iter().map(|(&n, &h)| (n, h)).collect();
-        state_db.seed_verified_block_state(
-            block_number,
-            block_hash,
-            accounts,
-            storages,
-            bytecodes,
-            &block_hashes,
-        );
-        Ok(state_db)
-    }
-}
-
 fn target_env_from_context(block: &RevmBlockContext) -> WireTargetEnv {
     WireTargetEnv {
         number: block.number,
@@ -511,38 +445,53 @@ fn target_env_from_context(block: &RevmBlockContext) -> WireTargetEnv {
     }
 }
 
-fn wire_base_account(addr: Address, acct: Option<&PinnedAccountState>) -> WireBaseAccount {
-    match acct {
-        Some(a) => WireBaseAccount {
-            address: addr,
-            exists: Some(true),
-            balance: Some(a.balance),
-            nonce: Some(a.nonce),
-            code: Some(a.code.clone().unwrap_or_default()),
-            reuse_cached_code: false,
-        },
-        None => WireBaseAccount {
-            address: addr,
-            exists: Some(false),
-            balance: None,
-            nonce: None,
-            code: None,
-            reuse_cached_code: false,
-        },
-    }
+fn seed_pinned_account_into_state_db(
+    state_db: &StateDb,
+    parent_hash: B256,
+    addr: Address,
+    acct: Option<&PinnedAccountState>,
+) -> Result<(), PricingStateError> {
+    let (info_opt, bc_opt) = match acct {
+        Some(a) => {
+            let bc_opt = match a.code.as_deref() {
+                Some(raw) if !raw.is_empty() => {
+                    let compact = encode_compact_bytecode(raw);
+                    Some(decode_compact_bytecode(&compact).map_err(PricingStateError::from)?)
+                }
+                _ => None,
+            };
+            let code_hash = if a.code_hash != B256::ZERO && a.code_hash != KECCAK256_EMPTY {
+                a.code_hash
+            } else if let Some(ref bc) = bc_opt {
+                bc.hash_slow()
+            } else {
+                KECCAK256_EMPTY
+            };
+            let reth = RethAccount {
+                nonce: a.nonce,
+                balance: a.balance,
+                code_hash,
+            };
+            (Some(reth.to_account_info()), bc_opt)
+        }
+        None => (None, None),
+    };
+    state_db
+        .insert_memory_account(parent_hash, addr, info_opt, bc_opt)
+        .map_err(PricingStateError::from)
 }
 
 fn parse_trailing_u64(msg: &str) -> Option<u64> {
     msg.split_whitespace().last()?.parse::<u64>().ok()
 }
 
-fn init_inproc_engine<P: PinnedStateProvider>(
+fn init_demand_fetch_revm_core<P: PinnedStateProvider>(
     provider: &P,
     block_ctx: &RevmBlockContext,
     parent_hash: B256,
-    collector: &mut LearnedStateCollector,
-) -> Result<(InProcessRevmEngine, WireTargetEnv), PricingStateError> {
-    let engine = InProcessRevmEngine::new(Some(1), Some(4096));
+) -> Result<(RevmCoreInner, WireTargetEnv), PricingStateError> {
+    let engine = RevmCoreInner::new_memory_only_inproc(1)
+        .map_err(PricingStateError::RevmExecution)?;
     let target_env = target_env_from_context(block_ctx);
     let mut base_block_hashes = Vec::new();
     let max_h = provider.block_number();
@@ -550,134 +499,137 @@ fn init_inproc_engine<P: PinnedStateProvider>(
     for bn in start_h..=max_h {
         if let Ok(bh) = provider.read_block_hash(bn) {
             if bh != B256::ZERO {
-                collector.block_hashes.insert(bn, bh);
                 base_block_hashes.push((bn, bh));
             }
         }
     }
-    engine
-        .apply_base_block_typed(WireApplyBaseBlockReq {
-            is_reorg: false,
-            chain_id: 1,
-            parent_hash,
-            target_env: target_env.clone(),
-            code_bundles: Vec::new(),
-            base_accounts: Vec::new(),
-            base_storage: Vec::new(),
-            base_block_hashes,
-        })
-        .map_err(PricingStateError::RevmExecution)?;
+    engine.state_db().init_memory_block_state(
+        provider.block_number(),
+        parent_hash,
+        &base_block_hashes,
+    );
     Ok((engine, target_env))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_envelope_demand_fetch<P: PinnedStateProvider>(
-    engine: &InProcessRevmEngine,
+    engine: &RevmCoreInner,
     provider: &P,
     parent_hash: B256,
     target_env: &WireTargetEnv,
-    local_overrides: &[WireAccountOverride],
-    calls: &[WireCall],
-    collector: &mut LearnedStateCollector,
+    local_overrides: &[WireMdbxAccountOverride],
+    calls: &[WireMdbxR2CallInput],
     observed_storage_misses: Option<&mut Vec<(Address, U256)>>,
 ) -> Result<(mev_revm::revm_types::WireEnvelopeOutcome, usize), PricingStateError> {
-    let mut observed_slots = observed_storage_misses;
-    let max_rounds = 256usize;
-    for round in 1..=max_rounds {
-        let resp = engine
-            .execute_envelopes_typed(&WireRunR2Req {
-                flags: R2_FLAG_SKIP_WITNESS,
-                chain_id: 1,
-                parent_hash,
-                target_env: target_env.clone(),
-                session_id: 0,
-                frame_seq: round as u64,
-                max_threads: Some(1),
-                deadline_ms_from_now: None,
-                required_code_bundle_ids: Vec::new(),
-                shared_overrides: WireSharedOverrides::Full(Vec::new()),
-                envelopes: vec![WireEnvelope {
-                    id: Some("l0-probe".to_string()),
-                    local_overrides: local_overrides.to_vec(),
-                    calls: calls.to_vec(),
-                }],
-            })
-            .map_err(PricingStateError::RevmExecution)?;
-
-        let Some(outcome) = resp.outcomes.into_iter().next() else {
-            return Err(PricingStateError::RevmExecution(
-                "inproc revm returned empty outcomes".to_string(),
-            ));
-        };
-        let Some(miss) = outcome.miss.as_ref() else {
-            return Ok((outcome, round));
-        };
-
-        let mut patch_accounts = Vec::new();
-        let mut patch_storage = Vec::new();
-        let mut patch_hashes = Vec::new();
-        match miss.kind {
+    let mut provider_err: Option<PricingStateError> = None;
+    let res = engine.execute_envelope_demand_fetch(
+        1,
+        parent_hash,
+        target_env,
+        None,
+        local_overrides,
+        calls,
+        256,
+        |miss, state_db| match miss.kind {
             MISS_KIND_ACCOUNT => {
                 let Some(addr) = miss.address else {
-                    return Err(PricingStateError::RevmExecution(format!(
-                        "account miss without address: {}",
-                        miss.message
-                    )));
+                    return Err(format!("account miss without address: {}", miss.message));
                 };
-                let acct = provider.read_account(addr)?;
-                patch_accounts.push(wire_base_account(addr, acct.as_ref()));
-                collector.record_account(addr, acct);
+                let acct = match provider.read_account(addr) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        provider_err = Some(e);
+                        return Err(msg);
+                    }
+                };
+                if let Err(e) =
+                    seed_pinned_account_into_state_db(state_db, parent_hash, addr, acct.as_ref())
+                {
+                    let msg = e.to_string();
+                    provider_err = Some(e);
+                    return Err(msg);
+                }
+                Ok(true)
             }
             MISS_KIND_STORAGE => {
                 let (Some(addr), Some(slot)) = (miss.address, miss.slot) else {
-                    return Err(PricingStateError::RevmExecution(format!(
+                    return Err(format!(
                         "storage miss without (addr, slot): {}",
                         miss.message
-                    )));
+                    ));
                 };
-                let val = provider.read_storage(addr, slot)?;
-                if let Some(ref mut list) = observed_slots {
-                    list.push((addr, slot));
-                }
-                collector.storages.insert((addr, slot), val);
-                patch_storage.push((addr, slot, val));
+                let val = match provider.read_storage(addr, slot) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        provider_err = Some(e);
+                        return Err(msg);
+                    }
+                };
+                state_db
+                    .insert_memory_storage(parent_hash, addr, slot, val)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
             }
             MISS_KIND_BLOCK_HASH => {
-                let bn = parse_trailing_u64(&miss.message).ok_or_else(|| {
-                    PricingStateError::RevmExecution(format!(
-                        "unparseable blockhash miss: {}",
-                        miss.message
-                    ))
-                })?;
-                let bh = provider.read_block_hash(bn)?;
-                collector.block_hashes.insert(bn, bh);
-                patch_hashes.push((bn, bh));
+                let bn = miss
+                    .slot
+                    .and_then(|s| u64::try_from(s).ok())
+                    .or_else(|| parse_trailing_u64(&miss.message))
+                    .ok_or_else(|| format!("unparseable blockhash miss: {}", miss.message))?;
+                let bh = match provider.read_block_hash(bn) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        provider_err = Some(e);
+                        return Err(msg);
+                    }
+                };
+                state_db
+                    .insert_memory_block_hash(parent_hash, bn, bh)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
             }
             MISS_KIND_CODE => {
-                return Err(PricingStateError::RevmExecution(format!(
-                    "unexpected standalone code miss: {}",
-                    miss.message
-                )));
+                let Some(code_slot) = miss.slot else {
+                    return Err(format!("unexpected standalone code miss: {}", miss.message));
+                };
+                let code_hash = B256::from(code_slot.to_be_bytes::<32>());
+                let raw_opt = match provider.read_bytecode(code_hash) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        provider_err = Some(e);
+                        return Err(msg);
+                    }
+                };
+                let Some(raw) = raw_opt else {
+                    return Err(format!("unexpected standalone code miss: {}", miss.message));
+                };
+                let compact = encode_compact_bytecode(&raw);
+                let bc = decode_compact_bytecode(&compact).map_err(|e| e.to_string())?;
+                state_db.cache_bytecode(bc);
+                Ok(true)
             }
-            other => {
-                return Err(PricingStateError::RevmExecution(format!(
-                    "unknown miss kind {other}: {}",
-                    miss.message
-                )));
+            other => Err(format!("unknown miss kind {other}: {}", miss.message)),
+        },
+    );
+    match res {
+        Ok((outcome, rounds, missed_slots)) => {
+            if let Some(out_slots) = observed_storage_misses {
+                out_slots.extend(missed_slots);
+            }
+            Ok((outcome, rounds))
+        }
+        Err(msg) => {
+            if let Some(err) = provider_err {
+                Err(err)
+            } else {
+                Err(PricingStateError::RevmExecution(msg))
             }
         }
-        engine
-            .merge_learned_patch_typed(WireMergeLearnedPatchReq {
-                parent_hash,
-                accounts: patch_accounts,
-                storage: patch_storage,
-                block_hashes: patch_hashes,
-            })
-            .map_err(PricingStateError::RevmExecution)?;
     }
-    Err(PricingStateError::RevmExecution(
-        "exceeded max demand-fetch rounds (256)".to_string(),
-    ))
 }
 
 /// Demand-fetched single-leg BotVM `execSubscript(bytes)` executor over any [`PinnedStateProvider`]
@@ -719,16 +671,14 @@ impl PinnedRevmExecutor {
         }
         let header = provider.block_header()?;
         let block_ctx = provider.revm_block_context()?;
-        let mut collector = LearnedStateCollector::default();
-        let (engine, target_env) =
-            init_inproc_engine(provider, &block_ctx, header.hash, &mut collector)?;
+        let (engine, target_env) = init_demand_fetch_revm_core(provider, &block_ctx, header.hash)?;
 
         let cd = hex_to_bytes_strict(
             &fast_balance_of_calldata(&format!("{holder:#x}"))
                 .map_err(PricingStateError::InvalidEncoding)?,
         )
         .map_err(PricingStateError::InvalidEncoding)?;
-        let call = WireCall::Inline {
+        let call = WireMdbxR2CallInput {
             from: Address::ZERO,
             to: token,
             value: U256::ZERO,
@@ -737,12 +687,13 @@ impl PinnedRevmExecutor {
             data: Bytes::from(cd),
         };
         let mut observed_slots = Vec::new();
-        let gas_donor_ov = WireAccountOverride {
+        let gas_donor_ov = WireMdbxAccountOverride {
             address: Address::ZERO,
             balance: Some(U256::from(100_000_000_000_000_000_000_u128)),
             nonce: None,
             inline_code: None,
             code_bundle_id: None,
+            state_clear: false,
             state_diff: Vec::new(),
         };
         let (probe, _) = execute_envelope_demand_fetch(
@@ -752,7 +703,6 @@ impl PinnedRevmExecutor {
             &target_env,
             std::slice::from_ref(&gas_donor_ov),
             std::slice::from_ref(&call),
-            &mut collector,
             Some(&mut observed_slots),
         )?;
         let Some(first) = probe.calls.first() else {
@@ -764,15 +714,18 @@ impl PinnedRevmExecutor {
 
         let sentinel = U256::from(0x1234_5678_9abc_def0_u64);
         for (slot_addr, slot_key) in observed_slots {
-            let mut ovs = vec![gas_donor_ov.clone()];
-            ovs.push(WireAccountOverride {
-                address: slot_addr,
-                balance: None,
-                nonce: None,
-                inline_code: None,
-                code_bundle_id: None,
-                state_diff: vec![(slot_key, sentinel)],
-            });
+            let ovs = vec![
+                gas_donor_ov.clone(),
+                WireMdbxAccountOverride {
+                    address: slot_addr,
+                    balance: None,
+                    nonce: None,
+                    inline_code: None,
+                    code_bundle_id: None,
+                    state_clear: false,
+                    state_diff: vec![(slot_key, sentinel)],
+                },
+            ];
             let (check, _) = execute_envelope_demand_fetch(
                 &engine,
                 provider,
@@ -780,7 +733,6 @@ impl PinnedRevmExecutor {
                 &target_env,
                 &ovs,
                 std::slice::from_ref(&call),
-                &mut collector,
                 None,
             )?;
             if let Some(c0) = check.calls.first() {
@@ -818,27 +770,25 @@ impl PinnedRevmExecutor {
         let gas_cap = gas_limit.unwrap_or(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP);
         let effective_caller = caller.unwrap_or(executor);
 
-        let mut collector = LearnedStateCollector::default();
-        let (engine, target_env) =
-            init_inproc_engine(provider, &block_ctx, header.hash, &mut collector)?;
+        let (engine, target_env) = init_demand_fetch_revm_core(provider, &block_ctx, header.hash)?;
 
-        // Preload executor account so seeded StateDb always has it.
+        // Preload executor (and caller) account so seeded StateDb always has it.
         let exec_acct = provider.read_account(executor)?;
-        collector.record_account(executor, exec_acct.clone());
-        let mut init_accounts = vec![wire_base_account(executor, exec_acct.as_ref())];
+        seed_pinned_account_into_state_db(
+            engine.state_db(),
+            header.hash,
+            executor,
+            exec_acct.as_ref(),
+        )?;
         if effective_caller != executor {
             let caller_acct = provider.read_account(effective_caller)?;
-            collector.record_account(effective_caller, caller_acct.clone());
-            init_accounts.push(wire_base_account(effective_caller, caller_acct.as_ref()));
+            seed_pinned_account_into_state_db(
+                engine.state_db(),
+                header.hash,
+                effective_caller,
+                caller_acct.as_ref(),
+            )?;
         }
-        engine
-            .merge_learned_patch_typed(WireMergeLearnedPatchReq {
-                parent_hash: header.hash,
-                accounts: init_accounts,
-                storage: Vec::new(),
-                block_hashes: Vec::new(),
-            })
-            .map_err(PricingStateError::RevmExecution)?;
 
         // Step 1: Discover & seed token_in balance slot (or native ETH balance).
         let mut local_overrides = Vec::new();
@@ -846,21 +796,23 @@ impl PinnedRevmExecutor {
         let cur_exec_eth = exec_acct.as_ref().map(|a| a.balance).unwrap_or(U256::ZERO);
 
         if token_in == Address::ZERO {
-            local_overrides.push(WireAccountOverride {
+            local_overrides.push(WireMdbxAccountOverride {
                 address: executor,
                 balance: Some(cur_exec_eth.saturating_add(amount_in).saturating_add(gas_cushion)),
                 nonce: None,
                 inline_code: None,
                 code_bundle_id: None,
+                state_clear: false,
                 state_diff: Vec::new(),
             });
             if effective_caller != executor {
-                local_overrides.push(WireAccountOverride {
+                local_overrides.push(WireMdbxAccountOverride {
                     address: effective_caller,
                     balance: Some(gas_cushion),
                     nonce: None,
                     inline_code: None,
                     code_bundle_id: None,
+                    state_clear: false,
                     state_diff: Vec::new(),
                 });
             }
@@ -883,34 +835,45 @@ impl PinnedRevmExecutor {
                 });
             };
             let cur_slot_val = provider.read_storage(slot_addr, slot_key)?;
-            collector.storages.insert((slot_addr, slot_key), cur_slot_val);
+            engine
+                .state_db()
+                .insert_memory_storage(header.hash, slot_addr, slot_key, cur_slot_val)
+                .map_err(PricingStateError::from)?;
             if let Ok(slot_acct) = provider.read_account(slot_addr) {
-                collector.record_account(slot_addr, slot_acct);
+                seed_pinned_account_into_state_db(
+                    engine.state_db(),
+                    header.hash,
+                    slot_addr,
+                    slot_acct.as_ref(),
+                )?;
             }
-            local_overrides.push(WireAccountOverride {
+            local_overrides.push(WireMdbxAccountOverride {
                 address: slot_addr,
                 balance: None,
                 nonce: None,
                 inline_code: None,
                 code_bundle_id: None,
+                state_clear: false,
                 state_diff: vec![(slot_key, cur_slot_val.saturating_add(amount_in))],
             });
-            local_overrides.push(WireAccountOverride {
+            local_overrides.push(WireMdbxAccountOverride {
                 address: effective_caller,
                 balance: Some(gas_cushion),
                 nonce: None,
                 inline_code: None,
                 code_bundle_id: None,
+                state_clear: false,
                 state_diff: Vec::new(),
             });
         }
         // Ensure Address::ZERO has gas cushion for balanceOf calls.
-        local_overrides.push(WireAccountOverride {
+        local_overrides.push(WireMdbxAccountOverride {
             address: Address::ZERO,
             balance: Some(gas_cushion),
             nonce: None,
             inline_code: None,
             code_bundle_id: None,
+            state_clear: false,
             state_diff: Vec::new(),
         });
 
@@ -924,7 +887,7 @@ impl PinnedRevmExecutor {
         let mut calls = Vec::new();
         let idx_pre_in = if token_in != Address::ZERO {
             let idx = calls.len();
-            calls.push(WireCall::Inline {
+            calls.push(WireMdbxR2CallInput {
                 from: Address::ZERO,
                 to: token_in,
                 value: U256::ZERO,
@@ -938,7 +901,7 @@ impl PinnedRevmExecutor {
         };
         let idx_pre_out = if token_out != Address::ZERO {
             let idx = calls.len();
-            calls.push(WireCall::Inline {
+            calls.push(WireMdbxR2CallInput {
                 from: Address::ZERO,
                 to: token_out,
                 value: U256::ZERO,
@@ -951,7 +914,7 @@ impl PinnedRevmExecutor {
             None
         };
         let idx_exec = calls.len();
-        calls.push(WireCall::Inline {
+        calls.push(WireMdbxR2CallInput {
             from: effective_caller,
             to: executor,
             value: U256::ZERO,
@@ -961,7 +924,7 @@ impl PinnedRevmExecutor {
         });
         let idx_post_in = if token_in != Address::ZERO {
             let idx = calls.len();
-            calls.push(WireCall::Inline {
+            calls.push(WireMdbxR2CallInput {
                 from: Address::ZERO,
                 to: token_in,
                 value: U256::ZERO,
@@ -975,7 +938,7 @@ impl PinnedRevmExecutor {
         };
         let idx_post_out = if token_out != Address::ZERO {
             let idx = calls.len();
-            calls.push(WireCall::Inline {
+            calls.push(WireMdbxR2CallInput {
                 from: Address::ZERO,
                 to: token_out,
                 value: U256::ZERO,
@@ -995,7 +958,6 @@ impl PinnedRevmExecutor {
             &target_env,
             &local_overrides,
             &calls,
-            &mut collector,
             None,
         )?;
 
@@ -1058,11 +1020,11 @@ impl PinnedRevmExecutor {
             }
         }
 
-        // Run canonical `mev_selector_vm::runtime::quote_single_leg_botvm_revm` over a memory-only
-        // `StateDb` seeded with the exact demand-fetched state subset (exact ExecFact + native ETH!).
-        let seeded_db = collector.build_seeded_state_db(provider.block_number(), header.hash)?;
+        // Run canonical `mev_selector_vm::runtime::quote_single_leg_botvm_revm` directly over the
+        // demand-fetched `RevmCoreInner::state_db()` (exact ExecFact + native ETH!).
         let l0 = L0Overlay::new();
-        let view = seeded_db
+        let view = engine
+            .state_db()
             .view(header.hash, &l0)
             .map_err(PricingStateError::from)?;
         let svm_out: SingleLegQuoteOutcome = quote_single_leg_botvm_revm(

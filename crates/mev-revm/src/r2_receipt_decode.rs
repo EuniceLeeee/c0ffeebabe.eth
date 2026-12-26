@@ -40,10 +40,22 @@ pub fn startup_receipt_topic() -> [u8; 32] {
     keccak256_raw(b"StartupPrefixReceipt(uint256,uint256,uint256,uint256)")
 }
 
+/// Canonical alias for [`startup_receipt_topic`] (`StartupPrefixReceipt(uint256,uint256,uint256,uint256)`).
+#[inline]
+pub fn startup_prefix_receipt_topic() -> [u8; 32] {
+    startup_receipt_topic()
+}
+
 /// Default tag for `node-program-quote.ts` (`keccak256("mev.node-program-quote.receipt.v2")`).
 #[inline]
 pub fn node_program_quote_receipt_tag() -> [u8; 32] {
     keccak256_raw(b"mev.node-program-quote.receipt.v2")
+}
+
+/// Canonical alias for [`node_program_quote_receipt_tag`] (`keccak256("mev.node-program-quote.receipt.v2")`).
+#[inline]
+pub fn default_node_quote_receipt_tag() -> [u8; 32] {
+    node_program_quote_receipt_tag()
 }
 
 /// Pure Rust decoding errors matching the exact TS error contracts.
