@@ -31,8 +31,9 @@ pub use clock::{
 pub use entry::{EntryMode, LiveSafetyConfig, ReplayTimingMode, SafetyConfigError};
 pub use exec_types::{FeeRecipientSpec, ProbeProtocol};
 pub use feeds::{
-    BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, OrderflowBackpressure,
-    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
+    BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, OpportunitySource,
+    OpportunityTask, OrderflowBackpressure, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    OrderflowStreamKind,
 };
 pub use hot_pool::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use recording_facts::{
@@ -43,8 +44,8 @@ pub use recording_facts::{
     RecordedSelfHealFacts,
 };
 pub use snapshot::{
-    BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, QuoteOverlay, StaticEdgeRecord,
-    StaticTopology,
+    BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, QuoteOverlay, ShardedQuoteIter,
+    ShardedQuoteMap, StaticEdgeRecord, StaticTopology, TokenMarkRate, QUOTE_SHARD_COUNT,
 };
 pub use state_stream::{
     format_logical_replacement_uuid, ColdCompileEvent, CommitBlockStateRequest,
@@ -96,6 +97,12 @@ mod tests {
                 state_resource_key: "pool:0xaa".into(),
                 conflict_resources: vec!["pool:0xaa".into()],
                 is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
             }],
         );
         let initial = Arc::new(BlockSnapshot {
@@ -219,6 +226,158 @@ mod tests {
                 ShutdownPhase::CommitFlightRecorderSqlite,
                 ShutdownPhase::CleanExit,
             ]
+        );
+    }
+
+    #[test]
+    fn d8_token_mark_rate_conversions_and_validation() {
+        let one = TokenMarkRate::one();
+        assert!(one.is_valid());
+        assert_eq!(one.as_u256_pair(), Some((U256::from(1u64), U256::from(1u64))));
+
+        assert!(TokenMarkRate::from_u128(0, 10).is_none());
+        assert!(TokenMarkRate::from_u128(10, 0).is_none());
+        assert!(TokenMarkRate::from_u256(U256::ZERO, U256::from(1u64)).is_none());
+        assert!(TokenMarkRate::from_u256(U256::from(1u64), U256::ZERO).is_none());
+
+        let r = TokenMarkRate::from_u256(U256::from(300u64), U256::from(700u64))
+            .expect("valid ratio");
+        assert!(r.is_valid());
+        assert_eq!(
+            r.as_u256_pair(),
+            Some((U256::from(300u64), U256::from(700u64)))
+        );
+
+        // Exceeds 256 bits -> `as_u256_pair` safely returns None.
+        let huge = TokenMarkRate {
+            num: num_bigint::BigUint::from(1u32) << 256,
+            den: num_bigint::BigUint::from(1u32),
+        };
+        assert!(huge.is_valid());
+        assert_eq!(huge.as_u256_pair(), None);
+    }
+
+    #[test]
+    fn p0_01_sharded_quote_map_copy_on_write_and_delta_semantics() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut base_map = BTreeMap::new();
+        for i in 0..500u64 {
+            base_map.insert(
+                format!("edge-{i:04}"),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000u64),
+                    amount_out_raw: U256::from(1_000u64 + i),
+                },
+            );
+        }
+        let s0 = ShardedQuoteMap::from_btree_map(&base_map);
+        assert_eq!(s0.len(), 500);
+        assert!(!s0.is_empty());
+        assert_eq!(s0.to_btree_map(), base_map);
+
+        // Apply delta touching 2 edges (1 removed, 1 updated, 1 added, 1 removed+re-upserted).
+        let mut upserts = BTreeMap::new();
+        upserts.insert(
+            "edge-0001".to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(9_999u64),
+            },
+        );
+        upserts.insert(
+            "edge-new".to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(2_000u64),
+                amount_out_raw: U256::from(2_500u64),
+            },
+        );
+        // edge-0002 is in BOTH removals and upserts -> upserts wins (recovered edge restored).
+        upserts.insert(
+            "edge-0002".to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(7_777u64),
+            },
+        );
+        let mut removals = BTreeSet::new();
+        removals.insert("edge-0000".to_string());
+        removals.insert("edge-0002".to_string());
+        removals.insert("edge-does-not-exist".to_string());
+
+        let s1 = s0.apply_delta(&upserts, &removals);
+        assert_eq!(s1.len(), 500); // -1 removed (edge-0000) +1 added (edge-new)
+        assert!(!s1.contains_key("edge-0000"));
+        assert_eq!(s1.get("edge-0001").map(|q| q.amount_out_raw), Some(U256::from(9_999u64)));
+        assert_eq!(s1.get("edge-0002").map(|q| q.amount_out_raw), Some(U256::from(7_777u64)));
+        assert_eq!(s1.get("edge-new").map(|q| q.amount_out_raw), Some(U256::from(2_500u64)));
+
+        // Untouched shards MUST preserve Arc::ptr_eq (at least 252 / 256 shared!).
+        let shared = s0.shared_shard_count(&s1);
+        assert!(
+            shared >= QUOTE_SHARD_COUNT - 4,
+            "expected >= {} shared shards, got {shared}",
+            QUOTE_SHARD_COUNT - 4
+        );
+        assert_ne!(s0, s1);
+
+        // No-op delta preserves all 256 shards via Arc::ptr_eq and equals fast-path.
+        let s1_noop = s1.apply_delta(&BTreeMap::new(), &BTreeSet::from(["missing".to_string()]));
+        assert_eq!(s1.shared_shard_count(&s1_noop), QUOTE_SHARD_COUNT);
+        assert_eq!(s1, s1_noop);
+
+        // Round-trip via keys() and to_btree_map().
+        assert_eq!(s1.keys().count(), s1.len());
+        assert_eq!(s1.to_btree_map().len(), s1.len());
+    }
+
+    #[test]
+    fn p0_02_static_edge_record_serde_defaults_and_d2_opportunity_task() {
+        let json = r#"{
+            "edgeId": "e1",
+            "poolAddress": "0x1111111111111111111111111111111111111111",
+            "instanceKey": "inst-1",
+            "tokenIn": "0x2222222222222222222222222222222222222222",
+            "tokenOut": "0x3333333333333333333333333333333333333333",
+            "stateResourceKey": "pool:0x11",
+            "conflictResources": ["pool:0x11"],
+            "isStandby": false
+        }"#;
+        let rec: StaticEdgeRecord = serde_json::from_str(json).expect("deserialize legacy json");
+        assert!(!rec.is_protocol);
+        assert!(rec.conversion, "conversion must default to true");
+        assert!(!rec.leaves_standing_position);
+        assert!(rec.slot_kind.is_empty());
+        assert_eq!(rec.protocol_action, None);
+        assert!(rec.edge_kind.is_empty());
+
+        assert_eq!(
+            OpportunitySource::BlockScan.hot_pool_tier(),
+            HotPoolTier::HighPriority
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::StateStream).hot_pool_tier(),
+            HotPoolTier::HighPriority
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::MevShare).hot_pool_tier(),
+            HotPoolTier::HighPriority
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::Servo).hot_pool_tier(),
+            HotPoolTier::HighPriority
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::PublicMempool).hot_pool_tier(),
+            HotPoolTier::BestEffortMempool
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::MevBlocker).hot_pool_tier(),
+            HotPoolTier::BestEffortMempool
+        );
+        assert_eq!(
+            OpportunitySource::from(OrderflowStreamKind::Claim).hot_pool_tier(),
+            HotPoolTier::BestEffortMempool
         );
     }
 }

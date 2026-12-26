@@ -126,46 +126,8 @@ pub fn biguint_ratio_f64(num: &BigUint, den: &BigUint) -> f64 {
     (n_val / d_val) * 2.0_f64.powi(shift_diff)
 }
 
-/// Exact positive rational `num / den` giving WETH wei per 1 raw unit of a token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenMarkRate {
-    pub num: BigUint,
-    pub den: BigUint,
-}
-
-impl TokenMarkRate {
-    pub fn from_u256(num: U256, den: U256) -> Option<Self> {
-        if num.is_zero() || den.is_zero() {
-            return None;
-        }
-        Some(Self {
-            num: u256_to_biguint(num),
-            den: u256_to_biguint(den),
-        })
-    }
-
-    pub fn from_u128(num: u128, den: u128) -> Option<Self> {
-        if num == 0 || den == 0 {
-            return None;
-        }
-        Some(Self {
-            num: BigUint::from(num),
-            den: BigUint::from(den),
-        })
-    }
-
-    pub fn one() -> Self {
-        Self {
-            num: BigUint::from(1u32),
-            den: BigUint::from(1u32),
-        }
-    }
-
-    #[inline]
-    pub fn is_valid(&self) -> bool {
-        self.num.bits() > 0 && self.den.bits() > 0
-    }
-}
+/// Canonical exact positive rational `num / den` giving WETH wei per 1 raw unit of a token (`D8`).
+pub use mev_contracts::TokenMarkRate;
 
 /// Positive directional edge quote `(amount_in -> amount_out)`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -49,13 +49,18 @@ pub use refresh_index::{
     ERC20_APPROVAL_TOPIC, ERC20_TRANSFER_TOPIC, WETH_DEPOSIT_TOPIC, WETH_WITHDRAWAL_TOPIC,
 };
 
-/// Legacy Wave R0-B skeleton summary type retained for backwards compatibility.
+/// Structured per-block touch summary explicitly separating `EdgeId` vs `StateResourceKey`
+/// and carrying invalidation/fallback sets (`P0-09`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockTouchSet {
     pub direct_pools: BTreeSet<Address>,
     pub direct_public_legs: BTreeSet<String>,
     pub fallback_managers: BTreeSet<Address>,
-    pub passive_state_keys: BTreeSet<String>,
+    pub fallback_legs: BTreeSet<String>,
+    pub passive_edge_ids: BTreeSet<String>,
+    pub passive_state_resource_keys: BTreeSet<String>,
+    pub invalidated_legs: BTreeSet<String>,
+    pub invalidated_managers: BTreeSet<Address>,
     pub claim_targets: BTreeSet<Address>,
 }
 
@@ -66,7 +71,11 @@ impl BlockTouchSet {
             direct_pools: res.direct_pools.iter().map(|p| p.pool_address).collect(),
             direct_public_legs: res.direct_public_legs.clone(),
             fallback_managers: res.fallback_managers.clone(),
-            passive_state_keys: res.passive_state_keys.clone(),
+            fallback_legs: res.fallback_legs.clone(),
+            passive_edge_ids: BTreeSet::new(),
+            passive_state_resource_keys: res.passive_state_keys.clone(),
+            invalidated_legs: res.invalidated_legs.clone(),
+            invalidated_managers: res.invalidated_managers.clone(),
             claim_targets,
         }
     }

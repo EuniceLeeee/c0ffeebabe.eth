@@ -276,10 +276,10 @@ impl UnifiedEnumTable {
                 state_resource_key: rec.state_resource_key.clone(),
                 resources,
                 conflict_resources,
-                is_protocol: false,
+                is_protocol: rec.is_protocol,
                 is_standby: rec.is_standby,
-                conversion: true,
-                leaves_standing_position: false,
+                conversion: rec.conversion,
+                leaves_standing_position: rec.leaves_standing_position,
                 depth_score: None,
             });
         }
@@ -291,9 +291,9 @@ impl UnifiedEnumTable {
 
         let mut token_marks = BTreeMap::new();
         token_marks.insert(weth_address, TokenMarkRate::one());
-        for (&tok, &(num, den)) in &overlay.token_to_weth_ratios {
-            if let Some(mark) = TokenMarkRate::from_u256(num, den) {
-                token_marks.insert(tok, mark);
+        for (&tok, mark) in &overlay.token_to_weth_ratios {
+            if mark.is_valid() {
+                token_marks.insert(tok, mark.clone());
             }
         }
 

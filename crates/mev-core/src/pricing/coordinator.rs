@@ -19,7 +19,8 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, QuoteOverlay,
-    RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, StaticTopology,
+    RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, ShardedQuoteMap, StaticTopology,
+    TokenMarkRate,
 };
 use mev_revm::{exec_facts::ExecFact, is_hot_in_flight, shared_bulk_pool, yield_if_hot_in_flight};
 use mev_selector_vm::runtime::RevmBlockContext;
@@ -419,7 +420,12 @@ impl L0PricingEngine {
         let execution_epoch = initial_snapshot.execution_epoch;
         let graph_generation = initial_snapshot.graph_generation;
         let disabled_edge_ids = initial_snapshot.quote_overlay.disabled_edge_ids.clone();
-        let token_to_weth_ratios = initial_snapshot.quote_overlay.token_to_weth_ratios.clone();
+        let token_to_weth_ratios: BTreeMap<Address, (U256, U256)> = initial_snapshot
+            .quote_overlay
+            .token_to_weth_ratios
+            .iter()
+            .filter_map(|(&tok, rate)| rate.as_u256_pair().map(|pair| (tok, pair)))
+            .collect();
 
         // Build one-time inverted index from lowercase state resource key -> topology edge indices.
         let mut edges_by_state_key: HashMap<String, Vec<usize>> =
@@ -729,8 +735,21 @@ impl L0PricingEngine {
                 dirty.insert(leg.clone());
             }
         }
-        if !touch_set.fallback_managers.is_empty() || !touch_set.passive_state_keys.is_empty() {
-            for sk_raw in &touch_set.passive_state_keys {
+        for leg in touch_set
+            .fallback_legs
+            .iter()
+            .chain(touch_set.passive_edge_ids.iter())
+            .chain(touch_set.invalidated_legs.iter())
+        {
+            if self.topology.edge_index_by_id.contains_key(leg) {
+                dirty.insert(leg.clone());
+            }
+        }
+        if !touch_set.fallback_managers.is_empty()
+            || !touch_set.invalidated_managers.is_empty()
+            || !touch_set.passive_state_resource_keys.is_empty()
+        {
+            for sk_raw in &touch_set.passive_state_resource_keys {
                 let sk = sk_raw.to_ascii_lowercase();
                 if let Some(indices) = self.edges_by_state_key.get(&sk) {
                     for &idx in indices {
@@ -738,7 +757,11 @@ impl L0PricingEngine {
                     }
                 }
             }
-            for mgr in &touch_set.fallback_managers {
+            for mgr in touch_set
+                .fallback_managers
+                .iter()
+                .chain(touch_set.invalidated_managers.iter())
+            {
                 if let Some(indices) = self.topology.edges_by_pool.get(mgr) {
                     for &idx in indices {
                         dirty.insert(self.topology.edges[idx].edge_id.clone());
@@ -1196,8 +1219,18 @@ impl L0PricingEngine {
         self.flush_dirty_pairs(&dirty_pairs);
         let ratios = self.recompute_token_to_weth_ratios();
 
-        let overlay_quotes = match self.config.overlay_publish_mode {
-            OverlayPublishMode::IncrementalDelta => repriced_quotes,
+        let changed_edge_ids: BTreeSet<String> = repriced_quotes.keys().cloned().collect();
+        let mut removed_edge_ids: BTreeSet<String> = BTreeSet::new();
+        for eid in dirty_edges.iter().chain(input.disabled_edge_ids.iter()) {
+            if !changed_edge_ids.contains(eid) {
+                removed_edge_ids.insert(eid.clone());
+            }
+        }
+
+        let overlay_quotes: ShardedQuoteMap = match self.config.overlay_publish_mode {
+            OverlayPublishMode::IncrementalDelta => {
+                ShardedQuoteMap::from_btree_map(&repriced_quotes)
+            }
             OverlayPublishMode::FullActiveTable => self
                 .rows
                 .iter()
@@ -1219,12 +1252,21 @@ impl L0PricingEngine {
                 .collect(),
         };
 
+        let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
+            .into_iter()
+            .filter_map(|(tok, (num, den))| {
+                TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate))
+            })
+            .collect();
+
         let next_overlay = Arc::new(QuoteOverlay {
             block_number: input.header.number,
             block_hash: input.header.hash,
             quotes: overlay_quotes,
+            changed_edge_ids,
+            removed_edge_ids,
             disabled_edge_ids: self.disabled_edge_ids.clone(),
-            token_to_weth_ratios: ratios,
+            token_to_weth_ratios: overlay_ratios,
             force_refresh_edge_ids: resolved_fr.edge_ids.clone(),
         });
 

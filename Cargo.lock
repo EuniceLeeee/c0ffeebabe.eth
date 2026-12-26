@@ -2453,6 +2453,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "arc-swap",
+ "num-bigint",
  "serde",
  "serde_json",
 ]
@@ -2515,6 +2516,7 @@ dependencies = [
  "rayon",
  "revm",
  "revm-inspector",
+ "rusqlite",
  "serde",
  "serde_json",
  "signet-libmdbx",

@@ -111,6 +111,12 @@ mod tests {
                     state_resource_key: "pool-u1".into(),
                     conflict_resources: vec!["pool-u1".into()],
                     is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
                 },
                 StaticEdgeRecord {
                     edge_id: "e-usdc-weth".into(),
@@ -121,6 +127,12 @@ mod tests {
                     state_resource_key: "pool-22".into(),
                     conflict_resources: vec!["pool-22".into()],
                     is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
                 },
             ],
         );
@@ -143,8 +155,7 @@ mod tests {
                 amount_out_raw: U256::from(1_000_000u64),
             },
         );
-        qo.token_to_weth_ratios
-            .insert(USDC, (U256::from(1u64), U256::from(1u64)));
+        qo.token_to_weth_ratios.insert(USDC, TokenMarkRate::one());
         let snap = BlockSnapshot {
             execution_epoch: 1,
             graph_generation: 1,

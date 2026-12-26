@@ -6,6 +6,7 @@ pub mod inproc_revm;
 pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod revm_types;
+pub mod sqlite_fixture;
 pub mod state_db;
 
 pub use mev_contracts::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
@@ -15,6 +16,7 @@ pub use revm_core::{
     HotInFlightGuard, HotPoolDispatcher, HotPoolPermit, RevmCoreInner, BULK_POOL_THREADS,
     HOT_POOL_THREADS,
 };
+pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
     StateDbError,

@@ -950,6 +950,12 @@ pub fn build_ready_topology_bundle(
             state_resource_key: m.state_resource_key.clone(),
             conflict_resources: m.conflict_resources.clone(),
             is_standby: m.is_standby,
+            is_protocol: m.edge_kind == "protocol",
+            conversion: m.conversion,
+            leaves_standing_position: m.leaves_standing_position,
+            slot_kind: m.slot_kind.clone(),
+            protocol_action: m.protocol_action.clone(),
+            edge_kind: m.edge_kind.clone(),
         })
         .collect();
 

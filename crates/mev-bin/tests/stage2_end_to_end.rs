@@ -13,7 +13,7 @@ use alloy_primitives::{address, B256, U256};
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, EntryMode,
     LiveSafetyConfig, OrderflowStreamKind, QuoteOverlay, ReplayTimingMode, RunDirContract,
-    RuntimeClock, StaticEdgeRecord, StaticTopology, VirtualClock,
+    RuntimeClock, ShardedQuoteMap, StaticEdgeRecord, StaticTopology, VirtualClock,
 };
 use mev_core::hot_pipeline::SingleLegProbeOutcome;
 use mev_core::pricing::{
@@ -118,6 +118,12 @@ async fn wave_r2_end_to_end_block_feed_r2_overlay_l0_pricing_force_refresh_and_r
             state_resource_key: format!("{pool:#x}"),
             conflict_resources: vec![format!("{pool:#x}")],
             is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".into(),
+            protocol_action: None,
+            edge_kind: "swap".into(),
         }],
     );
 
@@ -149,7 +155,7 @@ async fn wave_r2_end_to_end_block_feed_r2_overlay_l0_pricing_force_refresh_and_r
         quote_overlay: Arc::new(QuoteOverlay {
             block_number: 26_708_708,
             block_hash: base_hash,
-            quotes: init_quotes,
+            quotes: ShardedQuoteMap::from_btree_map(&init_quotes),
             ..QuoteOverlay::default()
         }),
     });

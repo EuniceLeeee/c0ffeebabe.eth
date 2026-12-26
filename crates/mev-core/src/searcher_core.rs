@@ -85,6 +85,8 @@ impl BlockHeadPricer for ZeroCopyOverlayCarryPricer {
             block_number: req.header.number,
             block_hash: req.header.hash,
             quotes: req.prev_snapshot.quote_overlay.quotes.clone(),
+            changed_edge_ids: BTreeSet::new(),
+            removed_edge_ids: BTreeSet::new(),
             disabled_edge_ids: req.prev_snapshot.quote_overlay.disabled_edge_ids.clone(),
             token_to_weth_ratios: req.prev_snapshot.quote_overlay.token_to_weth_ratios.clone(),
             force_refresh_edge_ids: req

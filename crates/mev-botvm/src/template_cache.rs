@@ -278,17 +278,8 @@ impl CachedCycleTemplate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenValuationRatio {
-    pub num: BigUint,
-    pub den: BigUint,
-}
-
-impl TokenValuationRatio {
-    pub fn is_valid(&self) -> bool {
-        self.num.bits() > 0 && self.den.bits() > 0
-    }
-}
+/// Alias for canonical [`mev_contracts::TokenMarkRate`] (`D8`).
+pub type TokenValuationRatio = mev_contracts::TokenMarkRate;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TemplateLookupFilter<'a> {

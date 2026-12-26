@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::clock::RuntimeClock;
 use crate::hot_pool::HotPoolTier;
 use crate::snapshot::BlockSnapshot;
-use crate::stream_snapshot::StreamFrameSnapshot;
+use crate::stream_snapshot::{CanonicalStateDiff, StreamFrameSnapshot};
+use crate::wave_sink::WaveChannelKind;
 
 /// Origin of a `BlockEvent` (live Beacon SSE vs Reth `newHeads` race, or offline disk/anchor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -183,4 +184,64 @@ pub trait OrderflowFeed: Send + Sync {
 
     /// Signals graceful stop of all ingress connections (Step 1 of Stage 6.5.4 shutdown).
     fn stop_ingress(&self);
+}
+
+/// Canonical origin of an opportunity evaluation task (`D2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpportunitySource {
+    BlockScan,
+    StateStream,
+    PublicMempool,
+    MevBlocker,
+    Servo,
+    MevShare,
+    Claim,
+}
+
+impl From<OrderflowStreamKind> for OpportunitySource {
+    fn from(kind: OrderflowStreamKind) -> Self {
+        match kind {
+            OrderflowStreamKind::StateStream => Self::StateStream,
+            OrderflowStreamKind::PublicMempool => Self::PublicMempool,
+            OrderflowStreamKind::MevBlocker => Self::MevBlocker,
+            OrderflowStreamKind::Servo => Self::Servo,
+            OrderflowStreamKind::MevShare => Self::MevShare,
+            OrderflowStreamKind::Claim => Self::Claim,
+        }
+    }
+}
+
+impl OpportunitySource {
+    /// Enforces R-29 tiered admission policy across block-scan and orderflow sources:
+    /// - `BlockScan`, `StateStream`, `MevShare`, `Servo` -> [`HotPoolTier::HighPriority`]
+    /// - `PublicMempool`, `MevBlocker`, `Claim` -> [`HotPoolTier::BestEffortMempool`]
+    pub const fn hot_pool_tier(self) -> HotPoolTier {
+        match self {
+            Self::BlockScan | Self::StateStream | Self::MevShare | Self::Servo => {
+                HotPoolTier::HighPriority
+            }
+            Self::PublicMempool | Self::MevBlocker | Self::Claim => {
+                HotPoolTier::BestEffortMempool
+            }
+        }
+    }
+}
+
+/// Unified opportunity evaluation task feeding the single hot-path pipeline (`D2`).
+#[derive(Debug, Clone)]
+pub struct OpportunityTask {
+    pub task_id: u64,
+    pub source: OpportunitySource,
+    pub stream_name: String,
+    pub tier: HotPoolTier,
+    pub block_snapshot: Arc<BlockSnapshot>,
+    pub state_diff_overlay: Option<CanonicalStateDiff>,
+    pub r2_targets: Vec<String>,
+    pub seed_edge_ids: Vec<String>,
+    pub victim_context: Option<OrderflowPayload>,
+    pub channel_hint: Option<WaveChannelKind>,
+    pub target_block: Option<u64>,
+    pub received_at_ms: u64,
+    pub cancel_token: Arc<AtomicBool>,
 }

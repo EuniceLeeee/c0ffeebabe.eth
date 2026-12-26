@@ -25,7 +25,8 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use indexmap::IndexMap;
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, EdgeQuoteEntry, QuoteOverlay, RuntimeClock,
-    SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, StaticEdgeRecord, StaticTopology, VirtualClock,
+    SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, ShardedQuoteMap, StaticEdgeRecord, StaticTopology,
+    TokenMarkRate, VirtualClock,
 };
 use mev_core::pricing::{
     AlchemyRpcMeter, AlchemyWsEventKind, BlockPricingInput, EdgeProbeRequest, EdgeProbeResult,
@@ -341,6 +342,12 @@ fn make_topology_edge(
         state_resource_key: state_resource_key.to_string(),
         conflict_resources: vec![state_resource_key.to_string()],
         is_standby: false,
+        is_protocol: false,
+        conversion: true,
+        leaves_standing_position: false,
+        slot_kind: "swap".into(),
+        protocol_action: None,
+        edge_kind: "swap".into(),
     }
 }
 
@@ -364,7 +371,9 @@ fn initial_snapshot_for(
         quote_overlay: Arc::new(QuoteOverlay {
             block_number: header.number,
             block_hash: header.hash,
-            quotes,
+            quotes: ShardedQuoteMap::from_btree_map(&quotes),
+            changed_edge_ids: BTreeSet::new(),
+            removed_edge_ids: BTreeSet::new(),
             disabled_edge_ids: BTreeSet::new(),
             token_to_weth_ratios: BTreeMap::new(),
             force_refresh_edge_ids: BTreeSet::new(),
@@ -934,17 +943,14 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
     // - 1-hop USDC -> WETH = (probed_usdc_to_weth_out, probed_usdc_to_weth_in)
     // - 2-hop DAI -> USDC -> WETH = exact rational product!
     let ratios = &snap.quote_overlay.token_to_weth_ratios;
-    assert_eq!(ratios.get(&weth), Some(&(U256::from(1u64), U256::from(1u64))));
-    assert_eq!(
-        ratios.get(&Address::ZERO),
-        Some(&(U256::from(1u64), U256::from(1u64)))
-    );
+    assert_eq!(ratios.get(&weth), Some(&TokenMarkRate::one()));
+    assert_eq!(ratios.get(&Address::ZERO), Some(&TokenMarkRate::one()));
     assert_eq!(
         ratios.get(&usdc),
-        Some(&(probed_usdc_to_weth_out, probed_usdc_to_weth_in)),
+        TokenMarkRate::from_u256(probed_usdc_to_weth_out, probed_usdc_to_weth_in).as_ref(),
         "1-hop USDC tokenToWethRatio must equal exact rational (amountOut, amountIn)"
     );
-    let (dai_num, dai_den) = ratios[&dai];
+    let (dai_num, dai_den) = ratios[&dai].as_u256_pair().expect("dai u256 pair");
     let expected_dai_num = probed_dai_to_usdc_out * probed_usdc_to_weth_out;
     let expected_dai_den = probed_dai_to_usdc_in * probed_usdc_to_weth_in;
     assert_eq!(
@@ -1153,7 +1159,12 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         .expect("block H pricing");
     assert_eq!(out_h.repriced_edge_count, 1);
     assert_eq!(
-        snap_h.quote_overlay.quotes[EDGE_UNIV4_WETH_AAVE].amount_out_raw,
+        snap_h
+            .quote_overlay
+            .quotes
+            .get(EDGE_UNIV4_WETH_AAVE)
+            .expect("quoted edge at H")
+            .amount_out_raw,
         expected_out_h
     );
 
@@ -1375,6 +1386,12 @@ fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
             state_resource_key: format!("pool-{i:06}"),
             conflict_resources: vec![format!("pool-{i:06}")],
             is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".into(),
+            protocol_action: None,
+            edge_kind: "swap".into(),
         });
     }
     let topology = StaticTopology::build(1, "stage2a-perf-l1", B256::ZERO, edges);
@@ -1477,7 +1494,7 @@ fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
         }
         for k in 0..5 {
             touch
-                .passive_state_keys
+                .passive_state_resource_keys
                 .insert(format!("pool-{:06}", offset + k));
         }
         let next_hdr = BlockHeaderSummary {
@@ -1784,6 +1801,12 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
                 state_resource_key: "p1".into(),
                 conflict_resources: vec!["p1".into()],
                 is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
             },
             StaticEdgeRecord {
                 edge_id: edge_erc20_full.clone(),
@@ -1794,6 +1817,12 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
                 state_resource_key: "p2".into(),
                 conflict_resources: vec!["p2".into()],
                 is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
             },
             StaticEdgeRecord {
                 edge_id: edge_eth_partial.clone(),
@@ -1804,6 +1833,12 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
                 state_resource_key: "p3".into(),
                 conflict_resources: vec!["p3".into()],
                 is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
             },
             StaticEdgeRecord {
                 edge_id: edge_eth_full.clone(),
@@ -1814,6 +1849,12 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
                 state_resource_key: "p4".into(),
                 conflict_resources: vec!["p4".into()],
                 is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
             },
         ],
     );
