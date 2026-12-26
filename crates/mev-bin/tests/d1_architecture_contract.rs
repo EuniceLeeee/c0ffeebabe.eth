@@ -233,10 +233,87 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
             && !joint_dfs_joined.contains("else { 4 }"),
         "joint_dfs.rs must never fall back to 4 hops; must use DEFAULT_UNIFIED_MAX_HOPS (6)"
     );
+    // Audit A3: ZERO non-test `enumerate_with_frozen_closure_slices*` entrypoints in `joint_dfs.rs`
+    // (all production enumeration routes strictly through `UnifiedEnumKernel` -> `closure.rs`).
     assert!(
-        joint_dfs_joined.contains("pub fn enumerate_with_frozen_closure_slices_with_clock"),
-        "joint_dfs.rs must expose clock-injected enumerate_with_frozen_closure_slices_with_clock"
+        !joint_dfs_joined.contains("pub fn enumerate_with_frozen_closure_slices"),
+        "joint_dfs.rs must have ZERO non-test `pub fn enumerate_with_frozen_closure_slices*` entrypoints"
     );
+    assert!(
+        !joint_dfs_joined.contains("fn enumerate_with_frozen_closure_slices"),
+        "joint_dfs.rs must restrict retired `enumerate_with_frozen_closure_slices*` strictly to #[cfg(test)]"
+    );
+
+    // Audit A2: `coinbase_bribe.rs` delegates BotVM capability checks, calldata encoding/decoding,
+    // uint24 encoding, and 0x15 profit-delta guard unwrapping to authoritative `mev_botvm`.
+    let coinbase_bribe_joined: String =
+        production_code_lines(&root.join("crates/mev-core/src/settlement/coinbase_bribe.rs"))
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    for required_delegation in [
+        "mev_botvm::encoder::supports_botvm_native_coinbase_sweep(",
+        "mev_botvm::encoder::supports_botvm_v3_fast_opcodes(",
+        "mev_botvm::encoder::supports_botvm_v4_dynamic_opcodes(",
+        "mev_botvm::encoder::supports_botvm_v5_dynamic_sweep(",
+        "mev_botvm::encoder::uint24_to_bytes(",
+        "mev_botvm::botvm_executor::build_execute_calldata(",
+        "mev_botvm::botvm_executor::build_raw_execute_calldata(",
+        "mev_botvm::encoder::decode_botvm_execute_script(",
+        "mev_botvm::encoder::unwrap_top_level_profit_delta_guard(",
+    ] {
+        assert!(
+            coinbase_bribe_joined.contains(required_delegation),
+            "coinbase_bribe.rs must delegate to authoritative {required_delegation}"
+        );
+    }
+    for forbidden_dup in [
+        "fn read_abi_safe_usize_word(",
+        "fn execute_raw_selector(",
+        "fn fast_valid_hex_to_vec(",
+    ] {
+        assert!(
+            !coinbase_bribe_joined.contains(forbidden_dup),
+            "coinbase_bribe.rs must not re-implement duplicated BotVM helper {forbidden_dup}"
+        );
+    }
+
+    // Audit A4: ZERO hand-rolled `fn keccak_f1600` anywhere in `crates/mev-submitter/src/`
+    // (all Keccak-256 hashing delegates to `alloy_primitives::keccak256`).
+    let mut submitter_files = Vec::new();
+    collect_rs_files(&root.join("crates/mev-submitter/src"), &mut submitter_files);
+    assert!(
+        !submitter_files.is_empty(),
+        "must discover mev-submitter production Rust source files"
+    );
+    for path in &submitter_files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("strip root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (lineno, line) in production_code_lines(path) {
+            assert!(
+                !line.contains("fn keccak_f1600"),
+                "hand-rolled fn keccak_f1600 forbidden in mev-submitter ({rel}:{lineno}: {line}); use alloy_primitives::keccak256"
+            );
+        }
+    }
+    let keccak_joined: String =
+        production_code_lines(&root.join("crates/mev-submitter/src/keccak.rs"))
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(
+        keccak_joined.contains("alloy_primitives::keccak256("),
+        "mev-submitter/src/keccak.rs must delegate to alloy_primitives::keccak256"
+    );
+
+    // NOTE(@integrator-2): after merging sibling `w4c-revm-unify`, enable the permanent
+    // assertion enforcing `!root.join("crates/mev-revm/src/inproc_revm.rs").exists()` and
+    // ZERO `inproc_revm` / `InProcessRevmEngine` references across `crates/*/src/`.
 
     // 2. Wave R4 (`D2` + `P1-04` gone forever): retired `hot_pipeline.rs` MUST NOT exist on disk,
     //    and ZERO references to `hot_pipeline` may exist anywhere in `crates/*/src/`.

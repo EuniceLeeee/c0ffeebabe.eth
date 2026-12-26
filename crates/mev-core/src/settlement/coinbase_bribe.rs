@@ -11,49 +11,30 @@ use alloy_primitives::{Address, keccak256};
 use num_bigint::{BigInt, Sign};
 
 pub const WETH_ADDRESS_HEX: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
-pub const WETH_ADDRESS_LOWER: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
-pub const WETH_ADDR_BYTES: [u8; 20] = [
-    0xc0, 0x2a, 0xaa, 0x39, 0xb2, 0x23, 0xfe, 0x8d, 0x0a, 0x0e, 0x5c, 0x4f, 0x27, 0xea, 0xd9, 0x08,
-    0x3c, 0x75, 0x6c, 0xc2,
-];
+pub const WETH_ADDRESS_LOWER: &str = mev_botvm::constants::WETH_LOWER;
+pub const WETH_ADDR_BYTES: [u8; 20] = mev_botvm::constants::ADDR_WETH.0.0;
 
 pub const CREATE2_DEPLOYER_ADDRESS: &str = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
 pub const COINBASE_TIPPER_SALT: &str =
     "0x36362d4745180758101c1be6f598bf3f14a562d5beebbf2a51a7bf8479eb989c";
 pub const COINBASE_TIPPER_INIT_HEX: &str = "0x6010600a5f3960105ff35f5f5f5f34415af1600e575f5ffd5b00";
 
-pub const COINBASE_SWEEP_GAS_OVERHEAD: u64 = 39_000;
-pub const NATIVE_COINBASE_SWEEP_GAS_OVERHEAD: u64 = 18_000;
-pub const FAST_WETH_SWEEP_GAS_OVERHEAD: u64 = 15_000;
-pub const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD: u64 = 25_000;
-pub const WETH_PROFIT_GUARD_GAS_OVERHEAD: u64 = 3_500;
-pub const PRIORITY_FEE_GAS_VARIANCE_BUFFER: u64 = 2_000;
+pub use mev_botvm::constants::{
+    BOTVM_DYNAMIC_WETH_SWEEP_OPCODE, BOTVM_EXECUTE_SELECTOR, BOTVM_FAST_WETH_SWEEP_OPCODE,
+    BOTVM_NATIVE_COINBASE_SWEEP_OPCODE, BOTVM_PROFIT_DELTA_GUARD_OPCODE,
+    BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX, BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
+    BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX, BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX,
+    COINBASE_SWEEP_GAS_OVERHEAD, DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, FAST_WETH_SWEEP_GAS_OVERHEAD,
+    MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI, MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI,
+    NATIVE_COINBASE_SWEEP_GAS_OVERHEAD, PRIORITY_FEE_GAS_VARIANCE_BUFFER,
+    WETH_PROFIT_GUARD_GAS_OVERHEAD,
+};
 
-pub const BOTVM_NATIVE_COINBASE_SWEEP_OPCODE: u8 = 0x10;
-pub const BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX: &str = "424f54564d563210";
-pub const BOTVM_FAST_WETH_SWEEP_OPCODE: u8 = 0x12;
-pub const BOTVM_V3_FAST_OPCODES_MAGIC_HEX: &str = "424f54564d563312";
-pub const BOTVM_PROFIT_DELTA_GUARD_OPCODE: u8 = 0x15;
-pub const BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX: &str = "424f54564d563415";
-pub const BOTVM_DYNAMIC_WETH_SWEEP_OPCODE: u8 = 0x17;
-pub const BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX: &str = "424f54564d563517";
-
-pub const BOTVM_EXECUTE_SELECTOR: [u8; 4] = [0x09, 0xc5, 0xea, 0xbe];
-pub const MAX_UINT96: u128 = (1u128 << 96) - 1;
-pub const MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI: u128 = MAX_UINT96;
-pub const MAX_DYNAMIC_WETH_SWEEP_GAS_U32: u64 = (1u64 << 32) - 1;
-pub const MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI: u64 = u64::MAX;
-pub const MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS: u64 = 10_000;
-
-fn execute_raw_selector() -> [u8; 4] {
-    let h = keccak256(b"executeRaw()");
-    [h[0], h[1], h[2], h[3]]
-}
-
-fn exec_subscript_selector() -> [u8; 4] {
-    let h = keccak256(b"execSubscript(bytes)");
-    [h[0], h[1], h[2], h[3]]
-}
+pub const MAX_UINT96: u128 = MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI;
+pub const MAX_DYNAMIC_WETH_SWEEP_GAS_U32: u64 =
+    mev_botvm::constants::MAX_DYNAMIC_WETH_SWEEP_GAS_U32 as u64;
+pub const MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS: u64 =
+    mev_botvm::constants::MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS as u64;
 
 /// Computes canonical CREATE2 `COINBASE_TIPPER_ADDRESS` identically to `ethers.getCreate2Address`.
 pub fn coinbase_tipper_address_bytes() -> [u8; 20] {
@@ -179,31 +160,19 @@ pub struct OptimalWethSweepCalldata {
 }
 
 pub fn supports_botvm_native_coinbase_sweep(runtime_code_hex: Option<&str>) -> bool {
-    runtime_code_hex.is_some_and(|s| {
-        s.to_ascii_lowercase()
-            .contains(BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX)
-    })
+    mev_botvm::encoder::supports_botvm_native_coinbase_sweep(runtime_code_hex)
 }
 
 pub fn supports_botvm_v3_fast_opcodes(runtime_code_hex: Option<&str>) -> bool {
-    runtime_code_hex.is_some_and(|s| {
-        s.to_ascii_lowercase()
-            .contains(BOTVM_V3_FAST_OPCODES_MAGIC_HEX)
-    })
+    mev_botvm::encoder::supports_botvm_v3_fast_opcodes(runtime_code_hex)
 }
 
 pub fn supports_botvm_v4_dynamic_opcodes(runtime_code_hex: Option<&str>) -> bool {
-    runtime_code_hex.is_some_and(|s| {
-        s.to_ascii_lowercase()
-            .contains(BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX)
-    })
+    mev_botvm::encoder::supports_botvm_v4_dynamic_opcodes(runtime_code_hex)
 }
 
 pub fn supports_botvm_v5_dynamic_sweep(runtime_code_hex: Option<&str>) -> bool {
-    runtime_code_hex.is_some_and(|s| {
-        s.to_ascii_lowercase()
-            .contains(BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX)
-    })
+    mev_botvm::encoder::supports_botvm_v5_dynamic_sweep(runtime_code_hex)
 }
 
 pub fn resolve_coinbase_sweep_gas_overhead(
@@ -280,17 +249,6 @@ pub fn parse_ethers_address(raw: &str) -> Result<[u8; 20], String> {
     Ok(bytes)
 }
 
-fn fast_valid_hex_to_vec(hex_str: &str) -> Option<Vec<u8>> {
-    if hex_str.len() < 4 || (hex_str.len() & 1) != 0 {
-        return None;
-    }
-    let bytes = hex_str.as_bytes();
-    if bytes[0] != b'0' || bytes[1] != b'x' {
-        return None;
-    }
-    hex::decode(&hex_str[2..]).ok()
-}
-
 pub fn bigint_to_be_fixed<const N: usize>(val: &BigInt) -> Result<[u8; N], String> {
     if val.sign() == Sign::Minus {
         return Err(format!("Error: uint{} negative value", N * 8));
@@ -305,106 +263,54 @@ pub fn bigint_to_be_fixed<const N: usize>(val: &BigInt) -> Result<[u8; N], Strin
 }
 
 pub fn uint24_to_bytes(n: usize) -> Result<[u8; 3], String> {
-    if n > 0x00ff_ffff {
-        return Err(format!("Error: uint24 overflow: {n}"));
-    }
-    Ok([
-        ((n >> 16) & 0xff) as u8,
-        ((n >> 8) & 0xff) as u8,
-        (n & 0xff) as u8,
-    ])
+    mev_botvm::encoder::uint24_to_bytes(n).map_err(|e| format!("Error: {e}"))
 }
 
 pub fn abi_encode_bytes_arg(data: &[u8]) -> Vec<u8> {
-    let padded_len = (data.len() + 31) & !31;
-    let mut out = Vec::with_capacity(64 + padded_len);
-    let mut off = [0u8; 32];
-    off[31] = 0x20;
-    out.extend_from_slice(&off);
-    let mut len_word = [0u8; 32];
-    len_word[24..32].copy_from_slice(&(data.len() as u64).to_be_bytes());
-    out.extend_from_slice(&len_word);
-    out.extend_from_slice(data);
-    out.resize(64 + padded_len, 0u8);
-    out
+    mev_botvm::botvm_executor::build_execute_calldata_bytes(data)[4..].to_vec()
 }
 
 pub fn build_execute_calldata_hex(script: &[u8]) -> String {
-    let mut raw = Vec::with_capacity(4 + 64 + ((script.len() + 31) & !31));
-    raw.extend_from_slice(&BOTVM_EXECUTE_SELECTOR);
-    raw.extend_from_slice(&abi_encode_bytes_arg(script));
-    format!("0x{}", hex::encode(&raw))
+    mev_botvm::botvm_executor::build_execute_calldata(script)
 }
 
 pub fn build_raw_execute_calldata_hex(script: &[u8]) -> String {
-    let mut raw = Vec::with_capacity(4 + script.len());
-    raw.extend_from_slice(&execute_raw_selector());
-    raw.extend_from_slice(script);
-    format!("0x{}", hex::encode(&raw))
+    mev_botvm::botvm_executor::build_raw_execute_calldata(script).unwrap_or_else(|_| {
+        mev_botvm::encoder::bytes_to_hex(&mev_botvm::encoder::concat_bytes(&[
+            &mev_botvm::constants::BOTVM_EXECUTE_RAW_SELECTOR,
+            script,
+        ]))
+    })
 }
 
 fn is_raw_entry_calldata_hex(execute_calldata_hex: &str) -> bool {
-    let raw_sel_hex = format!("0x{}", hex::encode(execute_raw_selector()));
+    let raw_sel_hex =
+        mev_botvm::encoder::bytes_to_hex(&mev_botvm::constants::BOTVM_EXECUTE_RAW_SELECTOR);
     execute_calldata_hex
         .get(..10)
         .is_some_and(|p| p.eq_ignore_ascii_case(&raw_sel_hex))
 }
 
-fn read_abi_safe_usize_word(word: &[u8]) -> Result<usize, String> {
-    if word.len() != 32 {
-        return Err("RangeError: data out-of-bounds".into());
-    }
-    if word[..24].iter().any(|&b| b != 0) {
-        return Err("TypeError: overflow".into());
-    }
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&word[24..32]);
-    let v = u64::from_be_bytes(arr);
-    if v > 0x001f_ffff_ffff_ffff {
-        return Err("TypeError: overflow".into());
-    }
-    usize::try_from(v).map_err(|_| "TypeError: overflow".into())
-}
-
 pub fn decode_botvm_execute_script(execute_calldata_hex: &str) -> Result<Vec<u8>, String> {
-    let Some(buf) = fast_valid_hex_to_vec(execute_calldata_hex) else {
+    if execute_calldata_hex.len() < 4
+        || !execute_calldata_hex.starts_with("0x")
+        || !execute_calldata_hex.len().is_multiple_of(2)
+    {
         return Err("Error: invalid BotVM execute calldata hex".into());
-    };
-    if buf.len() < 4 {
-        return Err("Error: BotVM execute calldata shorter than 4-byte selector".into());
     }
-    let sel = &buf[0..4];
-    if sel == execute_raw_selector() {
-        return Ok(buf[4..].to_vec());
-    }
-    if sel == BOTVM_EXECUTE_SELECTOR {
-        let data = &buf[4..];
-        if data.len() < 32 {
-            return Err("RangeError: data out-of-bounds".into());
+    let buf = mev_botvm::encoder::hex_to_bytes(execute_calldata_hex)
+        .map_err(|_| "Error: invalid BotVM execute calldata hex".to_string())?;
+    mev_botvm::encoder::decode_botvm_execute_script(&buf).map_err(|err| {
+        if err.starts_with("BotVM execute calldata shorter")
+            || err.starts_with("unsupported BotVM execute selector")
+        {
+            format!("Error: {err}")
+        } else if err.contains("overflows") {
+            "TypeError: overflow".to_string()
+        } else {
+            "RangeError: data out-of-bounds".to_string()
         }
-        let offset = read_abi_safe_usize_word(&data[0..32])?;
-        let Some(len_end) = offset.checked_add(32) else {
-            return Err("RangeError: data out-of-bounds".into());
-        };
-        if len_end > data.len() {
-            return Err("RangeError: data out-of-bounds".into());
-        }
-        let len = read_abi_safe_usize_word(&data[offset..len_end]).map_err(|_| {
-            "Error: deferred error during ABI decoding triggered accessing index 0".to_string()
-        })?;
-        let padded_len = (len + 31) & !31;
-        let Some(padded_end) = len_end.checked_add(padded_len) else {
-            return Err("RangeError: data out-of-bounds".into());
-        };
-        if padded_end > data.len() {
-            return Err("RangeError: data out-of-bounds".into());
-        }
-        return Ok(data[len_end..len_end + len].to_vec());
-    }
-    let selector = execute_calldata_hex[..10].to_ascii_lowercase();
-    Err(format!(
-        "Error: unsupported BotVM execute selector {selector}"
-    ))
+    })
 }
 
 pub fn unwrap_top_level_profit_delta_guard(
@@ -414,17 +320,25 @@ pub fn unwrap_top_level_profit_delta_guard(
     if script.len() <= 33 || script[0] != BOTVM_PROFIT_DELTA_GUARD_OPCODE {
         return None;
     }
-    let token_hex = format!("0x{}", hex::encode(&script[1..21]));
-    if let Some(exp) = expected_token {
-        if !token_hex.eq_ignore_ascii_case(exp) {
-            return None;
+    let token_hex = mev_botvm::encoder::bytes_to_hex(&script[1..21]);
+    let target_token = match expected_token {
+        Some(exp) => {
+            if !token_hex.eq_ignore_ascii_case(exp) {
+                return None;
+            }
+            exp
         }
+        None => &token_hex,
+    };
+    let inner = mev_botvm::encoder::unwrap_top_level_profit_delta_guard(script, target_token);
+    if inner.len() == script.len() {
+        return None;
     }
     let min_profit = BigInt::from_bytes_be(Sign::Plus, &script[21..33]);
     Some(UnwrappedProfitDeltaGuard {
         token_hex,
         min_profit,
-        inner_script: script[33..].to_vec(),
+        inner_script: inner.to_vec(),
     })
 }
 
@@ -614,13 +528,12 @@ pub fn build_weth_profit_guard_calldata(
         );
     }
     let min_post_weth = pre_weth_balance + min_profit_weth;
-    let threshold32 = bigint_to_be_fixed::<32>(&min_post_weth)
-        .map_err(|_| "Error: WETH profit guard exceeds uint256".to_string())?;
-    let mut script = Vec::with_capacity(orig_script.len() + 53);
-    script.extend_from_slice(&orig_script);
-    script.push(0x08);
-    script.extend_from_slice(&WETH_ADDR_BYTES);
-    script.extend_from_slice(&threshold32);
+    let assert_guard = mev_botvm::encoder::encode_assert_balance_gte(
+        WETH_ADDRESS_HEX,
+        &min_post_weth,
+    )
+    .map_err(|_| "Error: WETH profit guard exceeds uint256".to_string())?;
+    let script = mev_botvm::encoder::concat_bytes(&[&orig_script, &assert_guard]);
     let resolved_raw =
         use_raw_entry.unwrap_or_else(|| is_raw_entry_calldata_hex(execute_calldata_hex));
     let calldata_hex = if resolved_raw {
@@ -677,13 +590,9 @@ fn encode_runtime_patched_call(
 }
 
 fn encode_call_value_empty(target: &[u8; 20], value: &BigInt) -> Result<Vec<u8>, String> {
-    let val12 = bigint_to_be_fixed::<12>(value)?;
-    let mut out = Vec::with_capacity(36);
-    out.push(0x01);
-    out.extend_from_slice(target);
-    out.extend_from_slice(&val12);
-    out.extend_from_slice(&[0u8; 3]);
-    Ok(out)
+    let _ = bigint_to_be_fixed::<12>(value)?;
+    let target_hex = mev_botvm::encoder::bytes_to_hex(target);
+    mev_botvm::encoder::encode_call_value(&target_hex, value, &[]).map_err(|e| format!("Error: {e}"))
 }
 
 pub fn build_coinbase_sweep_calldata(
@@ -714,9 +623,14 @@ pub fn build_coinbase_sweep_calldata(
     balance_of[0..4].copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
     balance_of[16..36].copy_from_slice(&botvm);
 
-    let mut exec_subscript = Vec::with_capacity(4 + 64 + ((orig_script.len() + 31) & !31));
-    exec_subscript.extend_from_slice(&exec_subscript_selector());
-    exec_subscript.extend_from_slice(&abi_encode_bytes_arg(&orig_script));
+    let exec_subscript = if orig_script.is_empty() {
+        mev_botvm::encoder::concat_bytes(&[
+            &mev_botvm::constants::BOTVM_SUBSCRIPT_SELECTOR,
+            &abi_encode_bytes_arg(&orig_script),
+        ])
+    } else {
+        mev_botvm::compiler::build_subscript_calldata_bytes(&orig_script)?
+    };
 
     let mut withdraw_tpl = [0u8; 36];
     withdraw_tpl[0..4].copy_from_slice(&[0x2e, 0x1a, 0x7d, 0x4d]);
@@ -783,13 +697,22 @@ pub fn build_native_coinbase_sweep_calldata(
         Some(u) => u.inner_script,
         None => decoded,
     };
-    let bribe12 = bigint_to_be_fixed::<12>(bribe_wei)?;
-    let min_profit12 = bigint_to_be_fixed::<12>(gross_profit_weth)?;
-    let mut script = Vec::with_capacity(25 + orig_script.len());
-    script.push(BOTVM_NATIVE_COINBASE_SWEEP_OPCODE);
-    script.extend_from_slice(&bribe12);
-    script.extend_from_slice(&min_profit12);
-    script.extend_from_slice(&orig_script);
+    let script = if orig_script.is_empty() {
+        let bribe12 = bigint_to_be_fixed::<12>(bribe_wei)?;
+        let min_profit12 = bigint_to_be_fixed::<12>(gross_profit_weth)?;
+        mev_botvm::encoder::concat_bytes(&[
+            &[BOTVM_NATIVE_COINBASE_SWEEP_OPCODE],
+            &bribe12,
+            &min_profit12,
+        ])
+    } else {
+        mev_botvm::encoder::encode_native_coinbase_sweep_v2(
+            bribe_wei,
+            gross_profit_weth,
+            &orig_script,
+        )
+        .map_err(|e| format!("Error: {e}"))?
+    };
     let calldata_hex = if use_raw_entry.unwrap_or(false) {
         build_raw_execute_calldata_hex(&script)
     } else {
@@ -829,15 +752,25 @@ pub fn build_fast_weth_sweep_calldata(
         Some(u) => u.inner_script,
         None => decoded,
     };
-    let bribe12 = bigint_to_be_fixed::<12>(bribe_wei)?;
-    let min_post12 = bigint_to_be_fixed::<12>(&min_post_weth)?;
-    let withdraw12 = bigint_to_be_fixed::<12>(gross_profit_weth)?;
-    let mut script = Vec::with_capacity(37 + orig_script.len());
-    script.push(BOTVM_FAST_WETH_SWEEP_OPCODE);
-    script.extend_from_slice(&bribe12);
-    script.extend_from_slice(&min_post12);
-    script.extend_from_slice(&withdraw12);
-    script.extend_from_slice(&orig_script);
+    let script = if orig_script.is_empty() {
+        let bribe12 = bigint_to_be_fixed::<12>(bribe_wei)?;
+        let min_post12 = bigint_to_be_fixed::<12>(&min_post_weth)?;
+        let withdraw12 = bigint_to_be_fixed::<12>(gross_profit_weth)?;
+        mev_botvm::encoder::concat_bytes(&[
+            &[BOTVM_FAST_WETH_SWEEP_OPCODE],
+            &bribe12,
+            &min_post12,
+            &withdraw12,
+        ])
+    } else {
+        mev_botvm::encoder::encode_fast_weth_sweep_v3(
+            bribe_wei,
+            &min_post_weth,
+            gross_profit_weth,
+            &orig_script,
+        )
+        .map_err(|e| format!("Error: {e}"))?
+    };
     let calldata_hex = if use_raw_entry.unwrap_or(false) {
         build_raw_execute_calldata_hex(&script)
     } else {
@@ -886,20 +819,45 @@ pub fn build_dynamic_weth_sweep_calldata(
         None => decoded,
     };
 
-    let floor12 = bigint_to_be_fixed::<12>(&params.gas_budget_floor_wei)?;
-    let billed4 = bigint_to_be_fixed::<4>(&params.base_billed_gas)?;
-    let inner4 = bigint_to_be_fixed::<4>(&params.expected_inner_gas)?;
-    let min_net8 = bigint_to_be_fixed::<8>(&params.min_net_profit_wei)?;
-    let bps2 = bigint_to_be_fixed::<2>(&params.share_bps)?;
-
-    let mut script = Vec::with_capacity(31 + orig_script.len());
-    script.push(BOTVM_DYNAMIC_WETH_SWEEP_OPCODE);
-    script.extend_from_slice(&floor12);
-    script.extend_from_slice(&billed4);
-    script.extend_from_slice(&inner4);
-    script.extend_from_slice(&min_net8);
-    script.extend_from_slice(&bps2);
-    script.extend_from_slice(&orig_script);
+    let script = if orig_script.is_empty() {
+        let floor12 = bigint_to_be_fixed::<12>(&params.gas_budget_floor_wei)?;
+        let billed4 = bigint_to_be_fixed::<4>(&params.base_billed_gas)?;
+        let inner4 = bigint_to_be_fixed::<4>(&params.expected_inner_gas)?;
+        let min_net8 = bigint_to_be_fixed::<8>(&params.min_net_profit_wei)?;
+        let bps2 = bigint_to_be_fixed::<2>(&params.share_bps)?;
+        mev_botvm::encoder::concat_bytes(&[
+            &[BOTVM_DYNAMIC_WETH_SWEEP_OPCODE],
+            &floor12,
+            &billed4,
+            &inner4,
+            &min_net8,
+            &bps2,
+        ])
+    } else {
+        let floor_u128 = u128::try_from(&params.gas_budget_floor_wei).map_err(|_| {
+            "Error: dynamic WETH sweep gasBudgetFloorWei must be in [0, 2^96 - 1]".to_string()
+        })?;
+        let billed_u32 = u32::try_from(&params.base_billed_gas).map_err(|_| {
+            "Error: dynamic WETH sweep baseBilledGas must be in [1, 2^32 - 1]".to_string()
+        })?;
+        let inner_u32 = u32::try_from(&params.expected_inner_gas).map_err(|_| {
+            "Error: dynamic WETH sweep expectedInnerGas must be in [0, 2^32 - 1]".to_string()
+        })?;
+        let min_net_u64 = u64::try_from(&params.min_net_profit_wei).map_err(|_| {
+            "Error: dynamic WETH sweep minNetProfitWei must be in [1, 2^64 - 1]".to_string()
+        })?;
+        let bps_u16 = u16::try_from(&params.share_bps)
+            .map_err(|_| "Error: dynamic WETH sweep shareBps must be in [1, 10000]".to_string())?;
+        mev_botvm::encoder::encode_dynamic_weth_sweep_v5(
+            floor_u128,
+            billed_u32,
+            inner_u32,
+            min_net_u64,
+            bps_u16,
+            &orig_script,
+        )
+        .map_err(|e| format!("Error: {e}"))?
+    };
 
     let resolved_raw =
         use_raw_entry.unwrap_or_else(|| is_raw_entry_calldata_hex(execute_calldata_hex));
@@ -1160,5 +1118,80 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn botvm_delegation_parity_exact() {
+        let raw_sel = keccak256(b"executeRaw()");
+        assert_eq!(
+            &raw_sel[..4],
+            &mev_botvm::constants::BOTVM_EXECUTE_RAW_SELECTOR
+        );
+        let sub_sel = keccak256(b"execSubscript(bytes)");
+        assert_eq!(
+            &sub_sel[..4],
+            &mev_botvm::constants::BOTVM_SUBSCRIPT_SELECTOR
+        );
+
+        // Capability magic checks match mev_botvm
+        assert!(supports_botvm_native_coinbase_sweep(Some(
+            "0x6000424F54564D56321000"
+        )));
+        assert!(supports_botvm_v3_fast_opcodes(Some(
+            "0x6000424f54564d56331200"
+        )));
+        assert!(supports_botvm_v4_dynamic_opcodes(Some(
+            "0x6000424f54564d56341500"
+        )));
+        assert!(supports_botvm_v5_dynamic_sweep(Some(
+            "0x6000424f54564d56351700"
+        )));
+        assert!(!supports_botvm_v5_dynamic_sweep(None));
+
+        // ABI execute(bytes) and executeRaw() round-trip + error messages
+        let sample_script = vec![0x04, 0x05, 0x07];
+        let exec_hex = build_execute_calldata_hex(&sample_script);
+        assert!(exec_hex.starts_with("0x09c5eabe"));
+        assert_eq!(
+            decode_botvm_execute_script(&exec_hex).expect("decode execute"),
+            sample_script
+        );
+        let raw_hex = build_raw_execute_calldata_hex(&sample_script);
+        assert!(raw_hex.starts_with("0x061cf194"));
+        assert_eq!(
+            decode_botvm_execute_script(&raw_hex).expect("decode executeRaw"),
+            sample_script
+        );
+        assert_eq!(
+            decode_botvm_execute_script("not-hex").unwrap_err(),
+            "Error: invalid BotVM execute calldata hex"
+        );
+        assert_eq!(
+            decode_botvm_execute_script("0x1234").unwrap_err(),
+            "Error: BotVM execute calldata shorter than 4-byte selector"
+        );
+        assert_eq!(
+            decode_botvm_execute_script("0xdeadbeef00").unwrap_err(),
+            "Error: unsupported BotVM execute selector 0xdeadbeef"
+        );
+        assert_eq!(
+            uint24_to_bytes(0x0100_0000).unwrap_err(),
+            "Error: uint24 overflow: 16777216"
+        );
+
+        // 0x15 unwrap parity
+        let mut guarded = vec![BOTVM_PROFIT_DELTA_GUARD_OPCODE];
+        guarded.extend_from_slice(&WETH_ADDR_BYTES);
+        guarded.extend_from_slice(&bigint_to_be_fixed::<12>(&BigInt::from(12345u64)).unwrap());
+        guarded.extend_from_slice(&sample_script);
+        let unwrapped = unwrap_top_level_profit_delta_guard(&guarded, Some(WETH_ADDRESS_HEX))
+            .expect("unwrap 0x15");
+        assert_eq!(unwrapped.min_profit, BigInt::from(12345u64));
+        assert_eq!(unwrapped.inner_script, sample_script);
+        assert!(unwrap_top_level_profit_delta_guard(
+            &guarded,
+            Some("0x0000000000000000000000000000000000000001")
+        )
+        .is_none());
     }
 }
