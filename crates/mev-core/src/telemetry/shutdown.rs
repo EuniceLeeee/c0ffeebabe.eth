@@ -57,10 +57,37 @@ pub struct OrderedShutdownReport {
     pub journal_metrics: Option<DiskWriterMetrics>,
     pub orderflow_receipt: Option<OrderflowJournalCloseReceipt>,
     pub sqlite_event_count: i64,
-    /// Non-empty when any Step 3 journal flush/close (e.g. orderflow-journal final `flush()`) failed (`P1-06`).
+    /// Non-empty when ANY shutdown step (Step 2 drain/flush, Step 3 journal/receipt/companion flush,
+    /// Step 4 SQLite/frbin/manifest) encountered an error (`P1-07`).
     pub flush_errors: Vec<String>,
     /// Machine-readable `run-artifacts-manifest.json` generated at Step 3/4 shutdown completion.
     pub run_artifacts_manifest: Option<RunArtifactsManifest>,
+}
+
+impl OrderedShutdownReport {
+    /// Returns a formatted aggregated error summary when any shutdown step failed (`P1-07`).
+    pub fn aggregated_error_summary(&self) -> Option<String> {
+        if self.flush_errors.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "ordered shutdown encountered {} error(s) (had_gap={}): {}",
+                self.flush_errors.len(),
+                self.had_gap,
+                self.flush_errors.join(" | ")
+            ))
+        }
+    }
+
+    /// Consumes this report and returns `Err(aggregated_error_summary)` if ANY shutdown error
+    /// occurred, preserving fail-closed propagation after all 5 steps have run (`P1-07`).
+    pub fn into_strict_result(self) -> Result<Self, String> {
+        if let Some(summary) = self.aggregated_error_summary() {
+            Err(summary)
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 /// Pure-Rust Stage 6.5.4 5-step shutdown state machine driven by `mev-bin`'s Tokio `SIGTERM` handler
@@ -195,6 +222,7 @@ impl ShutdownCoordinator {
         }
 
         let mut phases = Vec::with_capacity(5);
+        let mut aggregated_errors: Vec<String> = Vec::new();
 
         // Step 1: Stop intake of new frames/events.
         self.stop_ingress();
@@ -203,39 +231,89 @@ impl ShutdownCoordinator {
         self.record_phase(ShutdownPhase::StopIngress);
 
         // Step 2: Drain in-flight evaluations & write final single-owner `frame_lifecycle` records.
+        // P1-07: NEVER short-circuit on `?` here — capture any error, force `had_gap = true`,
+        // and continue through Steps 3, 4, and 5!
         let remaining_in_flight = self.wait_in_flight_drain(drain_timeout);
         let drain_timed_out = remaining_in_flight > 0;
-        let step2_had_gap = step2_drain_lifecycles(remaining_in_flight)?;
-        let effective_had_gap = had_external_gap || drain_timed_out || step2_had_gap;
+        let step2_had_gap = match step2_drain_lifecycles(remaining_in_flight) {
+            Ok(gap) => gap,
+            Err(err) => {
+                aggregated_errors.push(format!("step2_drain_lifecycles: {err}"));
+                true
+            }
+        };
+        let effective_had_gap =
+            had_external_gap || drain_timed_out || step2_had_gap || !aggregated_errors.is_empty();
         phases.push(ShutdownPhase::DrainInFlightFrames);
         self.record_phase(ShutdownPhase::DrainInFlightFrames);
 
         // Step 3: Flush `recorder_close` & `orderflow-journal-close-receipt.json` & companion files.
-        let (journal_metrics, orderflow_receipt, flush_errors) =
-            step3_flush_journals(effective_had_gap)?;
-        let final_had_gap = effective_had_gap
-            || !flush_errors.is_empty()
+        // P1-07: Aggregate all errors and continue through Steps 4 & 5 even if Step 3 fails!
+        let (journal_metrics, mut orderflow_receipt, step3_errors) =
+            match step3_flush_journals(effective_had_gap) {
+                Ok((jm, of, errs)) => (jm, of, errs),
+                Err(err) => {
+                    aggregated_errors.push(format!("step3_flush_journals: {err}"));
+                    (None, None, Vec::new())
+                }
+            };
+        aggregated_errors.extend(step3_errors);
+        let mut final_had_gap = effective_had_gap
+            || !aggregated_errors.is_empty()
             || journal_metrics
                 .as_ref()
                 .is_some_and(|m| m.has_any_gap || m.write_errors > 0)
             || orderflow_receipt.as_ref().is_some_and(|r| !r.clean);
+        if final_had_gap {
+            if let Some(ref mut rec) = orderflow_receipt {
+                rec.clean = false;
+            }
+        }
         phases.push(ShutdownPhase::FlushJournalsAndCloseReceipts);
         self.record_phase(ShutdownPhase::FlushJournalsAndCloseReceipts);
 
         // Step 4: Flush & checkpoint `rusqlite` `flight-recorder/index.sqlite` and persist
         // `run-artifacts-manifest.json` reflecting exact finalized on-disk artifacts.
-        let sqlite_event_count = step4_commit_sqlite()?;
-        let run_artifacts_manifest = step4_write_manifest(
+        // P1-07: Never skip manifest or Step 5 on SQLite error; record error & force `had_gap = true`!
+        let sqlite_event_count = match step4_commit_sqlite() {
+            Ok(cnt) => cnt,
+            Err(err) => {
+                aggregated_errors.push(format!("step4_commit_sqlite: {err}"));
+                final_had_gap = true;
+                if let Some(ref mut rec) = orderflow_receipt {
+                    rec.clean = false;
+                }
+                0
+            }
+        };
+        let mut run_artifacts_manifest = match step4_write_manifest(
             final_had_gap,
             journal_metrics.as_ref(),
             orderflow_receipt.as_ref(),
             sqlite_event_count,
-            &flush_errors,
-        )?;
+            &aggregated_errors,
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                aggregated_errors.push(format!("step4_write_manifest: {err}"));
+                final_had_gap = true;
+                if let Some(ref mut rec) = orderflow_receipt {
+                    rec.clean = false;
+                }
+                None
+            }
+        };
+        if final_had_gap {
+            if let Some(ref mut manifest) = run_artifacts_manifest {
+                manifest.had_gap = true;
+                manifest.orderflow_journal.clean = false;
+                manifest.flush_errors = aggregated_errors.clone();
+            }
+        }
         phases.push(ShutdownPhase::CommitFlightRecorderSqlite);
         self.record_phase(ShutdownPhase::CommitFlightRecorderSqlite);
 
-        // Step 5: Clean exit.
+        // Step 5: Clean exit (always recorded even when earlier steps reported aggregated errors).
         phases.push(ShutdownPhase::CleanExit);
         self.record_phase(ShutdownPhase::CleanExit);
 
@@ -247,7 +325,7 @@ impl ShutdownCoordinator {
             journal_metrics,
             orderflow_receipt,
             sqlite_event_count,
-            flush_errors,
+            flush_errors: aggregated_errors,
             run_artifacts_manifest,
         };
         *self.final_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
@@ -302,5 +380,71 @@ impl ShutdownCoordinator {
         if !guard.contains(&phase) {
             guard.push(phase);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn p1_07_injected_step2_flush_error_still_runs_steps_3_4_5_and_forces_had_gap() {
+        let coord = ShutdownCoordinator::new();
+        let step1_ran = AtomicUsize::new(0);
+        let step3_ran = AtomicUsize::new(0);
+        let step3_saw_gap = AtomicBool::new(false);
+        let step4_sqlite_ran = AtomicUsize::new(0);
+        let step4_manifest_ran = AtomicUsize::new(0);
+        let step4_manifest_saw_gap = AtomicBool::new(false);
+
+        let report = coord
+            .execute_5_step_with_manifest(
+                false,
+                Duration::from_millis(50),
+                || {
+                    step1_ran.fetch_add(1, Ordering::AcqRel);
+                },
+                |_rem| Err("injected_step2_live_log_flush_error".to_string()),
+                |eff_gap| {
+                    step3_ran.fetch_add(1, Ordering::AcqRel);
+                    step3_saw_gap.store(eff_gap, Ordering::Release);
+                    Ok((None, None, vec!["injected_step3_routes_error".to_string()]))
+                },
+                || {
+                    step4_sqlite_ran.fetch_add(1, Ordering::AcqRel);
+                    Err("injected_step4_sqlite_error".to_string())
+                },
+                |final_gap, _, _, _, errs| {
+                    step4_manifest_ran.fetch_add(1, Ordering::AcqRel);
+                    step4_manifest_saw_gap.store(final_gap, Ordering::Release);
+                    assert!(errs.len() >= 3, "expected all 3 aggregated errors, got {errs:?}");
+                    Ok(None)
+                },
+            )
+            .expect("5-step coordinator must complete all steps and return aggregated report");
+
+        assert_eq!(step1_ran.load(Ordering::Acquire), 1);
+        assert_eq!(step3_ran.load(Ordering::Acquire), 1);
+        assert!(step3_saw_gap.load(Ordering::Acquire));
+        assert_eq!(step4_sqlite_ran.load(Ordering::Acquire), 1);
+        assert_eq!(step4_manifest_ran.load(Ordering::Acquire), 1);
+        assert!(step4_manifest_saw_gap.load(Ordering::Acquire));
+        assert_eq!(report.phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
+        assert!(report.had_gap);
+        assert_eq!(report.flush_errors.len(), 3);
+        assert!(report
+            .flush_errors
+            .iter()
+            .any(|e| e.contains("injected_step2_live_log_flush_error")));
+        assert!(report
+            .flush_errors
+            .iter()
+            .any(|e| e.contains("injected_step3_routes_error")));
+        assert!(report
+            .flush_errors
+            .iter()
+            .any(|e| e.contains("injected_step4_sqlite_error")));
+        assert!(report.into_strict_result().is_err());
     }
 }

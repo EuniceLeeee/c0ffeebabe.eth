@@ -189,6 +189,125 @@ pub struct EdgeProbeResult {
     pub disable_for_run: bool,
 }
 
+/// Default maximum multi-hop forward-propagation depth for cold-start L0 pricing (`P0-01`).
+pub const DEFAULT_COLD_START_MAX_HOPS: usize = 4;
+
+/// Default minimum capacity for the recent canonical parent-snapshot ring buffer (`P0-01`/`P0-03`).
+pub const DEFAULT_RECENT_SNAPSHOT_RING_CAP: usize = 16;
+
+/// Canonical single-source-of-truth L0 probe admission classification shared identically by
+/// cold-start multi-hop forward pricing and per-block incremental updates (`P0-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L0ProbeAdmission {
+    /// Admitted positive, non-partial-fill quote with verified `amount_spent_raw` evidence.
+    Admitted {
+        amount_in_raw: U256,
+        amount_out_raw: U256,
+        amount_spent_raw: U256,
+    },
+    /// Permanently disabled for this run (`res.disable_for_run`).
+    DisableForRun { evm_revert_observed: bool },
+    /// Unsupported edge (`res.unsupported`).
+    Unsupported { evm_revert_observed: bool },
+    /// Execution returned zero output (`Some(0)`).
+    NoOutput {
+        amount_in_raw: U256,
+        amount_spent_raw: Option<U256>,
+        evm_revert_observed: bool,
+    },
+    /// Rejected quote (partial fill `< 99%`, missing `amount_spent_raw`, zero input, or `None` output).
+    Rejected {
+        amount_in_raw: U256,
+        amount_spent_raw: Option<U256>,
+        evm_revert_observed: bool,
+        reason: &'static str,
+    },
+}
+
+/// Shared canonical L0 quote admission rule (`P0-01`).
+///
+/// Enforces identical partial-fill (`is_partial_fill_quote_u256`), `amount_spent_raw` evidence,
+/// non-zero input/output, `unsupported`, and `disable_for_run` validation for BOTH cold-start
+/// multi-hop pricing and per-block incremental updates.
+pub fn admit_l0_probe_outcome(res: &EdgeProbeResult) -> L0ProbeAdmission {
+    if res.disable_for_run {
+        return L0ProbeAdmission::DisableForRun {
+            evm_revert_observed: res.evm_revert_observed,
+        };
+    }
+    if res.unsupported {
+        return L0ProbeAdmission::Unsupported {
+            evm_revert_observed: res.evm_revert_observed,
+        };
+    }
+    let has_spent_evidence = res.amount_spent_raw.is_some();
+    let partial_fill =
+        is_partial_fill_quote_u256(Some(res.amount_in_raw), res.amount_spent_raw);
+    match res.amount_out_raw {
+        Some(out_wei)
+            if !out_wei.is_zero()
+                && !res.amount_in_raw.is_zero()
+                && has_spent_evidence
+                && !partial_fill =>
+        {
+            L0ProbeAdmission::Admitted {
+                amount_in_raw: res.amount_in_raw,
+                amount_out_raw: out_wei,
+                amount_spent_raw: res.amount_spent_raw.unwrap_or(res.amount_in_raw),
+            }
+        }
+        Some(out_wei) if out_wei.is_zero() => L0ProbeAdmission::NoOutput {
+            amount_in_raw: res.amount_in_raw,
+            amount_spent_raw: res.amount_spent_raw,
+            evm_revert_observed: res.evm_revert_observed,
+        },
+        _ => {
+            let reason = if res.amount_in_raw.is_zero() {
+                "zero_amount_in"
+            } else if !has_spent_evidence {
+                "missing_amount_spent_evidence"
+            } else if partial_fill {
+                "partial_fill_rejected"
+            } else {
+                "quote_failed_no_output"
+            };
+            L0ProbeAdmission::Rejected {
+                amount_in_raw: res.amount_in_raw,
+                amount_spent_raw: res.amount_spent_raw,
+                evm_revert_observed: res.evm_revert_observed,
+                reason,
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_fatal_l0_infra_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("mdbx")
+        || lower.contains("thread_policy")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("infra_error")
+        || lower.contains("infra error")
+        || lower.contains("state_db")
+        || lower.contains("read_txn")
+        || lower.contains("stale_tip")
+}
+
+/// Summary returned by [`L0PricingEngine::run_cold_start_multi_hop_pricing`] (`P0-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdStartMultiHopOutcome {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub rounds_executed: usize,
+    pub total_probed_edges: usize,
+    pub admitted_quote_count: usize,
+    pub disabled_edge_count: usize,
+    pub token_to_weth_ratio_count: usize,
+    pub round_admitted_counts: Vec<usize>,
+}
+
 /// Pluggable edge-probing boundary (implemented by real `mev-revm` + `mev-selector-vm`
 /// [`RevmSingleLegQuoter`] as well as deterministic unit test quoters).
 pub trait L0EdgeQuoter: Send + Sync {
@@ -537,6 +656,10 @@ pub struct L0PricingEngine {
     current_block_number: u64,
     current_block_hash: B256,
     history: VecDeque<HistoricalBlockState>,
+    /// Bounded ring buffer of recent canonical published `Arc<BlockSnapshot>`s (min 16 blocks)
+    /// supporting exact parent restoration on reorg / gap recovery without stamping new hashes
+    /// onto stale quotes (`P0-01` / `P0-03`).
+    recent_snapshots: VecDeque<Arc<BlockSnapshot>>,
 }
 
 impl L0PricingEngine {
@@ -663,6 +786,11 @@ impl L0PricingEngine {
         };
 
         let history = VecDeque::with_capacity(config.max_reorg_history_blocks.max(2));
+        let ring_cap = config
+            .max_reorg_history_blocks
+            .max(DEFAULT_RECENT_SNAPSHOT_RING_CAP);
+        let mut recent_snapshots = VecDeque::with_capacity(ring_cap);
+        recent_snapshots.push_back(Arc::clone(&initial_snapshot));
         let snapshot_store = Arc::new(BlockSnapshotStore::new(initial_snapshot));
         Self {
             config,
@@ -688,7 +816,606 @@ impl L0PricingEngine {
             current_block_number: base_anchor_number,
             current_block_hash: base_anchor_hash,
             history,
+            recent_snapshots,
         }
+    }
+
+    fn recent_snapshot_ring_cap(&self) -> usize {
+        self.config
+            .max_reorg_history_blocks
+            .max(DEFAULT_RECENT_SNAPSHOT_RING_CAP)
+    }
+
+    fn push_recent_snapshot(&mut self, snap: Arc<BlockSnapshot>) {
+        let cap = self.recent_snapshot_ring_cap();
+        self.recent_snapshots.push_back(snap);
+        while self.recent_snapshots.len() > cap {
+            self.recent_snapshots.pop_front();
+        }
+    }
+
+    fn rebuild_state_from_snapshot(&mut self, snap: &BlockSnapshot) {
+        self.rows.clear();
+        self.disabled_edge_ids = snap.quote_overlay.disabled_edge_ids.clone();
+        self.run_disabled_edge_ids.clear();
+        self.pair_edges.clear();
+        self.edge_active_pair.clear();
+        self.pair_best.clear();
+        self.native_eth_edges.clear();
+        self.token_to_weth_ratios = snap
+            .quote_overlay
+            .token_to_weth_ratios
+            .iter()
+            .filter_map(|(&tok, rate)| rate.as_u256_pair().map(|pair| (tok, pair)))
+            .collect();
+
+        let mut invalid_quotes = BTreeSet::new();
+        for (edge_id, q) in &snap.quote_overlay.quotes {
+            let Some(&idx) = self.topology.edge_index_by_id.get(edge_id) else {
+                invalid_quotes.insert(edge_id.clone());
+                continue;
+            };
+            let rec = &self.topology.edges[idx];
+            let mid = if !q.amount_in_raw.is_zero() {
+                let nf = u256_to_f64(q.amount_out_raw);
+                let df = u256_to_f64(q.amount_in_raw);
+                (df > 0.0 && (nf / df).is_finite()).then_some(nf / df)
+            } else {
+                None
+            };
+            let status = if q.amount_out_raw.is_zero() || q.amount_in_raw.is_zero() {
+                EffectiveMidStatus::NoOutput
+            } else {
+                EffectiveMidStatus::Quoted
+            };
+            let is_active = status == EffectiveMidStatus::Quoted
+                && !self.disabled_edge_ids.contains(edge_id)
+                && !q.amount_in_raw.is_zero()
+                && !q.amount_out_raw.is_zero();
+            if is_active {
+                if rec.token_in == NATIVE_ETH_ENTRY_ADDR || rec.token_out == NATIVE_ETH_ENTRY_ADDR {
+                    self.native_eth_edges.insert(edge_id.clone());
+                }
+                if rec.token_in != rec.token_out {
+                    let pair = (rec.token_in, rec.token_out);
+                    let rate = FastEdgeRate::new(q.amount_out_raw, q.amount_in_raw);
+                    match self.pair_best.get_mut(&pair) {
+                        Some((best_id, best_rate)) => {
+                            if rate.cmp_exact(best_rate) == Ordering::Greater {
+                                *best_id = edge_id.clone();
+                                *best_rate = rate;
+                            }
+                        }
+                        None => {
+                            self.pair_best.insert(pair, (edge_id.clone(), rate));
+                        }
+                    }
+                    self.pair_edges
+                        .entry(pair)
+                        .or_default()
+                        .insert(edge_id.clone(), rate);
+                    self.edge_active_pair.insert(edge_id.clone(), pair);
+                }
+            } else {
+                invalid_quotes.insert(edge_id.clone());
+            }
+            self.rows.insert(
+                edge_id.clone(),
+                EffectiveMidRow {
+                    edge_id: edge_id.clone(),
+                    instance_key: rec.instance_key.clone(),
+                    token_in: rec.token_in,
+                    token_out: rec.token_out,
+                    amount_in: Some(q.amount_in_raw),
+                    amount_out: Some(q.amount_out_raw),
+                    amount_spent: Some(q.amount_in_raw),
+                    effective_mid: mid,
+                    status,
+                    quoted_at: Some(BlockSourceAnchor {
+                        number: snap.block_number,
+                        hash: snap.block_hash,
+                        generation: snap.graph_generation,
+                    }),
+                    execution_verification: None,
+                    evm_revert_observed: false,
+                },
+            );
+        }
+
+        self.active_quotes = if invalid_quotes.is_empty() {
+            snap.quote_overlay.quotes.clone()
+        } else {
+            snap.quote_overlay
+                .quotes
+                .apply_delta(&BTreeMap::new(), &invalid_quotes)
+        };
+        self.execution_epoch = self.execution_epoch.max(snap.execution_epoch);
+        self.graph_generation = self.graph_generation.max(snap.graph_generation);
+        self.base_anchor_number = snap.block_number;
+        self.base_anchor_hash = snap.block_hash;
+        self.current_block_number = snap.block_number;
+        self.current_block_hash = snap.block_hash;
+        self.history.clear();
+    }
+
+    /// Canonical multi-hop **forward-propagation** cold-start L0 pricing builder (`P0-01`):
+    /// - Round 1 prices WETH / native-ETH entry edges at `config.reference_weth_input` (`0.02 WETH`);
+    /// - Each subsequent round (up to `max_hops`, default `4`) propagates **FORWARD**
+    ///   (`token_in -> token_out` using admitted positive `amount_out_raw` from earlier rounds) to
+    ///   derive probe input amounts for ALL reachable non-WETH tokens (so `WETH -> USDT` seeds
+    ///   `USDT -> WETH` and `USDT -> X` in Round 2, and `X -> WETH` in Round 3!);
+    /// - Applies the EXACT same [`admit_l0_probe_outcome`] partial-fill / `amount_spent_raw` /
+    ///   non-zero admission rule as per-block updates;
+    /// - Runs `recompute_token_to_weth_ratios()` AFTER all forward rounds complete to build exact
+    ///   reverse WETH marks;
+    /// - Fails closed with `Err(...)` if topology has non-standby edges and 0 quotes succeeded or
+    ///   if a fatal REVM/MDBX infra error occurred (leaving prior engine state untouched on error).
+    pub fn run_cold_start_multi_hop_pricing<Q: L0EdgeQuoter>(
+        &mut self,
+        header: &BlockHeaderSummary,
+        next_base_fee_wei: u128,
+        quoter: &Q,
+        clock: &dyn RuntimeClock,
+        max_hops: usize,
+    ) -> Result<(ColdStartMultiHopOutcome, Arc<BlockSnapshot>), String> {
+        let hops = if max_hops == 0 {
+            DEFAULT_COLD_START_MAX_HOPS
+        } else {
+            max_hops
+        };
+        if self.config.reference_weth_input.is_zero() {
+            return Err("cold_start_invalid_config: reference_weth_input must be > 0".to_string());
+        }
+
+        let non_standby_indices: Vec<usize> = self
+            .topology
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| !rec.is_standby)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let mut token_probe_amounts: BTreeMap<Address, U256> = BTreeMap::new();
+        token_probe_amounts.insert(self.config.weth_address, self.config.reference_weth_input);
+        if self.config.weth_address == CANONICAL_MAINNET_WETH_ADDR {
+            token_probe_amounts.insert(NATIVE_ETH_ENTRY_ADDR, self.config.reference_weth_input);
+        }
+
+        let mut probed_edges: HashSet<String> = HashSet::with_capacity(non_standby_indices.len());
+        let mut admitted_quotes: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
+        let mut staged_rows: BTreeMap<String, EffectiveMidRow> = BTreeMap::new();
+        let mut staged_disabled: BTreeSet<String> = BTreeSet::new();
+        let mut staged_run_disabled: BTreeSet<String> = BTreeSet::new();
+        let mut round_admitted_counts: Vec<usize> = Vec::new();
+        let mut total_probed_edges = 0usize;
+
+        let next_epoch = self.execution_epoch.saturating_add(1);
+        let next_gen = self.graph_generation.saturating_add(1);
+        let source_anchor = BlockSourceAnchor {
+            number: header.number,
+            hash: header.hash,
+            generation: next_gen,
+        };
+
+        for _round in 0..hops {
+            let mut probe_requests: Vec<EdgeProbeRequest> = Vec::new();
+            for &idx in &non_standby_indices {
+                let rec = &self.topology.edges[idx];
+                if probed_edges.contains(&rec.edge_id) {
+                    continue;
+                }
+                let Some(&amount_in_raw) = token_probe_amounts.get(&rec.token_in) else {
+                    continue;
+                };
+                if amount_in_raw.is_zero() {
+                    continue;
+                }
+                probe_requests.push(EdgeProbeRequest {
+                    edge_id: rec.edge_id.clone(),
+                    instance_key: rec.instance_key.clone(),
+                    pool_address: rec.pool_address,
+                    token_in: rec.token_in,
+                    token_out: rec.token_out,
+                    amount_in_raw,
+                    block_number: header.number,
+                    block_hash: header.hash,
+                });
+            }
+            if probe_requests.is_empty() {
+                break;
+            }
+            for req in &probe_requests {
+                probed_edges.insert(req.edge_id.clone());
+            }
+            total_probed_edges += probe_requests.len();
+
+            let probe_outcomes: Vec<(EdgeProbeRequest, Result<EdgeProbeResult, String>)> =
+                if self.config.offload_to_bulk_pool {
+                    shared_bulk_pool().install(|| {
+                        probe_requests
+                            .into_iter()
+                            .map(|req| {
+                                if is_hot_in_flight() {
+                                    yield_if_hot_in_flight();
+                                }
+                                let res = quoter.probe_edge(&req, clock);
+                                (req, res)
+                            })
+                            .collect()
+                    })
+                } else {
+                    probe_requests
+                        .into_iter()
+                        .map(|req| {
+                            let res = quoter.probe_edge(&req, clock);
+                            (req, res)
+                        })
+                        .collect()
+                };
+
+            let mut round_admitted = 0usize;
+            let mut next_frontier: BTreeMap<Address, U256> = BTreeMap::new();
+
+            for (req, outcome) in probe_outcomes {
+                match outcome {
+                    Ok(res) => match admit_l0_probe_outcome(&res) {
+                        L0ProbeAdmission::Admitted {
+                            amount_in_raw,
+                            amount_out_raw,
+                            amount_spent_raw,
+                        } => {
+                            round_admitted += 1;
+                            let nf = u256_to_f64(amount_out_raw);
+                            let df = u256_to_f64(amount_in_raw);
+                            let mid = (df > 0.0 && (nf / df).is_finite()).then_some(nf / df);
+                            admitted_quotes.insert(
+                                req.edge_id.clone(),
+                                EdgeQuoteEntry {
+                                    amount_in_raw,
+                                    amount_out_raw,
+                                },
+                            );
+                            staged_rows.insert(
+                                req.edge_id.clone(),
+                                EffectiveMidRow {
+                                    edge_id: req.edge_id.clone(),
+                                    instance_key: req.instance_key,
+                                    token_in: req.token_in,
+                                    token_out: req.token_out,
+                                    amount_in: Some(amount_in_raw),
+                                    amount_out: Some(amount_out_raw),
+                                    amount_spent: Some(amount_spent_raw),
+                                    effective_mid: mid,
+                                    status: EffectiveMidStatus::Quoted,
+                                    quoted_at: Some(source_anchor.clone()),
+                                    execution_verification: None,
+                                    evm_revert_observed: false,
+                                },
+                            );
+                            // Forward propagation: seed newly discovered `token_out` probe input
+                            // from admitted positive `amount_out_raw` (never overwrite WETH/ETH).
+                            if req.token_out != self.config.weth_address
+                                && req.token_out != NATIVE_ETH_ENTRY_ADDR
+                                && !token_probe_amounts.contains_key(&req.token_out)
+                            {
+                                next_frontier
+                                    .entry(req.token_out)
+                                    .and_modify(|prev| {
+                                        if amount_out_raw > *prev {
+                                            *prev = amount_out_raw;
+                                        }
+                                    })
+                                    .or_insert(amount_out_raw);
+                            }
+                        }
+                        L0ProbeAdmission::DisableForRun {
+                            evm_revert_observed,
+                        } => {
+                            staged_run_disabled.insert(req.edge_id.clone());
+                            staged_disabled.insert(req.edge_id.clone());
+                            staged_rows.insert(
+                                req.edge_id.clone(),
+                                EffectiveMidRow {
+                                    edge_id: req.edge_id,
+                                    instance_key: req.instance_key,
+                                    token_in: req.token_in,
+                                    token_out: req.token_out,
+                                    amount_in: None,
+                                    amount_out: None,
+                                    amount_spent: None,
+                                    effective_mid: None,
+                                    status: EffectiveMidStatus::DisabledForRun,
+                                    quoted_at: None,
+                                    execution_verification: None,
+                                    evm_revert_observed,
+                                },
+                            );
+                        }
+                        L0ProbeAdmission::Unsupported {
+                            evm_revert_observed,
+                        } => {
+                            staged_disabled.insert(req.edge_id.clone());
+                            staged_rows.insert(
+                                req.edge_id.clone(),
+                                EffectiveMidRow {
+                                    edge_id: req.edge_id,
+                                    instance_key: req.instance_key,
+                                    token_in: req.token_in,
+                                    token_out: req.token_out,
+                                    amount_in: Some(res.amount_in_raw),
+                                    amount_out: None,
+                                    amount_spent: res.amount_spent_raw,
+                                    effective_mid: None,
+                                    status: EffectiveMidStatus::Unsupported,
+                                    quoted_at: None,
+                                    execution_verification: None,
+                                    evm_revert_observed,
+                                },
+                            );
+                        }
+                        L0ProbeAdmission::NoOutput {
+                            amount_in_raw,
+                            amount_spent_raw,
+                            evm_revert_observed,
+                        } => {
+                            staged_disabled.insert(req.edge_id.clone());
+                            staged_rows.insert(
+                                req.edge_id.clone(),
+                                EffectiveMidRow {
+                                    edge_id: req.edge_id,
+                                    instance_key: req.instance_key,
+                                    token_in: req.token_in,
+                                    token_out: req.token_out,
+                                    amount_in: Some(amount_in_raw),
+                                    amount_out: Some(U256::ZERO),
+                                    amount_spent: amount_spent_raw,
+                                    effective_mid: None,
+                                    status: EffectiveMidStatus::NoOutput,
+                                    quoted_at: None,
+                                    execution_verification: None,
+                                    evm_revert_observed,
+                                },
+                            );
+                        }
+                        L0ProbeAdmission::Rejected {
+                            amount_in_raw,
+                            amount_spent_raw,
+                            evm_revert_observed,
+                            ..
+                        } => {
+                            staged_disabled.insert(req.edge_id.clone());
+                            staged_rows.insert(
+                                req.edge_id.clone(),
+                                EffectiveMidRow {
+                                    edge_id: req.edge_id,
+                                    instance_key: req.instance_key,
+                                    token_in: req.token_in,
+                                    token_out: req.token_out,
+                                    amount_in: Some(amount_in_raw),
+                                    amount_out: None,
+                                    amount_spent: amount_spent_raw,
+                                    effective_mid: None,
+                                    status: EffectiveMidStatus::QuoteFailed,
+                                    quoted_at: None,
+                                    execution_verification: None,
+                                    evm_revert_observed,
+                                },
+                            );
+                        }
+                    },
+                    Err(err_msg) => {
+                        if is_fatal_l0_infra_error(&err_msg) {
+                            return Err(format!(
+                                "cold_start_fatal_infra_error on {}: {err_msg}",
+                                req.edge_id
+                            ));
+                        }
+                        staged_disabled.insert(req.edge_id.clone());
+                        staged_rows.insert(
+                            req.edge_id.clone(),
+                            EffectiveMidRow {
+                                edge_id: req.edge_id,
+                                instance_key: req.instance_key,
+                                token_in: req.token_in,
+                                token_out: req.token_out,
+                                amount_in: Some(req.amount_in_raw),
+                                amount_out: None,
+                                amount_spent: None,
+                                effective_mid: None,
+                                status: EffectiveMidStatus::QuoteFailed,
+                                quoted_at: None,
+                                execution_verification: None,
+                                evm_revert_observed: false,
+                            },
+                        );
+                    }
+                }
+            }
+
+            round_admitted_counts.push(round_admitted);
+            for (tok, amt) in next_frontier {
+                token_probe_amounts.entry(tok).or_insert(amt);
+            }
+        }
+
+        if !non_standby_indices.is_empty() && admitted_quotes.is_empty() {
+            return Err(format!(
+                "cold_start_zero_admitted_quotes: probed {total_probed_edges}/{} non-standby edges at block {} ({:#x}) with 0 admitted quotes",
+                non_standby_indices.len(),
+                header.number,
+                header.hash
+            ));
+        }
+
+        // Commit fresh cold-start baseline atomically to engine state.
+        let current_snap = self.snapshot_store.load();
+        self.rows = staged_rows;
+        self.disabled_edge_ids = staged_disabled;
+        self.run_disabled_edge_ids = staged_run_disabled;
+        self.pair_edges.clear();
+        self.edge_active_pair.clear();
+        self.pair_best.clear();
+        self.native_eth_edges.clear();
+        let mut dirty_pairs = HashSet::new();
+        let edge_ids_to_index: Vec<String> = self.rows.keys().cloned().collect();
+        for eid in &edge_ids_to_index {
+            self.sync_rate_index_for_edge(eid, &mut dirty_pairs);
+        }
+        self.flush_dirty_pairs(&dirty_pairs);
+
+        // Independently recompute reverse WETH marks AFTER all forward rounds complete!
+        let ratios = self.recompute_token_to_weth_ratios();
+        let ratio_count = ratios.len();
+        let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
+            .into_iter()
+            .filter_map(|(tok, (num, den))| {
+                TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate))
+            })
+            .collect();
+
+        let active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
+        self.active_quotes = active_quotes.clone();
+        self.execution_epoch = next_epoch;
+        self.graph_generation = next_gen;
+
+        let changed_edge_ids: BTreeSet<String> = admitted_quotes.keys().cloned().collect();
+        let next_overlay = Arc::new(QuoteOverlay {
+            block_number: header.number,
+            block_hash: header.hash,
+            quotes: active_quotes,
+            changed_edge_ids,
+            removed_edge_ids: BTreeSet::new(),
+            disabled_edge_ids: self.disabled_edge_ids.clone(),
+            token_to_weth_ratios: overlay_ratios,
+            force_refresh_edge_ids: BTreeSet::new(),
+        });
+        let next_snapshot = build_next_block_snapshot(
+            &current_snap,
+            self.execution_epoch,
+            self.graph_generation,
+            header.number,
+            header.hash,
+            header.parent_hash,
+            header.timestamp_sec,
+            header.base_fee_per_gas_wei,
+            next_base_fee_wei,
+            header.gas_limit,
+            header.gas_used,
+            next_overlay,
+        );
+
+        let _prev = self.snapshot_store.publish(Arc::clone(&next_snapshot));
+        self.base_anchor_number = header.number;
+        self.base_anchor_hash = header.hash;
+        self.current_block_number = header.number;
+        self.current_block_hash = header.hash;
+        self.history.clear();
+        self.recent_snapshots.clear();
+        self.push_recent_snapshot(Arc::clone(&next_snapshot));
+
+        let outcome = ColdStartMultiHopOutcome {
+            block_number: header.number,
+            block_hash: header.hash,
+            rounds_executed: round_admitted_counts.len(),
+            total_probed_edges,
+            admitted_quote_count: admitted_quotes.len(),
+            disabled_edge_count: self.disabled_edge_ids.len(),
+            token_to_weth_ratio_count: ratio_count,
+            round_admitted_counts,
+        };
+        Ok((outcome, next_snapshot))
+    }
+
+    /// Cleanly restores the engine's exact historical state and published `BlockSnapshot` for
+    /// canonical ancestor `parent_hash` from in-memory history / the recent parent-snapshot ring
+    /// buffer (`P0-01` / `P0-03`), returning `true` on exact match and `false` (leaving all state
+    /// untouched!) if `parent_hash` is unavailable.
+    ///
+    /// NEVER mutates stale quotes onto a different block hash!
+    pub fn restore_snapshot_for_parent(&mut self, parent_hash: B256) -> bool {
+        if self.current_block_hash == parent_hash {
+            return true;
+        }
+
+        // Case 1: `parent_hash` is reachable via exact O(dirty) LIFO unwind of `self.history`.
+        let mut rewind_depth: Option<usize> = None;
+        for (rev_idx, entry) in self.history.iter().rev().enumerate() {
+            if entry.block_hash == parent_hash {
+                rewind_depth = Some(rev_idx);
+                break;
+            }
+        }
+        if rewind_depth.is_none() && self.base_anchor_hash == parent_hash {
+            rewind_depth = Some(self.history.len());
+        }
+
+        if let Some(depth) = rewind_depth {
+            let mut dirty_pairs: HashSet<(Address, Address)> = HashSet::new();
+            for _ in 0..depth {
+                let Some(orphaned) = self.history.pop_back() else {
+                    break;
+                };
+                for (eid, prev_opt) in orphaned.prev_rows.into_iter().rev() {
+                    match prev_opt {
+                        Some(prev_row) => {
+                            self.rows.insert(eid.clone(), prev_row);
+                        }
+                        None => {
+                            self.rows.remove(&eid);
+                        }
+                    }
+                    self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+                }
+                for (eid, was_disabled) in orphaned.prev_disabled.into_iter().rev() {
+                    if was_disabled {
+                        self.disabled_edge_ids.insert(eid.clone());
+                    } else {
+                        self.disabled_edge_ids.remove(&eid);
+                    }
+                    self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+                }
+                for (eid, was_run_disabled) in orphaned.prev_run_disabled.into_iter().rev() {
+                    if was_run_disabled {
+                        self.run_disabled_edge_ids.insert(eid);
+                    } else {
+                        self.run_disabled_edge_ids.remove(&eid);
+                    }
+                }
+                self.active_quotes = orphaned.prev_quotes;
+                self.token_to_weth_ratios = orphaned.prev_token_to_weth_ratios;
+                self.current_block_number = orphaned.prev_block_number;
+                self.current_block_hash = orphaned.parent_hash;
+            }
+            self.flush_dirty_pairs(&dirty_pairs);
+
+            if let Some(pos) = self
+                .recent_snapshots
+                .iter()
+                .rposition(|s| s.block_hash == parent_hash)
+            {
+                self.recent_snapshots.truncate(pos + 1);
+                if let Some(restored_snap) = self.recent_snapshots.back().cloned() {
+                    let _ = self.snapshot_store.publish(restored_snap);
+                }
+            }
+            return self.current_block_hash == parent_hash;
+        }
+
+        // Case 2: Exact snapshot exists in `recent_snapshots` ring buffer (even if outside `history`).
+        if let Some(pos) = self
+            .recent_snapshots
+            .iter()
+            .rposition(|s| s.block_hash == parent_hash)
+        {
+            let target_snap = Arc::clone(&self.recent_snapshots[pos]);
+            self.rebuild_state_from_snapshot(&target_snap);
+            self.recent_snapshots.truncate(pos + 1);
+            let _ = self.snapshot_store.publish(target_snap);
+            return true;
+        }
+
+        false
     }
 
     /// Synchronizes the incremental directed pair-rate index for a single mutated `edge_id` in O(1)
@@ -1417,8 +2144,10 @@ impl L0PricingEngine {
         for (req, outcome) in probe_outcomes {
             repriced_edge_count += 1;
             match outcome {
-                Ok(res) => {
-                    if res.disable_for_run {
+                Ok(res) => match admit_l0_probe_outcome(&res) {
+                    L0ProbeAdmission::DisableForRun {
+                        evm_revert_observed,
+                    } => {
                         self.insert_run_disabled_recorded(
                             req.edge_id.clone(),
                             &mut undo_run_disabled,
@@ -1442,14 +2171,15 @@ impl L0PricingEngine {
                                 status: EffectiveMidStatus::DisabledForRun,
                                 quoted_at: None,
                                 execution_verification: None,
-                                evm_revert_observed: res.evm_revert_observed,
+                                evm_revert_observed,
                             },
                             &mut undo_rows,
                             &mut dirty_pairs,
                         );
-                        continue;
                     }
-                    if res.unsupported {
+                    L0ProbeAdmission::Unsupported {
+                        evm_revert_observed,
+                    } => {
                         self.insert_disabled_recorded(
                             req.edge_id.clone(),
                             &mut undo_disabled,
@@ -1469,116 +2199,116 @@ impl L0PricingEngine {
                                 status: EffectiveMidStatus::Unsupported,
                                 quoted_at: None,
                                 execution_verification: None,
-                                evm_revert_observed: res.evm_revert_observed,
+                                evm_revert_observed,
                             },
                             &mut undo_rows,
                             &mut dirty_pairs,
                         );
-                        continue;
                     }
-                    // Reject partial fills (< 99% spent beyond 1-wei rounding) 1:1 with TS, AND
-                    // fail-closed reject indeterminate quotes missing `amount_spent_raw` (`P1-01`).
-                    let has_spent_evidence = res.amount_spent_raw.is_some();
-                    let partial_fill =
-                        is_partial_fill_quote_u256(Some(res.amount_in_raw), res.amount_spent_raw);
-                    match res.amount_out_raw {
-                        Some(out_wei)
-                            if !out_wei.is_zero()
-                                && !res.amount_in_raw.is_zero()
-                                && has_spent_evidence
-                                && !partial_fill =>
-                        {
-                            // Recovered or freshly quoted edge: clear any prior disabled status (`P0-01`).
-                            self.remove_run_disabled_recorded(&req.edge_id, &mut undo_run_disabled);
-                            self.remove_disabled_recorded(
-                                &req.edge_id,
-                                &mut undo_disabled,
-                                &mut dirty_pairs,
-                            );
-                            let nf = u256_to_f64(out_wei);
-                            let df = u256_to_f64(res.amount_in_raw);
-                            let mid = (df > 0.0 && (nf / df).is_finite()).then_some(nf / df);
-                            repriced_quotes.insert(
-                                req.edge_id.clone(),
-                                EdgeQuoteEntry {
-                                    amount_in_raw: res.amount_in_raw,
-                                    amount_out_raw: out_wei,
-                                },
-                            );
-                            self.set_row_recorded(
-                                req.edge_id.clone(),
-                                EffectiveMidRow {
-                                    edge_id: req.edge_id,
-                                    instance_key: req.instance_key,
-                                    token_in: req.token_in,
-                                    token_out: req.token_out,
-                                    amount_in: Some(res.amount_in_raw),
-                                    amount_out: Some(out_wei),
-                                    amount_spent: res.amount_spent_raw,
-                                    effective_mid: mid,
-                                    status: EffectiveMidStatus::Quoted,
-                                    quoted_at: Some(source_anchor.clone()),
-                                    execution_verification: None,
-                                    evm_revert_observed: false,
-                                },
-                                &mut undo_rows,
-                                &mut dirty_pairs,
-                            );
-                        }
-                        Some(out_wei) if out_wei.is_zero() => {
-                            self.insert_disabled_recorded(
-                                req.edge_id.clone(),
-                                &mut undo_disabled,
-                                &mut dirty_pairs,
-                            );
-                            self.set_row_recorded(
-                                req.edge_id.clone(),
-                                EffectiveMidRow {
-                                    edge_id: req.edge_id,
-                                    instance_key: req.instance_key,
-                                    token_in: req.token_in,
-                                    token_out: req.token_out,
-                                    amount_in: Some(res.amount_in_raw),
-                                    amount_out: Some(U256::ZERO),
-                                    amount_spent: res.amount_spent_raw,
-                                    effective_mid: None,
-                                    status: EffectiveMidStatus::NoOutput,
-                                    quoted_at: None,
-                                    execution_verification: None,
-                                    evm_revert_observed: res.evm_revert_observed,
-                                },
-                                &mut undo_rows,
-                                &mut dirty_pairs,
-                            );
-                        }
-                        _ => {
-                            self.insert_disabled_recorded(
-                                req.edge_id.clone(),
-                                &mut undo_disabled,
-                                &mut dirty_pairs,
-                            );
-                            self.set_row_recorded(
-                                req.edge_id.clone(),
-                                EffectiveMidRow {
-                                    edge_id: req.edge_id,
-                                    instance_key: req.instance_key,
-                                    token_in: req.token_in,
-                                    token_out: req.token_out,
-                                    amount_in: Some(res.amount_in_raw),
-                                    amount_out: None,
-                                    amount_spent: res.amount_spent_raw,
-                                    effective_mid: None,
-                                    status: EffectiveMidStatus::QuoteFailed,
-                                    quoted_at: None,
-                                    execution_verification: None,
-                                    evm_revert_observed: res.evm_revert_observed,
-                                },
-                                &mut undo_rows,
-                                &mut dirty_pairs,
-                            );
-                        }
+                    L0ProbeAdmission::Admitted {
+                        amount_in_raw,
+                        amount_out_raw,
+                        amount_spent_raw,
+                    } => {
+                        // Recovered or freshly quoted edge: clear any prior disabled status (`P0-01`).
+                        self.remove_run_disabled_recorded(&req.edge_id, &mut undo_run_disabled);
+                        self.remove_disabled_recorded(
+                            &req.edge_id,
+                            &mut undo_disabled,
+                            &mut dirty_pairs,
+                        );
+                        let nf = u256_to_f64(amount_out_raw);
+                        let df = u256_to_f64(amount_in_raw);
+                        let mid = (df > 0.0 && (nf / df).is_finite()).then_some(nf / df);
+                        repriced_quotes.insert(
+                            req.edge_id.clone(),
+                            EdgeQuoteEntry {
+                                amount_in_raw,
+                                amount_out_raw,
+                            },
+                        );
+                        self.set_row_recorded(
+                            req.edge_id.clone(),
+                            EffectiveMidRow {
+                                edge_id: req.edge_id,
+                                instance_key: req.instance_key,
+                                token_in: req.token_in,
+                                token_out: req.token_out,
+                                amount_in: Some(amount_in_raw),
+                                amount_out: Some(amount_out_raw),
+                                amount_spent: Some(amount_spent_raw),
+                                effective_mid: mid,
+                                status: EffectiveMidStatus::Quoted,
+                                quoted_at: Some(source_anchor.clone()),
+                                execution_verification: None,
+                                evm_revert_observed: false,
+                            },
+                            &mut undo_rows,
+                            &mut dirty_pairs,
+                        );
                     }
-                }
+                    L0ProbeAdmission::NoOutput {
+                        amount_in_raw,
+                        amount_spent_raw,
+                        evm_revert_observed,
+                    } => {
+                        self.insert_disabled_recorded(
+                            req.edge_id.clone(),
+                            &mut undo_disabled,
+                            &mut dirty_pairs,
+                        );
+                        self.set_row_recorded(
+                            req.edge_id.clone(),
+                            EffectiveMidRow {
+                                edge_id: req.edge_id,
+                                instance_key: req.instance_key,
+                                token_in: req.token_in,
+                                token_out: req.token_out,
+                                amount_in: Some(amount_in_raw),
+                                amount_out: Some(U256::ZERO),
+                                amount_spent: amount_spent_raw,
+                                effective_mid: None,
+                                status: EffectiveMidStatus::NoOutput,
+                                quoted_at: None,
+                                execution_verification: None,
+                                evm_revert_observed,
+                            },
+                            &mut undo_rows,
+                            &mut dirty_pairs,
+                        );
+                    }
+                    L0ProbeAdmission::Rejected {
+                        amount_in_raw,
+                        amount_spent_raw,
+                        evm_revert_observed,
+                        ..
+                    } => {
+                        self.insert_disabled_recorded(
+                            req.edge_id.clone(),
+                            &mut undo_disabled,
+                            &mut dirty_pairs,
+                        );
+                        self.set_row_recorded(
+                            req.edge_id.clone(),
+                            EffectiveMidRow {
+                                edge_id: req.edge_id,
+                                instance_key: req.instance_key,
+                                token_in: req.token_in,
+                                token_out: req.token_out,
+                                amount_in: Some(amount_in_raw),
+                                amount_out: None,
+                                amount_spent: amount_spent_raw,
+                                effective_mid: None,
+                                status: EffectiveMidStatus::QuoteFailed,
+                                quoted_at: None,
+                                execution_verification: None,
+                                evm_revert_observed,
+                            },
+                            &mut undo_rows,
+                            &mut dirty_pairs,
+                        );
+                    }
+                },
                 Err(_) => {
                     self.insert_disabled_recorded(
                         req.edge_id.clone(),
@@ -1668,6 +2398,16 @@ impl L0PricingEngine {
         let _prev = self.snapshot_store.publish(Arc::clone(&next_snapshot));
         self.current_block_number = input.header.number;
         self.current_block_hash = input.header.hash;
+        if rewind_depth > 0 {
+            if let Some(pos) = self
+                .recent_snapshots
+                .iter()
+                .rposition(|s| s.block_hash == input.header.parent_hash)
+            {
+                self.recent_snapshots.truncate(pos + 1);
+            }
+        }
+        self.push_recent_snapshot(Arc::clone(&next_snapshot));
 
         // Record O(dirty) undo delta for future same-height / shallow Reorg rollback (ZERO full-table clone!).
         self.history.push_back(HistoricalBlockState {
@@ -1714,5 +2454,353 @@ impl L0PricingEngine {
     ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), String> {
         self.apply_block_update_checked(input, quoter, clock)
             .map_err(String::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+    use mev_contracts::{StaticEdgeRecord, VirtualClock};
+
+    const WETH: Address = CANONICAL_MAINNET_WETH_ADDR;
+    const USDT: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+    const TOKEN_X: Address = address!("7fc66500c84a76ad7e9c93437bfc5ac33e2ddae9");
+    const POOL_1: Address = address!("1111111111111111111111111111111111111111");
+    const POOL_2: Address = address!("2222222222222222222222222222222222222222");
+    const POOL_3: Address = address!("3333333333333333333333333333333333333333");
+
+    fn mk_edge(id: &str, pool: Address, token_in: Address, token_out: Address) -> StaticEdgeRecord {
+        StaticEdgeRecord {
+            edge_id: id.to_string(),
+            pool_address: pool,
+            instance_key: format!("{pool:#x}"),
+            token_in,
+            token_out,
+            state_resource_key: format!("{pool:#x}"),
+            conflict_resources: vec![format!("{pool:#x}")],
+            is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".to_string(),
+            protocol_action: None,
+            edge_kind: "swap".to_string(),
+        }
+    }
+
+    fn mk_empty_snapshot(topo: Arc<StaticTopology>, block: u64, hash: B256) -> Arc<BlockSnapshot> {
+        Arc::new(BlockSnapshot {
+            execution_epoch: 0,
+            graph_generation: 0,
+            block_number: block,
+            block_hash: hash,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_200_000 + block * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: block,
+                block_hash: hash,
+                quotes: ShardedQuoteMap::new(),
+                ..QuoteOverlay::default()
+            }),
+        })
+    }
+
+    struct FnQuoter<F>(F);
+    impl<F> L0EdgeQuoter for FnQuoter<F>
+    where
+        F: Fn(&EdgeProbeRequest) -> Result<EdgeProbeResult, String> + Send + Sync,
+    {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            (self.0)(req)
+        }
+    }
+
+    #[test]
+    fn p0_01_cold_start_multi_hop_forward_propagation_quotes_all_four_edges_and_builds_reverse_marks()
+    {
+        // Astra P0-01 exact 4-edge deterministic counterexample:
+        // WETH -> USDT, USDT -> WETH, USDT -> X, X -> WETH.
+        let topo = StaticTopology::build(
+            1,
+            "p0-01-4edge",
+            B256::repeat_byte(0x11),
+            vec![
+                mk_edge("weth-usdt", POOL_1, WETH, USDT),
+                mk_edge("usdt-weth", POOL_1, USDT, WETH),
+                mk_edge("usdt-x", POOL_2, USDT, TOKEN_X),
+                mk_edge("x-weth", POOL_3, TOKEN_X, WETH),
+            ],
+        );
+        let init_snap = mk_empty_snapshot(Arc::clone(&topo), 99, B256::repeat_byte(0x09));
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..L0PricingConfig::default()
+            },
+            "cont-p0-01".to_string(),
+            B256::repeat_byte(0xaa),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let clock = VirtualClock::new(1_798_200_500_000);
+        let header = BlockHeaderSummary {
+            number: 100,
+            hash: B256::repeat_byte(0x10),
+            parent_hash: B256::repeat_byte(0x09),
+            timestamp_sec: 1_798_200_120,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(100),
+        };
+
+        // 0.02 WETH -> 60_000_000 (60 USDT); 60 USDT -> 0.0199 WETH; 60 USDT -> 100 X; 100 X -> 0.0198 WETH.
+        let quoter = FnQuoter(|req: &EdgeProbeRequest| {
+            let out = match req.edge_id.as_str() {
+                "weth-usdt" => {
+                    assert_eq!(req.amount_in_raw, U256::from(DEFAULT_EFFECTIVE_WETH_INPUT_WEI));
+                    U256::from(60_000_000u64)
+                }
+                "usdt-weth" => {
+                    assert_eq!(req.amount_in_raw, U256::from(60_000_000u64));
+                    U256::from(19_900_000_000_000_000u64)
+                }
+                "usdt-x" => {
+                    assert_eq!(req.amount_in_raw, U256::from(60_000_000u64));
+                    U256::from(100_000_000_000_000_000_000u128)
+                }
+                "x-weth" => {
+                    assert_eq!(req.amount_in_raw, U256::from(100_000_000_000_000_000_000u128));
+                    U256::from(19_800_000_000_000_000u64)
+                }
+                other => return Err(format!("unexpected edge {other}")),
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        });
+
+        let (outcome, snap) = engine
+            .run_cold_start_multi_hop_pricing(&header, 10_000_000_000, &quoter, &clock, 4)
+            .expect("multi-hop forward cold start must succeed");
+
+        assert_eq!(outcome.admitted_quote_count, 4);
+        assert_eq!(outcome.round_admitted_counts, vec![1, 2, 1]);
+        assert!(snap.quote_overlay.quotes.get("weth-usdt").is_some());
+        assert!(snap.quote_overlay.quotes.get("usdt-weth").is_some());
+        assert!(snap.quote_overlay.quotes.get("usdt-x").is_some());
+        assert!(snap.quote_overlay.quotes.get("x-weth").is_some());
+        assert!(
+            engine.token_to_weth_ratios().contains_key(&USDT),
+            "USDT reverse WETH mark must be built after forward rounds!"
+        );
+        assert!(
+            engine.token_to_weth_ratios().contains_key(&TOKEN_X),
+            "X reverse WETH mark must be built after forward rounds!"
+        );
+        assert!(snap.quote_overlay.token_to_weth_ratios.contains_key(&USDT));
+        assert!(snap.quote_overlay.token_to_weth_ratios.contains_key(&TOKEN_X));
+    }
+
+    #[test]
+    fn p0_01_shared_admission_rejects_partial_fill_and_cold_start_fails_closed_on_zero_or_infra() {
+        // Verify canonical admission helper rejects partial fill (< 99%) and missing spent evidence.
+        let partial = EdgeProbeResult {
+            amount_in_raw: U256::from(10_000u64),
+            amount_out_raw: Some(U256::from(5_000u64)),
+            amount_spent_raw: Some(U256::from(9_000u64)), // 90% < 99% partial fill!
+            evm_revert_observed: false,
+            unsupported: false,
+            disable_for_run: false,
+        };
+        assert!(matches!(
+            admit_l0_probe_outcome(&partial),
+            L0ProbeAdmission::Rejected {
+                reason: "partial_fill_rejected",
+                ..
+            }
+        ));
+
+        let missing_spent = EdgeProbeResult {
+            amount_in_raw: U256::from(10_000u64),
+            amount_out_raw: Some(U256::from(5_000u64)),
+            amount_spent_raw: None,
+            evm_revert_observed: false,
+            unsupported: false,
+            disable_for_run: false,
+        };
+        assert!(matches!(
+            admit_l0_probe_outcome(&missing_spent),
+            L0ProbeAdmission::Rejected {
+                reason: "missing_amount_spent_evidence",
+                ..
+            }
+        ));
+
+        // Cold-start fails closed when all edges are partial fills (0 admitted quotes).
+        let topo = StaticTopology::build(
+            1,
+            "p0-01-fail-closed",
+            B256::repeat_byte(0x12),
+            vec![mk_edge("weth-usdt", POOL_1, WETH, USDT)],
+        );
+        let init_snap = mk_empty_snapshot(Arc::clone(&topo), 99, B256::repeat_byte(0x09));
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..L0PricingConfig::default()
+            },
+            "cont-p0-01-fc".to_string(),
+            B256::repeat_byte(0xab),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let clock = VirtualClock::new(1_798_200_500_000);
+        let header = BlockHeaderSummary {
+            number: 100,
+            hash: B256::repeat_byte(0x10),
+            parent_hash: B256::repeat_byte(0x09),
+            timestamp_sec: 1_798_200_120,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(100),
+        };
+        let partial_quoter = FnQuoter(|req: &EdgeProbeRequest| {
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(U256::from(1_000u64)),
+                amount_spent_raw: Some(req.amount_in_raw / U256::from(2u64)),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        });
+        let err = engine
+            .run_cold_start_multi_hop_pricing(&header, 10_000_000_000, &partial_quoter, &clock, 4)
+            .expect_err("0 admitted quotes on non-empty topology must fail closed");
+        assert!(err.contains("cold_start_zero_admitted_quotes"));
+
+        let infra_quoter = FnQuoter(|_: &EdgeProbeRequest| {
+            Err("MdbxThreadPolicy::StrictPoolOnly violation".to_string())
+        });
+        let infra_err = engine
+            .run_cold_start_multi_hop_pricing(&header, 10_000_000_000, &infra_quoter, &clock, 4)
+            .expect_err("fatal MDBX infra error must fail closed");
+        assert!(infra_err.contains("cold_start_fatal_infra_error"));
+    }
+
+    #[test]
+    fn p0_01_restore_snapshot_for_parent_rewinds_cleanly_without_forging_hash() {
+        let topo = StaticTopology::build(
+            1,
+            "p0-01-restore",
+            B256::repeat_byte(0x13),
+            vec![mk_edge("weth-usdt", POOL_1, WETH, USDT)],
+        );
+        let init_snap = mk_empty_snapshot(Arc::clone(&topo), 100, B256::repeat_byte(0x10));
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..L0PricingConfig::default()
+            },
+            "cont-p0-01-restore".to_string(),
+            B256::repeat_byte(0xac),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let clock = VirtualClock::new(1_798_200_500_000);
+
+        // Apply block 101 (quote=1000) and block 102 (quote=2000).
+        let q101 = FnQuoter(|req: &EdgeProbeRequest| {
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(U256::from(1_000u64)),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        });
+        let q102 = FnQuoter(|req: &EdgeProbeRequest| {
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(U256::from(2_000u64)),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        });
+        let mk_input = |num: u64, h: u8, p: u8| BlockPricingInput {
+            header: BlockHeaderSummary {
+                number: num,
+                hash: B256::repeat_byte(h),
+                parent_hash: B256::repeat_byte(p),
+                timestamp_sec: 1_798_200_000 + num * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                slot: Some(num),
+            },
+            next_base_fee_wei: 10_000_000_000,
+            touch_set: BlockTouchSet {
+                direct_public_legs: BTreeSet::from(["weth-usdt".to_string()]),
+                ..BlockTouchSet::default()
+            },
+            force_refresh_keys: Vec::new(),
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        };
+
+        engine
+            .apply_block_update(&mk_input(101, 0x11, 0x10), &q101, &clock)
+            .expect("apply 101");
+        engine
+            .apply_block_update(&mk_input(102, 0x12, 0x11), &q102, &clock)
+            .expect("apply 102");
+        assert_eq!(engine.current_snapshot().block_number, 102);
+        assert_eq!(
+            engine
+                .current_snapshot()
+                .quote_overlay
+                .quotes
+                .get("weth-usdt")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(2_000u64))
+        );
+
+        // Unknown parent hash MUST return false and leave state untouched!
+        assert!(!engine.restore_snapshot_for_parent(B256::repeat_byte(0xff)));
+        assert_eq!(engine.current_snapshot().block_number, 102);
+
+        // Restore exact canonical parent 101 (0x11): quote must revert cleanly to 1_000!
+        assert!(engine.restore_snapshot_for_parent(B256::repeat_byte(0x11)));
+        assert_eq!(engine.current_snapshot().block_number, 101);
+        assert_eq!(engine.current_snapshot().block_hash, B256::repeat_byte(0x11));
+        assert_eq!(
+            engine
+                .current_snapshot()
+                .quote_overlay
+                .quotes
+                .get("weth-usdt")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(1_000u64))
+        );
     }
 }

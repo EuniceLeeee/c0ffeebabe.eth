@@ -40,8 +40,8 @@ use mev_revm::exec_facts::CanonicalStateDiff;
 use mev_revm::revm_core::RevmCoreInner;
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
-    WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aTrialOutcome, WireMdbxR3aTwoStageConfig,
-    WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
+    WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
+    WireMdbxR3aTwoStageConfig, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
 };
 use num_bigint::{BigInt, BigUint};
 
@@ -1111,6 +1111,48 @@ fn build_fine_bracket_plan(trials: &[SizingTrialRecord]) -> Option<FineBracketPl
     })
 }
 
+#[inline]
+fn is_r3a_revm_infra_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("mdbx")
+        || lower.contains("thread_policy")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("infra_error")
+        || lower.contains("state_db")
+        || lower.contains("read_txn")
+        || lower.contains("state unavailable")
+}
+
+/// P0-02 fail-closed classifier ensuring `ok == false`, `MdbxThreadPolicy`, `mdbx_read_txn_error`,
+/// and `infra_error` NEVER silently degrade into "no profitable candidate" (distinct from
+/// `stale_tip` and ordinary EVM reverts).
+fn classify_r3a_resp_infra_error(stage: &str, resp: &WireMdbxR3aResp) -> Result<(), String> {
+    if resp.stale_tip {
+        return Ok(());
+    }
+    if !resp.ok {
+        let detail = resp
+            .fallback_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("revm_r3a_not_ok");
+        return Err(format!("revm_infra_error:{stage}:{detail}"));
+    }
+    for cyc in &resp.cycles {
+        for tr in &cyc.trials {
+            if !tr.ok {
+                if let Some(ref err) = tr.evm_error {
+                    if is_r3a_revm_infra_reason(err) {
+                        return Err(format!("revm_infra_error:{stage}:{err}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Unified Pure-Rust R3a `SizingEngine` shared across BlockScan, ALL 5 Swap Backrun modes, and Claim.
 pub struct SizingEngine {
     config: SizingEngineConfig,
@@ -1148,6 +1190,42 @@ impl SizingEngine {
 
     pub fn settlement_packer(&self) -> &SettlementAndPacker {
         &self.settlement_packer
+    }
+
+    /// Single R3a REVM execution dispatch boundary (`P0-02` + `P1-01`):
+    /// - Checks `cancel_flag` immediately before AND after REVM dispatch;
+    /// - Clean integration hook for `revm_core.run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))`
+    ///   once `wt/a2-mdbx-r1` merges;
+    /// - Fails closed with `Err("revm_infra_error:...")` on ANY non-stale-tip `ok == false` /
+    ///   MDBX / `MdbxThreadPolicy` / infra error (NEVER silently degrades to empty candidates!).
+    fn dispatch_r3a_wire_req(
+        &self,
+        stage: &str,
+        wire_req: &WireMdbxR3aReq,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Option<WireMdbxR3aResp>, String> {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // INTEGRATION HOOK (`a2-mdbx-r1` P1-01): switch directly to
+        // `self.revm_core.run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))`
+        // once `wt/a2-mdbx-r1` merges into the integration branch.
+        let resp = self
+            .revm_core
+            .run_r3a_sizing_inproc(wire_req)
+            .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
+        if cancel_flag.load(Ordering::Acquire)
+            || resp
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cancel"))
+        {
+            return Ok(None);
+        }
+        if !resp.stale_tip {
+            classify_r3a_resp_infra_error(stage, &resp)?;
+        }
+        Ok(Some(resp))
     }
 
     /// Runs the full R3a sizing pipeline:
@@ -1469,6 +1547,15 @@ impl SizingEngine {
             let chunk_end = (chunk_start + coarse_chunk_size).min(prepared.len());
             let mut wire_cycles = Vec::with_capacity(chunk_end - chunk_start);
             for p in &prepared[chunk_start..chunk_end] {
+                if req.cancel_flag.load(Ordering::Acquire) {
+                    return Ok(make_cancelled(
+                        coarse_chunks_run,
+                        0,
+                        0,
+                        template_cache_hits,
+                        template_cache_misses,
+                    ));
+                }
                 let top_coarse = p.coarse_amounts.last().copied();
                 let body = if let Some(ref tpl) = p.template {
                     WireMdbxR3aCycleBody::InlineTemplate {
@@ -1479,18 +1566,26 @@ impl SizingEngine {
                         amounts: p.coarse_amounts.clone(),
                     }
                 } else if let Some(ref calls) = p.explicit_trials {
-                    WireMdbxR3aCycleBody::ExplicitCalls(
-                        calls
-                            .iter()
-                            .map(|(amt, data)| WireR3aExplicitCall {
-                                amount: Some(WireR3aAmount::U256(*amt)),
-                                data: data.clone(),
-                                value: Some(U256::ZERO),
-                                gas_limit: Some(p.gas_limit),
-                                gas_price: Some(req.target_env.base_fee_per_gas),
-                            })
-                            .collect(),
-                    )
+                    let mut explicit_calls = Vec::with_capacity(calls.len());
+                    for (amt, data) in calls {
+                        if req.cancel_flag.load(Ordering::Acquire) {
+                            return Ok(make_cancelled(
+                                coarse_chunks_run,
+                                0,
+                                0,
+                                template_cache_hits,
+                                template_cache_misses,
+                            ));
+                        }
+                        explicit_calls.push(WireR3aExplicitCall {
+                            amount: Some(WireR3aAmount::U256(*amt)),
+                            data: data.clone(),
+                            value: Some(U256::ZERO),
+                            gas_limit: Some(p.gas_limit),
+                            gas_price: Some(req.target_env.base_fee_per_gas),
+                        });
+                    }
+                    WireMdbxR3aCycleBody::ExplicitCalls(explicit_calls)
                 } else {
                     WireMdbxR3aCycleBody::Empty
                 };
@@ -1531,10 +1626,17 @@ impl SizingEngine {
                 }),
             };
 
-            let resp = self
-                .revm_core
-                .run_r3a_sizing_inproc(&wire_req)
-                .map_err(|e| format!("r3a coarse sizing error: {e}"))?;
+            let Some(resp) =
+                self.dispatch_r3a_wire_req("coarse", &wire_req, req.cancel_flag.as_ref())?
+            else {
+                return Ok(make_cancelled(
+                    coarse_chunks_run,
+                    0,
+                    0,
+                    template_cache_hits,
+                    template_cache_misses,
+                ));
+            };
             coarse_chunks_run += 1;
 
             if resp.stale_tip {
@@ -1542,6 +1644,15 @@ impl SizingEngine {
                 break;
             }
             for (offset, cyc_out) in resp.cycles.iter().enumerate() {
+                if req.cancel_flag.load(Ordering::Acquire) {
+                    return Ok(make_cancelled(
+                        coarse_chunks_run,
+                        0,
+                        0,
+                        template_cache_hits,
+                        template_cache_misses,
+                    ));
+                }
                 let idx = chunk_start + offset;
                 if idx >= prepared.len() {
                     break;
@@ -1686,6 +1797,15 @@ impl SizingEngine {
         if self.config.fine_probe_count > 0 && !selected_for_fine.is_empty() {
             let mut planned_fine_jobs: Vec<(usize, Vec<U256>)> = Vec::new();
             for &idx in &selected_for_fine {
+                if req.cancel_flag.load(Ordering::Acquire) {
+                    return Ok(make_cancelled(
+                        coarse_chunks_run,
+                        fine_chunks_run,
+                        0,
+                        template_cache_hits,
+                        template_cache_misses,
+                    ));
+                }
                 fine_selected_flags[idx] = true;
                 let Some(plan) = fine_plans[idx].take() else {
                     continue;
@@ -1719,6 +1839,15 @@ impl SizingEngine {
                 }
                 let mut wire_cycles = Vec::with_capacity(chunk.len());
                 for (idx, probes) in chunk {
+                    if req.cancel_flag.load(Ordering::Acquire) {
+                        return Ok(make_cancelled(
+                            coarse_chunks_run,
+                            fine_chunks_run,
+                            0,
+                            template_cache_hits,
+                            template_cache_misses,
+                        ));
+                    }
                     let p = &prepared[*idx];
                     let Some(ref tpl) = p.template else {
                         continue;
@@ -1759,16 +1888,32 @@ impl SizingEngine {
                     deadline_ms_from_now: req.remaining_budget_ms(clock),
                     two_stage: None,
                 };
-                let resp = self
-                    .revm_core
-                    .run_r3a_sizing_inproc(&wire_req)
-                    .map_err(|e| format!("r3a fine sizing error: {e}"))?;
+                let Some(resp) =
+                    self.dispatch_r3a_wire_req("fine", &wire_req, req.cancel_flag.as_ref())?
+                else {
+                    return Ok(make_cancelled(
+                        coarse_chunks_run,
+                        fine_chunks_run,
+                        0,
+                        template_cache_hits,
+                        template_cache_misses,
+                    ));
+                };
                 fine_chunks_run += 1;
                 if resp.stale_tip {
                     stale_tip = true;
                     break;
                 }
                 for ((idx, _), cyc_out) in chunk.iter().zip(resp.cycles.iter()) {
+                    if req.cancel_flag.load(Ordering::Acquire) {
+                        return Ok(make_cancelled(
+                            coarse_chunks_run,
+                            fine_chunks_run,
+                            0,
+                            template_cache_hits,
+                            template_cache_misses,
+                        ));
+                    }
                     fine_trials[*idx] = cyc_out
                         .trials
                         .iter()
@@ -1903,10 +2048,17 @@ impl SizingEngine {
                     deadline_ms_from_now: req.remaining_budget_ms(clock),
                     two_stage: None,
                 };
-                let resp = self
-                    .revm_core
-                    .run_r3a_sizing_inproc(&wire_req)
-                    .map_err(|e| format!("r3a whale sizing error: {e}"))?;
+                let Some(resp) =
+                    self.dispatch_r3a_wire_req("whale", &wire_req, req.cancel_flag.as_ref())?
+                else {
+                    return Ok(make_cancelled(
+                        coarse_chunks_run,
+                        fine_chunks_run,
+                        whale_cycles_run,
+                        template_cache_hits,
+                        template_cache_misses,
+                    ));
+                };
                 whale_cycles_run += 1;
                 if resp.stale_tip {
                     stale_tip = true;
@@ -1973,12 +2125,28 @@ impl SizingEngine {
                                 deadline_ms_from_now: req.remaining_budget_ms(clock),
                                 two_stage: None,
                             };
-                            if let Ok(wf_resp) = self.revm_core.run_r3a_sizing_inproc(&wf_req) {
-                                if let Some(wf_out) = wf_resp.cycles.first() {
-                                    whale_trials[idx].extend(wf_out.trials.iter().map(|t| {
-                                        convert_trial_outcome(t, SizingTrialPhase::WhaleFine)
-                                    }));
-                                }
+                            let Some(wf_resp) = self.dispatch_r3a_wire_req(
+                                "whale_fine",
+                                &wf_req,
+                                req.cancel_flag.as_ref(),
+                            )?
+                            else {
+                                return Ok(make_cancelled(
+                                    coarse_chunks_run,
+                                    fine_chunks_run,
+                                    whale_cycles_run,
+                                    template_cache_hits,
+                                    template_cache_misses,
+                                ));
+                            };
+                            if wf_resp.stale_tip {
+                                stale_tip = true;
+                                break;
+                            }
+                            if let Some(wf_out) = wf_resp.cycles.first() {
+                                whale_trials[idx].extend(wf_out.trials.iter().map(|t| {
+                                    convert_trial_outcome(t, SizingTrialPhase::WhaleFine)
+                                }));
                             }
                         }
                     }
@@ -2172,5 +2340,95 @@ impl SizingEngine {
             sizing,
             settlement: Some(settled),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mev_revm::revm_types::WireMdbxR3aCycleOutcome;
+
+    #[test]
+    fn p0_02_r3a_never_swallows_not_ok_or_mdbx_thread_policy_infra_errors() {
+        // 1. `ok = false` with `MdbxThreadPolicy` MUST return explicit `Err("revm_infra_error:...")`.
+        let thread_policy_resp = WireMdbxR3aResp {
+            ok: false,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: Some("MdbxThreadPolicy::StrictPoolOnly violation".to_string()),
+            missing_code_bundle_ids: Vec::new(),
+            cycles: Vec::new(),
+            l2_mdbx_reads: 0,
+            exec_ms: 0.1,
+        };
+        let err = classify_r3a_resp_infra_error("coarse", &thread_policy_resp)
+            .expect_err("ok=false with MdbxThreadPolicy must fail closed");
+        assert!(err.starts_with("revm_infra_error:coarse:"));
+        assert!(err.contains("MdbxThreadPolicy"));
+
+        // 2. `stale_tip = true` stays cleanly distinguished from `revm_infra_error`!
+        let stale_resp = WireMdbxR3aResp {
+            ok: false,
+            stale_tip: true,
+            state_masking_active: false,
+            fallback_reason: Some("stale_tip:parent_mismatch".to_string()),
+            missing_code_bundle_ids: Vec::new(),
+            cycles: Vec::new(),
+            l2_mdbx_reads: 0,
+            exec_ms: 0.1,
+        };
+        assert!(classify_r3a_resp_infra_error("coarse", &stale_resp).is_ok());
+
+        // 3. Per-trial `mdbx_read_txn_error` MUST fail closed as `revm_infra_error`, while ordinary
+        //    EVM revert trial remains normal Ok!
+        let trial_mdbx_resp = WireMdbxR3aResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: Vec::new(),
+            cycles: vec![WireMdbxR3aCycleOutcome {
+                id: Some("cyc-0".to_string()),
+                ok: true,
+                trials: vec![WireMdbxR3aTrialOutcome {
+                    amount: WireR3aAmount::U256(U256::from(100u64)),
+                    ok: false,
+                    timed_out: false,
+                    not_run: false,
+                    evm_error: Some("mdbx_read_txn_error: reader slots full".to_string()),
+                    exec: None,
+                }],
+                two_stage: None,
+            }],
+            l2_mdbx_reads: 0,
+            exec_ms: 0.1,
+        };
+        let trial_err = classify_r3a_resp_infra_error("fine", &trial_mdbx_resp)
+            .expect_err("mdbx_read_txn_error inside trial must fail closed");
+        assert!(trial_err.starts_with("revm_infra_error:fine:"));
+
+        let normal_revert_resp = WireMdbxR3aResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: Vec::new(),
+            cycles: vec![WireMdbxR3aCycleOutcome {
+                id: Some("cyc-0".to_string()),
+                ok: true,
+                trials: vec![WireMdbxR3aTrialOutcome {
+                    amount: WireR3aAmount::U256(U256::from(100u64)),
+                    ok: false,
+                    timed_out: false,
+                    not_run: false,
+                    evm_error: Some("revert: insufficient output amount".to_string()),
+                    exec: None,
+                }],
+                two_stage: None,
+            }],
+            l2_mdbx_reads: 0,
+            exec_ms: 0.1,
+        };
+        assert!(classify_r3a_resp_infra_error("coarse", &normal_revert_resp).is_ok());
     }
 }

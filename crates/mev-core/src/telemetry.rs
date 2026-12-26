@@ -93,6 +93,57 @@ pub use shutdown::{
     InFlightFrameGuard, OrderedShutdownReport, ShutdownCoordinator, DEFAULT_SIGTERM_DRAIN_TIMEOUT,
 };
 
+pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA: &str = "orderflow-payload-provenance/v1";
+pub const ORDERFLOW_PAYLOADS_FILENAME: &str = "payloads.jsonl";
+
+/// Lossless companion payload provenance record written to `orderflow-journal/payloads.jsonl`
+/// (`0600`) alongside the 48-byte binary orderflow journal so replay of PublicMempool /
+/// MEV-Blocker / SERVO / MEV-Share victim payloads is 100% lossless (`G-03`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderflowPayloadProvenanceRecord {
+    pub schema: String,
+    pub run_id: String,
+    pub source: OrderflowTxSource,
+    pub head_block: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_block: Option<u64>,
+    pub seen_at_ms: u64,
+    pub tx_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tx_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_input_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mev_share_hint_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_payload_json: Option<String>,
+}
+
+/// Reads and parses all companion orderflow payload provenance records from `payloads.jsonl` (`G-03`).
+pub fn read_orderflow_payload_provenance_jsonl(
+    path: &Path,
+) -> Result<Vec<OrderflowPayloadProvenanceRecord>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read orderflow payloads '{}': {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: OrderflowPayloadProvenanceRecord = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "parse orderflow payload provenance line {} of '{}': {e}",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        out.push(rec);
+    }
+    Ok(out)
+}
+
 /// Formats a UNIX millisecond timestamp as ISO-8601 UTC (`toISOString()` parity).
 pub fn format_utc_iso8601_ms(unix_ms: i64) -> String {
     DateTime::from_timestamp_millis(unix_ms)
@@ -390,9 +441,11 @@ pub struct UnifiedTelemetrySink {
     flight_recorder_bin: Mutex<Option<FlightRecorderCore>>,
     state_stream_journal: Mutex<Option<JournalActor>>,
     orderflow_journal: Mutex<Option<OrderflowJournalWriter>>,
+    orderflow_payloads_file: Mutex<Option<fs::File>>,
     routes_writer: Mutex<Option<RoutesJsonlWriter>>,
     shadow_writer: Mutex<Option<ShadowJsonlWriter>>,
     lifecycle_ownership: Mutex<LifecycleOwnershipState>,
+    recorded_io_errors: Mutex<Vec<String>>,
     extra_required_artifacts: Mutex<BTreeSet<String>>,
     last_manifest: Mutex<Option<RunArtifactsManifest>>,
     shutdown_coordinator: Arc<ShutdownCoordinator>,
@@ -495,13 +548,129 @@ impl UnifiedTelemetrySink {
             flight_recorder_bin: Mutex::new(flight_recorder_bin),
             state_stream_journal: Mutex::new(state_stream_journal),
             orderflow_journal: Mutex::new(orderflow_journal),
+            orderflow_payloads_file: Mutex::new(None),
             routes_writer: Mutex::new(routes_writer),
             shadow_writer: Mutex::new(shadow_writer),
             lifecycle_ownership: Mutex::new(LifecycleOwnershipState::default()),
+            recorded_io_errors: Mutex::new(Vec::new()),
             extra_required_artifacts: Mutex::new(BTreeSet::new()),
             last_manifest: Mutex::new(None),
             shutdown_coordinator: Arc::new(ShutdownCoordinator::new()),
         })
+    }
+
+    fn record_io_error(&self, err: impl Into<String>) {
+        let mut guard = self
+            .recorded_io_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(err.into());
+    }
+
+    /// Returns any send/flush/write errors observed prior to or during shutdown (`P1-07`).
+    pub fn recorded_io_errors(&self) -> Vec<String> {
+        self.recorded_io_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Companion lossless JSONL provenance writer (`G-03`): appends real victim `raw_tx`,
+    /// `call_input`, `mev_share_hint`, or `raw_payload` into `orderflow-journal/payloads.jsonl`
+    /// (`0600`) alongside the 48-byte binary journal so replay is 100% lossless!
+    pub fn record_orderflow_payload_provenance(
+        &self,
+        record: &OrderflowPayloadProvenanceRecord,
+    ) -> Result<(), String> {
+        let has_raw_tx = record
+            .raw_tx_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0x");
+        let has_call_input = record.call_input_json.is_some();
+        let has_mev_share = record.mev_share_hint_json.is_some();
+        let has_raw_payload = record
+            .raw_payload_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "{}");
+        if !has_raw_tx && !has_call_input && !has_mev_share && !has_raw_payload {
+            return Err(
+                "orderflow payload provenance requires non-empty raw_tx_hex, call_input_json, mev_share_hint_json, or raw_payload_json"
+                    .to_string(),
+            );
+        }
+
+        let payloads_path = self
+            .contract
+            .orderflow_journal_dir
+            .join(ORDERFLOW_PAYLOADS_FILENAME);
+        assert_not_harness_owned(&self.contract.run_dir, &payloads_path)?;
+
+        let line = serde_json::to_string(record)
+            .map_err(|e| format!("serialize orderflow payload provenance failed: {e}"))?;
+
+        let mut guard = self
+            .orderflow_payloads_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            fs::create_dir_all(&self.contract.orderflow_journal_dir).map_err(|e| {
+                let msg = format!(
+                    "create orderflow-journal dir {} for payloads.jsonl failed: {e}",
+                    self.contract.orderflow_journal_dir.display()
+                );
+                self.record_io_error(msg.clone());
+                msg
+            })?;
+            set_dir_0700(&self.contract.orderflow_journal_dir);
+            let f = open_live_log_0600(&payloads_path).map_err(|e| {
+                let msg = format!("open {} (0600) failed: {e}", payloads_path.display());
+                self.record_io_error(msg.clone());
+                msg
+            })?;
+            *guard = Some(f);
+        }
+        if let Some(ref mut f) = *guard {
+            if let Err(e) = writeln!(f, "{line}").and_then(|_| f.flush()) {
+                let msg = format!("write/flush {} failed: {e}", payloads_path.display());
+                self.record_io_error(msg.clone());
+                return Err(msg);
+            }
+        }
+        drop(guard);
+
+        self.register_required_artifact(format!("orderflow-journal/{ORDERFLOW_PAYLOADS_FILENAME}"));
+        Ok(())
+    }
+
+    /// Convenience helper building and writing an [`OrderflowPayloadProvenanceRecord`] (`G-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_orderflow_payload_provenance_raw(
+        &self,
+        source: OrderflowTxSource,
+        head_block: u64,
+        target_block: Option<u64>,
+        tx_hash: [u8; 32],
+        raw_tx: Option<&[u8]>,
+        call_input_json: Option<serde_json::Value>,
+        mev_share_hint_json: Option<serde_json::Value>,
+        raw_payload_json: Option<&str>,
+    ) -> Result<(), String> {
+        let rec = OrderflowPayloadProvenanceRecord {
+            schema: ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA.to_string(),
+            run_id: self.run_id.clone(),
+            source,
+            head_block,
+            target_block,
+            seen_at_ms: self.clock.now_unix_ms(),
+            tx_hash: format!("0x{}", hex::encode(tx_hash)),
+            raw_tx_hex: raw_tx
+                .filter(|b| !b.is_empty())
+                .map(|b| format!("0x{}", hex::encode(b))),
+            call_input_json,
+            mev_share_hint_json,
+            raw_payload_json: raw_payload_json.map(scrub_log_secrets),
+        };
+        self.record_orderflow_payload_provenance(&rec)
     }
 
     pub fn entry_mode(&self) -> EntryMode {
@@ -679,13 +848,20 @@ impl UnifiedTelemetrySink {
                     .s("parentBlockHash", parent_block_hash)
                     .n("frame", snapshot_to_core_node(snap, &safe_ws_url))
                     .build();
-                let _ = journal.send_frame(
+                if !journal.send_frame(
                     &snap.stream_name,
                     snap.connection_epoch,
                     snap.seq,
                     frame_node,
                     received_at_ms,
-                );
+                ) {
+                    let msg = format!(
+                        "JournalActor send_frame dropped {}:{}",
+                        snap.stream_name, snap.seq
+                    );
+                    self.record_io_error(msg.clone());
+                    return Err(msg);
+                }
             }
         }
 
@@ -957,13 +1133,18 @@ impl UnifiedTelemetrySink {
                 if let Some(ref reason) = rec.log_record.reason {
                     lc = lc.s("reason", scrub_log_secrets(reason));
                 }
-                let _ = journal.send_terminal_lifecycle_once(
+                if !journal.send_terminal_lifecycle_once(
                     &rec.stream_name,
                     rec.connection_epoch,
                     rec.seq,
                     lc.build(),
                     now_ms,
-                );
+                ) {
+                    self.record_io_error(format!(
+                        "JournalActor send_terminal_lifecycle_once failed for {}:{}",
+                        rec.stream_name, rec.seq
+                    ));
+                }
             }
         }
 
@@ -1119,11 +1300,20 @@ impl UnifiedTelemetrySink {
             self.drain_timeout,
             step1_stop_feeds,
             |remaining| {
-                step2_drain_lifecycles(remaining)?;
+                let mut step2_errs = Vec::new();
+                if let Err(err) = step2_drain_lifecycles(remaining) {
+                    step2_errs.push(err);
+                }
                 let unfinalized_profitable = self.pending_profitable_frame_count();
-                let mut f = self.live_log_file.lock().unwrap_or_else(|e| e.into_inner());
-                f.flush()
-                    .map_err(|e| format!("flush live.log during Step 2 failed: {e}"))?;
+                {
+                    let mut f = self.live_log_file.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = f.flush() {
+                        step2_errs.push(format!("flush live.log during Step 2 failed: {e}"));
+                    }
+                }
+                if !step2_errs.is_empty() {
+                    return Err(step2_errs.join("; "));
+                }
                 Ok(unfinalized_profitable > 0)
             },
             |effective_had_gap| self.step3_flush_journals_and_close_receipts(effective_had_gap),
@@ -1140,6 +1330,36 @@ impl UnifiedTelemetrySink {
         )
     }
 
+    fn persist_unclean_orderflow_receipt_if_needed(
+        &self,
+        receipt: &OrderflowJournalCloseReceipt,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut updated = receipt.clone();
+        updated.clean = false;
+        let json = serde_json::to_string_pretty(&updated)
+            .map_err(|e| format!("serialize unclean close receipt failed: {e}"))?;
+        let bytes = format!("{json}\n");
+        let suffix = format!("{}-{now_ms}-unclean", std::process::id());
+        let nested = self
+            .contract
+            .orderflow_journal_dir
+            .join("orderflow-journal-close-receipt.json");
+        assert_not_harness_owned(
+            &self.contract.run_dir,
+            &self.contract.orderflow_journal_close_receipt,
+        )?;
+        orderflow_journal::write_atomic_0600(
+            &self.contract.orderflow_journal_close_receipt,
+            bytes.as_bytes(),
+            &suffix,
+        )?;
+        if self.contract.orderflow_journal_dir.is_dir() && nested.exists() {
+            let _ = orderflow_journal::write_atomic_0600(&nested, bytes.as_bytes(), &suffix);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     fn step3_flush_journals_and_close_receipts(
         &self,
@@ -1153,7 +1373,7 @@ impl UnifiedTelemetrySink {
         String,
     > {
         let now_ms = self.clock.now_unix_ms();
-        let mut flush_errors = Vec::new();
+        let mut flush_errors = self.recorded_io_errors();
 
         // 3a. Flush & close `JournalActor` (`state-stream-frames*.jsonl` -> `recorder_close` truth table)
         let journal_metrics = {
@@ -1162,23 +1382,71 @@ impl UnifiedTelemetrySink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref journal) = *guard {
-                if effective_had_gap {
+                if effective_had_gap || !flush_errors.is_empty() {
                     journal.record_external_gap(1, "ordered_shutdown_gap", now_ms);
                 }
-                journal.close(now_ms)
+                let metrics = journal.close(now_ms);
+                if metrics.is_none() {
+                    flush_errors.push("JournalActor close returned no metrics".to_string());
+                } else if let Some(ref m) = metrics {
+                    if m.write_errors > 0 {
+                        flush_errors.push(format!(
+                            "JournalActor reported {} write error(s)",
+                            m.write_errors
+                        ));
+                    }
+                }
+                metrics
             } else {
                 None
             }
         };
 
+        // 3b. Close `routes.jsonl` (releasing `routes.jsonl.lock`), flush `*-shadow.jsonl`,
+        //     and flush companion `orderflow-journal/payloads.jsonl` (`G-03`) BEFORE writing
+        //     the final close receipt so ANY companion flush error forces `clean = false` (`P1-07`)!
+        {
+            let mut guard = self
+                .routes_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut writer) = *guard {
+                if let Err(err) = writer.close() {
+                    flush_errors.push(format!("routes.jsonl close failed: {err}"));
+                }
+            }
+        }
+        {
+            let mut guard = self
+                .shadow_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut writer) = *guard {
+                if let Err(err) = writer.flush() {
+                    flush_errors.push(format!("shadow.jsonl flush failed: {err}"));
+                }
+            }
+        }
+        {
+            let mut guard = self
+                .orderflow_payloads_file
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut f) = *guard {
+                if let Err(err) = f.flush() {
+                    flush_errors.push(format!("orderflow payloads.jsonl flush failed: {err}"));
+                }
+            }
+        }
+
         let journal_had_gap = journal_metrics
             .as_ref()
             .map(|m| m.has_any_gap || m.write_errors > 0)
             .unwrap_or(false);
-        let receipt_had_gap = effective_had_gap || journal_had_gap;
+        let receipt_had_gap = effective_had_gap || journal_had_gap || !flush_errors.is_empty();
 
-        // 3b. Flush & close `OrderflowJournalWriter` + persist `orderflow-journal-close-receipt.json`.
-        // Propagate any final flush error into `flush_errors` (P1-06) WITHOUT skipping Step 3c / Step 4.
+        // 3c. Flush & close `OrderflowJournalWriter` + persist `orderflow-journal-close-receipt.json`.
+        //     NEVER short-circuit on `?`; aggregate ALL errors and force `clean = false` on any error!
         let nested_receipt_path = self
             .contract
             .orderflow_journal_dir
@@ -1212,7 +1480,7 @@ impl UnifiedTelemetrySink {
                     run_id_hash64: hash64,
                     closed_at_ms: now_ms,
                     clean: !receipt_had_gap,
-                    flush_errors: 0,
+                    flush_errors: u64::try_from(flush_errors.len()).unwrap_or(u64::MAX),
                     dropped_by_overflow: 0,
                     records_queued: 0,
                     records_written: 0,
@@ -1220,64 +1488,74 @@ impl UnifiedTelemetrySink {
                     max_head_block: None,
                     last_sealed_head_block: None,
                     unpersisted_gap_blocks: Vec::new(),
-                    last_error: None,
+                    last_error: flush_errors.last().cloned(),
                 };
-                assert_not_harness_owned(
+                if let Err(err) = assert_not_harness_owned(
                     &self.contract.run_dir,
                     &self.contract.orderflow_journal_close_receipt,
-                )?;
-                let json = serde_json::to_string_pretty(&receipt)
-                    .map_err(|e| format!("serialize close receipt failed: {e}"))?;
-                let suffix = format!("{}-{now_ms}", std::process::id());
-                orderflow_journal::write_atomic_0600(
-                    &self.contract.orderflow_journal_close_receipt,
-                    format!("{json}\n").as_bytes(),
-                    &suffix,
-                )?;
+                )
+                .and_then(|()| {
+                    let json = serde_json::to_string_pretty(&receipt)
+                        .map_err(|e| format!("serialize close receipt failed: {e}"))?;
+                    let suffix = format!("{}-{now_ms}", std::process::id());
+                    orderflow_journal::write_atomic_0600(
+                        &self.contract.orderflow_journal_close_receipt,
+                        format!("{json}\n").as_bytes(),
+                        &suffix,
+                    )
+                }) {
+                    flush_errors.push(err);
+                }
                 Some(receipt)
             }
         };
-
-        // 3c. Close `routes.jsonl` (releasing `routes.jsonl.lock`) & flush `*-shadow.jsonl`
-        {
-            let mut guard = self
-                .routes_writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut writer) = *guard {
-                if let Err(err) = writer.close() {
-                    flush_errors.push(format!("routes.jsonl close failed: {err}"));
-                }
-            }
-        }
-        {
-            let mut guard = self
-                .shadow_writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut writer) = *guard {
-                if let Err(err) = writer.flush() {
-                    flush_errors.push(format!("shadow.jsonl flush failed: {err}"));
-                }
-            }
-        }
 
         Ok((journal_metrics, orderflow_receipt, flush_errors))
     }
 
     fn step4_commit_flight_recorder_sqlite(&self) -> Result<i64, String> {
+        // P1-07: NEVER discard `.flush()` or `.close()` errors on `FlightRecorderCore` or skip
+        // SQLite checkpointing! Aggregate all Step 4 errors and still execute every sub-step.
+        let mut step4_errors = Vec::new();
         {
             let guard = self
                 .flight_recorder_bin
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref core) = *guard {
-                let _ = core.flush(Duration::from_secs(2));
-                let _ = core.close();
+                if !core.flush(Duration::from_secs(2)) {
+                    step4_errors
+                        .push("flight_recorder_bin flush timed out or failed".to_string());
+                }
+                let stats = core.close();
+                if stats.write_errors > 0 {
+                    step4_errors.push(format!(
+                        "flight_recorder_bin reported {} write error(s)",
+                        stats.write_errors
+                    ));
+                }
+                if stats.dropped_events > 0 {
+                    step4_errors.push(format!(
+                        "flight_recorder_bin dropped {} event(s)",
+                        stats.dropped_events
+                    ));
+                }
             }
         }
-        self.sqlite.flush_and_checkpoint()?;
-        self.sqlite.count_events()
+        if let Err(err) = self.sqlite.flush_and_checkpoint() {
+            step4_errors.push(format!("sqlite flush_and_checkpoint failed: {err}"));
+        }
+        let count = match self.sqlite.count_events() {
+            Ok(c) => c,
+            Err(err) => {
+                step4_errors.push(format!("sqlite count_events failed: {err}"));
+                0
+            }
+        };
+        if !step4_errors.is_empty() {
+            return Err(step4_errors.join("; "));
+        }
+        Ok(count)
     }
 
     fn step4_write_run_artifacts_manifest(
@@ -1289,7 +1567,32 @@ impl UnifiedTelemetrySink {
         flush_errors: &[String],
     ) -> Result<Option<RunArtifactsManifest>, String> {
         let now_ms = self.clock.now_unix_ms();
-        let distinct_traces = self.sqlite.count_distinct_traces()?;
+        let mut manifest_errors = flush_errors.to_vec();
+        let mut effective_had_gap = final_had_gap || !manifest_errors.is_empty();
+        let distinct_traces = match self.sqlite.count_distinct_traces() {
+            Ok(n) => n,
+            Err(err) => {
+                manifest_errors.push(format!("sqlite count_distinct_traces failed: {err}"));
+                effective_had_gap = true;
+                0
+            }
+        };
+
+        // P1-07: If any Step 4 / late error forced `effective_had_gap = true`, re-persist
+        // `orderflow-journal-close-receipt.json` with `clean = false` so disk receipt and
+        // `run-artifacts-manifest.json` stay 100% consistent!
+        let mut adjusted_receipt = orderflow_receipt.cloned();
+        if effective_had_gap {
+            if let Some(ref mut rec) = adjusted_receipt {
+                if rec.clean {
+                    rec.clean = false;
+                }
+                if let Err(err) = self.persist_unclean_orderflow_receipt_if_needed(rec, now_ms) {
+                    manifest_errors.push(err);
+                }
+            }
+        }
+
         let extra = self
             .extra_required_artifacts
             .lock()
@@ -1306,11 +1609,11 @@ impl UnifiedTelemetrySink {
             self.shadow_enabled,
             &extra,
             journal_metrics,
-            orderflow_receipt,
+            adjusted_receipt.as_ref(),
             sqlite_rows,
             distinct_traces,
-            final_had_gap,
-            flush_errors,
+            effective_had_gap,
+            &manifest_errors,
         )?;
         let nonce = format!("{}-{now_ms}", std::process::id());
         let _ = write_run_artifacts_manifest(&self.contract.run_dir, &manifest, &nonce)?;
@@ -1415,14 +1718,19 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                             .os("submissionId", disposition.submission_id.as_deref())
                             .u("wave", u64::from(disposition.wave_index))
                             .build();
-                        let _ = journal.send_submitted_mark_once(
+                        if !journal.send_submitted_mark_once(
                             &pending.stream_name,
                             pending.connection_epoch,
                             pending.seq,
                             disposition.submission_id.as_deref().unwrap_or(""),
                             mark_node,
                             now_ms,
-                        );
+                        ) {
+                            self.record_io_error(format!(
+                                "JournalActor send_submitted_mark_once failed for {}:{}",
+                                pending.stream_name, pending.seq
+                            ));
+                        }
 
                         let enum_bd = CoreObj::empty()
                             .b("usedFrozenClosure", pending.used_frozen_closure)
@@ -1459,13 +1767,18 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                                 pending.callback_emit_to_ts_enter_ms.unwrap_or(0),
                             );
                         }
-                        let _ = journal.send_disposition_lifecycle(
+                        if !journal.send_disposition_lifecycle(
                             &pending.stream_name,
                             pending.connection_epoch,
                             pending.seq,
                             lc.build(),
                             now_ms,
-                        );
+                        ) {
+                            self.record_io_error(format!(
+                                "JournalActor send_disposition_lifecycle failed for {}:{}",
+                                pending.stream_name, pending.seq
+                            ));
+                        }
                     }
                 }
 
@@ -1561,13 +1874,18 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                             "recordingFacts",
                             journal_core::facts_to_node(&pending.recording_facts),
                         );
-                    let _ = journal.send_disposition_lifecycle(
+                    if !journal.send_disposition_lifecycle(
                         &pending.stream_name,
                         pending.connection_epoch,
                         pending.seq,
                         lc.build(),
                         now_ms,
-                    );
+                    ) {
+                        self.record_io_error(format!(
+                            "JournalActor send_disposition_lifecycle (rejected) failed for {}:{}",
+                            pending.stream_name, pending.seq
+                        ));
+                    }
                 }
             }
             return Ok(());
@@ -1592,14 +1910,19 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     .os("submissionId", disposition.submission_id.as_deref())
                     .u("wave", u64::from(disposition.wave_index))
                     .build();
-                let _ = journal.send_submitted_mark_once(
+                if !journal.send_submitted_mark_once(
                     &disposition.stream_name,
                     disposition.connection_epoch,
                     disposition.seq,
                     disposition.submission_id.as_deref().unwrap_or(""),
                     mark_node,
                     now_ms,
-                );
+                ) {
+                    self.record_io_error(format!(
+                        "JournalActor direct send_submitted_mark_once failed for {}:{}",
+                        disposition.stream_name, disposition.seq
+                    ));
+                }
             }
             let mut lc = CoreObj::new("frame_lifecycle")
                 .s("runId", &self.run_id)
@@ -1623,13 +1946,18 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             if let Some(ref reason) = disposition.reason {
                 lc = lc.s("reason", scrub_log_secrets(reason));
             }
-            let _ = journal.send_disposition_lifecycle(
+            if !journal.send_disposition_lifecycle(
                 &disposition.stream_name,
                 disposition.connection_epoch,
                 disposition.seq,
                 lc.build(),
                 now_ms,
-            );
+            ) {
+                self.record_io_error(format!(
+                    "JournalActor direct send_disposition_lifecycle failed for {}:{}",
+                    disposition.stream_name, disposition.seq
+                ));
+            }
         }
         Ok(())
     }
@@ -1700,6 +2028,109 @@ mod tests {
         assert_eq!(phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
         assert!(dir.join("flight-recorder/index.sqlite").exists());
         assert!(dir.join("orderflow-journal-close-receipt.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_07_and_g03_step2_error_runs_all_5_steps_forces_had_gap_and_payloads_jsonl_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_p1_07_g03_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Replay,
+            contract,
+            Arc::new(mev_contracts::VirtualClock::new(1_798_260_000_000)),
+            "run-p1-07-g03".to_string(),
+            1,
+        );
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open full sink");
+
+        // G-03: Reject empty payload provenance (fail-closed!).
+        assert!(sink
+            .record_orderflow_payload_provenance_raw(
+                OrderflowTxSource::PublicMempool,
+                26_708_684,
+                Some(26_708_685),
+                [0x11; 32],
+                None,
+                None,
+                None,
+                Some("{}"),
+            )
+            .is_err());
+
+        // G-03: Persist real raw_tx, call_input, and mev_share_hint into orderflow-journal/payloads.jsonl (0600)!
+        sink.record_orderflow_payload_provenance_raw(
+            OrderflowTxSource::PublicMempool,
+            26_708_684,
+            Some(26_708_685),
+            [0xaa; 32],
+            Some(&[0x02, 0xf8, 0x01, 0x02]),
+            None,
+            None,
+            None,
+        )
+        .expect("record raw_tx provenance");
+        sink.record_orderflow_payload_provenance_raw(
+            OrderflowTxSource::MevShare,
+            26_708_684,
+            Some(26_708_685),
+            [0xbb; 32],
+            None,
+            Some(serde_json::json!({"from": "0x1111111111111111111111111111111111111111", "data": "0xdeadbeef"})),
+            Some(serde_json::json!({"logs": [{"address": "0x2222222222222222222222222222222222222222"}]})),
+            None,
+        )
+        .expect("record mev-share hint provenance");
+
+        let payloads_path = dir.join("orderflow-journal").join(ORDERFLOW_PAYLOADS_FILENAME);
+        assert!(payloads_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&payloads_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "G-03: payloads.jsonl MUST have mode 0600");
+        }
+        let parsed = read_orderflow_payload_provenance_jsonl(&payloads_path)
+            .expect("read back payloads.jsonl");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].raw_tx_hex.as_deref(), Some("0x02f80102"));
+        assert!(parsed[1].call_input_json.is_some());
+        assert!(parsed[1].mev_share_hint_json.is_some());
+
+        // P1-07: Injected Step 2 flush error STILL runs Steps 3, 4, 5 AND forces `had_gap = true` & `clean = false`!
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(
+                false,
+                || {},
+                |_rem| Err("injected_step2_drain_error".to_string()),
+            )
+            .expect("shutdown completes all 5 steps and aggregates errors");
+        assert_eq!(report.phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
+        assert!(report.had_gap, "P1-07: had_gap MUST be forced true");
+        assert!(report
+            .flush_errors
+            .iter()
+            .any(|e| e.contains("injected_step2_drain_error")));
+        assert!(
+            report.orderflow_receipt.as_ref().is_some_and(|r| !r.clean),
+            "P1-07: orderflow receipt MUST be marked clean=false"
+        );
+        let manifest = report
+            .run_artifacts_manifest
+            .as_ref()
+            .expect("Step 4 manifest MUST still be written after Step 2 error");
+        assert!(manifest.had_gap);
+        assert!(!manifest.orderflow_journal.clean);
+        // Verify on-disk receipt & manifest agree cleanly under strict verifier!
+        let verified = verify_run_artifacts_manifest(&dir)
+            .expect("on-disk manifest & unclean receipt must stay self-consistent");
+        assert!(verified.had_gap);
+        assert!(!verified.orderflow_journal.clean);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -202,7 +202,7 @@ pub struct R2OverlayCoordinator {
     /// Stage 2B.2 R2 probe executor (`HOT_POOL` `HighPriority` + witness/reject caches).
     probe_executor: Option<R2ProbeExecutor>,
     /// Stage 2B.3 Guarded Bucket B `OverlayStore` + authoritative per-stream `QuoteVersionTracker`.
-    overlay_store: GuardedOverlayStore,
+    overlay_store: Arc<GuardedOverlayStore>,
     /// Stage 2B.4 Detached `SingleLegSelfHealer` + read-lock `FrozenClosureTable` bound-refresh hook.
     self_healer: DetachedSelfHealCoordinator,
 }
@@ -257,7 +257,7 @@ impl R2OverlayCoordinator {
             committed_bundle,
             ownership_trackers: Mutex::new(HashMap::new()),
             probe_executor: revm_core.map(R2ProbeExecutor::new),
-            overlay_store,
+            overlay_store: Arc::new(overlay_store),
             self_healer: DetachedSelfHealCoordinator::with_defaults(),
         }
     }
@@ -318,7 +318,14 @@ impl R2OverlayCoordinator {
 
     #[inline]
     pub fn overlay_store(&self) -> &GuardedOverlayStore {
-        &self.overlay_store
+        self.overlay_store.as_ref()
+    }
+
+    /// Returns a shared `Arc<GuardedOverlayStore>` handle so WS State-Stream ingress syncs
+    /// directly into the single authoritative quote-version tracker (`P0-09`).
+    #[inline]
+    pub fn overlay_store_arc(&self) -> Arc<GuardedOverlayStore> {
+        Arc::clone(&self.overlay_store)
     }
 
     #[inline]
@@ -600,6 +607,38 @@ impl R2OverlayCoordinator {
         (parsed, audit)
     }
 
+    /// Atomically validates ALL 4 task bundle identity fields (`block_number`, `block_hash`,
+    /// `graph_generation`, `execution_epoch`) against [`Self::current_committed_bundle`],
+    /// returning `None` on ANY mismatch or uncommitted context (`P0-06`).
+    pub fn validate_task_bundle(
+        &self,
+        expected_block: u64,
+        expected_hash: B256,
+        expected_gen: u64,
+        expected_epoch: u64,
+    ) -> Option<Arc<CommittedBlockBundle>> {
+        if !self.is_context_committed() {
+            return None;
+        }
+        let cur_epoch = self.current_execution_epoch();
+        if cur_epoch != expected_epoch {
+            return None;
+        }
+        let bundle = self.current_committed_bundle();
+        if bundle.execution_epoch != expected_epoch
+            || bundle.snapshot.execution_epoch != expected_epoch
+            || bundle.snapshot.block_number != expected_block
+            || bundle.snapshot.block_hash != expected_hash
+            || bundle.snapshot.graph_generation != expected_gen
+        {
+            return None;
+        }
+        if !self.is_context_committed() || self.current_execution_epoch() != cur_epoch {
+            return None;
+        }
+        Some(bundle)
+    }
+
     /// Convenience helper validating whether a frame's `(execution_epoch, head_number, head_hash)`
     /// matches the currently committed canonical block context (rejecting stale-epoch and
     /// same-height reorg frames fail-closed — R-10 / `P0-10`).
@@ -846,5 +885,53 @@ impl R2OverlayCoordinator {
             }
         }
         addrs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mev_contracts::{QuoteOverlay, ShardedQuoteMap, StaticTopology};
+
+    #[test]
+    fn p0_06_validate_task_bundle_enforces_all_four_fields_atomically() {
+        let topo = StaticTopology::build(1, "r2-p0-06", B256::repeat_byte(0x33), Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 7,
+            graph_generation: 12,
+            block_number: 500,
+            block_hash: B256::repeat_byte(0x50),
+            parent_hash: B256::repeat_byte(0x49),
+            timestamp_sec: 1_798_200_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 500,
+                block_hash: B256::repeat_byte(0x50),
+                quotes: ShardedQuoteMap::new(),
+                ..QuoteOverlay::default()
+            }),
+        });
+        let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let coord = R2OverlayCoordinator::new(store);
+
+        assert!(coord
+            .validate_task_bundle(500, B256::repeat_byte(0x50), 12, 7)
+            .is_some());
+        assert!(coord
+            .validate_task_bundle(501, B256::repeat_byte(0x50), 12, 7)
+            .is_none());
+        assert!(coord
+            .validate_task_bundle(500, B256::repeat_byte(0x51), 12, 7)
+            .is_none());
+        assert!(coord
+            .validate_task_bundle(500, B256::repeat_byte(0x50), 13, 7)
+            .is_none());
+        assert!(coord
+            .validate_task_bundle(500, B256::repeat_byte(0x50), 12, 8)
+            .is_none());
     }
 }
