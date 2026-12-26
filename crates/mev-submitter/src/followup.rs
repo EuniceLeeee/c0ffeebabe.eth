@@ -184,6 +184,10 @@ pub struct FollowupSnapshot {
     pub total_included_success: u64,
     pub total_included_revert: u64,
     pub total_not_included: u64,
+    /// Orders reconciled as nonce-consumed on-chain during head reconciliation (`P0-13`).
+    pub total_reconciled_confirmed: u64,
+    /// Highest canonical head block reconciled via `record_onchain_head_reconciliation` (`P0-13`).
+    pub last_reconciled_head_block: u64,
     pub consecutive_losses: u32,
     pub consecutive_reverts: u32,
     pub cumulative_realized_net_pnl_wei: I256,
@@ -205,6 +209,8 @@ struct FollowupInner {
     total_included_success: u64,
     total_included_revert: u64,
     total_not_included: u64,
+    total_reconciled_confirmed: u64,
+    last_reconciled_head_block: u64,
     consecutive_losses: u32,
     consecutive_reverts: u32,
     cumulative_realized_net_pnl_wei: I256,
@@ -237,6 +243,8 @@ impl SubmissionFollowup {
                 total_included_success: 0,
                 total_included_revert: 0,
                 total_not_included: 0,
+                total_reconciled_confirmed: 0,
+                last_reconciled_head_block: 0,
                 consecutive_losses: 0,
                 consecutive_reverts: 0,
                 cumulative_realized_net_pnl_wei: I256::ZERO,
@@ -406,6 +414,92 @@ impl SubmissionFollowup {
         Self::evaluate_breakers_locked(&mut g, now_ms);
     }
 
+    /// Returns `true` if `tx_hash` has already been settled via `record_receipt` or head reconciliation.
+    pub fn is_settled(&self, tx_hash: B256) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        g.tracked.get(&tx_hash).is_some_and(|t| t.settled)
+            || g.settled_history.iter().any(|r| r.tx_hash == tx_hash)
+    }
+
+    /// Feeds canonical head reconciliation telemetry into `SubmissionFollowup` atomically (`P0-13`):
+    /// - Notes `head_block` and updates `last_reconciled_head_block`;
+    /// - Marks nonce-confirmed transactions settled and increments `total_reconciled_confirmed`
+    ///   without fabricating synthetic profit/revert receipts;
+    /// - Records aged unincluded orders as `NotIncluded` (skipping any already settled);
+    /// - Updates live `owner_eth_balance_wei` and evaluates all circuit-breaker kill-switches!
+    ///
+    /// Returns `(newly_confirmed_count, newly_dropped_count)`.
+    pub fn record_onchain_head_reconciliation(
+        &self,
+        head_block: u64,
+        confirmed_tx_hashes: &[B256],
+        dropped_aged: &[(B256, u64)],
+        owner_eth_balance_wei: U256,
+        now_ms: u64,
+    ) -> (u64, u64) {
+        let mut g = lock_unpoisoned(&self.inner);
+        if head_block > 0 {
+            let key = format!("{head_block}:unknown:reconcile_onchain_head");
+            if !g.observed_heads.iter().any(|k| k == &key) {
+                if g.observed_heads.len() >= MAX_OBSERVED_HEADS {
+                    g.observed_heads.pop_front();
+                }
+                g.observed_heads.push_back(key);
+            }
+            g.last_reconciled_head_block = g.last_reconciled_head_block.max(head_block);
+        }
+
+        let mut newly_confirmed = 0u64;
+        for &tx_hash in confirmed_tx_hashes {
+            let already_settled = g.tracked.get(&tx_hash).is_some_and(|t| t.settled)
+                || g.settled_history.iter().any(|r| r.tx_hash == tx_hash);
+            if !already_settled {
+                if let Some(tracked) = g.tracked.get_mut(&tx_hash) {
+                    tracked.settled = true;
+                }
+                g.total_reconciled_confirmed = g.total_reconciled_confirmed.saturating_add(1);
+                newly_confirmed = newly_confirmed.saturating_add(1);
+            }
+        }
+
+        let mut newly_dropped = 0u64;
+        for &(tx_hash, target_block) in dropped_aged {
+            let already_settled = g.tracked.get(&tx_hash).is_some_and(|t| t.settled)
+                || g.settled_history.iter().any(|r| r.tx_hash == tx_hash);
+            if !already_settled {
+                let resolved_target = g
+                    .tracked
+                    .get_mut(&tx_hash)
+                    .map(|t| {
+                        t.settled = true;
+                        t.target_block
+                    })
+                    .unwrap_or(target_block);
+                g.total_not_included = g.total_not_included.saturating_add(1);
+                g.settled_history.push(SettledReceiptRecord {
+                    tx_hash,
+                    target_block: resolved_target,
+                    mined_block: None,
+                    included: false,
+                    reverted: false,
+                    gas_cost_wei: U256::ZERO,
+                    coinbase_bribe_paid_wei: U256::ZERO,
+                    realized_gross_profit_wei: U256::ZERO,
+                    realized_net_pnl_wei: I256::ZERO,
+                    recorded_at_ms: now_ms,
+                });
+                newly_dropped = newly_dropped.saturating_add(1);
+            }
+        }
+
+        if g.baseline_balance_wei.is_none() {
+            g.baseline_balance_wei = Some(owner_eth_balance_wei);
+        }
+        g.latest_balance_wei = Some(owner_eth_balance_wei);
+        Self::evaluate_breakers_locked(&mut g, now_ms);
+        (newly_confirmed, newly_dropped)
+    }
+
     /// Manually latches the emergency kill-switch.
     pub fn trip_manual(&self, reason: impl Into<String>, now_ms: u64) {
         let mut g = lock_unpoisoned(&self.inner);
@@ -459,6 +553,8 @@ impl SubmissionFollowup {
             total_included_success: g.total_included_success,
             total_included_revert: g.total_included_revert,
             total_not_included: g.total_not_included,
+            total_reconciled_confirmed: g.total_reconciled_confirmed,
+            last_reconciled_head_block: g.last_reconciled_head_block,
             consecutive_losses: g.consecutive_losses,
             consecutive_reverts: g.consecutive_reverts,
             cumulative_realized_net_pnl_wei: g.cumulative_realized_net_pnl_wei,

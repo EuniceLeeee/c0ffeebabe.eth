@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use mev_contracts::{
-    BoxFuture, CanonicalStateDiff, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock, SimulatedCallPayload,
-    StreamFrameSnapshot, StreamVenueSnapshot, REBASED_WALL_1X_MAX_GAP_MS,
+    BoxFuture, CanonicalOrderflowPayloadRecord, CanonicalStateDiff, HotPoolTier, OrderflowEvent,
+    OrderflowFeed, OrderflowPayload, OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode,
+    RuntimeClock, SimulatedCallPayload, StreamFrameSnapshot, StreamVenueSnapshot,
+    REBASED_WALL_1X_MAX_GAP_MS,
 };
 use mev_core::state_stream_journal::disk_writer::discover_journal_segments;
 use mev_core::telemetry::orderflow_journal::{
@@ -886,12 +887,51 @@ fn load_state_stream_frames_bounded(
 
 fn parse_sidecar_source(raw: &str) -> Option<OrderflowTxSource> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "public-mempool" | "public_mempool" | "mempool" => Some(OrderflowTxSource::PublicMempool),
+        "public-mempool" | "public_mempool" | "mempool" | "simulated-call" | "simulated_call" => {
+            Some(OrderflowTxSource::PublicMempool)
+        }
         "mev-blocker" | "mev_blocker" => Some(OrderflowTxSource::MevBlocker),
         "servo" => Some(OrderflowTxSource::Servo),
         "mev-share" | "mev_share" => Some(OrderflowTxSource::MevShare),
         _ => None,
     }
+}
+
+fn extract_order_id_from_json_str(raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    val.as_object()?
+        .get("orderId")
+        .or_else(|| val.as_object()?.get("order_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_tx_hash_from_json_str(raw: &str) -> Option<B256> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let obj = val.as_object()?;
+    if let Some(h) = obj
+        .get("txHash")
+        .or_else(|| obj.get("tx_hash"))
+        .or_else(|| obj.get("hash"))
+        .or_else(|| obj.get("hintHash"))
+        .or_else(|| obj.get("hint_hash"))
+        .and_then(Value::as_str)
+        .and_then(|s| parse_b256(s).ok())
+    {
+        return Some(h);
+    }
+    if let Some(oid) = obj
+        .get("orderId")
+        .or_else(|| obj.get("order_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(keccak256(oid.as_bytes()));
+    }
+    None
 }
 
 fn decode_hex_bytes_nonempty(raw: &str) -> Option<Bytes> {
@@ -1108,122 +1148,325 @@ fn load_sidecar_payload_index(path: &Path) -> Result<SidecarPayloadIndex, String
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let Some(source) = obj
-            .get("source")
-            .or_else(|| obj.get("stream"))
-            .or_else(|| obj.get("streamName"))
-            .and_then(Value::as_str)
-            .and_then(parse_sidecar_source)
-        else {
-            continue;
-        };
-        let Some(tx_hash) = obj
-            .get("txHash")
-            .or_else(|| obj.get("tx_hash"))
-            .or_else(|| obj.get("hash"))
-            .or_else(|| obj.get("hintHash"))
-            .or_else(|| obj.get("hint_hash"))
-            .and_then(Value::as_str)
-            .and_then(|s| parse_b256(s).ok())
-        else {
-            continue;
-        };
-        let head_block = obj
-            .get("headBlock")
-            .or_else(|| obj.get("head_block"))
-            .and_then(|v| v.as_u64());
-        let target_block = obj
-            .get("targetBlock")
-            .or_else(|| obj.get("target_block"))
-            .and_then(|v| v.as_u64())
-            .or_else(|| head_block.map(|hb| hb.saturating_add(1)));
-        let seen_at_ms = obj
-            .get("seenAtMs")
-            .or_else(|| obj.get("seen_at_ms"))
-            .or_else(|| obj.get("receivedAtMs"))
-            .or_else(|| obj.get("received_at_ms"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let from = obj
-            .get("from")
-            .and_then(Value::as_str)
-            .and_then(parse_address_opt)
-            .unwrap_or(Address::ZERO);
-        let to = obj
-            .get("to")
-            .and_then(Value::as_str)
-            .and_then(parse_address_opt);
-        let raw_tx = obj
-            .get("rawTx")
-            .or_else(|| obj.get("raw_tx"))
-            .or_else(|| obj.get("rawTxHex"))
-            .or_else(|| obj.get("raw_tx_hex"))
-            .and_then(Value::as_str)
-            .and_then(decode_hex_bytes_nonempty);
-        let simulated_call = obj
-            .get("simulatedCall")
-            .or_else(|| obj.get("simulated_call"))
-            .or_else(|| obj.get("callInput"))
-            .or_else(|| obj.get("call_input"))
-            .and_then(|v| parse_sidecar_simulated_call(v, tx_hash, target_block));
-        let hint_json = obj
-            .get("hintJson")
-            .or_else(|| obj.get("hint_json"))
-            .or_else(|| obj.get("hint"))
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                other if !other.is_null() => serde_json::to_string(other).ok(),
-                _ => None,
-            })
-            .filter(|s| is_meaningful_json_payload(s));
-        let order_id = obj
-            .get("orderId")
-            .or_else(|| obj.get("order_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let raw_payload = obj
-            .get("rawPayload")
-            .or_else(|| obj.get("raw_payload"))
-            .or_else(|| obj.get("payload"))
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                other if !other.is_null() => serde_json::to_string(other).ok(),
-                _ => None,
-            })
-            .filter(|s| is_meaningful_json_payload(s));
-        let logs_json = obj
-            .get("logsJson")
-            .or_else(|| obj.get("logs_json"))
-            .or_else(|| obj.get("mevShareHint"))
-            .or_else(|| obj.get("mev_share_hint"))
-            .or_else(|| obj.get("logs"))
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                other if !other.is_null() => serde_json::to_string(other).ok(),
-                _ => None,
-            })
-            .filter(|s| is_meaningful_json_payload(s));
 
-        let parsed = ParsedSidecarPayload {
-            source,
-            tx_hash,
-            target_block,
-            seen_at_ms,
-            from,
-            to,
-            raw_tx,
-            simulated_call,
-            hint_json,
-            order_id,
-            raw_payload,
-            logs_json,
+        // G-03: Primary deserialization path via ONE canonical `CanonicalOrderflowPayloadRecord`
+        // schema (supporting both camelCase and snake_case + legacy field aliases), with fallback
+        // to unstructured JSON object parsing for older pre-canonical records (e.g. non-string
+        // `mevShareHintJson` / `callInputJson` objects).
+        let parsed = if let Ok(canon) =
+            serde_json::from_value::<CanonicalOrderflowPayloadRecord>(val.clone())
+        {
+            let Some(source) = parse_sidecar_source(&canon.stream_source) else {
+                continue;
+            };
+            let head_block = (canon.head_block > 0).then_some(canon.head_block);
+            let raw_tx = canon
+                .raw_tx_hex
+                .as_deref()
+                .and_then(decode_hex_bytes_nonempty);
+            let raw_json = canon
+                .raw_json
+                .filter(|s| is_meaningful_json_payload(s));
+            let mev_share_hint_json = canon
+                .mev_share_hint_json
+                .filter(|s| is_meaningful_json_payload(s));
+            let order_id = obj
+                .get("orderId")
+                .or_else(|| obj.get("order_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| raw_json.as_deref().and_then(extract_order_id_from_json_str));
+            let simulated_call = canon.simulated_call.or_else(|| {
+                obj.get("callInputJson")
+                    .or_else(|| obj.get("call_input_json"))
+                    .and_then(|v| {
+                        let fallback_h = canon
+                            .tx_hash
+                            .as_deref()
+                            .and_then(|s| parse_b256(s).ok())
+                            .unwrap_or(B256::ZERO);
+                        parse_sidecar_simulated_call(v, fallback_h, canon.target_block)
+                    })
+            });
+            let target_block = canon
+                .target_block
+                .or_else(|| simulated_call.as_ref().and_then(|s| s.target_block))
+                .or_else(|| head_block.map(|hb| hb.saturating_add(1)));
+            let tx_hash = canon
+                .tx_hash
+                .as_deref()
+                .and_then(|s| parse_b256(s).ok())
+                .or_else(|| simulated_call.as_ref().map(|s| s.tx_hash))
+                .or_else(|| raw_tx.as_ref().map(|b| keccak256(b.as_ref())))
+                .or_else(|| raw_json.as_deref().and_then(extract_tx_hash_from_json_str))
+                .or_else(|| {
+                    mev_share_hint_json
+                        .as_deref()
+                        .and_then(extract_tx_hash_from_json_str)
+                })
+                .or_else(|| raw_json.as_deref().map(|s| keccak256(s.as_bytes())))
+                .or_else(|| {
+                    mev_share_hint_json
+                        .as_deref()
+                        .map(|s| keccak256(s.as_bytes()))
+                });
+            let Some(tx_hash) = tx_hash else {
+                continue;
+            };
+            let explicit_from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .and_then(parse_address_opt);
+            let explicit_to = obj
+                .get("to")
+                .and_then(Value::as_str)
+                .and_then(parse_address_opt);
+            let (from, to) = match (explicit_from, explicit_to, raw_tx.as_ref()) {
+                (Some(f), t, _) => (f, t),
+                (None, t, Some(raw)) => {
+                    if let Ok(decoded) = mev_revm::victim_tx::decode_signed_raw_tx(raw.as_ref(), 0) {
+                        (decoded.sender, t.or_else(|| decoded.to()))
+                    } else {
+                        (Address::ZERO, t)
+                    }
+                }
+                (None, t, None) => (Address::ZERO, t),
+            };
+            let hint_json = match source {
+                OrderflowTxSource::MevBlocker => raw_json.clone(),
+                _ => obj
+                    .get("hintJson")
+                    .or_else(|| obj.get("hint_json"))
+                    .or_else(|| obj.get("hint"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        other if !other.is_null() => serde_json::to_string(other).ok(),
+                        _ => None,
+                    })
+                    .filter(|s| is_meaningful_json_payload(s)),
+            };
+            let raw_payload = match source {
+                OrderflowTxSource::Servo => raw_json.clone(),
+                _ => obj
+                    .get("rawPayload")
+                    .or_else(|| obj.get("raw_payload"))
+                    .or_else(|| obj.get("rawPayloadJson"))
+                    .or_else(|| obj.get("raw_payload_json"))
+                    .or_else(|| obj.get("payload"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        other if !other.is_null() => serde_json::to_string(other).ok(),
+                        _ => None,
+                    })
+                    .filter(|s| is_meaningful_json_payload(s)),
+            };
+            let logs_json = mev_share_hint_json.or_else(|| {
+                if source == OrderflowTxSource::MevShare {
+                    raw_json
+                } else {
+                    None
+                }
+            });
+            ParsedSidecarPayload {
+                source,
+                tx_hash,
+                target_block,
+                seen_at_ms: canon.observed_at_ms,
+                from,
+                to,
+                raw_tx,
+                simulated_call,
+                hint_json,
+                order_id,
+                raw_payload,
+                logs_json,
+            }
+        } else {
+            let Some(source) = obj
+                .get("streamSource")
+                .or_else(|| obj.get("stream_source"))
+                .or_else(|| obj.get("source"))
+                .or_else(|| obj.get("stream"))
+                .or_else(|| obj.get("streamName"))
+                .and_then(Value::as_str)
+                .and_then(parse_sidecar_source)
+            else {
+                continue;
+            };
+            let head_block = obj
+                .get("headBlock")
+                .or_else(|| obj.get("head_block"))
+                .and_then(|v| v.as_u64());
+            let target_block = obj
+                .get("targetBlock")
+                .or_else(|| obj.get("target_block"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| head_block.map(|hb| hb.saturating_add(1)));
+            let seen_at_ms = obj
+                .get("observedAtMs")
+                .or_else(|| obj.get("observed_at_ms"))
+                .or_else(|| obj.get("seenAtMs"))
+                .or_else(|| obj.get("seen_at_ms"))
+                .or_else(|| obj.get("receivedAtMs"))
+                .or_else(|| obj.get("received_at_ms"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let raw_tx = obj
+                .get("rawTxHex")
+                .or_else(|| obj.get("raw_tx_hex"))
+                .or_else(|| obj.get("rawTx"))
+                .or_else(|| obj.get("raw_tx"))
+                .and_then(Value::as_str)
+                .and_then(decode_hex_bytes_nonempty);
+            let raw_json_field = obj
+                .get("rawJson")
+                .or_else(|| obj.get("raw_json"))
+                .or_else(|| obj.get("rawPayloadJson"))
+                .or_else(|| obj.get("raw_payload_json"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    other if !other.is_null() => serde_json::to_string(other).ok(),
+                    _ => None,
+                })
+                .filter(|s| is_meaningful_json_payload(s));
+            let fallback_hash = obj
+                .get("txHash")
+                .or_else(|| obj.get("tx_hash"))
+                .or_else(|| obj.get("hash"))
+                .or_else(|| obj.get("hintHash"))
+                .or_else(|| obj.get("hint_hash"))
+                .and_then(Value::as_str)
+                .and_then(|s| parse_b256(s).ok())
+                .or_else(|| raw_tx.as_ref().map(|b| keccak256(b.as_ref())))
+                .or_else(|| raw_json_field.as_deref().and_then(extract_tx_hash_from_json_str));
+            let simulated_call = obj
+                .get("simulatedCall")
+                .or_else(|| obj.get("simulated_call"))
+                .or_else(|| obj.get("callInputJson"))
+                .or_else(|| obj.get("call_input_json"))
+                .or_else(|| obj.get("callInput"))
+                .or_else(|| obj.get("call_input"))
+                .and_then(|v| {
+                    parse_sidecar_simulated_call(
+                        v,
+                        fallback_hash.unwrap_or(B256::ZERO),
+                        target_block,
+                    )
+                });
+            let Some(tx_hash) =
+                fallback_hash.or_else(|| simulated_call.as_ref().map(|s| s.tx_hash))
+            else {
+                continue;
+            };
+            let explicit_from = obj
+                .get("from")
+                .and_then(Value::as_str)
+                .and_then(parse_address_opt);
+            let explicit_to = obj
+                .get("to")
+                .and_then(Value::as_str)
+                .and_then(parse_address_opt);
+            let (from, to) = match (explicit_from, explicit_to, raw_tx.as_ref()) {
+                (Some(f), t, _) => (f, t),
+                (None, t, Some(raw)) => {
+                    if let Ok(decoded) = mev_revm::victim_tx::decode_signed_raw_tx(raw.as_ref(), 0) {
+                        (decoded.sender, t.or_else(|| decoded.to()))
+                    } else {
+                        (Address::ZERO, t)
+                    }
+                }
+                (None, t, None) => (Address::ZERO, t),
+            };
+            let hint_json = obj
+                .get("hintJson")
+                .or_else(|| obj.get("hint_json"))
+                .or_else(|| obj.get("hint"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    other if !other.is_null() => serde_json::to_string(other).ok(),
+                    _ => None,
+                })
+                .filter(|s| is_meaningful_json_payload(s))
+                .or_else(|| {
+                    if source == OrderflowTxSource::MevBlocker {
+                        raw_json_field.clone()
+                    } else {
+                        None
+                    }
+                });
+            let raw_payload = obj
+                .get("rawPayload")
+                .or_else(|| obj.get("raw_payload"))
+                .or_else(|| obj.get("payload"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    other if !other.is_null() => serde_json::to_string(other).ok(),
+                    _ => None,
+                })
+                .filter(|s| is_meaningful_json_payload(s))
+                .or_else(|| {
+                    if source == OrderflowTxSource::Servo {
+                        raw_json_field.clone()
+                    } else {
+                        None
+                    }
+                });
+            let order_id = obj
+                .get("orderId")
+                .or_else(|| obj.get("order_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| raw_payload.as_deref().and_then(extract_order_id_from_json_str));
+            let logs_json = obj
+                .get("mevShareHintJson")
+                .or_else(|| obj.get("mev_share_hint_json"))
+                .or_else(|| obj.get("logsJson"))
+                .or_else(|| obj.get("logs_json"))
+                .or_else(|| obj.get("mevShareHint"))
+                .or_else(|| obj.get("mev_share_hint"))
+                .or_else(|| obj.get("logs"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    other if !other.is_null() => serde_json::to_string(other).ok(),
+                    _ => None,
+                })
+                .filter(|s| is_meaningful_json_payload(s));
+            ParsedSidecarPayload {
+                source,
+                tx_hash,
+                target_block,
+                seen_at_ms,
+                from,
+                to,
+                raw_tx,
+                simulated_call,
+                hint_json,
+                order_id,
+                raw_payload,
+                logs_json,
+            }
         };
+
         index
             .by_source_and_hash
-            .insert((source, tx_hash), parsed.clone());
-        index.by_hash.insert(tx_hash, parsed.clone());
+            .insert((parsed.source, parsed.tx_hash), parsed.clone());
+        index.by_hash.insert(parsed.tx_hash, parsed.clone());
+        // For SERVO records, also index by keccak256(order_id) so binary journals keyed by either
+        // nested victim txHash OR order_id hash match seamlessly!
+        if parsed.source == OrderflowTxSource::Servo {
+            if let Some(ref oid) = parsed.order_id {
+                let oid_hash = keccak256(oid.as_bytes());
+                index
+                    .by_source_and_hash
+                    .entry((parsed.source, oid_hash))
+                    .or_insert_with(|| parsed.clone());
+                index.by_hash.entry(oid_hash).or_insert_with(|| parsed.clone());
+            }
+        }
         index.ordered.push(parsed);
     }
 
@@ -1232,7 +1475,6 @@ fn load_sidecar_payload_index(path: &Path) -> Result<SidecarPayloadIndex, String
 
 enum ReconstructedJournalPayload {
     CompleteEvent(OrderflowStreamKind, OrderflowPayload),
-    CompleteSimulatedCall(SimulatedCallPayload),
     IncompletePlaceholder(OrderflowStreamKind, OrderflowPayload),
 }
 
@@ -1257,7 +1499,12 @@ fn reconstruct_journal_payload(
                     );
                 }
                 if let Some(ref sim) = sc.simulated_call {
-                    return ReconstructedJournalPayload::CompleteSimulatedCall(sim.clone());
+                    // G-03: Emit `OrderflowPayload::SimulatedCall` DIRECTLY into the replay
+                    // `OrderflowEvent` stream (NOT into a disconnected side list!).
+                    return ReconstructedJournalPayload::CompleteEvent(
+                        OrderflowStreamKind::PublicMempool,
+                        OrderflowPayload::SimulatedCall(sim.clone()),
+                    );
                 }
             }
             ReconstructedJournalPayload::IncompletePlaceholder(
@@ -1402,6 +1649,9 @@ fn load_orderflow_journal_events(
             ReconstructedJournalPayload::CompleteEvent(stream_kind, payload) => {
                 seq += 1;
                 res.reconstructed_sidecar_payloads += 1;
+                if let OrderflowPayload::SimulatedCall(ref sim) = payload {
+                    res.simulated_calls.push(sim.clone());
+                }
                 res.events.push(OrderflowEvent {
                     stream_kind,
                     stream_name,
@@ -1413,10 +1663,6 @@ fn load_orderflow_journal_events(
                     payload,
                     cancel_token: Arc::new(AtomicBool::new(false)),
                 });
-            }
-            ReconstructedJournalPayload::CompleteSimulatedCall(sim) => {
-                res.reconstructed_sidecar_payloads += 1;
-                res.simulated_calls.push(sim);
             }
             ReconstructedJournalPayload::IncompletePlaceholder(stream_kind, payload) => {
                 res.incomplete_payload_provenance_events += 1;
@@ -1474,6 +1720,9 @@ fn load_standalone_sidecar_events(
             ReconstructedJournalPayload::CompleteEvent(stream_kind, payload) => {
                 seq += 1;
                 res.reconstructed_sidecar_payloads += 1;
+                if let OrderflowPayload::SimulatedCall(ref sim) = payload {
+                    res.simulated_calls.push(sim.clone());
+                }
                 res.events.push(OrderflowEvent {
                     stream_kind,
                     stream_name,
@@ -1485,10 +1734,6 @@ fn load_standalone_sidecar_events(
                     payload,
                     cancel_token: Arc::new(AtomicBool::new(false)),
                 });
-            }
-            ReconstructedJournalPayload::CompleteSimulatedCall(sim) => {
-                res.reconstructed_sidecar_payloads += 1;
-                res.simulated_calls.push(sim);
             }
             ReconstructedJournalPayload::IncompletePlaceholder(_, _) => {
                 res.incomplete_payload_provenance_events += 1;

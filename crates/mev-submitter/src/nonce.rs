@@ -507,6 +507,21 @@ pub struct ReplacementOutcomeInput<'a> {
     pub remote_unknown: bool,
 }
 
+/// Deterministic result of reconciling local `NonceManager` state against a newly observed
+/// canonical head block and on-chain pending nonce (`P0-13`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NonceReconciliationOutcome {
+    /// Active submitted orders whose `nonce < onchain_pending_nonce` (consumed/confirmed on-chain).
+    pub confirmed_orders: Vec<ActiveSubmittedOrder>,
+    /// Active submitted orders whose `target_block <= head_block` while `nonce >= onchain_pending_nonce`
+    /// (missed their target block and safely dropped/reclaimed).
+    pub dropped_aged_orders: Vec<ActiveSubmittedOrder>,
+    /// Number of remaining live active orders targeting future blocks (`target_block > head_block`).
+    pub remaining_active_orders: usize,
+    /// Authoritative next local nonce after reconciliation.
+    pub next_local_nonce: u64,
+}
+
 impl SubmitterOrderState {
 
     pub fn active_order(&self, logical_replacement_uuid: &str) -> Option<&ActiveSubmittedOrder> {
@@ -515,6 +530,65 @@ impl SubmitterOrderState {
 
     pub fn active_orders(&self) -> Vec<ActiveSubmittedOrder> {
         self.active_submitted.values().cloned().collect()
+    }
+
+    /// Reconciles active submitted orders, pinned replacement slots, and in-flight nonces against
+    /// a newly observed canonical head block and authoritative on-chain pending nonce (`P0-13`).
+    ///
+    /// - Any active order with `nonce < onchain_pending_nonce` is marked confirmed and removed.
+    /// - Any remaining active order with `target_block <= head_block` (and `nonce >= onchain_pending_nonce`)
+    ///   missed its target block; it is evicted and its nonce is released via `on_tx_dropped` for
+    ///   safe reuse or rollback.
+    /// - Finally synchronizes `sync_onchain_nonce(signer, onchain_pending_nonce)` and prunes
+    ///   expired pinned nonces (`target_block <= head_block`).
+    pub fn reconcile_onchain_head(
+        &mut self,
+        signer: Address,
+        head_block: u64,
+        onchain_pending_nonce: u64,
+    ) -> NonceReconciliationOutcome {
+        let mut confirmed_keys = Vec::new();
+        let mut dropped_keys = Vec::new();
+        for (key, order) in &self.active_submitted {
+            if order.nonce < onchain_pending_nonce {
+                confirmed_keys.push(key.clone());
+            } else if order.target_block <= head_block {
+                dropped_keys.push(key.clone());
+            }
+        }
+
+        let mut confirmed_orders = Vec::with_capacity(confirmed_keys.len());
+        for key in confirmed_keys {
+            if let Some(order) = self.active_submitted.remove(&key) {
+                self.on_tx_confirmed(signer, order.nonce);
+                confirmed_orders.push(order);
+            }
+        }
+
+        let mut dropped_aged_orders = Vec::with_capacity(dropped_keys.len());
+        for key in dropped_keys {
+            if let Some(order) = self.active_submitted.remove(&key) {
+                self.on_tx_dropped(signer, order.nonce);
+                dropped_aged_orders.push(order);
+            }
+        }
+
+        self.pinned_nonces
+            .retain(|(s, tb, _), _| *s != signer || *tb > head_block);
+        self.sync_onchain_nonce(signer, onchain_pending_nonce);
+
+        let next_local_nonce = self
+            .next_nonce_by_signer
+            .get(&signer)
+            .copied()
+            .unwrap_or(onchain_pending_nonce);
+
+        NonceReconciliationOutcome {
+            confirmed_orders,
+            dropped_aged_orders,
+            remaining_active_orders: self.active_submitted.len(),
+            next_local_nonce,
+        }
     }
 
     /// Prunes expired active orders & pinned nonces strictly older than `canonical_head_block`.

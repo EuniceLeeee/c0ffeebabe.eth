@@ -133,6 +133,22 @@ const FORBIDDEN_MDBX_THREAD_PREFIXES: &[&str] = &[
 
 const ALLOWED_MDBX_POOL_PREFIXES: &[&str] = &["mev-hot-", "mev-bulk-"];
 
+#[inline]
+fn is_on_allowed_mdbx_pool_thread() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|n| ALLOWED_MDBX_POOL_PREFIXES.iter().any(|p| n.starts_with(p)))
+}
+
+#[inline]
+fn run_mdbx_init_on_bulk_pool<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    if is_on_allowed_mdbx_pool_thread() {
+        f()
+    } else {
+        crate::revm_core::shared_bulk_pool().install(f)
+    }
+}
+
 /// Enforces R-29 MDBX RO thread-slot discipline on the current OS thread.
 pub fn assert_mdbx_ro_thread_allowed(policy: MdbxThreadPolicy) -> Result<(), StateDbError> {
     let thread = std::thread::current();
@@ -1851,6 +1867,8 @@ pub struct CooperativeMdbxReader {
 
 impl CooperativeMdbxReader {
     pub fn open(dir_path: &Path, thread_policy: MdbxThreadPolicy) -> Result<Self, StateDbError> {
+        // P0-02 / R-29: Enforce thread discipline BEFORE opening any libmdbx RO txn!
+        assert_mdbx_ro_thread_allowed(thread_policy)?;
         let flags = EnvironmentFlags {
             mode: Mode::ReadOnly,
             no_rdahead: true,
@@ -1997,10 +2015,6 @@ impl CooperativeMdbxReader {
 
     pub fn inspect_tip(&self) -> Result<MdbxTipStatus, StateDbError> {
         assert_mdbx_ro_thread_allowed(self.thread_policy)?;
-        self.inspect_tip_unchecked()
-    }
-
-    fn inspect_tip_unchecked(&self) -> Result<MdbxTipStatus, StateDbError> {
         let tx = self
             .env
             .begin_ro_sync()
@@ -2271,38 +2285,46 @@ impl MdbxReader {
         thread_policy: MdbxThreadPolicy,
     ) -> Result<Self, StateDbError> {
         let dir_path = resolve_mdbx_dir_path(path);
-        let backend = match mode {
-            MdbxOpenMode::ReadOnlyMmap => {
-                MdbxBackend::ReadOnlyMmap(MmapMdbxReader::open(&dir_path, seqlock_retries)?)
-            }
-            MdbxOpenMode::CooperativeLibMdbx => {
-                MdbxBackend::Cooperative(CooperativeMdbxReader::open(&dir_path, thread_policy)?)
-            }
-            MdbxOpenMode::Auto => {
-                // Only attempt Cooperative libmdbx if mdbx.lck is writable by this process;
-                // otherwise libmdbx rejects EACCES and we seamlessly use O_RDONLY ReadOnlyMmap.
-                let lck_path = dir_path.join("mdbx.lck");
-                let lck_writable = OpenOptions::new().read(true).write(true).open(&lck_path).is_ok();
-                if lck_writable {
-                    match CooperativeMdbxReader::open(&dir_path, thread_policy) {
-                        Ok(c) => MdbxBackend::Cooperative(c),
-                        Err(_) => MdbxBackend::ReadOnlyMmap(MmapMdbxReader::open(
-                            &dir_path,
-                            seqlock_retries,
-                        )?),
-                    }
-                } else {
+        // P0-02 / R-29: Route MDBX environment initialization, DBI handle caching, and initial
+        // tip inspection onto `shared_bulk_pool()` (`mev-bulk-*`) whenever the caller is not
+        // already on a fixed MDBX pool thread (`mev-hot-*` / `mev-bulk-*`). This guarantees Tokio
+        // main and I/O threads NEVER open an MDBX RO transaction even during startup!
+        run_mdbx_init_on_bulk_pool(move || {
+            let backend = match mode {
+                MdbxOpenMode::ReadOnlyMmap => {
                     MdbxBackend::ReadOnlyMmap(MmapMdbxReader::open(&dir_path, seqlock_retries)?)
                 }
-            }
-        };
-        let status = match &backend {
-            MdbxBackend::Cooperative(c) => c.inspect_tip_unchecked()?,
-            MdbxBackend::ReadOnlyMmap(m) => m.inspect_tip()?,
-        };
-        Ok(Self {
-            backend,
-            layout: status.layout,
+                MdbxOpenMode::CooperativeLibMdbx => {
+                    MdbxBackend::Cooperative(CooperativeMdbxReader::open(&dir_path, thread_policy)?)
+                }
+                MdbxOpenMode::Auto => {
+                    // Only attempt Cooperative libmdbx if mdbx.lck is writable by this process;
+                    // otherwise libmdbx rejects EACCES and we seamlessly use O_RDONLY ReadOnlyMmap.
+                    let lck_path = dir_path.join("mdbx.lck");
+                    let lck_writable =
+                        OpenOptions::new().read(true).write(true).open(&lck_path).is_ok();
+                    if lck_writable {
+                        match CooperativeMdbxReader::open(&dir_path, thread_policy) {
+                            Ok(c) => MdbxBackend::Cooperative(c),
+                            Err(e @ StateDbError::ThreadDisciplineViolation(_)) => return Err(e),
+                            Err(_) => MdbxBackend::ReadOnlyMmap(MmapMdbxReader::open(
+                                &dir_path,
+                                seqlock_retries,
+                            )?),
+                        }
+                    } else {
+                        MdbxBackend::ReadOnlyMmap(MmapMdbxReader::open(&dir_path, seqlock_retries)?)
+                    }
+                }
+            };
+            let status = match &backend {
+                MdbxBackend::Cooperative(c) => c.inspect_tip()?,
+                MdbxBackend::ReadOnlyMmap(m) => m.inspect_tip()?,
+            };
+            Ok(Self {
+                backend,
+                layout: status.layout,
+            })
         })
     }
 
@@ -5527,6 +5549,55 @@ pub(crate) mod tests {
             .join()
             .unwrap();
         assert!(hot_ok.is_ok(), "mev-hot-0 must open MDBX RO batch tx: {hot_ok:?}");
+        // Close the first in-process libmdbx Environment handle before opening `&dir` again
+        // (libmdbx forbids opening two Environment handles to the same DB path in one process).
+        drop(db);
+
+        // P0-02: Direct `CooperativeMdbxReader::open` on a Tokio thread MUST fail closed with
+        // `ThreadDisciplineViolation` (no unchecked init RO tx bypass!), whereas
+        // `StateDb::open_mdbx` called from Tokio main routes init + tip probe onto `mev-bulk-*`
+        // so opening succeeds without ever creating an MDBX RO txn on Tokio!
+        let dir_for_direct = dir.clone();
+        let direct_tokio_err = std::thread::Builder::new()
+            .name("tokio-runtime-worker".to_string())
+            .spawn(move || {
+                CooperativeMdbxReader::open(&dir_for_direct, MdbxThreadPolicy::StrictPoolOnly)
+                    .map(|_| ())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            matches!(direct_tokio_err, Err(StateDbError::ThreadDisciplineViolation(_))),
+            "direct CooperativeMdbxReader::open from Tokio thread must reject: {direct_tokio_err:?}"
+        );
+
+        let dir_for_open = dir.clone();
+        let opened_from_tokio = std::thread::Builder::new()
+            .name("tokio-runtime-worker".to_string())
+            .spawn(move || {
+                let opened = StateDb::open_mdbx(
+                    &dir_for_open,
+                    MdbxOpenMode::CooperativeLibMdbx,
+                    StateDbConfig::production_strict(),
+                )?;
+                // Runtime RO txn on the same Tokio thread MUST STILL be rejected!
+                let runtime_err = opened.tip_status();
+                Ok::<_, StateDbError>((opened.has_mdbx(), runtime_err))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("StateDb::open_mdbx from Tokio thread must route init onto mev-bulk-*");
+        assert!(opened_from_tokio.0);
+        assert!(
+            matches!(
+                opened_from_tokio.1,
+                Err(StateDbError::ThreadDisciplineViolation(_))
+            ),
+            "runtime tip_status on Tokio thread must still fail closed: {:?}",
+            opened_from_tokio.1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

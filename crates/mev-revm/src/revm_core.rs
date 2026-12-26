@@ -9255,7 +9255,8 @@ impl RevmCoreInner {
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
         let (decoded, sim_kind) = if !req.raw_tx.is_empty() {
             (
-                decode_signed_raw_tx(req.raw_tx.as_ref(), req.chain_id)?,
+                decode_signed_raw_tx(req.raw_tx.as_ref(), req.chain_id)
+                    .map_err(|e| format!("malformed_raw_tx:{e}"))?,
                 WireVictimSimKind::SignedRawTx,
             )
         } else if let Some(ref call_in) = req.call_input {
@@ -9337,9 +9338,30 @@ impl RevmCoreInner {
             .with_db(&mut db);
         let mut evm = ctx.build_mainnet();
 
-        let res_and_state = evm
-            .transact(decoded.tx_env)
-            .map_err(|err| format_evm_err(&err))?;
+        // P0-07: Transaction-level validation failures (`InvalidNonce`, `LackOfFundForMaxFee`,
+        // `GasPriceLessThanBasefee`, `CallerGasLimitMoreThanBlock`, `RejectCallerWithCode`, etc.)
+        // MUST return `Ok(WireVictimTxSimOutcome { ok: true, status: false, reverted: true, ... })`
+        // with empty state_diff so a single bad mempool tx rejects ONLY that task and NEVER crashes
+        // the `SearcherCore` event loop! Fatal DB / StateDb / infra errors remain `Err(...)`.
+        let res_and_state = match evm.transact(decoded.tx_env) {
+            Ok(rs) => rs,
+            Err(EVMError::Transaction(tx_err)) => {
+                return Ok(WireVictimTxSimOutcome {
+                    ok: true,
+                    status: false,
+                    reverted: true,
+                    gas_used: 0,
+                    revert_reason: Some(format!("tx_validation:{tx_err}")),
+                    state_diff: CanonicalStateDiff::default(),
+                    touched_addresses: Vec::new(),
+                    logs: Vec::new(),
+                    tx_hash: decoded.tx_hash,
+                    sim_kind,
+                    strict_tx_validation,
+                });
+            }
+            Err(err) => return Err(format_evm_err(&err)),
+        };
         let gas_used = res_and_state.result.tx_gas_used();
 
         let (status, reverted, revert_reason, raw_logs) = match &res_and_state.result {
@@ -16839,7 +16861,7 @@ mod tests {
             hex::decode("02f8700108843b9aca008506fc23ac0083030d409433333333333333333333333333333333333333338084deadbeefc080a04f375c4fba2ce5f5f8c18367d16e4019ed6f7a4465702a0f4c8f95c30dbd6856a04647b2ebdd445786cf5862c8c2da25e58af6ab80b48cad75634bfa046b9d34fd")
                 .unwrap(),
         );
-        let nonce_mismatch_err = core
+        let nonce_mismatch_out = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -16850,10 +16872,20 @@ mod tests {
                 base_overrides: Vec::new(),
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("signed raw_tx with nonce=8 against state nonce=7 must fail validation");
+            .expect("P0-07: tx validation mismatch must return Ok(reverted=true), never fatal Err");
+        assert!(nonce_mismatch_out.ok && !nonce_mismatch_out.status && nonce_mismatch_out.reverted);
+        assert_eq!(nonce_mismatch_out.gas_used, 0);
+        assert!(nonce_mismatch_out.state_diff.accounts.is_empty());
+        assert!(nonce_mismatch_out.touched_addresses.is_empty());
+        assert!(nonce_mismatch_out.logs.is_empty());
+        let nonce_reason = nonce_mismatch_out
+            .revert_reason
+            .as_deref()
+            .unwrap_or_default();
         assert!(
-            nonce_mismatch_err.to_ascii_lowercase().contains("nonce"),
-            "expected nonce validation error, got: {nonce_mismatch_err}"
+            nonce_reason.starts_with("tx_validation:")
+                && nonce_reason.to_ascii_lowercase().contains("nonce"),
+            "expected tx_validation nonce rejection, got: {nonce_reason}"
         );
         let rev_out = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
@@ -17526,8 +17558,33 @@ mod tests {
         assert_eq!(valid.sim_kind, WireVictimSimKind::SignedRawTx);
         assert!(valid.strict_tx_validation);
 
-        // 2. Wrong nonce (state nonce=6, tx nonce=7 -> NonceTooHigh) MUST reject!
-        let err_nonce_hi = core
+        let assert_tx_validation_rejection = |out: WireVictimTxSimOutcome, label: &str| -> String {
+            assert!(out.ok, "{label}: ok must be true (non-fatal single-tx rejection)");
+            assert!(!out.status, "{label}: status must be false");
+            assert!(out.reverted, "{label}: reverted must be true");
+            assert_eq!(out.gas_used, 0, "{label}: gas_used must be 0");
+            assert!(
+                out.state_diff.accounts.is_empty(),
+                "{label}: invalid tx must produce empty state_diff"
+            );
+            assert!(
+                out.touched_addresses.is_empty(),
+                "{label}: invalid tx must produce empty touched_addresses"
+            );
+            assert!(out.logs.is_empty(), "{label}: invalid tx must produce empty logs");
+            assert!(out.strict_tx_validation, "{label}: strict_tx_validation must be true");
+            let reason = out
+                .revert_reason
+                .expect("tx validation rejection must set revert_reason");
+            assert!(
+                reason.starts_with("tx_validation:"),
+                "{label}: revert_reason must start with tx_validation:, got: {reason}"
+            );
+            reason
+        };
+
+        // 2. Wrong nonce (state nonce=6, tx nonce=7 -> NonceTooHigh) MUST return Ok(reverted=true, tx_validation:...)!
+        let out_nonce_hi = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -17546,11 +17603,15 @@ mod tests {
                 }],
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("wrong nonce (too high) must be rejected");
-        assert!(err_nonce_hi.to_ascii_lowercase().contains("nonce"), "got: {err_nonce_hi}");
+            .expect("P0-07: wrong nonce (too high) must return Ok(reverted=true), not fatal Err");
+        let reason_nonce_hi = assert_tx_validation_rejection(out_nonce_hi, "nonce_too_high");
+        assert!(
+            reason_nonce_hi.to_ascii_lowercase().contains("nonce"),
+            "got: {reason_nonce_hi}"
+        );
 
-        // 3. Wrong nonce (state nonce=8, tx nonce=7 -> NonceTooLow) MUST reject!
-        let err_nonce_lo = core
+        // 3. Wrong nonce (state nonce=8, tx nonce=7 -> NonceTooLow) MUST return Ok(reverted=true, tx_validation:...)!
+        let out_nonce_lo = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -17569,11 +17630,15 @@ mod tests {
                 }],
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("wrong nonce (too low) must be rejected");
-        assert!(err_nonce_lo.to_ascii_lowercase().contains("nonce"), "got: {err_nonce_lo}");
+            .expect("P0-07: wrong nonce (too low) must return Ok(reverted=true), not fatal Err");
+        let reason_nonce_lo = assert_tx_validation_rejection(out_nonce_lo, "nonce_too_low");
+        assert!(
+            reason_nonce_lo.to_ascii_lowercase().contains("nonce"),
+            "got: {reason_nonce_lo}"
+        );
 
-        // 4. Insufficient ETH balance (1 wei < 200_000 * 30 gwei) MUST reject!
-        let err_bal = core
+        // 4. Insufficient ETH balance (1 wei < 200_000 * 30 gwei) MUST return Ok(reverted=true, tx_validation:...)!
+        let out_bal = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -17592,17 +17657,18 @@ mod tests {
                 }],
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("underfunded signed raw tx must be rejected");
+            .expect("P0-07: underfunded tx must return Ok(reverted=true), not fatal Err");
+        let reason_bal = assert_tx_validation_rejection(out_bal, "insufficient_funds");
         assert!(
-            err_bal.to_ascii_lowercase().contains("fund")
-                || err_bal.to_ascii_lowercase().contains("balance"),
-            "got: {err_bal}"
+            reason_bal.to_ascii_lowercase().contains("fund")
+                || reason_bal.to_ascii_lowercase().contains("balance"),
+            "got: {reason_bal}"
         );
 
-        // 5. max_fee_per_gas (30 gwei) < block.base_fee_per_gas (50 gwei) MUST reject!
+        // 5. max_fee_per_gas (30 gwei) < block.base_fee_per_gas (50 gwei) MUST return Ok(reverted=true, tx_validation:...)!
         let mut high_basefee_env = base_env.clone();
         high_basefee_env.base_fee_per_gas = 50_000_000_000;
-        let err_basefee = core
+        let out_basefee = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -17613,17 +17679,18 @@ mod tests {
                 base_overrides: Vec::new(),
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("signed raw tx with max_fee < base_fee must be rejected");
+            .expect("P0-07: below-basefee tx must return Ok(reverted=true), not fatal Err");
+        let reason_basefee = assert_tx_validation_rejection(out_basefee, "below_basefee");
         assert!(
-            err_basefee.to_ascii_lowercase().contains("basefee")
-                || err_basefee.to_ascii_lowercase().contains("gas price"),
-            "got: {err_basefee}"
+            reason_basefee.to_ascii_lowercase().contains("basefee")
+                || reason_basefee.to_ascii_lowercase().contains("gas price"),
+            "got: {reason_basefee}"
         );
 
-        // 6. tx.gas_limit (200_000) > block.gas_limit (100_000) MUST reject!
+        // 6. tx.gas_limit (200_000) > block.gas_limit (100_000) MUST return Ok(reverted=true, tx_validation:...)!
         let mut small_block_env = base_env.clone();
         small_block_env.gas_limit = 100_000;
-        let err_gas_cap = core
+        let out_gas_cap = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
@@ -17634,21 +17701,22 @@ mod tests {
                 base_overrides: Vec::new(),
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("signed raw tx exceeding block gas limit must be rejected");
+            .expect("P0-07: gas-limit-exceeded tx must return Ok(reverted=true), not fatal Err");
+        let reason_gas_cap = assert_tx_validation_rejection(out_gas_cap, "gas_limit");
         assert!(
-            err_gas_cap.to_ascii_lowercase().contains("gas")
-                || err_gas_cap.to_ascii_lowercase().contains("block"),
-            "got: {err_gas_cap}"
+            reason_gas_cap.to_ascii_lowercase().contains("gas")
+                || reason_gas_cap.to_ascii_lowercase().contains("block"),
+            "got: {reason_gas_cap}"
         );
 
-        // 7. EIP-3607: sender account with non-7702 contract code MUST reject!
-        let err_eip3607 = core
+        // 7. EIP-3607: sender account with non-7702 contract code MUST return Ok(reverted=true, tx_validation:...)!
+        let out_eip3607 = core
             .simulate_victim_tx_inproc(&WireVictimTxSimReq {
                 chain_id: 1,
                 parent_hash,
                 target_env: base_env.clone(),
                 blob_base_fee: None,
-                raw_tx: raw_eip1559,
+                raw_tx: raw_eip1559.clone(),
                 call_input: None,
                 base_overrides: vec![WireMdbxAccountOverride {
                     address: sender,
@@ -17661,11 +17729,48 @@ mod tests {
                 }],
                 enforce_hot_pool_tier: None,
             })
-            .expect_err("signed raw tx from contract account (EIP-3607) must be rejected");
+            .expect("P0-07: EIP-3607 tx must return Ok(reverted=true), not fatal Err");
+        let reason_eip3607 = assert_tx_validation_rejection(out_eip3607, "eip3607");
         assert!(
-            err_eip3607.to_ascii_lowercase().contains("code")
-                || err_eip3607.to_ascii_lowercase().contains("caller"),
-            "got: {err_eip3607}"
+            reason_eip3607.to_ascii_lowercase().contains("code")
+                || reason_eip3607.to_ascii_lowercase().contains("caller"),
+            "got: {reason_eip3607}"
+        );
+
+        // 7b. Malformed RLP raw_tx still returns `Err("malformed_raw_tx:...")` AND missing/stale
+        //     parent state (StateDb infra error) still returns `Err(...)`!
+        let malformed_err = core
+            .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                chain_id: 1,
+                parent_hash,
+                target_env: base_env.clone(),
+                blob_base_fee: None,
+                raw_tx: Bytes::from_static(&[0x02, 0xff, 0xde, 0xad]),
+                call_input: None,
+                base_overrides: Vec::new(),
+                enforce_hot_pool_tier: None,
+            })
+            .expect_err("malformed RLP raw_tx must return Err(malformed_raw_tx:...)");
+        assert!(
+            malformed_err.starts_with("malformed_raw_tx:"),
+            "expected malformed_raw_tx: prefix, got: {malformed_err}"
+        );
+        let stale_parent_err = core
+            .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                chain_id: 1,
+                parent_hash: B256::repeat_byte(0xee),
+                target_env: base_env.clone(),
+                blob_base_fee: None,
+                raw_tx: raw_eip1559,
+                call_input: None,
+                base_overrides: Vec::new(),
+                enforce_hot_pool_tier: None,
+            })
+            .expect_err("StateDb/parent state error must remain Err(...)");
+        assert!(
+            stale_parent_err.contains("stale_tip")
+                || stale_parent_err.contains("parent_state_unavailable"),
+            "expected StateDb infra error, got: {stale_parent_err}"
         );
 
         // 8. WireVictimCallInput (empty raw_tx) is explicitly tagged SimulatedCall & relaxed by default,
@@ -17693,11 +17798,11 @@ mod tests {
             .expect("SimulatedCall fallback succeeds while explicitly flagged");
         assert_eq!(sim_call_out.sim_kind, WireVictimSimKind::SimulatedCall);
         assert!(!sim_call_out.strict_tx_validation);
-        assert!(
-            core.simulate_victim_tx_with_validation(&sim_call_req, true)
-                .is_err(),
-            "strict_call_input_validation=true must enforce real validation on SimulatedCall"
-        );
+        let strict_sim_out = core
+            .simulate_victim_tx_with_validation(&sim_call_req, true)
+            .expect("strict_call_input_validation=true must return Ok(reverted=true, tx_validation:...)");
+        assert_eq!(strict_sim_out.sim_kind, WireVictimSimKind::SimulatedCall);
+        let _ = assert_tx_validation_rejection(strict_sim_out, "strict_simulated_call");
     }
 
     #[test]

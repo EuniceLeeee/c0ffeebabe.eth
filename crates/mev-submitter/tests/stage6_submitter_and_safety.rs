@@ -2144,3 +2144,391 @@ fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
     );
     assert_eq!(closed_budget.committed_wei(), U256::ZERO);
 }
+
+#[test]
+fn astra_r2_p0_13_cancel_rpc_error_never_returns_revoked_and_reconcile_onchain_head() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_060_000u64;
+    let target_block = 26_708_910u64;
+    let clock = VirtualClock::new(now_ms);
+
+    // Mock builder server:
+    // - `eth_sendBundle` -> HTTP 200 accepted
+    // - `eth_cancelBundle` call 0 -> HTTP 200 JSON-RPC error object (`accepted=false, unknown=false`)
+    // - `eth_cancelBundle` call 1 -> HTTP 200 `result: false` (`accepted=false, unknown=false`)
+    let cancel_hits = Arc::new(AtomicUsize::new(0));
+    let cancel_hits_srv = Arc::clone(&cancel_hits);
+    let srv = LocalMockHttpServer::start(move |_, req| {
+        if req.body.contains("eth_cancelBundle") {
+            let n = cancel_hits_srv.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                MockHttpReply::ok_json(
+                    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cancel rejected: bundle already sealed"}}"#,
+                )
+            } else {
+                MockHttpReply::ok_json(r#"{"jsonrpc":"2.0","id":1,"result":false}"#)
+            }
+        } else {
+            MockHttpReply::ok_json(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x9999999999999999999999999999999999999999999999999999999999999999"}}"#,
+            )
+        }
+    });
+
+    let fu = Arc::new(SubmissionFollowup::new(
+        CircuitBreakerConfig {
+            max_consecutive_losses: 3,
+            max_consecutive_reverts: 2,
+            max_cumulative_loss_wei: U256::from(50_000_000_000_000_000u128),
+            max_balance_drop_wei: U256::from(500_000_000_000_000_000u128),
+            min_owner_balance_floor_wei: U256::from(200_000_000_000_000_000u128),
+        },
+        Some(U256::from(1_000_000_000_000_000_000u128)),
+    ));
+
+    let sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        srv.url(),
+        make_live_safety_config(owner, true),
+    )
+    .expect("p0_13 sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
+    .with_followup(Arc::clone(&fu))
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(100).expect("sync nonce 100");
+
+    // Submit 3 waves:
+    // - w1: nonce 100, target_block 26_708_910 (will have cancel rejected, then confirmed on-chain!)
+    // - w2: nonce 101, target_block 26_708_910 (will age out / drop on head 26_708_910!)
+    // - w3: nonce 102, target_block 26_708_912 (future block, stays active!)
+    let mut w1 = make_candidate(target_block, now_ms);
+    w1.nonce = 0;
+    w1.logical_replacement_uuid = "state-stream:bombora:p013-w1".to_string();
+    let d1 = sink.submit_wave(&w1, &clock);
+    assert_eq!(d1.kind, WaveDispositionKind::Submitted);
+
+    let mut w2 = make_candidate(target_block, now_ms);
+    w2.nonce = 0;
+    w2.logical_replacement_uuid = "state-stream:bombora:p013-w2".to_string();
+    let d2 = sink.submit_wave(&w2, &clock);
+    assert_eq!(d2.kind, WaveDispositionKind::Submitted);
+
+    let mut w3 = make_candidate(target_block + 2, now_ms);
+    w3.nonce = 0;
+    w3.logical_replacement_uuid = "state-stream:bombora:p013-w3".to_string();
+    let d3 = sink.submit_wave(&w3, &clock);
+    assert_eq!(d3.kind, WaveDispositionKind::Submitted);
+
+    // 1. Sync `revoke_or_replace` with HTTP 200 JSON-RPC error MUST return Err, NEVER Revoked!
+    let cancel_req = RevokeOrReplaceRequest {
+        stream_name: w1.stream_name.clone(),
+        target_block,
+        logical_replacement_uuid: w1.logical_replacement_uuid.clone(),
+        cancel_gen: 1,
+        reason: "venue_withdrawn".to_string(),
+        revoked_venue_keys: vec!["venue-a".to_string()],
+        replacement: None,
+        requested_at_ms: now_ms + 10,
+    };
+    let cancel_err_sync = sink
+        .revoke_or_replace(&cancel_req, &clock)
+        .expect_err("P0-13: HTTP 200 JSON-RPC error on eth_cancelBundle MUST NOT return Revoked");
+    assert!(
+        cancel_err_sync.starts_with("cancel_rejected_by_all_channels:")
+            && cancel_err_sync.contains("bundle already sealed"),
+        "unexpected cancel error: {cancel_err_sync}"
+    );
+    // Active order, nonce, and stored SubmissionContext MUST be preserved until reconciled!
+    assert!(
+        sink.active_order(&w1.logical_replacement_uuid)
+            .is_some_and(|o| o.nonce == 100),
+        "rejected cancel must preserve active order and nonce 100"
+    );
+    assert!(sink.stored_submission_context(&w1.logical_replacement_uuid).is_some());
+    assert_eq!(sink.current_cancel_gen(&w1.logical_replacement_uuid), 0);
+
+    // 2. Async `revoke_or_replace_async` with HTTP 200 `result: false` MUST ALSO return Err, NEVER Revoked!
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let cancel_err_async = rt
+        .block_on(sink.revoke_or_replace_async(&cancel_req, &clock))
+        .expect_err("P0-13: HTTP 200 result=false on eth_cancelBundle MUST NOT return Revoked");
+    assert!(
+        cancel_err_async.starts_with("cancel_rejected_by_all_channels:")
+            && cancel_err_async.contains("cancel_result_false"),
+        "unexpected async cancel error: {cancel_err_async}"
+    );
+    assert!(sink.active_order(&w1.logical_replacement_uuid).is_some());
+
+    // 3. On-chain reconciliation at head_block = 26_708_910, onchain_pending_nonce = 101:
+    //    - w1 (nonce 100 < 101) -> confirmed!
+    //    - w2 (nonce 101 >= 101, target_block <= head) -> dropped aged, nonce 101 reclaimed!
+    //    - w3 (nonce 102, target_block 26_708_912 > head) -> remains active!
+    let updated_bal = U256::from(900_000_000_000_000_000u128); // 0.9 ETH (above 0.2 ETH floor)
+    let summary = sink
+        .reconcile_onchain_head(target_block, 101, updated_bal, now_ms + 1_000)
+        .expect("reconcile_onchain_head");
+    assert_eq!(summary.head_block, target_block);
+    assert_eq!(summary.synced_onchain_pending_nonce, 101);
+    assert_eq!(summary.confirmed_orders.len(), 1);
+    assert_eq!(
+        summary.confirmed_orders[0].logical_replacement_uuid,
+        w1.logical_replacement_uuid
+    );
+    assert_eq!(summary.dropped_aged_orders.len(), 1);
+    assert_eq!(
+        summary.dropped_aged_orders[0].logical_replacement_uuid,
+        w2.logical_replacement_uuid
+    );
+    assert_eq!(summary.remaining_active_orders, 1);
+    assert!(!summary.circuit_breaker_tripped);
+    assert!(sink.active_order(&w1.logical_replacement_uuid).is_none());
+    assert!(sink.active_order(&w2.logical_replacement_uuid).is_none());
+    assert!(sink.active_order(&w3.logical_replacement_uuid).is_some());
+    assert!(sink.stored_submission_context(&w1.logical_replacement_uuid).is_none());
+    assert!(sink.stored_submission_context(&w2.logical_replacement_uuid).is_none());
+    assert!(sink.stored_submission_context(&w3.logical_replacement_uuid).is_some());
+
+    // Nonce 101 was reclaimed as a gap-fill hole below in-flight nonce 102!
+    let mut w4 = make_candidate(target_block + 3, now_ms);
+    w4.nonce = 0;
+    w4.logical_replacement_uuid = "state-stream:bombora:p013-w4".to_string();
+    assert_eq!(
+        sink.allocate_nonce_for_candidate(&w4).expect("reuse reclaimed nonce 101"),
+        101
+    );
+
+    // SubmissionFollowup received confirmation, aged-drop, head, and wallet balance telemetry!
+    let snap = fu.snapshot();
+    assert_eq!(snap.total_submitted, 3);
+    assert_eq!(snap.total_reconciled_confirmed, 1);
+    assert_eq!(snap.total_not_included, 1);
+    assert_eq!(snap.last_reconciled_head_block, target_block);
+    assert_eq!(snap.latest_balance_wei, Some(updated_bal));
+    assert!(snap.tripped_reason.is_none());
+
+    // 4. Subsequent head reconciliation with balance below floor trips circuit-breaker & blocks waves!
+    let low_bal = U256::from(100_000_000_000_000_000u128); // 0.1 ETH < 0.2 ETH floor
+    let summary_low = sink
+        .reconcile_onchain_head(target_block + 2, 103, low_bal, now_ms + 2_000)
+        .expect("reconcile low balance");
+    assert!(summary_low.circuit_breaker_tripped);
+    assert!(fu.is_tripped());
+    assert_eq!(summary_low.remaining_active_orders, 0);
+    assert_eq!(summary_low.next_local_nonce, 103);
+
+    let mut w5 = make_candidate(target_block + 4, now_ms + 2_000);
+    w5.nonce = 0;
+    w5.logical_replacement_uuid = "state-stream:bombora:p013-blocked".to_string();
+    let d5 = sink.submit_wave(&w5, &VirtualClock::new(now_ms + 2_000));
+    assert_eq!(d5.kind, WaveDispositionKind::RejectedSafetyGuard);
+}
+
+#[test]
+fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_victims() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_070_000u64;
+    let target_block = 26_708_920u64;
+    let clock = VirtualClock::new(now_ms);
+
+    let builder_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}}"#,
+        )
+    });
+    let share_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"}}"#,
+        )
+    });
+    let blocker_srv = LocalMockHttpServer::start(|idx, _| {
+        MockHttpReply::ok_json(format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":"0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"}}"#,
+            idx + 1
+        ))
+    });
+    let servo_srv = LocalMockHttpServer::start(|_, req| {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&req.body).expect("parse servo rpc json");
+        let id = parsed.get("id").and_then(|v| v.as_i64()).unwrap_or(1);
+        MockHttpReply::ok_json(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"bundleHash":"0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"}}}}"#
+        ))
+    });
+
+    // Multi-channel sink with ALL 4 channels configured and ZERO global victim fields set!
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![
+            ChannelRouteConfig::builder_bundle(vec![BuilderEndpointConfig::bombora(
+                builder_srv.url(),
+            )]),
+            ChannelRouteConfig::mev_share(share_srv.url()),
+            ChannelRouteConfig::mev_blocker(
+                blocker_srv.url(),
+                Some("blocker-key-p014".to_string()),
+                MevBlockerWireMode::SendBundle,
+            ),
+            ChannelRouteConfig::servo(servo_srv.url(), Some("servo-key-p014".to_string())),
+        ],
+        make_live_safety_config(owner, true),
+    )
+    .expect("p0_14 multi-channel sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(200).expect("sync nonce 200");
+
+    let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    let victim_raw_hex = format!("0x{}", hex::encode(&victim_raw));
+    let victim_hash = B256::repeat_byte(0xab);
+
+    let mut cand = make_candidate(target_block, now_ms);
+    cand.nonce = 0;
+    cand.logical_replacement_uuid = "backrun:servo:p014-wave".to_string();
+
+    // Wave 1 targets ONLY [BuilderBundle, MevBlocker, Servo] (NOT MevShare!).
+    let orig_ctx = SubmissionContext {
+        victim_raw_txs: vec![victim_raw],
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![
+            WaveChannelKind::BuilderBundle,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ],
+        requires_victim_context: true,
+    };
+    let disp1 = sink.submit_wave_with_context(&cand, &orig_ctx, &clock);
+    assert_eq!(disp1.kind, WaveDispositionKind::Submitted);
+    assert_eq!(
+        sink.stored_submission_context(&cand.logical_replacement_uuid),
+        Some(orig_ctx.clone())
+    );
+    assert_eq!(builder_srv.requests().len(), 1);
+    assert_eq!(blocker_srv.requests().len(), 1);
+    assert_eq!(servo_srv.requests().len(), 1);
+    assert_eq!(share_srv.requests().len(), 0);
+
+    // Wave 2 sync replacement via `revoke_or_replace` MUST inherit original victim_raw_txs and
+    // target_channels (BuilderBundle + MevBlocker + Servo, STILL 0 requests to MevShare)!
+    let mut cand_w2 = cand.clone();
+    cand_w2.wave_index = 2;
+    cand_w2.coinbase_bid_wei = U256::from(5_000_000_000_000_000u128);
+    let repl_w2 = sink.sign_wave(&cand_w2, &clock).expect("sign wave 2");
+    assert_eq!(repl_w2.nonce, 200, "replacement must reuse pinned nonce 200");
+    let out_w2 = sink
+        .revoke_or_replace(
+            &RevokeOrReplaceRequest {
+                stream_name: cand.stream_name.clone(),
+                target_block,
+                logical_replacement_uuid: cand.logical_replacement_uuid.clone(),
+                cancel_gen: 0,
+                reason: "wave2_sync_replace".to_string(),
+                revoked_venue_keys: vec![],
+                replacement: Some(repl_w2),
+                requested_at_ms: now_ms + 15,
+            },
+            &clock,
+        )
+        .expect("sync replacement with inherited SubmissionContext must succeed");
+    assert_eq!(out_w2, RevokeOrReplaceOutcome::Replaced);
+
+    assert_eq!(builder_srv.requests().len(), 2);
+    assert_eq!(blocker_srv.requests().len(), 2);
+    assert_eq!(servo_srv.requests().len(), 2);
+    assert_eq!(
+        share_srv.requests().len(),
+        0,
+        "P0-14: replacement must NOT route to non-target MevShare channel"
+    );
+    assert!(
+        builder_srv.requests()[1].body.contains(&victim_raw_hex),
+        "P0-14: BuilderBundle replacement must inherit victim_raw_txs"
+    );
+    assert!(
+        blocker_srv.requests()[1].body.contains(&victim_raw_hex),
+        "P0-14: MevBlocker replacement must inherit victim_raw_txs"
+    );
+    assert!(
+        servo_srv.requests()[1].body.contains(&victim_raw_hex)
+            && servo_srv.requests()[1]
+                .headers
+                .get("x-api-key")
+                .map(String::as_str)
+                == Some("servo-key-p014"),
+        "P0-14: Servo replacement must inherit victim_raw_txs and X-API-Key"
+    );
+
+    // Wave 3 async replacement via `revoke_or_replace_async` MUST ALSO inherit stored context!
+    let mut cand_w3 = cand_w2.clone();
+    cand_w3.wave_index = 3;
+    let repl_w3 = sink.sign_wave(&cand_w3, &clock).expect("sign wave 3");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let out_w3 = rt
+        .block_on(sink.revoke_or_replace_async(
+            &RevokeOrReplaceRequest {
+                stream_name: cand.stream_name.clone(),
+                target_block,
+                logical_replacement_uuid: cand.logical_replacement_uuid.clone(),
+                cancel_gen: 0,
+                reason: "wave3_async_replace".to_string(),
+                revoked_venue_keys: vec![],
+                replacement: Some(repl_w3),
+                requested_at_ms: now_ms + 25,
+            },
+            &clock,
+        ))
+        .expect("async replacement with inherited SubmissionContext must succeed");
+    assert_eq!(out_w3, RevokeOrReplaceOutcome::Replaced);
+    assert_eq!(builder_srv.requests().len(), 3);
+    assert_eq!(blocker_srv.requests().len(), 3);
+    assert_eq!(servo_srv.requests().len(), 3);
+    assert_eq!(share_srv.requests().len(), 0);
+    assert!(servo_srv.requests()[2].body.contains(&victim_raw_hex));
+
+    // Separate wave targeting ONLY [MevShare] with victim_tx_hashes -> replacement hits ONLY MevShare!
+    let victim_hash_ms = B256::repeat_byte(0xef);
+    let victim_hash_ms_hex = format!("{victim_hash_ms:#x}");
+    let mut ms_cand = make_candidate(target_block, now_ms);
+    ms_cand.nonce = 0;
+    ms_cand.logical_replacement_uuid = "backrun:mev-share:p014-wave".to_string();
+    let ms_ctx = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash_ms],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+    };
+    let disp_ms = sink.submit_wave_with_context(&ms_cand, &ms_ctx, &clock);
+    assert_eq!(disp_ms.kind, WaveDispositionKind::Submitted);
+    let ms_repl = sink.sign_wave(&ms_cand, &clock).expect("sign mev-share repl");
+    let out_ms = sink
+        .revoke_or_replace(
+            &RevokeOrReplaceRequest {
+                stream_name: ms_cand.stream_name.clone(),
+                target_block,
+                logical_replacement_uuid: ms_cand.logical_replacement_uuid.clone(),
+                cancel_gen: 0,
+                reason: "mev_share_replace".to_string(),
+                revoked_venue_keys: vec![],
+                replacement: Some(ms_repl),
+                requested_at_ms: now_ms + 35,
+            },
+            &clock,
+        )
+        .expect("MevShare replacement must inherit victim_tx_hashes");
+    assert_eq!(out_ms, RevokeOrReplaceOutcome::Replaced);
+    let share_reqs = share_srv.requests();
+    assert_eq!(share_reqs.len(), 2);
+    assert!(share_reqs[1].body.contains(&victim_hash_ms_hex));
+    assert!(share_reqs[1].headers.contains_key("x-flashbots-signature"));
+    // Unrelated channels stayed untouched!
+    assert_eq!(builder_srv.requests().len(), 3);
+    assert_eq!(blocker_srv.requests().len(), 3);
+    assert_eq!(servo_srv.requests().len(), 3);
+}

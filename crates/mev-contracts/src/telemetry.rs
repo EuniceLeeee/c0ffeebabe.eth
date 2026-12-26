@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::feeds::{OrderflowEvent, OrderflowPayload, SimulatedCallPayload};
 use crate::wave_sink::WaveDisposition;
 
 /// Exact 8 artifact families exclusively owned by `mev-searcher` inside `<run_dir>` (Stage 6.5.4).
@@ -159,6 +160,206 @@ pub struct SqlTraceEventRow {
     pub onchain_winner_tx: Option<String>,
     pub postmortem_verdict: Option<String>,
     pub payload_json: Option<String>,
+}
+
+/// Current schema version for [`CanonicalOrderflowPayloadRecord`] (`G-03`).
+pub const CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION: u8 = 1;
+
+const fn default_canonical_orderflow_payload_schema_version() -> u8 {
+    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION
+}
+
+/// Single canonical serde record shared by BOTH `orderflow-journal/payloads.jsonl` writers
+/// (`mev-core`) and `ReplayOrderflowFeed` readers (`mev-streams`) for lossless replay of all 5
+/// non-StateStream victim payload kinds (`G-03`):
+/// - `OrderflowPayload::PublicMempool` (`raw_tx_hex`)
+/// - `OrderflowPayload::SimulatedCall` (`simulated_call`)
+/// - `OrderflowPayload::MevBlocker` (`raw_json`)
+/// - `OrderflowPayload::Servo` (`raw_json`)
+/// - `OrderflowPayload::MevShare` (`mev_share_hint_json`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalOrderflowPayloadRecord {
+    #[serde(
+        default = "default_canonical_orderflow_payload_schema_version",
+        alias = "schema_version"
+    )]
+    pub schema_version: u8,
+    #[serde(
+        alias = "stream_source",
+        alias = "source",
+        alias = "stream",
+        alias = "streamName",
+        alias = "stream_name"
+    )]
+    pub stream_source: String,
+    #[serde(default, alias = "head_block")]
+    pub head_block: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "target_block")]
+    pub target_block: Option<u64>,
+    #[serde(
+        default,
+        alias = "observed_at_ms",
+        alias = "seenAtMs",
+        alias = "seen_at_ms",
+        alias = "receivedAtMs",
+        alias = "received_at_ms"
+    )]
+    pub observed_at_ms: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "tx_hash",
+        alias = "hash",
+        alias = "hintHash",
+        alias = "hint_hash"
+    )]
+    pub tx_hash: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "raw_tx_hex",
+        alias = "rawTx",
+        alias = "raw_tx"
+    )]
+    pub raw_tx_hex: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "raw_json",
+        alias = "rawPayloadJson",
+        alias = "raw_payload_json",
+        alias = "rawPayload",
+        alias = "raw_payload",
+        alias = "hintJson",
+        alias = "hint_json"
+    )]
+    pub raw_json: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "simulated_call",
+        alias = "callInput",
+        alias = "call_input"
+    )]
+    pub simulated_call: Option<SimulatedCallPayload>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "mev_share_hint_json",
+        alias = "logsJson",
+        alias = "logs_json",
+        alias = "mevShareHint",
+        alias = "mev_share_hint"
+    )]
+    pub mev_share_hint_json: Option<String>,
+}
+
+impl CanonicalOrderflowPayloadRecord {
+    /// Returns `true` when at least one non-empty victim payload field is populated.
+    pub fn has_meaningful_payload(&self) -> bool {
+        let has_raw_tx = self
+            .raw_tx_hex
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "0x" && s != "0X");
+        let has_raw_json = self
+            .raw_json
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "{}" && s != "[]" && s != "null");
+        let has_sim = self.simulated_call.is_some();
+        let has_mev_share = self
+            .mev_share_hint_json
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "{}" && s != "[]" && s != "null");
+        has_raw_tx || has_raw_json || has_sim || has_mev_share
+    }
+
+    /// Builds a canonical provenance record directly from an admitted [`OrderflowEvent`] for
+    /// any of the 5 non-StateStream victim payload kinds (`G-03`).
+    pub fn from_orderflow_event(head_block: u64, event: &OrderflowEvent) -> Option<Self> {
+        match &event.payload {
+            OrderflowPayload::PublicMempool {
+                tx_hash, raw_tx, ..
+            } if !raw_tx.is_empty() => Some(Self {
+                schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+                stream_source: "public-mempool".to_string(),
+                head_block,
+                target_block: event.target_block,
+                observed_at_ms: event.received_at_ms,
+                tx_hash: Some(format!("{tx_hash:#x}")),
+                raw_tx_hex: Some(format!("0x{}", alloy_primitives::hex::encode(raw_tx))),
+                raw_json: None,
+                simulated_call: None,
+                mev_share_hint_json: None,
+            }),
+            OrderflowPayload::SimulatedCall(call) => Some(Self {
+                schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+                stream_source: "public-mempool".to_string(),
+                head_block,
+                target_block: call.target_block.or(event.target_block),
+                observed_at_ms: event.received_at_ms,
+                tx_hash: Some(format!("{:#x}", call.tx_hash)),
+                raw_tx_hex: None,
+                raw_json: None,
+                simulated_call: Some(call.clone()),
+                mev_share_hint_json: None,
+            }),
+            OrderflowPayload::MevBlocker { tx_hash, hint_json }
+                if !hint_json.trim().is_empty() && hint_json.trim() != "{}" =>
+            {
+                Some(Self {
+                    schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+                    stream_source: "mev-blocker".to_string(),
+                    head_block,
+                    target_block: event.target_block,
+                    observed_at_ms: event.received_at_ms,
+                    tx_hash: Some(format!("{tx_hash:#x}")),
+                    raw_tx_hex: None,
+                    raw_json: Some(hint_json.clone()),
+                    simulated_call: None,
+                    mev_share_hint_json: None,
+                })
+            }
+            OrderflowPayload::Servo {
+                order_id,
+                target_block,
+                raw_payload,
+            } if !raw_payload.trim().is_empty() && raw_payload.trim() != "{}" => Some(Self {
+                schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+                stream_source: "servo".to_string(),
+                head_block,
+                target_block: Some(*target_block),
+                observed_at_ms: event.received_at_ms,
+                tx_hash: Some(format!(
+                    "{:#x}",
+                    alloy_primitives::keccak256(order_id.as_bytes())
+                )),
+                raw_tx_hex: None,
+                raw_json: Some(raw_payload.clone()),
+                simulated_call: None,
+                mev_share_hint_json: None,
+            }),
+            OrderflowPayload::MevShare {
+                hint_hash,
+                logs_json,
+            } if !logs_json.trim().is_empty() && logs_json.trim() != "[]" => Some(Self {
+                schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+                stream_source: "mev-share".to_string(),
+                head_block,
+                target_block: event.target_block,
+                observed_at_ms: event.received_at_ms,
+                tx_hash: Some(format!("{hint_hash:#x}")),
+                raw_tx_hex: None,
+                raw_json: None,
+                simulated_call: None,
+                mev_share_hint_json: Some(logs_json.clone()),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Unified telemetry, JSONL journal, and `rusqlite` `index.sqlite` sink shared across `live | replay | accept`.

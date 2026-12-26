@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -883,6 +884,20 @@ pub struct EndpointDispatchOutcome {
     pub error: Option<String>,
 }
 
+/// Result of reconciling [`LiveMultiChannelWaveSink`] against a newly observed canonical head
+/// block, on-chain pending nonce, and live owner ETH balance (`P0-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnchainReconciliationSummary {
+    pub head_block: u64,
+    pub synced_onchain_pending_nonce: u64,
+    pub next_local_nonce: u64,
+    pub confirmed_orders: Vec<ActiveSubmittedOrder>,
+    pub dropped_aged_orders: Vec<ActiveSubmittedOrder>,
+    pub remaining_active_orders: usize,
+    pub owner_eth_balance_wei: U256,
+    pub circuit_breaker_tripped: bool,
+}
+
 /// Production 4-channel live `WaveSink` (`BuilderBundle`, `MevShare`, `MevBlocker`, `Servo`)
 /// backed by pure-Rust `reqwest` + `rustls (ring)` (ZERO `openssl`).
 pub struct LiveMultiChannelWaveSink {
@@ -901,6 +916,10 @@ pub struct LiveMultiChannelWaveSink {
     state_stream_atomic_mode: bool,
     victim_tx_hashes: Mutex<Vec<String>>,
     victim_raw_tx: Mutex<Option<String>>,
+    /// Per-`logical_replacement_uuid` immutable [`SubmissionContext`] preserved from Wave 1 so
+    /// Wave 2 replacements and cancellations inherit exact victim txs, victim hashes, and target
+    /// channels (`P0-14`).
+    submission_contexts: Mutex<BTreeMap<String, SubmissionContext>>,
     quote_validator: Arc<dyn QuoteDependencyValidator>,
     safety_state: Mutex<LiveSafetyRuntimeState>,
     spend_budget: Mutex<Option<SessionSpendBudget>>,
@@ -944,6 +963,7 @@ impl LiveMultiChannelWaveSink {
             state_stream_atomic_mode: true,
             victim_tx_hashes: Mutex::new(Vec::new()),
             victim_raw_tx: Mutex::new(None),
+            submission_contexts: Mutex::new(BTreeMap::new()),
             quote_validator: Arc::new(TimeBoundsQuoteValidator),
             safety_state: Mutex::new(initial_state),
             spend_budget: Mutex::new(None),
@@ -1202,6 +1222,88 @@ impl LiveMultiChannelWaveSink {
                 lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
             }
         }
+    }
+
+    /// Reconciles local nonce, active order lifecycle, stored submission contexts, live owner ETH
+    /// balance, and `SubmissionFollowup` circuit-breaker telemetry against a newly observed
+    /// canonical head block (`P0-13`).
+    pub fn reconcile_onchain_head(
+        &self,
+        head_block: u64,
+        onchain_pending_nonce: u64,
+        owner_eth_balance_wei: U256,
+        now_ms: u64,
+    ) -> Result<OnchainReconciliationSummary, String> {
+        let pk = self
+            .signer_private_key_hex
+            .as_deref()
+            .ok_or_else(|| "signer_private_key_hex not configured".to_string())?;
+        let signer = derive_signer_address(pk)?;
+
+        let nonce_outcome = lock_unpoisoned(&self.order_state).reconcile_onchain_head(
+            signer,
+            head_block,
+            onchain_pending_nonce,
+        );
+
+        {
+            let mut ctxs = lock_unpoisoned(&self.submission_contexts);
+            for order in &nonce_outcome.confirmed_orders {
+                ctxs.remove(&order.logical_replacement_uuid);
+            }
+            for order in &nonce_outcome.dropped_aged_orders {
+                ctxs.remove(&order.logical_replacement_uuid);
+            }
+        }
+
+        {
+            let mut safety = lock_unpoisoned(&self.safety_state);
+            safety.owner_eth_balance_wei = owner_eth_balance_wei;
+        }
+
+        let circuit_breaker_tripped = if let Some(ref followup) = self.followup {
+            let confirmed_hashes: Vec<B256> = nonce_outcome
+                .confirmed_orders
+                .iter()
+                .map(|o| o.signed_tx_hash)
+                .collect();
+            let dropped_pairs: Vec<(B256, u64)> = nonce_outcome
+                .dropped_aged_orders
+                .iter()
+                .map(|o| (o.signed_tx_hash, o.target_block))
+                .collect();
+            let _ = followup.record_onchain_head_reconciliation(
+                head_block,
+                &confirmed_hashes,
+                &dropped_pairs,
+                owner_eth_balance_wei,
+                now_ms,
+            );
+            followup.is_tripped()
+        } else {
+            false
+        };
+
+        Ok(OnchainReconciliationSummary {
+            head_block,
+            synced_onchain_pending_nonce: onchain_pending_nonce,
+            next_local_nonce: nonce_outcome.next_local_nonce,
+            confirmed_orders: nonce_outcome.confirmed_orders,
+            dropped_aged_orders: nonce_outcome.dropped_aged_orders,
+            remaining_active_orders: nonce_outcome.remaining_active_orders,
+            owner_eth_balance_wei,
+            circuit_breaker_tripped,
+        })
+    }
+
+    /// Returns the stored [`SubmissionContext`] for `logical_replacement_uuid`, if active (`P0-14`).
+    pub fn stored_submission_context(
+        &self,
+        logical_replacement_uuid: &str,
+    ) -> Option<SubmissionContext> {
+        lock_unpoisoned(&self.submission_contexts)
+            .get(logical_replacement_uuid)
+            .cloned()
     }
 
     /// Returns a snapshot of active submitted orders (including R-15 `remote_order_unknown` orders).
@@ -1713,6 +1815,7 @@ impl LiveMultiChannelWaveSink {
             signer_addr,
             private_key_hex: pk,
             routes,
+            submission_context: ctx.clone(),
             primary_channel,
             cancel_gen,
             revision,
@@ -1987,6 +2090,12 @@ impl LiveMultiChannelWaveSink {
                     );
                 }
             }
+            // P0-14: Persist original SubmissionContext per logical_replacement_uuid so Wave 2
+            // replacements and cancellations inherit exact target channels & victim txs/hashes!
+            lock_unpoisoned(&self.submission_contexts).insert(
+                candidate.logical_replacement_uuid.clone(),
+                prep.submission_context.clone(),
+            );
             if let Some(ref f) = self.followup {
                 f.record_committed_spend(worst_gas, now_ms);
                 f.register_submission(TrackedSubmission {
@@ -2041,6 +2150,10 @@ impl LiveMultiChannelWaveSink {
                     reported_channel,
                 );
             }
+            lock_unpoisoned(&self.submission_contexts).insert(
+                candidate.logical_replacement_uuid.clone(),
+                prep.submission_context.clone(),
+            );
             if let Some(ref f) = self.followup {
                 f.record_committed_spend(worst_gas, now_ms);
                 f.register_submission(TrackedSubmission {
@@ -2252,10 +2365,11 @@ impl LiveMultiChannelWaveSink {
     fn build_cancel_requests(
         &self,
         active: &ActiveSubmittedOrder,
+        routes: &[ChannelRouteConfig],
         pk: &str,
     ) -> Result<Vec<ChannelHttpRequest>, String> {
         let mut cancel_reqs = Vec::new();
-        for route in &self.configured_channels {
+        for route in routes {
             let wire_uuid = if route.channel == active.channel {
                 active.wire_replacement_uuid.clone()
             } else {
@@ -2316,7 +2430,148 @@ impl LiveMultiChannelWaveSink {
         Ok(cancel_reqs)
     }
 
-    /// Async Day-1 revocation / Wave 2 replacement entry point.
+    fn resolve_inherited_context_and_routes(
+        &self,
+        logical_replacement_uuid: &str,
+    ) -> Result<(SubmissionContext, Vec<ChannelRouteConfig>), String> {
+        let inherited_ctx = lock_unpoisoned(&self.submission_contexts)
+            .get(logical_replacement_uuid)
+            .cloned()
+            .unwrap_or_default();
+        let routes = self.resolve_target_routes(&inherited_ctx)?;
+        Ok((inherited_ctx, routes))
+    }
+
+    fn validate_revoke_or_replace_routes(
+        &self,
+        routes: &[ChannelRouteConfig],
+        ctx: &SubmissionContext,
+        is_replacement: bool,
+    ) -> Result<(), String> {
+        for route in routes {
+            if is_replacement {
+                self.validate_route_endpoint_and_credentials(route, ctx)?;
+            } else {
+                match route.channel {
+                    WaveChannelKind::MevShare => {
+                        assert_channel_endpoint_allowed(
+                            PrivateChannelEndpointKind::MevShare,
+                            &route.endpoint_url,
+                            self.allow_localhost_for_tests,
+                        )?;
+                    }
+                    WaveChannelKind::MevBlocker => {
+                        assert_channel_endpoint_allowed(
+                            PrivateChannelEndpointKind::MevBlocker,
+                            &route.endpoint_url,
+                            self.allow_localhost_for_tests,
+                        )?;
+                    }
+                    WaveChannelKind::Servo => {
+                        assert_channel_endpoint_allowed(
+                            PrivateChannelEndpointKind::Servo,
+                            &route.endpoint_url,
+                            self.allow_localhost_for_tests,
+                        )?;
+                    }
+                    WaveChannelKind::BuilderBundle | WaveChannelKind::DryRun => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_replacement_outcomes(
+        &self,
+        req: &RevokeOrReplaceRequest,
+        repl: &SignedWavePayload,
+        primary_channel: WaveChannelKind,
+        cur_gen: u32,
+        wire_uuid: String,
+        outcomes: &[EndpointDispatchOutcome],
+    ) -> Result<RevokeOrReplaceOutcome, String> {
+        let any_accepted = outcomes.iter().any(|o| o.accepted);
+        let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
+        let reported_channel = outcomes
+            .iter()
+            .find(|o| o.accepted)
+            .map(|o| o.channel)
+            .unwrap_or(primary_channel);
+        if any_accepted || any_unknown {
+            lock_unpoisoned(&self.order_state).record_replacement_outcome(
+                crate::nonce::ReplacementOutcomeInput {
+                    logical_replacement_uuid: &req.logical_replacement_uuid,
+                    wire_replacement_uuid: wire_uuid,
+                    target_block: req.target_block,
+                    stream_name: &req.stream_name,
+                    cancel_gen: cur_gen,
+                    tx_hash: repl.tx_hash,
+                    nonce: repl.nonce,
+                    channel: reported_channel,
+                    remote_unknown: any_unknown,
+                },
+            );
+            return Ok(if any_accepted {
+                RevokeOrReplaceOutcome::Replaced
+            } else {
+                RevokeOrReplaceOutcome::RemoteOrderUnknown
+            });
+        }
+        let err_msg = outcomes
+            .iter()
+            .find_map(|o| o.error.clone())
+            .unwrap_or_else(|| "replacement rejected by channel".to_string());
+        Err(err_msg)
+    }
+
+    fn finalize_cancel_outcomes(
+        &self,
+        req: &RevokeOrReplaceRequest,
+        outcomes: &[EndpointDispatchOutcome],
+    ) -> Result<RevokeOrReplaceOutcome, String> {
+        let any_accepted = outcomes.iter().any(|o| o.accepted);
+        let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
+        if any_unknown {
+            lock_unpoisoned(&self.order_state).mark_revoked(
+                &req.logical_replacement_uuid,
+                req.cancel_gen,
+                true,
+            );
+            return Ok(RevokeOrReplaceOutcome::RemoteOrderUnknown);
+        }
+        if !any_accepted {
+            // P0-13: Explicit JSON-RPC / HTTP rejection across ALL cancel endpoints MUST NOT
+            // falsely return `Revoked` or evict the active order/nonce state! Preserve active
+            // order, nonce, and stored SubmissionContext until reconciled on-chain.
+            let details: Vec<String> = outcomes
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{}:{}",
+                        o.endpoint_name,
+                        o.error.as_deref().unwrap_or("rejected")
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "cancel_rejected_by_all_channels:{}",
+                if details.is_empty() {
+                    "no_cancel_ack".to_string()
+                } else {
+                    details.join(";")
+                }
+            ));
+        }
+        lock_unpoisoned(&self.order_state).mark_revoked(
+            &req.logical_replacement_uuid,
+            req.cancel_gen,
+            false,
+        );
+        lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
+        Ok(RevokeOrReplaceOutcome::Revoked)
+    }
+
+    /// Async Day-1 revocation / Wave 2 replacement entry point (`P0-13` + `P0-14`).
     pub async fn revoke_or_replace_async(
         &self,
         req: &RevokeOrReplaceRequest,
@@ -2326,87 +2581,47 @@ impl LiveMultiChannelWaveSink {
             .signer_private_key_hex
             .clone()
             .ok_or_else(|| "live revoke_or_replace requires signer_private_key_hex".to_string())?;
-        let default_ctx = SubmissionContext::default();
-        for route in &self.configured_channels {
-            match route.channel {
-                WaveChannelKind::MevShare => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::MevShare,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::MevBlocker => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::MevBlocker,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::Servo => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::Servo,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::BuilderBundle | WaveChannelKind::DryRun => {}
-            }
-        }
+        // P0-14: Inherit the original wave's stored SubmissionContext (target channels + victim
+        // raw txs + victim tx hashes) instead of constructing `SubmissionContext::default()`.
+        let (inherited_ctx, routes) =
+            self.resolve_inherited_context_and_routes(&req.logical_replacement_uuid)?;
+        self.validate_revoke_or_replace_routes(&routes, &inherited_ctx, req.replacement.is_some())?;
 
         // Wave 2 atomic replacement branch
         if let Some(ref repl) = req.replacement {
+            let primary_channel = routes[0].channel;
             let cur_gen = {
                 let st = lock_unpoisoned(&self.order_state);
                 st.current_cancel_gen(&req.logical_replacement_uuid)
                     .max(req.cancel_gen)
             };
             let wire_uuid = self.derive_wire_uuid_for_channel(
-                self.channel,
+                primary_channel,
                 &req.logical_replacement_uuid,
                 cur_gen,
             );
             let raw_hex = format!("0x{}", hex::encode(&repl.raw_tx));
             let http_reqs = self.build_channel_requests_for_routes(
-                &self.configured_channels,
-                &default_ctx,
+                &routes,
+                &inherited_ctx,
                 &raw_hex,
                 req.target_block,
                 &req.logical_replacement_uuid,
                 cur_gen,
                 &pk,
             )?;
-            let mut secrets = self.collect_api_key_secrets(&self.configured_channels);
+            let mut secrets = self.collect_api_key_secrets(&routes);
             secrets.push(pk);
             let outcomes =
                 dispatch_http_requests(self.http_client.clone(), http_reqs, secrets).await;
-            let any_accepted = outcomes.iter().any(|o| o.accepted);
-            let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
-            if any_accepted || any_unknown {
-                lock_unpoisoned(&self.order_state).record_replacement_outcome(
-                    crate::nonce::ReplacementOutcomeInput {
-                        logical_replacement_uuid: &req.logical_replacement_uuid,
-                        wire_replacement_uuid: wire_uuid,
-                        target_block: req.target_block,
-                        stream_name: &req.stream_name,
-                        cancel_gen: cur_gen,
-                        tx_hash: repl.tx_hash,
-                        nonce: repl.nonce,
-                        channel: self.channel,
-                        remote_unknown: any_unknown,
-                    },
-                );
-                return Ok(if any_accepted {
-                    RevokeOrReplaceOutcome::Replaced
-                } else {
-                    RevokeOrReplaceOutcome::RemoteOrderUnknown
-                });
-            }
-            let err_msg = outcomes
-                .iter()
-                .find_map(|o| o.error.clone())
-                .unwrap_or_else(|| "replacement rejected by channel".to_string());
-            return Err(err_msg);
+            return self.finalize_replacement_outcomes(
+                req,
+                repl,
+                primary_channel,
+                cur_gen,
+                wire_uuid,
+                &outcomes,
+            );
         }
 
         // Pure revocation branch (withdrawal / TTL / disconnect)
@@ -2419,34 +2634,26 @@ impl LiveMultiChannelWaveSink {
                 req.cancel_gen,
                 false,
             );
+            lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &pk)?;
+        let cancel_reqs = self.build_cancel_requests(&active, &routes, &pk)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
                 req.cancel_gen,
                 false,
             );
+            lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
             return Ok(RevokeOrReplaceOutcome::Revoked);
         }
 
-        let mut secrets = self.collect_api_key_secrets(&self.configured_channels);
+        let mut secrets = self.collect_api_key_secrets(&routes);
         secrets.push(pk);
         let outcomes =
             dispatch_http_requests(self.http_client.clone(), cancel_reqs, secrets).await;
-        let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
-        lock_unpoisoned(&self.order_state).mark_revoked(
-            &req.logical_replacement_uuid,
-            req.cancel_gen,
-            any_unknown,
-        );
-        if any_unknown {
-            Ok(RevokeOrReplaceOutcome::RemoteOrderUnknown)
-        } else {
-            Ok(RevokeOrReplaceOutcome::Revoked)
-        }
+        self.finalize_cancel_outcomes(req, &outcomes)
     }
 
     /// Synchronous multi-channel submission entry point with explicit [`SubmissionContext`] (`P0-14`).
@@ -2512,6 +2719,10 @@ impl LiveMultiChannelWaveSink {
                     prep.signed.nonce,
                     prep.signed.tx_hash,
                     prep.primary_channel,
+                );
+                lock_unpoisoned(&self.submission_contexts).insert(
+                    candidate.logical_replacement_uuid.clone(),
+                    prep.submission_context.clone(),
                 );
                 return self.make_disposition(
                     candidate,
@@ -2583,49 +2794,28 @@ impl WaveSink for LiveMultiChannelWaveSink {
             .signer_private_key_hex
             .clone()
             .ok_or_else(|| "live revoke_or_replace requires signer_private_key_hex".to_string())?;
-        let default_ctx = SubmissionContext::default();
-        for route in &self.configured_channels {
-            match route.channel {
-                WaveChannelKind::MevShare => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::MevShare,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::MevBlocker => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::MevBlocker,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::Servo => {
-                    assert_channel_endpoint_allowed(
-                        PrivateChannelEndpointKind::Servo,
-                        &route.endpoint_url,
-                        self.allow_localhost_for_tests,
-                    )?;
-                }
-                WaveChannelKind::BuilderBundle | WaveChannelKind::DryRun => {}
-            }
-        }
+        // P0-14: Inherit the original wave's stored SubmissionContext (target channels + victim
+        // raw txs + victim tx hashes) instead of constructing `SubmissionContext::default()`.
+        let (inherited_ctx, routes) =
+            self.resolve_inherited_context_and_routes(&req.logical_replacement_uuid)?;
+        self.validate_revoke_or_replace_routes(&routes, &inherited_ctx, req.replacement.is_some())?;
 
         if let Some(ref repl) = req.replacement {
+            let primary_channel = routes[0].channel;
             let cur_gen = {
                 let st = lock_unpoisoned(&self.order_state);
                 st.current_cancel_gen(&req.logical_replacement_uuid)
                     .max(req.cancel_gen)
             };
             let wire_uuid = self.derive_wire_uuid_for_channel(
-                self.channel,
+                primary_channel,
                 &req.logical_replacement_uuid,
                 cur_gen,
             );
             let raw_hex = format!("0x{}", hex::encode(&repl.raw_tx));
             let http_reqs = self.build_channel_requests_for_routes(
-                &self.configured_channels,
-                &default_ctx,
+                &routes,
+                &inherited_ctx,
                 &raw_hex,
                 req.target_block,
                 &req.logical_replacement_uuid,
@@ -2633,38 +2823,19 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 &pk,
             )?;
             let client = self.http_client.clone();
-            let mut secrets = self.collect_api_key_secrets(&self.configured_channels);
+            let mut secrets = self.collect_api_key_secrets(&routes);
             secrets.push(pk);
             let outcomes = run_on_submitter_io(async move {
                 dispatch_http_requests(client, http_reqs, secrets).await
             })?;
-            let any_accepted = outcomes.iter().any(|o| o.accepted);
-            let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
-            if any_accepted || any_unknown {
-                lock_unpoisoned(&self.order_state).record_replacement_outcome(
-                    crate::nonce::ReplacementOutcomeInput {
-                        logical_replacement_uuid: &req.logical_replacement_uuid,
-                        wire_replacement_uuid: wire_uuid,
-                        target_block: req.target_block,
-                        stream_name: &req.stream_name,
-                        cancel_gen: cur_gen,
-                        tx_hash: repl.tx_hash,
-                        nonce: repl.nonce,
-                        channel: self.channel,
-                        remote_unknown: any_unknown,
-                    },
-                );
-                return Ok(if any_accepted {
-                    RevokeOrReplaceOutcome::Replaced
-                } else {
-                    RevokeOrReplaceOutcome::RemoteOrderUnknown
-                });
-            }
-            let err_msg = outcomes
-                .iter()
-                .find_map(|o| o.error.clone())
-                .unwrap_or_else(|| "replacement rejected by channel".to_string());
-            return Err(err_msg);
+            return self.finalize_replacement_outcomes(
+                req,
+                repl,
+                primary_channel,
+                cur_gen,
+                wire_uuid,
+                &outcomes,
+            );
         }
 
         let active_opt = lock_unpoisoned(&self.order_state)
@@ -2676,36 +2847,28 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 req.cancel_gen,
                 false,
             );
+            lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &pk)?;
+        let cancel_reqs = self.build_cancel_requests(&active, &routes, &pk)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
                 req.cancel_gen,
                 false,
             );
+            lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
             return Ok(RevokeOrReplaceOutcome::Revoked);
         }
 
         let client = self.http_client.clone();
-        let mut secrets = self.collect_api_key_secrets(&self.configured_channels);
+        let mut secrets = self.collect_api_key_secrets(&routes);
         secrets.push(pk);
         let outcomes = run_on_submitter_io(async move {
             dispatch_http_requests(client, cancel_reqs, secrets).await
         })?;
-        let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
-        lock_unpoisoned(&self.order_state).mark_revoked(
-            &req.logical_replacement_uuid,
-            req.cancel_gen,
-            any_unknown,
-        );
-        if any_unknown {
-            Ok(RevokeOrReplaceOutcome::RemoteOrderUnknown)
-        } else {
-            Ok(RevokeOrReplaceOutcome::Revoked)
-        }
+        self.finalize_cancel_outcomes(req, &outcomes)
     }
 
     fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
@@ -2730,6 +2893,7 @@ struct PreparedLiveWave {
     signer_addr: Address,
     private_key_hex: String,
     routes: Vec<ChannelRouteConfig>,
+    submission_context: SubmissionContext,
     primary_channel: WaveChannelKind,
     cancel_gen: u32,
     revision: u64,
@@ -2794,10 +2958,12 @@ fn classify_cancel_rpc_outcome(
     if !id_ok {
         return (false, true, Some("response_id_mismatch".to_string()));
     }
-    if obj.get("result").is_some_and(|r| !r.is_null()) {
-        (true, false, None)
-    } else {
-        (false, true, Some("missing_cancel_result".to_string()))
+    match obj.get("result") {
+        Some(serde_json::Value::Bool(false)) => {
+            (false, false, Some("cancel_result_false".to_string()))
+        }
+        Some(r) if !r.is_null() => (true, false, None),
+        _ => (false, true, Some("missing_cancel_result".to_string())),
     }
 }
 

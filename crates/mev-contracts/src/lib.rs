@@ -68,7 +68,8 @@ pub use stream_snapshot::{
     DEFAULT_TITAN_FEE_RECIPIENT,
 };
 pub use telemetry::{
-    BlockTimingRecord, RunDirContract, ShutdownPhase, SqlTraceEventRow, TelemetryAndJournal,
+    BlockTimingRecord, CanonicalOrderflowPayloadRecord, RunDirContract, ShutdownPhase,
+    SqlTraceEventRow, TelemetryAndJournal, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
     HARNESS_OWNED_ARTIFACTS, SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
 };
 pub use wave_sink::{
@@ -433,5 +434,40 @@ mod tests {
             active_venue_count: 1,
         };
         assert_eq!(qv.active_venue_count, 1);
+
+        // G-03: CanonicalOrderflowPayloadRecord roundtrip (camelCase + snake_case aliases)
+        let canonical = CanonicalOrderflowPayloadRecord {
+            schema_version: CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+            stream_source: "public-mempool".into(),
+            head_block: 26_708_900,
+            target_block: Some(26_708_901),
+            observed_at_ms: 1_798_800_000_001,
+            tx_hash: Some(format!("{:#x}", B256::repeat_byte(0x11))),
+            raw_tx_hex: None,
+            raw_json: None,
+            simulated_call: Some(sim.clone()),
+            mev_share_hint_json: None,
+        };
+        assert!(canonical.has_meaningful_payload());
+        let json = serde_json::to_string(&canonical).expect("serialize canonical payload record");
+        let back: CanonicalOrderflowPayloadRecord =
+            serde_json::from_str(&json).expect("deserialize canonical payload record");
+        assert_eq!(back, canonical);
+
+        let snake_json = r#"{
+            "schema_version": 1,
+            "stream_source": "mev-blocker",
+            "head_block": 26708900,
+            "target_block": 26708901,
+            "observed_at_ms": 1798800000002,
+            "tx_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "raw_json": "{\"gas\":\"0x30d40\"}"
+        }"#;
+        let from_snake: CanonicalOrderflowPayloadRecord =
+            serde_json::from_str(snake_json).expect("deserialize snake_case canonical record");
+        assert_eq!(from_snake.schema_version, 1);
+        assert_eq!(from_snake.stream_source, "mev-blocker");
+        assert_eq!(from_snake.observed_at_ms, 1_798_800_000_002);
+        assert_eq!(from_snake.raw_json.as_deref(), Some(r#"{"gas":"0x30d40"}"#));
     }
 }
