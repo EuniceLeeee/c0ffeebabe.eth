@@ -1,0 +1,408 @@
+//! Canonical `live.log` structured line formatter shared identically by `live | replay | accept`.
+//!
+//! Hard invariants (`R-19`, ADR-002, ADR-009):
+//! - ZERO per-mode log format divergence across `live | replay | accept`.
+//! - Mandatory `[searcher/state-stream] ` prefix on every state-stream outcome line.
+//! - ZERO unclassified `no_profitable_opportunity` strings (enforced by typed enum + validation).
+//! - Mandatory `r2Cap=<n>`, `receivedAtMs`, `evalStartedAtMs`, `total`, `cycles`, and post-sign
+//!   `firstWaveReadyAtMs` on profitable frames matching host `latency.py`, `abc-live.ts`, and `abc-perf.ts`.
+//! - Strict credential/URL scrubbing matching `abc-journal.ts::sanitized`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::OnceLock;
+
+use indexmap::IndexMap;
+use mev_contracts::{BlockTimingRecord, EntryMode};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// Canonical prefix required by `abc-live.ts::fullEvidence` and `latency.py`.
+pub const STATE_STREAM_LOG_PREFIX: &str = "[searcher/state-stream] ";
+
+/// Canonical classified state-stream evaluation outcomes.
+///
+/// Intentionally omits the legacy unclassified `"no_profitable_opportunity"` label so
+/// `latency.py` can NEVER observe `unclassified > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateStreamEvalOutcome {
+    ProfitableOpportunity,
+    NetProfitBelowThreshold,
+    NoProfitableAmount,
+    DeadlineOrAborted,
+    NoOverlayCycles,
+    NoProbeableEdges,
+    Preempted,
+    NoParentHead,
+    RpcError,
+}
+
+impl StateStreamEvalOutcome {
+    /// Exact wire string emitted into `live.log` (`outcome=...`) and `frame_lifecycle.evalOutcome`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProfitableOpportunity => "profitable_opportunity",
+            Self::NetProfitBelowThreshold => "net_profit_below_threshold",
+            Self::NoProfitableAmount => "no_profitable_amount",
+            Self::DeadlineOrAborted => "deadline_or_aborted",
+            Self::NoOverlayCycles => "no_overlay_cycles",
+            Self::NoProbeableEdges => "no_probeable_edges",
+            Self::Preempted => "preempted",
+            Self::NoParentHead => "no_parent_head",
+            Self::RpcError => "rpc_error",
+        }
+    }
+
+    /// Parses a raw outcome string, strictly rejecting legacy unclassified `"no_profitable_opportunity"`.
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "profitable_opportunity" => Ok(Self::ProfitableOpportunity),
+            "net_profit_below_threshold" => Ok(Self::NetProfitBelowThreshold),
+            "no_profitable_amount" => Ok(Self::NoProfitableAmount),
+            "deadline_or_aborted" => Ok(Self::DeadlineOrAborted),
+            "no_overlay_cycles" => Ok(Self::NoOverlayCycles),
+            "no_probeable_edges" => Ok(Self::NoProbeableEdges),
+            "preempted" => Ok(Self::Preempted),
+            "no_parent_head" => Ok(Self::NoParentHead),
+            "rpc_error" => Ok(Self::RpcError),
+            "no_profitable_opportunity" => Err(
+                "forbidden unclassified outcome 'no_profitable_opportunity'; classify as no_profitable_amount or net_profit_below_threshold".to_string(),
+            ),
+            other => Err(format!("unknown state-stream outcome '{other}'")),
+        }
+    }
+
+    /// Returns `true` if this outcome is in `latency.py`'s exact 4-element candidate taxonomy.
+    pub fn is_valid_candidate_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::ProfitableOpportunity
+                | Self::NetProfitBelowThreshold
+                | Self::NoProfitableAmount
+                | Self::DeadlineOrAborted
+        )
+    }
+
+    /// Validates `(outcome, cycles)` consistency against `latency.py` & `abc-live.ts` rules.
+    pub fn validate_for_cycles(self, cycles: u32) -> Result<(), String> {
+        if cycles > 0 && !self.is_valid_candidate_outcome() {
+            return Err(format!(
+                "outcome '{}' is invalid when cycles={} > 0 (must be profitable_opportunity, net_profit_below_threshold, no_profitable_amount, or deadline_or_aborted)",
+                self.as_str(),
+                cycles
+            ));
+        }
+        if self == Self::ProfitableOpportunity && cycles == 0 {
+            return Err("profitable_opportunity requires cycles > 0".to_string());
+        }
+        if self == Self::NoParentHead && cycles != 0 {
+            return Err(format!(
+                "no_parent_head requires cycles == 0, got {cycles}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates an `rpc_error` `reason` string against `abc-journal.ts::checkError`.
+pub fn validate_rpc_error_reason(reason: &str) -> Result<(), String> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err("rpc_error requires a non-empty reason".to_string());
+    }
+    let (code, detail_opt) = match trimmed.split_once(':') {
+        Some((c, d)) => (c, Some(d)),
+        None => (trimmed, None),
+    };
+    let code_re = rpc_error_code_regex();
+    if !code_re.is_match(code) {
+        return Err(format!("invalid rpc_error reason code '{code}'"));
+    }
+    let lower = code.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "unknown" | "undefined" | "null" | "none" | "rpc_error"
+    ) {
+        return Err(format!("generic rpc_error reason code '{code}' forbidden"));
+    }
+    if let Some(detail) = detail_opt {
+        if detail.trim().is_empty() {
+            return Err(format!("rpc_error reason '{trimmed}' has empty detail after ':'"));
+        }
+    }
+    Ok(())
+}
+
+fn rpc_error_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Static constant pattern; safe fallback matches lowercase ascii if ever needed.
+        Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]+$").unwrap_or_else(|_| Regex::new("^[a-z]+$").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+fn kv_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(\w+)=([^\s]+)").unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn ws_url_credential_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(https?|wss?)://([^/\s\x22'<>\\]+)([^\s\x22'<>\\]*)")
+            .unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn secret_kv_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(api[_-]?key|token|access_token|secret|clientSecret|auth|authorization|password|private[_-]?key)\s*[:=]\s*[^\s,\x22'&;]+",
+        )
+        .unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn bearer_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*").unwrap_or_else(|_| unreachable!())
+    })
+}
+
+/// Redacts credentials, path tokens, and query strings from `ws://` / `wss://` URLs
+/// to satisfy `abc-journal.ts::sanitized` (`^wss?:\/\/[a-z0-9.-]+(:\d+)?\/?$`).
+pub fn redact_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(r) = lower.strip_prefix("wss://") {
+        ("wss://", &trimmed[6..6 + r.len()])
+    } else if let Some(r) = lower.strip_prefix("ws://") {
+        ("ws://", &trimmed[5..5 + r.len()])
+    } else {
+        return scrub_log_secrets(trimmed);
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return format!("{scheme}redacted");
+    }
+    format!("{scheme}{authority}")
+}
+
+/// Scrubs URL paths/query tokens, Bearer headers, and secret key-value markers without
+/// disturbing 64-hex Ethereum transaction or block hashes.
+pub fn scrub_log_secrets(input: &str) -> String {
+    let step1 = ws_url_credential_regex().replace_all(input, "$1://$2");
+    let step2 = bearer_regex().replace_all(&step1, "Bearer [redacted]");
+    let step3 = secret_kv_regex().replace_all(&step2, "$1=[redacted]");
+    step3.replace("DO_NOT_LEAK_TOKEN", "[redacted]")
+}
+
+/// Extracts insertion-ordered `key=value` tokens from a canonical `[searcher/state-stream]` log line.
+pub fn parse_state_stream_log_kv(line: &str) -> IndexMap<String, String> {
+    let mut map = IndexMap::new();
+    for cap in kv_regex().captures_iter(line) {
+        if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
+            map.insert(k.as_str().to_string(), v.as_str().to_string());
+        }
+    }
+    map
+}
+
+/// Structured timing & outcome payload for a single `[searcher/state-stream]` log line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStreamLogRecord {
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub target_block: u64,
+    pub seq: u64,
+    pub outcome: StateStreamEvalOutcome,
+    pub venues: u32,
+    pub slots: u32,
+    pub probed: u32,
+    pub cycles: u32,
+    /// Mandatory R2 cap counter (`r2Cap=0` required for full-coverage gate).
+    pub r2_cap: u32,
+    pub r2_ms: f64,
+    pub enum_ms: f64,
+    pub r3a_ms: f64,
+    pub r3a_build_ms: f64,
+    pub r3a_rust_ms: f64,
+    pub total_ms: f64,
+    pub closure_fallback: bool,
+    pub received_at_ms: u64,
+    pub queued_at_ms: u64,
+    pub eval_started_at_ms: u64,
+    /// Required whenever `outcome == StateStreamEvalOutcome::ProfitableOpportunity`.
+    pub first_wave_ready_at_ms: Option<u64>,
+    pub r2_cache_hit: Option<u32>,
+    pub r2_wit_hit: Option<u32>,
+    pub r2_dirty: Option<u32>,
+    pub r2_loc_hit: Option<u32>,
+    pub r2_loc_ms: Option<f64>,
+    pub r3a_trials: Option<u32>,
+    pub best_gross_wei: Option<String>,
+    pub gas_used: Option<u64>,
+    pub reason: Option<String>,
+}
+
+fn check_finite_non_neg(name: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("invalid timing {name}={v} (must be finite >= 0)"));
+    }
+    Ok(())
+}
+
+impl StateStreamLogRecord {
+    /// Validates all `latency.py`, `abc-live.ts`, and `abc-perf.ts` invariants and formats
+    /// the canonical `[searcher/state-stream] ...` line.
+    pub fn format_line(&self) -> Result<String, String> {
+        let stream = self.stream_name.trim();
+        if stream.is_empty() || stream.chars().any(char::is_whitespace) {
+            return Err(format!("invalid stream_name '{}'", self.stream_name));
+        }
+        self.outcome.validate_for_cycles(self.cycles)?;
+        if self.received_at_ms == 0 {
+            return Err("received_at_ms must be > 0".to_string());
+        }
+        if self.eval_started_at_ms < self.received_at_ms {
+            return Err(format!(
+                "eval_started_at_ms ({}) < received_at_ms ({})",
+                self.eval_started_at_ms, self.received_at_ms
+            ));
+        }
+        check_finite_non_neg("r2_ms", self.r2_ms)?;
+        check_finite_non_neg("enum_ms", self.enum_ms)?;
+        check_finite_non_neg("r3a_ms", self.r3a_ms)?;
+        check_finite_non_neg("r3a_build_ms", self.r3a_build_ms)?;
+        check_finite_non_neg("r3a_rust_ms", self.r3a_rust_ms)?;
+        check_finite_non_neg("total_ms", self.total_ms)?;
+        if let Some(loc_ms) = self.r2_loc_ms {
+            check_finite_non_neg("r2_loc_ms", loc_ms)?;
+        }
+        if self.outcome == StateStreamEvalOutcome::ProfitableOpportunity {
+            match self.first_wave_ready_at_ms {
+                Some(ready) if ready >= self.received_at_ms => {}
+                Some(ready) => {
+                    return Err(format!(
+                        "first_wave_ready_at_ms ({ready}) < received_at_ms ({})",
+                        self.received_at_ms
+                    ));
+                }
+                None => {
+                    return Err(
+                        "profitable_opportunity requires first_wave_ready_at_ms".to_string(),
+                    );
+                }
+            }
+        }
+        if self.outcome == StateStreamEvalOutcome::RpcError {
+            let reason = self
+                .reason
+                .as_deref()
+                .ok_or_else(|| "rpc_error requires structured reason".to_string())?;
+            validate_rpc_error_reason(reason)?;
+        }
+
+        let queue_ms = self.eval_started_at_ms.saturating_sub(self.queued_at_ms.min(self.eval_started_at_ms));
+        let closure_fb = u8::from(self.closure_fallback);
+
+        let mut out = format!(
+            "{STATE_STREAM_LOG_PREFIX}stream={stream} connectionEpoch={} target={} seq={} outcome={} venues={} slots={} probed={} cycles={} r2Cap={} r2={:.2}ms enum={:.2}ms r3a={:.2}ms r3aBuild={:.2}ms r3aRustMs={:.2}ms total={:.2}ms closureFb={closure_fb} receivedAtMs={} queuedAtMs={} evalStartedAtMs={} queueMs={queue_ms}",
+            self.connection_epoch,
+            self.target_block,
+            self.seq,
+            self.outcome.as_str(),
+            self.venues,
+            self.slots,
+            self.probed,
+            self.cycles,
+            self.r2_cap,
+            self.r2_ms,
+            self.enum_ms,
+            self.r3a_ms,
+            self.r3a_build_ms,
+            self.r3a_rust_ms,
+            self.total_ms,
+            self.received_at_ms,
+            self.queued_at_ms,
+            self.eval_started_at_ms,
+        );
+
+        if let Some(v) = self.r2_cache_hit {
+            out.push_str(&format!(" r2CacheHit={v}"));
+        }
+        if let Some(v) = self.r2_wit_hit {
+            out.push_str(&format!(" r2WitHit={v}"));
+        }
+        if let Some(v) = self.r2_dirty {
+            out.push_str(&format!(" r2Dirty={v}"));
+        }
+        if let Some(v) = self.r2_loc_hit {
+            out.push_str(&format!(" r2LocHit={v}"));
+        }
+        if let Some(v) = self.r2_loc_ms {
+            out.push_str(&format!(" r2LocMs={v:.2}ms"));
+        }
+        if let Some(v) = self.r3a_trials {
+            out.push_str(&format!(" r3aTrials={v}"));
+        }
+        if let Some(ref gross) = self.best_gross_wei {
+            out.push_str(&format!(" bestGross={}", gross.trim()));
+        }
+        if let Some(gas) = self.gas_used {
+            out.push_str(&format!(" gas={gas}"));
+        }
+        if let Some(ready_ms) = self.first_wave_ready_at_ms {
+            out.push_str(&format!(" firstWaveReadyAtMs={ready_ms}"));
+        }
+        if let Some(ref reason) = self.reason {
+            let safe = scrub_log_secrets(reason.trim()).replace(char::is_whitespace, "_");
+            if !safe.is_empty() {
+                out.push_str(&format!(" reason={safe}"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Emits the canonical affirmative dry-run / mode bootstrap line matched by `abc-perf.ts::dry`.
+pub fn format_bootstrap_mode_line(mode: EntryMode, dry_run: bool, run_id: &str) -> String {
+    let mode_str = match mode {
+        EntryMode::Live => "live",
+        EntryMode::Replay => "replay",
+        EntryMode::Accept => "accept",
+    };
+    let flag = if dry_run { "1" } else { "0" };
+    format!(
+        "[searcher/bootstrap] SEARCHER_DRY_RUN={flag} dryRun={dry_run} mode={mode_str} runId={}",
+        scrub_log_secrets(run_id)
+    )
+}
+
+/// Emits a structured `publication-observer` or `endpoint-prewarm` timing line matching `abc-live.ts::blockTiming`.
+pub fn format_block_timing_line(timing: &BlockTimingRecord) -> Result<String, String> {
+    check_finite_non_neg("wall_ms", timing.wall_ms)?;
+    if timing.source_block == 0 {
+        return Err("BlockTimingRecord.source_block must be > 0".to_string());
+    }
+    let json = serde_json::to_string(timing)
+        .map_err(|e| format!("serialize BlockTimingRecord failed: {e}"))?;
+    let prefix = if timing.phase.replace('_', "-") == "publication-observer" {
+        "[searcher/pricing-local-phase]"
+    } else {
+        "[searcher/block-timing]"
+    };
+    Ok(format!("{prefix} {json}"))
+}

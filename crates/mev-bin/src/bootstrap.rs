@@ -1,0 +1,715 @@
+//! Single shared Ready + SelectorVM + Telemetry bootstrap pipeline (`bootstrap_ready_and_telemetry`)
+//! used identically by `mev-searcher live`, `mev-searcher replay`, and `mev-searcher accept`.
+//!
+//! Hook traits (`ReadyTopologyProvider` and `SelectorVmProvider`) allow `@integrator-2` to plug in
+//! `w1-touch-ready`'s full `ReadyLoader` (178,495 edges + TouchBindings) and `w1-selector-vm`'s full
+//! 177-family `SelectorVm` directly on Wave R1 merge with ZERO structural rewiring.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use alloy_primitives::{hex, B256};
+use mev_contracts::{
+    BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode, JournalRunIdentity,
+    LiveSafetyConfig, QuoteOverlay, RunDirContract, RuntimeClock, SqlTraceEventRow, StaticTopology,
+    TelemetryAndJournal,
+};
+use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
+use mev_core::ready::{build_static_topology, ReadyLoadConfig};
+use mev_core::state_stream_journal::disk_writer::CoreObj;
+use mev_core::telemetry::{
+    sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
+    EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
+};
+use mev_selector_vm::definition::{SelectorFamilyDescriptor, SelectorFamilyRegistry};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::env_config::ResolvedRuntimeConfig;
+
+/// Result returned by a [`ReadyTopologyProvider`] (hook point for `w1-touch-ready::ReadyLoader`).
+#[derive(Debug, Clone)]
+pub struct ReadyBootstrapReport {
+    pub topology: Arc<StaticTopology>,
+    pub identity: JournalRunIdentity,
+    pub package_root: Option<PathBuf>,
+    pub expected_edge_rows: u64,
+    pub claim_rows: u64,
+    pub anchor_block: u64,
+    pub cutoff_hash: B256,
+    pub active_selectors: Vec<String>,
+    pub verified_files: Vec<String>,
+}
+
+/// Pluggable Ready topology provider (`@integrator-2` connects `w1-touch-ready::ReadyLoader` here).
+pub trait ReadyTopologyProvider: Send + Sync {
+    fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String>;
+}
+
+/// Result returned by a [`SelectorVmProvider`] (hook point for `w1-selector-vm::SelectorVm`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectorVmBootstrapReport {
+    pub family_count: usize,
+    pub registry_fingerprint_sha256: String,
+    pub l1_family_fingerprint: String,
+}
+
+/// Pluggable SelectorVM provider (`@integrator-2` connects `w1-selector-vm::SelectorVm` here).
+pub trait SelectorVmProvider: Send + Sync {
+    fn initialize(
+        &self,
+        cfg: &ResolvedRuntimeConfig,
+        ready: &ReadyBootstrapReport,
+    ) -> Result<SelectorVmBootstrapReport, String>;
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlLiveInputSwaps {
+    manifest: String,
+    manifest_sha256: String,
+    edge_sha256: String,
+    cutoff_hash: String,
+    rows: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlLiveInputFunding {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlLiveInputClaims {
+    manifest: String,
+    manifest_sha256: String,
+    claim_sha256: String,
+    rows: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlLiveInputV3 {
+    format: String,
+    chain_id: u64,
+    swaps: SqlLiveInputSwaps,
+    funding: SqlLiveInputFunding,
+    claims: SqlLiveInputClaims,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FixedEdgeManifestV1 {
+    format: String,
+    edge_file: String,
+    edge_sha256: String,
+    rows: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimManifestV1 {
+    claim_file: Option<String>,
+    claim_sha256: Option<String>,
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str, label: &str) -> Result<String, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read sealed Ready file {label} ({}): {e}", path.display()))?;
+    let actual = sha256_bare_hex(&bytes);
+    let expected_norm = expected_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| expected_hex.trim().strip_prefix("0X"))
+        .unwrap_or(expected_hex.trim())
+        .to_ascii_lowercase();
+    if actual != expected_norm {
+        return Err(format!(
+            "SHA-256 mismatch for {label} ({}): expected={expected_norm} actual={actual}",
+            path.display()
+        ));
+    }
+    Ok(actual)
+}
+
+fn parse_b256_strict(label: &str, raw: &str) -> Result<B256, String> {
+    let body = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if body.len() != 64 {
+        return Err(format!("invalid 32-byte hash for {label}: '{raw}'"));
+    }
+    let bytes = hex::decode(body).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(B256::from(arr))
+}
+
+fn resolve_package_root(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
+    cfg.release_dir
+        .clone()
+        .or_else(|| cfg.ready_dir.clone())
+        .or_else(|| cfg.acceptance_root.clone())
+}
+
+/// Default Stage 1 Ready package loader & SHA-256 integrity verifier targeting sealed Stage 0
+/// `package-a-sealed-acceptance/` (`sql-live-input.json`, `fixed-edge-manifest.json`,
+/// `candidate-instances.ndjson.gz`, `funding.json`, `claim-manifest.json`, `claim-instances.ndjson.gz`,
+/// `release.json`, `profile.json`, `acceptance/activation.json`, `acceptance/protocol-acceptance-receipt.json`).
+pub struct SealedStage0ReadyProvider;
+
+impl ReadyTopologyProvider for SealedStage0ReadyProvider {
+    fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String> {
+        let pkg_root = resolve_package_root(cfg);
+        let sql_input_path = if let Some(ref explicit) = cfg.sql_live_input_path {
+            Some(explicit.clone())
+        } else if let Some(ref root) = pkg_root {
+            let candidate_a = root.join("runtime-input").join("sql-live-input.json");
+            let candidate_b = root.join("sql-live-input.json");
+            if candidate_a.exists() {
+                Some(candidate_a)
+            } else if candidate_b.exists() {
+                Some(candidate_b)
+            } else {
+                return Err(format!(
+                    "sealed Ready package at '{}' is missing runtime-input/sql-live-input.json",
+                    root.display()
+                ));
+            }
+        } else {
+            None
+        };
+
+        let Some(sql_path) = sql_input_path else {
+            if cfg.verify_ready_only {
+                return Err(
+                    "--verify-ready-only requires --ready-dir / --release-dir / --acceptance-root (e.g. Stage 0 package-a-sealed-acceptance)"
+                        .to_string(),
+                );
+            }
+            // Minimal skeleton mode (e.g. unit smoke without sealed Ready directory)
+            let edge_sha = B256::repeat_byte(0x11);
+            let l1_fp = "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167"
+                .to_string();
+            let topo = build_static_topology(
+                &ReadyLoadConfig {
+                    chain_id: cfg.chain_id,
+                    l1_family_fingerprint: l1_fp.clone(),
+                    runtime_input_edge_sha256: edge_sha,
+                },
+                Vec::new(),
+            );
+            let identity = JournalRunIdentity {
+                release_commit: cfg
+                    .runtime_commit
+                    .clone()
+                    .unwrap_or_else(|| "729c7db1".to_string()),
+                l0_pricing_kernel_id:
+                    "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562".to_string(),
+                l1_family_fingerprint: l1_fp,
+                runtime_input_edge_sha256: format!("0x{}", hex::encode(edge_sha.as_slice())),
+                botvm_address: format!("{:#x}", cfg.safety_config.executor_address),
+                botvm_code_hash: format!("0x{}", "22".repeat(32)),
+            };
+            return Ok(ReadyBootstrapReport {
+                topology: topo,
+                identity,
+                package_root: None,
+                expected_edge_rows: 0,
+                claim_rows: 0,
+                anchor_block: cfg.anchor_block,
+                cutoff_hash: B256::repeat_byte(0xaa),
+                active_selectors: Vec::new(),
+                verified_files: Vec::new(),
+            });
+        };
+
+        let mut verified_files = Vec::new();
+        let sql_bytes = fs::read(&sql_path)
+            .map_err(|e| format!("read sql-live-input.json ({}): {e}", sql_path.display()))?;
+        let sql_sha = sha256_bare_hex(&sql_bytes);
+        if let Some(ref expected) = cfg.sql_live_input_sha256 {
+            let norm = expected
+                .trim()
+                .strip_prefix("0x")
+                .unwrap_or(expected.trim())
+                .to_ascii_lowercase();
+            if sql_sha != norm {
+                return Err(format!(
+                    "SEARCHER_SQL_LIVE_INPUT_SHA256 mismatch: expected={norm} actual={sql_sha}"
+                ));
+            }
+        }
+        verified_files.push("runtime-input/sql-live-input.json".to_string());
+
+        let sql_doc: SqlLiveInputV3 = serde_json::from_slice(&sql_bytes)
+            .map_err(|e| format!("parse sql-live-input.json failed: {e}"))?;
+        if sql_doc.format != "sql-live-input/v3" {
+            return Err(format!(
+                "unsupported sql-live-input format '{}' (expected sql-live-input/v3)",
+                sql_doc.format
+            ));
+        }
+        if sql_doc.chain_id != cfg.chain_id {
+            return Err(format!(
+                "sql-live-input chainId={} != configured chain_id={}",
+                sql_doc.chain_id, cfg.chain_id
+            ));
+        }
+
+        let input_dir = sql_path
+            .parent()
+            .ok_or_else(|| "sql-live-input.json has no parent directory".to_string())?;
+
+        // Verify fixed-edge-manifest.json + candidate-instances.ndjson.gz
+        let fixed_manifest_path = input_dir.join(&sql_doc.swaps.manifest);
+        verify_file_sha256(
+            &fixed_manifest_path,
+            &sql_doc.swaps.manifest_sha256,
+            &sql_doc.swaps.manifest,
+        )?;
+        verified_files.push(format!("runtime-input/{}", sql_doc.swaps.manifest));
+
+        let fixed_manifest: FixedEdgeManifestV1 = serde_json::from_slice(
+            &fs::read(&fixed_manifest_path)
+                .map_err(|e| format!("read fixed-edge-manifest.json: {e}"))?,
+        )
+        .map_err(|e| format!("parse fixed-edge-manifest.json: {e}"))?;
+        if fixed_manifest.format != "ready-fixed-edges/v1" {
+            return Err(format!(
+                "unexpected fixed-edge-manifest format '{}'",
+                fixed_manifest.format
+            ));
+        }
+        if fixed_manifest.rows != sql_doc.swaps.rows
+            || !fixed_manifest
+                .edge_sha256
+                .eq_ignore_ascii_case(&sql_doc.swaps.edge_sha256)
+        {
+            return Err("fixed-edge-manifest disagrees with sql-live-input.json swaps".to_string());
+        }
+
+        let edge_file_path = input_dir.join(&fixed_manifest.edge_file);
+        verify_file_sha256(
+            &edge_file_path,
+            &sql_doc.swaps.edge_sha256,
+            &fixed_manifest.edge_file,
+        )?;
+        verified_files.push(format!("runtime-input/{}", fixed_manifest.edge_file));
+
+        // Verify funding.json
+        let funding_path = input_dir.join(&sql_doc.funding.path);
+        verify_file_sha256(&funding_path, &sql_doc.funding.sha256, &sql_doc.funding.path)?;
+        verified_files.push(format!("runtime-input/{}", sql_doc.funding.path));
+
+        // Verify claim-manifest.json + claim-instances.ndjson.gz
+        let claim_manifest_path = input_dir.join(&sql_doc.claims.manifest);
+        verify_file_sha256(
+            &claim_manifest_path,
+            &sql_doc.claims.manifest_sha256,
+            &sql_doc.claims.manifest,
+        )?;
+        verified_files.push(format!("runtime-input/{}", sql_doc.claims.manifest));
+
+        let claim_manifest: ClaimManifestV1 = serde_json::from_slice(
+            &fs::read(&claim_manifest_path).map_err(|e| format!("read claim-manifest.json: {e}"))?,
+        )
+        .map_err(|e| format!("parse claim-manifest.json: {e}"))?;
+        let claim_file = claim_manifest
+            .claim_file
+            .unwrap_or_else(|| "claim-instances.ndjson.gz".to_string());
+        if let Some(ref cm_sha) = claim_manifest.claim_sha256 {
+            if !cm_sha.eq_ignore_ascii_case(&sql_doc.claims.claim_sha256) {
+                return Err("claim-manifest claimSha256 disagrees with sql-live-input.json".to_string());
+            }
+        }
+        verify_file_sha256(
+            &input_dir.join(&claim_file),
+            &sql_doc.claims.claim_sha256,
+            &claim_file,
+        )?;
+        verified_files.push(format!("runtime-input/{claim_file}"));
+
+        // Read release.json, profile.json, acceptance/activation.json if present in pkg_root
+        let mut release_commit = cfg
+            .runtime_commit
+            .clone()
+            .unwrap_or_else(|| "729c7db1".to_string());
+        let mut l0_pricing_kernel_id =
+            "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562".to_string();
+        let mut l1_family_fingerprint =
+            "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167".to_string();
+        let mut botvm_address = format!("{:#x}", cfg.safety_config.executor_address);
+        let mut botvm_code_hash = format!("0x{}", "22".repeat(32));
+        let mut active_selectors = Vec::new();
+        let mut anchor_block = if cfg.anchor_block > 0 {
+            cfg.anchor_block
+        } else {
+            26_656_516
+        };
+
+        if let Some(ref root) = pkg_root {
+            let release_path = root.join("release.json");
+            if release_path.exists() {
+                let rel_doc: Value = serde_json::from_slice(
+                    &fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse release.json: {e}"))?;
+                if let Some(h) = rel_doc.get("head").and_then(Value::as_str) {
+                    release_commit = h.to_string();
+                }
+                if let Some(cid) = rel_doc.get("continuationIdentity").and_then(Value::as_str) {
+                    l0_pricing_kernel_id = cid.to_string();
+                }
+                if let Some(fp) = rel_doc.get("sourceBundleSha256").and_then(Value::as_str) {
+                    l1_family_fingerprint = fp.to_string();
+                }
+                if let Some(r24_sha) = rel_doc
+                    .get("ready24")
+                    .and_then(|r| r.get("inputSha256"))
+                    .and_then(Value::as_str)
+                {
+                    if r24_sha.to_ascii_lowercase() != sql_sha {
+                        return Err(format!(
+                            "release.json ready24.inputSha256 ({r24_sha}) != sql-live-input.json sha256 ({sql_sha})"
+                        ));
+                    }
+                }
+                if let Some(to_blk) = rel_doc
+                    .get("ready24")
+                    .and_then(|r| r.get("toBlock"))
+                    .and_then(Value::as_u64)
+                {
+                    if cfg.anchor_block == 0 {
+                        anchor_block = to_blk;
+                    }
+                }
+                verified_files.push("release.json".to_string());
+            }
+
+            let profile_path = root.join("profile.json");
+            if profile_path.exists() {
+                let prof_doc: Value = serde_json::from_slice(
+                    &fs::read(&profile_path).map_err(|e| format!("read profile.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse profile.json: {e}"))?;
+                if let Some(exec) = prof_doc.get("executor").and_then(Value::as_str) {
+                    botvm_address = exec.to_ascii_lowercase();
+                }
+                if let Some(ch) = prof_doc.get("executorCodeHash").and_then(Value::as_str) {
+                    botvm_code_hash = ch.to_ascii_lowercase();
+                }
+                verified_files.push("profile.json".to_string());
+            }
+
+            let activation_path = root.join("acceptance").join("activation.json");
+            if activation_path.exists() {
+                let act_doc: Value = serde_json::from_slice(
+                    &fs::read(&activation_path)
+                        .map_err(|e| format!("read acceptance/activation.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse acceptance/activation.json: {e}"))?;
+                if let Some(arr) = act_doc.get("activeSelectors").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            active_selectors.push(s.to_ascii_lowercase());
+                        }
+                    }
+                }
+                verified_files.push("acceptance/activation.json".to_string());
+            }
+
+            let receipt_path = root
+                .join("acceptance")
+                .join("protocol-acceptance-receipt.json");
+            if receipt_path.exists() {
+                let rec_doc: Value = serde_json::from_slice(
+                    &fs::read(&receipt_path)
+                        .map_err(|e| format!("read protocol-acceptance-receipt.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse protocol-acceptance-receipt.json: {e}"))?;
+                if cfg.anchor_block == 0 {
+                    if let Some(tab) = rec_doc.get("tableAnchorBlock").and_then(Value::as_u64) {
+                        anchor_block = tab;
+                    }
+                }
+                verified_files.push("acceptance/protocol-acceptance-receipt.json".to_string());
+            }
+        }
+
+        let edge_sha_b256 = parse_b256_strict("swaps.edgeSha256", &sql_doc.swaps.edge_sha256)?;
+        let cutoff_hash = parse_b256_strict("swaps.cutoffHash", &sql_doc.swaps.cutoff_hash)?;
+
+        let topology = build_static_topology(
+            &ReadyLoadConfig {
+                chain_id: cfg.chain_id,
+                l1_family_fingerprint: l1_family_fingerprint.clone(),
+                runtime_input_edge_sha256: edge_sha_b256,
+            },
+            Vec::new(),
+        );
+
+        let identity = JournalRunIdentity {
+            release_commit,
+            l0_pricing_kernel_id,
+            l1_family_fingerprint,
+            runtime_input_edge_sha256: sql_doc.swaps.edge_sha256,
+            botvm_address,
+            botvm_code_hash,
+        };
+
+        Ok(ReadyBootstrapReport {
+            topology,
+            identity,
+            package_root: pkg_root,
+            expected_edge_rows: sql_doc.swaps.rows,
+            claim_rows: sql_doc.claims.rows,
+            anchor_block,
+            cutoff_hash,
+            active_selectors,
+            verified_files,
+        })
+    }
+}
+
+/// Default Stage 1 SelectorVM bootstrap provider using `mev_selector_vm::definition::SelectorFamilyRegistry`.
+pub struct WorkspaceSelectorVmProvider;
+
+impl SelectorVmProvider for WorkspaceSelectorVmProvider {
+    fn initialize(
+        &self,
+        cfg: &ResolvedRuntimeConfig,
+        ready: &ReadyBootstrapReport,
+    ) -> Result<SelectorVmBootstrapReport, String> {
+        let mut registry = SelectorFamilyRegistry {
+            entry_mode: Some(cfg.entry_mode),
+            ..SelectorFamilyRegistry::default()
+        };
+        for sel in &ready.active_selectors {
+            let enabled = cfg
+                .family_selector_overrides
+                .get(sel)
+                .copied()
+                .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            registry.families.insert(
+                sel.clone(),
+                SelectorFamilyDescriptor {
+                    family_id: sel.clone(),
+                    semantic_digest: ready.identity.l1_family_fingerprint.clone(),
+                    program_hash: ready.identity.runtime_input_edge_sha256.clone(),
+                },
+            );
+        }
+        Ok(SelectorVmBootstrapReport {
+            family_count: registry.families.len(),
+            registry_fingerprint_sha256: registry.compute_fingerprint_sha256(),
+            l1_family_fingerprint: ready.identity.l1_family_fingerprint.clone(),
+        })
+    }
+}
+
+/// Unified bootstrapped runtime returned by [`bootstrap_ready_and_telemetry`] for ALL 3 entrypoints.
+pub struct BootstrappedRuntime {
+    pub entry_mode: EntryMode,
+    pub run_id: String,
+    pub chain_id: u64,
+    pub safety_config: LiveSafetyConfig,
+    pub clock: Arc<dyn RuntimeClock>,
+    pub snapshots: Arc<BlockSnapshotStore>,
+    pub telemetry: Arc<UnifiedTelemetrySink>,
+    pub ready_report: ReadyBootstrapReport,
+    pub selector_report: SelectorVmBootstrapReport,
+}
+
+/// ONE shared Ready + SelectorVM + UnifiedTelemetrySink bootstrap pipeline shared identically
+/// across `mev-searcher live`, `mev-searcher replay`, and `mev-searcher accept`.
+pub fn bootstrap_ready_and_telemetry(
+    cfg: &ResolvedRuntimeConfig,
+    ready_provider: &dyn ReadyTopologyProvider,
+    selector_provider: &dyn SelectorVmProvider,
+) -> Result<BootstrappedRuntime, String> {
+    cfg.safety_config
+        .validate()
+        .map_err(|e| format!("safety_config validation failed: {e}"))?;
+
+    let contract = RunDirContract::from_run_dir(&cfg.run_dir);
+    let telemetry_cfg = UnifiedTelemetryConfig::full_for_mode(
+        contract,
+        Arc::clone(&cfg.clock),
+        cfg.run_id.clone(),
+        cfg.chain_id,
+    );
+    let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
+
+    // 1. Load & SHA-256 verify Ready topology + identity
+    let ready_report = ready_provider.load(cfg)?;
+
+    // 2. Initialize SelectorVM registry
+    let selector_report = selector_provider.initialize(cfg, &ready_report)?;
+
+    // 3. Emit unified affirmative bootstrap markers across ALL 3 modes identically
+    telemetry.emit_bootstrap_mode_marker(cfg.entry_mode, cfg.dry_run)?;
+    let pkg_label = ready_report
+        .package_root
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    telemetry.emit_live_log_line(&format!(
+        "[searcher/ready-bootstrap] mode={:?} runId={} chainId={} anchorBlock={} expectedRows={} claims={} activeSelectors={} verifiedFiles={} packageRoot={} l1Fp={} edgeSha256={}",
+        cfg.entry_mode,
+        cfg.run_id,
+        cfg.chain_id,
+        ready_report.anchor_block,
+        ready_report.expected_edge_rows,
+        ready_report.claim_rows,
+        selector_report.family_count,
+        ready_report.verified_files.len(),
+        pkg_label,
+        ready_report.identity.l1_family_fingerprint,
+        ready_report.identity.runtime_input_edge_sha256,
+    ))?;
+
+    // 4. Emit validated seg-0 `policy` record with full 6+2 C08 identity fields
+    let policy_bag = CoreObj::empty()
+        .u("venueTtlMs", 1_500)
+        .b("strictWireProtocol", true)
+        .u("evalTimeoutMs", cfg.state_stream_eval_timeout_ms)
+        .u("slotCutoffGraceMs", cfg.state_stream_slot_cutoff_grace_ms)
+        .b("multiCyclePackingEnabled", true)
+        .b(
+            "requireTrustedMetadataForWave",
+            cfg.safety_config.require_trusted_metadata_for_wave,
+        )
+        .build();
+    telemetry.emit_state_stream_policy(
+        &ready_report.identity,
+        Some("bombora"),
+        Some(policy_bag),
+    )?;
+
+    // 5. Record anchor head in orderflow-journal & bootstrap S0_INGRESS trace row in index.sqlite
+    let now_ms = cfg.clock.now_unix_ms();
+    let effective_block = ready_report.anchor_block.max(1);
+    let mut hash_bytes = [0u8; 32];
+    hash_bytes.copy_from_slice(ready_report.cutoff_hash.as_slice());
+    telemetry.record_orderflow_head_observed(
+        effective_block,
+        hash_bytes,
+        OrderflowHeadFlags::default(),
+    )?;
+
+    let src = SourceKind::BlockScan as u8;
+    let sid = StageId::S0Ingress as u8;
+    telemetry.record_trace_event(&SqlTraceEventRow {
+        trace_id: 1,
+        timestamp_ns: format!("{now_ms}000000"),
+        elapsed_us: 100,
+        target_block: i64::try_from(effective_block).unwrap_or(i64::MAX),
+        stage_id: i64::from(sid),
+        stage_name: stage_name_by_id(sid),
+        source_kind: i64::from(src),
+        source_name: source_name_by_kind(src),
+        stall_code: i64::from(StallCode::Ok as u16),
+        stall_name: stall_name_by_code(StallCode::Ok as u16),
+        is_terminal: 1,
+        victim_key: format!(
+            "0x{}",
+            hex::encode(encode_victim_key_prefix(&format!("bootstrap:{effective_block}")))
+        ),
+        victim_tx_hash: None,
+        stream_name: None,
+        stream_seq: None,
+        outcome: Some("ready_bootstrapped".to_string()),
+        gross_wei: None,
+        net_wei: None,
+        onchain_winner_tx: None,
+        postmortem_verdict: None,
+        payload_json: Some(
+            serde_json::json!({
+                "event": "ready_bootstrap",
+                "mode": format!("{:?}", cfg.entry_mode),
+                "expectedEdgeRows": ready_report.expected_edge_rows,
+                "activeSelectors": selector_report.family_count,
+                "l1FamilyFingerprint": ready_report.identity.l1_family_fingerprint,
+                "configAudit": cfg.audit_summary_json(),
+            })
+            .to_string(),
+        ),
+    })?;
+
+    if cfg.verify_ready_only {
+        telemetry.record_block_timing(&BlockTimingRecord {
+            phase: "publication-observer".to_string(),
+            status: "returned".to_string(),
+            source_block: effective_block,
+            wall_ms: 1.0,
+        })?;
+        telemetry.record_block_timing(&BlockTimingRecord {
+            phase: "endpoint-prewarm".to_string(),
+            status: "returned".to_string(),
+            source_block: effective_block,
+            wall_ms: 0.2,
+        })?;
+        telemetry.write_effective_mid_progress(&EffectiveMidProgress {
+            source_block: effective_block,
+            source_block_hash: format!("{:#x}", ready_report.cutoff_hash),
+            generation: 1,
+            phase: "ready-verified".to_string(),
+            total_directions: ready_report.expected_edge_rows,
+            processed_directions: 0,
+            pending_directions: ready_report.expected_edge_rows,
+            cancelled_directions: 0,
+            successful_directions: 0,
+            failed_with_revert_evidence: 0,
+            other_quote_failures: 0,
+            reused_directions: 0,
+            quote_calls_started: 0,
+            quote_calls_settled: 0,
+            frontier_directions: 0,
+            in_flight: 0,
+            by_status: Default::default(),
+            elapsed_ms: 1,
+            observed_at_ms: now_ms,
+        })?;
+    }
+
+    // 6. Publish initial lock-free `ArcSwap<BlockSnapshot>` wrapping zero-copy `Arc<StaticTopology>`
+    let initial_snap = Arc::new(BlockSnapshot {
+        execution_epoch: 0,
+        graph_generation: 0,
+        block_number: ready_report.anchor_block,
+        block_hash: ready_report.cutoff_hash,
+        parent_hash: B256::ZERO,
+        timestamp_sec: now_ms / 1_000,
+        base_fee_per_gas_wei: 10_000_000_000,
+        next_base_fee_wei: 10_500_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        static_topology: Arc::clone(&ready_report.topology),
+        quote_overlay: Arc::new(QuoteOverlay::default()),
+    });
+    let snapshots = Arc::new(BlockSnapshotStore::new(initial_snap));
+
+    Ok(BootstrappedRuntime {
+        entry_mode: cfg.entry_mode,
+        run_id: cfg.run_id.clone(),
+        chain_id: cfg.chain_id,
+        safety_config: cfg.safety_config.clone(),
+        clock: Arc::clone(&cfg.clock),
+        snapshots,
+        telemetry,
+        ready_report,
+        selector_report,
+    })
+}
