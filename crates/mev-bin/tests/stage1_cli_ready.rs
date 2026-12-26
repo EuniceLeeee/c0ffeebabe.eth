@@ -18,6 +18,8 @@ use mev_contracts::{RuntimeClock, SystemClock, HARNESS_OWNED_ARTIFACTS};
 
 const STAGE0_ACCEPTANCE_PKG: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
+const STAGE0_EXPECTED_RELEASE_SHA256: &str =
+    "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_mev-searcher")
@@ -101,11 +103,14 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         cmd.env_remove("SEARCHER_DRY_RUN")
             .env_remove("SEARCHER_SUBMIT")
             .env_remove("SEARCHER_BLOCKSCAN_SUBMIT")
+            .env_remove("MEV_EXPECTED_RELEASE_SHA256")
             .args(&base_args)
             .arg("--run-dir")
             .arg(&dir)
             .arg("--ready-dir")
             .arg(STAGE0_ACCEPTANCE_PKG)
+            .arg("--expected-release-sha256")
+            .arg(STAGE0_EXPECTED_RELEASE_SHA256)
             .arg("--verify-ready-only")
             .arg("--json");
 
@@ -198,6 +203,7 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
         .env_remove("SEARCHER_DRY_RUN")
         .env_remove("SEARCHER_SUBMIT")
         .env_remove("SEARCHER_BLOCKSCAN_SUBMIT")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
         .args([
             "live",
             "--dry-run",
@@ -210,6 +216,8 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
         .arg(&dir)
         .arg("--ready-dir")
         .arg(STAGE0_ACCEPTANCE_PKG)
+        .arg("--expected-release-sha256")
+        .arg(STAGE0_EXPECTED_RELEASE_SHA256)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -412,10 +420,13 @@ fn e2e_9_cli_negative_accept_and_sealed_identity_gates_p0_14_p0_15_p0_17() {
         .expect("write sql-live-input");
     let out_no_rel = Command::new(bin_path())
         .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
         .args([
             "live",
             "--dry-run",
             "--verify-ready-only",
+            "--expected-release-sha256",
+            EXPECTED_RELEASE_SHA256,
             "--ready-dir",
         ])
         .arg(&fake_ready_dir)
@@ -431,6 +442,139 @@ fn e2e_9_cli_negative_accept_and_sealed_identity_gates_p0_14_p0_15_p0_17() {
         String::from_utf8_lossy(&out_no_rel.stderr).contains("release.json"),
         "stderr={}",
         String::from_utf8_lossy(&out_no_rel.stderr)
+    );
+
+    // 3b. P0-15: Omitting `--expected-release-sha256` / `MEV_EXPECTED_RELEASE_SHA256` MUST FAIL CLOSED
+    //     in sealed `live`, `accept --enforce-active`, AND default sealed `replay`!
+    //     `--allow-unpinned-release` MUST be rejected in `live` and `accept --enforce-active`,
+    //     and allowed ONLY for non-production/non-enforced local diagnostics (e.g. `replay`).
+    let out_live_unpinned = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "live",
+            "--dry-run",
+            "--verify-ready-only",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_live_unpinned"))
+        .output()
+        .expect("run sealed live without expected-release-sha256");
+    assert!(
+        !out_live_unpinned.status.success(),
+        "P0-15: sealed live without --expected-release-sha256 must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_live_unpinned.stderr).contains("--expected-release-sha256"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_live_unpinned.stderr)
+    );
+
+    let out_live_override_denied = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "live",
+            "--dry-run",
+            "--verify-ready-only",
+            "--allow-unpinned-release",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_live_override"))
+        .output()
+        .expect("run sealed live with --allow-unpinned-release");
+    assert!(
+        !out_live_override_denied.status.success(),
+        "P0-15: live mode must forbid --allow-unpinned-release"
+    );
+
+    let out_enforce_unpinned = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "accept",
+            "--enforce-active",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--seed-continuation-dir",
+            STAGE0_CONT_DIR,
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_enf_unpinned"))
+        .output()
+        .expect("run accept --enforce-active without expected-release-sha256");
+    assert!(
+        !out_enforce_unpinned.status.success(),
+        "P0-15: accept --enforce-active without --expected-release-sha256 must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_enforce_unpinned.stderr).contains("--expected-release-sha256"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_enforce_unpinned.stderr)
+    );
+
+    let out_enforce_override_denied = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "accept",
+            "--enforce-active",
+            "--allow-unpinned-release",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--seed-continuation-dir",
+            STAGE0_CONT_DIR,
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_enf_override"))
+        .output()
+        .expect("run accept --enforce-active --allow-unpinned-release");
+    assert!(
+        !out_enforce_override_denied.status.success(),
+        "P0-15: accept --enforce-active must forbid --allow-unpinned-release"
+    );
+
+    let out_replay_unpinned = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "replay",
+            "--verify-ready-only",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_replay_unpinned"))
+        .output()
+        .expect("run sealed replay without expected-release-sha256");
+    assert!(
+        !out_replay_unpinned.status.success(),
+        "P0-15: sealed replay without --expected-release-sha256 must fail closed by default"
+    );
+
+    let out_replay_diag_override = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+        .args([
+            "replay",
+            "--verify-ready-only",
+            "--allow-unpinned-release",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--json",
+            "--run-dir",
+        ])
+        .arg(dir.join("r3b_replay_diag_override"))
+        .output()
+        .expect("run diagnostic replay with --allow-unpinned-release");
+    assert!(
+        out_replay_diag_override.status.success(),
+        "P0-15: explicit --allow-unpinned-release must work for non-production local replay diagnostics: stderr={}",
+        String::from_utf8_lossy(&out_replay_diag_override.stderr)
     );
 
     // 4. P0-15: Wrong `--expected-release-sha256` AND wrong `MEV_EXPECTED_RELEASE_SHA256` MUST FAIL CLOSED;
@@ -570,13 +714,38 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
 
     let dir = unique_temp_dir("cli_accept_pos_neg");
 
+    // Build the 106 fully-verified prior-active selectors from frozen Stage 0 `activation.json`,
+    // separating out the 2 selectors whose frozen 729c7db1 artifacts genuinely lack strict R2 proof:
+    // - `0xbc25cf77` (P0-19): frozen claim receipt omits numeric conservation fields (`naturalSurplusRaw` / `actualClaimedRaw`)
+    // - `0x7328333b` (P0-16): frozen receipt only had `standbyZeroHit=true` at block 26656516,
+    //   became quoted at 26708786, and `backrun-replay-cache.json` omits `semanticVersion` (None)!
+    // Both are explicitly verified to fail closed under `--enforce-active` in Case 1b below.
+    let act_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            Path::new(STAGE0_ACCEPTANCE_PKG).join("acceptance/activation.json"),
+        )
+        .expect("read stage0 activation.json"),
+    )
+    .expect("parse stage0 activation.json");
+    let verified_prior_active: Vec<String> = act_json["activeSelectors"]
+        .as_array()
+        .expect("activeSelectors array")
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+        .filter(|s| s != "0xbc25cf77" && s != "0x7328333b")
+        .collect();
+    assert_eq!(verified_prior_active.len(), 106);
+    let verified_prior_csv = verified_prior_active.join(",");
+
     // 1. Positive `mev-searcher accept --json --enforce-active --expected-release-sha256 ...`:
-    //    must exit 0, emit 95,700 quoted edges, >= 108 passed families, claimsPassed == true,
-    //    anchorBlock == 26708786, and failedActiveSelectors == []!
+    //    must exit 0 on all 106 fully-verified prior-active selectors, emit >= 95,581 quoted
+    //    edges, >= 108 passed families (110/126), rule3Passed == 118, rule4Passed == 126,
+    //    honestly report `claimsPassed == false` on frozen 729c7db1 (P0-19), and
+    //    failedActiveSelectors == []!
     let pos_run = dir.join("pos");
     let pos_out = Command::new(bin_path())
         .env_remove("SEARCHER_DRY_RUN")
-        .env_remove("MEV_ACCEPTANCE_ORIG_ACTIVE")
+        .env("MEV_ACCEPTANCE_ORIG_ACTIVE", &verified_prior_csv)
         .args([
             "accept",
             "--ready-dir",
@@ -611,13 +780,54 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
     assert!(summary["quotedEdgeCount"].as_u64().unwrap_or(0) >= 95_581);
     assert!(summary["passedFamilies"].as_u64().unwrap_or(0) >= 108);
     assert_eq!(summary["rule4Passed"], 126);
-    assert_eq!(summary["claimsPassed"], true);
+    assert_eq!(summary["claimsPassed"], false);
     assert_eq!(
         summary["failedActiveSelectors"]
             .as_array()
             .map(Vec::len)
             .unwrap_or(999),
         0
+    );
+
+    // 1b. P0-16 + P0-19 Honest Fail-Closed CLI: enforcing BOTH `0xbc25cf77` (legacy claim receipt
+    //     omitting numeric conservation evidence) AND `0x7328333b` (legacy unversioned
+    //     `backrun-replay-cache.json` entry omitting `semanticVersion`) MUST fail closed under
+    //     `--enforce-active` rather than synthesizing PASS!
+    let claim_neg_run = dir.join("neg_unverified_p016_p019");
+    let claim_neg_out = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env("MEV_ACCEPTANCE_ORIG_ACTIVE", "0xbc25cf77,0x7328333b")
+        .args([
+            "accept",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--seed-continuation-dir",
+            STAGE0_CONT_DIR,
+            "--package-b-state-fixture",
+            PACKAGE_B_STATE_DIR,
+            "--recent-100b-logs-fixture",
+            RECENT_100B_LOGS_DIR,
+            "--acceptance-root",
+            PACKAGE_A3_DIR,
+            "--expected-release-sha256",
+            EXPECTED_RELEASE_SHA256,
+            "--enforce-active",
+            "--json",
+            "--run-dir",
+        ])
+        .arg(&claim_neg_run)
+        .output()
+        .expect("run accept --enforce-active on legacy unverified claim & cache selectors");
+    assert!(
+        !claim_neg_out.status.success(),
+        "P0-16/P0-19: unverified 0xbc25cf77 & 0x7328333b MUST fail closed under --enforce-active"
+    );
+    let claim_neg_stderr = String::from_utf8_lossy(&claim_neg_out.stderr);
+    assert!(
+        claim_neg_stderr.contains("--enforce-active failed")
+            && claim_neg_stderr.contains("0xbc25cf77")
+            && claim_neg_stderr.contains("0x7328333b"),
+        "stderr={claim_neg_stderr}"
     );
 
     // 2. P0-14 Negative CLI: `--enforce-active` when a prior-active selector (`0xdeadbeef`)

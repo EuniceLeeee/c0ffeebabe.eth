@@ -261,8 +261,28 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
                 ));
             }
             let selector_native_root = resolve_selector_native_root(cfg, Some(root))?;
+            // P0-15 defense-in-depth: sealed mode ALWAYS requires an external SHA-256 pin unless
+            // explicitly opted into `--allow-unpinned-release` in non-enforced local/dev mode
+            // (NEVER permitted in `live` or `accept --enforce-active`).
+            let effective_expected_sha256 = match cfg.expected_release_sha256.clone() {
+                Some(sha) => sha,
+                None => {
+                    if cfg.entry_mode == EntryMode::Live
+                        || cfg.enforce_active
+                        || !cfg.allow_unpinned_release
+                    {
+                        return Err(format!(
+                            "sealed Ready package at '{}' requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256 (P0-15 fail-closed)",
+                            root.display()
+                        ));
+                    }
+                    mev_core::ready::sealed_package::compute_unpinned_release_sha256_diagnostic(
+                        root,
+                    )?
+                }
+            };
             let load_opts = SealedPackageLoadOptions {
-                expected_release_sha256: cfg.expected_release_sha256.clone(),
+                expected_release_sha256: Some(effective_expected_sha256),
                 ..SealedPackageLoadOptions::default()
             };
             let loaded = load_ready_runtime(

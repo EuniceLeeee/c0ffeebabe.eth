@@ -2991,11 +2991,17 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
     );
 
     // -----------------------------------------------------------------------
-    // 2. P0-13: Bind template.max_amount_in to concrete chosen0 + unified checked batch
+    // 2. P0-13 + N04: Bind template.max_amount_in to chosen0, enforce effective_route_cap
+    //    across funding re-selection, and verify template route identity!
     // -----------------------------------------------------------------------
     let one_weth = BigInt::from(1_000_000_000_000_000_000u128);
+    let five_weth = BigInt::from(5_000_000_000_000_000_000u128);
     let ten_weth = BigInt::from(10_000_000_000_000_000_000u128);
     let eleven_weth = BigInt::from(11_000_000_000_000_000_000u128);
+    let twelve_weth = BigInt::from(12_000_000_000_000_000_000u128);
+    let fifteen_weth = BigInt::from(15_000_000_000_000_000_000u128);
+    let twenty_weth = BigInt::from(20_000_000_000_000_000_000u128);
+    let thirty_weth = BigInt::from(30_000_000_000_000_000_000u128);
     let fifty_weth = BigInt::from(50_000_000_000_000_000_000u128);
     let hundred_weth = BigInt::from(100_000_000_000_000_000_000u128);
 
@@ -3030,6 +3036,30 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
             token_out: weth.clone(),
             instance_key: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
             resources: vec![addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_uv4_weth_usdt".to_string(),
+            pool_address: addr_hex(ADDR_UNISWAP_V4_POOL_MANAGER),
+            token_in: weth.clone(),
+            token_out: usdt.clone(),
+            instance_key: format!("v4:{}", addr_hex(ADDR_UNISWAP_V4_POOL_MANAGER)),
+            resources: vec![addr_hex(ADDR_UNISWAP_V4_POOL_MANAGER)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_uv3_usdt_weth".to_string(),
+            pool_address: "0x11b815efb8f581194ae79006d24e0d814b7697f6".to_string(),
+            token_in: usdt.clone(),
+            token_out: weth.clone(),
+            instance_key: "0x11b815efb8f581194ae79006d24e0d814b7697f6".to_string(),
+            resources: vec!["0x11b815efb8f581194ae79006d24e0d814b7697f6".to_string()],
             conflict_resources: Vec::new(),
             leaves_standing_position: false,
             is_dynamic_rfq: false,
@@ -3096,6 +3126,121 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
         !cd_50.windows(20).any(|w| w == morpho_bytes),
         "50 WETH calldata MUST NOT target capped P1 Morpho"
     );
+
+    // Astra Round 2 exact P0-13 counterexample:
+    // P1 = 10 WETH, P2 = 100 WETH, known_max_flash_amount = 20 WETH, probe = 1 WETH:
+    // - template records max_amount_in = 10 WETH, max_flash_amount = 20 WETH
+    // - req = 50 WETH with route_cap = None MUST FAIL (strictly enforces 20 WETH route cap!)
+    // - req = 15 WETH with route_cap = None MUST SUCCEED and re-select P2 (Balancer)!
+    // - req = 5 WETH with route_cap = None MUST SUCCEED and patch P1 (Morpho) in O(1)!
+    // - tighter caller route_cap = Some(12 WETH) rejects 15 WETH; looser route_cap = Some(50 WETH)
+    //   still respects tighter template max_flash_amount = 20 WETH and rejects 30 WETH!
+    let capped_tpl = two_tier_compiler
+        .compile_cycle_template_only(&CompileCycleTemplateInput {
+            edge_ids: cycle_edges.clone(),
+            source_block_hash: BLOCK_26708683_HASH.to_string(),
+            compiler_authority_epoch: 1,
+            already_rotated: Some(true),
+            known_max_flash_amount: Some(twenty_weth.clone()),
+            known_max_flash_amount_weth: Some(twenty_weth.clone()),
+            probe_amount_in: Some(one_weth.clone()),
+            probe_amount_in_weth: None,
+            amounts: vec![one_weth.clone()],
+            profit_tail_edge_id: None,
+        })
+        .expect("20-WETH route-capped P1 template");
+    assert_eq!(capped_tpl.funding_id.as_deref(), Some("morpho-v1"));
+    assert_eq!(capped_tpl.max_amount_in, ten_weth);
+    assert_eq!(capped_tpl.max_flash_amount, twenty_weth);
+
+    let err_bypass_50 = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&capped_tpl), &cycle_edges, &fifty_weth, None, None)
+        .expect_err("P0-13: 50 WETH with route_cap=None MUST NOT bypass tpl.max_flash_amount=20 WETH");
+    assert!(
+        err_bypass_50.contains("route cap"),
+        "expected route cap rejection error, got: {err_bypass_50}"
+    );
+    let err_looser_cap_30 = two_tier_compiler
+        .compile_or_patch_cycle_amount(
+            Some(&capped_tpl),
+            &cycle_edges,
+            &thirty_weth,
+            Some(&fifty_weth),
+            None,
+        )
+        .expect_err("P0-13: looser caller route_cap=50 MUST NOT override tighter tpl.max_flash_amount=20");
+    assert!(err_looser_cap_30.contains("route cap"), "{err_looser_cap_30}");
+
+    let (cd_15, fs_15, fid_15) = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&capped_tpl), &cycle_edges, &fifteen_weth, None, None)
+        .expect("P0-13: 15 WETH <= 20 WETH route cap MUST re-select P2 Balancer");
+    assert_eq!(fid_15.as_deref(), Some("balancer-v2"));
+    assert_eq!(fs_15, "balancer-v2");
+    assert!(cd_15.windows(20).any(|w| w == bal_vault_bytes));
+    assert!(!cd_15.windows(20).any(|w| w == morpho_bytes));
+
+    let err_tighter_cap_15 = two_tier_compiler
+        .compile_or_patch_cycle_amount(
+            Some(&capped_tpl),
+            &cycle_edges,
+            &fifteen_weth,
+            Some(&twelve_weth),
+            None,
+        )
+        .expect_err("P0-13: tighter caller route_cap=12 MUST reject 15 WETH");
+    assert!(err_tighter_cap_15.contains("route cap"), "{err_tighter_cap_15}");
+
+    let (cd_5, fs_5, fid_5) = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&capped_tpl), &cycle_edges, &five_weth, None, None)
+        .expect("P0-13: 5 WETH <= 10 WETH P1 cap MUST patch P1 template");
+    assert_eq!(fid_5.as_deref(), Some("morpho-v1"));
+    assert_eq!(fs_5, "morpho-v1");
+    assert!(cd_5.windows(20).any(|w| w == morpho_bytes));
+
+    // Astra Round 2 exact N04 counterexample:
+    // Passing Route A's valid template alongside Route B's `edge_ids` MUST return Err("template route mismatch ...")
+    // on BOTH the patch path (amount <= max_amount_in) AND the re-compile path (amount > max_amount_in),
+    // and passing a mismatched `profit_tail_edge_id` MUST ALSO return Err("template route mismatch ...")!
+    let route_b_edges = vec!["e_uv4_weth_usdt".to_string(), "e_uv3_usdt_weth".to_string()];
+    let err_n04_patch = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&capped_tpl), &route_b_edges, &one_weth, None, None)
+        .expect_err("N04: Route A template + Route B edges (patch path) MUST fail closed");
+    assert!(
+        err_n04_patch.contains("template route mismatch"),
+        "expected template route mismatch error, got: {err_n04_patch}"
+    );
+    let err_n04_recompile = two_tier_compiler
+        .compile_or_patch_cycle_amount(
+            Some(&capped_tpl),
+            &route_b_edges,
+            &fifteen_weth,
+            None,
+            None,
+        )
+        .expect_err("N04: Route A template + Route B edges (recompile path) MUST fail closed");
+    assert!(
+        err_n04_recompile.contains("template route mismatch"),
+        "expected template route mismatch error, got: {err_n04_recompile}"
+    );
+    let err_n04_tail = two_tier_compiler
+        .compile_or_patch_cycle_amount(
+            Some(&capped_tpl),
+            &cycle_edges,
+            &one_weth,
+            None,
+            Some("e_uv3_usdc_weth"),
+        )
+        .expect_err("N04: mismatched profit_tail_edge_id MUST fail closed");
+    assert!(
+        err_n04_tail.contains("template route mismatch"),
+        "expected template route mismatch error on profit_tail_edge_id, got: {err_n04_tail}"
+    );
+    // Same directed cycle under cyclic rotation (`[e2, e1]` of `[e1, e2]`) MUST match cleanly!
+    let rotated_a_edges = vec!["e_uv3_usdc_weth".to_string(), "e_uv2_weth_usdc".to_string()];
+    let (_, fs_rot, _) = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&capped_tpl), &rotated_a_edges, &one_weth, None, None)
+        .expect("cyclic rotation of same directed cycle must match template");
+    assert_eq!(fs_rot, "morpho-v1");
 
     // Batch [1 WETH, 50 WETH] across P1 (10 WETH) + P2 (100 WETH):
     // 1 WETH uses P1 (Morpho), 50 WETH automatically re-selects P2 (Balancer)!
@@ -3484,6 +3629,25 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
                 protocol_action: Some("borrow".to_string()),
                 edge_kind: "credit".to_string(),
             },
+            // Astra Round 2 N05 exact counterexample:
+            // slot_kind=flash, conversion=false, leaves_standing_position=false, is_standby=false
+            // MUST be excluded by exit_edges_from_block_snapshot() identically to UnifiedEnumTable!
+            StaticEdgeRecord {
+                edge_id: "e_flash_non_conversion_usdc_weth".to_string(),
+                pool_address: Address::repeat_byte(0xff),
+                instance_key: format!("{:#x}", Address::repeat_byte(0xff)),
+                token_in: ADDR_USDC,
+                token_out: ADDR_WETH,
+                state_resource_key: "pool:flash-nonconv".to_string(),
+                conflict_resources: vec!["pool:flash-nonconv".to_string()],
+                is_standby: false,
+                is_protocol: false,
+                conversion: false,
+                leaves_standing_position: false,
+                slot_kind: "flash".to_string(),
+                protocol_action: None,
+                edge_kind: "flash".to_string(),
+            },
         ],
     );
     let mut quotes = ShardedQuoteMap::new();
@@ -3510,6 +3674,13 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
     );
     quotes.insert(
         "e_standing_usdc_weth".to_string(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(COARSE_STABLE_6DEC[2]),
+            amount_out_raw: U256::from(COARSE_WETH_WEI[2] * 99),
+        },
+    );
+    quotes.insert(
+        "e_flash_non_conversion_usdc_weth".to_string(),
         EdgeQuoteEntry {
             amount_in_raw: U256::from(COARSE_STABLE_6DEC[2]),
             amount_out_raw: U256::from(COARSE_WETH_WEI[2] * 99),
@@ -3548,10 +3719,16 @@ fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
     assert_eq!(
         snap_exit_edges.len(),
         2,
-        "exit_edges_from_block_snapshot MUST include active edges and exclude disabled/standing edges"
+        "exit_edges_from_block_snapshot MUST include active conversion edges and exclude disabled/standing/non-conversion edges"
     );
     assert!(snap_exit_edges.iter().all(|e| e.edge_id != "e_disabled_usdc_weth"));
     assert!(snap_exit_edges.iter().all(|e| e.edge_id != "e_standing_usdc_weth"));
+    assert!(
+        snap_exit_edges
+            .iter()
+            .all(|e| e.edge_id != "e_flash_non_conversion_usdc_weth"),
+        "N05: conversion=false flash edge MUST be excluded by exit_edges_from_block_snapshot()"
+    );
 
     let settlement_set = BTreeSet::from([weth.clone()]);
     // 2-hop DAI -> USDC -> WETH candidate selected directly from BlockSnapshot!

@@ -179,12 +179,28 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                         p.is_dir().then_some(p)
                     })
             };
+            // P0-15 defense-in-depth: formal acceptance requires pinned `expected_release_sha256`
+            // by default (and unconditionally under `--enforce-active`).
+            let effective_expected_sha256 = match cfg.expected_release_sha256.clone() {
+                Some(sha) => sha,
+                None => {
+                    if cfg.enforce_active || !cfg.allow_unpinned_release {
+                        return Err(format!(
+                            "formal acceptance on '{}' requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256 (P0-15 fail-closed)",
+                            sealed_package_dir.display()
+                        ));
+                    }
+                    mev_core::ready::sealed_package::compute_unpinned_release_sha256_diagnostic(
+                        &sealed_package_dir,
+                    )?
+                }
+            };
             let accept_cfg = ProtocolAcceptanceConfig {
                 sealed_package_dir: sealed_package_dir.clone(),
                 venues_root: venues_root.clone(),
                 continuation_dir: continuation_dir.clone(),
                 output_dir: cfg.run_dir.clone(),
-                expected_release_sha256: cfg.expected_release_sha256.clone(),
+                expected_release_sha256: Some(effective_expected_sha256),
                 package_b_state_fixture_dir: cfg.package_b_state_fixture.clone(),
                 recent_100b_logs_fixture_dir: cfg.recent_100b_logs_fixture.clone(),
                 exclusions_cache_path: opt_file("tables/prices/exclusions-cache.json")
@@ -885,7 +901,8 @@ mod tests {
 
     #[test]
     fn enforce_active_fails_closed_when_prior_active_selector_fails_and_splits_comma_selectors() {
-        // 1. Comma-separated `--selector` + `MEV_ACCEPTANCE_ORIG_ACTIVE` parsing with required continuation dir.
+        // 1. Comma-separated `--selector` + `MEV_ACCEPTANCE_ORIG_ACTIVE` parsing with required continuation dir + pinned SHA (P0-15).
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
         let cli = Cli::try_parse_from([
             "mev-searcher",
             "accept",
@@ -893,6 +910,8 @@ mod tests {
             "/tmp/acc-enf",
             "--seed-continuation-dir",
             "/tmp/cont",
+            "--expected-release-sha256",
+            pinned_sha,
             "--selector",
             "0x022c0d9f,0x48c89491",
             "--enforce-active",
@@ -906,10 +925,120 @@ mod tests {
                 vec!["0x022c0d9f".to_string(), "0x48c89491".to_string()]
             );
             assert!(cfg.enforce_active);
+            assert_eq!(cfg.expected_release_sha256.as_deref(), Some(pinned_sha));
+            assert!(!cfg.allow_unpinned_release);
             assert_eq!(cfg.anchor_block, 0, "P0-17: anchor_block must NOT default to hardcoded 26708786");
             let orig = cfg.accept_orig_active.expect("orig active set");
             assert!(orig.contains("0x022c0d9f"));
             assert!(orig.contains("0xdeadbeef"));
+        }
+
+        // 1a. P0-15: Omitted `--expected-release-sha256` MUST fail closed in `accept --enforce-active`,
+        //     sealed `live`, and default sealed `replay`! `--allow-unpinned-release` MUST be forbidden
+        //     in `live`, `accept --enforce-active`, and `replay --replay-mode=production`, and ONLY
+        //     permitted for explicit non-production/non-enforced local diagnostics.
+        let cli_enf_unpinned = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf-unpinned",
+            "--seed-continuation-dir",
+            "/tmp/cont",
+            "--enforce-active",
+        ])
+        .expect("parses");
+        if let Command::Accept(args) = cli_enf_unpinned.command {
+            let err = expect_err_msg(
+                resolve_accept_config(&args, &MapEnv::default()),
+                "accept --enforce-active without expected-release-sha256 must fail closed",
+            );
+            assert!(err.contains("--expected-release-sha256"), "err={err}");
+        }
+        let cli_enf_override = Cli::try_parse_from([
+            "mev-searcher",
+            "accept",
+            "--run-dir",
+            "/tmp/acc-enf-override",
+            "--seed-continuation-dir",
+            "/tmp/cont",
+            "--enforce-active",
+            "--allow-unpinned-release",
+        ])
+        .expect("parses");
+        if let Command::Accept(args) = cli_enf_override.command {
+            let err = expect_err_msg(
+                resolve_accept_config(&args, &MapEnv::default()),
+                "accept --enforce-active must forbid --allow-unpinned-release",
+            );
+            assert!(err.contains("--allow-unpinned-release"), "err={err}");
+        }
+        let cli_live_unpinned = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/live-unpinned",
+            "--dry-run",
+            "--ready-dir",
+            "/tmp/pkg",
+        ])
+        .expect("parses");
+        if let Command::Live(args) = cli_live_unpinned.command {
+            let err = expect_err_msg(
+                resolve_live_config(&args, &MapEnv::default()),
+                "sealed live without expected-release-sha256 must fail closed",
+            );
+            assert!(err.contains("--expected-release-sha256"), "err={err}");
+        }
+        let cli_live_override = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/live-override",
+            "--dry-run",
+            "--ready-dir",
+            "/tmp/pkg",
+            "--allow-unpinned-release",
+        ])
+        .expect("parses");
+        if let Command::Live(args) = cli_live_override.command {
+            let err = expect_err_msg(
+                resolve_live_config(&args, &MapEnv::default()),
+                "live must forbid --allow-unpinned-release",
+            );
+            assert!(err.contains("--allow-unpinned-release"), "err={err}");
+        }
+        let cli_replay_diag_override = Cli::try_parse_from([
+            "mev-searcher",
+            "replay",
+            "--run-dir",
+            "/tmp/rep-diag-unpinned",
+            "--ready-dir",
+            "/tmp/pkg",
+            "--allow-unpinned-release",
+        ])
+        .expect("parses");
+        if let Command::Replay(args) = cli_replay_diag_override.command {
+            let cfg = resolve_replay_config(&args, &MapEnv::default())
+                .expect("diagnostic replay allows explicit --allow-unpinned-release");
+            assert!(cfg.allow_unpinned_release);
+        }
+        let cli_replay_prod_override = Cli::try_parse_from([
+            "mev-searcher",
+            "replay",
+            "--run-dir",
+            "/tmp/rep-prod-unpinned",
+            "--replay-mode",
+            "production",
+            "--ready-dir",
+            "/tmp/pkg",
+            "--allow-unpinned-release",
+        ])
+        .expect("parses");
+        if let Command::Replay(args) = cli_replay_prod_override.command {
+            assert!(
+                resolve_replay_config(&args, &MapEnv::default()).is_err(),
+                "production replay must forbid --allow-unpinned-release"
+            );
         }
 
         // 1b. P0-14: `--enforce-active` WITHOUT `--seed-continuation-dir` OR WITH `--verify-ready-only` MUST fail closed!

@@ -455,6 +455,7 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
     let reader = BufReader::with_capacity(256 * 1024, file);
 
     let mut blocks_processed = 0usize;
+    let mut seen_blocks: BTreeSet<u64> = BTreeSet::new();
     let mut total_logs_processed = 0usize;
     let mut total_direct_pools = 0usize;
     let mut total_direct_public_legs = 0usize;
@@ -467,27 +468,49 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
     let mut summary_lines: Vec<String> = Vec::with_capacity(128);
     let mut non_erc20_logs_by_addr: BTreeMap<String, usize> = BTreeMap::new();
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("read logs.jsonl line: {e}"))?;
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let line = line_res.map_err(|e| format!("read logs.jsonl line {line_no}: {e}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let blk: BlockLogsLine = serde_json::from_str(trimmed)
-            .map_err(|e| format!("parse logs.jsonl block line: {e}"))?;
-        blocks_processed += 1;
+            .map_err(|e| format!("parse logs.jsonl block line {line_no}: {e}"))?;
+        // P0-18: Enforce strict unique block_number so duplicated empty blocks can NEVER inflate
+        // `blocks_processed` and dilute Rule 4.3 waking-rate obligations!
+        if !seen_blocks.insert(blk.block_number) {
+            return Err(format!(
+                "duplicate block_number in logs.jsonl '{}': block {} repeated at line {line_no}",
+                logs_jsonl_path.display(),
+                blk.block_number
+            ));
+        }
+        blocks_processed = seen_blocks.len();
         total_logs_processed += blk.logs.len();
 
         let mut parsed_logs: Vec<RawEthLog> = Vec::with_capacity(blk.logs.len());
-        for raw in &blk.logs {
-            let Ok(address) = raw.address.parse::<Address>() else {
-                continue;
-            };
+        for (log_idx, raw) in blk.logs.iter().enumerate() {
+            // P0-18: Fail closed on malformed/unparseable log address, topics, or data instead
+            // of silently skipping logs and under-counting contract activity!
+            let address = raw.address.parse::<Address>().map_err(|e| {
+                format!(
+                    "malformed log address '{}' in logs.jsonl '{}' block {} log #{log_idx}: {e}",
+                    raw.address,
+                    logs_jsonl_path.display(),
+                    blk.block_number
+                )
+            })?;
             let mut topics = Vec::with_capacity(raw.topics.len());
-            for t in &raw.topics {
-                if let Ok(b) = t.parse::<B256>() {
-                    topics.push(b);
-                }
+            for (topic_idx, t) in raw.topics.iter().enumerate() {
+                let b = t.parse::<B256>().map_err(|e| {
+                    format!(
+                        "malformed log topic '{t}' in logs.jsonl '{}' block {} log #{log_idx} topic #{topic_idx}: {e}",
+                        logs_jsonl_path.display(),
+                        blk.block_number
+                    )
+                })?;
+                topics.push(b);
             }
             let is_erc20_noise = topics
                 .first()
@@ -497,12 +520,15 @@ pub fn replay_touch_index_over_logs_jsonl_with_counts(
                     .entry(format_addr_lower(address))
                     .or_insert(0) += 1;
             }
-            let data = raw
-                .data
-                .strip_prefix("0x")
-                .and_then(|h| hex::decode(h).ok())
-                .map(Bytes::from)
-                .unwrap_or_default();
+            let data_hex = raw.data.strip_prefix("0x").unwrap_or(&raw.data);
+            let data = hex::decode(data_hex).map(Bytes::from).map_err(|e| {
+                format!(
+                    "malformed log data hex '{}' in logs.jsonl '{}' block {} log #{log_idx}: {e}",
+                    raw.data,
+                    logs_jsonl_path.display(),
+                    blk.block_number
+                )
+            })?;
             parsed_logs.push(RawEthLog {
                 address,
                 topics,

@@ -1301,9 +1301,9 @@ pub fn evaluate_rule3_witness_replay(
                             program_id: c.program_id.as_str(),
                             program_key: c.program_key.as_str(),
                             program_hash: Some(c.program_hash.as_str()),
-                            semantic_version: Some(
-                                c.semantic_version.unwrap_or(PRICING_HASH_SCHEMA_VERSION),
-                            ),
+                            // P0-16: NEVER auto-backfill missing `semanticVersion` to current
+                            // `PRICING_HASH_SCHEMA_VERSION` — fail closed when omitted!
+                            semantic_version: c.semantic_version,
                             passed: c.passed,
                             standby_zero_hit: false,
                             witness_tx_hash: c.witness_tx_hash.as_deref(),

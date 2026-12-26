@@ -51,9 +51,15 @@ pub struct CommonBootstrapArgs {
     #[arg(long)]
     pub release_dir: Option<PathBuf>,
     /// External fail-closed SHA-256 identity lock for `<release_dir>/release.json`
-    /// (`MEV_EXPECTED_RELEASE_SHA256`)
+    /// (`MEV_EXPECTED_RELEASE_SHA256`, required by default in sealed mode, `live`, and
+    /// `accept --enforce-active`)
     #[arg(long)]
     pub expected_release_sha256: Option<String>,
+    /// Explicit local/dev diagnostic opt-in allowing unpinned sealed release loading without
+    /// `--expected-release-sha256` / `MEV_EXPECTED_RELEASE_SHA256` (default: false; FORBIDDEN
+    /// in `live`, `accept --enforce-active`, and `replay --replay-mode=production`)
+    #[arg(long, default_value_t = false)]
+    pub allow_unpinned_release: bool,
     /// Protocol acceptance root directory
     #[arg(long)]
     pub acceptance_root: Option<PathBuf>,
