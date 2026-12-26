@@ -161,7 +161,13 @@ pub struct BlockTouchMatchResult {
     pub fallback_legs: BTreeSet<String>,
     pub invalidated_legs: BTreeSet<String>,
     pub invalidated_managers: BTreeSet<Address>,
+    /// Legacy TS-named field (`passiveStateKeys` in `strict-production-runtime-session.ts`)
+    /// retained for Stage 1.4 / Rule 4 parity; holds exact passive leg/edge IDs.
     pub passive_state_keys: BTreeSet<String>,
+    /// Exact passive leg / edge IDs (`candidate-edge:v1:...`) matched via passive addresses (`P0-09`).
+    pub passive_edge_ids: BTreeSet<String>,
+    /// True passive state resource keys (`StateResourceKey`, e.g. `1:0x...`) matched via passive addresses (`P0-09`).
+    pub passive_state_resource_keys: BTreeSet<String>,
     pub claim_touched: BTreeSet<String>,
 }
 
@@ -845,38 +851,60 @@ pub fn observe_pool_balance_refresh(
     collect_refresh(index, &items, HashSet::new(), HashSet::new())
 }
 
-/// Fast zero-allocation passive leg collector for `passiveStateKeys`.
-fn collect_passive_leg_ids_into(
+/// Fast zero-allocation passive leg & state-resource-key collector (`P0-09`).
+fn collect_passive_selection_into(
+    selection: &PoolLegSelection,
+    out_legs: Option<&mut HashSet<Arc<str>>>,
+    out_state_keys: Option<&mut HashSet<Arc<str>>>,
+) {
+    if let Some(legs) = out_legs {
+        for lid in selection.leg_ids.iter() {
+            legs.insert(Arc::clone(lid));
+        }
+    }
+    if let Some(states) = out_state_keys {
+        for sk in selection.state_keys.iter() {
+            states.insert(Arc::clone(sk));
+        }
+    }
+}
+
+fn collect_passive_for_address_into(
     index: &PoolLegRefreshIndex,
     addr: Address,
-    out: &mut HashSet<Arc<str>>,
+    mut out_legs: Option<&mut HashSet<Arc<str>>>,
+    mut out_state_keys: Option<&mut HashSet<Arc<str>>>,
 ) {
     if let Some(single) = index.for_single_pool(addr) {
-        for lid in single.leg_ids.iter() {
-            out.insert(Arc::clone(lid));
-        }
+        collect_passive_selection_into(
+            single,
+            out_legs.as_deref_mut(),
+            out_state_keys.as_deref_mut(),
+        );
     }
     if index.is_manager(addr) {
         if let Some(unscoped) = index.for_unscoped_manager(addr) {
-            for lid in unscoped.leg_ids.iter() {
-                out.insert(Arc::clone(lid));
-            }
+            collect_passive_selection_into(
+                unscoped,
+                out_legs.as_deref_mut(),
+                out_state_keys.as_deref_mut(),
+            );
         }
     }
     if index.is_asset_scoped(addr) {
         for pid in index.asset_pool_ids_for(addr) {
             if let Some(scoped) = index.for_asset_pool(addr, pid) {
-                for lid in scoped.leg_ids.iter() {
-                    out.insert(Arc::clone(lid));
-                }
+                collect_passive_selection_into(
+                    scoped,
+                    out_legs.as_deref_mut(),
+                    out_state_keys.as_deref_mut(),
+                );
             }
         }
     }
     if index.accepts_activity(addr, ActivityKind::RateOracleEmitter, None) {
         if let Some(ro) = index.for_rate_oracle(addr) {
-            for lid in ro.leg_ids.iter() {
-                out.insert(Arc::clone(lid));
-            }
+            collect_passive_selection_into(ro, out_legs, out_state_keys);
         }
     }
 }
@@ -1505,6 +1533,29 @@ pub struct TouchIndex {
 }
 
 impl TouchIndex {
+    /// Constructs a [`TouchIndex`] directly from prebuilt primary/extra dispatchers and scopes.
+    pub fn from_dispatchers(
+        primary_dispatcher: ScopedPoolLegDispatcher,
+        extra_dispatcher: Option<ScopedPoolLegDispatcher>,
+        aggregate_scopes: Arc<CompiledPoolLogScopes>,
+    ) -> Self {
+        let mut extra_manager_addrs = HashSet::new();
+        if let Some(ref extra) = extra_dispatcher {
+            for slice in &extra.slices {
+                for &m in &slice.index.managers {
+                    extra_manager_addrs.insert(m);
+                }
+            }
+        }
+        Self {
+            primary_dispatcher,
+            extra_dispatcher,
+            extra_manager_addrs,
+            claim_index: None,
+            aggregate_scopes,
+        }
+    }
+
     /// Builds the production-identical `TouchIndex` from SQL edges, verified touch bindings,
     /// 177-family catalog & compiled `ProductionTouchedScopes`, plus optional claim tables.
     #[allow(clippy::too_many_arguments)]
@@ -1708,16 +1759,22 @@ impl TouchIndex {
     }
 
     /// Exact port of `StrictProductionRuntimeRoot.resolveBlockTouchedStateKeys.passiveStateKeys(addresses)`
-    /// (`strict-production-runtime-session.ts:L995-1010`).
+    /// (`strict-production-runtime-session.ts:L995-1010`), returning passive leg/edge IDs.
     pub fn passive_state_keys(&self, addresses: &[Address]) -> BTreeSet<String> {
-        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        self.passive_edge_ids(addresses)
+    }
+
+    /// Returns exact passive leg / edge IDs (`EdgeId`, e.g. `candidate-edge:v1:...`) matched via `addresses` (`P0-09`).
+    pub fn passive_edge_ids(&self, addresses: &[Address]) -> BTreeSet<String> {
+        let mut seen_legs: HashSet<Arc<str>> = HashSet::new();
         for &addr in addresses {
             if let Some(slice_idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
                 for &idx in slice_idxs {
-                    collect_passive_leg_ids_into(
+                    collect_passive_for_address_into(
                         &self.primary_dispatcher.slices[idx].index,
                         addr,
-                        &mut seen,
+                        Some(&mut seen_legs),
+                        None,
                     );
                 }
             }
@@ -1725,22 +1782,95 @@ impl TouchIndex {
                 if let Some(extra_disp) = &self.extra_dispatcher {
                     if let Some(slice_idxs) = extra_disp.slices_by_addr.get(&addr) {
                         for &idx in slice_idxs {
-                            collect_passive_leg_ids_into(
+                            collect_passive_for_address_into(
                                 &extra_disp.slices[idx].index,
                                 addr,
-                                &mut seen,
+                                Some(&mut seen_legs),
+                                None,
                             );
                         }
                     }
                 }
             }
         }
-        seen.into_iter().map(|s| s.to_string()).collect()
+        seen_legs.into_iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Returns true passive state resource keys (`StateResourceKey`) matched via `addresses` (`P0-09`).
+    pub fn passive_state_resource_keys(&self, addresses: &[Address]) -> BTreeSet<String> {
+        let mut seen_states: HashSet<Arc<str>> = HashSet::new();
+        for &addr in addresses {
+            if let Some(slice_idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
+                for &idx in slice_idxs {
+                    collect_passive_for_address_into(
+                        &self.primary_dispatcher.slices[idx].index,
+                        addr,
+                        None,
+                        Some(&mut seen_states),
+                    );
+                }
+            }
+            if !self.extra_manager_addrs.contains(&addr) {
+                if let Some(extra_disp) = &self.extra_dispatcher {
+                    if let Some(slice_idxs) = extra_disp.slices_by_addr.get(&addr) {
+                        for &idx in slice_idxs {
+                            collect_passive_for_address_into(
+                                &extra_disp.slices[idx].index,
+                                addr,
+                                None,
+                                Some(&mut seen_states),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        seen_states.into_iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Single-pass collector returning `(passive_edge_ids, passive_state_resource_keys)` (`P0-09`).
+    pub fn passive_edges_and_state_keys(
+        &self,
+        addresses: &[Address],
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut seen_legs: HashSet<Arc<str>> = HashSet::new();
+        let mut seen_states: HashSet<Arc<str>> = HashSet::new();
+        for &addr in addresses {
+            if let Some(slice_idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
+                for &idx in slice_idxs {
+                    collect_passive_for_address_into(
+                        &self.primary_dispatcher.slices[idx].index,
+                        addr,
+                        Some(&mut seen_legs),
+                        Some(&mut seen_states),
+                    );
+                }
+            }
+            if !self.extra_manager_addrs.contains(&addr) {
+                if let Some(extra_disp) = &self.extra_dispatcher {
+                    if let Some(slice_idxs) = extra_disp.slices_by_addr.get(&addr) {
+                        for &idx in slice_idxs {
+                            collect_passive_for_address_into(
+                                &extra_disp.slices[idx].index,
+                                addr,
+                                Some(&mut seen_legs),
+                                Some(&mut seen_states),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (
+            seen_legs.into_iter().map(|s| s.to_string()).collect(),
+            seen_states.into_iter().map(|s| s.to_string()).collect(),
+        )
     }
 
     /// Evaluates a full block of raw Ethereum logs returning:
     /// `{ direct_pools, direct_public_legs, fallback_managers, fallback_legs,
-    ///    invalidated_legs, invalidated_managers, passive_state_keys, claim_touched }`.
+    ///    invalidated_legs, invalidated_managers, passive_state_keys,
+    ///    passive_edge_ids, passive_state_resource_keys, claim_touched }`.
     pub fn match_block_logs(
         &self,
         logs: &[RawEthLog],
@@ -1789,7 +1919,11 @@ impl TouchIndex {
             }
         }
         let passive_addrs: Vec<Address> = touched_addrs.into_iter().collect();
-        res.passive_state_keys = self.passive_state_keys(&passive_addrs);
+        let (passive_edge_ids, passive_state_resource_keys) =
+            self.passive_edges_and_state_keys(&passive_addrs);
+        res.passive_state_keys = passive_edge_ids.clone();
+        res.passive_edge_ids = passive_edge_ids;
+        res.passive_state_resource_keys = passive_state_resource_keys;
         res
     }
 }

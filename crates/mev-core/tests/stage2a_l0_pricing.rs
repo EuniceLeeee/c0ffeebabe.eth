@@ -30,17 +30,24 @@ use mev_contracts::{
 };
 use mev_core::pricing::{
     AlchemyRpcMeter, AlchemyWsEventKind, BlockPricingInput, EdgeProbeRequest, EdgeProbeResult,
-    EffectiveMidStatus, GzipRpcConfig, L0EdgeQuoter, L0PricingConfig, L0PricingEngine,
-    LiveMdbxStateBackend, MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, OfflineSqliteStateBackend, OfflineSqliteStateFixture,
-    OverlayPublishMode, OverlayStateDb, PinnedRevmExecutor, PinnedStateProvider, PoolStateCache,
-    PricingKernelContext, PricingStateError, RevmSingleLegQuoter, RpcErrorCategory, RpcErrorInfo,
-    TypedBlockTransaction, TypedEip7702Authorization, TypedEthereumBlockEnvelope,
-    classify_rpc_error, eip7702_authorization_sighash, ethereum_block_activity_coverage,
-    is_partial_fill_quote_u256, prepare_gzip_json_rpc_body, read_continuation_delta,
-    recover_eip7702_authority, resolve_dynamic_force_refresh_inputs, token_to_weth_u256_ratios,
-    verify_continuation_directory,
+    EffectiveMidStatus, GzipRpcConfig, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig,
+    L0PricingEngine, LiveMdbxStateBackend, MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS,
+    OfflineSqliteStateBackend, OfflineSqliteStateFixture, OverlayPublishMode, OverlayStateDb,
+    PinnedRevmExecutor, PinnedStateProvider, PoolStateCache, PricingKernelContext,
+    PricingStateError, RevmSingleLegQuoter, RpcErrorCategory, RpcErrorInfo, TypedBlockTransaction,
+    TypedEip7702Authorization, TypedEthereumBlockEnvelope, classify_rpc_error,
+    eip7702_authorization_sighash, ethereum_block_activity_coverage, is_partial_fill_quote_u256,
+    prepare_gzip_json_rpc_body, read_continuation_delta, recover_eip7702_authority,
+    resolve_dynamic_force_refresh_inputs, token_to_weth_u256_ratios, verify_continuation_directory,
 };
-use mev_core::touch::BlockTouchSet;
+use mev_core::touch::{
+    BlockTouchMatchResult, BlockTouchSet, CompiledPoolLogScopes, PoolLegBinding,
+    PoolLegRefreshIndex, ScopedPoolLegDispatcher, ScopedPoolLegSlice, TouchIndex,
+};
+use mev_graph_enum::closure::canonical_cycle_route_key;
+use mev_graph_enum::unified::{
+    UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable,
+};
 use mev_revm::state_db::StateDbConfig;
 use mev_revm::StateDb;
 use mev_selector_vm::declarative_execution::DeclarativeExecutionOptions;
@@ -1530,6 +1537,22 @@ fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
 
         assert_eq!(outcome.repriced_edge_count, 250);
         assert!(outcome.continuation_identity_unchanged);
+        // P0-01: QuoteOverlay.quotes MUST be logically complete even under IncrementalDelta,
+        // while structurally sharing untouched copy-on-write shards!
+        assert_eq!(
+            next_snap.quote_overlay.quotes.len(),
+            ACTIVE_QUOTED_ROWS,
+            "P0-01: published IncrementalDelta overlay MUST retain all 95,581 active quotes"
+        );
+        assert_eq!(next_snap.quote_overlay.changed_edge_ids.len(), 250);
+        assert!(
+            prev_snap
+                .quote_overlay
+                .quotes
+                .shared_shard_count(&next_snap.quote_overlay.quotes)
+                > 0,
+            "P0-01: untouched shards must be structurally shared across blocks"
+        );
         assert!(
             Arc::ptr_eq(&prev_snap.static_topology, &next_snap.static_topology),
             "R-28 violation: Arc<StaticTopology> pointer identity MUST be preserved across cutover!"
@@ -2061,5 +2084,1062 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
     eprintln!(
         "[Stage 2A.5 PASS] LiveMdbxStateBackend + MdbxSingleLegQuoter measured exact pre_in-post_in \
          for both ERC-20 & native ETH: 50% partial fills rejected as QuoteFailed, 100% fills accepted!"
+    );
+}
+
+// ─── E2E #1 (P0-01): Two-Block Incremental Pricing -> UnifiedEnumTable::from_block_snapshot() ──
+
+#[test]
+fn e2e_1_two_block_incremental_pricing_to_unified_enum_table() {
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let dai: Address = DAI.parse().expect("dai");
+    let pool_a = Address::repeat_byte(0xa1);
+    let pool_b = Address::repeat_byte(0xb2);
+    let pool_c = Address::repeat_byte(0xc3);
+    let pool_d = Address::repeat_byte(0xd4);
+
+    let topo = StaticTopology::build(
+        1,
+        "e2e1-p0-01",
+        B256::repeat_byte(0x01),
+        vec![
+            make_topology_edge("edge-a", pool_a, weth, usdc, "1:pool-a"),
+            make_topology_edge("edge-b", pool_b, usdc, weth, "1:pool-b"),
+            make_topology_edge("edge-c", pool_c, weth, dai, "1:pool-c"),
+            make_topology_edge("edge-d", pool_d, dai, weth, "1:pool-d"),
+        ],
+    );
+
+    let hdr0 = BlockHeaderSummary {
+        number: 100,
+        hash: B256::repeat_byte(0x10),
+        parent_hash: B256::repeat_byte(0x0f),
+        timestamp_sec: 1_798_300_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 30_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr0, BTreeMap::new());
+
+    // Use DEFAULT config (`OverlayPublishMode::IncrementalDelta`) to prove P0-01!
+    let mut cfg = L0PricingConfig::default();
+    assert_eq!(cfg.overlay_publish_mode, OverlayPublishMode::IncrementalDelta);
+    cfg.offload_to_bulk_pool = false;
+    cfg.reference_weth_input = U256::from(1_000_000u64);
+    let mut engine = L0PricingEngine::new(
+        cfg,
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x22),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let clock = VirtualClock::new(1_798_300_000_000);
+
+    struct ScriptedQuoter {
+        outcomes: BTreeMap<String, Result<U256, String>>,
+    }
+    impl L0EdgeQuoter for ScriptedQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            match self.outcomes.get(&req.edge_id) {
+                Some(Ok(out)) => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(*out),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+                Some(Err(msg)) => Err(msg.clone()),
+                None => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: None,
+                    amount_spent_raw: None,
+                    evm_revert_observed: true,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+            }
+        }
+    }
+
+    let enum_cycles = |snap: &BlockSnapshot| -> BTreeSet<String> {
+        let table =
+            UnifiedEnumTable::from_block_snapshot(snap, weth, true).expect("build enum table");
+        let weth_id = table.token_id(&weth).expect("weth id");
+        let res = UnifiedEnumKernel::enumerate(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+                funding_tokens: &[weth_id],
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 4,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: true,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(32),
+                threads: 1,
+                memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+        )
+        .expect("enumerate");
+        res.cycles
+            .iter()
+            .map(|c| canonical_cycle_route_key(&c.edge_ids))
+            .collect()
+    };
+
+    let key_ab = canonical_cycle_route_key(&["edge-a".into(), "edge-b".into()]);
+    let key_cd = canonical_cycle_route_key(&["edge-c".into(), "edge-d".into()]);
+
+    // Block H (101): quote all 4 edges -> BOTH A->B and C->D profitable (+404 bps)
+    let hdr_h = BlockHeaderSummary {
+        number: 101,
+        hash: B256::repeat_byte(0x11),
+        parent_hash: hdr0.hash,
+        timestamp_sec: hdr0.timestamp_sec + 12,
+        ..hdr0.clone()
+    };
+    let mut touch_h = BlockTouchSet::default();
+    for p in [pool_a, pool_b, pool_c, pool_d] {
+        touch_h.direct_pools.insert(p);
+    }
+    let quoter_h = ScriptedQuoter {
+        outcomes: BTreeMap::from([
+            ("edge-a".into(), Ok(U256::from(1_020_000u64))),
+            ("edge-b".into(), Ok(U256::from(1_020_000u64))),
+            ("edge-c".into(), Ok(U256::from(1_020_000u64))),
+            ("edge-d".into(), Ok(U256::from(1_020_000u64))),
+        ]),
+    };
+    let (_out_h, snap_h) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr_h.clone(),
+                next_base_fee_wei: hdr_h.base_fee_per_gas_wei,
+                touch_set: touch_h,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter_h,
+            &clock,
+        )
+        .expect("block H");
+    assert_eq!(snap_h.quote_overlay.quotes.len(), 4);
+    let cycles_h = enum_cycles(&snap_h);
+    assert!(cycles_h.contains(&key_ab));
+    assert!(cycles_h.contains(&key_cd));
+
+    // Block H+1 (102): ONLY edge-a (refreshed to 1_050_000) and edge-c (FAILS!) are touched.
+    // edge-b & edge-d are UNTOUCHED -> MUST survive in `snap_h1.quote_overlay.quotes`!
+    // edge-c FAILS -> MUST vanish from `quotes` and enter `disabled_edge_ids` + `removed_edge_ids`!
+    let hdr_h1 = BlockHeaderSummary {
+        number: 102,
+        hash: B256::repeat_byte(0x12),
+        parent_hash: hdr_h.hash,
+        timestamp_sec: hdr_h.timestamp_sec + 12,
+        ..hdr_h.clone()
+    };
+    let mut touch_h1 = BlockTouchSet::default();
+    touch_h1.direct_pools.insert(pool_a);
+    touch_h1.direct_pools.insert(pool_c);
+    let quoter_h1 = ScriptedQuoter {
+        outcomes: BTreeMap::from([
+            ("edge-a".into(), Ok(U256::from(1_050_000u64))),
+            ("edge-c".into(), Err("pool reverted".into())),
+        ]),
+    };
+    let (_out_h1, snap_h1) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr_h1.clone(),
+                next_base_fee_wei: hdr_h1.base_fee_per_gas_wei,
+                touch_set: touch_h1,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter_h1,
+            &clock,
+        )
+        .expect("block H+1");
+    assert!(Arc::ptr_eq(&snap_h.static_topology, &snap_h1.static_topology));
+    assert!(snap_h.quote_overlay.quotes.shared_shard_count(&snap_h1.quote_overlay.quotes) >= 250);
+    // Logically complete view: 3 active quotes (edge-a updated, edge-b & edge-d unchanged, edge-c removed!)
+    assert_eq!(snap_h1.quote_overlay.quotes.len(), 3);
+    assert_eq!(
+        snap_h1.quote_overlay.quotes.get("edge-a").map(|q| q.amount_out_raw),
+        Some(U256::from(1_050_000u64))
+    );
+    assert_eq!(
+        snap_h1.quote_overlay.quotes.get("edge-b").map(|q| q.amount_out_raw),
+        Some(U256::from(1_020_000u64))
+    );
+    assert_eq!(
+        snap_h1.quote_overlay.quotes.get("edge-d").map(|q| q.amount_out_raw),
+        Some(U256::from(1_020_000u64))
+    );
+    assert!(
+        !snap_h1.quote_overlay.quotes.contains_key("edge-c"),
+        "P0-01: failed edge MUST vanish from quotes (never stale!)"
+    );
+    assert!(snap_h1.quote_overlay.disabled_edge_ids.contains("edge-c"));
+    assert!(snap_h1.quote_overlay.removed_edge_ids.contains("edge-c"));
+    assert_eq!(
+        snap_h1.quote_overlay.changed_edge_ids,
+        BTreeSet::from(["edge-a".to_string()])
+    );
+
+    let cycles_h1 = enum_cycles(&snap_h1);
+    assert!(
+        cycles_h1.contains(&key_ab),
+        "P0-01: A->B MUST survive on H+1 because untouched B persists in ShardedQuoteMap"
+    );
+    assert!(
+        !cycles_h1.contains(&key_cd),
+        "P0-01: C->D MUST vanish on H+1 because failed C is removed & disabled"
+    );
+
+    // Block H+2 (103): edge-c RECOVERS with fresh valid quote 1_030_000!
+    // MUST be removed from disabled_edge_ids, inserted into quotes + changed_edge_ids, and C->D returns!
+    let hdr_h2 = BlockHeaderSummary {
+        number: 103,
+        hash: B256::repeat_byte(0x13),
+        parent_hash: hdr_h1.hash,
+        timestamp_sec: hdr_h1.timestamp_sec + 12,
+        ..hdr_h1.clone()
+    };
+    let mut touch_h2 = BlockTouchSet::default();
+    touch_h2.direct_pools.insert(pool_c);
+    let quoter_h2 = ScriptedQuoter {
+        outcomes: BTreeMap::from([("edge-c".into(), Ok(U256::from(1_030_000u64)))]),
+    };
+    let (_out_h2, snap_h2) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr_h2,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_h2,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter_h2,
+            &clock,
+        )
+        .expect("block H+2 recovery");
+    assert_eq!(snap_h2.quote_overlay.quotes.len(), 4);
+    assert_eq!(
+        snap_h2.quote_overlay.quotes.get("edge-c").map(|q| q.amount_out_raw),
+        Some(U256::from(1_030_000u64))
+    );
+    assert!(!snap_h2.quote_overlay.disabled_edge_ids.contains("edge-c"));
+    assert!(snap_h2.quote_overlay.changed_edge_ids.contains("edge-c"));
+    assert!(snap_h2.quote_overlay.removed_edge_ids.is_empty());
+
+    let cycles_h2 = enum_cycles(&snap_h2);
+    assert!(cycles_h2.contains(&key_ab));
+    assert!(
+        cycles_h2.contains(&key_cd),
+        "P0-01: recovered edge-c MUST restore C->D cycle in UnifiedEnumTable"
+    );
+}
+
+// ─── P0-03: 5-Hop Unvalued Raw Quotes Decoupled from 3-Hop WETH Valuation Marks ──
+
+#[test]
+fn p0_03_unvalued_5hop_raw_quotes_preserved_without_weth_marks() {
+    let weth: Address = WETH.parse().expect("weth");
+    let tok_a = Address::repeat_byte(0xa1);
+    let tok_b = Address::repeat_byte(0xb2);
+    let tok_c = Address::repeat_byte(0xc3);
+    let tok_d = Address::repeat_byte(0xd4);
+    let p1 = Address::repeat_byte(0x11);
+    let p2 = Address::repeat_byte(0x12);
+    let p3 = Address::repeat_byte(0x13);
+    let p4 = Address::repeat_byte(0x14);
+    let p5 = Address::repeat_byte(0x15);
+
+    // Exact P0-03 counterexample: unidirectional 5-hop WETH -> A -> B -> C -> D -> WETH
+    let topo = StaticTopology::build(
+        1,
+        "p0-03-5hop",
+        B256::ZERO,
+        vec![
+            make_topology_edge("e-weth-a", p1, weth, tok_a, "1:p1"),
+            make_topology_edge("e-a-b", p2, tok_a, tok_b, "1:p2"),
+            make_topology_edge("e-b-c", p3, tok_b, tok_c, "1:p3"),
+            make_topology_edge("e-c-d", p4, tok_c, tok_d, "1:p4"),
+            make_topology_edge("e-d-weth", p5, tok_d, weth, "1:p5"),
+        ],
+    );
+    let hdr0 = BlockHeaderSummary {
+        number: 200,
+        hash: B256::repeat_byte(0x20),
+        parent_hash: B256::repeat_byte(0x1f),
+        timestamp_sec: 1_798_300_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 30_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
+    let hdr1 = BlockHeaderSummary {
+        number: 201,
+        hash: B256::repeat_byte(0x21),
+        parent_hash: hdr0.hash,
+        timestamp_sec: hdr0.timestamp_sec + 12,
+        ..hdr0.clone()
+    };
+    let cfg = L0PricingConfig {
+        offload_to_bulk_pool: false,
+        reference_weth_input: U256::from(100u64),
+        ..L0PricingConfig::default()
+    };
+    let mut engine = L0PricingEngine::new(
+        cfg,
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::ZERO,
+        initial_snapshot_for(Arc::clone(&topo), &hdr0, BTreeMap::new()),
+        BTreeMap::new(),
+    );
+
+    struct Plus1PctQuoter;
+    impl L0EdgeQuoter for Plus1PctQuoter {
+        fn probe_edge(
+            &self,
+            _req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            Ok(EdgeProbeResult {
+                amount_in_raw: U256::from(100u64),
+                amount_out_raw: Some(U256::from(101u64)),
+                amount_spent_raw: Some(U256::from(100u64)),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let mut touch = BlockTouchSet::default();
+    for p in [p1, p2, p3, p4, p5] {
+        touch.direct_pools.insert(p);
+    }
+    let clock = VirtualClock::new(1_798_300_012_000);
+    let (_out, snap) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr1,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &Plus1PctQuoter,
+            &clock,
+        )
+        .expect("5-hop pricing");
+
+    // 3-hop reverse WETH marks reach D (1-hop), C (2-hop), B (3-hop), NOT A (4-hop)!
+    let marks = &snap.quote_overlay.token_to_weth_ratios;
+    assert!(marks.contains_key(&weth));
+    assert!(marks.contains_key(&tok_d));
+    assert!(marks.contains_key(&tok_c));
+    assert!(marks.contains_key(&tok_b));
+    assert!(
+        !marks.contains_key(&tok_a),
+        "token A is 4 hops from WETH so 3-hop valuation has no mark for A"
+    );
+
+    // P0-03: ALL 5 raw executable quotes (including WETH->A and A->B!) MUST survive intact!
+    assert_eq!(snap.quote_overlay.quotes.len(), 5);
+    for eid in ["e-weth-a", "e-a-b", "e-b-c", "e-c-d", "e-d-weth"] {
+        let q = snap
+            .quote_overlay
+            .quotes
+            .get(eid)
+            .unwrap_or_else(|| panic!("P0-03: missing executable quote for {eid}"));
+        assert_eq!(q.amount_in_raw, U256::from(100u64));
+        assert_eq!(q.amount_out_raw, U256::from(101u64));
+    }
+    assert!(snap.quote_overlay.disabled_edge_ids.is_empty());
+    assert!(snap.quote_overlay.removed_edge_ids.is_empty());
+}
+
+// ─── E2E #6 (L0, P0-08): Multi-Block Fork Strict Parent Continuity & Catch-Up Parity ──
+
+#[test]
+fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let dai: Address = DAI.parse().expect("dai");
+    let usdt: Address = USDT.parse().expect("usdt");
+
+    let pool_x = Address::repeat_byte(0x51); // changes on A102 ONLY
+    let pool_p = Address::repeat_byte(0x52); // changes on B102 ONLY (NOT A102, NOT B103!)
+    let pool_y = Address::repeat_byte(0x53); // changes on B103 ONLY
+
+    let topo = StaticTopology::build(
+        1,
+        "e2e6-p0-08",
+        B256::repeat_byte(0x66),
+        vec![
+            make_topology_edge("edge-x", pool_x, usdc, weth, "1:pool-x"),
+            make_topology_edge("edge-p", pool_p, dai, weth, "1:pool-p"),
+            make_topology_edge("edge-y", pool_y, usdt, weth, "1:pool-y"),
+        ],
+    );
+
+    let mk_hdr = |num: u64, h: u8, ph: u8| BlockHeaderSummary {
+        number: num,
+        hash: B256::repeat_byte(h),
+        parent_hash: B256::repeat_byte(ph),
+        timestamp_sec: 1_798_400_000 + num * 12,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 30_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
+
+    let h_a100 = mk_hdr(100, 0xa0, 0x9f);
+    let h_a101 = mk_hdr(101, 0xa1, 0xa0);
+    let h_a102 = mk_hdr(102, 0xa2, 0xa1);
+    let h_b102 = mk_hdr(102, 0xb2, 0xa1);
+    let h_b103 = mk_hdr(103, 0xb3, 0xb2);
+    let h_skip104 = mk_hdr(104, 0xa4, 0xa3);
+
+    struct BlockMapQuoter {
+        prices: BTreeMap<(B256, String), U256>,
+    }
+    impl L0EdgeQuoter for BlockMapQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            let out = *self
+                .prices
+                .get(&(req.block_hash, req.edge_id.clone()))
+                .ok_or_else(|| {
+                    format!(
+                        "missing scripted quote for ({:#x}, {})",
+                        req.block_hash, req.edge_id
+                    )
+                })?;
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    // Ground-truth per-block state on Branch A and Branch B:
+    let mut prices = BTreeMap::new();
+    // A101: all 3 pools = 101_000
+    for eid in ["edge-x", "edge-p", "edge-y"] {
+        prices.insert((h_a101.hash, eid.to_string()), U256::from(101_000u64));
+    }
+    // A102: X changes to 1_020_000; P & Y stay 101_000
+    prices.insert((h_a102.hash, "edge-x".into()), U256::from(1_020_000u64));
+    prices.insert((h_a102.hash, "edge-p".into()), U256::from(101_000u64));
+    prices.insert((h_a102.hash, "edge-y".into()), U256::from(101_000u64));
+    // B102: X stays 101_000; P changes to 7_777_000; Y stays 101_000
+    prices.insert((h_b102.hash, "edge-x".into()), U256::from(101_000u64));
+    prices.insert((h_b102.hash, "edge-p".into()), U256::from(7_777_000u64));
+    prices.insert((h_b102.hash, "edge-y".into()), U256::from(101_000u64));
+    // B103: X stays 101_000; P stays 7_777_000; Y changes to 3_030_000
+    prices.insert((h_b103.hash, "edge-x".into()), U256::from(101_000u64));
+    prices.insert((h_b103.hash, "edge-p".into()), U256::from(7_777_000u64));
+    prices.insert((h_b103.hash, "edge-y".into()), U256::from(3_030_000u64));
+    let quoter = BlockMapQuoter { prices };
+
+    let cfg = L0PricingConfig {
+        offload_to_bulk_pool: false,
+        reference_weth_input: U256::from(100_000u64),
+        ..L0PricingConfig::default()
+    };
+    let clock = VirtualClock::new(1_798_400_000_000);
+
+    let mut engine = L0PricingEngine::new(
+        cfg.clone(),
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x01),
+        initial_snapshot_for(Arc::clone(&topo), &h_a100, BTreeMap::new()),
+        BTreeMap::new(),
+    );
+
+    // Apply A101 (all 3 pools touched) then A102 (only pool_x touched).
+    let mut touch_all = BlockTouchSet::default();
+    for p in [pool_x, pool_p, pool_y] {
+        touch_all.direct_pools.insert(p);
+    }
+    let _ = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h_a101.clone(),
+                next_base_fee_wei: h_a101.base_fee_per_gas_wei,
+                touch_set: touch_all.clone(),
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter,
+            &clock,
+        )
+        .expect("A101");
+
+    let mut touch_x = BlockTouchSet::default();
+    touch_x.direct_pools.insert(pool_x);
+    let (_o_a102, snap_a102) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h_a102.clone(),
+                next_base_fee_wei: h_a102.base_fee_per_gas_wei,
+                touch_set: touch_x,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter,
+            &clock,
+        )
+        .expect("A102");
+    assert_eq!(
+        snap_a102.quote_overlay.quotes.get("edge-x").map(|q| q.amount_out_raw),
+        Some(U256::from(1_020_000u64))
+    );
+
+    // 1. P0-08: Applying B103 directly onto A102 (missing B102!) MUST FAIL CLOSED with NeedsFullRebaseline
+    //    and MUST NOT mutate engine state!
+    let mut touch_y = BlockTouchSet::default();
+    touch_y.direct_pools.insert(pool_y);
+    let input_b103 = BlockPricingInput {
+        header: h_b103.clone(),
+        next_base_fee_wei: h_b103.base_fee_per_gas_wei,
+        touch_set: touch_y,
+        force_refresh_keys: vec![],
+        disabled_edge_ids: BTreeSet::new(),
+        amount_in_overrides: BTreeMap::new(),
+    };
+    let direct_b103_err = engine
+        .apply_block_update_checked(&input_b103, &quoter, &clock)
+        .expect_err("P0-08: applying B103 directly onto A102 MUST fail closed");
+    assert!(
+        matches!(direct_b103_err, L0PricingApplyError::NeedsFullRebaseline(_)),
+        "expected NeedsFullRebaseline, got {direct_b103_err:?}"
+    );
+    assert_eq!(engine.current_snapshot().block_hash, h_a102.hash);
+    assert_eq!(
+        engine.row("edge-x").and_then(|r| r.amount_out),
+        Some(U256::from(1_020_000u64)),
+        "failed parent continuity check must leave engine state untouched at A102"
+    );
+
+    // 2. P0-08: Skipped height (A102 -> A104) MUST ALSO FAIL CLOSED with NeedsFullRebaseline!
+    let skip_err = engine
+        .apply_block_update_checked(
+            &BlockPricingInput {
+                header: h_skip104,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: BlockTouchSet::default(),
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter,
+            &clock,
+        )
+        .expect_err("P0-08: skipped height H -> H+2 must fail closed");
+    assert!(matches!(skip_err, L0PricingApplyError::NeedsFullRebaseline(_)));
+
+    // 3. P0-08: Replay intermediate catch-up branch `[B102, B103]` in strict parent order!
+    let mut touch_p = BlockTouchSet::default();
+    touch_p.direct_pools.insert(pool_p);
+    let input_b102 = BlockPricingInput {
+        header: h_b102.clone(),
+        next_base_fee_wei: h_b102.base_fee_per_gas_wei,
+        touch_set: touch_p,
+        force_refresh_keys: vec![],
+        disabled_edge_ids: BTreeSet::new(),
+        amount_in_overrides: BTreeMap::new(),
+    };
+    let catchup = engine
+        .apply_catchup_blocks(&[input_b102, input_b103], &quoter, &clock)
+        .expect("catch-up [B102, B103] must rewind A102->A101 and apply B102->B103 cleanly");
+    assert_eq!(catchup.len(), 2);
+    let snap_b103 = &catchup[1].1;
+    assert_eq!(snap_b103.block_number, 103);
+    assert_eq!(snap_b103.block_hash, h_b103.hash);
+    assert_eq!(
+        snap_b103.quote_overlay.quotes.get("edge-x").map(|q| q.amount_out_raw),
+        Some(U256::from(101_000u64)),
+        "orphaned A102 quote on pool X must be rolled back to A101"
+    );
+    assert_eq!(
+        snap_b103.quote_overlay.quotes.get("edge-p").map(|q| q.amount_out_raw),
+        Some(U256::from(7_777_000u64)),
+        "B102-only pool P MUST reflect B102 price (zero stale A101 price!)"
+    );
+    assert_eq!(
+        snap_b103.quote_overlay.quotes.get("edge-y").map(|q| q.amount_out_raw),
+        Some(U256::from(3_030_000u64))
+    );
+
+    // 4. Compare incremental reorg-catchup snapshot at B103 against a fresh full rebuild at B103!
+    let mut full_engine = L0PricingEngine::new(
+        cfg,
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x01),
+        initial_snapshot_for(Arc::clone(&topo), &h_b102, BTreeMap::new()),
+        BTreeMap::new(),
+    );
+    let (_full_out, full_snap_b103) = full_engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h_b103,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_all,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter,
+            &clock,
+        )
+        .expect("full rebuild at B103");
+    assert_eq!(
+        snap_b103.quote_overlay.quotes,
+        full_snap_b103.quote_overlay.quotes,
+        "reorg catch-up [B102, B103] quotes MUST equal full rebuild at B103 1:1!"
+    );
+    assert_eq!(
+        snap_b103.quote_overlay.disabled_edge_ids,
+        full_snap_b103.quote_overlay.disabled_edge_ids
+    );
+    assert_eq!(
+        snap_b103.quote_overlay.token_to_weth_ratios,
+        full_snap_b103.quote_overlay.token_to_weth_ratios
+    );
+}
+
+// ─── P0-09: Separated EdgeId vs StateResourceKey + Invalidations/Fallbacks Propagation ──
+
+#[test]
+fn p0_09_passive_extra_address_and_invalidations_fallbacks_propagate_to_l0() {
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let dai: Address = DAI.parse().expect("dai");
+
+    let pool_passive = Address::repeat_byte(0x71);
+    let pool_fb_leg = Address::repeat_byte(0x72);
+    let pool_inv_leg = Address::repeat_byte(0x73);
+    let mgr_inv = Address::repeat_byte(0x74);
+
+    let leg_passive = "candidate-edge:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sk_passive = format!("1:{pool_passive:#x}");
+    let leg_fb = "candidate-edge:v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sk_fb = format!("1:{pool_fb_leg:#x}");
+    let leg_inv = "candidate-edge:v1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let sk_inv = format!("1:{pool_inv_leg:#x}");
+    let leg_mgr_inv = "candidate-edge:v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let sk_mgr_inv = format!("1:{mgr_inv:#x}:0x{}", "11".repeat(32));
+
+    // Build real TouchIndex with pool_passive registered (leg_id != state_key!).
+    let refresh_idx = PoolLegRefreshIndex::build_published(&[PoolLegBinding {
+        pool_address: pool_passive,
+        pool_id: None,
+        pool_namespace: None,
+        leg_id: leg_passive.to_string(),
+        state_key: sk_passive.clone(),
+        activity: None,
+    }])
+    .expect("build PoolLegRefreshIndex");
+    let empty_scopes = Arc::new(CompiledPoolLogScopes::default());
+    let touch_index = TouchIndex::from_dispatchers(
+        ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+            scope_id: "0x022c0d9f".into(),
+            index: refresh_idx,
+            pool_log_scopes: Arc::clone(&empty_scopes),
+        }]),
+        None,
+        empty_scopes,
+    );
+
+    // Match block with ZERO direct logs and ONLY `extra_passive_addresses = Some(&[pool_passive])`!
+    let mut match_res: BlockTouchMatchResult =
+        touch_index.match_block_logs(&[], Some(&[pool_passive]));
+    assert!(match_res.direct_pools.is_empty());
+    assert!(match_res.direct_public_legs.is_empty());
+    assert_eq!(
+        match_res.passive_edge_ids,
+        BTreeSet::from([leg_passive.to_string()]),
+        "P0-09: passive_edge_ids must contain exact leg ID"
+    );
+    assert_eq!(
+        match_res.passive_state_resource_keys,
+        BTreeSet::from([sk_passive.clone()]),
+        "P0-09: passive_state_resource_keys must contain true StateResourceKey, NOT leg ID"
+    );
+    assert_ne!(
+        match_res.passive_edge_ids,
+        match_res.passive_state_resource_keys
+    );
+
+    // Also add fallback_legs, invalidated_legs, and invalidated_managers to BlockTouchMatchResult
+    match_res.fallback_legs.insert(leg_fb.to_string());
+    match_res.invalidated_legs.insert(leg_inv.to_string());
+    match_res.invalidated_managers.insert(mgr_inv);
+
+    let touch_set = BlockTouchSet::from_match_result(&match_res, BTreeSet::new());
+    assert!(touch_set.passive_edge_ids.contains(leg_passive));
+    assert!(touch_set.passive_state_resource_keys.contains(&sk_passive));
+    assert!(touch_set.fallback_legs.contains(leg_fb));
+    assert!(touch_set.invalidated_legs.contains(leg_inv));
+    assert!(touch_set.invalidated_managers.contains(&mgr_inv));
+
+    // Build StaticTopology where leg_passive's state_resource_key is intentionally DIFFERENT
+    // from `sk_passive` (e.g. a multi-resource key) to prove `passive_edge_ids` hits directly by EdgeId!
+    let topo = StaticTopology::build(
+        1,
+        "p0-09-topo",
+        B256::ZERO,
+        vec![
+            make_topology_edge(leg_passive, pool_passive, weth, usdc, "1:custom-passive-sk"),
+            make_topology_edge(leg_fb, pool_fb_leg, usdc, weth, &sk_fb),
+            make_topology_edge(leg_inv, pool_inv_leg, weth, dai, &sk_inv),
+            make_topology_edge(leg_mgr_inv, mgr_inv, dai, weth, &sk_mgr_inv),
+        ],
+    );
+    let hdr0 = BlockHeaderSummary {
+        number: 300,
+        hash: B256::repeat_byte(0x30),
+        parent_hash: B256::repeat_byte(0x2f),
+        timestamp_sec: 1_798_500_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 30_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
+    let hdr1 = BlockHeaderSummary {
+        number: 301,
+        hash: B256::repeat_byte(0x31),
+        parent_hash: hdr0.hash,
+        timestamp_sec: hdr0.timestamp_sec + 12,
+        ..hdr0.clone()
+    };
+    let init_quotes = BTreeMap::from([
+        (
+            leg_passive.to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(1_000u64),
+            },
+        ),
+        (
+            leg_inv.to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(1_000u64),
+            },
+        ),
+    ]);
+    let cfg = L0PricingConfig {
+        offload_to_bulk_pool: false,
+        reference_weth_input: U256::from(1_000u64),
+        ..L0PricingConfig::default()
+    };
+    let mut engine = L0PricingEngine::new(
+        cfg,
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::ZERO,
+        initial_snapshot_for(Arc::clone(&topo), &hdr0, init_quotes),
+        BTreeMap::new(),
+    );
+
+    let empty_fr = resolve_dynamic_force_refresh_inputs(&[], &topo, None, 0);
+    let dirty = engine.collect_dirty_edges(&touch_set, &empty_fr);
+    assert!(
+        dirty.contains(leg_passive),
+        "P0-09: pool hit ONLY via extra_passive_addresses MUST enter dirty set"
+    );
+    assert!(dirty.contains(leg_fb), "P0-09: fallback_legs MUST enter dirty set");
+    assert!(dirty.contains(leg_inv), "P0-09: invalidated_legs MUST enter dirty set");
+    assert!(
+        dirty.contains(leg_mgr_inv),
+        "P0-09: invalidated_managers MUST enter dirty set"
+    );
+
+    struct InvalidationQuoter {
+        leg_inv: String,
+    }
+    impl L0EdgeQuoter for InvalidationQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            if req.edge_id == self.leg_inv {
+                return Err("binding invalidated: call reverted".into());
+            }
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(U256::from(2_500u64)),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let clock = VirtualClock::new(1_798_500_012_000);
+    let (out, snap1) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr1,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &InvalidationQuoter {
+                leg_inv: leg_inv.to_string(),
+            },
+            &clock,
+        )
+        .expect("apply_block_update P0-09");
+    assert_eq!(out.repriced_edge_count, 4);
+    assert_eq!(
+        snap1.quote_overlay.quotes.get(leg_passive).map(|q| q.amount_out_raw),
+        Some(U256::from(2_500u64)),
+        "P0-09: extra_passive_addresses pool MUST refresh its quote"
+    );
+    assert!(snap1.quote_overlay.quotes.contains_key(leg_fb));
+    assert!(snap1.quote_overlay.quotes.contains_key(leg_mgr_inv));
+    assert!(
+        !snap1.quote_overlay.quotes.contains_key(leg_inv),
+        "P0-09: failed invalidated leg MUST be removed from quotes (never stale!)"
+    );
+    assert!(snap1.quote_overlay.disabled_edge_ids.contains(leg_inv));
+    assert!(snap1.quote_overlay.removed_edge_ids.contains(leg_inv));
+}
+
+// ─── P1-01: Indeterminate Balance Reads Rejected (NEVER Silently Substituted With 0) ──
+
+#[test]
+fn p1_01_indeterminate_balance_of_read_and_missing_amount_spent_rejected() {
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let pool = Address::repeat_byte(0x88);
+    let topo = StaticTopology::build(
+        1,
+        "p1-01-topo",
+        B256::ZERO,
+        vec![make_topology_edge("edge-indet", pool, weth, usdc, "1:pool-indet")],
+    );
+    let hdr0 = BlockHeaderSummary {
+        number: 400,
+        hash: B256::repeat_byte(0x40),
+        parent_hash: B256::repeat_byte(0x3f),
+        timestamp_sec: 1_798_600_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 30_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
+    let hdr1 = BlockHeaderSummary {
+        number: 401,
+        hash: B256::repeat_byte(0x41),
+        parent_hash: hdr0.hash,
+        timestamp_sec: hdr0.timestamp_sec + 12,
+        ..hdr0.clone()
+    };
+
+    // 1. Coordinator MUST reject a quote with positive amount_out_raw when amount_spent_raw is None!
+    struct MissingSpentQuoter;
+    impl L0EdgeQuoter for MissingSpentQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(U256::from(5_000u64)),
+                amount_spent_raw: None, // Indeterminate balance evidence!
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let cfg = L0PricingConfig {
+        offload_to_bulk_pool: false,
+        reference_weth_input: U256::from(1_000u64),
+        ..L0PricingConfig::default()
+    };
+    let mut engine = L0PricingEngine::new(
+        cfg,
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::ZERO,
+        initial_snapshot_for(
+            Arc::clone(&topo),
+            &hdr0,
+            BTreeMap::from([(
+                "edge-indet".to_string(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000u64),
+                    amount_out_raw: U256::from(1_000u64),
+                },
+            )]),
+        ),
+        BTreeMap::new(),
+    );
+    let mut touch = BlockTouchSet::default();
+    touch.direct_pools.insert(pool);
+    let clock = VirtualClock::new(1_798_600_012_000);
+    let (_out, snap1) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr1,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &MissingSpentQuoter,
+            &clock,
+        )
+        .expect("apply_block_update P1-01");
+    assert_eq!(
+        engine.row("edge-indet").map(|r| r.status),
+        Some(EffectiveMidStatus::QuoteFailed),
+        "P1-01: missing amount_spent_raw MUST reject quote as QuoteFailed"
+    );
+    assert!(!snap1.quote_overlay.quotes.contains_key("edge-indet"));
+    assert!(snap1.quote_overlay.disabled_edge_ids.contains("edge-indet"));
+    assert!(snap1.quote_overlay.removed_edge_ids.contains("edge-indet"));
+
+    // 2. PinnedRevmExecutor + RevmSingleLegQuoter MUST return explicit Err when token_out balanceOf reverts!
+    use mev_core::pricing::PinnedAccountState;
+    struct BrokenBalanceOutProvider {
+        header: BlockHeaderSummary,
+        accounts: BTreeMap<Address, PinnedAccountState>,
+    }
+    impl PinnedStateProvider for BrokenBalanceOutProvider {
+        fn block_number(&self) -> u64 {
+            self.header.number
+        }
+        fn block_header(&self) -> Result<BlockHeaderSummary, PricingStateError> {
+            Ok(self.header.clone())
+        }
+        fn revm_block_context(&self) -> Result<mev_selector_vm::runtime::RevmBlockContext, PricingStateError> {
+            Ok(mev_selector_vm::runtime::RevmBlockContext {
+                number: self.header.number,
+                timestamp: self.header.timestamp_sec,
+                gas_limit: self.header.gas_limit,
+                basefee: self.header.base_fee_per_gas_wei as u64,
+                coinbase: Address::ZERO,
+                prevrandao: B256::ZERO,
+                spec_id: mev_selector_vm::runtime::RevmBlockContext::mainnet_spec_for_timestamp(
+                    self.header.timestamp_sec,
+                ),
+            })
+        }
+        fn read_account(&self, address: Address) -> Result<Option<PinnedAccountState>, PricingStateError> {
+            Ok(self.accounts.get(&address).cloned())
+        }
+        fn read_bytecode(&self, code_hash: B256) -> Result<Option<Vec<u8>>, PricingStateError> {
+            for a in self.accounts.values() {
+                if a.code_hash == code_hash {
+                    return Ok(a.code.clone());
+                }
+            }
+            Ok(None)
+        }
+        fn read_storage(&self, _address: Address, _slot: U256) -> Result<U256, PricingStateError> {
+            Ok(U256::ZERO)
+        }
+        fn read_block_hash(&self, _number: u64) -> Result<B256, PricingStateError> {
+            Ok(self.header.hash)
+        }
+    }
+
+    let executor = Address::repeat_byte(0x91);
+    let broken_token_out = Address::repeat_byte(0x92);
+    // STOP bytecode for executor (succeeds with 0 revert)
+    let exec_code = vec![0x00u8];
+    // REVERT(0, 0) bytecode for broken_token_out (balanceOf always reverts!)
+    let revert_code = vec![0x60u8, 0x00, 0x60, 0x00, 0xfd];
+    let provider = BrokenBalanceOutProvider {
+        header: hdr0,
+        accounts: BTreeMap::from([
+            (
+                executor,
+                PinnedAccountState {
+                    nonce: 0,
+                    balance: U256::from(10_000_000_000_000_000_000u128),
+                    code_hash: keccak256(&exec_code),
+                    code: Some(exec_code),
+                },
+            ),
+            (
+                broken_token_out,
+                PinnedAccountState {
+                    nonce: 0,
+                    balance: U256::ZERO,
+                    code_hash: keccak256(&revert_code),
+                    code: Some(revert_code),
+                },
+            ),
+        ]),
+    };
+
+    let revm_quoter = RevmSingleLegQuoter {
+        provider,
+        executor_vm: PinnedRevmExecutor::default(),
+        executor,
+        caller: None,
+        gas_limit: Some(500_000),
+        build_calldata: |_req| Ok(vec![]),
+    };
+    let err = revm_quoter
+        .probe_edge(
+            &EdgeProbeRequest {
+                edge_id: "edge-broken-bal".into(),
+                instance_key: "inst-broken".into(),
+                pool_address: pool,
+                token_in: Address::ZERO, // native ETH input
+                token_out: broken_token_out,
+                amount_in_raw: U256::from(1_000u64),
+                block_number: 400,
+                block_hash: B256::repeat_byte(0x40),
+            },
+            &clock,
+        )
+        .expect_err("P1-01: reverting ERC-20 balanceOf MUST propagate explicit Err, NEVER substitute 0");
+    assert!(
+        err.contains("balanceOf") || err.contains("indeterminate"),
+        "expected balanceOf/indeterminate error, got: {err}"
     );
 }

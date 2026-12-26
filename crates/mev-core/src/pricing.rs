@@ -41,9 +41,10 @@ pub use continuation::{
     stream_verify_continuation_baseline, verify_continuation_directory,
 };
 pub use coordinator::{
-    BlockPricingInput, EdgeProbeRequest, EdgeProbeResult, L0EdgeQuoter, L0PricingConfig,
-    L0PricingEngine, MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, MdbxSingleLegQuoter, OverlayPublishMode,
-    ResolvedForceRefreshInputs, RevmSingleLegQuoter, resolve_dynamic_force_refresh_inputs,
+    BlockPricingInput, EdgeProbeRequest, EdgeProbeResult, L0EdgeQuoter, L0PricingApplyError,
+    L0PricingConfig, L0PricingEngine, MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, MdbxSingleLegQuoter,
+    OverlayPublishMode, RebaselineContext, ResolvedForceRefreshInputs, RevmSingleLegQuoter,
+    resolve_dynamic_force_refresh_inputs,
 };
 pub use effective_mid::{
     BlockSourceAnchor, CANONICAL_MAINNET_WETH_ADDR, CanonicalSource,

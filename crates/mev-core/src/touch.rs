@@ -65,15 +65,25 @@ pub struct BlockTouchSet {
 }
 
 impl BlockTouchSet {
-    /// Projects a full `BlockTouchMatchResult` into the compact `BlockTouchSet` summary.
+    /// Projects a full `BlockTouchMatchResult` into the compact `BlockTouchSet` summary,
+    /// keeping `passive_edge_ids` (exact `EdgeId`s) strictly separate from
+    /// `passive_state_resource_keys` (true `StateResourceKey`s) and preserving `fallback_legs`,
+    /// `invalidated_legs`, and `invalidated_managers` (`P0-09`).
     pub fn from_match_result(res: &BlockTouchMatchResult, claim_targets: BTreeSet<Address>) -> Self {
+        let passive_edge_ids = if !res.passive_edge_ids.is_empty() {
+            res.passive_edge_ids.clone()
+        } else {
+            // Backward compatibility when a caller manually populated legacy `passive_state_keys`
+            // (which holds leg/edge IDs).
+            res.passive_state_keys.clone()
+        };
         Self {
             direct_pools: res.direct_pools.iter().map(|p| p.pool_address).collect(),
             direct_public_legs: res.direct_public_legs.clone(),
             fallback_managers: res.fallback_managers.clone(),
             fallback_legs: res.fallback_legs.clone(),
-            passive_edge_ids: BTreeSet::new(),
-            passive_state_resource_keys: res.passive_state_keys.clone(),
+            passive_edge_ids,
+            passive_state_resource_keys: res.passive_state_resource_keys.clone(),
             invalidated_legs: res.invalidated_legs.clone(),
             invalidated_managers: res.invalidated_managers.clone(),
             claim_targets,

@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256, U512};
@@ -198,6 +199,16 @@ pub trait L0EdgeQuoter: Send + Sync {
     ) -> Result<EdgeProbeResult, String>;
 }
 
+impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
+    fn probe_edge(
+        &self,
+        req: &EdgeProbeRequest,
+        clock: &dyn RuntimeClock,
+    ) -> Result<EdgeProbeResult, String> {
+        (**self).probe_edge(req, clock)
+    }
+}
+
 /// Real in-process REVM + `mev-selector-vm` single-leg BotVM `execSubscript` edge quoter
 /// executing over any [`PinnedStateProvider`] (offline SQLite fixture or `OverlayStateDb`).
 pub struct RevmSingleLegQuoter<P, F>
@@ -238,7 +249,19 @@ where
                 clock,
             )
             .map_err(|e| e.to_string())?;
+        if matches!(outcome.exec_fact, ExecFact::InfraError { .. }) {
+            return Err(format!(
+                "indeterminate quote infra error on {}: {:?}",
+                req.edge_id, outcome.exec_fact
+            ));
+        }
         let evm_revert_observed = matches!(outcome.exec_fact, ExecFact::VerifiedRevert { .. });
+        if !evm_revert_observed && outcome.amount_out.is_some() && outcome.amount_spent.is_none() {
+            return Err(format!(
+                "indeterminate quote on {}: missing amount_spent balance evidence",
+                req.edge_id
+            ));
+        }
         Ok(EdgeProbeResult {
             amount_in_raw: outcome.amount_in,
             amount_out_raw: outcome.amount_out,
@@ -287,7 +310,19 @@ where
                 &fixed_clock,
             )
             .map_err(|e| e.to_string())?;
+        if matches!(outcome.exec_fact, ExecFact::InfraError { .. }) {
+            return Err(format!(
+                "indeterminate quote infra error on {}: {:?}",
+                req.edge_id, outcome.exec_fact
+            ));
+        }
         let evm_revert_observed = matches!(outcome.exec_fact, ExecFact::VerifiedRevert { .. });
+        if !evm_revert_observed && outcome.amount_out.is_some() && outcome.amount_spent.is_none() {
+            return Err(format!(
+                "indeterminate quote on {}: missing amount_spent balance evidence",
+                req.edge_id
+            ));
+        }
         Ok(EdgeProbeResult {
             amount_in_raw: outcome.amount_in,
             amount_out_raw: outcome.amount_out,
@@ -299,8 +334,86 @@ where
     }
 }
 
-/// Controls whether published `QuoteOverlay::quotes` carries only incremental per-block dirty
-/// deltas (O(dirty) `< 1 ms` cutover even on 178k-edge topologies) or the full active quote map.
+/// Context explaining why an incremental block update requires a full rebaseline or catch-up (`P0-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaselineContext {
+    pub target_block: u64,
+    pub expected_parent_hash: B256,
+    pub current_block: u64,
+    pub current_hash: B256,
+    pub earliest_ancestor_block: u64,
+    pub earliest_ancestor_hash: B256,
+    pub reason: String,
+}
+
+/// Structured error returned by [`L0PricingEngine::apply_block_update_checked`] and
+/// [`L0PricingEngine::apply_catchup_blocks_with`] (`P0-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L0PricingApplyError {
+    /// Strict parent-hash continuity failed (missing intermediate fork block such as `B102`,
+    /// skipped height `H -> H+2`, or reorg deeper than `max_reorg_history_blocks`).
+    /// Engine state is left untouched; caller must supply intermediate catch-up blocks in parent
+    /// order or trigger a full rebaseline.
+    NeedsFullRebaseline(Box<RebaselineContext>),
+    Other(String),
+}
+
+impl L0PricingApplyError {
+    #[allow(clippy::too_many_arguments)]
+    fn needs_rebaseline(
+        target_block: u64,
+        expected_parent_hash: B256,
+        current_block: u64,
+        current_hash: B256,
+        earliest_ancestor_block: u64,
+        earliest_ancestor_hash: B256,
+        reason: String,
+    ) -> Self {
+        Self::NeedsFullRebaseline(Box::new(RebaselineContext {
+            target_block,
+            expected_parent_hash,
+            current_block,
+            current_hash,
+            earliest_ancestor_block,
+            earliest_ancestor_hash,
+            reason,
+        }))
+    }
+}
+
+impl fmt::Display for L0PricingApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedsFullRebaseline(ctx) => write!(
+                f,
+                "NeedsFullRebaseline: {} (target_block={}, expected_parent={:#x}, current={}/{:#x}, earliest_ancestor={}/{:#x})",
+                ctx.reason,
+                ctx.target_block,
+                ctx.expected_parent_hash,
+                ctx.current_block,
+                ctx.current_hash,
+                ctx.earliest_ancestor_block,
+                ctx.earliest_ancestor_hash,
+            ),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for L0PricingApplyError {}
+
+impl From<L0PricingApplyError> for String {
+    fn from(err: L0PricingApplyError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Controls how `QuoteOverlay::quotes` is maintained on block cutover.
+///
+/// Under `P0-01`, EVERY published `BlockSnapshot.quote_overlay.quotes` (`ShardedQuoteMap`) is
+/// ALWAYS logically complete for `block_number` — `IncrementalDelta` builds the logically complete
+/// map in O(dirty) via copy-on-write `ShardedQuoteMap::apply_delta`, while `FullActiveTable`
+/// rebuilds from active rows (also logically complete).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPublishMode {
     IncrementalDelta,
@@ -368,10 +481,15 @@ struct HistoricalBlockState {
     block_number: u64,
     block_hash: B256,
     parent_hash: B256,
+    prev_block_number: u64,
     /// LIFO undo entries `(edge_id, prior_row_opt)` for every row mutated in this block.
     prev_rows: Vec<(String, Option<EffectiveMidRow>)>,
     /// LIFO undo entries `(edge_id, was_disabled_before)` for every disabled flag mutated.
     prev_disabled: Vec<(String, bool)>,
+    /// LIFO undo entries `(edge_id, was_run_disabled_before)` for every run-disabled flag mutated.
+    prev_run_disabled: Vec<(String, bool)>,
+    /// O(1) structural-sharing copy of the logically complete `ShardedQuoteMap` before this block.
+    prev_quotes: ShardedQuoteMap,
     /// Exact `token_to_weth_ratios` before this block (size = O(unique_tokens), never O(edges)).
     prev_token_to_weth_ratios: BTreeMap<Address, (U256, U256)>,
     dirty_edge_ids_applied: BTreeSet<String>,
@@ -379,10 +497,12 @@ struct HistoricalBlockState {
 
 /// Complete L0 incremental pricing engine managing:
 /// - Immutable cross-block `Arc<StaticTopology>` (zero-copy reused via `ArcSwap<BlockSnapshot>`)
+/// - Logically complete persistent O(dirty) `ShardedQuoteMap` on EVERY `BlockSnapshot` (`P0-01`)
+/// - Strict decoupling of valid executable raw quotes from 3-hop `token_to_weth_ratios` (`P0-03`)
 /// - Per-block O(dirty) incremental repricing driven by `BlockTouchSet` + dynamic `force_refresh_keys` (cap 2,048)
 /// - Immutable L0 `continuation_identity` (verified unchanged after every update — R-25)
-/// - `<99%` partial-fill rejection & O(dirty + unique_pairs) exact rational `token_to_weth_ratios` (`(U256, U256)`)
-/// - Same-height & shallow Reorg O(dirty) undo rollback (`Hash-A -> Hash-B`) cleanly restoring ancestor state.
+/// - `<99%` partial-fill rejection & fail-closed indeterminate quote rejection (`P1-01`)
+/// - Strict parent-hash continuity on sequential & multi-block Reorg rollback (`P0-08`).
 pub struct L0PricingEngine {
     config: L0PricingConfig,
     continuation_identity: String,
@@ -393,7 +513,12 @@ pub struct L0PricingEngine {
     /// One-time inverted index `lowercase(state_resource_key) -> topology edge indices` (O(touched_keys)!).
     edges_by_state_key: HashMap<String, Vec<usize>>,
     rows: BTreeMap<String, EffectiveMidRow>,
+    /// All currently failed/disabled/invalidated edge IDs excluded from `active_quotes`.
     disabled_edge_ids: BTreeSet<String>,
+    /// Subset of `disabled_edge_ids` explicitly disabled for the run (`input.disabled_edge_ids` or `res.disable_for_run`).
+    run_disabled_edge_ids: BTreeSet<String>,
+    /// Persistent O(dirty) logically complete active quote table for `current_block_hash` (`P0-01`).
+    active_quotes: ShardedQuoteMap,
     token_to_weth_ratios: BTreeMap<Address, (U256, U256)>,
     /// Incremental active quoted non-disabled edges by directed `(token_in, token_out)` pair.
     pair_edges: HashMap<(Address, Address), HashMap<String, FastEdgeRate>>,
@@ -405,6 +530,12 @@ pub struct L0PricingEngine {
     native_eth_edges: HashSet<String>,
     execution_epoch: u64,
     graph_generation: u64,
+    /// Anchor block state immediately preceding `history.front()` (for strict parent continuity).
+    base_anchor_number: u64,
+    base_anchor_hash: B256,
+    /// Current committed block state reflected in `rows` and `active_quotes`.
+    current_block_number: u64,
+    current_block_hash: B256,
     history: VecDeque<HistoricalBlockState>,
 }
 
@@ -419,7 +550,10 @@ impl L0PricingEngine {
         let topology = Arc::clone(&initial_snapshot.static_topology);
         let execution_epoch = initial_snapshot.execution_epoch;
         let graph_generation = initial_snapshot.graph_generation;
+        let base_anchor_number = initial_snapshot.block_number;
+        let base_anchor_hash = initial_snapshot.block_hash;
         let disabled_edge_ids = initial_snapshot.quote_overlay.disabled_edge_ids.clone();
+        let run_disabled_edge_ids = BTreeSet::new();
         let token_to_weth_ratios: BTreeMap<Address, (U256, U256)> = initial_snapshot
             .quote_overlay
             .token_to_weth_ratios
@@ -445,76 +579,89 @@ impl L0PricingEngine {
             HashMap::with_capacity(initial_snapshot.quote_overlay.quotes.len());
         let mut pair_best: HashMap<(Address, Address), (String, FastEdgeRate)> = HashMap::new();
         let mut native_eth_edges: HashSet<String> = HashSet::new();
+        let mut invalid_init_quotes: BTreeSet<String> = BTreeSet::new();
 
         for (edge_id, q) in &initial_snapshot.quote_overlay.quotes {
-            if let Some(&idx) = topology.edge_index_by_id.get(edge_id) {
-                let rec = &topology.edges[idx];
-                let mid = if !q.amount_in_raw.is_zero() {
-                    let nf = u256_to_f64(q.amount_out_raw);
-                    let df = u256_to_f64(q.amount_in_raw);
-                    (df > 0.0 && (nf / df).is_finite()).then_some(nf / df)
-                } else {
-                    None
-                };
-                let status = if q.amount_out_raw.is_zero() {
-                    EffectiveMidStatus::NoOutput
-                } else {
-                    EffectiveMidStatus::Quoted
-                };
-                if status == EffectiveMidStatus::Quoted
-                    && !disabled_edge_ids.contains(edge_id)
-                    && !q.amount_in_raw.is_zero()
-                    && !q.amount_out_raw.is_zero()
-                {
-                    if rec.token_in == NATIVE_ETH_ENTRY_ADDR
-                        || rec.token_out == NATIVE_ETH_ENTRY_ADDR
-                    {
-                        native_eth_edges.insert(edge_id.clone());
-                    }
-                    if rec.token_in != rec.token_out {
-                        let pair = (rec.token_in, rec.token_out);
-                        let rate = FastEdgeRate::new(q.amount_out_raw, q.amount_in_raw);
-                        match pair_best.get_mut(&pair) {
-                            Some((best_id, best_rate)) => {
-                                if rate.cmp_exact(best_rate) == Ordering::Greater {
-                                    *best_id = edge_id.clone();
-                                    *best_rate = rate;
-                                }
-                            }
-                            None => {
-                                pair_best.insert(pair, (edge_id.clone(), rate));
+            let Some(&idx) = topology.edge_index_by_id.get(edge_id) else {
+                invalid_init_quotes.insert(edge_id.clone());
+                continue;
+            };
+            let rec = &topology.edges[idx];
+            let mid = if !q.amount_in_raw.is_zero() {
+                let nf = u256_to_f64(q.amount_out_raw);
+                let df = u256_to_f64(q.amount_in_raw);
+                (df > 0.0 && (nf / df).is_finite()).then_some(nf / df)
+            } else {
+                None
+            };
+            let status = if q.amount_out_raw.is_zero() || q.amount_in_raw.is_zero() {
+                EffectiveMidStatus::NoOutput
+            } else {
+                EffectiveMidStatus::Quoted
+            };
+            let is_active = status == EffectiveMidStatus::Quoted
+                && !disabled_edge_ids.contains(edge_id)
+                && !q.amount_in_raw.is_zero()
+                && !q.amount_out_raw.is_zero();
+            if is_active {
+                if rec.token_in == NATIVE_ETH_ENTRY_ADDR || rec.token_out == NATIVE_ETH_ENTRY_ADDR {
+                    native_eth_edges.insert(edge_id.clone());
+                }
+                if rec.token_in != rec.token_out {
+                    let pair = (rec.token_in, rec.token_out);
+                    let rate = FastEdgeRate::new(q.amount_out_raw, q.amount_in_raw);
+                    match pair_best.get_mut(&pair) {
+                        Some((best_id, best_rate)) => {
+                            if rate.cmp_exact(best_rate) == Ordering::Greater {
+                                *best_id = edge_id.clone();
+                                *best_rate = rate;
                             }
                         }
-                        pair_edges
-                            .entry(pair)
-                            .or_default()
-                            .insert(edge_id.clone(), rate);
-                        edge_active_pair.insert(edge_id.clone(), pair);
+                        None => {
+                            pair_best.insert(pair, (edge_id.clone(), rate));
+                        }
                     }
+                    pair_edges
+                        .entry(pair)
+                        .or_default()
+                        .insert(edge_id.clone(), rate);
+                    edge_active_pair.insert(edge_id.clone(), pair);
                 }
-                rows.insert(
-                    edge_id.clone(),
-                    EffectiveMidRow {
-                        edge_id: edge_id.clone(),
-                        instance_key: rec.instance_key.clone(),
-                        token_in: rec.token_in,
-                        token_out: rec.token_out,
-                        amount_in: Some(q.amount_in_raw),
-                        amount_out: Some(q.amount_out_raw),
-                        amount_spent: Some(q.amount_in_raw),
-                        effective_mid: mid,
-                        status,
-                        quoted_at: Some(BlockSourceAnchor {
-                            number: initial_snapshot.block_number,
-                            hash: initial_snapshot.block_hash,
-                            generation: graph_generation,
-                        }),
-                        execution_verification: None,
-                        evm_revert_observed: false,
-                    },
-                );
+            } else {
+                invalid_init_quotes.insert(edge_id.clone());
             }
+            rows.insert(
+                edge_id.clone(),
+                EffectiveMidRow {
+                    edge_id: edge_id.clone(),
+                    instance_key: rec.instance_key.clone(),
+                    token_in: rec.token_in,
+                    token_out: rec.token_out,
+                    amount_in: Some(q.amount_in_raw),
+                    amount_out: Some(q.amount_out_raw),
+                    amount_spent: Some(q.amount_in_raw),
+                    effective_mid: mid,
+                    status,
+                    quoted_at: Some(BlockSourceAnchor {
+                        number: initial_snapshot.block_number,
+                        hash: initial_snapshot.block_hash,
+                        generation: graph_generation,
+                    }),
+                    execution_verification: None,
+                    evm_revert_observed: false,
+                },
+            );
         }
+
+        let active_quotes = if invalid_init_quotes.is_empty() {
+            initial_snapshot.quote_overlay.quotes.clone()
+        } else {
+            initial_snapshot
+                .quote_overlay
+                .quotes
+                .apply_delta(&BTreeMap::new(), &invalid_init_quotes)
+        };
+
         let history = VecDeque::with_capacity(config.max_reorg_history_blocks.max(2));
         let snapshot_store = Arc::new(BlockSnapshotStore::new(initial_snapshot));
         Self {
@@ -527,6 +674,8 @@ impl L0PricingEngine {
             edges_by_state_key,
             rows,
             disabled_edge_ids,
+            run_disabled_edge_ids,
+            active_quotes,
             token_to_weth_ratios,
             pair_edges,
             edge_active_pair,
@@ -534,6 +683,10 @@ impl L0PricingEngine {
             native_eth_edges,
             execution_epoch,
             graph_generation,
+            base_anchor_number,
+            base_anchor_hash,
+            current_block_number: base_anchor_number,
+            current_block_hash: base_anchor_hash,
             history,
         }
     }
@@ -683,8 +836,42 @@ impl L0PricingEngine {
         dirty_pairs: &mut HashSet<(Address, Address)>,
     ) {
         let was_disabled = !self.disabled_edge_ids.insert(edge_id.clone());
-        undo_disabled.push((edge_id.clone(), was_disabled));
+        if !was_disabled {
+            undo_disabled.push((edge_id.clone(), false));
+        }
         self.sync_rate_index_for_edge(&edge_id, dirty_pairs);
+    }
+
+    fn remove_disabled_recorded(
+        &mut self,
+        edge_id: &str,
+        undo_disabled: &mut Vec<(String, bool)>,
+        dirty_pairs: &mut HashSet<(Address, Address)>,
+    ) {
+        if self.disabled_edge_ids.remove(edge_id) {
+            undo_disabled.push((edge_id.to_string(), true));
+            self.sync_rate_index_for_edge(edge_id, dirty_pairs);
+        }
+    }
+
+    fn insert_run_disabled_recorded(
+        &mut self,
+        edge_id: String,
+        undo_run_disabled: &mut Vec<(String, bool)>,
+    ) {
+        if self.run_disabled_edge_ids.insert(edge_id.clone()) {
+            undo_run_disabled.push((edge_id, false));
+        }
+    }
+
+    fn remove_run_disabled_recorded(
+        &mut self,
+        edge_id: &str,
+        undo_run_disabled: &mut Vec<(String, bool)>,
+    ) {
+        if self.run_disabled_edge_ids.remove(edge_id) {
+            undo_run_disabled.push((edge_id.to_string(), true));
+        }
     }
 
     pub fn continuation_identity(&self) -> &str {
@@ -767,10 +954,11 @@ impl L0PricingEngine {
                         dirty.insert(self.topology.edges[idx].edge_id.clone());
                     }
                 }
-                let sk = format!("{mgr:#x}");
-                if let Some(indices) = self.edges_by_state_key.get(&sk) {
-                    for &idx in indices {
-                        dirty.insert(self.topology.edges[idx].edge_id.clone());
+                for sk in [format!("{mgr:#x}"), format!("1:{mgr:#x}")] {
+                    if let Some(indices) = self.edges_by_state_key.get(&sk) {
+                        for &idx in indices {
+                            dirty.insert(self.topology.edges[idx].edge_id.clone());
+                        }
                     }
                 }
             }
@@ -817,16 +1005,24 @@ impl L0PricingEngine {
         }
 
         frontier.clear();
-        let mut r0_big_tails: HashMap<Address, RawTokenRate> = HashMap::new();
+        let mut r0_rates: HashMap<Address, FastEdgeRate> = HashMap::with_capacity(r0_cands.len());
         for (tok, best) in r0_cands {
             frontier.insert(tok);
             marks_u256.insert(tok, (best.num, best.den));
-            r0_big_tails.insert(tok, best.to_raw_token_rate());
+            r0_rates.insert(tok, best);
         }
 
         // Rounds 1..2: multi-hop rational propagation (only when unreached tokens exist in frontier).
-        if !frontier.is_empty() {
-            let mut marks_big = r0_big_tails;
+        if !frontier.is_empty()
+            && self
+                .pair_best
+                .keys()
+                .any(|(from, to)| frontier.contains(to) && !marks_u256.contains_key(from))
+        {
+            let mut marks_big: HashMap<Address, RawTokenRate> = r0_rates
+                .into_iter()
+                .map(|(tok, best)| (tok, best.to_raw_token_rate()))
+                .collect();
             for _ in 1..3 {
                 let mut cands: BTreeMap<Address, RawTokenRate> = BTreeMap::new();
                 for (&(from, to), &(_, rate)) in &self.pair_best {
@@ -879,83 +1075,225 @@ impl L0PricingEngine {
         marks_u256
     }
 
-    /// Executes an incremental L0 pricing update for canonical block `input.header`.
-    /// If `input.header.number` equals the current head number with a DIFFERENT `block_hash`,
-    /// automatically executes O(dirty) same-height Reorg rollback (`Hash-A -> Hash-B`)!
-    pub fn apply_block_update<Q: L0EdgeQuoter>(
+    /// Checks whether `header` can be applied incrementally (directly on current head or by
+    /// rewinding `history` to an ancestor matching `header.parent_hash`).
+    ///
+    /// Returns `Ok(rewind_depth)` (`0` for direct child, `k > 0` for reorg rewinding `k` blocks),
+    /// or `Err(L0PricingApplyError::NeedsFullRebaseline { .. })` when no ancestor in memory
+    /// satisfies `ancestor.block_number + 1 == header.number && ancestor.block_hash == header.parent_hash`.
+    pub fn can_apply_incrementally(
+        &self,
+        header: &BlockHeaderSummary,
+    ) -> Result<usize, L0PricingApplyError> {
+        let Some(expected_parent_num) = header.number.checked_sub(1) else {
+            return Err(L0PricingApplyError::needs_rebaseline(
+                header.number,
+                header.parent_hash,
+                self.current_block_number,
+                self.current_block_hash,
+                self.base_anchor_number,
+                self.base_anchor_hash,
+                "target block number 0 has no parent".to_string(),
+            ));
+        };
+
+        // Fast path: direct child of current committed state.
+        if self.current_block_number == expected_parent_num
+            && self.current_block_hash == header.parent_hash
+        {
+            return Ok(0);
+        }
+
+        // Search `history` from newest to oldest for the exact ancestor matching `(expected_parent_num, parent_hash)`.
+        let hist_len = self.history.len();
+        for (rev_idx, entry) in self.history.iter().rev().enumerate() {
+            if entry.block_number == expected_parent_num && entry.block_hash == header.parent_hash {
+                return Ok(rev_idx);
+            }
+        }
+
+        // Check `base_anchor` (the state immediately before `history.front()`).
+        if self.base_anchor_number == expected_parent_num
+            && self.base_anchor_hash == header.parent_hash
+        {
+            return Ok(hist_len);
+        }
+
+        let reason = if header.number > self.current_block_number.saturating_add(1) {
+            format!(
+                "skipped block height {} -> {} without intermediate parent block {}",
+                self.current_block_number, header.number, expected_parent_num
+            )
+        } else {
+            format!(
+                "missing parent block {} ({:#x}) in reorg history; cannot apply block {} directly on top of {} ({:#x})",
+                expected_parent_num,
+                header.parent_hash,
+                header.number,
+                self.current_block_number,
+                self.current_block_hash
+            )
+        };
+        Err(L0PricingApplyError::needs_rebaseline(
+            header.number,
+            header.parent_hash,
+            self.current_block_number,
+            self.current_block_hash,
+            self.base_anchor_number,
+            self.base_anchor_hash,
+            reason,
+        ))
+    }
+
+    /// Applies an ordered sequence of contiguous catch-up / fork blocks (e.g. `[B102, B103]`)
+    /// using a single shared quoter (`P0-08`).
+    pub fn apply_catchup_blocks<Q: L0EdgeQuoter>(
+        &mut self,
+        inputs: &[BlockPricingInput],
+        quoter: &Q,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Vec<(IncrementalPricingOutcome, Arc<BlockSnapshot>)>, L0PricingApplyError> {
+        self.apply_catchup_blocks_with(inputs, |_| Ok(quoter), clock)
+    }
+
+    /// Applies an ordered sequence of contiguous catch-up / fork blocks (e.g. `[B102, B103]`)
+    /// with a per-block quoter factory (`P0-08`).
+    ///
+    /// Pre-validates parent continuity across BOTH the anchor link (`inputs[0].parent_hash` in
+    /// history) AND every consecutive pair `inputs[i-1] -> inputs[i]` BEFORE unwinding or mutating
+    /// any engine state!
+    pub fn apply_catchup_blocks_with<F, Q>(
+        &mut self,
+        inputs: &[BlockPricingInput],
+        mut make_quoter: F,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Vec<(IncrementalPricingOutcome, Arc<BlockSnapshot>)>, L0PricingApplyError>
+    where
+        F: FnMut(&BlockPricingInput) -> Result<Q, String>,
+        Q: L0EdgeQuoter,
+    {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-flight check 1: first block must connect strictly to a known ancestor in history.
+        let _rewind_depth = self.can_apply_incrementally(&inputs[0].header)?;
+
+        // Pre-flight check 2: every subsequent block must form a strict parent-hash chain.
+        for pair in inputs.windows(2) {
+            let prev = &pair[0].header;
+            let next = &pair[1].header;
+            if prev.number.checked_add(1) != Some(next.number) || next.parent_hash != prev.hash {
+                return Err(L0PricingApplyError::needs_rebaseline(
+                    next.number,
+                    next.parent_hash,
+                    prev.number,
+                    prev.hash,
+                    self.base_anchor_number,
+                    self.base_anchor_hash,
+                    format!(
+                        "discontinuous catch-up sequence: block {} ({:#x}) cannot follow block {} ({:#x})",
+                        next.number, next.parent_hash, prev.number, prev.hash
+                    ),
+                ));
+            }
+        }
+
+        let mut results = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let quoter = make_quoter(input).map_err(L0PricingApplyError::Other)?;
+            results.push(self.apply_block_update_checked(input, &quoter, clock)?);
+        }
+        Ok(results)
+    }
+
+    /// Executes an incremental L0 pricing update for canonical block `input.header`, returning a
+    /// structured [`L0PricingApplyError`] on parent-hash discontinuity (`P0-08`).
+    pub fn apply_block_update_checked<Q: L0EdgeQuoter>(
         &mut self,
         input: &BlockPricingInput,
         quoter: &Q,
         clock: &dyn RuntimeClock,
-    ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), String> {
+    ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), L0PricingApplyError> {
         let identity_before = self.continuation_identity.clone();
         let touched_fp_before = self.persisted_touched_fingerprint;
+
+        // P0-08: Strict parent-hash continuity check BEFORE mutating any state!
+        let rewind_depth = self.can_apply_incrementally(&input.header)?;
 
         let current_snap = self.snapshot_store.load();
         let mut reorg_invalidated_edges = BTreeSet::new();
         let mut dirty_pairs: HashSet<(Address, Address)> = HashSet::new();
 
-        // Detect same-height or deeper Reorg (`Hash-A -> Hash-B`): unwind ONLY O(dirty) undo
-        // deltas from orphaned blocks to common ancestor whose hash matches `parent_hash`!
-        let is_reorg = (input.header.number == current_snap.block_number
-            && input.header.hash != current_snap.block_hash)
-            || (input.header.number < current_snap.block_number)
-            || (input.header.number == current_snap.block_number.saturating_add(1)
-                && input.header.parent_hash != current_snap.block_hash
-                && current_snap.block_hash != B256::ZERO);
-        if is_reorg {
-            let mut unwound_any = false;
-            while let Some(top) = self.history.back() {
-                let should_unwind = top.block_number >= input.header.number
-                    || (top.block_number.saturating_add(1) == input.header.number
-                        && top.block_hash != input.header.parent_hash
-                        && top.parent_hash != B256::ZERO);
-                if !should_unwind {
-                    break;
+        // Unwind ONLY the exact `rewind_depth` orphaned blocks back to the verified common ancestor
+        // whose hash equals `input.header.parent_hash` (O(dirty) LIFO undo + O(1) `ShardedQuoteMap` restore).
+        for _ in 0..rewind_depth {
+            let Some(orphaned) = self.history.pop_back() else {
+                return Err(L0PricingApplyError::needs_rebaseline(
+                    input.header.number,
+                    input.header.parent_hash,
+                    self.current_block_number,
+                    self.current_block_hash,
+                    self.base_anchor_number,
+                    self.base_anchor_hash,
+                    "reorg history exhausted before reaching verified parent".to_string(),
+                ));
+            };
+            for (eid, prev_opt) in orphaned.prev_rows.into_iter().rev() {
+                match prev_opt {
+                    Some(prev_row) => {
+                        self.rows.insert(eid.clone(), prev_row);
+                    }
+                    None => {
+                        self.rows.remove(&eid);
+                    }
                 }
-                if let Some(orphaned) = self.history.pop_back() {
-                    unwound_any = true;
-                    for (eid, prev_opt) in orphaned.prev_rows.into_iter().rev() {
-                        match prev_opt {
-                            Some(prev_row) => {
-                                self.rows.insert(eid.clone(), prev_row);
-                            }
-                            None => {
-                                self.rows.remove(&eid);
-                            }
-                        }
-                        self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
-                    }
-                    for (eid, was_disabled) in orphaned.prev_disabled.into_iter().rev() {
-                        if was_disabled {
-                            self.disabled_edge_ids.insert(eid.clone());
-                        } else {
-                            self.disabled_edge_ids.remove(&eid);
-                        }
-                        self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
-                    }
-                    self.token_to_weth_ratios = orphaned.prev_token_to_weth_ratios;
-                    reorg_invalidated_edges.extend(orphaned.dirty_edge_ids_applied);
+                self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+            }
+            for (eid, was_disabled) in orphaned.prev_disabled.into_iter().rev() {
+                if was_disabled {
+                    self.disabled_edge_ids.insert(eid.clone());
+                } else {
+                    self.disabled_edge_ids.remove(&eid);
+                }
+                self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+            }
+            for (eid, was_run_disabled) in orphaned.prev_run_disabled.into_iter().rev() {
+                if was_run_disabled {
+                    self.run_disabled_edge_ids.insert(eid);
+                } else {
+                    self.run_disabled_edge_ids.remove(&eid);
                 }
             }
-            if !unwound_any {
-                let orphan_hash = current_snap.block_hash;
-                for (edge_id, row) in &self.rows {
-                    if row.quoted_at.as_ref().is_some_and(|a| a.hash == orphan_hash) {
-                        reorg_invalidated_edges.insert(edge_id.clone());
-                    }
-                }
-                for eid in &reorg_invalidated_edges {
-                    self.rows.remove(eid);
-                    self.sync_rate_index_for_edge(eid, &mut dirty_pairs);
-                }
-            }
+            self.active_quotes = orphaned.prev_quotes;
+            self.token_to_weth_ratios = orphaned.prev_token_to_weth_ratios;
+            self.current_block_number = orphaned.prev_block_number;
+            self.current_block_hash = orphaned.parent_hash;
+            reorg_invalidated_edges.extend(orphaned.dirty_edge_ids_applied);
         }
 
-        // Snapshot compact O(unique_tokens) ratios before mutating rows in this block.
+        // Defense-in-depth P0-08 assertion: restored state MUST match `input.header.parent_hash`!
+        if self.current_block_number.checked_add(1) != Some(input.header.number)
+            || self.current_block_hash != input.header.parent_hash
+        {
+            return Err(L0PricingApplyError::needs_rebaseline(
+                input.header.number,
+                input.header.parent_hash,
+                self.current_block_number,
+                self.current_block_hash,
+                self.base_anchor_number,
+                self.base_anchor_hash,
+                "restored ancestor state does not match input header parent_hash".to_string(),
+            ));
+        }
+
+        // Snapshot O(1) `ShardedQuoteMap` & O(unique_tokens) ratios before mutating this block.
+        let prev_block_number = self.current_block_number;
+        let quotes_before_block = self.active_quotes.clone();
         let ratios_before_block = self.token_to_weth_ratios.clone();
         let mut undo_rows: Vec<(String, Option<EffectiveMidRow>)> = Vec::new();
         let mut undo_disabled: Vec<(String, bool)> = Vec::new();
+        let mut undo_run_disabled: Vec<(String, bool)> = Vec::new();
 
         let resolved_fr = resolve_dynamic_force_refresh_inputs(
             &input.force_refresh_keys,
@@ -969,6 +1307,7 @@ impl L0PricingEngine {
 
         // Apply run-local disabled edges before probing (recorded in O(dirty) undo log).
         for disabled_id in &input.disabled_edge_ids {
+            self.insert_run_disabled_recorded(disabled_id.clone(), &mut undo_run_disabled);
             self.insert_disabled_recorded(
                 disabled_id.clone(),
                 &mut undo_disabled,
@@ -998,10 +1337,23 @@ impl L0PricingEngine {
             }
         }
 
-        // Build probe requests for non-disabled dirty edges.
+        // Build probe requests for dirty edges:
+        // - Edges explicitly disabled on this block (`input.disabled_edge_ids`) are skipped.
+        // - Edges disabled for the run (`run_disabled_edge_ids`) are skipped UNLESS explicitly
+        //   force-refreshed via `force_refresh_keys`.
+        // - Previously failed/transiently disabled edges (`disabled_edge_ids \ run_disabled_edge_ids`)
+        //   ARE re-probed when dirty so recovered edges return cleanly (`P0-01`).
         let probe_requests: Vec<EdgeProbeRequest> = dirty_edges
             .iter()
-            .filter(|eid| !self.disabled_edge_ids.contains(*eid))
+            .filter(|eid| {
+                if input.disabled_edge_ids.contains(*eid) {
+                    return false;
+                }
+                if self.run_disabled_edge_ids.contains(*eid) && !resolved_fr.edge_ids.contains(*eid) {
+                    return false;
+                }
+                true
+            })
             .filter_map(|eid| {
                 let &idx = self.topology.edge_index_by_id.get(eid)?;
                 let rec = &self.topology.edges[idx];
@@ -1057,6 +1409,8 @@ impl L0PricingEngine {
             generation: self.graph_generation,
         };
 
+        // P0-03: `repriced_quotes` strictly records EVERY valid executable raw quote
+        // `(amount_in_raw, amount_out_raw)` independent of 3-hop `token_to_weth_ratios`!
         let mut repriced_quotes: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
         let mut repriced_edge_count = 0usize;
 
@@ -1065,6 +1419,10 @@ impl L0PricingEngine {
             match outcome {
                 Ok(res) => {
                     if res.disable_for_run {
+                        self.insert_run_disabled_recorded(
+                            req.edge_id.clone(),
+                            &mut undo_run_disabled,
+                        );
                         self.insert_disabled_recorded(
                             req.edge_id.clone(),
                             &mut undo_disabled,
@@ -1092,6 +1450,11 @@ impl L0PricingEngine {
                         continue;
                     }
                     if res.unsupported {
+                        self.insert_disabled_recorded(
+                            req.edge_id.clone(),
+                            &mut undo_disabled,
+                            &mut dirty_pairs,
+                        );
                         self.set_row_recorded(
                             req.edge_id.clone(),
                             EffectiveMidRow {
@@ -1113,11 +1476,25 @@ impl L0PricingEngine {
                         );
                         continue;
                     }
-                    // Reject partial fills (< 99% spent beyond 1-wei rounding) 1:1 with TS.
+                    // Reject partial fills (< 99% spent beyond 1-wei rounding) 1:1 with TS, AND
+                    // fail-closed reject indeterminate quotes missing `amount_spent_raw` (`P1-01`).
+                    let has_spent_evidence = res.amount_spent_raw.is_some();
                     let partial_fill =
                         is_partial_fill_quote_u256(Some(res.amount_in_raw), res.amount_spent_raw);
                     match res.amount_out_raw {
-                        Some(out_wei) if !out_wei.is_zero() && !partial_fill => {
+                        Some(out_wei)
+                            if !out_wei.is_zero()
+                                && !res.amount_in_raw.is_zero()
+                                && has_spent_evidence
+                                && !partial_fill =>
+                        {
+                            // Recovered or freshly quoted edge: clear any prior disabled status (`P0-01`).
+                            self.remove_run_disabled_recorded(&req.edge_id, &mut undo_run_disabled);
+                            self.remove_disabled_recorded(
+                                &req.edge_id,
+                                &mut undo_disabled,
+                                &mut dirty_pairs,
+                            );
                             let nf = u256_to_f64(out_wei);
                             let df = u256_to_f64(res.amount_in_raw);
                             let mid = (df > 0.0 && (nf / df).is_finite()).then_some(nf / df);
@@ -1149,6 +1526,11 @@ impl L0PricingEngine {
                             );
                         }
                         Some(out_wei) if out_wei.is_zero() => {
+                            self.insert_disabled_recorded(
+                                req.edge_id.clone(),
+                                &mut undo_disabled,
+                                &mut dirty_pairs,
+                            );
                             self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
@@ -1170,6 +1552,11 @@ impl L0PricingEngine {
                             );
                         }
                         _ => {
+                            self.insert_disabled_recorded(
+                                req.edge_id.clone(),
+                                &mut undo_disabled,
+                                &mut dirty_pairs,
+                            );
                             self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
@@ -1193,6 +1580,11 @@ impl L0PricingEngine {
                     }
                 }
                 Err(_) => {
+                    self.insert_disabled_recorded(
+                        req.edge_id.clone(),
+                        &mut undo_disabled,
+                        &mut dirty_pairs,
+                    );
                     self.set_row_recorded(
                         req.edge_id.clone(),
                         EffectiveMidRow {
@@ -1227,29 +1619,17 @@ impl L0PricingEngine {
             }
         }
 
+        // P0-01: EVERY published `QuoteOverlay.quotes` (`ShardedQuoteMap`) is ALWAYS logically
+        // complete for `block_number`, built in O(dirty) via copy-on-write `apply_delta`!
+        let next_active_quotes = self
+            .active_quotes
+            .apply_delta(&repriced_quotes, &removed_edge_ids);
+        self.active_quotes = next_active_quotes.clone();
+
         let overlay_quotes: ShardedQuoteMap = match self.config.overlay_publish_mode {
-            OverlayPublishMode::IncrementalDelta => {
-                ShardedQuoteMap::from_btree_map(&repriced_quotes)
+            OverlayPublishMode::IncrementalDelta | OverlayPublishMode::FullActiveTable => {
+                next_active_quotes
             }
-            OverlayPublishMode::FullActiveTable => self
-                .rows
-                .iter()
-                .filter_map(|(id, r)| {
-                    if r.status == EffectiveMidStatus::Quoted
-                        && !self.disabled_edge_ids.contains(id)
-                    {
-                        Some((
-                            id.clone(),
-                            EdgeQuoteEntry {
-                                amount_in_raw: r.amount_in?,
-                                amount_out_raw: r.amount_out?,
-                            },
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
         };
 
         let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
@@ -1286,19 +1666,27 @@ impl L0PricingEngine {
         );
 
         let _prev = self.snapshot_store.publish(Arc::clone(&next_snapshot));
+        self.current_block_number = input.header.number;
+        self.current_block_hash = input.header.hash;
 
         // Record O(dirty) undo delta for future same-height / shallow Reorg rollback (ZERO full-table clone!).
         self.history.push_back(HistoricalBlockState {
             block_number: input.header.number,
             block_hash: input.header.hash,
             parent_hash: input.header.parent_hash,
+            prev_block_number,
             prev_rows: undo_rows,
             prev_disabled: undo_disabled,
+            prev_run_disabled: undo_run_disabled,
+            prev_quotes: quotes_before_block,
             prev_token_to_weth_ratios: ratios_before_block,
             dirty_edge_ids_applied: dirty_edges,
         });
         while self.history.len() > self.config.max_reorg_history_blocks.max(2) {
-            self.history.pop_front();
+            if let Some(evicted) = self.history.pop_front() {
+                self.base_anchor_number = evicted.block_number;
+                self.base_anchor_hash = evicted.block_hash;
+            }
         }
 
         let continuation_identity_unchanged = self.continuation_identity == identity_before
@@ -1313,5 +1701,18 @@ impl L0PricingEngine {
         };
 
         Ok((outcome, next_snapshot))
+    }
+
+    /// Executes an incremental L0 pricing update for canonical block `input.header`.
+    /// Enforces strict parent-hash continuity (`P0-08`) and automatically executes O(dirty)
+    /// Reorg rollback when `input.header.parent_hash` matches an ancestor in history.
+    pub fn apply_block_update<Q: L0EdgeQuoter>(
+        &mut self,
+        input: &BlockPricingInput,
+        quoter: &Q,
+        clock: &dyn RuntimeClock,
+    ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), String> {
+        self.apply_block_update_checked(input, quoter, clock)
+            .map_err(String::from)
     }
 }
