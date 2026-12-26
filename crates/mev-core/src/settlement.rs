@@ -25,18 +25,20 @@ pub mod execution_settlement;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use mev_contracts::{
-    pin_venues_for_wave, FrameEdgeOwnership, RuntimeClock, StreamFrameSnapshot, WaveCandidate,
+    pin_venues_for_wave, FrameEdgeOwnership, RuntimeClock, StreamFrameSnapshot, TokenMarkRate,
+    WaveCandidate,
 };
 use mev_revm::revm_core::RevmCoreInner;
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
-    WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
+    WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv, WireVictimCallInput,
+    WireVictimTxSimReq,
 };
-use num_bigint::{BigInt, Sign};
+use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::r2_overlay::{QuoteDependencySet, QuoteVersionTracker};
 
@@ -243,6 +245,9 @@ pub struct SettlementConfig {
     /// payment-wrapped calldata to assert on-chain execution succeeds cleanly.
     pub verify_final_sweep_on_revm: bool,
     pub verification_gas_limit: u64,
+    /// Optional exact rational token->WETH mark rates (`P0-11`) used to re-value final measured
+    /// non-WETH asset deltas when block-scoped marks are not separately attached.
+    pub token_marks: BTreeMap<Address, TokenMarkRate>,
 }
 
 impl Default for SettlementConfig {
@@ -262,6 +267,7 @@ impl Default for SettlementConfig {
             require_revm_verification_for_packed: true,
             verify_final_sweep_on_revm: true,
             verification_gas_limit: 12_000_000,
+            token_marks: BTreeMap::new(),
         }
     }
 }
@@ -473,19 +479,106 @@ fn evaluate_0x17_floor_payout(
     bigint_to_u256_checked(&coinbase_payout_wei)
 }
 
+/// Exact floor-division rational conversion of raw non-WETH token amount to WETH wei (`P0-11`).
+/// Returns `None` if the mark is invalid (`num == 0 || den == 0`) or the result overflows `U256`.
+pub fn value_token_amount_in_weth_exact(raw_amount: U256, mark: &TokenMarkRate) -> Option<U256> {
+    if !mark.is_valid() {
+        return None;
+    }
+    if raw_amount.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let raw_bu = BigUint::from_bytes_be(&raw_amount.to_be_bytes::<32>());
+    let weth_bu = (raw_bu * &mark.num) / &mark.den;
+    let be = weth_bu.to_bytes_be();
+    if be.len() > 32 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    buf[32 - be.len()..].copy_from_slice(&be);
+    Some(U256::from_be_bytes(buf))
+}
+
+#[derive(Debug, Clone)]
+struct BlockScopedTokenMarks {
+    head_hash: B256,
+    graph_generation: u64,
+    marks: BTreeMap<Address, TokenMarkRate>,
+}
+
 /// Pure-Rust unified `0x16` / `0x17` settlement and multi-cycle packing engine.
 #[derive(Debug, Clone)]
 pub struct SettlementAndPacker {
     config: SettlementConfig,
+    block_token_marks: Arc<RwLock<Option<BlockScopedTokenMarks>>>,
 }
 
 impl SettlementAndPacker {
     pub fn new(config: SettlementConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            block_token_marks: Arc::new(RwLock::new(None)),
+        }
     }
 
     pub fn config(&self) -> &SettlementConfig {
         &self.config
+    }
+
+    /// Attaches exact token->WETH mark rates to this packer's static config (primarily for tests).
+    pub fn with_token_marks(mut self, token_marks: BTreeMap<Address, TokenMarkRate>) -> Self {
+        self.config.token_marks = token_marks;
+        self
+    }
+
+    /// Publishes block-hash & graph-generation bound token->WETH marks (`P0-11`, `P1-04`) so
+    /// final REVM verification re-values measured non-WETH deltas strictly from the active block's
+    /// marks (never reusing stale marks from another block/generation!).
+    pub fn set_block_token_marks(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        marks: BTreeMap<Address, TokenMarkRate>,
+    ) {
+        let mut guard = self
+            .block_token_marks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(BlockScopedTokenMarks {
+            head_hash,
+            graph_generation,
+            marks,
+        });
+    }
+
+    fn resolve_token_mark(
+        &self,
+        ctx: &SettlementExecutionContext,
+        token: Address,
+    ) -> Option<TokenMarkRate> {
+        {
+            let guard = self
+                .block_token_marks
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref scoped) = *guard {
+                if scoped.head_hash == ctx.head_hash
+                    && scoped.graph_generation == ctx.graph_generation
+                {
+                    if let Some(mark) = scoped.marks.get(&token).filter(|m| m.is_valid()) {
+                        return Some(mark.clone());
+                    }
+                    // Active block marks were explicitly bound for this (head_hash, generation):
+                    // if this token is absent from the active block's marks, fail closed unless
+                    // static config marks also specify it.
+                }
+            }
+        }
+        self.config
+            .token_marks
+            .get(&token)
+            .filter(|m| m.is_valid())
+            .cloned()
     }
 
     /// Resolves effective wallet ETH balance from `ctx.wallet_balance_wei` or live REVM read.
@@ -717,8 +810,12 @@ impl SettlementAndPacker {
         };
 
         let resp = revm_core
-            .run_r3a_sizing_inproc(&req)
+            .run_r3a_sizing_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
             .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
+
+        if resp.cancelled {
+            return Err("cancelled_or_deadline_expired".to_string());
+        }
 
         if !resp.ok || resp.stale_tip {
             return Ok(PackedBundleVerificationResult {
@@ -751,6 +848,10 @@ impl SettlementAndPacker {
                 evm_error: Some("missing_verification_trial".to_string()),
             });
         };
+
+        if trial.not_run && trial.evm_error.as_deref() == Some("cancelled") {
+            return Err("cancelled_or_deadline_expired".to_string());
+        }
 
         let Some(exec) = trial.exec.as_ref() else {
             return Ok(PackedBundleVerificationResult {
@@ -800,9 +901,128 @@ impl SettlementAndPacker {
         })
     }
 
-    /// Verifies post-execution final tx REVM result & measured net profit against exact final tx
-    /// `gas_limit`, `max_fee_per_gas_wei`, and `min_net_profit_wei` (`P0-11`, `P1-08`).
+    fn is_revm_infra_err_msg(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.starts_with("revm_infra_error:")
+            || lower.contains("revm_infra_error:")
+            || lower.contains("threaddisciplineviolation")
+            || lower.contains("thread_discipline")
+            || lower.contains("mdbxthreadpolicy")
+            || lower.contains("strictpoolonly")
+            || lower.contains("mdbxunavailable")
+            || lower.contains("mdbx_read_txn_error")
+            || lower.contains("mdbx_infra_error")
+            || lower.contains("libmdbx")
+    }
+
+    fn resolve_pre_eth_balance_for_verify(
+        revm_core: &RevmCoreInner,
+        ctx: &SettlementExecutionContext,
+        addr: Address,
+    ) -> Result<U256, String> {
+        if let Some(bal) = ctx
+            .base_r3a_overrides
+            .iter()
+            .rev()
+            .find(|ov| ov.address == addr && ov.balance.is_some())
+            .and_then(|ov| ov.balance)
+        {
+            return Ok(bal);
+        }
+        let bal_opt = revm_core
+            .read_owner_eth_balance_inproc(ctx.head_hash, addr)
+            .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
+        Ok(bal_opt.unwrap_or(U256::ZERO))
+    }
+
+    /// Measures exact post-execution net ETH/WETH wealth delta across our controlled balance sheet
+    /// (`owner` ETH + `executor` ETH + `executor` residual WETH) strictly from REVM state after
+    /// running the final swept calldata (`0x17`/`0x12`/`0x10`/`LegacyTipper`), with ZERO fallback
+    /// to pre-sweep `expected_gross_weth` (`P0-11`).
     #[allow(clippy::too_many_arguments)]
+    fn measure_swept_final_net_profit_wei(
+        revm_core: &RevmCoreInner,
+        ctx: &SettlementExecutionContext,
+        final_calldata_hex: &str,
+        exec_weth_delta: U256,
+        exact_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Result<U256, String>, String> {
+        if ctx.is_cancelled_or_expired(clock) {
+            return Err("cancelled_or_deadline_expired".to_string());
+        }
+        let pre_owner_eth =
+            Self::resolve_pre_eth_balance_for_verify(revm_core, ctx, ctx.owner_address)?;
+        let pre_exec_eth =
+            Self::resolve_pre_eth_balance_for_verify(revm_core, ctx, ctx.executor_address)?;
+        let calldata = decode_hex_calldata(final_calldata_hex)?;
+        let sim_req = WireVictimTxSimReq {
+            chain_id: ctx.chain_id,
+            parent_hash: ctx.head_hash,
+            target_env: ctx.target_env.clone(),
+            blob_base_fee: ctx.blob_base_fee,
+            raw_tx: Bytes::new(),
+            call_input: Some(WireVictimCallInput {
+                from: ctx.owner_address,
+                to: Some(ctx.executor_address),
+                data: calldata,
+                value: U256::ZERO,
+                gas_limit: exact_gas_limit,
+                gas_price: Some(exact_max_fee_per_gas_wei),
+                nonce: None,
+            }),
+            base_overrides: ctx.base_r3a_overrides.clone(),
+            enforce_hot_pool_tier: None,
+        };
+        let sim = match revm_core.simulate_victim_tx_inproc(&sim_req) {
+            Ok(out) => out,
+            Err(err) => {
+                if Self::is_revm_infra_err_msg(&err) {
+                    return Err(format!("revm_infra_error:settlement_verify:{err}"));
+                }
+                return Ok(Err(format!("final_tx_post_state_sim_failed:{err}")));
+            }
+        };
+        if !sim.ok || !sim.status || sim.reverted {
+            return Ok(Err(sim
+                .revert_reason
+                .unwrap_or_else(|| "final_tx_post_state_sim_reverted".to_string())));
+        }
+        let post_owner_eth = sim
+            .state_diff
+            .accounts
+            .get(&ctx.owner_address)
+            .and_then(|a| a.balance)
+            .unwrap_or(pre_owner_eth);
+        let post_exec_eth = sim
+            .state_diff
+            .accounts
+            .get(&ctx.executor_address)
+            .and_then(|a| a.balance)
+            .unwrap_or(pre_exec_eth);
+
+        // Exact conservation across our controlled balance sheet AFTER both coinbase bribe AND
+        // exact tx gas (`sim.gas_used * exact_max_fee_per_gas_wei` already deducted from `owner`):
+        // net = (post_owner_eth - pre_owner_eth) + (post_exec_eth - pre_exec_eth) + exec_weth_delta.
+        let owner_eth_net_delta_bi =
+            u256_to_bigint(post_owner_eth) - u256_to_bigint(pre_owner_eth);
+        let exec_eth_delta_bi = u256_to_bigint(post_exec_eth) - u256_to_bigint(pre_exec_eth);
+        let exec_weth_delta_bi = u256_to_bigint(exec_weth_delta);
+        let measured_net_bi = owner_eth_net_delta_bi + exec_eth_delta_bi + exec_weth_delta_bi;
+        match bigint_to_u256_checked(&measured_net_bi) {
+            Some(net_wei) => Ok(Ok(net_wei)),
+            None => Ok(Err(
+                "final_tx_measured_net_profit_negative_after_gas".to_string(),
+            )),
+        }
+    }
+
+    /// Verifies post-execution final tx REVM result & measured net profit strictly from actual
+    /// post-execution asset deltas measured by the final REVM execution (NEVER falling back to
+    /// pre-sweep `expected_gross_weth`!), against exact final tx `gas_limit`,
+    /// `max_fee_per_gas_wei`, and `min_net_profit_wei` (`P0-11`, `P1-08`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn verify_final_tx_and_net_profit(
         &self,
         revm_core: Option<&RevmCoreInner>,
@@ -810,16 +1030,13 @@ impl SettlementAndPacker {
         final_calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
-        expected_gross_weth: U256,
-        coinbase_bid_wei: U256,
         sweep_mode: Option<WethSweepEncodingMode>,
-        weth_payment: Option<&WethPaymentPlan>,
         exact_gas_limit: u64,
         exact_max_fee_per_gas_wei: u128,
         clock: &dyn RuntimeClock,
-    ) -> Result<Result<Option<PackedBundleVerificationResult>, String>, String> {
+    ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>), String>, String> {
         if !self.config.verify_final_sweep_on_revm {
-            return Ok(Ok(None));
+            return Ok(Ok((None, None)));
         }
         let Some(revm) = revm_core else {
             return Ok(Err(
@@ -855,63 +1072,64 @@ impl SettlementAndPacker {
 
         let is_weth = format!("{profit_token:#x}")
             .eq_ignore_ascii_case(coinbase_bribe::WETH_ADDRESS_LOWER);
-        let measured_net_profit_wei = match sweep_mode {
-            Some(WethSweepEncodingMode::V5Dynamic0x17) => {
-                let Some(dyn_params) = weth_payment
-                    .and_then(|wp| wp.selection.dynamic_share_sweep.as_ref())
-                else {
-                    return Ok(Err("final_tx_missing_0x17_params".to_string()));
-                };
-                let actual_inner_gas = v
-                    .pre_refund_inner_gas_used
-                    .map(|g| g.saturating_sub(coinbase_bribe::DYNAMIC_WETH_SWEEP_GAS_OVERHEAD))
-                    .unwrap_or_else(|| {
-                        v.gas_used
-                            .saturating_sub(coinbase_bribe::DYNAMIC_WETH_SWEEP_GAS_OVERHEAD)
-                    });
-                let Some((_, owner_payout_bi)) = coinbase_bribe::evaluate_dynamic_0x17_onchain_payout(
-                    dyn_params,
-                    &u256_to_bigint(expected_gross_weth),
-                    &BigInt::from(ctx.next_base_fee_wei),
-                    &BigInt::from(actual_inner_gas),
-                ) else {
-                    return Ok(Err("final_tx_0x17_payout_floor_reverted".to_string()));
-                };
-                let Some(owner_payout_wei) = bigint_to_u256_checked(&owner_payout_bi) else {
-                    return Ok(Err("final_tx_0x17_owner_payout_overflow".to_string()));
-                };
-                owner_payout_wei.checked_sub(actual_tx_gas_cost_wei)
-            }
+        let measured_net = match sweep_mode {
             Some(
-                WethSweepEncodingMode::V3Fast0x12
+                WethSweepEncodingMode::V5Dynamic0x17
+                | WethSweepEncodingMode::V3Fast0x12
                 | WethSweepEncodingMode::V2Native0x10
                 | WethSweepEncodingMode::LegacyTipper,
-            ) => expected_gross_weth
-                .checked_sub(coinbase_bid_wei)
-                .and_then(|owner_payout| owner_payout.checked_sub(actual_tx_gas_cost_wei)),
+            ) => match Self::measure_swept_final_net_profit_wei(
+                revm,
+                ctx,
+                final_calldata_hex,
+                v.gross_profit_wei,
+                exact_gas_limit,
+                exact_max_fee_per_gas_wei,
+                clock,
+            )? {
+                Ok(net) => net,
+                Err(reason) => return Ok(Err(reason)),
+            },
             Some(WethSweepEncodingMode::PriorityFee0x08) | None => {
-                if is_weth {
-                    v.gross_profit_wei.checked_sub(actual_tx_gas_cost_wei)
-                } else if v.gross_profit_wei.is_zero() {
-                    return Ok(Err("final_tx_non_weth_zero_measured_profit".to_string()));
+                let actual_final_gross_weth = if is_weth {
+                    v.gross_profit_wei
                 } else {
-                    expected_gross_weth.checked_sub(actual_tx_gas_cost_wei)
-                }
+                    if v.gross_profit_wei.is_zero() {
+                        return Ok(Err("final_tx_non_weth_zero_measured_profit".to_string()));
+                    }
+                    let Some(mark) = self.resolve_token_mark(ctx, profit_token) else {
+                        return Ok(Err(format!(
+                            "final_tx_non_weth_missing_token_mark:{profit_token:#x}"
+                        )));
+                    };
+                    let Some(valued) =
+                        value_token_amount_in_weth_exact(v.gross_profit_wei, &mark)
+                    else {
+                        return Ok(Err(
+                            "final_tx_non_weth_mark_valuation_overflow".to_string(),
+                        ));
+                    };
+                    if valued.is_zero() {
+                        return Ok(Err("final_tx_non_weth_zero_valued_weth".to_string()));
+                    }
+                    valued
+                };
+                let Some(net) = actual_final_gross_weth.checked_sub(actual_tx_gas_cost_wei) else {
+                    return Ok(Err(
+                        "final_tx_measured_net_profit_negative_after_gas".to_string(),
+                    ));
+                };
+                net
             }
         };
 
-        let Some(measured_net) = measured_net_profit_wei else {
-            return Ok(Err(
-                "final_tx_measured_net_profit_negative_after_gas".to_string(),
-            ));
-        };
         if measured_net < self.config.min_net_profit_wei {
             return Ok(Err(format!(
                 "final_tx_measured_net_below_min:{measured_net}<{}",
                 self.config.min_net_profit_wei
             )));
         }
-        Ok(Ok(Some(v)))
+        Ok(Ok((Some(v), Some(measured_net))))
     }
 
     /// Runs [`Self::verify_final_tx_and_net_profit`] at `initial_gas_limit`, and ONLY when a
@@ -919,9 +1137,10 @@ impl SettlementAndPacker {
     /// or Uniswap V4 hooks asserting `require(gasleft() >= MIN_GAS, "IG")`), probes bounded higher
     /// `gas_limit` steps strictly covered by `wallet_balance >= gl * max_fee + wallet_floor`.
     ///
-    /// Returns `(verification_result, exact_verified_gas_limit)` so the caller ALWAYS signs the
-    /// EXACT `gas_limit` verified on REVM (`P0-11` never bypassed or inflated without signing!).
-    #[allow(clippy::too_many_arguments)]
+    /// Returns `(verification_result, measured_net_opt, exact_verified_gas_limit)` so the caller
+    /// ALWAYS signs the EXACT `gas_limit` verified on REVM (`P0-11` never bypassed or inflated
+    /// without signing!).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn verify_final_tx_with_gas_limit_headroom(
         &self,
         revm_core: Option<&RevmCoreInner>,
@@ -929,31 +1148,26 @@ impl SettlementAndPacker {
         final_calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
-        expected_gross_weth: U256,
-        coinbase_bid_wei: U256,
         sweep_mode: Option<WethSweepEncodingMode>,
-        weth_payment: Option<&WethPaymentPlan>,
         initial_gas_limit: u64,
         exact_max_fee_per_gas_wei: u128,
         exact_max_priority_fee_per_gas_wei: u128,
         wallet_balance: Option<&BigInt>,
         clock: &dyn RuntimeClock,
-    ) -> Result<Result<(Option<PackedBundleVerificationResult>, u64), String>, String> {
+    ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>, u64), String>, String>
+    {
         let initial_err = match self.verify_final_tx_and_net_profit(
             revm_core,
             ctx,
             final_calldata_hex,
             profit_token,
             pre_balance_slot,
-            expected_gross_weth,
-            coinbase_bid_wei,
             sweep_mode,
-            weth_payment,
             initial_gas_limit,
             exact_max_fee_per_gas_wei,
             clock,
         )? {
-            Ok(v_opt) => return Ok(Ok((v_opt, initial_gas_limit))),
+            Ok((v_opt, net_opt)) => return Ok(Ok((v_opt, net_opt, initial_gas_limit))),
             Err(err) => err,
         };
 
@@ -1013,21 +1227,18 @@ impl SettlementAndPacker {
             if wallet_u256 < required_wallet {
                 break;
             }
-            if let Ok(v_opt) = self.verify_final_tx_and_net_profit(
+            if let Ok((v_opt, net_opt)) = self.verify_final_tx_and_net_profit(
                 revm_core,
                 ctx,
                 final_calldata_hex,
                 profit_token,
                 pre_balance_slot,
-                expected_gross_weth,
-                coinbase_bid_wei,
                 sweep_mode,
-                weth_payment,
                 cand_gl,
                 exact_max_fee_per_gas_wei,
                 clock,
             )? {
-                return Ok(Ok((v_opt, cand_gl)));
+                return Ok(Ok((v_opt, net_opt, cand_gl)));
             }
         }
         Ok(Err(initial_err))
@@ -1343,29 +1554,46 @@ impl SettlementAndPacker {
                                                 // bounded wallet-checked headroom escalation if
                                                 // inner `gasleft()` checks revert at 1.3x), and
                                                 // EXACT `max_fee_per_gas_wei` + post-exec net profit!
-                                                let (final_ver, resolved_packed_gl) = match self
-                                                    .verify_final_tx_with_gas_limit_headroom(
+                                                let (final_ver, measured_packed_net, resolved_packed_gl) =
+                                                    match self.verify_final_tx_with_gas_limit_headroom(
                                                         revm_core,
                                                         ctx,
                                                         &packed_res.sweep_calldata_hex,
                                                         primary_cand.profit_token,
                                                         primary_cand.pre_balance_slot,
-                                                        ver.gross_profit_wei,
-                                                        narrowed.coinbase_bid_wei,
                                                         Some(packed_res.sweep_mode),
-                                                        Some(&packed_res.weth_payment),
                                                         narrowed.gas_limit,
                                                         narrowed.max_fee_per_gas_wei,
                                                         narrowed.max_priority_fee_per_gas_wei,
                                                         wallet_balance.as_ref(),
                                                         clock,
-                                                    )? {
-                                                    Ok((v_opt, gl)) => (v_opt, gl),
-                                                    Err(err_reason) => {
-                                                        packed_rejected_reason = Some(err_reason);
-                                                        (None, narrowed.gas_limit)
-                                                    }
-                                                };
+                                                    ) {
+                                                        Ok(Ok((v_opt, net_opt, gl))) => {
+                                                            (v_opt, net_opt, gl)
+                                                        }
+                                                        Ok(Err(err_reason)) => {
+                                                            packed_rejected_reason =
+                                                                Some(err_reason);
+                                                            (None, None, narrowed.gas_limit)
+                                                        }
+                                                        Err(e)
+                                                            if e
+                                                                == "cancelled_or_deadline_expired" =>
+                                                        {
+                                                            return Ok(WaveSettlementOutcome {
+                                                                winner: None,
+                                                                cancelled: true,
+                                                                rejected_reason: Some(e),
+                                                                packed_attempted: true,
+                                                                packed_revm_verified,
+                                                                packed_rejected_reason: Some(
+                                                                    "cancelled_during_final_verify"
+                                                                        .to_string(),
+                                                                ),
+                                                            });
+                                                        }
+                                                        Err(e) => return Err(e),
+                                                    };
 
                                                 if packed_rejected_reason.is_none() {
                                                     let selected_indices: Vec<usize> = packed_res
@@ -1403,13 +1631,19 @@ impl SettlementAndPacker {
                                                             ctx.next_base_fee_wei,
                                                         );
 
+                                                    let verified_net_wei = measured_packed_net
+                                                        .map(|m| {
+                                                            narrowed.expected_net_profit_wei.min(m)
+                                                        })
+                                                        .unwrap_or(
+                                                            narrowed.expected_net_profit_wei,
+                                                        );
                                                     let economics = SettledWaveEconomics {
                                                         gross_profit_wei: ver.gross_profit_wei,
                                                         base_gas_cost_wei: narrowed
                                                             .base_gas_cost_wei,
                                                         coinbase_bid_wei: narrowed.coinbase_bid_wei,
-                                                        expected_net_profit_wei: narrowed
-                                                            .expected_net_profit_wei,
+                                                        expected_net_profit_wei: verified_net_wei,
                                                     };
                                                     let wave_candidate = WaveCandidate {
                                                         stream_name: ctx.stream_name.clone(),
@@ -1530,33 +1764,46 @@ impl SettlementAndPacker {
                 continue;
             };
 
-            let (final_sweep_verification, resolved_single_gl) = match self
+            let (final_sweep_verification, measured_single_net, resolved_single_gl) = match self
                 .verify_final_tx_with_gas_limit_headroom(
                     revm_core,
                     ctx,
                     &settled_single.final_calldata_hex,
                     cand.profit_token,
                     cand.pre_balance_slot,
-                    settled_single.economics.gross_profit_wei,
-                    narrowed_single.coinbase_bid_wei,
                     settled_single.sweep_mode,
-                    settled_single.decision.weth_payment.as_ref(),
                     narrowed_single.gas_limit,
                     narrowed_single.max_fee_per_gas_wei,
                     narrowed_single.max_priority_fee_per_gas_wei,
                     wallet_balance.as_ref(),
                     clock,
-                )? {
-                Ok(pair) => pair,
-                Err(err_reason) => {
+                ) {
+                Ok(Ok(triple)) => triple,
+                Ok(Err(err_reason)) => {
                     first_reject_reason.get_or_insert(err_reason);
                     continue;
                 }
+                Err(e) if e == "cancelled_or_deadline_expired" => {
+                    return Ok(WaveSettlementOutcome {
+                        winner: None,
+                        cancelled: true,
+                        rejected_reason: Some(e),
+                        packed_attempted,
+                        packed_revm_verified,
+                        packed_rejected_reason,
+                    });
+                }
+                Err(e) => return Err(e),
             };
 
             let calldata = decode_hex_calldata(&settled_single.final_calldata_hex)?;
             let (pinned_venue_versions, shared_state_versions) =
                 cand.dependencies.to_sorted_vecs();
+            let verified_single_net = measured_single_net
+                .map(|m| narrowed_single.expected_net_profit_wei.min(m))
+                .unwrap_or(narrowed_single.expected_net_profit_wei);
+            let mut single_economics = settled_single.economics;
+            single_economics.expected_net_profit_wei = verified_single_net;
 
             let wave_candidate = WaveCandidate {
                 stream_name: ctx.stream_name.clone(),
@@ -1574,8 +1821,8 @@ impl SettlementAndPacker {
                 edge_ids: cand.edge_ids.clone(),
                 executor_address: ctx.executor_address,
                 profit_token: cand.profit_token,
-                gross_profit_wei: settled_single.economics.gross_profit_wei,
-                net_profit_wei: narrowed_single.expected_net_profit_wei,
+                gross_profit_wei: single_economics.gross_profit_wei,
+                net_profit_wei: verified_single_net,
                 coinbase_bid_wei: narrowed_single.coinbase_bid_wei,
                 gas_limit: resolved_single_gl,
                 max_fee_per_gas_wei: narrowed_single.max_fee_per_gas_wei,
@@ -1593,7 +1840,7 @@ impl SettlementAndPacker {
             return Ok(WaveSettlementOutcome {
                 winner: Some(SettledWaveResult {
                     kind: WaveSettlementWinnerKind::SingleCycle,
-                    economics: settled_single.economics,
+                    economics: single_economics,
                     wave_candidate,
                     bribe_mode: settled_single.decision.bribe_mode,
                     sweep_mode: settled_single.sweep_mode,
@@ -1839,10 +2086,85 @@ mod tests {
         );
     }
 
+    fn seed_revm_with_executor_and_token_mint(
+        exec_code: Vec<u8>,
+        token_addr: Address,
+        token_slot: U256,
+        minted_amount: U256,
+    ) -> RevmCoreInner {
+        let revm = RevmCoreInner::new_memory_only_inproc(hot_pool_threads())
+            .expect("init memory revm");
+        // Token contract: stores `minted_amount` into `token_slot` whenever called, and returns it on staticcall.
+        // Bytecode:
+        //   PUSH32 minted_amount; PUSH32 token_slot; SSTORE; STOP
+        let mut token_code = Vec::with_capacity(68);
+        token_code.push(0x7f); // PUSH32 minted_amount
+        token_code.extend_from_slice(&minted_amount.to_be_bytes::<32>());
+        token_code.push(0x7f); // PUSH32 token_slot
+        token_code.extend_from_slice(&token_slot.to_be_bytes::<32>());
+        token_code.push(0x55); // SSTORE
+        token_code.push(0x00); // STOP
+
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code))
+            .expect("decode exec bytecode");
+        let exec_code_hash = exec_bc.hash_slow();
+        let tok_bc = decode_compact_bytecode(&encode_compact_bytecode(&token_code))
+            .expect("decode token bytecode");
+        let tok_code_hash = tok_bc.hash_slow();
+        let owner_acct = RethAccount {
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }
+        .to_account_info();
+        let exec_acct = RethAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash: exec_code_hash,
+        }
+        .to_account_info();
+        let tok_acct = RethAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash: tok_code_hash,
+        }
+        .to_account_info();
+        revm.state_db().seed_verified_block_state(
+            100,
+            TEST_PARENT_HASH,
+            [
+                (TEST_OWNER, Some(owner_acct)),
+                (TEST_EXECUTOR, Some(exec_acct)),
+                (token_addr, Some(tok_acct)),
+            ],
+            [],
+            [(exec_code_hash, exec_bc), (tok_code_hash, tok_bc)],
+            &[],
+        );
+        revm
+    }
+
+    fn append_executor_calling_token_code(code: &mut Vec<u8>, token_addr: Address) {
+        // CALL(gas, token_addr, 0, 0, 0, 0, 0); if success -> STOP, else REVERT
+        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73]);
+        code.extend_from_slice(token_addr.as_slice());
+        // GAS; CALL; PUSH1 ok_pc; JUMPI; PUSH0; PUSH0; REVERT; JUMPDEST; STOP
+        code.extend_from_slice(&[0x5a, 0xf1]);
+        let ok_pc = (code.len() + 6) as u8;
+        code.extend_from_slice(&[0x60, ok_pc, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+    }
+
+    fn build_executor_calling_token_code(token_addr: Address) -> Vec<u8> {
+        let mut code = Vec::with_capacity(40);
+        append_executor_calling_token_code(&mut code, token_addr);
+        code
+    }
+
     #[test]
     fn p0_11_gas_limit_headroom_escalation_verifies_exact_signed_gas_limit_and_enforces_wallet_floor(
     ) {
-        // Real EVM bytecode requiring `gasleft() >= 250_000` (`0x03d090`), reverting otherwise
+        // Real EVM bytecode requiring `gasleft() >= 250_000` (`0x03d090`), reverting otherwise,
+        // and when satisfied calling `TEST_WETH` to realize real measured profit on-chain
         // (reproduces mainnet pool/hook `"IG"` gasleft() checks when 1.3x gas_limit is too tight):
         //   00: 5a          GAS
         //   01: 62 03d090   PUSH3 250000
@@ -1850,11 +2172,18 @@ mod tests {
         //   06: 60 0c       PUSH1 0x0c (ok_dest)
         //   08: 57          JUMPI
         //   09: 5f 5f fd    PUSH0 PUSH0 REVERT
-        //   0c: 5b 00       JUMPDEST STOP
-        let gasleft_guard_bc = vec![
-            0x5a, 0x62, 0x03, 0xd0, 0x90, 0x10, 0x60, 0x0c, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
+        //   0c: 5b          JUMPDEST
+        //   0d: CALL(gas, TEST_WETH, 0, 0, 0, 0, 0) -> ok -> STOP
+        let mut gasleft_guard_bc = vec![
+            0x5a, 0x62, 0x03, 0xd0, 0x90, 0x10, 0x60, 0x0c, 0x57, 0x5f, 0x5f, 0xfd, 0x5b,
         ];
-        let revm = seed_revm_with_executor_code(gasleft_guard_bc);
+        append_executor_calling_token_code(&mut gasleft_guard_bc, TEST_WETH);
+        let revm = seed_revm_with_executor_and_token_mint(
+            gasleft_guard_bc,
+            TEST_WETH,
+            U256::from(1u64),
+            U256::from(50_000_000_000_000_000u128),
+        );
         let clock = VirtualClock::new(1_798_200_500_010);
         let packer = SettlementAndPacker::new(SettlementConfig::default());
         let raw_cd = coinbase_bribe::build_raw_execute_calldata_hex(&[0x04, 0x05]);
@@ -1909,5 +2238,248 @@ mod tests {
             tight_out.winner.is_none(),
             "P0-11: MUST fail closed when wallet cannot cover escalated gas_limit + reserve!"
         );
+    }
+
+    #[test]
+    fn p0_11_rejects_actual_final_gross_below_gas_cost_for_both_weth_and_non_weth_and_missing_mark()
+    {
+        // Deterministic Astra Round 2 P0-11 counterexample scaled into valid EVM gas units:
+        // - Pre-sweep expected gross = 100 units (1_000_000_000 wei, i.e., 100 * 10_000_000 wei)
+        // - Final REVM actual measured gross = 10 units (100_000_000 wei, i.e., 10 * 10_000_000 wei)
+        // - Final REVM actual gas cost >= 20 units (>= 200_000_000 wei; ~46k gas * 5_000 wei/gas = ~230_000_000 wei)
+        // -> Using pre-sweep expected gross would falsely compute net > 0,
+        //    whereas TRUE measured net = actual(10) - gas(>=20) < 0 -> MUST BE REJECTED!
+        let clock = VirtualClock::new(1_798_200_500_010);
+        let raw_cd = coinbase_bribe::build_raw_execute_calldata_hex(&[0x04, 0x05]);
+        let unit = 10_000_000u128; // 1 unit = 1e7 wei
+        let expected_100 = U256::from(100u128 * unit);
+        let actual_10 = U256::from(10u128 * unit);
+        let base_fee = 5_000u128; // ~46k gas * 5_000 = ~230_000_000 wei (> 20 units = 200_000_000 wei)
+        let wallet = U256::from(10_000_000_000_000_000_000u128);
+        let ctx = mk_test_ctx(base_fee, wallet);
+
+        // 1. WETH swept mode (`V5Dynamic0x17`): expected=100, actual REVM=10, gas>=20 -> REJECTED!
+        let weth_revm_10 = seed_revm_with_executor_and_token_mint(
+            build_executor_calling_token_code(TEST_WETH),
+            TEST_WETH,
+            U256::from(1u64),
+            actual_10,
+        );
+        let packer_weth_0x17 = SettlementAndPacker::new(SettlementConfig {
+            min_net_profit_wei: U256::from(1u64),
+            verify_final_sweep_on_revm: true,
+            ..SettlementConfig::default()
+        });
+        let weth_cand = SettlementCandidateInput {
+            cycle_index: 0,
+            edge_ids: vec!["e-weth-shortfall".to_string()],
+            profit_token: TEST_WETH,
+            amount_in_raw: U256::from(1_000_000_000u64),
+            gross_profit_weth: expected_100,
+            simulated_profit_weth: Some(expected_100),
+            raw_swap_gas_used: 60_000,
+            pre_refund_inner_gas_used: Some(60_000),
+            standalone_tx_gas_measured: true,
+            pre_weth_balance: Some(U256::ZERO),
+            pre_balance_slot: Some(U256::from(1u64)),
+            execute_calldata_hex: raw_cd.clone(),
+            conflict_resources: vec!["pool:weth".to_string()],
+            dependencies: WaveDependencyVersions::default(),
+        };
+        let weth_ver_check = packer_weth_0x17
+            .verify_final_tx_on_revm(
+                &weth_revm_10,
+                &ctx,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                100_000,
+                base_fee,
+                &clock,
+            )
+            .expect("verify weth raw");
+        assert!(weth_ver_check.ok);
+        assert_eq!(weth_ver_check.gross_profit_wei, actual_10);
+
+        let out_weth_0x17 = packer_weth_0x17
+            .settle_and_pack_wave(Some(&weth_revm_10), &ctx, std::slice::from_ref(&weth_cand), &clock)
+            .expect("0x17 shortfall rejects cleanly");
+        assert!(
+            out_weth_0x17.winner.is_none(),
+            "P0-11 (WETH 0x17): actual gross 10 < gas >=20 MUST BE REJECTED despite expected=100!"
+        );
+        assert_eq!(
+            out_weth_0x17.rejected_reason.as_deref(),
+            Some("final_tx_measured_net_profit_negative_after_gas"),
+            "unexpected reason: {:?}",
+            out_weth_0x17.rejected_reason
+        );
+
+        // 2. WETH unswept mode (`PriorityFee0x08` / `None`): expected=100, actual REVM=10, gas>=20 -> REJECTED!
+        let packer_weth_pf = SettlementAndPacker::new(SettlementConfig {
+            min_net_profit_wei: U256::from(1u64),
+            native_sweep_supported: false,
+            fast_v3_sweep_supported: false,
+            dynamic_share_sweep_supported: false,
+            prefer_dynamic_share_sweep: false,
+            allow_priority_fee_auto_select: true,
+            verify_final_sweep_on_revm: true,
+            ..SettlementConfig::default()
+        });
+        let out_weth_pf = packer_weth_pf
+            .settle_and_pack_wave(Some(&weth_revm_10), &ctx, std::slice::from_ref(&weth_cand), &clock)
+            .expect("priority-fee WETH shortfall rejects cleanly");
+        assert!(
+            out_weth_pf.winner.is_none(),
+            "P0-11 (WETH unswept): actual gross 10 < gas >=20 MUST BE REJECTED despite expected=100!"
+        );
+        assert_eq!(
+            out_weth_pf.rejected_reason.as_deref(),
+            Some("final_tx_measured_net_profit_negative_after_gas")
+        );
+
+        // 3. Non-WETH with exact 1:1 mark: expected=100, actual REVM=10 (non-zero!), gas>=20 -> REJECTED!
+        let non_weth_tok = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let non_weth_revm_10 = seed_revm_with_executor_and_token_mint(
+            build_executor_calling_token_code(non_weth_tok),
+            non_weth_tok,
+            U256::from(2u64),
+            actual_10,
+        );
+        let mut marks = BTreeMap::new();
+        marks.insert(non_weth_tok, TokenMarkRate::one());
+        let packer_non_weth_marked = SettlementAndPacker::new(SettlementConfig {
+            min_net_profit_wei: U256::from(1u64),
+            verify_final_sweep_on_revm: true,
+            ..SettlementConfig::default()
+        })
+        .with_token_marks(marks.clone());
+        let non_weth_cand = SettlementCandidateInput {
+            cycle_index: 0,
+            edge_ids: vec!["e-non-weth-shortfall".to_string()],
+            profit_token: non_weth_tok,
+            amount_in_raw: U256::from(1_000_000_000u64),
+            gross_profit_weth: expected_100,
+            simulated_profit_weth: Some(expected_100),
+            raw_swap_gas_used: 60_000,
+            pre_refund_inner_gas_used: Some(60_000),
+            standalone_tx_gas_measured: true,
+            pre_weth_balance: None,
+            pre_balance_slot: Some(U256::from(2u64)),
+            execute_calldata_hex: raw_cd.clone(),
+            conflict_resources: vec!["pool:nonweth".to_string()],
+            dependencies: WaveDependencyVersions::default(),
+        };
+        let non_weth_ver_check = packer_non_weth_marked
+            .verify_final_tx_on_revm(
+                &non_weth_revm_10,
+                &ctx,
+                &raw_cd,
+                non_weth_tok,
+                Some(U256::from(2u64)),
+                100_000,
+                base_fee,
+                &clock,
+            )
+            .expect("verify non-weth raw");
+        assert!(non_weth_ver_check.ok);
+        assert_eq!(
+            non_weth_ver_check.gross_profit_wei, actual_10,
+            "REVM MUST measure exact non-zero actual_10 raw delta (proving rejection is from net<0, not zero-delta!)"
+        );
+        let out_non_weth_shortfall = packer_non_weth_marked
+            .settle_and_pack_wave(
+                Some(&non_weth_revm_10),
+                &ctx,
+                std::slice::from_ref(&non_weth_cand),
+                &clock,
+            )
+            .expect("non-WETH shortfall rejects cleanly");
+        assert!(
+            out_non_weth_shortfall.winner.is_none(),
+            "P0-11 (non-WETH): actual gross 10 < gas >=20 MUST BE REJECTED despite expected=100!"
+        );
+        assert_eq!(
+            out_non_weth_shortfall.rejected_reason.as_deref(),
+            Some("final_tx_measured_net_profit_negative_after_gas")
+        );
+
+        // 4. Non-WETH with MISSING mark: even when actual delta is HUGE (1000 units), MUST FAIL CLOSED!
+        let non_weth_revm_big = seed_revm_with_executor_and_token_mint(
+            build_executor_calling_token_code(non_weth_tok),
+            non_weth_tok,
+            U256::from(2u64),
+            U256::from(1_000u128 * unit),
+        );
+        let packer_non_weth_no_mark = SettlementAndPacker::new(SettlementConfig {
+            min_net_profit_wei: U256::from(1u64),
+            verify_final_sweep_on_revm: true,
+            ..SettlementConfig::default()
+        });
+        let out_no_mark = packer_non_weth_no_mark
+            .settle_and_pack_wave(
+                Some(&non_weth_revm_big),
+                &ctx,
+                std::slice::from_ref(&non_weth_cand),
+                &clock,
+            )
+            .expect("missing mark fails closed cleanly");
+        assert!(
+            out_no_mark.winner.is_none(),
+            "P0-11 (non-WETH): missing token mark MUST fail closed!"
+        );
+        assert!(
+            out_no_mark
+                .rejected_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("final_tx_non_weth_missing_token_mark:")),
+            "unexpected missing-mark reason: {:?}",
+            out_no_mark.rejected_reason
+        );
+
+        // 5. Non-WETH with valid block-scoped mark AND sufficient actual delta -> ACCEPTED!
+        packer_non_weth_no_mark.set_block_token_marks(ctx.head_hash, ctx.graph_generation, marks);
+        let out_non_weth_ok = packer_non_weth_no_mark
+            .settle_and_pack_wave(
+                Some(&non_weth_revm_big),
+                &ctx,
+                std::slice::from_ref(&non_weth_cand),
+                &clock,
+            )
+            .expect("non-WETH with valid mark & real surplus succeeds");
+        assert!(
+            out_non_weth_ok.winner.is_some(),
+            "P0-11 (non-WETH): valid mark + positive measured net MUST succeed, got {:?}",
+            out_non_weth_ok.rejected_reason
+        );
+
+        // 6. P1-01: pre-set cancel_flag aborts final REVM verification cleanly (`cancelled = true`, `winner = None`)!
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let mut ctx_cancelled = ctx;
+        ctx_cancelled.cancel_flag = Some(Arc::clone(&cancel_flag));
+        let ver_cancel = packer_non_weth_no_mark.verify_final_tx_on_revm(
+            &non_weth_revm_big,
+            &ctx_cancelled,
+            &raw_cd,
+            non_weth_tok,
+            Some(U256::from(2u64)),
+            100_000,
+            base_fee,
+            &clock,
+        );
+        assert_eq!(
+            ver_cancel.err().as_deref(),
+            Some("cancelled_or_deadline_expired"),
+            "P1-01: cancel_flag MUST abort final REVM verification cleanly"
+        );
+        let settle_cancel = packer_non_weth_no_mark
+            .settle_and_pack_wave(
+                Some(&non_weth_revm_big),
+                &ctx_cancelled,
+                std::slice::from_ref(&non_weth_cand),
+                &clock,
+            )
+            .expect("P1-01: cancelled settle_and_pack_wave returns Ok(cancelled=true), never Err");
+        assert!(settle_cancel.cancelled && settle_cancel.winner.is_none());
     }
 }

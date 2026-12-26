@@ -1085,7 +1085,32 @@ impl SearcherCore {
             wave_sink: self.wave_sink.as_ref(),
             telemetry: self.telemetry.as_ref(),
         };
-        evaluator.evaluate_opportunity_task(task, &ctx)
+        match evaluator.evaluate_opportunity_task(task, &ctx) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // P0-07: Single-task victim tx validation errors MUST NEVER terminate `SearcherCore`,
+                // whereas genuine infrastructure errors (`revm_infra_error:*`, `ThreadDisciplineViolation`,
+                // `MdbxUnavailable`, `mdbx_read_txn_error`) and all other fatal errors propagate as `Err`!
+                if !crate::evaluator::is_fatal_infra_error(&err)
+                    && (err.starts_with("victim_tx_invalid:")
+                        || err.starts_with("tx_validation:")
+                        || err.starts_with("malformed_raw_tx:"))
+                {
+                    Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: Some(if err.starts_with("victim_tx_invalid:") {
+                            err
+                        } else {
+                            format!("victim_tx_invalid:{err}")
+                        }),
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     /// Constructs the canonical `BlockScan` [`OpportunityTask`] on every committed [`BlockSnapshot`]:
@@ -3242,9 +3267,364 @@ mod tests {
             .expect("G-03 payloads.jsonl must be written on non-StateStream victim admission");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "expected 2 provenance lines: {text}");
-        assert!(lines[0].contains("callInputJson") && lines[0].contains("0xdeadbeef"));
-        assert!(lines[1].contains("rawTxHex") && lines[1].contains("0x02f80102"));
+        assert!(
+            lines[0].contains("\"schema_version\":1")
+                && lines[0].contains("\"stream_source\":\"public-mempool\"")
+                && lines[0].contains("\"observed_at_ms\":")
+                && lines[0].contains("\"simulated_call\":")
+                && lines[0].contains("0xdeadbeef"),
+            "unexpected canonical line 0: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("\"schema_version\":1")
+                && lines[1].contains("\"stream_source\":\"public-mempool\"")
+                && lines[1].contains("\"raw_tx_hex\":\"0x02f80102\""),
+            "unexpected canonical line 1: {}",
+            lines[1]
+        );
+
+        let parsed = crate::telemetry::read_orderflow_payload_provenance_jsonl(&payloads_path)
+            .expect("parse canonical payloads.jsonl");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].simulated_call.is_some());
+        assert_eq!(parsed[1].raw_tx_hex.as_deref(), Some("0x02f80102"));
+
+        // G-03: 48-byte binary orderflow journal MUST have matching 1:1 TxAdmitted entries!
+        let journal_dir = dir.join("orderflow-journal");
+        let integrity = crate::telemetry::read_orderflow_journal_dir(&journal_dir)
+            .expect("read 48B binary orderflow journal");
+        let admitted_hashes: Vec<[u8; 32]> = integrity
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                crate::telemetry::OrderflowJournalRecord::TxAdmitted { hash, .. } => Some(*hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            admitted_hashes,
+            vec![sim_hash.0, raw_hash.0],
+            "G-03: 48B binary journal and payloads.jsonl must stay 1:1 in lockstep"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_07_invalid_victim_tx_rejects_single_task_and_subsequent_valid_task_succeeds_while_infra_err_propagates(
+    ) {
+        use crate::evaluator::VictimTxR1Simulator;
+        use alloy_rlp::{Encodable, Header};
+        use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+        use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
+        use secp256k1::{Message, Secp256k1, SecretKey};
+
+        let sign_eip1559 = |sk_bytes: [u8; 32],
+                            nonce: u64,
+                            max_fee: u128,
+                            to: Address,
+                            data: &[u8]|
+         -> (Address, B256, alloy_primitives::Bytes) {
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_byte_array(sk_bytes).expect("sk");
+            let pk = secp256k1::PublicKey::from_secret_key(&secp, &sk);
+            let uncompressed = pk.serialize_uncompressed();
+            let sender = Address::from_slice(&alloy_primitives::keccak256(&uncompressed[1..])[12..]);
+
+            let mut fields = Vec::new();
+            1u64.encode(&mut fields); // chain_id
+            nonce.encode(&mut fields);
+            1_000_000_000u128.encode(&mut fields); // max_priority_fee
+            max_fee.encode(&mut fields); // max_fee
+            200_000u64.encode(&mut fields); // gas_limit
+            to.as_slice().encode(&mut fields);
+            let zero_bytes: &[u8] = &[];
+            zero_bytes.encode(&mut fields); // value = 0
+            data.encode(&mut fields);
+            Header {
+                list: true,
+                payload_length: 0,
+            }
+            .encode(&mut fields); // empty access_list
+
+            let mut unsigned_payload = Vec::new();
+            unsigned_payload.push(0x02);
+            Header {
+                list: true,
+                payload_length: fields.len(),
+            }
+            .encode(&mut unsigned_payload);
+            unsigned_payload.extend_from_slice(&fields);
+            let sighash = alloy_primitives::keccak256(&unsigned_payload);
+            let sig = secp.sign_ecdsa_recoverable(
+                Message::from_digest(sighash.0),
+                &sk,
+            );
+            let (recid, sig_bytes) = sig.serialize_compact();
+            let mut signed_fields = fields;
+            let y_parity = u8::try_from(i32::from(recid)).expect("recid");
+            y_parity.encode(&mut signed_fields);
+            let r_trim = &sig_bytes[0..32]
+                [sig_bytes[0..32].iter().position(|&b| b != 0).unwrap_or(32)..];
+            let s_trim = &sig_bytes[32..64]
+                [sig_bytes[32..64].iter().position(|&b| b != 0).unwrap_or(32)..];
+            r_trim.encode(&mut signed_fields);
+            s_trim.encode(&mut signed_fields);
+            let mut raw = Vec::new();
+            raw.push(0x02);
+            Header {
+                list: true,
+                payload_length: signed_fields.len(),
+            }
+            .encode(&mut raw);
+            raw.extend_from_slice(&signed_fields);
+            let tx_hash = alloy_primitives::keccak256(&raw);
+            (sender, tx_hash, alloy_primitives::Bytes::from(raw))
+        };
+
+        let parent_hash = B256::repeat_byte(0x55);
+        // Simple contract that succeeds with STOP (`0x00`) and emits a LOG1 so R1 touches POOL_A!
+        // Bytecode: PUSH32 0x11..11; PUSH1 0; PUSH1 0; LOG1; STOP
+        let mut pool_code = vec![0x7f];
+        pool_code.extend_from_slice(&[0x11; 32]);
+        pool_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xa1, 0x00]);
+        let pool_bc = decode_compact_bytecode(&encode_compact_bytecode(&pool_code)).unwrap();
+        let pool_code_hash = pool_bc.hash_slow();
+
+        let (sender, bad_hash, bad_raw) =
+            sign_eip1559([0x33; 32], 7, 30_000_000_000, POOL_A, &[0x12, 0x34]); // nonce 7 != state nonce 6!
+        let (_, good_hash, good_raw) =
+            sign_eip1559([0x33; 32], 6, 30_000_000_000, POOL_A, &[0x56, 0x78]); // nonce 6 == state nonce 6!
+
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("memory revm"),
+        );
+        let sender_acct = RethAccount {
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 6,
+            code_hash: alloy_primitives::KECCAK256_EMPTY,
+        }
+        .to_account_info();
+        let pool_acct = RethAccount {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash: pool_code_hash,
+        }
+        .to_account_info();
+        revm.state_db().seed_verified_block_state(
+            400,
+            parent_hash,
+            [(sender, Some(sender_acct)), (POOL_A, Some(pool_acct))],
+            [],
+            [(pool_code_hash, pool_bc)],
+            &[(400, parent_hash)],
+        );
+
+        struct RealR1BackedEvaluator {
+            sim: crate::evaluator::RevmVictimTxR1Simulator,
+            outcomes: Mutex<Vec<(u64, bool, Option<String>)>>,
+        }
+        impl OpportunityEvaluator for RealR1BackedEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                let Some(payload) = task.victim_context.as_ref() else {
+                    return Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: Some("block_scan_ok".to_string()),
+                    });
+                };
+                let target_env = mev_revm::revm_types::WireTargetEnv {
+                    number: task.block_snapshot.block_number + 1,
+                    timestamp: task.block_snapshot.timestamp_sec + 12,
+                    gas_limit: task.block_snapshot.gas_limit,
+                    base_fee_per_gas: task.block_snapshot.next_base_fee_wei as u64,
+                    fee_recipient: Address::repeat_byte(0xee),
+                    prevrandao: None,
+                    excess_blob_gas: 0,
+                };
+                let r1 = self.sim.simulate_victim_r1(&crate::evaluator::VictimTxR1Request {
+                    source: task.source,
+                    chain_id: 1,
+                    parent_block: task.block_snapshot.block_number,
+                    parent_hash: task.block_snapshot.block_hash,
+                    target_env: &target_env,
+                    payload,
+                    base_overrides: &[],
+                    hot_pool_tier: HotPoolTier::BestEffortMempool,
+                    permit_already_held: false,
+                    deadline_ms_from_now: Some(500),
+                    cancel_flag: &task.cancel_token,
+                })?;
+                self.outcomes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((task.task_id, r1.ok && r1.status && r1.r1_executed, r1.reason.clone()));
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: u64::from(r1.ok && r1.status && r1.r1_executed),
+                    reason: r1.reason.or_else(|| Some("r1_succeeded".to_string())),
+                })
+            }
+        }
+
+        let topo = StaticTopology::build(
+            1,
+            "p0-07-fp",
+            parent_hash,
+            vec![StaticEdgeRecord {
+                edge_id: "edge-pool-a".into(),
+                pool_address: POOL_A,
+                instance_key: format!("{POOL_A:#x}"),
+                token_in: WETH,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_A:#x}"),
+                conflict_resources: vec![format!("{POOL_A:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }],
+        );
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 0,
+            graph_generation: 0,
+            block_number: 399,
+            block_hash: B256::repeat_byte(0x44),
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_201_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(init_snap));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        let clock = Arc::new(VirtualClock::new(1_798_201_012_000));
+
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![
+                    BlockEvent::NewHead {
+                        header: mk_header(400, 0x55, 0x44),
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 1,
+                        received_at_ms: 1_798_201_012_000,
+                    },
+                    BlockEvent::EndOfStream {
+                        reason: "done".into(),
+                    },
+                ]),
+                yield_before_pop: false,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: HotPoolTier::BestEffortMempool,
+                        connection_epoch: 1,
+                        seq: 1,
+                        target_block: Some(401),
+                        received_at_ms: 1_798_201_012_010,
+                        payload: OrderflowPayload::PublicMempool {
+                            tx_hash: bad_hash,
+                            from: sender,
+                            to: Some(POOL_A),
+                            raw_tx: bad_raw,
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: HotPoolTier::BestEffortMempool,
+                        connection_epoch: 1,
+                        seq: 2,
+                        target_block: Some(401),
+                        received_at_ms: 1_798_201_012_020,
+                        payload: OrderflowPayload::PublicMempool {
+                            tx_hash: good_hash,
+                            from: sender,
+                            to: Some(POOL_A),
+                            raw_tx: good_raw,
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                ]),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+
+        let eval = RealR1BackedEvaluator {
+            sim: crate::evaluator::RevmVictimTxR1Simulator::new(Arc::clone(&revm)),
+            outcomes: Mutex::new(Vec::new()),
+        };
+
+        let summary = core
+            .run_until_complete_with_evaluator(&eval)
+            .await
+            .expect("P0-07: ONE invalid nonce victim tx MUST NOT terminate SearcherCore!");
+        assert_eq!(summary.orderflow_events_processed, 2);
+        let outcomes = eval.outcomes.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(outcomes.len(), 2, "both invalid and subsequent valid tasks must execute");
+        assert!(
+            !outcomes[0].1
+                && outcomes[0]
+                    .2
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("victim_tx_invalid:")),
+            "first (bad nonce) task must be cleanly rejected as victim_tx_invalid, got: {:?}",
+            outcomes[0]
+        );
+        assert!(
+            outcomes[1].1 && outcomes[1].2.is_none(),
+            "second (valid nonce) task MUST STILL execute and succeed after bad tx! got: {:?}",
+            outcomes[1]
+        );
+
+        // Companion P0-02 check: genuine fatal infra error MUST STILL propagate out of SearcherCore as Err!
+        struct FatalInfraEvaluator;
+        impl OpportunityEvaluator for FatalInfraEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                _task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                Err("revm_infra_error:mdbx_read_txn_error:MDBX_MAP_RESIZED".to_string())
+            }
+        }
+        let fatal_task = SearcherCore::build_block_scan_task(
+            999,
+            core.r2_overlay.current_snapshot(),
+            1_798_201_012_030,
+            true,
+        );
+        let fatal_err = core
+            .evaluate_opportunity_task(&fatal_task, &FatalInfraEvaluator)
+            .expect_err("P0-02: fatal revm_infra_error MUST propagate out of SearcherCore!");
+        assert!(fatal_err.starts_with("revm_infra_error:"));
     }
 }

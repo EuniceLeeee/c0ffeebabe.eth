@@ -58,8 +58,10 @@ pub struct OrderedShutdownReport {
     pub orderflow_receipt: Option<OrderflowJournalCloseReceipt>,
     pub sqlite_event_count: i64,
     /// Non-empty when ANY shutdown step (Step 2 drain/flush, Step 3 journal/receipt/companion flush,
-    /// Step 4 SQLite/frbin/manifest) encountered an error (`P1-07`).
+    /// Step 4 SQLite/frbin/manifest build/write/verification) encountered an error (`P1-07`).
     pub flush_errors: Vec<String>,
+    /// Canonical alias mirror of all aggregated shutdown & manifest errors (`P1-07`).
+    pub errors: Vec<String>,
     /// Machine-readable `run-artifacts-manifest.json` generated at Step 3/4 shutdown completion.
     pub run_artifacts_manifest: Option<RunArtifactsManifest>,
 }
@@ -67,14 +69,19 @@ pub struct OrderedShutdownReport {
 impl OrderedShutdownReport {
     /// Returns a formatted aggregated error summary when any shutdown step failed (`P1-07`).
     pub fn aggregated_error_summary(&self) -> Option<String> {
-        if self.flush_errors.is_empty() {
+        let errs = if !self.errors.is_empty() {
+            &self.errors
+        } else {
+            &self.flush_errors
+        };
+        if errs.is_empty() {
             None
         } else {
             Some(format!(
                 "ordered shutdown encountered {} error(s) (had_gap={}): {}",
-                self.flush_errors.len(),
+                errs.len(),
                 self.had_gap,
-                self.flush_errors.join(" | ")
+                errs.join(" | ")
             ))
         }
     }
@@ -293,9 +300,29 @@ impl ShutdownCoordinator {
             sqlite_event_count,
             &aggregated_errors,
         ) {
-            Ok(m) => m,
+            Ok(Some(manifest)) => {
+                // P1-07: Propagate ANY internal manifest build/write/verification errors, gap flags,
+                // or unclean receipt state back into `OrderedShutdownReport` consistently!
+                for err in &manifest.flush_errors {
+                    if !aggregated_errors.contains(err) {
+                        aggregated_errors.push(err.clone());
+                    }
+                }
+                if manifest.had_gap
+                    || !manifest.flush_errors.is_empty()
+                    || !manifest.orderflow_journal.clean
+                    || !manifest.state_stream_segments.contiguous
+                {
+                    final_had_gap = true;
+                }
+                Some(manifest)
+            }
+            Ok(None) => None,
             Err(err) => {
-                aggregated_errors.push(format!("step4_write_manifest: {err}"));
+                let tagged = format!("step4_write_manifest: {err}");
+                if !aggregated_errors.contains(&tagged) {
+                    aggregated_errors.push(tagged);
+                }
                 final_had_gap = true;
                 if let Some(ref mut rec) = orderflow_receipt {
                     rec.clean = false;
@@ -303,7 +330,13 @@ impl ShutdownCoordinator {
                 None
             }
         };
+        if !aggregated_errors.is_empty() {
+            final_had_gap = true;
+        }
         if final_had_gap {
+            if let Some(ref mut rec) = orderflow_receipt {
+                rec.clean = false;
+            }
             if let Some(ref mut manifest) = run_artifacts_manifest {
                 manifest.had_gap = true;
                 manifest.orderflow_journal.clean = false;
@@ -325,7 +358,8 @@ impl ShutdownCoordinator {
             journal_metrics,
             orderflow_receipt,
             sqlite_event_count,
-            flush_errors: aggregated_errors,
+            flush_errors: aggregated_errors.clone(),
+            errors: aggregated_errors,
             run_artifacts_manifest,
         };
         *self.final_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
@@ -445,6 +479,144 @@ mod tests {
             .flush_errors
             .iter()
             .any(|e| e.contains("injected_step4_sqlite_error")));
+        assert_eq!(report.errors, report.flush_errors);
         assert!(report.into_strict_result().is_err());
+    }
+
+    #[test]
+    fn p1_07_manifest_internal_and_hard_errors_propagate_into_report_and_force_gap_and_unclean() {
+        use super::super::manifest::{
+            FlightRecorderSqliteSummary, OrderflowJournalSummary, StateStreamSegmentsSummary,
+            RUN_ARTIFACTS_MANIFEST_SCHEMA,
+        };
+        use super::super::orderflow_journal::ORDERFLOW_CLOSE_RECEIPT_SCHEMA;
+        use mev_contracts::EntryMode;
+
+        // 1. Internal manifest error returned inside `Ok(Some(manifest))` MUST propagate into
+        //    `report.errors` & `report.flush_errors`, force `report.had_gap = true`, AND force
+        //    `report.orderflow_receipt.clean = false`!
+        let coord1 = ShutdownCoordinator::new();
+        let report1 = coord1
+            .execute_5_step_with_manifest(
+                false,
+                Duration::from_millis(50),
+                || {},
+                |_| Ok(false),
+                |_| {
+                    Ok((
+                        None,
+                        Some(OrderflowJournalCloseReceipt {
+                            schema: ORDERFLOW_CLOSE_RECEIPT_SCHEMA.to_string(),
+                            directory: "/tmp/of".to_string(),
+                            run_id: "r1".to_string(),
+                            run_id_hash64: "0x00".to_string(),
+                            closed_at_ms: 1,
+                            clean: true,
+                            flush_errors: 0,
+                            dropped_by_overflow: 0,
+                            records_queued: 0,
+                            records_written: 0,
+                            min_head_block: None,
+                            max_head_block: None,
+                            last_sealed_head_block: None,
+                            unpersisted_gap_blocks: Vec::new(),
+                            last_error: None,
+                        }),
+                        Vec::new(),
+                    ))
+                },
+                || Ok(10),
+                |_, _, _, _, _| {
+                    Ok(Some(RunArtifactsManifest {
+                        schema: RUN_ARTIFACTS_MANIFEST_SCHEMA.to_string(),
+                        entry_mode: EntryMode::Replay,
+                        run_id: "r1".to_string(),
+                        chain_id: 1,
+                        generated_at_ms: 1,
+                        required_artifacts: Vec::new(),
+                        state_stream_segments: StateStreamSegmentsSummary {
+                            files: Vec::new(),
+                            count: 0,
+                            max_segment_index: None,
+                            recorder_close_written: false,
+                            contiguous: true,
+                        },
+                        orderflow_journal: OrderflowJournalSummary {
+                            segment_files: Vec::new(),
+                            segment_count: 0,
+                            clean: false,
+                            records_queued: 0,
+                            records_written: 0,
+                            flush_errors: 0,
+                            dropped_by_overflow: 0,
+                        },
+                        flight_recorder_sqlite: FlightRecorderSqliteSummary {
+                            relative_path: "flight-recorder/index.sqlite".to_string(),
+                            row_count: 10,
+                            distinct_traces: 0,
+                        },
+                        had_gap: true,
+                        flush_errors: vec!["sqlite count_distinct_traces failed: disk I/O".to_string()],
+                    }))
+                },
+            )
+            .expect("shutdown completes cleanly with aggregated manifest error");
+        assert!(report1.had_gap, "P1-07: internal manifest error must force had_gap=true");
+        assert_eq!(
+            report1.orderflow_receipt.as_ref().map(|r| r.clean),
+            Some(false),
+            "P1-07: internal manifest error must force orderflow_receipt.clean=false"
+        );
+        assert!(report1
+            .errors
+            .iter()
+            .any(|e| e.contains("sqlite count_distinct_traces failed")));
+        assert_eq!(report1.errors, report1.flush_errors);
+        assert!(report1.into_strict_result().is_err());
+
+        // 2. Hard `Err(...)` from `step4_write_manifest` MUST also force `had_gap=true`,
+        //    `orderflow_receipt.clean=false`, and populate `report.errors`!
+        let coord2 = ShutdownCoordinator::new();
+        let report2 = coord2
+            .execute_5_step_with_manifest(
+                false,
+                Duration::from_millis(50),
+                || {},
+                |_| Ok(false),
+                |_| {
+                    Ok((
+                        None,
+                        Some(OrderflowJournalCloseReceipt {
+                            schema: ORDERFLOW_CLOSE_RECEIPT_SCHEMA.to_string(),
+                            directory: "/tmp/of".to_string(),
+                            run_id: "r2".to_string(),
+                            run_id_hash64: "0x00".to_string(),
+                            closed_at_ms: 1,
+                            clean: true,
+                            flush_errors: 0,
+                            dropped_by_overflow: 0,
+                            records_queued: 0,
+                            records_written: 0,
+                            min_head_block: None,
+                            max_head_block: None,
+                            last_sealed_head_block: None,
+                            unpersisted_gap_blocks: Vec::new(),
+                            last_error: None,
+                        }),
+                        Vec::new(),
+                    ))
+                },
+                || Ok(10),
+                |_, _, _, _, _| Err("manifest_write_permission_denied".to_string()),
+            )
+            .expect("shutdown completes cleanly with hard manifest error");
+        assert!(report2.had_gap);
+        assert_eq!(report2.orderflow_receipt.as_ref().map(|r| r.clean), Some(false));
+        assert!(report2
+            .errors
+            .iter()
+            .any(|e| e.contains("manifest_write_permission_denied")));
+        assert_eq!(report2.errors, report2.flush_errors);
+        assert!(report2.into_strict_result().is_err());
     }
 }
