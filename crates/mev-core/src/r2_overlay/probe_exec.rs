@@ -40,16 +40,13 @@ use mev_revm::exec_facts::{
     StateDiffAccountOverride, ValidatedProbeSpec, WitnessCachedEdgeStatus,
     DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
 };
-use mev_revm::inproc_revm::InProcessRevmEngine;
 use mev_revm::revm_core::{
     dispatch_on_hot_pool, hot_pool_threads, DirtyEdgeDetailedOutcome, RevmCoreInner,
 };
 use mev_revm::revm_types::{
-    WireAccountOverride, WireApplyBaseBlockReq, WireBaseAccount, WireBundleId, WireCall,
-    WireCodeBundle, WireEnvelope, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput,
-    WireMdbxDirtyEdgeReq, WireMergeLearnedPatchReq, WireRunR2Req, WireSharedOverrides,
-    WireTargetEnv, MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
-    R2_FLAG_SKIP_WITNESS,
+    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeReq,
+    WireMdbxR2CallInput, WireMdbxR2EnvelopeInput, WireMdbxR2Req, WireTargetEnv, MISS_KIND_ACCOUNT,
+    MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
 };
 use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedOfflineSqliteStateFixture;
 use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
@@ -2017,16 +2014,18 @@ impl OfflineSqliteStateFixture {
         let header = self.read_header(block_number)?;
         let lookback_hashes = self.read_lookback_block_hashes(block_number)?;
 
-        let inproc = InProcessRevmEngine::new(Some(hot_pool_threads() as u32), Some(0));
-        let mut wire_bundles = Vec::with_capacity(code_bundles.len());
+        let revm = RevmCoreInner::new_memory_only_inproc(hot_pool_threads())
+            .map_err(|e| format!("revm demand-fetch init failed: {e}"))?;
         let mut bundle_id_by_name: HashMap<String, WireBundleId> = HashMap::new();
         for (name, raw_code) in code_bundles {
-            let h = keccak256(raw_code);
-            wire_bundles.push(WireCodeBundle {
-                id: WireBundleId::Hash(h),
-                code: raw_code.clone(),
-            });
-            bundle_id_by_name.insert(normalize_key_lower(name), WireBundleId::Hash(h));
+            let norm = normalize_key_lower(name);
+            let h = revm
+                .register_code_bundle_bytes_inproc(&norm, raw_code)
+                .map_err(|e| format!("register code bundle {name} failed: {e}"))?;
+            let hash_key = format!("{h:#x}");
+            revm.register_code_bundle_bytes_inproc(&hash_key, raw_code)
+                .map_err(|e| format!("register code bundle hash {hash_key} failed: {e}"))?;
+            bundle_id_by_name.insert(norm, WireBundleId::Hash(h));
         }
 
         let mut learned_accounts: HashMap<Address, Option<RethAccount>> = HashMap::new();
@@ -2041,46 +2040,32 @@ impl OfflineSqliteStateFixture {
             }
             if let Some((acct, code_opt)) = self.read_account_and_code(addr, block_number)? {
                 learned_accounts.insert(addr, Some(acct));
-                if let Some(ref c) = code_opt {
-                    learned_codes.insert(acct.code_hash, c.clone());
-                }
-                init_base_accounts.push(WireBaseAccount {
-                    address: addr,
-                    exists: Some(true),
-                    balance: Some(acct.balance),
-                    nonce: Some(acct.nonce),
-                    code: code_opt,
-                    reuse_cached_code: false,
-                });
+                let bc_opt = match code_opt {
+                    Some(c) if !c.is_empty() => {
+                        learned_codes.insert(acct.code_hash, c.clone());
+                        let compact = encode_compact_bytecode(&c);
+                        Some(decode_compact_bytecode(&compact).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+                init_base_accounts.push((addr, Some(acct.to_account_info()), bc_opt));
             } else {
                 learned_accounts.insert(addr, None);
-                init_base_accounts.push(WireBaseAccount {
-                    address: addr,
-                    exists: Some(false),
-                    balance: None,
-                    nonce: None,
-                    code: None,
-                    reuse_cached_code: false,
-                });
+                init_base_accounts.push((addr, None, None));
             }
         }
 
-        inproc
-            .apply_base_block_typed(WireApplyBaseBlockReq {
-                is_reorg: false,
-                chain_id: 1,
-                parent_hash: header.block_hash,
-                target_env: target_env.clone(),
-                code_bundles: wire_bundles,
-                base_accounts: init_base_accounts,
-                base_storage: Vec::new(),
-                base_block_hashes: lookback_hashes.clone(),
-            })
-            .map_err(|e| format!("inproc apply_base_block failed: {e}"))?;
+        revm.state_db()
+            .init_memory_block_state(block_number, header.block_hash, &lookback_hashes);
+        if !init_base_accounts.is_empty() {
+            revm.state_db()
+                .merge_memory_state_batch(header.block_hash, init_base_accounts, Vec::new(), &[])
+                .map_err(|e| format!("revm seed initial accounts failed: {e}"))?;
+        }
 
-        let shared_inproc_ov: Vec<WireAccountOverride> = shared_r2_overrides
+        let shared_ov: Vec<WireMdbxAccountOverride> = shared_r2_overrides
             .iter()
-            .map(|o| WireAccountOverride {
+            .map(|o| WireMdbxAccountOverride {
                 address: o.address,
                 balance: o.balance,
                 nonce: o.nonce,
@@ -2091,15 +2076,16 @@ impl OfflineSqliteStateFixture {
                         .cloned()
                         .or_else(|| Some(id.clone()))
                 }),
+                state_clear: o.state_clear,
                 state_diff: o.state_diff.clone(),
             })
             .collect();
 
-        let all_envelopes: Vec<WireEnvelope> = probes
+        let all_envelopes: Vec<WireMdbxR2EnvelopeInput> = probes
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let mut local_overrides = Vec::new();
+                let mut state_overrides = Vec::new();
                 if let Some(rec) = p.recorder {
                     let rec_bundle = p
                         .recorder_code_bundle_id
@@ -2107,20 +2093,21 @@ impl OfflineSqliteStateFixture {
                         .and_then(|id| bundle_id_by_name.get(&id.normalized_string()).cloned())
                         .or_else(|| bundle_id_by_name.get("default_recorder").cloned());
                     if let Some(bid) = rec_bundle {
-                        local_overrides.push(WireAccountOverride {
+                        state_overrides.push(WireMdbxAccountOverride {
                             address: rec,
                             balance: None,
                             nonce: None,
                             inline_code: None,
                             code_bundle_id: Some(bid),
+                            state_clear: false,
                             state_diff: Vec::new(),
                         });
                     }
                 }
-                WireEnvelope {
+                WireMdbxR2EnvelopeInput {
                     id: p.id.clone().or_else(|| Some(format!("probe-{i}"))),
-                    local_overrides,
-                    calls: vec![WireCall::Inline {
+                    state_overrides,
+                    calls: vec![WireMdbxR2CallInput {
                         from: p.from,
                         to: p.to,
                         value: p.value,
@@ -2138,38 +2125,38 @@ impl OfflineSqliteStateFixture {
 
         while !pending_indices.is_empty() && demand_iterations < MAX_DEMAND_ITERS {
             demand_iterations += 1;
-            let batch_envs: Vec<WireEnvelope> = pending_indices
+            let batch_envs: Vec<WireMdbxR2EnvelopeInput> = pending_indices
                 .iter()
                 .map(|&idx| all_envelopes[idx].clone())
                 .collect();
-            let resp = inproc
-                .execute_envelopes_typed(&WireRunR2Req {
-                    flags: R2_FLAG_SKIP_WITNESS,
+            let outcomes = revm
+                .execute_envelopes_demand_fetch_inproc(&WireMdbxR2Req {
                     chain_id: 1,
                     parent_hash: header.block_hash,
                     target_env: target_env.clone(),
-                    session_id: 0,
-                    frame_seq: demand_iterations as u64,
+                    blob_base_fee: None,
+                    required_code_bundle_ids: Vec::new(),
+                    shared_state_overrides: shared_ov.clone(),
+                    envelopes: batch_envs,
                     max_threads: Some(hot_pool_threads()),
                     deadline_ms_from_now: None,
-                    required_code_bundle_ids: Vec::new(),
-                    shared_overrides: WireSharedOverrides::Full(shared_inproc_ov.clone()),
-                    envelopes: batch_envs,
                 })
-                .map_err(|e| format!("inproc execute_envelopes failed: {e}"))?;
+                .map_err(|e| format!("revm execute_envelopes_demand_fetch failed: {e}"))?;
 
             let mut next_pending = Vec::new();
-            let mut new_accts: Vec<WireBaseAccount> = Vec::new();
-            let mut new_storage: Vec<(Address, U256, U256)> = Vec::new();
+            let mut new_accts = Vec::new();
+            let mut new_storage: Vec<((Address, U256), U256)> = Vec::new();
+            let mut learned_any_code = false;
             let mut batch_seen_accts: HashSet<Address> = HashSet::new();
             let mut batch_seen_slots: HashSet<(Address, U256)> = HashSet::new();
+            let mut batch_seen_codes: HashSet<B256> = HashSet::new();
 
-            for (&orig_idx, out) in pending_indices.iter().zip(resp.outcomes.iter()) {
+            for (&orig_idx, out) in pending_indices.iter().zip(outcomes.iter()) {
                 let Some(ref miss) = out.miss else {
                     continue;
                 };
                 match miss.kind {
-                    MISS_KIND_ACCOUNT | MISS_KIND_CODE => {
+                    MISS_KIND_ACCOUNT => {
                         if let Some(addr) = miss.address {
                             if batch_seen_accts.contains(&addr) {
                                 // Scheduled for merge at end of this iteration; retry probe next round.
@@ -2183,27 +2170,46 @@ impl OfflineSqliteStateFixture {
                                     self.read_account_and_code(addr, block_number)?
                                 {
                                     entry.insert(Some(acct));
-                                    if let Some(ref c) = code_opt {
-                                        learned_codes.insert(acct.code_hash, c.clone());
-                                    }
-                                    new_accts.push(WireBaseAccount {
-                                        address: addr,
-                                        exists: Some(true),
-                                        balance: Some(acct.balance),
-                                        nonce: Some(acct.nonce),
-                                        code: code_opt,
-                                        reuse_cached_code: false,
-                                    });
+                                    let bc_opt = match code_opt {
+                                        Some(c) if !c.is_empty() => {
+                                            learned_codes.insert(acct.code_hash, c.clone());
+                                            let compact = encode_compact_bytecode(&c);
+                                            Some(
+                                                decode_compact_bytecode(&compact)
+                                                    .map_err(|e| e.to_string())?,
+                                            )
+                                        }
+                                        _ => None,
+                                    };
+                                    new_accts.push((addr, Some(acct.to_account_info()), bc_opt));
                                 } else {
                                     entry.insert(None);
-                                    new_accts.push(WireBaseAccount {
-                                        address: addr,
-                                        exists: Some(false),
-                                        balance: None,
-                                        nonce: None,
-                                        code: None,
-                                        reuse_cached_code: false,
-                                    });
+                                    new_accts.push((addr, None, None));
+                                }
+                            }
+                        }
+                    }
+                    MISS_KIND_CODE => {
+                        if let Some(code_slot) = miss.slot {
+                            let code_hash = B256::from(code_slot.to_be_bytes::<32>());
+                            if batch_seen_codes.contains(&code_hash) {
+                                next_pending.push(orig_idx);
+                            } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                                learned_codes.entry(code_hash)
+                            {
+                                if let Some(raw_code) = self
+                                    .inner
+                                    .read_bytecode(code_hash)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    next_pending.push(orig_idx);
+                                    batch_seen_codes.insert(code_hash);
+                                    let compact = encode_compact_bytecode(&raw_code);
+                                    let bc = decode_compact_bytecode(&compact)
+                                        .map_err(|e| e.to_string())?;
+                                    revm.state_db().cache_bytecode(bc);
+                                    entry.insert(raw_code);
+                                    learned_any_code = true;
                                 }
                             }
                         }
@@ -2220,7 +2226,7 @@ impl OfflineSqliteStateFixture {
                                 batch_seen_slots.insert((addr, slot));
                                 let val = self.read_storage(addr, slot, block_number)?;
                                 entry.insert(val);
-                                new_storage.push((addr, slot, val));
+                                new_storage.push(((addr, slot), val));
                             }
                         }
                     }
@@ -2232,17 +2238,16 @@ impl OfflineSqliteStateFixture {
             }
 
             pending_indices = next_pending;
-            if pending_indices.is_empty() || (new_accts.is_empty() && new_storage.is_empty()) {
+            if pending_indices.is_empty()
+                || (new_accts.is_empty() && new_storage.is_empty() && !learned_any_code)
+            {
                 break;
             }
-            inproc
-                .merge_learned_patch_typed(WireMergeLearnedPatchReq {
-                    parent_hash: header.block_hash,
-                    accounts: new_accts,
-                    storage: new_storage,
-                    block_hashes: Vec::new(),
-                })
-                .map_err(|e| format!("inproc merge_learned_patch failed: {e}"))?;
+            if !new_accts.is_empty() || !new_storage.is_empty() {
+                revm.state_db()
+                    .merge_memory_state_batch(header.block_hash, new_accts, new_storage, &[])
+                    .map_err(|e| format!("revm merge_memory_state_batch failed: {e}"))?;
+            }
         }
 
         Ok(OfflineSqliteBlockSnapshot {
@@ -2256,7 +2261,7 @@ impl OfflineSqliteStateFixture {
         })
     }
 
-    /// Uses `mev_revm::inproc_revm::InProcessRevmEngine` miss-learning to discover EVERY account,
+    /// Uses unified `mev_revm::RevmCoreInner` demand-fetch miss-learning to discover EVERY account,
     /// bytecode, and storage slot touched by `probes` at `block_number`, then seeds that exact
     /// verified state into `revm_core.state_db().seed_verified_block_state(...)` so `RevmCoreInner`
     /// executes on `HOT_POOL` with full `TrackingDb` witnessing and `0 wei` exact parity!

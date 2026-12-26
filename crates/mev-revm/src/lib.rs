@@ -2,12 +2,12 @@
 //! unified `HOT_POOL` / `BULK_POOL` tiered dispatcher (R-29), and MDBX RO thread-slot guard.
 
 pub mod exec_facts;
-pub mod inproc_revm;
 pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod revm_types;
 pub mod sqlite_fixture;
 pub mod state_db;
+pub mod victim_tx;
 
 pub use mev_contracts::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use revm_core::{
@@ -16,8 +16,11 @@ pub use revm_core::{
     HotInFlightGuard, HotPoolDispatcher, HotPoolPermit, RevmCoreInner, BULK_POOL_THREADS,
     HOT_POOL_THREADS,
 };
+pub use revm_types::{
+    WireVictimCallInput, WireVictimTxLog, WireVictimTxSimOutcome, WireVictimTxSimReq,
+};
 pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
-    StateDbError,
+    StateDbError, StrictSeededStateDbView,
 };

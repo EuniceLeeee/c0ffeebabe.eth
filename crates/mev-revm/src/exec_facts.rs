@@ -18,6 +18,11 @@ use std::sync::{Arc, RwLock};
 
 use alloy_primitives::{keccak256, Address, B256, U256, U512};
 
+use crate::r2_receipt_decode::{
+    decode_node_program_quote_reason_bytes, decode_runtime_hop_failed_bytes,
+    default_node_quote_receipt_tag, runtime_hop_failed_selector, startup_prefix_receipt_topic,
+};
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -38,10 +43,7 @@ pub const DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP: u64 = 3_500_000;
 pub const NEAR_GAS_CAP_MARGIN: u64 = 150_000;
 
 /// Maximum nested `RuntimeHopFailed` unwrap depth (`startup-prefix-program.ts:L223-L251`).
-pub const STARTUP_FAILURE_MAX_DEPTH: usize = 8;
-
-/// Maximum safe JS integer (`2^53 - 1`), matching `Number.isSafeInteger` in TS.
-const MAX_SAFE_REASON_BYTES: u64 = 9_007_199_254_740_991;
+pub use crate::r2_receipt_decode::STARTUP_FAILURE_MAX_DEPTH;
 
 /// Default primary stream name for Bucket B overlay selection.
 pub const DEFAULT_PRIMARY_STREAM_NAME: &str = "bombora";
@@ -895,94 +897,8 @@ pub enum BatchProbeOutcome {
     },
 }
 
-#[inline]
-fn runtime_hop_failed_selector() -> [u8; 4] {
-    let digest = keccak256(b"RuntimeHopFailed(uint256,address,bytes32,bytes,bytes32)");
-    [digest[0], digest[1], digest[2], digest[3]]
-}
-
-#[inline]
-fn startup_receipt_topic() -> B256 {
-    keccak256(b"StartupPrefixReceipt(uint256,uint256,uint256,uint256)")
-}
-
-#[inline]
-fn default_node_program_quote_receipt_tag() -> B256 {
-    keccak256(b"mev.node-program-quote.receipt.v2")
-}
-
-struct VerifiedHopEnvelope {
-    call_target: Address,
-    flow_hash: B256,
-    reason: Vec<u8>,
-}
-
-fn verify_runtime_hop_failed_envelope(
-    raw: &[u8],
-    key: B256,
-    require_zero_hop: bool,
-) -> Option<VerifiedHopEnvelope> {
-    if raw.len() < 4 + 192 {
-        return None;
-    }
-    if raw[0..4] != runtime_hop_failed_selector() {
-        return None;
-    }
-    let body = &raw[4..];
-    if require_zero_hop && body[0..32].iter().any(|&b| b != 0) {
-        return None;
-    }
-    // `address target` upper 12 bytes must be zero.
-    if body[32..44].iter().any(|&b| b != 0) {
-        return None;
-    }
-    // Canonical dynamic offset for `bytes reason` must be `0xa0`.
-    if body[96..127].iter().any(|&b| b != 0) || body[127] != 0xa0 {
-        return None;
-    }
-    // `reason.length` must fit within `MAX_SAFE_REASON_BYTES`.
-    if body[160..184].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let size_u64 = u64::from_be_bytes([
-        body[184], body[185], body[186], body[187], body[188], body[189], body[190], body[191],
-    ]);
-    if size_u64 > MAX_SAFE_REASON_BYTES {
-        return None;
-    }
-    let size = usize::try_from(size_u64).ok()?;
-    let padded_words = size.checked_add(31)? / 32;
-    let padded_len = padded_words.checked_mul(32)?;
-    let expected_body_len = 192usize.checked_add(padded_len)?;
-    if body.len() != expected_body_len {
-        return None;
-    }
-    let reason_end = 192 + size;
-    if body[reason_end..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let reason_slice = &body[192..reason_end];
-    let reason_hash = keccak256(reason_slice);
-
-    let mut preimage = [0u8; 160];
-    preimage[0..32].copy_from_slice(key.as_slice());
-    preimage[32..128].copy_from_slice(&body[0..96]);
-    preimage[128..160].copy_from_slice(reason_hash.as_slice());
-    let expected_proof = keccak256(preimage);
-    if expected_proof.as_slice() != &body[128..160] {
-        return None;
-    }
-
-    let call_target = Address::from_slice(&body[44..64]);
-    let flow_hash = B256::from_slice(&body[64..96]);
-    Some(VerifiedHopEnvelope {
-        call_target,
-        flow_hash,
-        reason: reason_slice.to_vec(),
-    })
-}
-
-/// Unwraps nested authenticated `RuntimeHopFailed` envelopes up to `STARTUP_FAILURE_MAX_DEPTH`.
+/// Unwraps nested authenticated `RuntimeHopFailed` envelopes up to `STARTUP_FAILURE_MAX_DEPTH`,
+/// delegating directly to the single canonical `r2_receipt_decode::decode_runtime_hop_failed_bytes`.
 pub fn decode_authenticated_startup_failure(
     raw: &[u8],
     diagnostic_key: B256,
@@ -992,12 +908,13 @@ pub fn decode_authenticated_startup_failure(
     let mut current = raw.to_vec();
     let mut result: Option<DecodedHopFailure> = None;
     for _depth in 0..STARTUP_FAILURE_MAX_DEPTH {
-        let Some(env) = verify_runtime_hop_failed_envelope(&current, diagnostic_key, true) else {
+        let Some(env) = decode_runtime_hop_failed_bytes(&current, &diagnostic_key.0, true) else {
             break;
         };
+        let flow_hash = B256::from(env.flow_hash);
         let Some(flow_idx) = diagnostic_flow_hashes
             .iter()
-            .position(|&fh| fh == env.flow_hash)
+            .position(|&fh| fh == flow_hash)
         else {
             break;
         };
@@ -1008,7 +925,7 @@ pub fn decode_authenticated_startup_failure(
         current = env.reason.clone();
         result = Some(DecodedHopFailure {
             hop: logical_hop as i32,
-            call_target: env.call_target,
+            call_target: Address::from(env.call_target),
             reason: env.reason,
         });
     }
@@ -1229,34 +1146,36 @@ fn decode_node_program_quote_return(
             ))?;
     let expected_tag = spec
         .expected_receipt_tag
-        .unwrap_or_else(default_node_program_quote_receipt_tag);
+        .unwrap_or_else(|| B256::from(default_node_quote_receipt_tag()));
 
     if return_data.len() < 4 + 192 || return_data[0..4] != runtime_hop_failed_selector() {
         return Err(BatchProbeDecodeError::MissingAuthenticatedReceipt);
     }
-    let env = verify_runtime_hop_failed_envelope(return_data, key, true)
+    let env = decode_runtime_hop_failed_bytes(return_data, &key.0, true)
         .ok_or(BatchProbeDecodeError::ReceiptAuthenticationFailed)?;
-    if env.call_target != recorder || env.flow_hash != expected_flow {
+    if Address::from(env.call_target) != recorder || B256::from(env.flow_hash) != expected_flow {
         return Err(BatchProbeDecodeError::ReceiptAuthenticationFailed);
     }
 
-    let obs = spec.observation_count;
-    let out_w = spec.output_words.unwrap_or(0);
-    let expected_len = 32usize
-        .checked_add(
-            obs.checked_mul(64)
-                .ok_or(BatchProbeDecodeError::InvalidNodeReceiptShape)?,
-        )
-        .and_then(|v| v.checked_add(out_w.checked_mul(32)?))
-        .ok_or(BatchProbeDecodeError::InvalidNodeReceiptShape)?;
-    if env.reason.len() != expected_len || env.reason[0..32] != expected_tag.as_slice()[..] {
-        return Err(BatchProbeDecodeError::InvalidNodeReceiptShape);
-    }
+    let decoded = decode_node_program_quote_reason_bytes(
+        &env.reason,
+        &expected_tag.0,
+        spec.observation_count,
+        spec.output_words,
+    )
+    .map_err(|_| BatchProbeDecodeError::InvalidNodeReceiptShape)?;
 
     // Observation 0 is expected to be output-token balance delta (`after[0] - before[0]`).
-    let before_0 = U256::from_be_slice(&env.reason[32..64]);
-    let after_offset = 32 + (obs + out_w) * 32;
-    let after_0 = U256::from_be_slice(&env.reason[after_offset..after_offset + 32]);
+    let before_0 = decoded
+        .before
+        .first()
+        .copied()
+        .ok_or(BatchProbeDecodeError::InvalidNodeReceiptShape)?;
+    let after_0 = decoded
+        .after
+        .first()
+        .copied()
+        .ok_or(BatchProbeDecodeError::InvalidNodeReceiptShape)?;
     let amount_out = after_0.saturating_sub(before_0);
     let amount_in = spec.expected_funding_amount;
     if amount_in.is_zero() || amount_out.is_zero() {
@@ -1310,7 +1229,7 @@ fn decode_standalone_startup_prefix_return(
     let recorder = spec
         .recorder
         .ok_or(BatchProbeDecodeError::MissingProtocolMetadata("recorder"))?;
-    let expected_topic = startup_receipt_topic();
+    let expected_topic = B256::from(startup_prefix_receipt_topic());
     let expected_receipts =
         spec.legs_len
             .checked_add(1)
@@ -3867,7 +3786,7 @@ mod tests {
         let key = b256(0x42);
         let recorder = addr(0x88);
         let flow = b256(0x07);
-        let tag = default_node_program_quote_receipt_tag();
+        let tag = B256::from(default_node_quote_receipt_tag());
 
         // 1. NodeProgramQuote strict auth + 32B fallback banned
         let node_spec = parse_probe_spec(&RawProbeSpecInput {
@@ -3958,7 +3877,7 @@ mod tests {
             data[96..128].copy_from_slice(&U256::from(asp).to_be_bytes::<32>());
             ProbeReceiptLog {
                 address: recorder,
-                topics: vec![startup_receipt_topic()],
+                topics: vec![B256::from(startup_prefix_receipt_topic())],
                 data,
             }
         };

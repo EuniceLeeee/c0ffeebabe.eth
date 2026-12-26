@@ -770,3 +770,60 @@ pub struct WireMdbxR3aResp {
     pub exec_ms: f64,
 }
 
+// ---------------------------------------------------------------------------
+// Stage 2 R1 In-Process Victim Transaction Simulation Types
+// ---------------------------------------------------------------------------
+
+/// Optional pre-decoded victim transaction call input for MEV-Share / simulated hints
+/// where a signed EIP-2718 raw RLP payload is not available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireVictimCallInput {
+    pub from: Address,
+    pub to: Option<Address>,
+    pub data: Bytes,
+    pub value: U256,
+    pub gas_limit: u64,
+    pub gas_price: Option<u128>,
+    pub nonce: Option<u64>,
+}
+
+/// Request for in-process R1 victim transaction simulation (`RevmCoreInner::simulate_victim_tx_inproc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireVictimTxSimReq {
+    pub chain_id: u64,
+    pub parent_hash: B256,
+    pub target_env: WireTargetEnv,
+    pub blob_base_fee: Option<u128>,
+    /// Signed EIP-2718 (legacy, EIP-2930, EIP-1559, EIP-4844, EIP-7702) raw RLP transaction bytes.
+    /// When non-empty, decoded & sender-recovered via RLP + secp256k1; when empty, `call_input`
+    /// is executed as the pre-decoded fallback.
+    pub raw_tx: Bytes,
+    /// Optional pre-decoded call input fallback when `raw_tx` is empty (MEV-Share / simulated hints).
+    pub call_input: Option<WireVictimCallInput>,
+    pub base_overrides: Vec<WireMdbxAccountOverride>,
+    /// Optional R-29 `HOT_POOL` admission tier enforced via `shared_hot_pool_dispatcher()`.
+    pub enforce_hot_pool_tier: Option<mev_contracts::HotPoolTier>,
+}
+
+/// Emitted EVM log captured from in-process R1 victim transaction simulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireVictimTxLog {
+    pub address: Address,
+    pub topics: Vec<B256>,
+    pub data: Bytes,
+}
+
+/// Result of in-process R1 victim transaction simulation (`RevmCoreInner::simulate_victim_tx_inproc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireVictimTxSimOutcome {
+    pub ok: bool,
+    pub status: bool,
+    pub reverted: bool,
+    pub gas_used: u64,
+    pub revert_reason: Option<String>,
+    pub state_diff: crate::exec_facts::CanonicalStateDiff,
+    pub touched_addresses: Vec<Address>,
+    pub logs: Vec<WireVictimTxLog>,
+    pub tx_hash: B256,
+}
+
