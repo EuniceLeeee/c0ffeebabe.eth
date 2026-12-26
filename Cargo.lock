@@ -2453,6 +2453,7 @@ name = "mev-core"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
  "arc-swap",
  "chrono",
  "flate2",
@@ -2462,13 +2463,18 @@ dependencies = [
  "mev-contracts",
  "mev-graph-enum",
  "mev-revm",
+ "mev-selector-vm",
  "num-bigint",
+ "num-integer",
  "rayon",
  "regex",
+ "reqwest",
  "rusqlite",
+ "secp256k1",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "uuid",
 ]
 
@@ -2532,6 +2538,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "arc-swap",
+ "chrono",
  "futures-util",
  "hex",
  "mev-contracts",
@@ -2539,6 +2546,7 @@ dependencies = [
  "mev-graph-enum",
  "mev-revm",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
