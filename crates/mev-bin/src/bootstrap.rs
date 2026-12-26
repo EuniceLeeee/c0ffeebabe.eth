@@ -27,7 +27,9 @@ use mev_core::telemetry::{
     sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
     EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
 };
-use mev_selector_vm::definition::{SelectorFamilyDescriptor, SelectorFamilyRegistry};
+use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
+use mev_selector_vm::folding::FamilyCallFoldingPolicy;
+use mev_selector_vm::identity::L1FamilyFingerprint;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,13 +63,22 @@ pub trait ReadyTopologyProvider: Send + Sync {
     fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String>;
 }
 
-/// Result returned by a [`SelectorVmProvider`] (hook point for `w1-selector-vm::SelectorVm`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Result returned by a [`SelectorVmProvider`] (connected to `mev_selector_vm::definition::SelectorNativeCatalog`).
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectorVmBootstrapReport {
+    /// Active enabled selector count (108 for Stage 0 sealed acceptance).
     pub family_count: usize,
+    /// Total declarative families loaded from `selector-native/` (177).
+    pub catalog_family_count: usize,
+    pub folding_wrapper_targets: usize,
+    pub folding_stateless_routers: usize,
     pub registry_fingerprint_sha256: String,
     pub l1_family_fingerprint: String,
+    #[serde(skip)]
+    pub catalog: Option<Arc<SelectorNativeCatalog>>,
+    #[serde(skip)]
+    pub folding_policy: Option<Arc<FamilyCallFoldingPolicy>>,
 }
 
 /// Pluggable SelectorVM provider (`@integrator-2` connects `w1-selector-vm::SelectorVm` here).
@@ -700,7 +711,10 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
     }
 }
 
-/// Default Stage 1 SelectorVM bootstrap provider using `mev_selector_vm::definition::SelectorFamilyRegistry`.
+/// Production Stage 1 SelectorVM bootstrap provider wired directly to
+/// `mev_selector_vm::definition::SelectorNativeCatalog` (loads all 177 declarative families,
+/// verifies `l1FamilyFingerprint` 1:1 against `release.json`, checks every active selector,
+/// and compiles `FamilyCallFoldingPolicy`).
 pub struct WorkspaceSelectorVmProvider;
 
 impl SelectorVmProvider for WorkspaceSelectorVmProvider {
@@ -709,32 +723,101 @@ impl SelectorVmProvider for WorkspaceSelectorVmProvider {
         cfg: &ResolvedRuntimeConfig,
         ready: &ReadyBootstrapReport,
     ) -> Result<SelectorVmBootstrapReport, String> {
-        let mut registry = SelectorFamilyRegistry {
-            entry_mode: Some(cfg.entry_mode),
-            ..SelectorFamilyRegistry::default()
-        };
+        let selector_native_root =
+            match resolve_selector_native_root(cfg, ready.package_root.as_deref()) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    if ready.package_root.is_some() || cfg.verify_ready_only {
+                        return Err(err);
+                    }
+                    let registry = SelectorFamilyRegistry {
+                        entry_mode: Some(cfg.entry_mode),
+                        ..SelectorFamilyRegistry::default()
+                    };
+                    return Ok(SelectorVmBootstrapReport {
+                        family_count: 0,
+                        catalog_family_count: 0,
+                        folding_wrapper_targets: 0,
+                        folding_stateless_routers: 0,
+                        registry_fingerprint_sha256: registry.compute_fingerprint_sha256(),
+                        l1_family_fingerprint: ready.identity.l1_family_fingerprint.clone(),
+                        catalog: None,
+                        folding_policy: None,
+                    });
+                }
+            };
+
+        let catalog = SelectorNativeCatalog::load_from_dir(&selector_native_root)?;
+        let catalog_family_count = catalog.families.len();
+        let registry = catalog.to_registry(Some(cfg.entry_mode));
+        let folding_policy = catalog.build_call_folding_policy();
+
+        // Fail-closed verification of `l1FamilyFingerprint` via `mev_selector_vm::identity::L1FamilyFingerprint`
+        // whenever a sealed `release.json` is present.
+        let mut verified_l1_fp = ready.identity.l1_family_fingerprint.clone();
+        if let Some(ref root) = ready.package_root {
+            let release_path = root.join("release.json");
+            if release_path.is_file() {
+                let rel_doc: Value = serde_json::from_slice(
+                    &fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse release.json: {e}"))?;
+                if let Some(files_arr) = rel_doc.get("files").and_then(Value::as_array) {
+                    let mut pairs = Vec::with_capacity(files_arr.len());
+                    for entry in files_arr {
+                        if let Some(pair) = entry.as_array() {
+                            if pair.len() == 2 {
+                                if let (Some(name), Some(hash)) =
+                                    (pair[0].as_str(), pair[1].as_str())
+                                {
+                                    pairs.push((name.to_string(), hash.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    let fp = L1FamilyFingerprint::from_release_files(&pairs, catalog_family_count)?;
+                    if !fp
+                        .fingerprint
+                        .eq_ignore_ascii_case(&ready.identity.l1_family_fingerprint)
+                    {
+                        return Err(format!(
+                            "SelectorVM l1FamilyFingerprint mismatch: computed={} != release.json={}",
+                            fp.fingerprint, ready.identity.l1_family_fingerprint
+                        ));
+                    }
+                    verified_l1_fp = fp.fingerprint;
+                }
+            }
+        }
+
+        // Cross-check every active selector in `ready.active_selectors` against the 177-family catalog.
+        let mut active_count = 0usize;
         for sel in &ready.active_selectors {
+            let sel_low = sel.to_ascii_lowercase();
+            if !catalog.families.contains_key(&sel_low) {
+                return Err(format!(
+                    "activation.json active selector '{sel_low}' missing from 177-family SelectorNativeCatalog"
+                ));
+            }
             let enabled = cfg
                 .family_selector_overrides
-                .get(sel)
+                .get(&sel_low)
                 .copied()
                 .unwrap_or(true);
-            if !enabled {
-                continue;
+            if enabled {
+                active_count += 1;
             }
-            registry.families.insert(
-                sel.clone(),
-                SelectorFamilyDescriptor {
-                    family_id: sel.clone(),
-                    semantic_digest: ready.identity.l1_family_fingerprint.clone(),
-                    program_hash: ready.identity.runtime_input_edge_sha256.clone(),
-                },
-            );
         }
+
         Ok(SelectorVmBootstrapReport {
-            family_count: registry.families.len(),
+            family_count: active_count,
+            catalog_family_count,
+            folding_wrapper_targets: folding_policy.wrapper_targets.len(),
+            folding_stateless_routers: folding_policy.stateless_routers.len(),
             registry_fingerprint_sha256: registry.compute_fingerprint_sha256(),
-            l1_family_fingerprint: ready.identity.l1_family_fingerprint.clone(),
+            l1_family_fingerprint: verified_l1_fp,
+            catalog: Some(Arc::new(catalog)),
+            folding_policy: Some(Arc::new(folding_policy)),
         })
     }
 }
@@ -786,7 +869,7 @@ pub fn bootstrap_ready_and_telemetry(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_string());
     telemetry.emit_live_log_line(&format!(
-        "[searcher/ready-bootstrap] mode={:?} runId={} chainId={} anchorBlock={} expectedRows={} admittedEdges={} standbyEdges={} verifiedCallTargets={} fundingTokens={} claims={} activeSelectors={} verifiedFiles={} verifiedReleaseFiles={} readyLoadMs={} packageRoot={} l1Fp={} edgeSha256={}",
+        "[searcher/ready-bootstrap] mode={:?} runId={} chainId={} anchorBlock={} expectedRows={} admittedEdges={} standbyEdges={} verifiedCallTargets={} fundingTokens={} claims={} catalogFamilies={} activeSelectors={} foldingWrappers={} foldingRouters={} verifiedFiles={} verifiedReleaseFiles={} readyLoadMs={} packageRoot={} l1Fp={} edgeSha256={}",
         cfg.entry_mode,
         cfg.run_id,
         cfg.chain_id,
@@ -797,7 +880,10 @@ pub fn bootstrap_ready_and_telemetry(
         ready_report.verified_call_target_count,
         ready_report.funding_token_count,
         ready_report.claim_rows,
+        selector_report.catalog_family_count,
         selector_report.family_count,
+        selector_report.folding_wrapper_targets,
+        selector_report.folding_stateless_routers,
         ready_report.verified_files.len(),
         ready_report.verified_release_file_count,
         ready_report.ready_load_elapsed_ms,

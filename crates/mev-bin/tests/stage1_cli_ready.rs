@@ -133,7 +133,11 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         assert_eq!(summary["touchIndexReady"], true);
         assert_eq!(summary["verifiedReleaseFileCount"], 106);
         assert_eq!(summary["claimRows"], 207);
+        assert_eq!(summary["catalogFamilyCount"], 177);
         assert_eq!(summary["activeSelectors"], 108);
+        assert_eq!(summary["foldingWrapperTargets"], 4);
+        assert_eq!(summary["foldingStatelessRouters"], 10);
+        assert_eq!(summary["selectorVmReady"], true);
         assert_eq!(
             summary["l1FamilyFingerprint"],
             "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167"

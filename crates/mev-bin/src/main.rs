@@ -81,7 +81,12 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 "verifiedReleaseFileCount": boot.ready_report.verified_release_file_count,
                 "readyLoadElapsedMs": boot.ready_report.ready_load_elapsed_ms,
                 "claimRows": boot.ready_report.claim_rows,
+                "catalogFamilyCount": boot.selector_report.catalog_family_count,
                 "activeSelectors": boot.selector_report.family_count,
+                "foldingWrapperTargets": boot.selector_report.folding_wrapper_targets,
+                "foldingStatelessRouters": boot.selector_report.folding_stateless_routers,
+                "selectorVmReady": boot.selector_report.catalog.is_some()
+                    && boot.selector_report.folding_policy.is_some(),
                 "l1FamilyFingerprint": boot.selector_report.l1_family_fingerprint,
                 "runtimeInputEdgeSha256": boot.ready_report.identity.runtime_input_edge_sha256,
                 "verifiedFiles": boot.ready_report.verified_files,
