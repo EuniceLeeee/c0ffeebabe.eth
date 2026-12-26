@@ -509,6 +509,7 @@ impl FrozenClosureTable {
         self.token_scale
             .get(tok as usize)
             .copied()
+            .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0)
     }
 
@@ -1444,11 +1445,17 @@ impl FrozenClosureTable {
                 for pe in chunk {
                     if !pe.exact_only {
                         let e = &edges[pe.edge_idx as usize];
-                        pe.ratio_f64 = norm_rate(
+                        let nr = norm_rate(
                             pe.ratio_f64,
                             token_scale[e.from as usize],
                             token_scale[e.to as usize],
                         );
+                        if nr.is_finite() && nr > 0.0 {
+                            pe.ratio_f64 = nr;
+                        } else {
+                            pe.ratio_f64 = f64::INFINITY;
+                            pe.exact_only = true;
+                        }
                     }
                 }
             });
@@ -5541,8 +5548,8 @@ fn enumerate_with_frozen_closure_slices_compute(
         } else {
             qf
         };
-        let quote_exact_only = !resolved_qf.is_finite() || resolved_qf <= 0.0;
-        let quote_ub_f64 = if quote_exact_only {
+        let raw_exact_only = !resolved_qf.is_finite() || resolved_qf <= 0.0;
+        let raw_norm = if raw_exact_only {
             f64::INFINITY
         } else {
             norm_rate(
@@ -5550,6 +5557,12 @@ fn enumerate_with_frozen_closure_slices_compute(
                 table.scale_of(prev.from),
                 table.scale_of(prev.to),
             )
+        };
+        let quote_exact_only = raw_exact_only || !raw_norm.is_finite() || raw_norm <= 0.0;
+        let quote_ub_f64 = if quote_exact_only {
+            f64::INFINITY
+        } else {
+            raw_norm
         };
         let has_extra_resources = has_extra_global && !session.extra_resources_of(idx).is_empty();
 
@@ -6972,8 +6985,15 @@ impl<'a> LocalClosureCollector<'a> {
         }
 
         // Hop 4 (`u -> m -> v -> m2 -> u`)
+        let u_has_in_proto = ctx
+            .session
+            .token_in_protocol_count()
+            .get(u as usize)
+            .copied()
+            .unwrap_or(0)
+            > 0;
         let can_extend_u_eq_v = ctx.allow_repeated_tokens
-            || (ctx.allow_protocol_repeats && any_proto_bs);
+            || (ctx.allow_protocol_repeats && (any_proto_bs || u_has_in_proto));
         if max_short_hop >= 4
             && !self.local_deadline_hit
             && (u != v || can_extend_u_eq_v)
@@ -7074,8 +7094,15 @@ impl<'a> LocalClosureCollector<'a> {
         let eb = &edges[b as usize];
         let es = &edges[s as usize];
         let any_proto_bs = eb.is_protocol || es.is_protocol;
+        let u_has_in_proto = ctx
+            .session
+            .token_in_protocol_count()
+            .get(u as usize)
+            .copied()
+            .unwrap_or(0)
+            > 0;
         let can_extend_u_eq_v = ctx.allow_repeated_tokens
-            || (ctx.allow_protocol_repeats && any_proto_bs);
+            || (ctx.allow_protocol_repeats && (any_proto_bs || u_has_in_proto));
         if u == v && !can_extend_u_eq_v {
             return;
         }
@@ -7156,8 +7183,16 @@ impl<'a> LocalClosureCollector<'a> {
         let u = seed.u;
         let m = seed.m;
         let v = seed.v;
+        let u_has_in_proto = ctx
+            .session
+            .token_in_protocol_count()
+            .get(u as usize)
+            .copied()
+            .unwrap_or(0)
+            > 0;
         let can_extend_u_eq_v = ctx.allow_repeated_tokens
-            || (ctx.allow_protocol_repeats && (seed.span_b.has_proto || seed.span_s.has_proto));
+            || (ctx.allow_protocol_repeats
+                && (seed.span_b.has_proto || seed.span_s.has_proto || u_has_in_proto));
         let mut ret_short = if u == v { 1.0_f64 } else { 0.0_f64 };
         if max_short_hop >= 3 && (u != v || ctx.allow_repeated_tokens) {
             let r3 = ctx.frame_ub1(v, u);
@@ -7271,8 +7306,16 @@ impl<'a> LocalClosureCollector<'a> {
         let u = seed.u;
         let m = seed.m;
         let v = seed.v;
+        let u_has_in_proto = ctx
+            .session
+            .token_in_protocol_count()
+            .get(u as usize)
+            .copied()
+            .unwrap_or(0)
+            > 0;
         let can_extend_u_eq_v = ctx.allow_repeated_tokens
-            || (ctx.allow_protocol_repeats && (seed.span_b.has_proto || seed.span_s.has_proto));
+            || (ctx.allow_protocol_repeats
+                && (seed.span_b.has_proto || seed.span_s.has_proto || u_has_in_proto));
         if u == v && !can_extend_u_eq_v {
             return;
         }
