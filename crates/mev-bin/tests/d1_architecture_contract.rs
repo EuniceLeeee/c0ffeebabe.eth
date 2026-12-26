@@ -51,6 +51,16 @@ use mev_streams::block_feed::{ReplayBlockFeed, ReplayBlockFeedOptions};
 use mev_streams::orderflow::UnifiedOrderflowFeed;
 use mev_submitter::DryRunWaveSink;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/cli.rs"]
+mod cli;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/env_config.rs"]
+mod env_config;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/bootstrap.rs"]
+mod bootstrap;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -394,6 +404,43 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
     assert!(
         boot_joined.contains("ReplayOrderflowFeed::from_options("),
         "bootstrap.rs must wire real ReplayOrderflowFeed for replay mode"
+    );
+    // Astra #2 Closure permanent lock-out guards in `bootstrap.rs`:
+    assert!(
+        !boot_joined.contains("fn reanchor_engine_for_parent"),
+        "P0-03 lock-out: fake reanchor_engine_for_parent() MUST remain physically deleted"
+    );
+    assert!(
+        !boot_joined.contains("LiveSafetyRuntimeState::for_dry_run"),
+        "P0-12 lock-out: LiveSafetyRuntimeState::for_dry_run MUST NEVER be used in bootstrap.rs"
+    );
+    assert!(
+        !boot_joined.contains("ProbeCommitPolicy::PreserveExisting"),
+        "P0-05 lock-out: ProbeCommitPolicy::PreserveExisting MUST NOT be hardcoded in bootstrap.rs"
+    );
+    assert!(
+        !boot_joined.contains("non-fatal eth_getLogs"),
+        "P0-04 lock-out: non-fatal eth_getLogs swallow MUST NOT exist in bootstrap.rs"
+    );
+    assert!(
+        !boot_joined.contains("enabled_channels.first()"),
+        "P0-14 lock-out: enabled_channels.first() truncation MUST NOT exist in bootstrap.rs"
+    );
+    assert!(
+        boot_joined.contains("run_cold_start_forward_propagation_pricing"),
+        "P0-01 lock-out: bootstrap.rs must use multi-hop forward-propagation cold-start pricing"
+    );
+    assert!(
+        boot_joined.contains("ProbeCommitPolicy::ReplaceAll"),
+        "P0-05 lock-out: bootstrap.rs must publish refreshed R2 probes via ProbeCommitPolicy::ReplaceAll"
+    );
+    assert!(
+        boot_joined.contains("sync_onchain_nonce("),
+        "P0-13 lock-out: bootstrap.rs must sync on-chain pending nonce into live WaveSink"
+    );
+    assert!(
+        boot_joined.contains("MultiChannelWaveSinkRouter"),
+        "P0-14 lock-out: bootstrap.rs must wire ALL enabled channels via MultiChannelWaveSinkRouter"
     );
 
     // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.
@@ -1069,5 +1116,651 @@ async fn d1_h_all_seven_modes_and_claim_share_one_searcher_core_block_snapshot_a
     );
 
     let _ = fs::remove_dir_all(&run_dir2);
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed_broadcast() {
+    use clap::Parser;
+    use mev_contracts::{JournalRunIdentity, WaveChannelKind};
+    use mev_core::pricing::{EdgeProbeRequest, EdgeProbeResult, L0EdgeQuoter};
+    use mev_core::r2_overlay::ProbeCommitPolicy;
+    use mev_core::ready::{
+        ActivationDocument, ClaimInstanceRow, LoadedReadyRuntime, ReadyEdgeMeta,
+        ReadyTopologyBundle, SelectorFamilyCatalog, WETH_ADDRESS,
+    };
+    use mev_core::searcher_core::HeadPricingRequest;
+    use mev_core::touch::{
+        EdgeTouchBindingsHeader, EdgeTouchBindingsTable, ProductionTouchedScopes, TouchIndex,
+        EDGE_TOUCH_BINDINGS_FORMAT, TOUCH_BINDINGS_SCHEMA_VERSION, TOUCH_BINDINGS_SEMANTICS,
+    };
+    use mev_selector_vm::definition::SelectorNativeCatalog;
+    use serde_json::Value;
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Duration;
+
+    let venues_dir = workspace_root().join("listener/src/searcher/venues/selector-native");
+    assert!(
+        venues_dir.is_dir(),
+        "selector-native venues dir missing at {}",
+        venues_dir.display()
+    );
+
+    let weth = WETH_ADDRESS;
+    let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let usdt = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+    let token_x = address!("3333333333333333333333333333333333333333");
+    let prop_pool = address!("1111111111111111111111111111111111111111");
+    let claim_target = address!("2222222222222222222222222222222222222222");
+    let pool_a = address!("4444444444444444444444444444444444444441");
+    let pool_b = address!("4444444444444444444444444444444444444442");
+    let pool_c = address!("4444444444444444444444444444444444444443");
+
+    let prop_edge_id = "edge:propamm:0x9908fc8b:weth-usdc".to_string();
+    let prop_instance_key = format!("0x9908fc8b:{prop_pool:#x}:{weth:#x}:{usdc:#x}");
+
+    let mk_swap_edge = |edge_id: &str, pool: Address, tin: Address, tout: Address| StaticEdgeRecord {
+        edge_id: edge_id.to_string(),
+        pool_address: pool,
+        token_in: tin,
+        token_out: tout,
+        instance_key: format!("0x022c0d9f:{pool:#x}:{tin:#x}:{tout:#x}"),
+        state_resource_key: format!("{pool:#x}"),
+        conflict_resources: vec![format!("{pool:#x}")],
+        is_standby: false,
+        is_protocol: false,
+        conversion: true,
+        leaves_standing_position: false,
+        slot_kind: "swap".to_string(),
+        protocol_action: None,
+        edge_kind: "swap".to_string(),
+    };
+
+    let static_topology = StaticTopology::build(
+        1,
+        "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167",
+        B256::repeat_byte(0x42),
+        vec![
+            StaticEdgeRecord {
+                edge_id: prop_edge_id.clone(),
+                pool_address: prop_pool,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: prop_instance_key.clone(),
+                state_resource_key: format!("{prop_pool:#x}"),
+                conflict_resources: vec![format!("{prop_pool:#x}")],
+                is_standby: true,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+            mk_swap_edge("g05:weth->usdt", pool_a, weth, usdt),
+            mk_swap_edge("g05:usdt->weth", pool_a, usdt, weth),
+            mk_swap_edge("g05:usdt->x", pool_b, usdt, token_x),
+            mk_swap_edge("g05:x->weth", pool_c, token_x, weth),
+            mk_swap_edge("g05:partial-fill-decoy", pool_b, weth, usdt),
+        ],
+    );
+
+    let edge_meta = vec![ReadyEdgeMeta {
+        edge_id: prop_edge_id.clone(),
+        selector: "0x9908fc8b".to_string(),
+        adapter_id: "selector-native-0x9908fc8b".to_string(),
+        pool_address: prop_pool,
+        pool_id: None,
+        pool_namespace: None,
+        token_in: weth,
+        token_out: usdc,
+        slot_kind: "swap".to_string(),
+        protocol_action: None,
+        edge_kind: "swap".to_string(),
+        leaves_standing_position: false,
+        conversion: true,
+        state_resource_key: format!("{prop_pool:#x}"),
+        resources: vec![format!("{prop_pool:#x}")],
+        instance_key: prop_instance_key,
+        conflict_key: format!("{prop_pool:#x}"),
+        conflict_resources: vec![format!("{prop_pool:#x}")],
+        is_standby: true,
+        hook_data: None,
+        observed_params: vec![
+            ("descriptor.token0".to_string(), format!("{usdc:#x}")),
+            ("descriptor.token1".to_string(), format!("{weth:#x}")),
+        ],
+    }];
+
+    let claim_instances = vec![ClaimInstanceRow {
+        claim_instance_key: format!("0xbc25cf77:{claim_target:#x}:{usdc:#x}"),
+        family_id: "selector-bc25cf77".to_string(),
+        chain_id: 1,
+        selector: "0xbc25cf77".to_string(),
+        target: claim_target,
+        pool_namespace: None,
+        pool_id: None,
+        token_out: usdc,
+        observations: 8,
+    }];
+
+    let family_catalog =
+        SelectorFamilyCatalog::load_from_dir(&venues_dir, None).expect("SelectorFamilyCatalog");
+    let touched_scopes =
+        ProductionTouchedScopes::compile(&family_catalog).expect("ProductionTouchedScopes");
+    let scoped_touch_bindings = EdgeTouchBindingsTable {
+        header: EdgeTouchBindingsHeader {
+            format: EDGE_TOUCH_BINDINGS_FORMAT.to_string(),
+            schema_version: TOUCH_BINDINGS_SCHEMA_VERSION,
+            binding_semantics: TOUCH_BINDINGS_SEMANTICS.to_string(),
+            engine_fingerprint: "0".repeat(64),
+            touched_digest_by_selector: BTreeMap::new(),
+            chain_id: Some(1),
+            anchor_block_hash: None,
+            source_edges_sha256: "0".repeat(64),
+            from_block: 26_708_683,
+            to_block: 26_708_683,
+            row_count: 0,
+            bound_edge_count: 0,
+            quarantined_edge_count: 0,
+            total_extra_touches: 0,
+            total_extra_resource_keys: 0,
+        },
+        sha256: "0".repeat(64),
+        seen_edge_keys: HashSet::new(),
+        quarantined_edge_keys: BTreeSet::new(),
+        sql_extra_pool_touches: HashMap::new(),
+        sql_extra_resource_keys: HashMap::new(),
+        dynamic_binding_checks: HashMap::new(),
+    };
+    let touch_index = TouchIndex::build(
+        &[],
+        Some(&scoped_touch_bindings),
+        &family_catalog,
+        &touched_scopes,
+        &claim_instances,
+        None,
+        None,
+        false,
+    )
+    .expect("TouchIndex");
+
+    let ready_rt = Arc::new(LoadedReadyRuntime {
+        topology: ReadyTopologyBundle {
+            release_sha256: "0".repeat(64),
+            l1_family_fingerprint:
+                "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167".to_string(),
+            runtime_input_edge_sha256: B256::repeat_byte(0x42),
+            ready24_input_sha256: "1".repeat(64),
+            continuation_identity:
+                "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562".to_string(),
+            total_sql_edges: 6,
+            disabled_edge_count: 0,
+            not_conversion_edge_count: 0,
+            unavailable_enabled_count: 0,
+            retained_standby_count: 1,
+            static_topology: Arc::clone(&static_topology),
+            edge_meta,
+            standby_edge_keys: BTreeSet::from([prop_edge_id.clone()]),
+            standby_edges_by_pool: BTreeMap::from([(prop_pool, vec![prop_edge_id.clone()])]),
+            verified_call_targets: BTreeMap::new(),
+            funding_tokens: vec![weth, usdc],
+            funding_assets: Vec::new(),
+            program_bindings: BTreeMap::new(),
+            activation: ActivationDocument {
+                active_selectors: vec!["0x9908fc8b".to_string(), "0xbc25cf77".to_string()],
+                excluded_by_selector: BTreeMap::new(),
+                family_env: BTreeMap::new(),
+                discovery_to_block: Some(26_708_683),
+                discovery_hash: None,
+                acceptance_gate_mode: None,
+                acceptance_source: None,
+                acceptance_warnings: Vec::new(),
+            },
+            scoped_touch_bindings,
+            claim_instances,
+            claim_bindings: None,
+            claim_touch_bindings: None,
+        },
+        catalog: family_catalog,
+        touched_scopes,
+        touch_index,
+        verified_release_file_count: 1,
+        load_elapsed_ms: 1,
+    });
+
+    // Local loopback mock Reth JSON-RPC server (0 external network, 0 Alchemy CU).
+    let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let anvil0_addr = mev_submitter::derive_signer_address(anvil0_pk).expect("anvil0 addr");
+    let wrong_owner = address!("9999999999999999999999999999999999999999");
+    let tipper_hex = format!(
+        "0x{}",
+        alloy_primitives::hex::encode(mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES)
+    );
+    let owner_word_ok = format!(
+        "0x000000000000000000000000{}",
+        alloy_primitives::hex::encode(anvil0_addr.as_slice())
+    );
+    let owner_word_bad = format!(
+        "0x000000000000000000000000{}",
+        alloy_primitives::hex::encode(wrong_owner.as_slice())
+    );
+    let zero_word = format!("0x{}", "00".repeat(32));
+    let nonzero_word = format!("0x{}05", "00".repeat(31));
+
+    let fault_mode = Arc::new(AtomicU8::new(0));
+    let fm_bg = Arc::clone(&fault_mode);
+    let stop_rpc = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_rpc);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback rpc");
+    let rpc_url = format!("http://{}", listener.local_addr().expect("local_addr"));
+    listener.set_nonblocking(true).expect("set_nonblocking");
+    let rpc_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = Some(pos + 4);
+                                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                        for line in hdr_str.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len =
+                                                        v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(hend) = header_end {
+                                    if buf.len() >= hend + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let body_slice = header_end
+                        .map(|h| &buf[h..buf.len().min(h + content_len)])
+                        .unwrap_or(&[]);
+                    let req: Value = serde_json::from_slice(body_slice).unwrap_or(Value::Null);
+                    let mode = fm_bg.load(Ordering::Acquire);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let resp = match method {
+                        "eth_getLogs" => serde_json::json!({"jsonrpc":"2.0","id":1,"result":[]}),
+                        "eth_getBalance" => {
+                            let bal_hex = if mode == 5 {
+                                "0x1bc16d674ec80000" // 2.0 ETH (> 0.2 ETH cap)
+                            } else {
+                                "0x214e8348c4f0000" // 0.15 ETH (within [0.1, 0.2] ETH)
+                            };
+                            serde_json::json!({"jsonrpc":"2.0","id":1,"result":bal_hex})
+                        }
+                        "eth_call" => {
+                            let data = req["params"][0]["data"].as_str().unwrap_or("");
+                            if data.starts_with("0x8da5cb5b") {
+                                let out = if mode == 1 {
+                                    &owner_word_bad
+                                } else {
+                                    &owner_word_ok
+                                };
+                                serde_json::json!({"jsonrpc":"2.0","id":1,"result":out})
+                            } else {
+                                let out = if mode == 3 {
+                                    &nonzero_word
+                                } else {
+                                    &zero_word
+                                };
+                                serde_json::json!({"jsonrpc":"2.0","id":1,"result":out})
+                            }
+                        }
+                        "eth_getCode" => {
+                            let out = if mode == 2 { "0x" } else { tipper_hex.as_str() };
+                            serde_json::json!({"jsonrpc":"2.0","id":1,"result":out})
+                        }
+                        "eth_blockNumber" => {
+                            serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x197848b"})
+                        }
+                        "eth_getTransactionCount" => {
+                            if mode == 4 {
+                                serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce err"}})
+                            } else {
+                                serde_json::json!({"jsonrpc":"2.0","id":1,"result":"0x4d"})
+                            }
+                        }
+                        _ => serde_json::json!({"jsonrpc":"2.0","id":1,"result":null}),
+                    };
+                    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    struct ContractReadyProvider {
+        rt: Arc<LoadedReadyRuntime>,
+    }
+    impl bootstrap::ReadyTopologyProvider for ContractReadyProvider {
+        fn load(
+            &self,
+            cfg: &env_config::ResolvedRuntimeConfig,
+        ) -> Result<bootstrap::ReadyBootstrapReport, String> {
+            Ok(bootstrap::ReadyBootstrapReport {
+                topology: Arc::clone(&self.rt.topology.static_topology),
+                loaded_runtime: Some(Arc::clone(&self.rt)),
+                identity: JournalRunIdentity {
+                    release_commit: "729c7db1".to_string(),
+                    l0_pricing_kernel_id: self.rt.topology.continuation_identity.clone(),
+                    l1_family_fingerprint: self.rt.topology.l1_family_fingerprint.clone(),
+                    runtime_input_edge_sha256: alloy_primitives::hex::encode(
+                        self.rt.topology.runtime_input_edge_sha256.as_slice(),
+                    ),
+                    botvm_address: format!("{:#x}", cfg.safety_config.executor_address),
+                    botvm_code_hash: format!("0x{}", "22".repeat(32)),
+                },
+                package_root: None,
+                expected_edge_rows: 6,
+                admitted_edge_count: 6,
+                standby_edge_count: 1,
+                verified_call_target_count: 0,
+                funding_token_count: 2,
+                claim_rows: 1,
+                anchor_block: 26_708_683,
+                cutoff_hash: B256::repeat_byte(0xaa),
+                active_selectors: vec!["0x9908fc8b".to_string(), "0xbc25cf77".to_string()],
+                verified_files: Vec::new(),
+                verified_release_file_count: 1,
+                ready_load_elapsed_ms: 1,
+            })
+        }
+    }
+    struct ContractSelectorProvider {
+        venues_dir: PathBuf,
+    }
+    impl bootstrap::SelectorVmProvider for ContractSelectorProvider {
+        fn initialize(
+            &self,
+            cfg: &env_config::ResolvedRuntimeConfig,
+            ready: &bootstrap::ReadyBootstrapReport,
+        ) -> Result<bootstrap::SelectorVmBootstrapReport, String> {
+            let catalog = SelectorNativeCatalog::load_from_dir(&self.venues_dir)?;
+            let registry = catalog.to_registry(Some(cfg.entry_mode));
+            let folding = catalog.build_call_folding_policy();
+            Ok(bootstrap::SelectorVmBootstrapReport {
+                family_count: ready.active_selectors.len(),
+                catalog_family_count: catalog.families.len(),
+                folding_wrapper_targets: folding.wrapper_targets.len(),
+                folding_stateless_routers: folding.stateless_routers.len(),
+                registry_fingerprint_sha256: registry.compute_fingerprint_sha256(),
+                l1_family_fingerprint: ready.identity.l1_family_fingerprint.clone(),
+                catalog: Some(Arc::new(catalog)),
+                folding_policy: Some(Arc::new(folding)),
+            })
+        }
+    }
+
+    // 1. Exercise REAL `build_production_runtime_components` assembly (L0 0.02 WETH + R2::with_revm
+    //    + shared RevmCoreInner + registered PropAMM probes + Claim provider + ReplaceAll cutover).
+    let run_dir = std::env::temp_dir().join(format!(
+        "mev_g05_prod_assembly_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&run_dir);
+    fs::create_dir_all(&run_dir).expect("mkdir run_dir");
+    let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+    let cli_dry = cli::Cli::try_parse_from([
+        "mev-searcher",
+        "live",
+        "--run-dir",
+        run_dir.to_str().expect("utf8"),
+        "--dry-run",
+        "--expected-release-sha256",
+        pinned_sha,
+        "--rpc-url",
+        rpc_url.as_str(),
+    ])
+    .expect("parse live dry-run");
+    let cfg_dry = match cli_dry.command {
+        cli::Command::Live(args) => {
+            env_config::resolve_live_config(&args, &env_config::MapEnv::default()).expect("cfg")
+        }
+        _ => unreachable!(),
+    };
+    let ready_provider = ContractReadyProvider {
+        rt: Arc::clone(&ready_rt),
+    };
+    let selector_provider = ContractSelectorProvider {
+        venues_dir: venues_dir.clone(),
+    };
+    let boot = bootstrap::bootstrap_ready_and_telemetry(&cfg_dry, &ready_provider, &selector_provider)
+        .expect("bootstrap_ready_and_telemetry");
+    let mut components =
+        bootstrap::build_production_runtime_components(&cfg_dry, &boot).expect("prod components");
+
+    assert_eq!(
+        components.reference_weth_input_wei,
+        U256::from(20_000_000_000_000_000u128),
+        "G-05: L0PricingEngine MUST be pinned to 0.02 WETH"
+    );
+    let probe_exec = components
+        .r2_overlay
+        .probe_executor()
+        .expect("G-05: R2OverlayCoordinator::with_revm must have probe_executor().is_some()");
+    assert!(Arc::ptr_eq(probe_exec.revm_core(), &components.shared_revm_core));
+    assert!(Arc::ptr_eq(components.evaluator.revm_core(), &components.shared_revm_core));
+    assert!(components.registered_probe_audit.succeeded_edges >= 1);
+    assert!(components.claim_provider_attached);
+
+    let next_hdr = BlockHeaderSummary {
+        number: 26_708_684,
+        hash: B256::repeat_byte(0xbb),
+        parent_hash: B256::repeat_byte(0xaa),
+        timestamp_sec: 1_798_200_012,
+        base_fee_per_gas_wei: 10_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: Some(11_000_001),
+    };
+    let transition = components.r2_overlay.on_new_head(&next_hdr, boot.clock.as_ref());
+    let prev_snap = components.r2_overlay.current_snapshot();
+    let priced = components
+        .block_pricer
+        .price_block(
+            &HeadPricingRequest {
+                prev_snapshot: &prev_snap,
+                header: &next_hdr,
+                execution_epoch: transition.execution_epoch,
+                is_reorg: false,
+                replaced_hash: None,
+                force_refresh_keys: &transition.force_refresh_keys,
+            },
+            boot.clock.as_ref(),
+        )
+        .expect("ProductionBlockPricer::price_block");
+    assert_eq!(
+        priced.commit_meta.probe_commit_policy,
+        Some(ProbeCommitPolicy::ReplaceAll),
+        "G-05/P0-05: block cutover MUST publish probes atomically with ReplaceAll"
+    );
+    let commit = components
+        .r2_overlay
+        .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)
+        .expect("commit");
+    assert!(commit.static_topology_ptr_reused);
+
+    // 2. Non-empty cold-start multi-hop FORWARD propagation (`WETH -> USDT -> X -> WETH`)
+    //    with shared partial-fill rejection and exact reverse WETH marks (`P0-01` / `G-05`)!
+    struct ContractMultiHopQuoter;
+    impl L0EdgeQuoter for ContractMultiHopQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            if req.edge_id == "g05:partial-fill-decoy" {
+                return Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(req.amount_in_raw),
+                    amount_spent_raw: Some(req.amount_in_raw / U256::from(2u64)),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                });
+            }
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(req.amount_in_raw),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+    let cold = bootstrap::run_cold_start_forward_propagation_pricing(
+        &static_topology,
+        26_708_684,
+        B256::repeat_byte(0xbb),
+        &bootstrap::production_l0_pricing_config(),
+        "g05-cont",
+        B256::repeat_byte(0x42),
+        &BTreeMap::new(),
+        &ContractMultiHopQuoter,
+        boot.clock.as_ref(),
+        bootstrap::COLD_START_FORWARD_MAX_HOPS,
+    )
+    .expect("G-05: multi-hop forward propagation succeeds");
+    assert_eq!(cold.quote_map.len(), 4, "all 4 healthy WETH->USDT->X->WETH edges must be quoted");
+    assert!(cold.quote_map.contains_key("g05:weth->usdt"));
+    assert!(cold.quote_map.contains_key("g05:usdt->weth"));
+    assert!(cold.quote_map.contains_key("g05:usdt->x"));
+    assert!(cold.quote_map.contains_key("g05:x->weth"));
+    assert!(!cold.quote_map.contains_key("g05:partial-fill-decoy"));
+    assert!(cold.disabled_edge_ids.contains("g05:partial-fill-decoy"));
+    assert!(cold.token_to_weth_ratios.contains_key(&usdt));
+    assert!(cold.token_to_weth_ratios.contains_key(&token_x));
+
+    // 3. Strict fail-closed broadcast safety rejection (`P0-12`, `P0-13`, `P0-14`, `G-05`)!
+    let bc_dir = run_dir.join("broadcast");
+    let rel_dir = run_dir.join("rel");
+    fs::create_dir_all(&bc_dir).expect("mkdir bc_dir");
+    fs::create_dir_all(&rel_dir).expect("mkdir rel_dir");
+    let sess_path = run_dir.join("session.json");
+    fs::write(
+        &sess_path,
+        r#"{"sessionId":"sess-g05-001","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+    )
+    .expect("write session");
+    let owner_hex = format!("{anvil0_addr:#x}");
+    let cli_bc = cli::Cli::try_parse_from([
+        "mev-searcher",
+        "live",
+        "--run-dir",
+        bc_dir.to_str().expect("utf8"),
+        "--broadcast",
+        "--confirm-stage65-broadcast",
+        "--release-dir",
+        rel_dir.to_str().expect("utf8"),
+        "--expected-release-sha256",
+        pinned_sha,
+        "--botvm-owner",
+        owner_hex.as_str(),
+        "--coinbase-tipper",
+        "0x1111111111111111111111111111111111111111",
+        "--rpc-url",
+        rpc_url.as_str(),
+        "--channels",
+        "builder-bundle,mev-share,mev-blocker,servo",
+        "--bounded-live-session",
+        sess_path.to_str().expect("utf8"),
+    ])
+    .expect("parse broadcast cli");
+    let cfg_bc = match cli_bc.command {
+        cli::Command::Live(args) => {
+            env_config::resolve_live_config(&args, &env_config::MapEnv::default()).expect("cfg_bc")
+        }
+        _ => unreachable!(),
+    };
+    let boot_bc =
+        bootstrap::bootstrap_ready_and_telemetry(&cfg_bc, &ready_provider, &selector_provider)
+            .expect("boot_bc");
+    let r2_bc = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot_bc.snapshots)));
+    let env_bc = env_config::MapEnv::default()
+        .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+        .with("MEV_BLOCKER_API_KEY", "g05-blocker")
+        .with("SERVO_API_KEY", "g05-servo");
+
+    // 3a. Fail-closed rejections across ALL safety proofs:
+    for (mode_num, expected_substr) in [
+        (1u8, "executor owner()"),
+        (2u8, "coinbase tipper"),
+        (3u8, "standing balance"),
+        (4u8, "pending nonce"),
+        (5u8, "wallet cap"),
+    ] {
+        fault_mode.store(mode_num, Ordering::Release);
+        let err = match bootstrap::build_production_wave_sink_with_env(
+            &cfg_bc,
+            &boot_bc,
+            Arc::clone(&r2_bc),
+            &env_bc,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("G-05 broadcast safety fault mode {mode_num} MUST fail closed"),
+        };
+        assert!(
+            err.contains(expected_substr),
+            "mode {mode_num}: expected '{expected_substr}' in '{err}'"
+        );
+    }
+
+    // 3b. Valid real on-chain proofs succeed with ALL 4/4 channels wired and pending nonce 77 synced!
+    fault_mode.store(0, Ordering::Release);
+    let built_bc = bootstrap::build_production_wave_sink_with_env(
+        &cfg_bc,
+        &boot_bc,
+        Arc::clone(&r2_bc),
+        &env_bc,
+    )
+    .expect("G-05 valid real broadcast safety proofs must succeed");
+    assert_eq!(built_bc.synced_onchain_nonce, Some(0x4d));
+    assert_eq!(
+        built_bc.wired_channels,
+        vec![
+            WaveChannelKind::BuilderBundle,
+            WaveChannelKind::MevShare,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ]
+    );
+
+    stop_rpc.store(true, Ordering::Release);
+    let _ = rpc_handle.join();
     let _ = fs::remove_dir_all(&run_dir);
 }

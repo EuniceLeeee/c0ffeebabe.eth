@@ -34,7 +34,7 @@ use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 
 use crate::bootstrap::{
     aggregate_replay_gap_and_recall_metrics, bootstrap_ready_and_telemetry,
-    build_production_orderflow_feed, build_production_runtime_components,
+    build_production_orderflow_feed_with_r2, build_production_runtime_components,
     resolve_selector_native_root, SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
@@ -360,8 +360,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let claim_provider_attached = components.claim_provider_attached;
     let reference_weth_input_wei = components.reference_weth_input_wei;
     let shared_mdbx_active = components.shared_revm_core.state_db().has_mdbx();
+    let wired_channels = components.wired_channels.clone();
+    let synced_onchain_nonce = components.synced_onchain_nonce;
     let mut live_shutdown_handle = None;
-    let orderflow_feed = build_production_orderflow_feed(&cfg, &boot)?;
+    let orderflow_feed =
+        build_production_orderflow_feed_with_r2(&cfg, &boot, Some(Arc::clone(&components.r2_overlay)))?;
     let block_feed: Box<dyn BlockFeed> = match cfg.entry_mode {
         EntryMode::Live => {
             let feed_cfg = LiveBlockFeedConfig {
@@ -489,6 +492,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         .saturating_sub(run_start_ms);
     let _ = evaluator_for_metrics.metrics().snapshot_records();
 
+    let mut dry_run_signed_ready_waves = 0u64;
+    let mut verified_onchain_we_won = 0u64;
     if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
         let agg = aggregate_replay_gap_and_recall_metrics(
             evaluator_for_metrics.metrics(),
@@ -498,28 +503,36 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             block_events,
             elapsed_wall_ms,
         );
+        dry_run_signed_ready_waves = agg.dry_run_signed_ready_waves;
+        verified_onchain_we_won = agg.verified_onchain_we_won;
         let _ = telemetry.emit_live_log_line(&format!(
-            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} opportunities={} submitted={} profitableWaves={} missed={}",
+            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} localEvaluatedTasks={} liveSubmitted={} dryRunSignedReadyWaves={} verifiedOnchainWeWon={} unwonLocalTasks={}",
             agg.first_block,
             agg.last_block,
             agg.total_blocks,
             agg.scan_wall_ms,
-            agg.atomic_denominator,
-            agg.submitted_total,
-            agg.profitable_waves,
-            agg.missed_opportunities,
+            agg.local_evaluated_tasks,
+            agg.live_submitted_total,
+            agg.dry_run_signed_ready_waves,
+            agg.verified_onchain_we_won,
+            agg.missed_or_unwon_local_tasks,
         ));
         if cfg.emit_gap_report {
+            // G-01: NEVER pass `DryRunSignedReady` as `we_won`! In dry-run/replay without
+            // verified on-chain receipts, `we_won_count` is strictly `0` (`verified_onchain_we_won`),
+            // and `submitted_total` counts ONLY live broadcast submissions (`live_submitted_total`).
             let _ = telemetry.write_gap_report_v2(
                 agg.first_block,
                 agg.last_block,
                 agg.scan_wall_ms,
-                agg.atomic_denominator,
-                agg.submitted_total,
-                agg.profitable_waves,
+                agg.local_evaluated_tasks,
+                agg.live_submitted_total,
+                agg.verified_onchain_we_won,
             )?;
         }
         if cfg.emit_wide_cap_recall {
+            // G-02: Honest wide-cap recall entries (ZERO fake `rank_in_2000 = 1` or
+            // `wide_cap_replayed = true` when 2,000-cap target-tx replay was not executed).
             let _ = telemetry.write_wide_cap_2000_recall(
                 boot.ready_report.package_root.as_deref(),
                 agg.first_block,
@@ -542,6 +555,10 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "claimProviderAttached": claim_provider_attached,
             "referenceWethInputWei": reference_weth_input_wei.to_string(),
             "sharedMdbxActive": shared_mdbx_active,
+            "wiredChannels": wired_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            "syncedOnchainNonce": synced_onchain_nonce,
+            "dryRunSignedReadyWaves": dry_run_signed_ready_waves,
+            "verifiedOnchainWeWon": verified_onchain_we_won,
             "exitTrigger": trigger.as_str(),
             "shutdownPhases": shutdown_report.phases.len(),
             "hadGap": shutdown_report.had_gap,
