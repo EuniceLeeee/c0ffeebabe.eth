@@ -45,9 +45,10 @@ use mev_botvm::constants::{
     ADDR_USDC, ADDR_USDE, ADDR_USDT, ADDR_WBTC, ADDR_WETH, WETH_LOWER,
 };
 use mev_botvm::encoder::{
-    bytes_to_hex, decode_botvm_execute_script, encode_call, encode_dynamic_weth_sweep_v5,
-    encode_try_subscripts_v4, hex_to_bytes, supports_botvm_v3_fast_opcodes,
-    supports_botvm_v4_dynamic_opcodes, supports_botvm_v5_dynamic_sweep, uint256_to_bytes,
+    bytes_to_hex, checked_uint256_add_one, decode_botvm_execute_script, encode_assert_balance_gte,
+    encode_call, encode_dyn_const_v4, encode_dynamic_weth_sweep_v5, encode_try_subscripts_v4,
+    hex_to_bytes, supports_botvm_v3_fast_opcodes, supports_botvm_v4_dynamic_opcodes,
+    supports_botvm_v5_dynamic_sweep, uint128_to_bytes, uint256_to_bytes,
     unwrap_top_level_profit_delta_guard,
 };
 use mev_botvm::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
@@ -55,21 +56,29 @@ use mev_botvm::route_compiler::{
     compute_exact_token_to_weth_ratio, extract_parametric_template, BackrunRouteCompiler,
     CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor,
 };
-use mev_botvm::runtime_amount_program::runtime_program_script;
+use mev_botvm::runtime_amount_program::{
+    bigint_to_u256_be, runtime_program_script, BotVmRuntimeAmountProgram,
+};
+use mev_botvm::static_lowering::encode_ensure_allowance;
 use mev_botvm::template_cache::{
-    canonical_cycle_route_key, patch_cycle_template_bytes, ColdWaitOutcomeKind, CycleTemplateCache,
-    CycleTemplateKey, TemplateLookupFilter, TokenValuationRatio,
+    canonical_cycle_route_key, patch_cycle_template_bytes, patch_cycle_template_bytes_checked,
+    ColdWaitOutcomeKind, CycleTemplateCache, CycleTemplateKey, TemplateLookupFilter,
+    TokenValuationRatio,
 };
 use mev_botvm::types::{ResolvedParam, ResolvedPlanNode};
 use mev_botvm::v4_dynamic_compiler::{LegInputMode, V4CompileOptions};
 use mev_botvm::claim_exit_planner::{
-    build_claim_exit_plan, select_claim_exit_paths, ClaimCompiledExitLeg, ExitScreenEdge,
+    build_claim_exit_plan, exit_edges_from_block_snapshot, select_claim_exit_paths,
+    value_token_in_weth_from_block_snapshot, ClaimCompiledExitLeg, ExitScreenEdge,
 };
 use mev_botvm::route_compiler::{
     build_prop_amm_r2_probe_specs_with_audit, BuildPropAmmR2ProbeSpecsInput,
     CompiledQuoteProbeItem,
 };
-use mev_contracts::RuntimeClock;
+use mev_contracts::{
+    BlockSnapshot, EdgeQuoteEntry, QuoteOverlay, RuntimeClock, ShardedQuoteMap, StaticEdgeRecord,
+    StaticTopology, TokenMarkRate,
+};
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use revm::bytecode::Bytecode;
@@ -2852,4 +2861,765 @@ fn stage5_1_single_flight_25_threads_and_bulk_pool_prewarm() {
     .expect("build_claim_exit_plan");
     assert!(!claim_plan.calldata.is_empty());
     let _ = uint256_to_bytes(&BigInt::from(1u8));
+}
+
+// ===========================================================================
+// GATE 7 (E2E #8): Wave R3 Convergence Regression Suite
+// (`P0-12`, `P0-13`, `P1-02`, `P1-03`, `D9` + Claim Unity)
+// ===========================================================================
+#[test]
+fn stage5_1_e2e8_p0_12_p0_13_p1_02_p1_03_and_claim_unity() {
+    let v5_artifact = find_botvm_artifact_path("BotVM.v5.json");
+    let v5_runtime = load_botvm_runtime_code_from_path(
+        &v5_artifact,
+        Address::from_str(BOTVM_OWNER).expect("owner"),
+    )
+    .expect("v5");
+    let clock = TestClock::new(1_700_000_000_000);
+    let weth = addr_hex(ADDR_WETH);
+    let usdc = addr_hex(ADDR_USDC);
+    let usdt = addr_hex(ADDR_USDT);
+    let dai = addr_hex(ADDR_DAI);
+
+    // -----------------------------------------------------------------------
+    // 1. P0-12: Strict checked unsigned width encoding (NEVER silently truncate!)
+    // -----------------------------------------------------------------------
+    let two256 = BigInt::from(1u8) << 256u32;
+    let two256_plus_1 = &two256 + BigInt::from(1u8);
+    let max_u256_bi = &two256 - BigInt::from(1u8);
+    let max_u128_bi = BigInt::from(u128::MAX);
+    let u128_plus_1 = &max_u128_bi + BigInt::from(1u8);
+    let neg_one = BigInt::from(-1i8);
+
+    // Valid exact boundaries
+    assert_eq!(uint256_to_bytes(&BigInt::from(0u8)).expect("0"), [0u8; 32]);
+    assert_eq!(uint256_to_bytes(&max_u256_bi).expect("u256::MAX"), [0xffu8; 32]);
+    assert_eq!(uint128_to_bytes(&max_u128_bi).expect("u128::MAX"), [0xffu8; 16]);
+    assert_eq!(
+        checked_uint256_add_one(&(&max_u256_bi - BigInt::from(1u8))).expect("max-1 + 1"),
+        max_u256_bi
+    );
+
+    // Strictly reject negative, 2^256, 2^256 + 1, u128::MAX + 1, and amount + 1 overflow!
+    for bad_u256 in [&neg_one, &two256, &two256_plus_1] {
+        assert!(
+            uint256_to_bytes(bad_u256).is_err(),
+            "uint256_to_bytes MUST reject {bad_u256}"
+        );
+        assert!(
+            encode_assert_balance_gte(&weth, bad_u256).is_err(),
+            "encode_assert_balance_gte MUST reject {bad_u256} (never truncate to 0 or 1!)"
+        );
+        assert!(
+            bigint_to_u256_be(bad_u256).is_err(),
+            "bigint_to_u256_be MUST reject {bad_u256}"
+        );
+        assert!(
+            encode_ensure_allowance(&weth, BOTVM_EXECUTOR, bad_u256, None).is_err(),
+            "encode_ensure_allowance MUST reject {bad_u256}"
+        );
+        assert!(
+            checked_uint256_add_one(bad_u256).is_err(),
+            "checked_uint256_add_one MUST reject {bad_u256}"
+        );
+    }
+    assert!(
+        checked_uint256_add_one(&max_u256_bi).is_err(),
+        "amount + 1 overflow at U256::MAX MUST be rejected"
+    );
+    assert!(
+        uint128_to_bytes(&u128_plus_1).is_err(),
+        "uint128_to_bytes MUST reject u128::MAX + 1"
+    );
+    assert!(
+        encode_dyn_const_v4(&u128_plus_1).is_err(),
+        "encode_dyn_const_v4 MUST reject u128::MAX + 1"
+    );
+
+    let tpl_raw = vec![0xAAu8; 96];
+    assert!(
+        patch_cycle_template_bytes_checked(
+            &tpl_raw,
+            &two256,
+            &max_u256_bi,
+            &[],
+            &[0],
+            &[32],
+            None
+        )
+        .is_err(),
+        "patch_cycle_template_bytes_checked MUST reject 2^256"
+    );
+    assert!(
+        patch_cycle_template_bytes_checked(
+            &tpl_raw,
+            &two256_plus_1,
+            &max_u256_bi,
+            &[],
+            &[0],
+            &[32],
+            None
+        )
+        .is_err(),
+        "patch_cycle_template_bytes_checked MUST reject 2^256 + 1"
+    );
+    assert!(
+        patch_cycle_template_bytes_checked(
+            &tpl_raw,
+            &u128_plus_1,
+            &max_u256_bi,
+            &[0],
+            &[],
+            &[],
+            None
+        )
+        .is_err(),
+        "patch_cycle_template_bytes_checked MUST reject u128::MAX + 1 for 16B patch"
+    );
+    assert!(
+        patch_cycle_template_bytes_checked(
+            &tpl_raw,
+            &max_u256_bi,
+            &max_u256_bi,
+            &[],
+            &[0],
+            &[32],
+            None
+        )
+        .is_err(),
+        "patch_cycle_template_bytes_checked MUST reject amount + 1 overflow at U256::MAX"
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. P0-13: Bind template.max_amount_in to concrete chosen0 + unified checked batch
+    // -----------------------------------------------------------------------
+    let one_weth = BigInt::from(1_000_000_000_000_000_000u128);
+    let ten_weth = BigInt::from(10_000_000_000_000_000_000u128);
+    let eleven_weth = BigInt::from(11_000_000_000_000_000_000u128);
+    let fifty_weth = BigInt::from(50_000_000_000_000_000_000u128);
+    let hundred_weth = BigInt::from(100_000_000_000_000_000_000u128);
+
+    // Helper to build a compiler with custom WETH funding choices
+    let make_custom_funding_compiler = |choices: Vec<FundingChoice>| -> BackrunRouteCompiler {
+        let (_, session) = build_stage0_compiler(Some(v5_runtime.code_hex.clone()), true);
+        let cache = Arc::new(CycleTemplateCache::new(64));
+        let mut c = BackrunRouteCompiler::new(
+            BOTVM_EXECUTOR.to_string(),
+            BOTVM_OWNER.to_string(),
+            Some(v5_runtime.code_hex.clone()),
+            true,
+            session,
+            cache,
+        );
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_uv2_weth_usdc".to_string(),
+            pool_address: "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc".to_string(),
+            token_in: weth.clone(),
+            token_out: usdc.clone(),
+            instance_key: "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc".to_string(),
+            resources: vec!["0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc".to_string()],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_uv3_usdc_weth".to_string(),
+            pool_address: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+            token_in: usdc.clone(),
+            token_out: weth.clone(),
+            instance_key: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+            resources: vec![addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        for ch in choices {
+            c.register_funding(&weth, ch);
+        }
+        c
+    };
+
+    let cycle_edges = vec!["e_uv2_weth_usdc".to_string(), "e_uv3_usdc_weth".to_string()];
+
+    // Counterexample 1: P1 (10 WETH Morpho) + P2 (100 WETH Balancer)
+    let p1_morpho = FundingChoice::morpho_default(ten_weth.clone());
+    let p2_balancer = FundingChoice::balancer_default(hundred_weth.clone());
+    let two_tier_compiler = make_custom_funding_compiler(vec![p1_morpho, p2_balancer]);
+
+    // Compiling with 1 WETH selects P1 and MUST bind max_amount_in = 10 WETH (NOT 100 WETH!)
+    let p1_tpl = two_tier_compiler
+        .compile_cycle_template_only(&CompileCycleTemplateInput {
+            edge_ids: cycle_edges.clone(),
+            source_block_hash: BLOCK_26708683_HASH.to_string(),
+            compiler_authority_epoch: 1,
+            already_rotated: Some(true),
+            known_max_flash_amount: None,
+            known_max_flash_amount_weth: None,
+            probe_amount_in: Some(one_weth.clone()),
+            probe_amount_in_weth: None,
+            amounts: vec![one_weth.clone()],
+            profit_tail_edge_id: None,
+        })
+        .expect("P1 template");
+    assert_eq!(p1_tpl.funding_id.as_deref(), Some("morpho-v1"));
+    assert_eq!(
+        p1_tpl.max_amount_in, ten_weth,
+        "template.max_amount_in MUST be bound to chosen0 (10 WETH), NOT max across all sources (100 WETH)!"
+    );
+    assert_eq!(p1_tpl.max_flash_amount, hundred_weth);
+
+    // Patching 50 WETH onto P1 template MUST be strictly rejected!
+    assert!(
+        p1_tpl.patch_for_amount(&fifty_weth, None).is_err(),
+        "patching 50 WETH onto 10-WETH P1 template MUST fail"
+    );
+    // Unified entry point automatically re-selects P2 (Balancer) for 50 WETH!
+    let (cd_50, fs_50, fid_50) = two_tier_compiler
+        .compile_or_patch_cycle_amount(Some(&p1_tpl), &cycle_edges, &fifty_weth, None, None)
+        .expect("50 WETH must automatically re-select P2");
+    assert_eq!(fid_50.as_deref(), Some("balancer-v2"));
+    assert_eq!(fs_50, "balancer-v2");
+    let (_, direct_cd_50, direct_choice_50) = two_tier_compiler
+        .compile_cycle_execution_with_funding(&cycle_edges, &fifty_weth, None)
+        .expect("direct 50 WETH");
+    assert_eq!(direct_choice_50.funding_id.as_deref(), Some("balancer-v2"));
+    assert_eq!(cd_50, direct_cd_50);
+    let bal_vault_bytes = ADDR_BALANCER_VAULT.as_slice();
+    let morpho_bytes = ADDR_MORPHO.as_slice();
+    assert!(
+        cd_50.windows(20).any(|w| w == bal_vault_bytes),
+        "50 WETH calldata MUST target P2 Balancer Vault"
+    );
+    assert!(
+        !cd_50.windows(20).any(|w| w == morpho_bytes),
+        "50 WETH calldata MUST NOT target capped P1 Morpho"
+    );
+
+    // Batch [1 WETH, 50 WETH] across P1 (10 WETH) + P2 (100 WETH):
+    // 1 WETH uses P1 (Morpho), 50 WETH automatically re-selects P2 (Balancer)!
+    let batch_two_tier = two_tier_compiler
+        .compile_cycle_execution_batch(&CompileCycleTemplateInput {
+            edge_ids: cycle_edges.clone(),
+            source_block_hash: BLOCK_26708683_HASH.to_string(),
+            compiler_authority_epoch: 1,
+            already_rotated: Some(true),
+            known_max_flash_amount: None,
+            known_max_flash_amount_weth: None,
+            probe_amount_in: None,
+            probe_amount_in_weth: None,
+            amounts: vec![one_weth.clone(), fifty_weth.clone()],
+            profit_tail_edge_id: None,
+        })
+        .expect("two-tier batch [1 WETH, 50 WETH] must succeed");
+    assert_eq!(batch_two_tier.len(), 2);
+    assert_eq!(batch_two_tier[0].0, one_weth);
+    assert!(batch_two_tier[0].1.windows(20).any(|w| w == morpho_bytes));
+    assert_eq!(batch_two_tier[1].0, fifty_weth);
+    assert!(batch_two_tier[1].1.windows(20).any(|w| w == bal_vault_bytes));
+    assert_eq!(batch_two_tier[1].1, direct_cd_50);
+
+    // Counterexample 2: Single 10-WETH source with batch [1 WETH, 11 WETH] MUST reject 11 WETH!
+    let single_tier_compiler =
+        make_custom_funding_compiler(vec![FundingChoice::morpho_default(ten_weth.clone())]);
+    let batch_over_cap = single_tier_compiler.compile_cycle_execution_batch(
+        &CompileCycleTemplateInput {
+            edge_ids: cycle_edges.clone(),
+            source_block_hash: BLOCK_26708683_HASH.to_string(),
+            compiler_authority_epoch: 1,
+            already_rotated: Some(true),
+            known_max_flash_amount: None,
+            known_max_flash_amount_weth: None,
+            probe_amount_in: None,
+            probe_amount_in_weth: None,
+            amounts: vec![one_weth.clone(), eleven_weth.clone()],
+            profit_tail_edge_id: None,
+        },
+    );
+    assert!(
+        batch_over_cap.is_err(),
+        "single 10-WETH funding source batch [1, 11] MUST reject 11 cleanly (never bypass cap!)"
+    );
+    // Also reject 2^256 / 2^256+1 / U256::MAX in batch compilation!
+    for overflow_amt in [&two256, &two256_plus_1, &max_u256_bi] {
+        assert!(
+            single_tier_compiler
+                .compile_cycle_execution_batch(&CompileCycleTemplateInput {
+                    edge_ids: cycle_edges.clone(),
+                    source_block_hash: BLOCK_26708683_HASH.to_string(),
+                    compiler_authority_epoch: 1,
+                    already_rotated: Some(true),
+                    known_max_flash_amount: None,
+                    known_max_flash_amount_weth: None,
+                    probe_amount_in: None,
+                    probe_amount_in_weth: None,
+                    amounts: vec![overflow_amt.clone()],
+                    profit_tail_edge_id: None,
+                })
+                .is_err(),
+            "batch compiler MUST reject overflow amount {overflow_amt}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. P1-02: Unified cacheability check for main legs AND non-WETH profit tail leg
+    // -----------------------------------------------------------------------
+    struct DynamicTailSession {
+        base: Arc<StaticStage0LegSession>,
+        tail_edge_id: String,
+        tail_is_dynamic_signed: bool,
+        tail_used_rate_fallback: bool,
+    }
+    impl ExecutionLegSession for DynamicTailSession {
+        fn executor(&self) -> &str {
+            self.base.executor()
+        }
+        fn is_prepared(&self, edge_id: &str) -> bool {
+            edge_id == self.tail_edge_id || self.base.is_prepared(edge_id)
+        }
+        fn prepare_edges(&self, edge_ids: &[String]) -> Result<usize, String> {
+            self.base.prepare_edges(edge_ids)
+        }
+        fn execution_variant_ids(&self, edge_id: &str) -> Vec<String> {
+            self.base.execution_variant_ids(edge_id)
+        }
+        fn compile_execution_leg(
+            &self,
+            edge_id: &str,
+            executor: &str,
+            variant_id: Option<&str>,
+        ) -> Option<CompiledExecutionLeg> {
+            if edge_id == self.tail_edge_id {
+                let mut leg = self
+                    .base
+                    .compile_execution_leg("e_uv3_usdc_weth", executor, variant_id)?;
+                leg.is_dynamic_signed = self.tail_is_dynamic_signed;
+                leg.used_rate_fallback = self.tail_used_rate_fallback;
+                return Some(leg);
+            }
+            self.base.compile_execution_leg(edge_id, executor, variant_id)
+        }
+    }
+
+    for (case_name, dyn_signed, rate_fallback, expected_reason) in [
+        ("tail_is_dynamic_signed", true, false, "dynamic_signed_payload"),
+        (
+            "tail_used_rate_fallback",
+            false,
+            true,
+            "credit_runtime_rate_dependent",
+        ),
+    ] {
+        let (_, base_session) = build_stage0_compiler(Some(v5_runtime.code_hex.clone()), true);
+        let dyn_session = Arc::new(DynamicTailSession {
+            base: base_session,
+            tail_edge_id: "e_dyn_tail_usdc_weth".to_string(),
+            tail_is_dynamic_signed: dyn_signed,
+            tail_used_rate_fallback: rate_fallback,
+        });
+        let cache = Arc::new(CycleTemplateCache::new(64));
+        let mut c = BackrunRouteCompiler::new(
+            BOTVM_EXECUTOR.to_string(),
+            BOTVM_OWNER.to_string(),
+            Some(v5_runtime.code_hex.clone()),
+            true,
+            dyn_session,
+            Arc::clone(&cache),
+        );
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_curve_usdc_usdt".to_string(),
+            pool_address: addr_hex(ADDR_CURVE_3POOL),
+            token_in: usdc.clone(),
+            token_out: usdt.clone(),
+            instance_key: addr_hex(ADDR_CURVE_3POOL),
+            resources: vec![addr_hex(ADDR_CURVE_3POOL)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_uv3_usdt_usdc".to_string(),
+            pool_address: addr_hex(ADDR_UNISWAP_V3_USDC_USDT_100),
+            token_in: usdt.clone(),
+            token_out: usdc.clone(),
+            instance_key: addr_hex(ADDR_UNISWAP_V3_USDC_USDT_100),
+            resources: vec![addr_hex(ADDR_UNISWAP_V3_USDC_USDT_100)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        // Static descriptor intentionally has is_dynamic_rfq = false to verify compiled tail flags are checked!
+        c.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_dyn_tail_usdc_weth".to_string(),
+            pool_address: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+            token_in: usdc.clone(),
+            token_out: weth.clone(),
+            instance_key: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+            resources: vec![addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500)],
+            conflict_resources: Vec::new(),
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        c.register_funding(
+            &usdc,
+            FundingChoice::morpho_default(BigInt::from(2_000_000_000_000u64)),
+        );
+        c.set_token_valuation_ratio(&usdc, BigUint::from(400_000_000u64), BigUint::from(1u8));
+
+        let tpl = c
+            .compile_cycle_template_only(&CompileCycleTemplateInput {
+                edge_ids: vec![
+                    "e_curve_usdc_usdt".to_string(),
+                    "e_uv3_usdt_usdc".to_string(),
+                ],
+                source_block_hash: BLOCK_26708683_HASH.to_string(),
+                compiler_authority_epoch: 1,
+                already_rotated: Some(true),
+                known_max_flash_amount: None,
+                known_max_flash_amount_weth: None,
+                probe_amount_in: Some(BigInt::from(COARSE_STABLE_6DEC[2])),
+                probe_amount_in_weth: None,
+                amounts: vec![BigInt::from(COARSE_STABLE_6DEC[2])],
+                profit_tail_edge_id: Some("e_dyn_tail_usdc_weth".to_string()),
+            })
+            .unwrap_or_else(|| panic!("{case_name}: expected fallback descriptor"));
+        assert!(
+            tpl.dynamic_signed_or_unsupported,
+            "{case_name}: dynamic/rate-fallback profit tail leg MUST NOT be cacheable"
+        );
+        assert_eq!(tpl.fallback_reason.as_deref(), Some(expected_reason));
+        let entry = tpl.to_cache_entry();
+        assert_eq!(entry.cacheable, Some(false));
+        assert!(
+            cache.register_entry(&entry).is_err(),
+            "{case_name}: CycleTemplateCache::register_entry MUST reject dynamic profit tail"
+        );
+        assert!(cache.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. P1-03: on_commit_block() MUST clear/invalidate stale non-WETH profit ratio when mark vanishes
+    // -----------------------------------------------------------------------
+    let (usdc_compiler, _) = build_stage0_compiler(Some(v5_runtime.code_hex.clone()), true);
+    let usdc_edges = vec!["e_curve_usdc_usdt".to_string(), "e_uv3_usdt_usdc".to_string()];
+    let usdc_tpl = usdc_compiler
+        .compile_cycle_template_only(&CompileCycleTemplateInput {
+            edge_ids: usdc_edges.clone(),
+            source_block_hash: BLOCK_26708683_HASH.to_string(),
+            compiler_authority_epoch: 9,
+            already_rotated: Some(true),
+            known_max_flash_amount: None,
+            known_max_flash_amount_weth: None,
+            probe_amount_in: Some(BigInt::from(COARSE_STABLE_6DEC[2])),
+            probe_amount_in_weth: None,
+            amounts: vec![BigInt::from(COARSE_STABLE_6DEC[2])],
+            profit_tail_edge_id: None,
+        })
+        .expect("USDC template");
+    usdc_compiler
+        .template_cache
+        .register_entry(&usdc_tpl.to_cache_entry())
+        .expect("register USDC template");
+    let active_vers = usdc_compiler.get_active_leg_versions();
+    let empty_disabled = BTreeSet::new();
+    let lookup_usdc = || {
+        usdc_compiler
+            .template_cache
+            .lookup_for_route(&TemplateLookupFilter {
+                edge_ids: &usdc_edges,
+                execution_adapter: &usdc_tpl.execution_adapter,
+                funding_source: Some(&usdc_tpl.funding_source),
+                funding_id: usdc_tpl.funding_id.as_deref(),
+                action_adapter_id: Some(&usdc_tpl.action_adapter_id),
+                block_identity: Some(BLOCK_26708683_HASH),
+                compiler_authority_epoch: 9,
+                active_leg_versions: &active_vers,
+                disabled_edge_ids: &empty_disabled,
+                expected_max_amount_in: None,
+                requested_amount_in: Some(U256::from(COARSE_STABLE_6DEC[2])),
+            })
+            .expect("lookup USDC template")
+    };
+    assert!(lookup_usdc().has_valid_profit_valuation(ADDR_WETH));
+    assert_eq!(
+        lookup_usdc().profit_to_weth_num,
+        Some(BigUint::from(400_000_000u64))
+    );
+
+    // Commit next block where ADDR_USDC mark VANISHES from token_marks!
+    let vanished_marks = BTreeMap::new();
+    let _ = usdc_compiler.template_cache.on_commit_block(
+        &usdc_tpl.execution_adapter,
+        9,
+        &active_vers,
+        &vanished_marks,
+        ADDR_WETH,
+    );
+    let after_vanished = lookup_usdc();
+    assert_eq!(
+        after_vanished.profit_to_weth_num, None,
+        "P1-03: vanished non-WETH mark MUST clear stale profit_to_weth_num"
+    );
+    assert_eq!(
+        after_vanished.profit_to_weth_den, None,
+        "P1-03: vanished non-WETH mark MUST clear stale profit_to_weth_den"
+    );
+    assert!(!after_vanished.has_valid_profit_valuation(ADDR_WETH));
+
+    // Restore mark on subsequent block, then invalidate via invalid zero-denominator mark
+    let mut fresh_marks = BTreeMap::new();
+    fresh_marks.insert(
+        ADDR_USDC,
+        TokenValuationRatio {
+            num: BigUint::from(600_000_000u64),
+            den: BigUint::from(1u8),
+        },
+    );
+    let _ = usdc_compiler.template_cache.on_commit_block(
+        &usdc_tpl.execution_adapter,
+        9,
+        &active_vers,
+        &fresh_marks,
+        ADDR_WETH,
+    );
+    assert_eq!(
+        lookup_usdc().profit_to_weth_num,
+        Some(BigUint::from(600_000_000u64))
+    );
+    let mut invalid_marks = BTreeMap::new();
+    invalid_marks.insert(
+        ADDR_USDC,
+        TokenValuationRatio {
+            num: BigUint::from(600_000_000u64),
+            den: BigUint::from(0u8),
+        },
+    );
+    let _ = usdc_compiler.template_cache.on_commit_block(
+        &usdc_tpl.execution_adapter,
+        9,
+        &active_vers,
+        &invalid_marks,
+        ADDR_WETH,
+    );
+    let after_invalid = lookup_usdc();
+    assert_eq!(after_invalid.profit_to_weth_num, None);
+    assert_eq!(after_invalid.profit_to_weth_den, None);
+    assert!(!after_invalid.has_valid_profit_valuation(ADDR_WETH));
+
+    // -----------------------------------------------------------------------
+    // 5. D9 + Claim Unity: exit_edges_from_block_snapshot -> CLAIM_EXIT plan via shared compiler
+    // -----------------------------------------------------------------------
+    let topo = StaticTopology::build(
+        1,
+        "l1-177fam",
+        B256::repeat_byte(0x11),
+        vec![
+            StaticEdgeRecord {
+                edge_id: "e_uv3_usdc_weth".to_string(),
+                pool_address: ADDR_UNISWAP_V3_USDC_WETH_500,
+                instance_key: addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+                token_in: ADDR_USDC,
+                token_out: ADDR_WETH,
+                state_resource_key: format!("pool:{}", addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500)),
+                conflict_resources: vec![addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500)],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+            StaticEdgeRecord {
+                edge_id: "e_curve_dai_usdc".to_string(),
+                pool_address: ADDR_CURVE_3POOL,
+                instance_key: addr_hex(ADDR_CURVE_3POOL),
+                token_in: ADDR_DAI,
+                token_out: ADDR_USDC,
+                state_resource_key: format!("pool:{}", addr_hex(ADDR_CURVE_3POOL)),
+                conflict_resources: vec![addr_hex(ADDR_CURVE_3POOL)],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+            // Disabled edge (must be excluded!)
+            StaticEdgeRecord {
+                edge_id: "e_disabled_usdc_weth".to_string(),
+                pool_address: Address::repeat_byte(0xdd),
+                instance_key: format!("{:#x}", Address::repeat_byte(0xdd)),
+                token_in: ADDR_USDC,
+                token_out: ADDR_WETH,
+                state_resource_key: "pool:disabled".to_string(),
+                conflict_resources: vec!["pool:disabled".to_string()],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+            // Standing-position edge (must be excluded!)
+            StaticEdgeRecord {
+                edge_id: "e_standing_usdc_weth".to_string(),
+                pool_address: Address::repeat_byte(0xee),
+                instance_key: format!("{:#x}", Address::repeat_byte(0xee)),
+                token_in: ADDR_USDC,
+                token_out: ADDR_WETH,
+                state_resource_key: "pool:standing".to_string(),
+                conflict_resources: vec!["pool:standing".to_string()],
+                is_standby: false,
+                is_protocol: true,
+                conversion: true,
+                leaves_standing_position: true,
+                slot_kind: "credit".to_string(),
+                protocol_action: Some("borrow".to_string()),
+                edge_kind: "credit".to_string(),
+            },
+        ],
+    );
+    let mut quotes = ShardedQuoteMap::new();
+    quotes.insert(
+        "e_uv3_usdc_weth".to_string(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(COARSE_STABLE_6DEC[2]),
+            amount_out_raw: U256::from(COARSE_WETH_WEI[2]),
+        },
+    );
+    quotes.insert(
+        "e_curve_dai_usdc".to_string(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(3_000_000_000_000_000_000_000u128),
+            amount_out_raw: U256::from(COARSE_STABLE_6DEC[2]),
+        },
+    );
+    quotes.insert(
+        "e_disabled_usdc_weth".to_string(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(COARSE_STABLE_6DEC[2]),
+            amount_out_raw: U256::from(COARSE_WETH_WEI[2] * 99),
+        },
+    );
+    quotes.insert(
+        "e_standing_usdc_weth".to_string(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(COARSE_STABLE_6DEC[2]),
+            amount_out_raw: U256::from(COARSE_WETH_WEI[2] * 99),
+        },
+    );
+    let mut ratios = BTreeMap::new();
+    ratios.insert(
+        ADDR_USDC,
+        TokenMarkRate::from_u128(400_000_000, 1).expect("usdc mark"),
+    );
+    let snapshot = Arc::new(BlockSnapshot {
+        execution_epoch: 42,
+        graph_generation: 7,
+        block_number: 26_708_683,
+        block_hash: B256::from_str(BLOCK_26708683_HASH).expect("block hash"),
+        parent_hash: B256::repeat_byte(0x21),
+        timestamp_sec: 1_798_000_000,
+        base_fee_per_gas_wei: 10_000_000_000,
+        next_base_fee_wei: 10_500_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        static_topology: topo,
+        quote_overlay: Arc::new(QuoteOverlay {
+            block_number: 26_708_683,
+            block_hash: B256::from_str(BLOCK_26708683_HASH).expect("block hash"),
+            quotes,
+            changed_edge_ids: BTreeSet::new(),
+            removed_edge_ids: BTreeSet::new(),
+            disabled_edge_ids: BTreeSet::from(["e_disabled_usdc_weth".to_string()]),
+            token_to_weth_ratios: ratios,
+            force_refresh_edge_ids: BTreeSet::new(),
+        }),
+    });
+
+    let snap_exit_edges = exit_edges_from_block_snapshot(&snapshot, None);
+    assert_eq!(
+        snap_exit_edges.len(),
+        2,
+        "exit_edges_from_block_snapshot MUST include active edges and exclude disabled/standing edges"
+    );
+    assert!(snap_exit_edges.iter().all(|e| e.edge_id != "e_disabled_usdc_weth"));
+    assert!(snap_exit_edges.iter().all(|e| e.edge_id != "e_standing_usdc_weth"));
+
+    let settlement_set = BTreeSet::from([weth.clone()]);
+    // 2-hop DAI -> USDC -> WETH candidate selected directly from BlockSnapshot!
+    let dai_candidates = select_claim_exit_paths(
+        &dai,
+        &BigInt::from(3_000_000_000_000_000_000_000u128),
+        &settlement_set,
+        &snap_exit_edges,
+        mev_botvm::BribePaymentMode::CoinbaseTransfer,
+        4,
+        |tok, amt| value_token_in_weth_from_block_snapshot(&snapshot, tok, amt),
+    );
+    assert_eq!(dai_candidates.len(), 1);
+    assert_eq!(dai_candidates[0].hops, 2);
+    assert_eq!(
+        dai_candidates[0].exit_edge_ids,
+        vec!["e_curve_dai_usdc".to_string(), "e_uv3_usdc_weth".to_string()]
+    );
+
+    // 1-hop USDC -> WETH compiled directly via shared `compile_plan` / `build_execute_calldata`
+    let usdc_candidates = select_claim_exit_paths(
+        &usdc,
+        &BigInt::from(COARSE_STABLE_6DEC[2]),
+        &settlement_set,
+        &snap_exit_edges,
+        mev_botvm::BribePaymentMode::CoinbaseTransfer,
+        4,
+        |tok, amt| value_token_in_weth_from_block_snapshot(&snapshot, tok, amt),
+    );
+    assert_eq!(usdc_candidates.len(), 1);
+    assert_eq!(usdc_candidates[0].exit_edge_ids, vec!["e_uv3_usdc_weth".to_string()]);
+
+    let registry = AdapterRegistry::production_default();
+    let built = build_claim_exit_plan(
+        "runtime-amount-program",
+        &addr_hex(ADDR_UNISWAP_V3_USDC_WETH_500),
+        LEG_UNIV3_WETH_USDC,
+        &usdc,
+        usdc_candidates[0].clone(),
+        &[ClaimCompiledExitLeg {
+            token_in: usdc.clone(),
+            token_out: weth.clone(),
+            program: LEG_UNIV3_USDC_WETH.to_string(),
+            input_mode: None,
+        }],
+        BOTVM_EXECUTOR,
+        Some(&BigInt::from(1u8)),
+        Some(&BigInt::from(0u8)),
+        true,
+        &registry,
+    )
+    .expect("build_claim_exit_plan from BlockSnapshot");
+    assert_eq!(built.plan.template_name, "CLAIM_EXIT");
+    assert_eq!(built.plan.profit_token.to_ascii_lowercase(), weth);
+    // Verify exact compiler unity: compile_plan(&built.plan.root) == built.script_bytes!
+    let recompiled_script =
+        compile_plan(&built.plan.root, BOTVM_EXECUTOR, &registry, None).expect("compile_plan");
+    assert_eq!(recompiled_script, built.script_bytes);
+    let expected_cd = if can_use_raw_execute_calldata(&recompiled_script) {
+        bytes_to_hex(&build_raw_execute_calldata_bytes(&recompiled_script).expect("raw cd"))
+    } else {
+        bytes_to_hex(&build_execute_calldata_bytes(&recompiled_script))
+    };
+    assert_eq!(built.calldata, expected_cd);
+
+    // D9 alias smoke check (`BotVmRuntimeAmountProgram`)
+    let mut prog = BotVmRuntimeAmountProgram::new();
+    prog.constant(1, &BigInt::from(42u8)).expect("constant");
+    assert!(!prog.bytes().expect("bytes").is_empty());
+    let _ = clock.now_unix_ms();
 }

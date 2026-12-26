@@ -846,7 +846,7 @@ pub fn list_static_return_words(signature: &str) -> Result<Vec<String>, String> 
     declarative_static_return_words(&compiled.function.outputs)
 }
 
-// ─── RuntimeAmountProgram (Exact BotVM v1 Bytecode Emitter) ────────────────
+// ─── DeclarativeRuntimeAmountProgram (Declarative Selector-VM Bytecode Emitter, D9) ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMathOp {
@@ -905,11 +905,19 @@ pub struct RuntimeCallOptions {
     pub revert_bytes: Option<usize>,
 }
 
+/// Declarative Selector-VM builder for single-leg BotVM v1 register programs (`D9`).
+///
+/// Distinct from `mev_botvm::runtime_amount_program::BotVmRuntimeAmountProgram`
+/// (which composes multi-leg BotVM flows and claim-exit scripts inside `mev-botvm`);
+/// both emit the identical BotVM v1 wire format (header `0x01`, `<= 128` instructions).
 #[derive(Debug, Clone)]
-pub struct RuntimeAmountProgram {
+pub struct DeclarativeRuntimeAmountProgram {
     bytes: Vec<u8>,
     count: usize,
 }
+
+/// Backward-compatible alias for [`DeclarativeRuntimeAmountProgram`] (`D9`).
+pub type RuntimeAmountProgram = DeclarativeRuntimeAmountProgram;
 
 fn check_reg(r: u8) -> Result<u8, String> {
     if r >= 16 {
@@ -918,13 +926,13 @@ fn check_reg(r: u8) -> Result<u8, String> {
     Ok(r)
 }
 
-impl Default for RuntimeAmountProgram {
+impl Default for DeclarativeRuntimeAmountProgram {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RuntimeAmountProgram {
+impl DeclarativeRuntimeAmountProgram {
     pub fn new() -> Self {
         Self {
             bytes: vec![1u8],

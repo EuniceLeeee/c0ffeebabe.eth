@@ -21,14 +21,15 @@ use crate::constants::{
     ADDR_BALANCER_VAULT, ADDR_MORPHO, ADDR_WETH, WETH_LOWER, ZERO_ADDR_LOWER,
 };
 use crate::encoder::{
-    bytes_to_hex, supports_botvm_v3_fast_opcodes, supports_botvm_v4_dynamic_opcodes,
-    uint128_to_bytes, uint256_to_bytes,
+    bytes_to_hex, checked_uint256_add_one, supports_botvm_v3_fast_opcodes,
+    supports_botvm_v4_dynamic_opcodes, uint128_to_bytes, uint256_to_bytes,
 };
 use crate::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
 use crate::template_cache::{
-    canonical_cycle_route_key, patch_cycle_template_bytes, prewarm_active_legs_background,
-    BackgroundPrewarmReport, CompiledCycleTemplateEntry, CycleTemplateCache, CycleTemplateKey,
-    SingleFlightOutcome, TokenValuationRatio,
+    canonical_cycle_route_key, patch_cycle_template_bytes, patch_cycle_template_bytes_checked,
+    prewarm_active_legs_background, BackgroundPrewarmReport, CompiledCycleTemplateEntry,
+    CycleTemplateCache, CycleTemplateKey, SingleFlightOutcome, TemplateLegCacheability,
+    TokenValuationRatio,
 };
 use crate::types::{ResolvedParam, ResolvedPlan, ResolvedPlanNode};
 use crate::v4_dynamic_compiler::{
@@ -171,6 +172,37 @@ pub struct CompiledCycleTemplateOnly {
 }
 
 impl CompiledCycleTemplateOnly {
+    /// Checked parametric template patcher enforcing `0 < amount_in <= self.max_amount_in`,
+    /// strict 16B/32B width bounds, and checked `amount_in + 1` overflow (`P0-12`, `P0-13`).
+    pub fn patch_for_amount(
+        &self,
+        amount_in: &BigInt,
+        min_return_override: Option<&BigInt>,
+    ) -> Result<Vec<u8>, String> {
+        if self.dynamic_signed_or_unsupported
+            || self.leaves_standing_position
+            || self.template_bytes.is_empty()
+        {
+            return Err("template is not statically patchable".to_string());
+        }
+        let o16: Vec<usize> = self.amount_offsets_16.iter().map(|&x| x as usize).collect();
+        let o32: Vec<usize> = self.amount_offsets_32.iter().map(|&x| x as usize).collect();
+        let m32: Vec<usize> = self
+            .min_return_offsets_32
+            .iter()
+            .map(|&x| x as usize)
+            .collect();
+        patch_cycle_template_bytes_checked(
+            &self.template_bytes,
+            amount_in,
+            &self.max_amount_in,
+            &o16,
+            &o32,
+            &m32,
+            min_return_override,
+        )
+    }
+
     pub fn to_cache_entry(&self) -> CompiledCycleTemplateEntry {
         CompiledCycleTemplateEntry {
             template_bytes_hex: bytes_to_hex(&self.template_bytes),
@@ -864,7 +896,10 @@ impl BackrunRouteCompiler {
         profit_tail_leg: Option<&CompiledExecutionLeg>,
         funding: &FundingChoice,
     ) -> Result<ResolvedPlanNode, String> {
-        let min_return = amount_in + BigInt::from(1u8);
+        if amount_in <= &BigInt::from(0u8) {
+            return Err(format!("amount_in must be positive: {amount_in}"));
+        }
+        let min_return = checked_uint256_add_one(amount_in)?;
         let wire_legs: Vec<FlowLegWire> = legs
             .iter()
             .map(|l| FlowLegWire {
@@ -1049,23 +1084,16 @@ impl BackrunRouteCompiler {
         let mut compiled_legs = Vec::with_capacity(target_edge_ids.len());
         let mut leg_versions = Vec::with_capacity(target_edge_ids.len() + 1);
         let mut used_resources = BTreeSet::new();
-        let mut leaves_standing = false;
-        let mut has_dynamic_signed = false;
-        let mut has_rate_fallback = false;
+        let mut cacheability = TemplateLegCacheability::default();
 
         for eid in &target_edge_ids {
             let desc = self.edges_by_id.get(eid)?;
-            if desc.is_dynamic_rfq {
-                has_dynamic_signed = true;
-            }
-            if desc.leaves_standing_position {
-                leaves_standing = true;
-            }
+            cacheability.observe_leg(desc.is_dynamic_rfq, desc.leaves_standing_position, false, false);
             let Some(leg) = self
                 .leg_session
                 .compile_execution_leg(eid, &self.executor_address, None)
             else {
-                if has_dynamic_signed {
+                if cacheability.has_dynamic_signed {
                     let fallback_tok = self
                         .edges_by_id
                         .get(&target_edge_ids[0])
@@ -1092,19 +1120,19 @@ impl BackrunRouteCompiler {
                         leg_versions,
                         block_identity,
                         compiler_authority_epoch: input.compiler_authority_epoch,
-                        leaves_standing_position: leaves_standing,
+                        leaves_standing_position: cacheability.leaves_standing_position,
                         dynamic_signed_or_unsupported: true,
                         fallback_reason: Some("dynamic_signed_payload".to_string()),
                     });
                 }
                 return None;
             };
-            if leg.is_dynamic_signed {
-                has_dynamic_signed = true;
-            }
-            if leg.used_rate_fallback {
-                has_rate_fallback = true;
-            }
+            cacheability.observe_leg(
+                desc.is_dynamic_rfq,
+                desc.leaves_standing_position,
+                leg.is_dynamic_signed,
+                leg.used_rate_fallback,
+            );
             let ver = leg.leg_version_tag(eid);
             {
                 let mut map = self
@@ -1138,7 +1166,7 @@ impl BackrunRouteCompiler {
             return None;
         }
 
-        // Optional non-WETH profit tail leg
+        // Optional non-WETH profit tail leg — unified cacheability check (`P1-02`)
         let mut tail_leg: Option<CompiledExecutionLeg> = None;
         let mut tail_edge_id: Option<String> = None;
         if !flash_token.eq_ignore_ascii_case(WETH_LOWER) {
@@ -1146,14 +1174,24 @@ impl BackrunRouteCompiler {
                 if let Some(tdesc) = self.edges_by_id.get(tid) {
                     if tdesc.token_in.eq_ignore_ascii_case(&flash_token)
                         && tdesc.token_out.eq_ignore_ascii_case(WETH_LOWER)
-                        && !tdesc.leaves_standing_position
-                        && !tdesc.is_dynamic_rfq
                     {
+                        cacheability.observe_leg(
+                            tdesc.is_dynamic_rfq,
+                            tdesc.leaves_standing_position,
+                            false,
+                            false,
+                        );
                         if let Some(tleg) = self.leg_session.compile_execution_leg(
                             tid,
                             &self.executor_address,
                             None,
                         ) {
+                            cacheability.observe_leg(
+                                tdesc.is_dynamic_rfq,
+                                tdesc.leaves_standing_position,
+                                tleg.is_dynamic_signed,
+                                tleg.used_rate_fallback,
+                            );
                             let ver = tleg.leg_version_tag(tid);
                             {
                                 let mut map = self
@@ -1231,6 +1269,12 @@ impl BackrunRouteCompiler {
             .into_iter()
             .next()?;
 
+        // P0-13: Concrete funding source cap `min(chosen0.max_borrow_amount, route_cap)`.
+        let chosen0_route_cap = chosen0
+            .max_borrow_amount
+            .clone()
+            .min(max_flash_amount.clone());
+
         let effective_profit_token = if tail_leg.is_some() {
             format!("{ADDR_WETH:#x}")
         } else {
@@ -1253,7 +1297,7 @@ impl BackrunRouteCompiler {
             amount_offsets_16: Vec::new(),
             amount_offsets_32: Vec::new(),
             min_return_offsets_32: Vec::new(),
-            max_amount_in: max_flash_amount.clone(),
+            max_amount_in: chosen0_route_cap.clone(),
             max_flash_amount: max_flash_amount.clone(),
             max_flash_amount_weth: max_flash_amount_weth.clone(),
             funding_source: funding_source.clone(),
@@ -1263,22 +1307,16 @@ impl BackrunRouteCompiler {
             leg_versions: leg_versions.clone(),
             block_identity: block_identity.clone(),
             compiler_authority_epoch: input.compiler_authority_epoch,
-            leaves_standing_position: leaves_standing,
+            leaves_standing_position: cacheability.leaves_standing_position,
             dynamic_signed_or_unsupported: true,
             fallback_reason: Some(reason.to_string()),
         };
 
-        if has_dynamic_signed {
-            return Some(make_fallback("dynamic_signed_payload"));
-        }
-        if has_rate_fallback {
-            return Some(make_fallback("credit_runtime_rate_dependent"));
-        }
-        if leaves_standing {
-            return Some(make_fallback("standing_position_non_cacheable"));
+        if let Some(reason) = cacheability.non_cacheable_reason() {
+            return Some(make_fallback(reason));
         }
 
-        // Verify all requested amounts share the same funding choice
+        // Verify all requested amounts share the same concrete funding choice & cap
         for amt in valid_amounts.iter().skip(1) {
             let Some(c) = self
                 .non_conflicting_funding_choices(&flash_token, amt, &used_resources)
@@ -1287,13 +1325,15 @@ impl BackrunRouteCompiler {
             else {
                 return Some(make_fallback("funding_tier_split"));
             };
-            if c.action_adapter_id != chosen0.action_adapter_id || c.funding_id != chosen0.funding_id
+            if c.action_adapter_id != chosen0.action_adapter_id
+                || c.funding_id != chosen0.funding_id
+                || *amt > &chosen0_route_cap
             {
                 return Some(make_fallback("funding_tier_split"));
             }
         }
 
-        let probe1 = derive_probe_amount(&probe0, &max_flash_amount, self.v4_dynamic_supported())?;
+        let probe1 = derive_probe_amount(&probe0, &chosen0_route_cap, self.v4_dynamic_supported())?;
         let root0 = self
             .build_plan_root_for_amount(
                 &flash_token,
@@ -1325,11 +1365,8 @@ impl BackrunRouteCompiler {
             return Some(make_fallback("non_parametric_bytecode"));
         };
 
-        let effective_max_amount_in = if extracted.max_valid_amount < max_flash_amount {
-            extracted.max_valid_amount
-        } else {
-            max_flash_amount.clone()
-        };
+        // P0-13: Strictly bind template cap to `min(chosen0.max_borrow_amount, route_cap, encoding_width_cap)`.
+        let effective_max_amount_in = chosen0_route_cap.min(extracted.max_valid_amount);
 
         Some(CompiledCycleTemplateOnly {
             template_bytes: extracted.template_bytes,
@@ -1375,16 +1412,18 @@ impl BackrunRouteCompiler {
             })
     }
 
-    /// Direct concrete compilation for a single cycle execution (`compileCycleExecution`).
-    pub fn compile_cycle_execution(
+    /// Direct concrete compilation for a single cycle execution, returning the selected
+    /// non-conflicting [`FundingChoice`] alongside the plan and calldata (`P0-12`, `P0-13`).
+    pub fn compile_cycle_execution_with_funding(
         &self,
         edge_ids: &[String],
         amount_in: &BigInt,
         profit_tail_edge_id: Option<&str>,
-    ) -> Result<(ResolvedPlan, Vec<u8>), String> {
+    ) -> Result<(ResolvedPlan, Vec<u8>, FundingChoice), String> {
         if edge_ids.len() < 2 || amount_in <= &BigInt::from(0u8) {
             return Err("invalid cycle execution input".to_string());
         }
+        let _ = checked_uint256_add_one(amount_in)?;
         let mut legs = Vec::with_capacity(edge_ids.len());
         let mut used_resources = BTreeSet::new();
         for eid in edge_ids {
@@ -1403,15 +1442,37 @@ impl BackrunRouteCompiler {
             legs.push(leg);
         }
         let flash_token = legs[0].token_in.clone();
-        let tail_leg = profit_tail_edge_id.and_then(|tid| {
-            self.leg_session
-                .compile_execution_leg(tid, &self.executor_address, None)
-        });
+        let tail_leg = if let Some(tid) = profit_tail_edge_id {
+            if let Some(tdesc) = self.edges_by_id.get(tid) {
+                if tdesc.token_in.eq_ignore_ascii_case(&flash_token)
+                    && tdesc.token_out.eq_ignore_ascii_case(WETH_LOWER)
+                {
+                    if let Some(tleg) =
+                        self.leg_session
+                            .compile_execution_leg(tid, &self.executor_address, None)
+                    {
+                        used_resources.insert(tdesc.instance_key.to_ascii_lowercase());
+                        for r in &tdesc.resources {
+                            used_resources.insert(r.to_ascii_lowercase());
+                        }
+                        Some(tleg)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let chosen = self
             .non_conflicting_funding_choices(&flash_token, amount_in, &used_resources)
             .into_iter()
             .next()
-            .ok_or_else(|| "no non-conflicting funding choice".to_string())?;
+            .ok_or_else(|| format!("no non-conflicting funding choice for amount {amount_in}"))?;
         let root = self.build_plan_root_for_amount(
             &flash_token,
             amount_in,
@@ -1432,51 +1493,101 @@ impl BackrunRouteCompiler {
             flash_amount: amount_in.clone(),
             template_name: canonical_cycle_route_key(edge_ids),
         };
+        Ok((plan, calldata, chosen.clone()))
+    }
+
+    /// Direct concrete compilation for a single cycle execution (`compileCycleExecution`).
+    pub fn compile_cycle_execution(
+        &self,
+        edge_ids: &[String],
+        amount_in: &BigInt,
+        profit_tail_edge_id: Option<&str>,
+    ) -> Result<(ResolvedPlan, Vec<u8>), String> {
+        let (plan, calldata, _) =
+            self.compile_cycle_execution_with_funding(edge_ids, amount_in, profit_tail_edge_id)?;
         Ok((plan, calldata))
     }
 
-    /// Compiles a batch of input amounts for one cycle, preferring zero-copy parametric patching
-    /// when a valid static template is extracted.
+    /// Single unified checked compilation/patch entry point (`P0-12`, `P0-13`).
+    ///
+    /// - Strictly rejects `amount_in <= 0`, `amount_in > U256::MAX`, `amount_in + 1` overflow,
+    ///   and any overrun of `route_cap`.
+    /// - When `template` is statically patchable AND `amount_in <= template.max_amount_in`
+    ///   (which is bound to `min(chosen0.max_borrow_amount, route_cap, encoding_width_cap)`),
+    ///   patches via `patch_cycle_template_bytes_checked` in O(1).
+    /// - Otherwise (including when `amount_in` exceeds `chosen0`'s cap), automatically
+    ///   re-selects a larger non-conflicting funding source via `compile_cycle_execution_with_funding`,
+    ///   or returns `Err` when no funding source satisfies `amount_in`.
+    pub fn compile_or_patch_cycle_amount(
+        &self,
+        template: Option<&CompiledCycleTemplateOnly>,
+        edge_ids: &[String],
+        amount_in: &BigInt,
+        route_cap: Option<&BigInt>,
+        profit_tail_edge_id: Option<&str>,
+    ) -> Result<(Vec<u8>, String, Option<String>), String> {
+        let zero = BigInt::from(0u8);
+        if amount_in <= &zero {
+            return Err(format!("amount_in must be positive: {amount_in}"));
+        }
+        let _ = checked_uint256_add_one(amount_in)?;
+        if let Some(cap) = route_cap {
+            if cap > &zero && amount_in > cap {
+                return Err(format!(
+                    "amount_in {amount_in} exceeds route cap {cap}"
+                ));
+            }
+        }
+        if let Some(tpl) = template {
+            if !tpl.dynamic_signed_or_unsupported
+                && !tpl.leaves_standing_position
+                && !tpl.template_bytes.is_empty()
+                && amount_in <= &tpl.max_amount_in
+            {
+                let patched = tpl.patch_for_amount(amount_in, None)?;
+                return Ok((patched, tpl.funding_source.clone(), tpl.funding_id.clone()));
+            }
+        }
+        let effective_edges: &[String] = template
+            .filter(|t| t.rotated_edge_ids.len() >= 2)
+            .map(|t| t.rotated_edge_ids.as_slice())
+            .unwrap_or(edge_ids);
+        let (_, calldata, chosen) =
+            self.compile_cycle_execution_with_funding(effective_edges, amount_in, profit_tail_edge_id)?;
+        let funding_source = chosen
+            .funding_id
+            .clone()
+            .unwrap_or_else(|| chosen.action_adapter_id.clone());
+        Ok((calldata, funding_source, chosen.funding_id))
+    }
+
+    /// Compiles a batch of input amounts for one cycle, routing EVERY amount through the
+    /// unified checked entry point [`Self::compile_or_patch_cycle_amount`] (`P0-12`, `P0-13`).
+    ///
+    /// - NEVER calls raw low-level byte patchers on unfiltered `input.amounts`.
+    /// - Amounts within `chosen0`'s template cap patch in O(1); amounts exceeding `chosen0`'s
+    ///   cap automatically re-select a larger non-conflicting funding source; amounts exceeding
+    ///   every non-conflicting funding source or width bound fail cleanly with `Err(...)`.
     pub fn compile_cycle_execution_batch(
         &self,
         input: &CompileCycleTemplateInput,
     ) -> Result<Vec<(BigInt, Vec<u8>)>, String> {
-        if let Some(tpl) = self.compile_cycle_template_only(input) {
-            if !tpl.dynamic_signed_or_unsupported && !tpl.template_bytes.is_empty() {
-                let o16: Vec<usize> = tpl.amount_offsets_16.iter().map(|&x| x as usize).collect();
-                let o32: Vec<usize> = tpl.amount_offsets_32.iter().map(|&x| x as usize).collect();
-                let m32: Vec<usize> = tpl
-                    .min_return_offsets_32
-                    .iter()
-                    .map(|&x| x as usize)
-                    .collect();
-                let mut out = Vec::with_capacity(input.amounts.len());
-                let mut all_ok = true;
-                for amt in &input.amounts {
-                    if let Some(u) = bigint_to_u256(amt) {
-                        if let Some(patched) =
-                            patch_cycle_template_bytes(&tpl.template_bytes, u, &o16, &o32, &m32, None)
-                        {
-                            out.push((amt.clone(), patched));
-                            continue;
-                        }
-                    }
-                    all_ok = false;
-                    break;
-                }
-                if all_ok {
-                    return Ok(out);
-                }
-            }
+        if input.amounts.is_empty() {
+            return Ok(Vec::new());
         }
+        let zero = BigInt::from(0u8);
+        let route_cap = input.known_max_flash_amount.as_ref().filter(|c| *c > &zero);
+        let base_tpl = self.compile_cycle_template_only(input);
         let mut out = Vec::with_capacity(input.amounts.len());
         for amt in &input.amounts {
-            let (_, cd) = self.compile_cycle_execution(
+            let (calldata, _, _) = self.compile_or_patch_cycle_amount(
+                base_tpl.as_ref(),
                 &input.edge_ids,
                 amt,
+                route_cap,
                 input.profit_tail_edge_id.as_deref(),
             )?;
-            out.push((amt.clone(), cd));
+            out.push((amt.clone(), calldata));
         }
         Ok(out)
     }

@@ -28,10 +28,10 @@ pub mod execution {
 
     pub use crate::declarative_execution::{
         BoundRuntimeMath, CallPatch, CompiledCallSignature, DeclarativeExecutionOptions,
-        EncodedDeclarativeCall, NativeSides, RuntimeAmountProgram, RuntimeCallOptions,
-        RuntimeMathOp, SettlementCapabilities, assert_public_runtime_capture_name,
-        build_declarative_execution_program, compiled_call_signature,
-        declarative_input_mode, declarative_settlement_capabilities,
+        DeclarativeRuntimeAmountProgram, EncodedDeclarativeCall, NativeSides,
+        RuntimeAmountProgram, RuntimeCallOptions, RuntimeMathOp, SettlementCapabilities,
+        assert_public_runtime_capture_name, build_declarative_execution_program,
+        compiled_call_signature, declarative_input_mode, declarative_settlement_capabilities,
         declarative_static_return_words, encode_declarative_call, exec_subscript_calldata,
         execution_native_sides, is_immutable_topology_static_call, list_static_return_words,
         runtime_program_script, supports_declarative_settlement,

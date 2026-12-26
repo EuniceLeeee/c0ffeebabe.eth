@@ -50,7 +50,8 @@ pub use botvm_executor::{
     BotVmSimulationResult, FinalSimLoweringMode, FinalSimLoweringOutcome, ForkBotVmRuntimeReceipt,
 };
 pub use claim_exit_planner::{
-    assemble_claim_execution_plan, build_claim_exit_plan, select_claim_exit_paths,
+    assemble_claim_execution_plan, build_claim_exit_plan, exit_edges_from_block_snapshot,
+    select_claim_exit_paths, value_token_in_weth_from_block_snapshot,
     AssembleClaimExecutionPlanInput, AssembledClaimExecutionPlan, ClaimBuiltPlan,
     ClaimCompiledExitLeg, ClaimExitCandidate, ExitScreenEdge,
 };
@@ -59,10 +60,10 @@ pub use compiler::{
     compile_node, compile_plan, root_has_profit_tail_legs,
 };
 pub use encoder::{
-    address_to_bytes, bytes_to_hex, concat_bytes, decode_botvm_execute_script,
-    decode_botvm_execute_script_hex, encode_assert_balance_gte, encode_call, encode_call_cb,
-    encode_call_value, encode_clear_field1, encode_clear_state, encode_dyn_call_v4,
-    encode_dyn_cb_neg_int_v4, encode_dyn_cb_uint_v4, encode_dyn_const_v4,
+    address_to_bytes, bytes_to_hex, checked_uint256_add_one, concat_bytes,
+    decode_botvm_execute_script, decode_botvm_execute_script_hex, encode_assert_balance_gte,
+    encode_call, encode_call_cb, encode_call_value, encode_clear_field1, encode_clear_state,
+    encode_dyn_call_v4, encode_dyn_cb_neg_int_v4, encode_dyn_cb_uint_v4, encode_dyn_const_v4,
     encode_dyn_delta_bal_v4, encode_dyn_snap_bal_v4, encode_dynamic_weth_sweep_v5,
     encode_fast_weth_sweep_v3, encode_native_coinbase_sweep_v2, encode_profit_delta_guard_v4,
     encode_return, encode_set_field2, encode_set_field3, encode_try_subscripts_v4,
@@ -88,12 +89,13 @@ pub use route_compiler::{
     CompiledQuoteProbeItem, CycleFlashRotationCandidate, ExtractedParametricTemplate,
     FundingChoice, RouteEdgeDescriptor, DEFAULT_QUOTE_PROBE_WETH, MIN_NON_DUST_FLASH_WETH,
 };
+pub use runtime_amount_program::BotVmRuntimeAmountProgram;
 pub use template_cache::{
     canonical_cycle_route_key, parse_biguint_strict, parse_u256_strict,
-    patch_cycle_template_bytes, prewarm_active_legs_background, BackgroundPrewarmReport,
-    CachedCycleTemplate, ColdWaitOutcomeKind, CompiledCycleTemplateEntry, CycleTemplateCache,
-    CycleTemplateCacheStats, CycleTemplateKey, SingleFlightOutcome, TemplateLookupFilter,
-    TokenValuationRatio,
+    patch_cycle_template_bytes, patch_cycle_template_bytes_checked, prewarm_active_legs_background,
+    BackgroundPrewarmReport, CachedCycleTemplate, ColdWaitOutcomeKind, CompiledCycleTemplateEntry,
+    CycleTemplateCache, CycleTemplateCacheStats, CycleTemplateKey, SingleFlightOutcome,
+    TemplateLegCacheability, TemplateLookupFilter, TokenValuationRatio,
 };
 pub use types::{
     AdapterDescriptor, AdapterEdgeKind, BribePaymentMode, ExecutionAssetKind, ExecutionAssets,

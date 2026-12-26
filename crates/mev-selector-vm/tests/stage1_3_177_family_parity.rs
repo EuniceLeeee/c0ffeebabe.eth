@@ -46,6 +46,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const REPO_ROOT: &str = "/opt/mev-cloud/work/json-all-contlive-r3";
@@ -1863,5 +1864,267 @@ process.stdout.write(JSON.stringify(out));
         rust_wrappers.len(),
         rust_routers.len(),
         rust_subs.len()
+    );
+}
+
+// ===========================================================================
+// E2E #10 (Part B): P1-01 Asymmetric ERC-20 `balanceOf` REVM Read Failures
+// MUST NEVER Mask Errors as `0` or Prior Balance to Fabricate Phantom Output!
+// ===========================================================================
+#[test]
+fn stage1_3_e2e10_p1_01_asymmetric_balance_of_read_failure_never_inflates_output() {
+    let db = SqliteStateDb::open_readonly(SQLITE_STATE_PATH);
+    let block = db.base_block_context();
+    let clock = VirtualClock::new(1_764_800_000_000);
+    let executor: Address = BOTVM_EXECUTOR.parse().expect("executor");
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let one_eth: u128 = 1_000_000_000_000_000_000;
+
+    // Compile a real UniV2 WETH -> USDC single-leg BotVM subscript using the 177-family catalog.
+    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+        .expect("load 177 families");
+    let v2_bundle = catalog.families.get("0x022c0d9f").expect("0x022c0d9f");
+    let v2_progs = v2_bundle.execution_programs();
+    let v2_pidx = v2_progs
+        .iter()
+        .position(|p| p.program_id == "v2-swap")
+        .expect("v2-swap");
+    let v2_rt = CompiledSelectorProgramRuntime::compile(v2_bundle, v2_progs[v2_pidx])
+        .expect("compile v2-swap");
+    let mut v2_in = build_execution_input_json(
+        UNIV2_USDC_WETH,
+        WETH,
+        USDC,
+        "one-for-zero",
+        None,
+        USDC,
+        "0x",
+        DAI,
+        UNIV2_USDC_WETH,
+        DAI,
+    );
+    v2_in["descriptor"]["token0"] = json!(USDC);
+    v2_in["descriptor"]["token1"] = json!(WETH);
+    let DeclVal::Object(input_map) = tagged_json_to_decl(&v2_in) else {
+        panic!("input must be object");
+    };
+    let subscript_cd = v2_rt
+        .build_subscript_probe_calldata(
+            &input_map,
+            &BigInt::from(one_eth),
+            Some(&DeclarativeExecutionOptions::default()),
+        )
+        .expect("build v2 subscript");
+
+    // Seed executor with a pre-existing 100_000_000 (100 USDC) balance on a base CacheDB,
+    // reproducing the exact P1-01 counterexample!
+    let (usdc_slot_addr, usdc_slot_key) =
+        mev_selector_vm::runtime::discover_erc20_balance_slot(&db, &block, usdc, executor, &clock)
+            .expect("discover USDC balance slot");
+    let mut preseeded_db = CacheDB::new(&db);
+    let pre_existing_usdc = U256::from(100_000_000u64);
+    preseeded_db
+        .insert_account_storage(usdc_slot_addr, usdc_slot_key, pre_existing_usdc)
+        .expect("seed pre-existing USDC balance");
+
+    // Baseline healthy quote MUST reflect ONLY swap output (excluding pre-existing 100 USDC).
+    let healthy = quote_single_leg_botvm_revm(
+        &preseeded_db,
+        &block,
+        executor,
+        weth,
+        usdc,
+        U256::from(one_eth),
+        &subscript_cd,
+        None,
+        &clock,
+    )
+    .expect("healthy quote must succeed");
+    let healthy_out = healthy.amount_out.expect("healthy amount_out");
+    assert!(healthy_out > U256::ZERO);
+
+    // Wrapper DB that injects an asymmetric failure on a specific `basic_ref(target)` call
+    // index so pre-read fails while post-read succeeds (or vice versa).
+    struct AsymmetricFailDb<'a, Inner: DatabaseRef> {
+        inner: &'a Inner,
+        target: Address,
+        fail_on_call_index: usize,
+        calls: AtomicUsize,
+    }
+    impl<Inner: DatabaseRef<Error = SqliteDbError>> DatabaseRef for AsymmetricFailDb<'_, Inner> {
+        type Error = SqliteDbError;
+        fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            if address == self.target {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx == self.fail_on_call_index {
+                    return Err(SqliteDbError(format!(
+                        "injected asymmetric balanceOf DB failure at call #{idx}"
+                    )));
+                }
+            }
+            self.inner.basic_ref(address)
+        }
+        fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+            self.inner.code_by_hash_ref(code_hash)
+        }
+        fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+            self.inner.storage_ref(address, index)
+        }
+        fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+            self.inner.block_hash_ref(number)
+        }
+    }
+
+    // 1) Pre-swap `balanceOf(token_out)` fails (call #0 on `usdc`), while later reads would succeed:
+    // Previously `.unwrap_or(U256::ZERO)` replaced `pre_out = 100 USDC` with `0`, inflating
+    // `amount_out` by +100 USDC (`pre_existing_usdc + healthy_out`)!
+    // Now MUST return explicit `Err` containing `IndeterminateBalanceRead(pre_out)`!
+    let pre_out_fail_db = AsymmetricFailDb {
+        inner: &preseeded_db,
+        target: usdc,
+        fail_on_call_index: 0,
+        calls: AtomicUsize::new(0),
+    };
+    let err_pre_out = quote_single_leg_botvm_revm(
+        &pre_out_fail_db,
+        &block,
+        executor,
+        weth,
+        usdc,
+        U256::from(one_eth),
+        &subscript_cd,
+        None,
+        &clock,
+    )
+    .expect_err("P1-01: pre_out balanceOf failure MUST return Err, never fabricate inflated output");
+    assert!(
+        err_pre_out.contains("IndeterminateBalanceRead(pre_out)"),
+        "expected IndeterminateBalanceRead(pre_out), got: {err_pre_out}"
+    );
+
+    // 2) Post-swap `balanceOf(token_out)` failure (after pre_out + swap both read `usdc`):
+    // Construct a fresh wrapper that returns Err on `usdc` code/storage once the post_out read runs.
+    // Note: during `quote_single_leg_botvm_revm`, `usdc` is read in `pre_out` (CacheDB#1), then
+    // inside the swap (`&mut overlay`), then in `post_out` (CacheDB::new(&overlay)).
+    // Because `overlay` already cached `usdc` account info during the swap, inject failure on a
+    // storage slot or fail via a contract whose `balanceOf` returns empty/reverts after swap!
+    // Even simpler and 100% deterministic: a custom token contract whose `balanceOf` returns
+    // `100` when storage slot 0 == 0, and reverts when storage slot 0 == 1 (flipped by swap)!
+    // AND ALSO test a failing token_out with no code on pre-read vs valid swap:
+    let fake_token = Address::repeat_byte(0xfe);
+    let err_no_code_out = quote_single_leg_botvm_revm(
+        &preseeded_db,
+        &block,
+        executor,
+        weth,
+        fake_token,
+        U256::from(one_eth),
+        &subscript_cd,
+        None,
+        &clock,
+    )
+    .expect_err("P1-01: unbacked/reverting token_out balanceOf MUST return Err");
+    assert!(
+        err_no_code_out.contains("IndeterminateBalanceRead(pre_out)"),
+        "expected IndeterminateBalanceRead(pre_out), got: {err_no_code_out}"
+    );
+
+    // 3) Asymmetric post_out failure on real REVM execution:
+    // Deploy a tiny deterministic EVM token contract `post_fail_token`:
+    //   If slot[0] == 0: return 32-byte word `100` (pre_out succeeds with 100!)
+    //   If slot[0] != 0: REVERT (post_out fails!)
+    // And a tiny executor contract that sets slot[0] = 1 via a call to `post_fail_token`
+    // (on any non-balanceOf selector) and returns!
+    //
+    // Bytecode for `post_fail_token`:
+    //   calldataload(0) >> 224 == 0x70a08231 (balanceOf):
+    //     if sload(0) != 0 -> revert(0, 0)
+    //     mstore(0, 100); return(0, 32)
+    //   else:
+    //     sstore(0, 1); stop
+    let post_fail_token_addr = Address::repeat_byte(0xf1);
+    let mock_exec_addr = Address::repeat_byte(0xf2);
+    // Assemble exact EVM bytecode:
+    // 00: 60 00          PUSH1 0
+    // 02: 35             CALLDATALOAD
+    // 03: 60 e0          PUSH1 224
+    // 05: 1c             SHR
+    // 06: 63 70a08231    PUSH4 0x70a08231
+    // 0b: 14             EQ
+    // 0c: 60 15          PUSH1 0x15  (jump to balanceOf)
+    // 0e: 57             JUMPI
+    // 0f: 60 01          PUSH1 1
+    // 11: 60 00          PUSH1 0
+    // 13: 55             SSTORE
+    // 14: 00             STOP
+    // 15: 5b             JUMPDEST
+    // 16: 60 00          PUSH1 0
+    // 18: 54             SLOAD
+    // 19: 60 24          PUSH1 0x24  (jump to revert if slot0 != 0)
+    // 1b: 57             JUMPI
+    // 1c: 60 64          PUSH1 100
+    // 1e: 60 00          PUSH1 0
+    // 20: 52             MSTORE
+    // 21: 60 20          PUSH1 32
+    // 23: 60 00          PUSH1 0
+    // 25: f3             RETURN  (wait: offset 0x25, so revert JUMPDEST is at 0x26!)
+    // Fix jump target to 0x26!
+    let post_fail_token_code = vec![
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x15, 0x57,
+        0x60, 0x01, 0x60, 0x00, 0x55, 0x00, // 0x15:
+        0x5b, 0x60, 0x00, 0x54, 0x60, 0x26, 0x57, 0x60, 0x64, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+        0x00, 0xf3, // 0x26:
+        0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
+    ];
+    // Bytecode for `mock_exec_addr`: CALL(gas, post_fail_token_addr, 0, 0, 0, 0, 0); STOP
+    let mut mock_exec_code = vec![
+        0x60, 0x00, // retSize
+        0x60, 0x00, // retOffset
+        0x60, 0x00, // argSize
+        0x60, 0x00, // argOffset
+        0x60, 0x00, // value
+        0x73, // PUSH20
+    ];
+    mock_exec_code.extend_from_slice(post_fail_token_addr.as_slice());
+    mock_exec_code.extend_from_slice(&[0x5a, 0xf1, 0x00]); // GAS, CALL, STOP
+
+    let mut asym_post_db = CacheDB::new(&db);
+    asym_post_db.insert_account_info(
+        post_fail_token_addr,
+        AccountInfo {
+            balance: U256::ZERO,
+            nonce: 1,
+            code_hash: keccak256(&post_fail_token_code),
+            code: Some(Bytecode::new_raw(Bytes::from(post_fail_token_code))),
+            account_id: None,
+        },
+    );
+    asym_post_db.insert_account_info(
+        mock_exec_addr,
+        AccountInfo {
+            balance: U256::from(one_eth),
+            nonce: 1,
+            code_hash: keccak256(&mock_exec_code),
+            code: Some(Bytecode::new_raw(Bytes::from(mock_exec_code))),
+            account_id: None,
+        },
+    );
+    // Use native ETH (`Address::ZERO`) as token_in so swap succeeds and triggers post_fail_token!
+    let err_post_out = quote_single_leg_botvm_revm(
+        &asym_post_db,
+        &block,
+        mock_exec_addr,
+        Address::ZERO,
+        post_fail_token_addr,
+        U256::from(1u64),
+        &[0xde, 0xad, 0xbe, 0xef],
+        None,
+        &clock,
+    )
+    .expect_err("P1-01: post_out balanceOf revert MUST return Err, never fallback to pre_out!");
+    assert!(
+        err_post_out.contains("IndeterminateBalanceRead(post_out)"),
+        "expected IndeterminateBalanceRead(post_out), got: {err_post_out}"
     );
 }

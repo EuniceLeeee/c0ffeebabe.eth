@@ -64,12 +64,11 @@ pub fn bigint_to_u256_be(n: &BigInt) -> Result<[u8; 32], String> {
         return Err(format!("uint256 negative: {n}"));
     }
     let (_, raw) = n.to_bytes_be();
-    let mut out = [0u8; 32];
-    if raw.len() >= 32 {
-        out.copy_from_slice(&raw[raw.len() - 32..]);
-    } else {
-        out[32 - raw.len()..].copy_from_slice(&raw);
+    if raw.len() > 32 {
+        return Err(format!("uint256 overflow: {n}"));
     }
+    let mut out = [0u8; 32];
+    out[32 - raw.len()..].copy_from_slice(&raw);
     Ok(out)
 }
 
@@ -184,12 +183,19 @@ pub struct RuntimeCallSpec {
     pub revert_bytes: Option<i64>,
 }
 
-/// Pure-Rust builder for BotVM register program (version 1).
+/// Pure-Rust BotVM bytecode builder for BotVM register programs (version 1) (`D9`).
+///
+/// Distinct from `mev_selector_vm::declarative_execution::DeclarativeRuntimeAmountProgram`,
+/// which builds single-leg declarative selector programs; this type composes multi-leg BotVM
+/// runtime flows, claim-exit flows, and settlement scripts inside `mev-botvm`.
 #[derive(Debug, Clone)]
 pub struct RuntimeAmountProgram {
     buf: Vec<u8>,
     count: usize,
 }
+
+/// Disambiguated alias for [`RuntimeAmountProgram`] inside `mev-botvm` (`D9`).
+pub type BotVmRuntimeAmountProgram = RuntimeAmountProgram;
 
 impl Default for RuntimeAmountProgram {
     fn default() -> Self {

@@ -424,6 +424,22 @@ pub struct ObservedEffects {
     pub trace_ref: Option<String>,
 }
 
+impl ObservedEffects {
+    /// Returns observed ERC-20 token deltas, failing closed when absent.
+    pub fn require_token_deltas(&self) -> Result<&[TokenDelta], String> {
+        self.token_deltas.as_deref().ok_or_else(|| {
+            "claim proof gate: claim proof missing observed tokenDeltas".to_string()
+        })
+    }
+
+    /// Returns observed native ETH deltas, failing closed when absent (`P0-19`).
+    pub fn require_native_deltas(&self) -> Result<&[NativeDelta], String> {
+        self.native_deltas.as_deref().ok_or_else(|| {
+            "claim proof gate: native ETH claim proof missing observed nativeDeltas".to_string()
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedTransportProvenance {
     pub kind: String,

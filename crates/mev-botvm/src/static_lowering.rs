@@ -273,15 +273,17 @@ fn u24_be(n: usize) -> Option<[u8; 3]> {
     ])
 }
 
-fn bigint_to_fixed_be<const N: usize>(v: &BigInt) -> [u8; N] {
-    let (_, raw) = v.to_bytes_be();
-    let mut out = [0u8; N];
-    if raw.len() >= N {
-        out.copy_from_slice(&raw[raw.len() - N..]);
-    } else {
-        out[N - raw.len()..].copy_from_slice(&raw);
+fn bigint_to_fixed_be<const N: usize>(v: &BigInt) -> Option<[u8; N]> {
+    if v.sign() == Sign::Minus {
+        return None;
     }
-    out
+    let (_, raw) = v.to_bytes_be();
+    if raw.len() > N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    out[N - raw.len()..].copy_from_slice(&raw);
+    Some(out)
 }
 
 fn addr_20(addr: &str) -> Result<[u8; 20], String> {
@@ -309,7 +311,7 @@ fn encode_call_value(target: &str, value: &BigInt, data: &[u8]) -> Option<Vec<u8
         return None;
     }
     let addr = addr_20(target).ok()?;
-    let val = bigint_to_fixed_be::<12>(value);
+    let val = bigint_to_fixed_be::<12>(value)?;
     let len = u24_be(data.len())?;
     Some(concat_slices(&[&[0x01], &addr, &val, &len, data]))
 }
@@ -329,11 +331,8 @@ fn encode_clear_state() -> Vec<u8> {
 }
 
 fn encode_assert_balance_gte(token: &str, threshold: &BigInt) -> Option<Vec<u8>> {
-    if threshold.sign() == Sign::Minus {
-        return None;
-    }
     let tok = addr_20(token).ok()?;
-    let thr = bigint_to_fixed_be::<32>(threshold);
+    let thr = bigint_to_fixed_be::<32>(threshold)?;
     Some(concat_slices(&[&[0x08], &tok, &thr]))
 }
 
@@ -348,10 +347,7 @@ fn encode_call_cb(field2: usize, target: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn encode_runtime_program_script(program: &[u8], amount: &BigInt) -> Option<Vec<u8>> {
-    if amount.sign() == Sign::Minus {
-        return None;
-    }
-    let amt = bigint_to_fixed_be::<32>(amount);
+    let amt = bigint_to_fixed_be::<32>(amount)?;
     let len = u24_be(program.len())?;
     Some(concat_slices(&[&[0x0e], &amt, &len, program]))
 }
@@ -363,21 +359,25 @@ pub fn encode_ensure_allowance(
     minimum: &BigInt,
     grant: Option<&BigInt>,
 ) -> Result<Vec<u8>, String> {
-    if minimum.sign() == Sign::Minus {
-        return Err(format!("uint256 negative: {minimum}"));
-    }
-    let g_bytes = match grant {
-        Some(g) => {
-            if g.sign() == Sign::Minus {
-                return Err(format!("uint256 negative: {g}"));
-            }
-            bigint_to_fixed_be::<32>(g)
+    let min_b = bigint_to_fixed_be::<32>(minimum).ok_or_else(|| {
+        if minimum.sign() == Sign::Minus {
+            format!("uint256 negative: {minimum}")
+        } else {
+            format!("uint256 overflow: {minimum}")
         }
+    })?;
+    let g_bytes = match grant {
+        Some(g) => bigint_to_fixed_be::<32>(g).ok_or_else(|| {
+            if g.sign() == Sign::Minus {
+                format!("uint256 negative: {g}")
+            } else {
+                format!("uint256 overflow: {g}")
+            }
+        })?,
         None => MAX_U256_BYTES,
     };
     let tok = addr_20(token)?;
     let sp = addr_20(spender)?;
-    let min_b = bigint_to_fixed_be::<32>(minimum);
     Ok(concat_slices(&[&[0x0a], &tok, &sp, &min_b, &g_bytes]))
 }
 
@@ -703,7 +703,7 @@ fn splice_trailing_abi_bytes(
     let orig_end = outgoing_offset.checked_add(orig_padded)?;
     let new_padded = (replacement.len() + 31) & !31;
     let pad = vec![0u8; new_padded - replacement.len()];
-    let new_len_word = bigint_to_fixed_be::<32>(&BigInt::from(replacement.len()));
+    let new_len_word = bigint_to_fixed_be::<32>(&BigInt::from(replacement.len()))?;
     if orig_end == calldata.len() {
         return Some(concat_slices(&[
             &calldata[..outgoing_offset - 32],
@@ -737,7 +737,7 @@ fn splice_trailing_abi_bytes(
         }
         let mut prefix = calldata[..outgoing_offset - 32].to_vec();
         prefix[4 + (w + 1) * 32..4 + (w + 2) * 32]
-            .copy_from_slice(&bigint_to_fixed_be::<32>(&updated_next_rel));
+            .copy_from_slice(&bigint_to_fixed_be::<32>(&updated_next_rel)?);
         return Some(concat_slices(&[
             &prefix,
             &new_len_word,
@@ -1111,7 +1111,7 @@ fn lower_runtime_amount_program(
                                 }
                             }
                         };
-                        patched[off..off + 32].copy_from_slice(&bigint_to_fixed_be::<32>(&v));
+                        patched[off..off + 32].copy_from_slice(&bigint_to_fixed_be::<32>(&v)?);
                     }
                     if call_val == BigInt::from(0u8) {
                         emitted.push(encode_call(&target, &patched)?);
@@ -1154,7 +1154,7 @@ fn lower_runtime_amount_program(
                             return None;
                         }
                         let v = regs[reg].as_ref()?;
-                        patched[off..off + 32].copy_from_slice(&bigint_to_fixed_be::<32>(v));
+                        patched[off..off + 32].copy_from_slice(&bigint_to_fixed_be::<32>(v)?);
                     }
                     let nested = &patched[outgoing..outgoing + script_len];
                     if nested.len() < 38 || nested[0] != 0x0e {
@@ -1560,7 +1560,7 @@ pub fn lower_resolved_plan_to_direct_script(
                 return None;
             }
             let to_bytes = addr_20(to).ok()?;
-            let amt_bytes = bigint_to_fixed_be::<32>(amt);
+            let amt_bytes = bigint_to_fixed_be::<32>(amt)?;
             let xfer_data =
                 concat_slices(&[&[0xa9, 0x05, 0x9c, 0xbb], &[0u8; 12], &to_bytes, &amt_bytes]);
             repayment_chunks.push(encode_call(&child.target, &xfer_data)?);
@@ -2448,7 +2448,7 @@ struct DecomposedUniV4Unlock {
 fn encode_univ4_take_op(currency: &str, recipient: &str, amount: &BigInt) -> Option<DirectOp> {
     let cur = addr_20(currency).ok()?;
     let rec = addr_20(recipient).ok()?;
-    let amt = bigint_to_fixed_be::<32>(amount);
+    let amt = bigint_to_fixed_be::<32>(amount)?;
     let data = concat_slices(&[
         &[0x0b, 0x0d, 0x9c, 0x09],
         &[0u8; 12],

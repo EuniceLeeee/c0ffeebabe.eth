@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::encoder::hex_to_bytes;
+use crate::encoder::{checked_uint256_add_one, hex_to_bytes, uint128_to_bytes, uint256_to_bytes};
 use alloy_primitives::{Address, U256};
 use mev_contracts::RuntimeClock;
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint, Sign};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +139,113 @@ pub fn patch_cycle_template_bytes(
     Some(out)
 }
 
+/// Single unified checked patch entry point (`P0-12`, `P0-13`).
+///
+/// Enforces EVERY width and funding-cap invariant before touching template bytes:
+/// - `0 < amount_in <= max_amount_in` (concrete `chosen0` funding + route + width cap)
+/// - `0 <= amount_in <= U256::MAX` (never silently truncates `2^256` or `2^256 + 1`)
+/// - `amount_in <= u128::MAX` whenever any 16-byte patch offset is present
+/// - checked `amount_in + 1 <= U256::MAX` whenever any 32-byte `minReturn` offset is present
+///   (or `0 <= min_return_override <= U256::MAX` when overridden)
+/// - non-empty template, at least one patch site, in-bounds & non-overlapping offsets.
+pub fn patch_cycle_template_bytes_checked(
+    template_bytes: &[u8],
+    amount_in: &BigInt,
+    max_amount_in: &BigInt,
+    amount_offsets_16: &[usize],
+    amount_offsets_32: &[usize],
+    min_return_offsets_32: &[usize],
+    min_return_override: Option<&BigInt>,
+) -> Result<Vec<u8>, String> {
+    if amount_in.sign() != Sign::Plus {
+        return Err(format!("amount_in must be positive: {amount_in}"));
+    }
+    if max_amount_in.sign() != Sign::Plus {
+        return Err(format!("max_amount_in must be positive: {max_amount_in}"));
+    }
+    let amt_be = uint256_to_bytes(amount_in)?;
+    let max_be = uint256_to_bytes(max_amount_in)?;
+    let amt_u256 = U256::from_be_bytes(amt_be);
+    let max_u256 = U256::from_be_bytes(max_be);
+    if amt_u256 > max_u256 {
+        return Err(format!(
+            "amount_in {amount_in} exceeds template max_amount_in {max_amount_in}"
+        ));
+    }
+    if !amount_offsets_16.is_empty() {
+        let _ = uint128_to_bytes(amount_in)
+            .map_err(|_| format!("amount_in {amount_in} exceeds uint128 patch width"))?;
+    }
+    let min_ret_u256 = match min_return_override {
+        Some(mr) => Some(U256::from_be_bytes(uint256_to_bytes(mr)?)),
+        None => {
+            if !min_return_offsets_32.is_empty() {
+                let _ = checked_uint256_add_one(amount_in)?;
+            }
+            None
+        }
+    };
+    patch_cycle_template_bytes(
+        template_bytes,
+        amt_u256,
+        amount_offsets_16,
+        amount_offsets_32,
+        min_return_offsets_32,
+        min_ret_u256,
+    )
+    .ok_or_else(|| "invalid_or_overlapping_template_patch_offsets".to_string())
+}
+
+/// Unified template cacheability accumulator shared across BOTH main cycle legs AND
+/// non-WETH profit-conversion tail legs (`P1-02`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TemplateLegCacheability {
+    pub has_dynamic_signed: bool,
+    pub has_rate_fallback: bool,
+    pub leaves_standing_position: bool,
+}
+
+impl TemplateLegCacheability {
+    /// Observes static descriptor flags AND compiled leg dynamic flags for a single leg
+    /// (called identically for main cycle legs and profit-conversion tail legs).
+    pub fn observe_leg(
+        &mut self,
+        static_is_dynamic_rfq: bool,
+        static_leaves_standing_position: bool,
+        compiled_is_dynamic_signed: bool,
+        compiled_used_rate_fallback: bool,
+    ) {
+        if static_is_dynamic_rfq || compiled_is_dynamic_signed {
+            self.has_dynamic_signed = true;
+        }
+        if compiled_used_rate_fallback {
+            self.has_rate_fallback = true;
+        }
+        if static_leaves_standing_position {
+            self.leaves_standing_position = true;
+        }
+    }
+
+    /// Returns `None` iff all observed legs are statically cacheable, or the canonical
+    /// fallback reason explaining why this route must not enter `CycleTemplateCache`.
+    pub const fn non_cacheable_reason(&self) -> Option<&'static str> {
+        if self.has_dynamic_signed {
+            Some("dynamic_signed_payload")
+        } else if self.has_rate_fallback {
+            Some("credit_runtime_rate_dependent")
+        } else if self.leaves_standing_position {
+            Some("standing_position_non_cacheable")
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn is_cacheable(&self) -> bool {
+        self.non_cacheable_reason().is_none()
+    }
+}
+
 /// Strict 6-dimensional invalidation key for `CycleTemplateCache` (R-27):
 /// 1. `route_key`
 /// 2. `funding_source` (+ `funding_id` + `action_adapter_id`)
@@ -260,6 +367,10 @@ impl CachedCycleTemplate {
         if amount_in.is_zero() || amount_in > self.max_amount_in {
             return None;
         }
+        let amt_bi = BigInt::from_bytes_be(Sign::Plus, &amount_in.to_be_bytes::<32>());
+        let max_bi = BigInt::from_bytes_be(Sign::Plus, &self.max_amount_in.to_be_bytes::<32>());
+        let min_ret_bi =
+            min_return_override.map(|v| BigInt::from_bytes_be(Sign::Plus, &v.to_be_bytes::<32>()));
         let o16: Vec<usize> = self.amount_offsets_16.iter().map(|&x| x as usize).collect();
         let o32: Vec<usize> = self.amount_offsets_32.iter().map(|&x| x as usize).collect();
         let m32: Vec<usize> = self
@@ -267,13 +378,28 @@ impl CachedCycleTemplate {
             .iter()
             .map(|&x| x as usize)
             .collect();
-        patch_cycle_template_bytes(
+        patch_cycle_template_bytes_checked(
             &self.template_bytes,
-            amount_in,
+            &amt_bi,
+            &max_bi,
             &o16,
             &o32,
             &m32,
-            min_return_override,
+            min_ret_bi.as_ref(),
+        )
+        .ok()
+    }
+
+    /// Returns `true` when this template carries a valid WETH-comparable profit valuation
+    /// (either `profit_token == weth_address`, or both `profit_to_weth_num` and
+    /// `profit_to_weth_den` are present and strictly positive) (`P1-03`).
+    pub fn has_valid_profit_valuation(&self, weth_address: Address) -> bool {
+        if self.profit_token == weth_address {
+            return true;
+        }
+        matches!(
+            (&self.profit_to_weth_num, &self.profit_to_weth_den),
+            (Some(n), Some(d)) if n.bits() > 0 && d.bits() > 0
         )
     }
 }
@@ -385,11 +511,21 @@ impl CycleTemplateCache {
         if entry.cacheable == Some(false) {
             return Err("non_cacheable_template_rejected".to_string());
         }
-        if entry.dynamic_signed_or_unsupported {
-            return Err("dynamic_rfq_template_never_cached".to_string());
-        }
-        if entry.leaves_standing_position {
-            return Err("standing_position_template_never_cached".to_string());
+        let mut cacheability = TemplateLegCacheability::default();
+        cacheability.observe_leg(
+            entry.dynamic_signed_or_unsupported,
+            entry.leaves_standing_position,
+            entry.dynamic_signed_or_unsupported,
+            false,
+        );
+        if let Some(reason) = cacheability.non_cacheable_reason() {
+            return Err(match reason {
+                "dynamic_signed_payload" => "dynamic_rfq_template_never_cached".to_string(),
+                "standing_position_non_cacheable" => {
+                    "standing_position_template_never_cached".to_string()
+                }
+                other => other.to_string(),
+            });
         }
         if entry.rotated_edge_ids.len() < 2 {
             return Err("template_requires_at_least_2_edges".to_string());
@@ -403,11 +539,6 @@ impl CycleTemplateCache {
             .iter()
             .map(|&x| x as usize)
             .collect();
-        if patch_cycle_template_bytes(&template_bytes, U256::from(1u64), &o16, &o32, &m32, None)
-            .is_none()
-        {
-            return Err("invalid_or_overlapping_template_patch_offsets".to_string());
-        }
         let profit_token =
             parse_address_strict(&entry.profit_token).ok_or("invalid_template_profit_token")?;
         let flash_token =
@@ -418,9 +549,26 @@ impl CycleTemplateCache {
         if !o16.is_empty() && max_amount_in > U256::from(u128::MAX) {
             return Err("template_16b_offset_exceeds_u128_max".to_string());
         }
+        if !m32.is_empty() && max_amount_in == U256::MAX {
+            return Err("template_min_return_overflows_u256".to_string());
+        }
         let max_flash_amount = parse_u256_strict(&entry.max_flash_amount)
             .filter(|v| !v.is_zero())
             .ok_or("invalid_template_max_flash_amount")?;
+        if max_amount_in > max_flash_amount {
+            return Err("template_max_amount_in_exceeds_max_flash_amount".to_string());
+        }
+        let max_amount_bi = BigInt::from_bytes_be(Sign::Plus, &max_amount_in.to_be_bytes::<32>());
+        patch_cycle_template_bytes_checked(
+            &template_bytes,
+            &BigInt::from(1u8),
+            &max_amount_bi,
+            &o16,
+            &o32,
+            &m32,
+            None,
+        )
+        .map_err(|_| "invalid_or_overlapping_template_patch_offsets".to_string())?;
         let key = CycleTemplateKey {
             funding_source: entry.funding_source.clone(),
             funding_id: entry.funding_id.clone(),
@@ -455,6 +603,22 @@ impl CycleTemplateCache {
             ));
         }
 
+        let (profit_to_weth_num, profit_to_weth_den) = match (
+            entry
+                .profit_to_weth_num
+                .as_deref()
+                .and_then(parse_biguint_strict)
+                .filter(|v| v.bits() > 0),
+            entry
+                .profit_to_weth_den
+                .as_deref()
+                .and_then(parse_biguint_strict)
+                .filter(|v| v.bits() > 0),
+        ) {
+            (Some(n), Some(d)) => (Some(n), Some(d)),
+            _ => (None, None),
+        };
+
         Ok(CachedCycleTemplate {
             key,
             template_bytes,
@@ -475,16 +639,8 @@ impl CycleTemplateCache {
                 .as_deref()
                 .and_then(parse_u256_strict)
                 .filter(|v| !v.is_zero()),
-            profit_to_weth_num: entry
-                .profit_to_weth_num
-                .as_deref()
-                .and_then(parse_biguint_strict)
-                .filter(|v| v.bits() > 0),
-            profit_to_weth_den: entry
-                .profit_to_weth_den
-                .as_deref()
-                .and_then(parse_biguint_strict)
-                .filter(|v| v.bits() > 0),
+            profit_to_weth_num,
+            profit_to_weth_den,
             pre_balance_slot: entry
                 .pre_balance_slot
                 .as_deref()
@@ -676,6 +832,11 @@ impl CycleTemplateCache {
                 if let Some(rate) = token_marks.get(&t.profit_token).filter(|r| r.is_valid()) {
                     t.profit_to_weth_num = Some(rate.num.clone());
                     t.profit_to_weth_den = Some(rate.den.clone());
+                } else {
+                    // P1-03: NEVER retain stale prior-block non-WETH valuation rates when a
+                    // mark disappears or becomes invalid on commit!
+                    t.profit_to_weth_num = None;
+                    t.profit_to_weth_den = None;
                 }
             }
         }
