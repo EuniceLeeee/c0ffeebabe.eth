@@ -1,0 +1,1895 @@
+{
+  "schema": "rust-anything/analyze@1",
+  "language": "ts",
+  "summary": {
+    "packages": 1,
+    "source_files": 716,
+    "test_files": 625,
+    "ui_files": 0,
+    "loc": 306555,
+    "units": 6,
+    "ready": 3,
+    "caution": 2,
+    "blocked": 1,
+    "keep": 0,
+    "parse_errors": 0
+  },
+  "packages": [
+    {
+      "name": "mev-listener",
+      "dir": "listener",
+      "order": 1,
+      "runtime": "node",
+      "workspace_deps": [],
+      "test_files": 625,
+      "units": [
+        "listener/src/adapters/",
+        "listener/src/searcher/",
+        "listener/src/searcher/live-backends/",
+        "listener/src/searcher/templates/family-plugin/",
+        "listener/src/searcher/venues/local-state-models/",
+        "listener/src/searcher/venues/token-transfer-semantics/"
+      ]
+    }
+  ],
+  "units": [
+    {
+      "id": "listener/src/adapters/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/adapters/runtime-amount-program.ts",
+        "listener/src/shared/executor/amount-rounding.ts",
+        "listener/src/shared/executor/botvm-execution-optimizer.ts",
+        "listener/src/shared/executor/botvm-executor.ts",
+        "listener/src/shared/executor/botvm-program-entry.ts",
+        "listener/src/shared/executor/botvm-static-lowering.ts",
+        "listener/src/shared/executor/botvm-v4-dynamic-compiler.ts"
+      ],
+      "loc": 4902,
+      "wave": 0,
+      "readiness": 0,
+      "status": "caution",
+      "bridge": "napi-rs",
+      "platforms": [
+        "node"
+      ],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 41,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:12",
+            "listener/src/adapters/runtime-amount-program.ts:53",
+            "listener/src/adapters/runtime-amount-program.ts:163"
+          ]
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 20,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:16",
+            "listener/src/adapters/runtime-amount-program.ts:384",
+            "listener/src/adapters/runtime-amount-program.ts:449"
+          ]
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 19,
+          "samples": [
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:46",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:61",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:62"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 6,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:306",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:50",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:101"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "listener/src/shared/executor/botvm-executor.ts:42",
+            "listener/src/shared/executor/botvm-executor.ts:48",
+            "listener/src/shared/executor/botvm-executor.ts:54"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:329",
+            "listener/src/shared/executor/amount-rounding.ts:21"
+          ]
+        },
+        {
+          "risk": "number-semantics",
+          "severity": "low",
+          "count": 109,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:299",
+            "listener/src/adapters/runtime-amount-program.ts:300",
+            "listener/src/adapters/runtime-amount-program.ts:318"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 75,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:30",
+            "listener/src/adapters/runtime-amount-program.ts:45",
+            "listener/src/adapters/runtime-amount-program.ts:49"
+          ]
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 11,
+          "samples": [
+            "listener/src/adapters/runtime-amount-program.ts:405",
+            "listener/src/adapters/runtime-amount-program.ts:565",
+            "listener/src/shared/executor/botvm-executor.ts:328"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 4,
+          "samples": [
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:58",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:63",
+            "listener/src/shared/executor/botvm-execution-optimizer.ts:151"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [
+        "ethers"
+      ],
+      "direct_tests": 108,
+      "fan_in": 2,
+      "density": 2.9,
+      "priority": 24,
+      "exports": 54,
+      "bridgeable": 40,
+      "parse_errors": 0,
+      "notes": [
+        "1 npm dependency not in the crate table: check it by hand.",
+        "compileResolvedPlanForBotVmV4: `root` is decoded inside (JSON.parse(flowNode.params.legs), listener/src/shared/executor/botvm-v4-dynamic-compiler.ts:1396): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "One unit with `listener/src/shared/executor/`: they import each other, so they are ported together.",
+        "Imports `listener/src/encoder.ts`, `listener/src/shared/`, `listener/src/shared/compiler/`, which this plan leaves out: plan them with `--include` if the port needs them.",
+        "108 test files import it directly.",
+        "Status caution: read its risks before you pick it."
+      ],
+      "merged": [
+        "listener/src/shared/executor/"
+      ]
+    },
+    {
+      "id": "listener/src/searcher/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/searcher/adapter-credit-runtime.ts",
+        "listener/src/searcher/adapter-family-catalog-publication.ts",
+        "listener/src/searcher/adapter-family-discovery-checkpoint.ts",
+        "listener/src/searcher/adapter-family-discovery-continuity-composition.ts",
+        "listener/src/searcher/adapter-family-discovery-inventory-enumerator.ts",
+        "listener/src/searcher/adapter-family-discovery-inventory-writer.ts",
+        "listener/src/searcher/adapter-family-exact-quote-cache.ts",
+        "listener/src/searcher/adapter-family-graph-runtime.ts",
+        "listener/src/searcher/adapter-family-lifecycle-content-cache.ts",
+        "listener/src/searcher/adapter-family-observation-shadow-ingress.ts",
+        "listener/src/searcher/adapter-family-paired-live.ts",
+        "listener/src/searcher/adapter-family-shadow-catalog-publication.ts",
+        "listener/src/searcher/adapter-family-snapshot-inventory-closure.ts",
+        "listener/src/searcher/adapter-funding-runtime.ts",
+        "listener/src/searcher/adapter-request-observation.ts",
+        "listener/src/searcher/adapter-runtime-coordinator.ts",
+        "listener/src/searcher/adapter-work-intent.ts",
+        "listener/src/searcher/all-selector-parquet-census.ts",
+        "listener/src/searcher/amount-quote-continuity.ts",
+        "listener/src/searcher/analyze-address-live-coverage.ts",
+        "listener/src/searcher/analyze-live-enumeration-noise.ts",
+        "listener/src/searcher/analyze-selector-funnel.ts",
+        "listener/src/searcher/auto-close-route-gap.ts",
+        "listener/src/searcher/backrun/backrun-overlay-graph.ts",
+        "listener/src/searcher/backrun/backrun-route-compiler.ts",
+        "listener/src/searcher/backrun/historical-victim-rpc.ts",
+        "listener/src/searcher/backrun/state-stream-historical-replay.ts",
+        "listener/src/searcher/backrun/types.ts",
+        "listener/src/searcher/backrun/victim-evaluator.ts",
+        "listener/src/searcher/backrun/victim-flight-recorder.ts",
+        "listener/src/searcher/backrun/victim-touch.ts",
+        "listener/src/searcher/blind-production-artifacts.ts",
+        "listener/src/searcher/blind-production-audit.ts",
+        "listener/src/searcher/blind-production-compatibility.ts",
+        "listener/src/searcher/blind-production-runtime.ts",
+        "listener/src/searcher/blind-production-sanitize.ts",
+        "listener/src/searcher/blockscan-activity-mode.ts",
+        "listener/src/searcher/blockscan-activity-prefetch.ts",
+        "listener/src/searcher/blockscan-activity-transport.ts",
+        "listener/src/searcher/blockscan-amount-reference.ts",
+        "listener/src/searcher/blockscan-at-block-cli.ts",
+        "listener/src/searcher/blockscan-at-block-history.ts",
+        "listener/src/searcher/blockscan-backrun-state-bridge.ts",
+        "listener/src/searcher/blockscan-bigquery-activity.ts",
+        "listener/src/searcher/blockscan-effective-mid-history.ts",
+        "listener/src/searcher/blockscan-effective-mid.ts",
+        "listener/src/searcher/blockscan-enumeration-config.ts",
+        "listener/src/searcher/blockscan-enumeration-solver-telemetry.ts",
+        "listener/src/searcher/blockscan-enumeration-solver-worker.ts",
+        "listener/src/searcher/blockscan-eth-view.ts",
+        "listener/src/searcher/blockscan-final-simulation-method.ts",
+        "listener/src/searcher/blockscan-head-feed.ts",
+        "listener/src/searcher/blockscan-historical-benchmark.ts",
+        "listener/src/searcher/blockscan-import-live-baseline-cli.ts",
+        "listener/src/searcher/blockscan-import-live-baseline.ts",
+        "listener/src/searcher/blockscan-live-continuation.ts",
+        "listener/src/searcher/blockscan-live-stage-settings.ts",
+        "listener/src/searcher/blockscan-multicall.ts",
+        "listener/src/searcher/blockscan-observed-header.ts",
+        "listener/src/searcher/blockscan-ordered-pipeline.ts",
+        "listener/src/searcher/blockscan-pass-deadline.ts",
+        "listener/src/searcher/blockscan-pass-timeline.ts",
+        "listener/src/searcher/blockscan-pending-evidence.ts",
+        "listener/src/searcher/blockscan-pool-revert.ts",
+        "listener/src/searcher/blockscan-pricing-delta.ts",
+        "listener/src/searcher/blockscan-pricing-source-mode.ts",
+        "listener/src/searcher/blockscan-profit-priority.ts",
+        "listener/src/searcher/blockscan-reorg-activity.ts",
+        "listener/src/searcher/blockscan-route-identity.ts",
+        "listener/src/searcher/blockscan-runtime-loop.ts",
+        "listener/src/searcher/blockscan-seed-wave-barrier.ts",
+        "listener/src/searcher/blockscan-sim-reject-cache.ts",
+        "listener/src/searcher/blockscan-solver-search-config.ts",
+        "listener/src/searcher/blockscan-startup-cache.ts",
+        "listener/src/searcher/blockscan-startup-catchup.ts",
+        "listener/src/searcher/blockscan-startup-execution-preflight.ts",
+        "listener/src/searcher/blockscan-startup-filter.ts",
+        "listener/src/searcher/blockscan-startup-node-simulation.ts",
+        "listener/src/searcher/blockscan-startup-table-cli.ts",
+        "listener/src/searcher/blockscan-state-cache.ts",
+        "listener/src/searcher/blockscan-state-coordinator.ts",
+        "listener/src/searcher/blockscan-state-read-backend.ts",
+        "listener/src/searcher/blockscan-touched-state.ts",
+        "listener/src/searcher/blockscan-trace-shadow-worker.ts",
+        "listener/src/searcher/blockscan-trace-shadow.ts",
+        "listener/src/searcher/blockscan-view-overrides.ts",
+        "listener/src/searcher/build-declarative-production.ts",
+        "listener/src/searcher/build-family-capability-manifest.ts",
+        "listener/src/searcher/build-ready-rule-bindings.ts",
+        "listener/src/searcher/build-selector-execution-source.ts",
+        "listener/src/searcher/canonical-header-journal.ts",
+        "listener/src/searcher/check-selector-sources.ts",
+        "listener/src/searcher/claim/claim-acceptance-gates.ts",
+        "listener/src/searcher/claim/claim-candidate-source.ts",
+        "listener/src/searcher/claim/claim-exit-planner.ts",
+        "listener/src/searcher/claim/claim-registry.ts",
+        "listener/src/searcher/claim/claim-rule4-causal-replay.ts",
+        "listener/src/searcher/claim/claim-surplus-reader.ts",
+        "listener/src/searcher/claim/claim-touch-bindings.ts",
+        "listener/src/searcher/coalescing-async-writer.ts",
+        "listener/src/searcher/colab-a100-runner.ts",
+        "listener/src/searcher/colab-warm-pool.ts",
+        "listener/src/searcher/competitor-triage.ts",
+        "listener/src/searcher/default-authority-cutover-gate.ts",
+        "listener/src/searcher/detector/blockscan-candidate-refinement.ts",
+        "listener/src/searcher/detector/blockscan-family-budget.ts",
+        "listener/src/searcher/detector/blockscan-hop-quotes.ts",
+        "listener/src/searcher/detector/blockscan-joint-dfs.ts",
+        "listener/src/searcher/detector/blockscan-mid-batch.ts",
+        "listener/src/searcher/detector/blockscan-nminus1-fallback.ts",
+        "listener/src/searcher/detector/blockscan-paired-dfs.ts",
+        "listener/src/searcher/detector/blockscan-paired-enumerator.ts",
+        "listener/src/searcher/detector/blockscan-paired-rust.ts",
+        "listener/src/searcher/detector/blockscan-rust-artifact.ts",
+        "listener/src/searcher/detector/blockscan-scanner-core.ts",
+        "listener/src/searcher/detector/blockscan-scanner-production.ts",
+        "listener/src/searcher/detector/blockscan-scanner.ts",
+        "listener/src/searcher/detector/blockscan-sizing-constants.ts",
+        "listener/src/searcher/detector/cycle-fingerprint.ts",
+        "listener/src/searcher/detector/detector.ts",
+        "listener/src/searcher/detector/lossless-2pool-core.ts",
+        "listener/src/searcher/detector/pool-impact.ts",
+        "listener/src/searcher/detector/victim-effect.ts",
+        "listener/src/searcher/dex-discovery-transport.ts",
+        "listener/src/searcher/discover-indirect-callers.ts",
+        "listener/src/searcher/discover-routers.ts",
+        "listener/src/searcher/discovery-backfill-lane.ts",
+        "listener/src/searcher/discovery-dex-cursor.ts",
+        "listener/src/searcher/discovery-source-watermark.ts",
+        "listener/src/searcher/effective-input-path-policy.ts",
+        "listener/src/searcher/effective-mid-progress-file.ts",
+        "listener/src/searcher/ev-evaluator.ts",
+        "listener/src/searcher/events.ts",
+        "listener/src/searcher/exact-prefix-context.ts",
+        "listener/src/searcher/exact-prefix-plan.ts",
+        "listener/src/searcher/exact-trial-state.ts",
+        "listener/src/searcher/execution-asset-boundary.ts",
+        "listener/src/searcher/execution/backrun-targets.ts",
+        "listener/src/searcher/execution/builder-bundle-channel.ts",
+        "listener/src/searcher/execution/bundle-router.ts",
+        "listener/src/searcher/execution/disjoint-cycle-packer.ts",
+        "listener/src/searcher/execution/execution-core.ts",
+        "listener/src/searcher/execution/execution-leg-policy.ts",
+        "listener/src/searcher/execution/execution-leg-session.ts",
+        "listener/src/searcher/execution/execution-settlement.ts",
+        "listener/src/searcher/execution/inclusion-tracker.ts",
+        "listener/src/searcher/execution/mev-blocker-channel.ts",
+        "listener/src/searcher/execution/mev-share-channel.ts",
+        "listener/src/searcher/execution/production-leg-compiler.ts",
+        "listener/src/searcher/execution/servo-channel.ts",
+        "listener/src/searcher/execution/solver-search-session.ts",
+        "listener/src/searcher/execution/submission-coordinator.ts",
+        "listener/src/searcher/execution/submission-preference.ts",
+        "listener/src/searcher/fast-keccak.ts",
+        "listener/src/searcher/final-simulation-work-runtime.ts",
+        "listener/src/searcher/force-include.ts",
+        "listener/src/searcher/generated/production-family-entries.generated.ts",
+        "listener/src/searcher/generated/selector-execution-families.generated.ts",
+        "listener/src/searcher/historical-resource-cleanup.ts",
+        "listener/src/searcher/hot-path.ts",
+        "listener/src/searcher/identity-asset-metadata.ts",
+        "listener/src/searcher/latest-head-scheduler.ts",
+        "listener/src/searcher/live-conversion-physics.mjs",
+        "listener/src/searcher/live-dryrun-replay-cli.ts",
+        "listener/src/searcher/live-envelope.ts",
+        "listener/src/searcher/live-fixture-recorder.ts",
+        "listener/src/searcher/live-reth-read-priority.ts",
+        "listener/src/searcher/live-run-gap-report.ts",
+        "listener/src/searcher/live-run-victim-selector.ts",
+        "listener/src/searcher/live-signer.ts",
+        "listener/src/searcher/live-sql-pricing-admission.ts",
+        "listener/src/searcher/live-state-backend.ts",
+        "listener/src/searcher/main.ts",
+        "listener/src/searcher/migration-cleanup-receipt.ts",
+        "listener/src/searcher/node-paired-live-distill-dry-run.ts",
+        "listener/src/searcher/node-serial-systemic-live.ts",
+        "listener/src/searcher/node-strict-source-simulation.ts",
+        "listener/src/searcher/observed-call-bootstrap-context.ts",
+        "listener/src/searcher/observed-call-evidence.ts",
+        "listener/src/searcher/observed-call-probes.ts",
+        "listener/src/searcher/on-touch-funding-cache.ts",
+        "listener/src/searcher/orderflow/builder-state-stream-source.ts",
+        "listener/src/searcher/orderflow/kyberswap-dslo-source.ts",
+        "listener/src/searcher/orderflow/kyberswap-dslo.ts",
+        "listener/src/searcher/orderflow/manual-source.ts",
+        "listener/src/searcher/orderflow/mev-blocker-source.ts",
+        "listener/src/searcher/orderflow/mev-share-source.ts",
+        "listener/src/searcher/orderflow/observed-orderflow-journal.ts",
+        "listener/src/searcher/orderflow/orderflow-evidence.ts",
+        "listener/src/searcher/orderflow/orderflow-observer.ts",
+        "listener/src/searcher/orderflow/public-mempool-source.ts",
+        "listener/src/searcher/orderflow/servo-source.ts",
+        "listener/src/searcher/orderflow/ws-handshake-timeout.ts",
+        "listener/src/searcher/parquet-dql-cli.ts",
+        "listener/src/searcher/parquet-edge-touch-bindings.ts",
+        "listener/src/searcher/parquet-trace-engine.ts",
+        "listener/src/searcher/parquet-trace-worker.mjs",
+        "listener/src/searcher/physical-non-conversion-core.mjs",
+        "listener/src/searcher/pinned-reth-quote-backend.ts",
+        "listener/src/searcher/pinned-warm-pools.ts",
+        "listener/src/searcher/planner/planner.ts",
+        "listener/src/searcher/planner/token-graph.ts",
+        "listener/src/searcher/pool-activity-selection.ts",
+        "listener/src/searcher/pool-discovery-read-backend.ts",
+        "listener/src/searcher/pool-leg-refresh.ts",
+        "listener/src/searcher/pool-registry-key.ts",
+        "listener/src/searcher/pool-registry-merge.ts",
+        "listener/src/searcher/pool-universe-arb-relevance.ts",
+        "listener/src/searcher/pool-universe.ts",
+        "listener/src/searcher/producer-generation-freeze.ts",
+        "listener/src/searcher/production-family-startup-manifest.ts",
+        "listener/src/searcher/production-runtime.ts",
+        "listener/src/searcher/production-startup-package.mjs",
+        "listener/src/searcher/profit-token-valuation.ts",
+        "listener/src/searcher/protocol-acceptance-guard-core.mjs",
+        "listener/src/searcher/protocol-acceptance-receipt.ts",
+        "listener/src/searcher/protocol-discovery-erc20-state.ts",
+        "listener/src/searcher/quoted-edge-exclusion-store.ts",
+        "listener/src/searcher/quoted-edge-funnel-gate.ts",
+        "listener/src/searcher/ready-activity-archive.ts",
+        "listener/src/searcher/ready-candidate-processing.ts",
+        "listener/src/searcher/ready-family-activation-cli.ts",
+        "listener/src/searcher/ready-family-update-cli.ts",
+        "listener/src/searcher/ready-input-reconciliation.ts",
+        "listener/src/searcher/ready-proof-simulation.ts",
+        "listener/src/searcher/ready-rpc-throttle.ts",
+        "listener/src/searcher/ready-rule-bindings.ts",
+        "listener/src/searcher/ready-rule-migration-cli.ts",
+        "listener/src/searcher/ready-selector-candidate-pattern.ts",
+        "listener/src/searcher/ready-selector-census.ts",
+        "listener/src/searcher/ready-selector-coverage.ts",
+        "listener/src/searcher/ready-selector-edges.ts",
+        "listener/src/searcher/ready-transaction-input.ts",
+        "listener/src/searcher/ready-univ4-pool-key-reuse.ts",
+        "listener/src/searcher/rebuild-read-provider.ts",
+        "listener/src/searcher/recent-call-seed-scan.ts",
+        "listener/src/searcher/reth-adapter-work-runtime.ts",
+        "listener/src/searcher/reth-transport-scheduler.ts",
+        "listener/src/searcher/revm-fault-diagnostics.ts",
+        "listener/src/searcher/revm-sim-client.ts",
+        "listener/src/searcher/revm-strict-simulation-transport.ts",
+        "listener/src/searcher/revm-strict-source-owner.ts",
+        "listener/src/searcher/revm-strict-source-simulation.ts",
+        "listener/src/searcher/route-gap-watcher.ts",
+        "listener/src/searcher/rpc-throttle-guard.ts",
+        "listener/src/searcher/rule4-causal-precision-replay.ts",
+        "listener/src/searcher/runtime-evidence.ts",
+        "listener/src/searcher/runtime/backrun-victim-runtime.ts",
+        "listener/src/searcher/runtime/builder-state-stream-trigger.ts",
+        "listener/src/searcher/runtime/live-blockscan-runtime.ts",
+        "listener/src/searcher/runtime/live-snapshot-client.ts",
+        "listener/src/searcher/runtime/mev-blocker-backrun-trigger.ts",
+        "listener/src/searcher/runtime/orderflow-listener-lifecycle.ts",
+        "listener/src/searcher/runtime/public-mempool-backrun-trigger.ts",
+        "listener/src/searcher/runtime/public-quote-stream.ts",
+        "listener/src/searcher/runtime/replay-recovery-orchestrator.ts",
+        "listener/src/searcher/runtime/runtime-environment.ts",
+        "listener/src/searcher/runtime/sql-ready-builder.ts",
+        "listener/src/searcher/s1-cutover-readiness.ts",
+        "listener/src/searcher/scanned-profit-token-valuation.ts",
+        "listener/src/searcher/selector-discovery-parity-gate.ts",
+        "listener/src/searcher/selector-parity-physical-exclusion.ts",
+        "listener/src/searcher/serial-systemic-live-evidence.ts",
+        "listener/src/searcher/simulator/acceptance-batch-rpc.ts",
+        "listener/src/searcher/simulator/blockscan-sim-amount-selector.ts",
+        "listener/src/searcher/simulator/botvm-simulator.ts",
+        "listener/src/searcher/simulator/credit-batch-probe.ts",
+        "listener/src/searcher/simulator/direct-revert-hop.ts",
+        "listener/src/searcher/simulator/eth-simulate-v1.ts",
+        "listener/src/searcher/simulator/final-sim-lowering.ts",
+        "listener/src/searcher/simulator/hot-wire-codec.ts",
+        "listener/src/searcher/simulator/node-input-funding.ts",
+        "listener/src/searcher/simulator/node-program-quote.ts",
+        "listener/src/searcher/simulator/node-simulate-v1.ts",
+        "listener/src/searcher/simulator/node-strict-client.ts",
+        "listener/src/searcher/simulator/node-trace-simulation.ts",
+        "listener/src/searcher/simulator/prefix-replay.ts",
+        "listener/src/searcher/simulator/r2-local.ts",
+        "listener/src/searcher/simulator/revert-hop.ts",
+        "listener/src/searcher/simulator/runtime-program-match.ts",
+        "listener/src/searcher/simulator/runtime-settlement.ts",
+        "listener/src/searcher/simulator/rust-revm-state-bridge.ts",
+        "listener/src/searcher/simulator/sim-amount-search.ts",
+        "listener/src/searcher/simulator/sim-amount-selector.ts",
+        "listener/src/searcher/simulator/solver-batch-probe.ts",
+        "listener/src/searcher/simulator/source-block.ts",
+        "listener/src/searcher/simulator/startup-prefix-batch-probe.ts",
+        "listener/src/searcher/simulator/startup-prefix-program.ts",
+        "listener/src/searcher/simulator/state-diff-override.ts",
+        "listener/src/searcher/simulator/state-stream-contracts.ts",
+        "listener/src/searcher/solver-execution-input-recorder.ts",
+        "listener/src/searcher/solver/amount-bounds.ts",
+        "listener/src/searcher/solver/amount-propagation.ts",
+        "listener/src/searcher/solver/amount-rejection.ts",
+        "listener/src/searcher/solver/balance-slots.ts",
+        "listener/src/searcher/solver/curve-math.ts",
+        "listener/src/searcher/solver/final-verify-gate.ts",
+        "listener/src/searcher/solver/flash-liquidity.ts",
+        "listener/src/searcher/solver/plan-builder.ts",
+        "listener/src/searcher/solver/plan-fragment-requirements.ts",
+        "listener/src/searcher/solver/pool-state-cache.ts",
+        "listener/src/searcher/solver/pool-state-updater.ts",
+        "listener/src/searcher/solver/post-impact-overrides.ts",
+        "listener/src/searcher/solver/quoter.ts",
+        "listener/src/searcher/solver/sequential-quote-error.ts",
+        "listener/src/searcher/solver/solver.ts",
+        "listener/src/searcher/solver/v2-constant-product-math.ts",
+        "listener/src/searcher/solver/v2-fee.ts",
+        "listener/src/searcher/solver/v3-math.ts",
+        "listener/src/searcher/solver/v4-math.ts",
+        "listener/src/searcher/solver/victim-apply.ts",
+        "listener/src/searcher/source-code-cache.ts",
+        "listener/src/searcher/sql-claim-tables.ts",
+        "listener/src/searcher/sql-edge-live-producer.ts",
+        "listener/src/searcher/sql-edge-price-index.ts",
+        "listener/src/searcher/sql-execution-selectors.ts",
+        "listener/src/searcher/sql-incremental-merge.ts",
+        "listener/src/searcher/sql-incremental-window-cli.ts",
+        "listener/src/searcher/sql-live-input-cli.ts",
+        "listener/src/searcher/sql-live-intake.ts",
+        "listener/src/searcher/sql-live-selected-authority.ts",
+        "listener/src/searcher/sql-live-tables.ts",
+        "listener/src/searcher/sql-live-witness-transport.ts",
+        "listener/src/searcher/sql-oracle-touch-dependencies.ts",
+        "listener/src/searcher/sql-pool-leg-resolver.ts",
+        "listener/src/searcher/sql-pool-touch-counts.ts",
+        "listener/src/searcher/sql-selector-startup-check.ts",
+        "listener/src/searcher/sql-source-identity-storage.ts",
+        "listener/src/searcher/sql-startup-price-input.ts",
+        "listener/src/searcher/sql-startup-price-sessions.ts",
+        "listener/src/searcher/sql-trial-variant.ts",
+        "listener/src/searcher/standing-guard.ts",
+        "listener/src/searcher/startup-dex-identity-retry.ts",
+        "listener/src/searcher/startup-pool-reconciliation.ts",
+        "listener/src/searcher/startup-prefix-failure.ts",
+        "listener/src/searcher/startup-universe-rebuild.ts",
+        "listener/src/searcher/state-latency-diagnostics.ts",
+        "listener/src/searcher/strategy-taxonomy.ts",
+        "listener/src/searcher/strategy-views.ts",
+        "listener/src/searcher/strict-catalog-consumer-diagnostic.ts",
+        "listener/src/searcher/strict-central-adapter-runtime.ts",
+        "listener/src/searcher/strict-current-runtime-coordinator.ts",
+        "listener/src/searcher/strict-edge-collection-policy.ts",
+        "listener/src/searcher/strict-execution-projection.ts",
+        "listener/src/searcher/strict-family-lifecycle-runner.ts",
+        "listener/src/searcher/strict-identity-attestation.ts",
+        "listener/src/searcher/strict-production-family-declarations.ts",
+        "listener/src/searcher/strict-production-runtime-session.ts",
+        "listener/src/searcher/strict-ready-graph-view.ts",
+        "listener/src/searcher/strict-ready-runtime.ts",
+        "listener/src/searcher/strict-solver-consumer.ts",
+        "listener/src/searcher/strict-universe-source-fingerprints.ts",
+        "listener/src/searcher/systemic-live-gate.ts",
+        "listener/src/searcher/templates/constraints.ts",
+        "listener/src/searcher/templates/path-template.ts",
+        "listener/src/searcher/transport-schedule-policy.ts",
+        "listener/src/searcher/unadapted-activity-radar.ts",
+        "listener/src/searcher/universe-rebuild-checkpoint.ts",
+        "listener/src/searcher/universe-rebuild-probe-cli.ts",
+        "listener/src/searcher/universe-rebuild-production.ts",
+        "listener/src/searcher/universe-rebuild-runner.ts",
+        "listener/src/searcher/universe-rebuild-startup-cli.ts",
+        "listener/src/searcher/universe-rebuild-status-cli.ts",
+        "listener/src/searcher/universe-rebuild-status-snapshot.ts",
+        "listener/src/searcher/venues/adapter-amount-rejection.ts",
+        "listener/src/searcher/venues/adapter-family-identifiers.ts",
+        "listener/src/searcher/venues/adapter-family-plugin.ts",
+        "listener/src/searcher/venues/adapter-family-registry.ts",
+        "listener/src/searcher/venues/adapter-family-runtime.ts",
+        "listener/src/searcher/venues/adapter-request-failure.ts",
+        "listener/src/searcher/venues/adapter-request-program.ts",
+        "listener/src/searcher/venues/address-discovery.ts",
+        "listener/src/searcher/venues/address-fast.ts",
+        "listener/src/searcher/venues/address-surface-nomination.ts",
+        "listener/src/searcher/venues/admission.ts",
+        "listener/src/searcher/venues/badger-sett-withdraw-math.ts",
+        "listener/src/searcher/venues/blockscan-state-capability.ts",
+        "listener/src/searcher/venues/blockscan-state-shared.ts",
+        "listener/src/searcher/venues/call-tree-pool-folding.ts",
+        "listener/src/searcher/venues/candidate-pool-identity.ts",
+        "listener/src/searcher/venues/canonical-value.ts",
+        "listener/src/searcher/venues/capability-content-hash.ts",
+        "listener/src/searcher/venues/capability.ts",
+        "listener/src/searcher/venues/capture-materialization.ts",
+        "listener/src/searcher/venues/compound-ctoken-math.ts",
+        "listener/src/searcher/venues/curve-assets.ts",
+        "listener/src/searcher/venues/curve-state-codec.ts",
+        "listener/src/searcher/venues/curve-underlying.ts",
+        "listener/src/searcher/venues/declarative-byte-layout.ts",
+        "listener/src/searcher/venues/declarative-bytecode.ts",
+        "listener/src/searcher/venues/declarative-call-codec.ts",
+        "listener/src/searcher/venues/declarative-callback-frames.ts",
+        "listener/src/searcher/venues/declarative-callback.ts",
+        "listener/src/searcher/venues/declarative-claim-proof.ts",
+        "listener/src/searcher/venues/declarative-conversion-admission.ts",
+        "listener/src/searcher/venues/declarative-credit-domain.ts",
+        "listener/src/searcher/venues/declarative-definition.ts",
+        "listener/src/searcher/venues/declarative-discovery.ts",
+        "listener/src/searcher/venues/declarative-event-codec.ts",
+        "listener/src/searcher/venues/declarative-execution.ts",
+        "listener/src/searcher/venues/declarative-identity.ts",
+        "listener/src/searcher/venues/declarative-immutable-topology.ts",
+        "listener/src/searcher/venues/declarative-immutable.ts",
+        "listener/src/searcher/venues/declarative-instance-evidence.ts",
+        "listener/src/searcher/venues/declarative-math.ts",
+        "listener/src/searcher/venues/declarative-module-dependencies.ts",
+        "listener/src/searcher/venues/declarative-modules.ts",
+        "listener/src/searcher/venues/declarative-multicall-proof.ts",
+        "listener/src/searcher/venues/declarative-mutation-key.ts",
+        "listener/src/searcher/venues/declarative-nomination.ts",
+        "listener/src/searcher/venues/declarative-oracle-victim.ts",
+        "listener/src/searcher/venues/declarative-pricing-projection.ts",
+        "listener/src/searcher/venues/declarative-protocol-domain.ts",
+        "listener/src/searcher/venues/declarative-quote-proof.ts",
+        "listener/src/searcher/venues/declarative-read-flow.ts",
+        "listener/src/searcher/venues/declarative-recent-call-nomination.ts",
+        "listener/src/searcher/venues/declarative-runtime-evidence.ts",
+        "listener/src/searcher/venues/declarative-runtime-math.ts",
+        "listener/src/searcher/venues/declarative-simulation.ts",
+        "listener/src/searcher/venues/declarative-swap-domain.ts",
+        "listener/src/searcher/venues/declarative-trial-state.ts",
+        "listener/src/searcher/venues/declarative-types.ts",
+        "listener/src/searcher/venues/declarative-value-validation.ts",
+        "listener/src/searcher/venues/declarative-values.ts",
+        "listener/src/searcher/venues/declarative-variant.ts",
+        "listener/src/searcher/venues/declarative-verified-getter-decode.ts",
+        "listener/src/searcher/venues/family-capability-catalog.ts",
+        "listener/src/searcher/venues/family-capability-shadow.ts",
+        "listener/src/searcher/venues/family-owned-action.ts",
+        "listener/src/searcher/venues/funding-capability.ts",
+        "listener/src/searcher/venues/goldx-math.ts",
+        "listener/src/searcher/venues/identity.ts",
+        "listener/src/searcher/venues/landed-event-registry.ts",
+        "listener/src/searcher/venues/landed-event-scanner.ts",
+        "listener/src/searcher/venues/landed-pool-discovery.ts",
+        "listener/src/searcher/venues/landed-pool-shared-identity.ts",
+        "listener/src/searcher/venues/mid-readers.ts",
+        "listener/src/searcher/venues/mutation-index.ts",
+        "listener/src/searcher/venues/observed-call-runtime.ts",
+        "listener/src/searcher/venues/observed-call-template.ts",
+        "listener/src/searcher/venues/observed-execution-discovery.ts",
+        "listener/src/searcher/venues/observed-execution-mutation.ts",
+        "listener/src/searcher/venues/observed-execution-owner.ts",
+        "listener/src/searcher/venues/observed-execution-schema.ts",
+        "listener/src/searcher/venues/peapods-math.ts",
+        "listener/src/searcher/venues/pool-adapter-policy.ts",
+        "listener/src/searcher/venues/production-families/activation.ts",
+        "listener/src/searcher/venues/production-families/loader.ts",
+        "listener/src/searcher/venues/production-families/selector-00aeef8a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-013efd8b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-01ec954a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-022c0d9f.production.ts",
+        "listener/src/searcher/venues/production-families/selector-029b2f34.production.ts",
+        "listener/src/searcher/venues/production-families/selector-032d2276.production.ts",
+        "listener/src/searcher/venues/production-families/selector-04e45aaf.production.ts",
+        "listener/src/searcher/venues/production-families/selector-07329bcd.production.ts",
+        "listener/src/searcher/venues/production-families/selector-081579a5.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0ad58d2f.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0b0d9c09.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0b4c7e4d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0c3e4b54.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0e08bda6.production.ts",
+        "listener/src/searcher/venues/production-families/selector-0fbcee6e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-10259f26.production.ts",
+        "listener/src/searcher/venues/production-families/selector-10d1e85c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-11da60b4.production.ts",
+        "listener/src/searcher/venues/production-families/selector-128acb08.production.ts",
+        "listener/src/searcher/venues/production-families/selector-158ef93e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-1a4d01d2.production.ts",
+        "listener/src/searcher/venues/production-families/selector-1c2a0e40.production.ts",
+        "listener/src/searcher/venues/production-families/selector-1d6e11f2.production.ts",
+        "listener/src/searcher/venues/production-families/selector-1d8a7962.production.ts",
+        "listener/src/searcher/venues/production-families/selector-1e1401f8.production.ts",
+        "listener/src/searcher/venues/production-families/selector-20e8c565.production.ts",
+        "listener/src/searcher/venues/production-families/selector-22109682.production.ts",
+        "listener/src/searcher/venues/production-families/selector-24b31a0c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-26441318.production.ts",
+        "listener/src/searcher/venues/production-families/selector-26599850.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2668dfaa.production.ts",
+        "listener/src/searcher/venues/production-families/selector-29910b11.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2adcb0c6.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2b2dfd2c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2bfb780c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2d59d767.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2e1a7d4d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2ebe07c8.production.ts",
+        "listener/src/searcher/venues/production-families/selector-2ec31fbc.production.ts",
+        "listener/src/searcher/venues/production-families/selector-38ed1739.production.ts",
+        "listener/src/searcher/venues/production-families/selector-394747c5.production.ts",
+        "listener/src/searcher/venues/production-families/selector-3bc52842.production.ts",
+        "listener/src/searcher/venues/production-families/selector-3c173a4f.production.ts",
+        "listener/src/searcher/venues/production-families/selector-3df02124.production.ts",
+        "listener/src/searcher/venues/production-families/selector-3edd1128.production.ts",
+        "listener/src/searcher/venues/production-families/selector-3eece7db.production.ts",
+        "listener/src/searcher/venues/production-families/selector-40c10f19.production.ts",
+        "listener/src/searcher/venues/production-families/selector-4232cd63.production.ts",
+        "listener/src/searcher/venues/production-families/selector-441a3e70.production.ts",
+        "listener/src/searcher/venues/production-families/selector-44ee1986.production.ts",
+        "listener/src/searcher/venues/production-families/selector-4515cef3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-474cf53d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-48c89491.production.ts",
+        "listener/src/searcher/venues/production-families/selector-4b3fd148.production.ts",
+        "listener/src/searcher/venues/production-families/selector-4b8a3529.production.ts",
+        "listener/src/searcher/venues/production-families/selector-4d44e663.production.ts",
+        "listener/src/searcher/venues/production-families/selector-50d8cd4b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-52180208.production.ts",
+        "listener/src/searcher/venues/production-families/selector-52bbbe29.production.ts",
+        "listener/src/searcher/venues/production-families/selector-59a87bc1.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5a837efd.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5a88c36a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5b41b908.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5c38449e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5c833bfd.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5c9c18e2.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5cecb5f7.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5dbd6059.production.ts",
+        "listener/src/searcher/venues/production-families/selector-5e5144eb.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6145d1b7.production.ts",
+        "listener/src/searcher/venues/production-families/selector-617ba037.production.ts",
+        "listener/src/searcher/venues/production-families/selector-65b2489b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-66ae5880.production.ts",
+        "listener/src/searcher/venues/production-families/selector-68f30150.production.ts",
+        "listener/src/searcher/venues/production-families/selector-69328dec.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6ad7e8f3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6b1d4db7.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6c08c57e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6d0cb613.production.ts",
+        "listener/src/searcher/venues/production-families/selector-6e553f65.production.ts",
+        "listener/src/searcher/venues/production-families/selector-7237e031.production.ts",
+        "listener/src/searcher/venues/production-families/selector-73088bf7.production.ts",
+        "listener/src/searcher/venues/production-families/selector-7328333b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-750283bc.production.ts",
+        "listener/src/searcher/venues/production-families/selector-75b96abc.production.ts",
+        "listener/src/searcher/venues/production-families/selector-767691e7.production.ts",
+        "listener/src/searcher/venues/production-families/selector-769f8e5d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-7c5e9ea4.production.ts",
+        "listener/src/searcher/venues/production-families/selector-7e3db030.production.ts",
+        "listener/src/searcher/venues/production-families/selector-7eb81bb3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-8033d687.production.ts",
+        "listener/src/searcher/venues/production-families/selector-8201aa3f.production.ts",
+        "listener/src/searcher/venues/production-families/selector-82ad56cb.production.ts",
+        "listener/src/searcher/venues/production-families/selector-836a1040.production.ts",
+        "listener/src/searcher/venues/production-families/selector-8433ea22.production.ts",
+        "listener/src/searcher/venues/production-families/selector-852a12e3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-867904b4.production.ts",
+        "listener/src/searcher/venues/production-families/selector-86b01724.production.ts",
+        "listener/src/searcher/venues/production-families/selector-8d7ef9bb.production.ts",
+        "listener/src/searcher/venues/production-families/selector-8e65b383.production.ts",
+        "listener/src/searcher/venues/production-families/selector-90323177.production.ts",
+        "listener/src/searcher/venues/production-families/selector-91dd7346.production.ts",
+        "listener/src/searcher/venues/production-families/selector-93316212.production.ts",
+        "listener/src/searcher/venues/production-families/selector-94bf804d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-95991276.production.ts",
+        "listener/src/searcher/venues/production-families/selector-95e3c50b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-978d5f79.production.ts",
+        "listener/src/searcher/venues/production-families/selector-9908fc8b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-9d2c110c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-9f40a7b3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a0712d68.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a318c1a4.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a415bcad.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a5841194.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a6220b66.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a6417ed6.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a64833a0.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a6e81533.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a7256d09.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a88f90c1.production.ts",
+        "listener/src/searcher/venues/production-families/selector-a9059cbb.production.ts",
+        "listener/src/searcher/venues/production-families/selector-aa9d21cb.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ad65d76d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-adc9772e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-afb43012.production.ts",
+        "listener/src/searcher/venues/production-families/selector-b08d0333.production.ts",
+        "listener/src/searcher/venues/production-families/selector-b460af94.production.ts",
+        "listener/src/searcher/venues/production-families/selector-b72df5de.production.ts",
+        "listener/src/searcher/venues/production-families/selector-b77d239b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-b9f8aeb2.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ba087652.production.ts",
+        "listener/src/searcher/venues/production-families/selector-bc157ac1.production.ts",
+        "listener/src/searcher/venues/production-families/selector-bc25cf77.production.ts",
+        "listener/src/searcher/venues/production-families/selector-bd6015b4.production.ts",
+        "listener/src/searcher/venues/production-families/selector-bd6d894d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-c2a672e0.production.ts",
+        "listener/src/searcher/venues/production-families/selector-c3b35a7e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-c6a5026a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ca89d04b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-cb495064.production.ts",
+        "listener/src/searcher/venues/production-families/selector-cb70e273.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ce080244.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ce7d6503.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d0137d8d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d01d073a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d04c6983.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d0e30db0.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d3a4acd3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-d5bcb9b5.production.ts",
+        "listener/src/searcher/venues/production-families/selector-db006a75.production.ts",
+        "listener/src/searcher/venues/production-families/selector-dd93f59a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ddc1f59d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-de0e9a3e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-df791e50.production.ts",
+        "listener/src/searcher/venues/production-families/selector-dfcd412e.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e0232b42.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e20c448d.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e24f0884.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e2ad025a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e331d039.production.ts",
+        "listener/src/searcher/venues/production-families/selector-e8eda9df.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ea598cb0.production.ts",
+        "listener/src/searcher/venues/production-families/selector-ee9c79da.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f196187f.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f1dc3cc9.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f2b9fdb8.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f2c07aae.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f340fa01.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f39b5b9b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f3cd914c.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f3fef3a3.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f45346dc.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f4d2d412.production.ts",
+        "listener/src/searcher/venues/production-families/selector-f5720c4a.production.ts",
+        "listener/src/searcher/venues/production-families/selector-fa461e33.production.ts",
+        "listener/src/searcher/venues/production-families/selector-fad3cc4b.production.ts",
+        "listener/src/searcher/venues/production-families/selector-fea53be1.production.ts",
+        "listener/src/searcher/venues/production-families/tracked-sources.ts",
+        "listener/src/searcher/venues/production-family-composition.ts",
+        "listener/src/searcher/venues/production-infra-actions.ts",
+        "listener/src/searcher/venues/production-pool-log-scopes.ts",
+        "listener/src/searcher/venues/production-verified-actors.ts",
+        "listener/src/searcher/venues/psm-math.ts",
+        "listener/src/searcher/venues/recent-log-lookup.ts",
+        "listener/src/searcher/venues/registry-ids.ts",
+        "listener/src/searcher/venues/route-family-manifest.ts",
+        "listener/src/searcher/venues/route-immutable-binding.ts",
+        "listener/src/searcher/venues/route-instance-availability.ts",
+        "listener/src/searcher/venues/route-instance-identity.ts",
+        "listener/src/searcher/venues/route-leg-adapter.ts",
+        "listener/src/searcher/venues/route-leg-registry.ts",
+        "listener/src/searcher/venues/route-observation-identity.ts",
+        "listener/src/searcher/venues/route-state-resources.ts",
+        "listener/src/searcher/venues/runtime-execution.ts",
+        "listener/src/searcher/venues/selector-discovery-rule-hash.ts",
+        "listener/src/searcher/venues/selector-execution-evidence.ts",
+        "listener/src/searcher/venues/selector-execution-keys.ts",
+        "listener/src/searcher/venues/selector-execution-observation.ts",
+        "listener/src/searcher/venues/selector-family-call-folding.ts",
+        "listener/src/searcher/venues/selector-family-definition.ts",
+        "listener/src/searcher/venues/selector-family-module.ts",
+        "listener/src/searcher/venues/selector-native-claim-discovery.ts",
+        "listener/src/searcher/venues/selector-native-claim.ts",
+        "listener/src/searcher/venues/selector-native-credit-definition.ts",
+        "listener/src/searcher/venues/selector-native-credit.ts",
+        "listener/src/searcher/venues/selector-native-definition.ts",
+        "listener/src/searcher/venues/selector-native-discovery.ts",
+        "listener/src/searcher/venues/selector-native-edge-price.ts",
+        "listener/src/searcher/venues/selector-native-execution-param-plan.ts",
+        "listener/src/searcher/venues/selector-native-family.ts",
+        "listener/src/searcher/venues/selector-native-funding-definition.ts",
+        "listener/src/searcher/venues/selector-native-funding.ts",
+        "listener/src/searcher/venues/selector-native-math.ts",
+        "listener/src/searcher/venues/selector-native-pricing-activity.ts",
+        "listener/src/searcher/venues/selector-native-runtime.ts",
+        "listener/src/searcher/venues/selector-native-sql-live-binding.ts",
+        "listener/src/searcher/venues/selector-native-sql-live-materializer.ts",
+        "listener/src/searcher/venues/selector-native-sql-param-guard.ts",
+        "listener/src/searcher/venues/selector-native-sql-param-hints.ts",
+        "listener/src/searcher/venues/selector-native-sql-trial.ts",
+        "listener/src/searcher/venues/selector-native/paid-ranking-contract.ts",
+        "listener/src/searcher/venues/selector-native/paid-ranking-registry.ts",
+        "listener/src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+        "listener/src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+        "listener/src/searcher/venues/selector-program-bindings.ts",
+        "listener/src/searcher/venues/selector-program-role.ts",
+        "listener/src/searcher/venues/selector-source-call-witness-seal.ts",
+        "listener/src/searcher/venues/selector-source-call-witness.ts",
+        "listener/src/searcher/venues/selector-source-graph.ts",
+        "listener/src/searcher/venues/selector-source-identity-seal.ts",
+        "listener/src/searcher/venues/selector-source-identity.ts",
+        "listener/src/searcher/venues/selector-source-issued-route.ts",
+        "listener/src/searcher/venues/selector-source-parameters.ts",
+        "listener/src/searcher/venues/selector-sql-call-witness.ts",
+        "listener/src/searcher/venues/selector-sql-pair-shape.ts",
+        "listener/src/searcher/venues/self-burn-native-math.ts",
+        "listener/src/searcher/venues/settlement-asset-ranking-activity.ts",
+        "listener/src/searcher/venues/sql-edge-price-log-scopes.ts",
+        "listener/src/searcher/venues/staked-usdat-math.ts",
+        "listener/src/searcher/venues/strict-catalog-registry-projection.ts",
+        "listener/src/searcher/venues/swap-family-inventory.ts",
+        "listener/src/searcher/venues/swap-observation.ts",
+        "listener/src/searcher/venues/tx-evidence-nomination.ts",
+        "listener/src/searcher/venues/v2-lineage.ts",
+        "listener/src/searcher/venues/v4-pool-key.ts",
+        "listener/src/searcher/venues/victim-model-registry.ts",
+        "listener/src/searcher/venues/victim-runtime-capability.ts",
+        "listener/src/searcher/venues/victim-runtime-policy.ts",
+        "listener/src/searcher/venues/victim-runtime-shared.ts",
+        "listener/src/searcher/venues/victim-runtime-supervisor.ts",
+        "listener/src/searcher/witness-replay/rule43-candidate-sampler.ts",
+        "listener/src/searcher/witness-replay/witness-replay-runner.ts",
+        "listener/src/searcher/witness-replay/witness-selector.ts",
+        "listener/src/searcher/witness-replay/witness-source-store.ts"
+      ],
+      "loc": 300933,
+      "wave": 1,
+      "readiness": 0,
+      "status": "blocked",
+      "bridge": "napi-rs",
+      "platforms": [
+        "node",
+        "browser"
+      ],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 1379,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:404",
+            "listener/src/searcher/adapter-family-graph-runtime.ts:99",
+            "listener/src/searcher/all-selector-parquet-census.ts:395"
+          ]
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 329,
+          "samples": [
+            "listener/src/searcher/analyze-address-live-coverage.ts:383",
+            "listener/src/searcher/analyze-address-live-coverage.ts:469",
+            "listener/src/searcher/analyze-address-live-coverage.ts:1098"
+          ]
+        },
+        {
+          "risk": "intl",
+          "severity": "high",
+          "count": 279,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:1278",
+            "listener/src/searcher/adapter-family-catalog-publication.ts:584",
+            "listener/src/searcher/adapter-family-catalog-publication.ts:931"
+          ]
+        },
+        {
+          "risk": "dynamic-code",
+          "severity": "high",
+          "count": 27,
+          "samples": [
+            "listener/src/searcher/analyze-address-live-coverage.ts:589",
+            "listener/src/searcher/analyze-selector-funnel.ts:657",
+            "listener/src/searcher/analyze-selector-funnel.ts:670"
+          ]
+        },
+        {
+          "risk": "date-parsing",
+          "severity": "high",
+          "count": 18,
+          "samples": [
+            "listener/src/searcher/competitor-triage.ts:3413",
+            "listener/src/searcher/competitor-triage.ts:3414",
+            "listener/src/searcher/live-run-victim-selector.ts:318"
+          ]
+        },
+        {
+          "risk": "dynamic-regex",
+          "severity": "high",
+          "count": 9,
+          "samples": [
+            "listener/src/searcher/backrun/state-stream-historical-replay.ts:628",
+            "listener/src/searcher/backrun/state-stream-historical-replay.ts:629",
+            "listener/src/searcher/backrun/types.ts:191"
+          ]
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 5625,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:412",
+            "listener/src/searcher/adapter-credit-runtime.ts:532",
+            "listener/src/searcher/adapter-credit-runtime.ts:569"
+          ]
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 5553,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:515",
+            "listener/src/searcher/adapter-credit-runtime.ts:1137",
+            "listener/src/searcher/adapter-credit-runtime.ts:1228"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 4898,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:248",
+            "listener/src/searcher/adapter-credit-runtime.ts:257",
+            "listener/src/searcher/adapter-credit-runtime.ts:268"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 2126,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:723",
+            "listener/src/searcher/adapter-family-catalog-publication.ts:98",
+            "listener/src/searcher/adapter-family-catalog-publication.ts:129"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 1151,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:871",
+            "listener/src/searcher/adapter-credit-runtime.ts:1377",
+            "listener/src/searcher/adapter-family-catalog-publication.ts:572"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 768,
+          "samples": [
+            "listener/src/searcher/adapter-family-discovery-checkpoint.ts:550",
+            "listener/src/searcher/adapter-family-discovery-checkpoint.ts:578",
+            "listener/src/searcher/adapter-family-exact-quote-cache.ts:533"
+          ]
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 81,
+          "samples": [
+            "listener/src/searcher/analyze-selector-funnel.ts:658",
+            "listener/src/searcher/analyze-selector-funnel.ts:660",
+            "listener/src/searcher/analyze-selector-funnel.ts:665"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 69,
+          "samples": [
+            "listener/src/searcher/adapter-runtime-coordinator.ts:1052",
+            "listener/src/searcher/adapter-runtime-coordinator.ts:1059",
+            "listener/src/searcher/adapter-work-intent.ts:319"
+          ]
+        },
+        {
+          "risk": "generators",
+          "severity": "medium",
+          "count": 59,
+          "samples": [
+            "listener/src/searcher/blockscan-bigquery-activity.ts:93",
+            "listener/src/searcher/blockscan-effective-mid.ts:226",
+            "listener/src/searcher/blockscan-effective-mid.ts:229"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 7524,
+          "samples": [
+            "listener/src/searcher/adapter-credit-runtime.ts:229",
+            "listener/src/searcher/adapter-credit-runtime.ts:242",
+            "listener/src/searcher/adapter-credit-runtime.ts:244"
+          ]
+        },
+        {
+          "risk": "number-semantics",
+          "severity": "low",
+          "count": 1342,
+          "samples": [
+            "listener/src/searcher/all-selector-parquet-census.ts:357",
+            "listener/src/searcher/all-selector-parquet-census.ts:388",
+            "listener/src/searcher/all-selector-parquet-census.ts:391"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 1157,
+          "samples": [
+            "listener/src/searcher/adapter-runtime-coordinator.ts:321",
+            "listener/src/searcher/adapter-runtime-coordinator.ts:327",
+            "listener/src/searcher/adapter-runtime-coordinator.ts:340"
+          ]
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 1046,
+          "samples": [
+            "listener/src/searcher/adapter-family-discovery-checkpoint.ts:824",
+            "listener/src/searcher/adapter-family-discovery-checkpoint.ts:825",
+            "listener/src/searcher/adapter-family-discovery-checkpoint.ts:878"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "listener/src/adapters/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "ethers",
+        "typescript",
+        "ws"
+      ],
+      "direct_tests": 550,
+      "fan_in": 3,
+      "density": 2.3,
+      "priority": 24,
+      "exports": 2249,
+      "bridgeable": 935,
+      "parse_errors": 0,
+      "notes": [
+        "Uses dynamic code (eval, code built at runtime or computed imports).",
+        "1 npm dependency not in the crate table: check it by hand.",
+        "loadNonStandaloneSelectors: `configPath` is decoded inside (JSON.parse(readFileSync(configPath, \"utf8\")), listener/src/searcher/all-selector-parquet-census.ts:81): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadAllSelectorCensus: `filePath` is decoded inside (JSON.parse(readFileSync(filePath, \"utf8\")), listener/src/searcher/all-selector-parquet-census.ts:98): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "decodeFlightRecorderSegment: `buf` is decoded inside (JSON.parse(payloadRaw.toString(\"utf8\")), listener/src/searcher/backrun/victim-flight-recorder.ts:357): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "blindProductionCalldataSha256: `calldata` is decoded inside (Buffer.from(calldata.slice(2), \"hex\"), listener/src/searcher/blind-production-audit.ts:327): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "parseAtBlockJson: `value` is decoded inside (JSON.parse(value, (_key, v) => { if (v?.$type === \"bigint\") return BigInt(v.v..., listener/src/searcher/blockscan-at-block-cli.ts:328): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "parseHistoricalExecutorRuntimeCode: `bytes` is decoded inside (JSON.parse(bytes), listener/src/searcher/blockscan-at-block-cli.ts:343): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "runAtBlock: `argv` is decoded inside (JSON.parse(readFileSync(resolve(dirname(args.prices), \"input.json\"), \"utf8\")), listener/src/searcher/blockscan-at-block-cli.ts:556): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "historicalLiveConfig: `bytes` is decoded inside (JSON.parse(bytes), listener/src/searcher/blockscan-at-block-history.ts:34): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "historicalExperimentReverts: `path` is decoded inside (JSON.parse(bytes.toString()), listener/src/searcher/blockscan-at-block-history.ts:43): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readHistoricalLiveMids: `manifestPath` is decoded inside (JSON.parse(manifestBytes.toString()), listener/src/searcher/blockscan-at-block-history.ts:74): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readHistoricalLiveMids: `readyBytes` is decoded inside (JSON.parse(readyBytes.toString()), listener/src/searcher/blockscan-at-block-history.ts:100): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "historicalRejectedRoutes: `bytes` is decoded inside (JSON.parse(bytes), listener/src/searcher/blockscan-at-block-history.ts:154): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readHistoricalBenchmarkBaseline: `path` is decoded inside (JSON.parse(readFileSync(path, \"utf8\")), listener/src/searcher/blockscan-historical-benchmark.ts:73): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readCompatibleStartupTable: `compatibilityPath` is decoded inside (JSON.parse(bytes.toString(\"utf8\")), listener/src/searcher/blockscan-startup-table-cli.ts:57): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readStartupTable: `path` is decoded inside (JSON.parse(bytes.toString(\"utf8\")), listener/src/searcher/blockscan-startup-table-cli.ts:190): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadBlockScanViewOverrides: `path` is decoded inside (JSON.parse(raw), listener/src/searcher/blockscan-view-overrides.ts:21): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "calculateReadyRuleDefinitions: `input` is decoded inside (JSON.parse(await readFile(resolve(input.rootDirectory, file), \"utf8\")), listener/src/searcher/build-ready-rule-bindings.ts:46): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "evaluateClaimGate3: `input` is decoded inside (JSON.parse(readFileSync(input.cacheFilePath, \"utf8\")), listener/src/searcher/claim/claim-acceptance-gates.ts:1387): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readClaimRule43CausalCache: `filePath` is decoded inside (JSON.parse(readFileSync(filePath, \"utf8\")), listener/src/searcher/claim/claim-rule4-causal-replay.ts:100): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "computeTemplateCodeHash: `runtimeBytecodeHex` is decoded inside (Buffer.from(clean, \"hex\"), listener/src/searcher/claim/claim-touch-bindings.ts:97): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "extractClaimTouchBindings: `input` is decoded inside (JSON.parse(readFileSync(traceCachePath, \"utf8\")), listener/src/searcher/claim/claim-touch-bindings.ts:345): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readWarmPoolStateSync: `stateFilePath` is decoded inside (JSON.parse(fs.readFileSync(stateFilePath, \"utf8\")), listener/src/searcher/colab-warm-pool.ts:455): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "resolveBuilderLabelFromBlock: `extraDataHex` is decoded inside (Buffer.from(extraDataHex.slice(2), \"hex\"), listener/src/searcher/competitor-triage.ts:1242): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadForceIncludePoolIds: `path` is decoded inside (JSON.parse(readFileSync(path, \"utf8\")), listener/src/searcher/force-include.ts:24): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadForceIncludeRouters: `path` is decoded inside (JSON.parse(readFileSync(path, \"utf8\")), listener/src/searcher/force-include.ts:50): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "resolveLiveRunReleaseLock: `input` is decoded inside (JSON.parse( execFileSync( \"sudo\", [ \"-n\", \"python3\", \"-c\", SUDO_LIVE_RUN_RELE..., listener/src/searcher/live-dryrun-replay-cli.ts:2438): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadCatalogMetadataForRun: `input` is decoded inside (JSON.parse(readFileSync(cfgPath, \"utf8\")), listener/src/searcher/live-run-gap-report.ts:823): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "openObservedCallBootstrapContext: `input` is decoded inside (JSON.parse(readFileSync(rpcFile, \"utf8\")), listener/src/searcher/observed-call-bootstrap-context.ts:62): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "runObservedCallProbes: `input` is decoded inside (JSON.parse(JSON.stringify(input.templates)), listener/src/searcher/observed-call-probes.ts:169): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "parseMevShareSsePayload: `rawJson` is decoded inside (JSON.parse(rawJson), listener/src/searcher/orderflow/mev-share-source.ts:103): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "encodeOrderflowRecord: `rec` is decoded inside (Buffer.from(rec.runIdHash64, \"hex\"), listener/src/searcher/orderflow/observed-orderflow-journal.ts:380): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readParquetStoreManifest: `storeUri` is decoded inside (JSON.parse(raw.toString(\"utf8\")), listener/src/searcher/parquet-trace-engine.ts:294): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadPinnedWarmPools: `path` is decoded inside (JSON.parse(readFileSync(path, \"utf8\")), listener/src/searcher/pinned-warm-pools.ts:36): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "parsePoolUniverseJson: `raw` is decoded inside (JSON.parse(raw), listener/src/searcher/pool-universe.ts:147): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadPoolUniverseGeneratedAt: `path` is decoded inside (JSON.parse(readFileSync(path, \"utf8\")), listener/src/searcher/pool-universe.ts:213): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadPoolUniverseCoverageMetadata: `path` is decoded inside (JSON.parse(raw), listener/src/searcher/pool-universe.ts:239): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readSealedReleaseActivation: `releaseDir` is decoded inside (JSON.parse(readFileSync(activationPath, \"utf8\")), listener/src/searcher/production-startup-package.mjs:867): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readSealedReleaseStartupRevertFilter: `releaseDir` is decoded inside (JSON.parse(readFileSync(releaseJson, \"utf8\")), listener/src/searcher/production-startup-package.mjs:1022): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readAcceptanceReceipt: `receiptPath` is decoded inside (JSON.parse(readFileSync(full, \"utf8\")), listener/src/searcher/protocol-acceptance-guard-core.mjs:398): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "sealReadyRuleBindings: `value` is decoded inside (JSON.parse(JSON.stringify({ ...value, fingerprint: hash(value) })), listener/src/searcher/ready-rule-bindings.ts:20): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "migrateReadyRules: `input` is decoded inside (JSON.parse(await readFile(resolve(release, artifactFile), \"utf8\")), listener/src/searcher/ready-rule-migration-cli.ts:45): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readRule43CausalCache: `filePath` is decoded inside (JSON.parse(readFileSync(filePath, \"utf8\")), listener/src/searcher/rule4-causal-precision-replay.ts:185): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "decodeRule43BatchReturnData: `returnDataHex` is decoded inside (Buffer.from(returnDataHex.slice(2), \"hex\"), listener/src/searcher/rule4-causal-precision-replay.ts:251): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "exportAndUnpackLiveSnapshot: `input` is decoded inside (JSON.parse(readFileSync(manifestPath, \"utf8\")), listener/src/searcher/runtime/live-snapshot-client.ts:665): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "runPhysicalParityParquetScan: `options` is decoded inside (JSON.parse(await fsp.readFile(options.compareBaselinePath, \"utf8\")), listener/src/searcher/selector-parity-physical-exclusion.ts:188): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "batchCheckCodePresence: `input` is decoded inside (Buffer.from(raw.slice(2), \"hex\"), listener/src/searcher/simulator/acceptance-batch-rpc.ts:232): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "encodeBatchTraceCalldata: `items` is decoded inside (Buffer.from(it.to.slice(2), \"hex\"), listener/src/searcher/simulator/acceptance-batch-rpc.ts:648): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadNodeFundingCacheFromFile: `filePath` is decoded inside (JSON.parse(readFileSync(filePath, \"utf8\")), listener/src/searcher/simulator/node-input-funding.ts:132): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "readStateStreamJournalSegmentsNative: `firstSegmentPath` is decoded inside (JSON.parse(raw), listener/src/searcher/simulator/rust-revm-state-bridge.ts:2689): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "replayRecordedJsonlSegmentsNative: `firstSegmentPath` is decoded inside (JSON.parse(raw), listener/src/searcher/simulator/rust-revm-state-bridge.ts:2706): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "replayBlockFramesBinNative: `payload` is decoded inside (JSON.parse(addon.replayBlockFramesBin(buf)), listener/src/searcher/simulator/rust-revm-state-bridge.ts:2719): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "getStateStreamRuntimeStatsNative: `options` is decoded inside (JSON.parse( addon.getStateStreamRuntimeStats(options !== undefined ? JSON.str..., listener/src/searcher/simulator/rust-revm-state-bridge.ts:2729): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "decodeStartupBatchReturnData: `returnDataHex` is decoded inside (Buffer.from(returnDataHex.slice(2), \"hex\"), listener/src/searcher/simulator/startup-prefix-batch-probe.ts:355): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadSqlPriceEdges: `manifestPath` is decoded inside (JSON.parse(await readFile(manifestPath, \"utf8\")), listener/src/searcher/sql-edge-price-index.ts:98): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "resolveVerifiedOfflineOracleTouchFacts: `input` is decoded inside (JSON.parse(readFileSync(cachePath, \"utf8\")), listener/src/searcher/sql-oracle-touch-dependencies.ts:974): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "resolveVerifiedOfflineTraceProbeCalls: `input` is decoded inside (JSON.parse(readFileSync(cachePath, \"utf8\")), listener/src/searcher/sql-oracle-touch-dependencies.ts:1768): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadSqlImmutableTopologyCache: `cacheFile` is decoded inside (JSON.parse(readFileSync(trimmed, \"utf8\")), listener/src/searcher/sql-startup-price-input.ts:49): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "expandConversionAdmission: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-conversion-admission.ts:166): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeCreditDomain: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-credit-domain.ts:166): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "expandConversionDefinition: `definition` is decoded inside (JSON.parse(JSON.stringify(definition)), listener/src/searcher/venues/declarative-definition.ts:23): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeDiscovery: `definition` is decoded inside (JSON.parse(JSON.stringify(definition)), listener/src/searcher/venues/declarative-discovery.ts:108): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeIdentity: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-identity.ts:94): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "dormantDeclarativeModuleSource: `input` is decoded inside (JSON.parse(input.source), listener/src/searcher/venues/declarative-module-dependencies.ts:50): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeOracleVictim: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-oracle-victim.ts:118): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeReadFlow: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-read-flow.ts:79): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeTrialState: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-trial-state.ts:88): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "compileDeclarativeValues: `raw` is decoded inside (JSON.parse(JSON.stringify(raw)), listener/src/searcher/venues/declarative-values.ts:43): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "selectorNativeCandidateFromCensus: `census` is decoded inside (JSON.parse(JSON.stringify(census)), listener/src/searcher/venues/selector-native-discovery.ts:181): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "selectorNativeFundingCandidateFromCensus: `census` is decoded inside (JSON.parse(JSON.stringify(census)), listener/src/searcher/venues/selector-native-funding-definition.ts:365): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "loadV2Lineages: `path` is decoded inside (JSON.parse(readFileSync(absolute, \"utf8\")), listener/src/searcher/venues/v2-lineage.ts:97): generated strings may miss cases that depend on the decoded content. Record real payloads with `--inputs`.",
+        "179 imports use aliases or virtual modules and were not followed.",
+        "One unit with `listener/src/searcher/backrun/`, `listener/src/searcher/claim/`, `listener/src/searcher/detector/`, `listener/src/searcher/execution/`, `listener/src/searcher/generated/`, `listener/src/searcher/orderflow/`, `listener/src/searcher/planner/`, `listener/src/searcher/runtime/`, `listener/src/searcher/simulator/`, `listener/src/searcher/solver/`, `listener/src/searcher/templates/`, `listener/src/searcher/venues/`, `listener/src/searcher/venues/production-families/`, `listener/src/searcher/venues/selector-native/`, `listener/src/searcher/venues/selector-native/selector-022c0d9f-family/`, `listener/src/searcher/venues/selector-native/selector-48c89491-family/`, `listener/src/searcher/witness-replay/`: they import each other, so they are ported together.",
+        "Imports `listener/src/adapters/`, `listener/src/compiler.ts`, `listener/src/encoder.ts`, `listener/src/shared/`, `listener/src/shared/adapters/`, `listener/src/shared/compiler/`, `listener/src/shared/constants/`, `listener/src/shared/rpc/`, `listener/src/shared/state/`, `listener/src/submitter.ts`, `scripts/`, `scripts/selector-sql-sources/`, which this plan leaves out: plan them with `--include` if the port needs them.",
+        "550 test files import it directly.",
+        "`blindResolvedRuntimeEnvironment` is defined twice. Check `listener/src/searcher/blind-production-runtime.ts:66` and `listener/src/searcher/blind-production-sanitize.ts:11` before bridging the unit.",
+        "Imports `listener/src/adapters/`: port it first, or port them together."
+      ],
+      "merged": [
+        "listener/src/searcher/backrun/",
+        "listener/src/searcher/claim/",
+        "listener/src/searcher/detector/",
+        "listener/src/searcher/execution/",
+        "listener/src/searcher/generated/",
+        "listener/src/searcher/orderflow/",
+        "listener/src/searcher/planner/",
+        "listener/src/searcher/runtime/",
+        "listener/src/searcher/simulator/",
+        "listener/src/searcher/solver/",
+        "listener/src/searcher/templates/",
+        "listener/src/searcher/venues/",
+        "listener/src/searcher/venues/production-families/",
+        "listener/src/searcher/venues/selector-native/",
+        "listener/src/searcher/venues/selector-native/selector-022c0d9f-family/",
+        "listener/src/searcher/venues/selector-native/selector-48c89491-family/",
+        "listener/src/searcher/witness-replay/"
+      ]
+    },
+    {
+      "id": "listener/src/searcher/live-backends/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/searcher/live-backends/revm-live-backend.ts",
+        "listener/src/searcher/live-backends/victim-overlay.ts"
+      ],
+      "loc": 599,
+      "wave": 2,
+      "readiness": 47,
+      "status": "caution",
+      "bridge": "napi-rs",
+      "platforms": [
+        "node"
+      ],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 4,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:321",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:356",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:456"
+          ]
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 48,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:70",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:71",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:81"
+          ]
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 7,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:57",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:216",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:274"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 4,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:395",
+            "listener/src/searcher/live-backends/victim-overlay.ts:63",
+            "listener/src/searcher/live-backends/victim-overlay.ts:90"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:318",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:319"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "listener/src/searcher/live-backends/victim-overlay.ts:128"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "listener/src/searcher/live-backends/victim-overlay.ts:28"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 16,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:76",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:99",
+            "listener/src/searcher/live-backends/revm-live-backend.ts:120"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 2,
+          "samples": [
+            "listener/src/searcher/live-backends/revm-live-backend.ts:537",
+            "listener/src/searcher/live-backends/victim-overlay.ts:82"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "listener/src/adapters/",
+        "listener/src/searcher/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "ethers"
+      ],
+      "direct_tests": 5,
+      "fan_in": 0,
+      "density": 2.2,
+      "priority": 52,
+      "exports": 5,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "No export can be bridged. Class `RevmLiveBackend` stays in TypeScript/JavaScript (public field `kind`, public parameter properties, async or generator method `prepareVictimState`, async or generator method `warmHotPools`, async or generator method `warmPrepareState`, async or generator method `quote`, async or generator method `call`, async or generator method `simulate`). Expose the logic through a function that takes and returns plain data.",
+        "1 npm dependency not in the crate table: check it by hand.",
+        "Imports `listener/src/shared/compiler/`, which this plan leaves out: plan it with `--include` if the port needs it.",
+        "5 test files import it directly.",
+        "Check the runtime boundary with `listener/src/adapters/`, `listener/src/searcher/` before porting."
+      ]
+    },
+    {
+      "id": "listener/src/searcher/templates/family-plugin/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/searcher/templates/family-plugin/skeleton.ts"
+      ],
+      "loc": 26,
+      "wave": 2,
+      "readiness": 96,
+      "status": "ready",
+      "bridge": "napi-rs",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "listener/src/searcher/templates/family-plugin/skeleton.ts:11",
+            "listener/src/searcher/templates/family-plugin/skeleton.ts:14",
+            "listener/src/searcher/templates/family-plugin/skeleton.ts:15"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "listener/src/searcher/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 0,
+      "density": 0.0,
+      "priority": 59,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `listener/src/searcher/` before porting."
+      ]
+    },
+    {
+      "id": "listener/src/searcher/venues/local-state-models/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/searcher/venues/local-state-models/resources.ts",
+        "listener/src/searcher/venues/local-state-models/v3-state.ts"
+      ],
+      "loc": 47,
+      "wave": 2,
+      "readiness": 97,
+      "status": "ready",
+      "bridge": "napi-rs",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "listener/src/searcher/venues/local-state-models/v3-state.ts:22"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "listener/src/searcher/venues/local-state-models/v3-state.ts:33"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 3,
+          "samples": [
+            "listener/src/searcher/venues/local-state-models/resources.ts:3",
+            "listener/src/searcher/venues/local-state-models/v3-state.ts:20",
+            "listener/src/searcher/venues/local-state-models/v3-state.ts:41"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "listener/src/searcher/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 0,
+      "density": 0.0,
+      "priority": 62,
+      "exports": 7,
+      "bridgeable": 6,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `listener/src/searcher/` before porting."
+      ]
+    },
+    {
+      "id": "listener/src/searcher/venues/token-transfer-semantics/",
+      "package": "mev-listener",
+      "files": [
+        "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts",
+        "listener/src/searcher/venues/token-transfer-semantics/index.ts"
+      ],
+      "loc": 48,
+      "wave": 0,
+      "readiness": 81,
+      "status": "ready",
+      "bridge": "napi-rs",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 7,
+          "samples": [
+            "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:11",
+            "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:13",
+            "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:23"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:19"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 5,
+          "samples": [
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:17",
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:25",
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:27"
+          ]
+        },
+        {
+          "risk": "number-semantics",
+          "severity": "low",
+          "count": 2,
+          "samples": [
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:25",
+            "listener/src/searcher/venues/token-transfer-semantics/index.ts:30"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [
+        "ethers"
+      ],
+      "direct_tests": 0,
+      "fan_in": 0,
+      "density": 16.7,
+      "priority": 58,
+      "exports": 3,
+      "bridgeable": 3,
+      "parse_errors": 0,
+      "notes": [
+        "1 npm dependency not in the crate table: check it by hand.",
+        "Leaf: imports no other unit."
+      ]
+    }
+  ],
+  "start_here": [
+    "listener/src/searcher/venues/token-transfer-semantics/",
+    "listener/src/adapters/"
+  ],
+  "dependencies": [
+    {
+      "name": "ethers",
+      "used_by": 4,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "typescript",
+      "used_by": 1,
+      "crates": "oxc",
+      "fit": "partial",
+      "note": "Parsing is covered. Type checking has no Rust equivalent."
+    },
+    {
+      "name": "ws",
+      "used_by": 1,
+      "crates": "tokio-tungstenite",
+      "fit": "good",
+      "note": ""
+    }
+  ],
+  "whole_app": {
+    "shape": "server",
+    "entry_points": [
+      {
+        "kind": "server",
+        "path": "listener/src/searcher/backrun/historical-victim-rpc.ts",
+        "evidence": "`createServer(` at listener/src/searcher/backrun/historical-victim-rpc.ts:35"
+      },
+      {
+        "kind": "server",
+        "path": "listener/src/searcher/live-dryrun-replay-cli.ts",
+        "evidence": "`.listen(` at listener/src/searcher/live-dryrun-replay-cli.ts:1024"
+      },
+      {
+        "kind": "server",
+        "path": "listener/src/searcher/simulator/acceptance-batch-rpc.ts",
+        "evidence": "`.listen(` at listener/src/searcher/simulator/acceptance-batch-rpc.ts:1316"
+      }
+    ],
+    "dependencies": [
+      {
+        "name": "ethers",
+        "names": [
+          "ethers"
+        ],
+        "declared": true,
+        "used_by": 4,
+        "crates": null,
+        "fit": "unknown",
+        "note": ""
+      },
+      {
+        "name": "typescript",
+        "names": [
+          "typescript"
+        ],
+        "declared": false,
+        "used_by": 1,
+        "crates": "oxc",
+        "fit": "partial",
+        "note": "Parsing is covered. Type checking has no Rust equivalent."
+      },
+      {
+        "name": "ws",
+        "names": [
+          "ws"
+        ],
+        "declared": true,
+        "used_by": 1,
+        "crates": "tokio-tungstenite",
+        "fit": "good",
+        "note": ""
+      }
+    ],
+    "pieces": [
+      {
+        "wave": 0,
+        "units": [
+          "listener/src/adapters/",
+          "listener/src/shared/executor/"
+        ],
+        "loc": 4902,
+        "tangled": true
+      },
+      {
+        "wave": 0,
+        "units": [
+          "listener/src/searcher/venues/token-transfer-semantics/"
+        ],
+        "loc": 48,
+        "tangled": false
+      },
+      {
+        "wave": 1,
+        "units": [
+          "listener/src/searcher/",
+          "listener/src/searcher/backrun/",
+          "listener/src/searcher/claim/",
+          "listener/src/searcher/detector/",
+          "listener/src/searcher/execution/",
+          "listener/src/searcher/generated/",
+          "listener/src/searcher/orderflow/",
+          "listener/src/searcher/planner/",
+          "listener/src/searcher/runtime/",
+          "listener/src/searcher/simulator/",
+          "listener/src/searcher/solver/",
+          "listener/src/searcher/templates/",
+          "listener/src/searcher/venues/",
+          "listener/src/searcher/venues/production-families/",
+          "listener/src/searcher/venues/selector-native/",
+          "listener/src/searcher/venues/selector-native/selector-022c0d9f-family/",
+          "listener/src/searcher/venues/selector-native/selector-48c89491-family/",
+          "listener/src/searcher/witness-replay/"
+        ],
+        "loc": 300933,
+        "tangled": true
+      },
+      {
+        "wave": 2,
+        "units": [
+          "listener/src/searcher/live-backends/"
+        ],
+        "loc": 599,
+        "tangled": false
+      },
+      {
+        "wave": 2,
+        "units": [
+          "listener/src/searcher/templates/family-plugin/"
+        ],
+        "loc": 26,
+        "tangled": false
+      },
+      {
+        "wave": 2,
+        "units": [
+          "listener/src/searcher/venues/local-state-models/"
+        ],
+        "loc": 47,
+        "tangled": false
+      }
+    ],
+    "decisions": [
+      {
+        "id": "D1",
+        "topic": "shape",
+        "question": "The app is a server, entered through listener/src/searcher/backrun/historical-victim-rpc.ts, listener/src/searcher/live-dryrun-replay-cli.ts, listener/src/searcher/simulator/acceptance-batch-rpc.ts. Port every entry point, in that shape?",
+        "recommendation": "Yes: an axum front door (`app front-door`) takes the server over first"
+      },
+      {
+        "id": "D2",
+        "topic": "error text",
+        "question": "`app replay` compares the original's error messages (error bodies) byte for byte. Is their exact wording part of the contract (scripts or users match on it)?",
+        "recommendation": "Keep it exact (the default) when anything reads the messages; otherwise record with `--error-bodies status-only`, so a case that fails with the original's exit code or status passes on other wording"
+      },
+      {
+        "id": "D3",
+        "topic": "blocked listener/src/searcher/",
+        "question": "listener/src/searcher/ is blocked: Uses dynamic code (eval, code built at runtime or computed imports). Rework that part in Rust, or keep the unit outside?",
+        "recommendation": "Research the blocker first; then port it with the piece that uses it"
+      },
+      {
+        "id": "D4",
+        "topic": "dependency ethers",
+        "question": "Which crate replaces ethers (used by 4 units)?",
+        "recommendation": "Research it against primary sources into rust/research/ethers.md before porting what uses it"
+      },
+      {
+        "id": "D5",
+        "topic": "dependency typescript",
+        "question": "typescript maps to oxc only in part (used by 1 unit; Parsing is covered. Type checking has no Rust equivalent). Use it?",
+        "recommendation": "Use oxc, and record cases for the behavior it does not cover"
+      },
+      {
+        "id": "D6",
+        "topic": "tangled units",
+        "question": "listener/src/adapters/, listener/src/shared/executor/ import each other (4902 lines). Port them as one piece?",
+        "recommendation": "Yes: one piece in wave 0, no glue between its parts"
+      },
+      {
+        "id": "D7",
+        "topic": "tangled units",
+        "question": "listener/src/searcher/, listener/src/searcher/backrun/, listener/src/searcher/claim/, listener/src/searcher/detector/, listener/src/searcher/execution/, listener/src/searcher/generated/, listener/src/searcher/orderflow/, listener/src/searcher/planner/, listener/src/searcher/runtime/, listener/src/searcher/simulator/, listener/src/searcher/solver/, listener/src/searcher/templates/, listener/src/searcher/venues/, listener/src/searcher/venues/production-families/, listener/src/searcher/venues/selector-native/, listener/src/searcher/venues/selector-native/selector-022c0d9f-family/, listener/src/searcher/venues/selector-native/selector-48c89491-family/, listener/src/searcher/witness-replay/ import each other (300933 lines). Port them as one piece?",
+        "recommendation": "Yes: one piece in wave 1, no glue between its parts"
+      }
+    ]
+  },
+  "scope": {
+    "mode": "options",
+    "planned_files": 716,
+    "packages": [
+      {
+        "name": "mev-listener",
+        "published": false,
+        "entries": [],
+        "entries_from": [
+          "index"
+        ],
+        "planned": "as asked"
+      }
+    ],
+    "left_out": [
+      {
+        "reason": "excluded",
+        "what": "",
+        "files": 25,
+        "units": 25,
+        "samples": [
+          "listener/src/searcher/venues/selector-native/selector-032d2276-family/",
+          "listener/src/searcher/venues/selector-native/selector-10259f26-family/",
+          "listener/src/searcher/venues/selector-native/selector-1d8a7962-family/",
+          "listener/src/searcher/venues/selector-native/selector-2e1a7d4d-family/",
+          "listener/src/searcher/venues/selector-native/selector-2ec31fbc-family/"
+        ]
+      },
+      {
+        "reason": "not-included",
+        "what": "",
+        "files": 326,
+        "units": 74,
+        "samples": [
+          "analysis/src/ab-canary.ts",
+          "analysis/src/ab-production-evidence.ts",
+          "analysis/src/ab-promotion-close.ts",
+          "analysis/src/ab-resolution-sweep.ts",
+          "analysis/src/actions/"
+        ]
+      }
+    ]
+  },
+  "next": [
+    {
+      "about": "listener/src/searcher/venues/token-transfer-semantics/",
+      "why": "Pick 1 of 2: priority 58, readiness 81, 48 lines, status ready. Runtime wave 0. Review the flagged boundaries before recording.",
+      "undecided": [
+        "No Rust crate is known for `ethers`: find one, or port it first."
+      ],
+      "look_at": [
+        "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:11",
+        "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:13",
+        "listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts:23"
+      ],
+      "plan": {
+        "action": "review",
+        "runtime_wave": 0,
+        "runtime_dependencies": [],
+        "checks": [
+          {
+            "kind": "unknown-package",
+            "unit": "listener/src/searcher/venues/token-transfer-semantics/"
+          }
+        ]
+      }
+    },
+    {
+      "about": "listener/src/adapters/",
+      "why": "Pick 2 of 2: priority 24, readiness 0, 4902 lines, status caution. Runtime wave 0. The import cycle includes `listener/src/shared/executor/`. Review the flagged boundaries before recording.",
+      "undecided": [
+        "Include the omitted runtime imports or document how they will stay in the host.",
+        "Trace one entry through the cycle and test that boundary before splitting it.",
+        "Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "No Rust crate is known for `ethers`: find one, or port it first.",
+        "14 of 54 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why."
+      ],
+      "look_at": [
+        "listener/src/adapters/runtime-amount-program.ts:329",
+        "listener/src/shared/executor/botvm-execution-optimizer.ts:58",
+        "listener/src/adapters/runtime-amount-program.ts:12",
+        "listener/src/adapters/runtime-amount-program.ts:53",
+        "listener/src/adapters/runtime-amount-program.ts:163"
+      ],
+      "plan": {
+        "action": "review",
+        "runtime_wave": 0,
+        "runtime_dependencies": [],
+        "checks": [
+          {
+            "kind": "outside-scope",
+            "unit": "listener/src/adapters/"
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "listener/src/adapters/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "listener/src/adapters/"
+          },
+          {
+            "kind": "state",
+            "unit": "listener/src/adapters/",
+            "at": "listener/src/adapters/runtime-amount-program.ts:329"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "listener/src/adapters/",
+            "at": "listener/src/shared/executor/botvm-execution-optimizer.ts:58"
+          },
+          {
+            "kind": "caution",
+            "unit": "listener/src/adapters/"
+          }
+        ]
+      }
+    },
+    {
+      "about": "listener/src/searcher/venues/local-state-models/",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 2. Check `listener/src/searcher/` first.",
+      "undecided": [
+        "Runtime dependency `listener/src/searcher/`. `blindResolvedRuntimeEnvironment` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Runtime dependency `listener/src/searcher/`. Resolve the blocker or isolate this dependency behind a data-only interface.",
+        "Runtime dependency `listener/src/searcher/`. Resolve the missing imports and check the dependency order again.",
+        "Runtime dependency `listener/src/searcher/`. Include the omitted runtime imports or document how they will stay in the host.",
+        "Runtime dependency `listener/src/searcher/`. Verify the external package boundary before choosing a Rust replacement.",
+        "Runtime dependency `listener/src/searcher/`. Trace one entry through the cycle and test that boundary before splitting it.",
+        "Runtime dependency `listener/src/searcher/`. Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Runtime dependency `listener/src/searcher/`. Check for time or randomness on this path. Pin those inputs before recording.",
+        "Runtime dependency `listener/src/searcher/`. Compare arguments after each call as well as the return value.",
+        "Runtime dependency `listener/src/searcher/`. Capture and compare stdout. Check constructor output separately from class replay.",
+        "1 of 7 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why."
+      ],
+      "look_at": [
+        "listener/src/searcher/blind-production-runtime.ts:66",
+        "listener/src/searcher/blind-production-sanitize.ts:11",
+        "listener/src/searcher/venues/declarative-definition.ts",
+        "listener/src/searcher/adapter-family-discovery-checkpoint.ts:550",
+        "listener/src/searcher/adapter-runtime-coordinator.ts:321"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 2,
+        "runtime_dependencies": [
+          "listener/src/searcher/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/blind-production-runtime.ts:66",
+            "also_at": "listener/src/searcher/blind-production-sanitize.ts:11",
+            "detail": "`blindResolvedRuntimeEnvironment` is defined twice."
+          },
+          {
+            "kind": "blocked",
+            "unit": "listener/src/searcher/"
+          },
+          {
+            "kind": "unresolved",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/venues/declarative-definition.ts"
+          },
+          {
+            "kind": "outside-scope",
+            "unit": "listener/src/searcher/"
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "listener/src/searcher/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "listener/src/searcher/"
+          },
+          {
+            "kind": "state",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/adapter-family-discovery-checkpoint.ts:550"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/adapter-runtime-coordinator.ts:321"
+          },
+          {
+            "kind": "mutation",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/discovery-source-watermark.ts:72"
+          },
+          {
+            "kind": "stdout",
+            "unit": "listener/src/searcher/",
+            "at": "listener/src/searcher/ready-rule-migration-cli.ts:29"
+          },
+          {
+            "kind": "caution",
+            "unit": "listener/src/adapters/"
+          }
+        ]
+      }
+    }
+  ]
+}

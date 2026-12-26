@@ -1,0 +1,792 @@
+# Full-Rust Migration Map (`rust/MAP.md`)
+
+> **Goal**: Single standalone pure-Rust binary `mev-searcher` (`live | replay | accept`) replacing all online TypeScript and N-API bridge code with **zero Node.js fallback**, **zero `napi` crates**, and **100% Stage 0–7 fact-gate parity**.
+>
+> **Pointers (never duplicate)**:
+> - Architecture decisions: [`rust/DECISIONS.md`](./DECISIONS.md) (`ADR-001`..`ADR-012`)
+> - Canonical naming dictionary: [`rust/GLOSSARY.md`](./GLOSSARY.md)
+> - Port & execution rules: [`rust/RULES.md`](./RULES.md) (`R-01`..`R-29`, `E-01`..`E-07`)
+> - Machine-generated analyze plan: [`rust/analyze-plan.md`](./analyze-plan.md) & [`rust/analyze-whole-app.json`](./analyze-whole-app.json)
+> - Obligation scope & evidence: [`rust/obligations-source.toml`](./obligations-source.toml) & [`rust/obligations-evidence.json`](./obligations-evidence.json)
+> - Stage 0 golden baseline: `/opt/mev-cloud/golden-stage0/r20261225-729c7db1/STAGE0_MANIFEST.json` (`729c7db1`)
+>
+> **Audit Totals**: **754** source files accounted for (**723** in initial online scope + **29** newly discovered runtime-imported files outside initial glob + **2** `accept` entrypoint files under `listener/src/searcher/test/`) -> **0 orphans**, **0 unmapped files**.
+
+---
+
+## 1. ADR Index
+
+| ADR | Summary | Status |
+|---|---|---|
+| ADR-001 | Zero transitional Node/N-API fallback shell (skip `app front-door / wire / lift`; freeze `729c7db1`) | accepted |
+| ADR-002 | Live-First synchronized 3-entrypoint single binary (`mev-searcher live \| replay \| accept`) | accepted |
+| ADR-003 | Two-Tier Truth Gates (1:1 `0 wei` physical/contract layers vs 100% winner-superset & dominance `>=`) | accepted |
+| ADR-004 | 9-Crate Cargo workspace split, fast dev/test profiles & audited dependency lock | accepted |
+| ADR-005 | Unconditional `mimalloc::MiMalloc` global allocator in `crates/mev-bin/src/main.rs` | accepted |
+| ADR-006 | Lock-free zero-copy `ArcSwap<BlockSnapshot>` (`Arc<StaticTopology>` + incremental `Arc<QuoteOverlay>`) | accepted |
+| ADR-007 | Tokio isolation, Single-Flight cold-compile, `HOT_POOL` tiered admission & fixed-thread-slot MDBX bounds | accepted |
+| ADR-008 | Mandatory injected `RuntimeClock` & complete single-owner `WaveSink` / `WaveDisposition` | accepted |
+| ADR-009 | Stage 6.5.4 run-directory artifact boundary (8 searcher vs 7 harness), ordered 5-step `SIGTERM` drain | accepted |
+| ADR-010 | Dual-layer `/rust-anything` discipline (global audit + local pure-unit `gate`, merge `core.rs` only) | accepted |
+| ADR-011 | Multi-`/swarm` `git worktree` 1-Crate-1-Author isolation & mandatory Stage 7A 10-second CI | accepted |
+| ADR-012 | Astra 6.3 / Codex 2-round counter-review circuit breaker (Wave R3 & Wave R4) | accepted |
+
+---
+
+## 2. Wave Execution Plan, Claims & Status Ledger
+
+| Wave | Scope & Target Crates / Paths | Owner / Claim | State | Exit Gate |
+|---|---|---|---|---|
+| **Wave R0-A** | Freeze 0-CU Stage 0 golden baseline (`Package A-1/A-2/A-3`, `Package B` 103-block dry-run, `729c7db1` read-only) | `coordinator` / `integrator` | `done` (2026-12-25) | `STAGE0_MANIFEST.json` sealed, `/` `>= 25G` |
+| **Wave R0-A+** | Rescue `<23h` Reth MDBX state (`26708683..26708787`) & recent 100-block unpruned logs to `/mnt/reth/golden-stage0-state/r20261225-729c7db1/` | `claimed by r0-fixture-rescue 2026-12-26 03:46 UTC` | `in-progress` | Bit-exact spot-checks vs `127.0.0.1:8545` + manifest updated |
+| **Wave R0-B (Audit)** | Global `rust-anything analyze --whole-app`, `obligations-source.toml` + `--evidence`, `rust/{MAP,DECISIONS,GLOSSARY,RULES}.md` (only `rust/**`) | `claimed by r0-ra-audit 2026-12-26 03:46 UTC` | `done` (2026-12-26) | Commit on `wt/r0-ra-audit`, 0 orphans, 0 unauthorized waivers/attestations/bindings |
+| **Wave R0-B (Workspace)** | 9-crate root `Cargo.toml` + `Cargo.lock`, unconditional `mimalloc`, Live-First `crates/mev-contracts`, migrate 7 pure-Rust bases (167 tests, 0 `napi`), `crates/mev-bin` 3-entrypoint CLI, `scripts/stage7a-ci.sh` | `claimed by integrator-2 2026-12-26 03:47 UTC` | `in-progress` | `cargo test --workspace`, `clippy -D warnings`, `stage7a-ci.sh` PASS, `@verifier` PASS |
+| **Wave R1** | Stage 1: `crates/mev-selector-vm/` (`w1-selector-vm`), `crates/mev-core/src/{ready,touch}/` (`w1-touch-ready`), `crates/mev-bin/` + `crates/mev-core/src/telemetry/` (`w1-bin-telemetry`) | `open` | `open` | 177/177 family calldata & `amountOut` `0 wei`, `l1FamilyFingerprint` SHA-256 1:1, 100-block `TouchBindings` 1:1, 3-entrypoint compile + Stage 7A |
+| **Wave R2** | Stage 2A+2B: `crates/mev-core/src/pricing/` (`w2-l0-pricing`), `crates/mev-core/src/r2_overlay/` (`w2-r2-overlay`), `crates/mev-streams/src/block_feed/` (`w2-block-feeds`) | `open` | `open` | 103-block `delta-1..139.bin` & R2 `0 wei`, R-25 `H->H+1` force-refresh test, mock Beacon/`newHeads` + reorg + `ArcSwap` `< 20ms` + Stage 7A |
+| **Wave R3** | Stage 3+4: `crates/mev-graph-enum/` (`w3-graph-enum`), `crates/mev-botvm/` (`w3-botvm`), `crates/mev-core/src/accept/` (`w3-accept-core`) + **Astra #1** | `open` | `open` | Zero false drops / zero dirty leaks, 100% winner recall superset, BotVM static bytes 1:1, `accept` `>= 108/126` reading `95,581` edges + Stage 7A + Astra #1 (<=2 rounds) |
+| **Wave R4** | Stage 5+6+6.5: `crates/mev-core/src/{sizing,settlement}/` (`w4-sizing-settle`), `crates/mev-streams/src/orderflow/` (`w4-orderflow`), `crates/mev-submitter/` (`w4-submitter-safety`), `crates/mev-core/src/telemetry/` + `crates/mev-bin/` (`w4-telemetry-bin`) + **Astra #2** | `open` | `open` | Sequential `215/215` `>=` 0 regressions, `wall-1x` 4-metric bid dominance `>=`, 4-channel RLP 1:1, Stage 6.5 safety guards fail-closed, `8/8 ABC_EVIDENCE`, Stage 7A + Astra #2 (<=2 rounds) |
+| **Wave R5** | Stage 7C: 103+ contiguous active blocks `mev-searcher live --dry-run --fresh-prices` under `MemoryMax=24G`, then single-step physical deletion of online TS & N-API bridge | `open` | `open` | `>= 103` blocks, RSS `~2-4 GiB`, `0` OOM, `latency.py / C08 / gap-report-v2 / wide-cap-2000-recall` PASS, user cutover approval |
+
+---
+
+## 3. Global `/rust-anything` Audit Findings: Dependency Gaps, Blockers & Unmapped Files
+
+### 3.1 npm Dependencies Flagged by `rust-anything analyze --whole-app`
+
+| npm Package | Units / Online Files | `analyze` Fit | Resolution in Pure-Rust Workspace |
+|---|---:|---|---|
+| `ethers` (`^6.13.0`) | 4 units / 164 online files | **`unknown`** | Fully decomposed across `alloy-primitives` (`Address::to_checksum`, `U256`, `B256`, `Bytes`, `keccak256`, `create2`), `alloy-dyn-abi` (**with `eip712` feature** for `declarative-runtime-evidence.ts:L93` `verifyTypedData`), `alloy-json-abi` (`Interface`/`Fragment`), `alloy-rlp` (`decodeRlp`), `secp256k1` (`recovery`, including EIP-7702 `verifyAuthorization` in `ethereum-block-activity.ts:L177`), and `reqwest` (`rustls-tls`, `gzip`, `stream`). Replaces `ethers.Wallet \| VoidSigner` with explicit `ExecutionSigner` enum. |
+| `typescript` (`^5.5.0`) | 1 unit / 3 files | **`partial` (`oxc`)** | **NOT needed at online runtime.** Source audit verified `typescript` AST parsing is only invoked by offline build-time manifest tools (`build-family-capability-manifest.ts`, `build-ready-rule-bindings.ts`); online code (`family-capability-shadow.ts`) only has a TypeScript `import type` from `capability-content-hash.ts`. Do NOT add `oxc` to `Cargo.toml`. |
+| `ws` (`^8.21.0`) | 1 unit / 1 file | `good` (`tokio-tungstenite`) | Already locked (`tokio-tungstenite 0.26` with `rustls-tls-webpki-roots` + `rustls` `ring`). |
+
+### 3.2 Newly Discovered Missing Rust Crates & Required Feature Flags (Beyond the 6 Planned)
+
+Beyond the 6 already planned R0-B crates (`alloy-dyn-abi`, `alloy-json-abi`, `reqwest`, `rusqlite`, `clap`, `arc-swap`), whole-app transitive audit of `node:*` built-ins and `ethers` APIs in online code requires locking:
+
+| Crate / Feature | Priority | Exact Online Evidence |
+|---|---|---|
+| **`sha2`** (`0.10`) | **CRITICAL** | `node:crypto` `createHash("sha256")` called **118 times across 71 online files** (`l1FamilyFingerprint`, `runtimeInputEdgeSha256`, `programHash`, `continuationIdentity`, `sql-live-input` / `touch-bindings` / `claim-bindings` SHA-256 verification, `protocol-acceptance-receipt`). `alloy-primitives` provides Keccak-256 only, NOT SHA-256. |
+| **`flate2`** (`1.x`) | **CRITICAL** | `node:zlib` `gzipSync`/`gunzipSync` used in **7 online files** (`victim-flight-recorder.ts`, `live-run-gap-report.ts`, `sql-edge-price-index.ts`, `witness-source-store.ts`, `gzip-json-rpc-provider.ts`, `production-startup-package.mjs`, `protocol-acceptance-test.ts`). |
+| **`uuid`** (`features = ["v4"]`) | **CRITICAL** | `node:crypto` `randomUUID()` called **30 times across online files** (R-15 `replacementUuid` in bundle/relay channels, session IDs, atomic temp file names). |
+| **`tokio` missing features: `"signal"`, `"rt-multi-thread"`, `"io-util"`** | **CRITICAL** | Legacy `listener/rust-enumerator/Cargo.toml` only enabled `["rt", "net", "time", "sync", "macros"]`. `"signal"` is required for Stage 6.5.4 ordered `SIGTERM` shutdown; `"rt-multi-thread"` and `"io-util"` are required for Tokio multi-worker runtime and Beacon SSE streaming. |
+| **`reqwest` required features: `["rustls-tls", "gzip", "stream"]` (`default-features = false`)** | **CRITICAL** | Required for `gzip-json-rpc-provider.ts` compressed RPC payloads and Beacon SSE byte streams with zero OpenSSL linkage. |
+| **`alloy-dyn-abi` required feature: `"eip712"`** | **CRITICAL** | Required for `listener/src/searcher/venues/declarative-runtime-evidence.ts:L93` `verifyTypedData(...)`. |
+| **`indexmap`** (`features = ["serde"]`) | **HIGH** | Required to preserve JS Map/object insertion order where key ordering reaches canonical hashing/serialization (`canonical-value.ts`, `declarative-execution.ts`, `botvm-v4-dynamic-compiler.ts`). |
+| **`chrono`** (`features = ["serde"]`) | **MEDIUM-HIGH** | Zero-panic ISO-8601 UTC formatting (`toISOString()`) and parsing across `live.log`, `state-stream-frames*.jsonl`, `gap-report-v2.json`, `orderflow-journal-close-receipt.json`. |
+| **`regex`** | **MEDIUM** | Standard selector/hex/log pattern matching. **`fancy-regex` is NOT needed**: all 6 online lookaround sites (`ready-selector-census.ts:L127,L226`, `victim-evaluator.ts:L983`, `parquet-edge-touch-bindings.ts:L2449,L2766`, `live-dryrun-replay-cli.ts:L1437`) rewrite trivially into plain string/byte ops. |
+| **`getrandom`** (or `rand`) | **LOW-MEDIUM** | 3 online `randomBytes` call sites (also transitively present via `uuid`/`ring`; declare explicitly if called directly). |
+
+### 3.3 Audited `blocked` Sites & Shape Classification (`analyze-whole-app.json`)
+
+- **Shape (`"server"` -> `"cli"`)**: `analyze --whole-app` detected `"server"` only due to 4 temporary `127.0.0.1` loopback HTTP proxy/caching helpers (`historical-victim-rpc.ts:L35`, `live-dryrun-replay-cli.ts:L1024,L1354`, `acceptance-batch-rpc.ts:L1316`, `state-backend.ts:L1592`) used to wrap Anvil/RPC forks. With in-process MDBX REVM, those loopback servers vanish; the true app shape is a 3-subcommand CLI binary (`live | replay | accept`).
+- **Blocked dynamic code (27 sites in `listener/src/searcher/`)**:
+  - Offline parquet/BigQuery UDFs (`parquet-trace-worker.mjs` `new Function`), offline discovery/funnel/parity/migration CLIs (`analyze-address-live-coverage.ts`, `analyze-selector-funnel.ts`, `parquet-trace-engine.ts`, `sql-incremental-window-cli.ts`, `ready-rule-migration-cli.ts`, `selector-discovery-parity-gate.ts`, `selector-parity-physical-exclusion.ts`, `selector-source-call-witness.ts`, `universe-rebuild-{probe,startup}-cli.ts`, `blockscan-trace-shadow-worker.ts`) remain outside the online hot path.
+  - Online dynamic imports (`venues/production-families/loader.ts:L147`, `production-startup-package.mjs:L66`, `runtime/sql-ready-builder.ts:L239`, `live-dryrun-replay-cli.ts:L2959,L6953`) are fixed-target module loaders replaced in Rust by static modules + declarative JSON loading in `mev-selector-vm`.
+
+### 3.4 Newly Discovered Unmapped Online TS Files Outside Initial Scope (29 + 2 = 31 Files)
+
+Transitive import tracing of `main.ts`, `live-dryrun-replay-cli.ts`, and `protocol-acceptance-{cli,test}.ts` uncovered **29 runtime-imported files** outside `(listener/src/searcher/**, listener/src/shared/executor/**, listener/src/adapters/runtime-amount-program.ts)` PLUS **2 `accept` entrypoint files** inside `listener/src/searcher/test/` (excluded by `**/test/**`). **All 31 are now explicitly mapped in Section 5 below (0 orphans)**:
+- **Wave R2 (`crates/mev-core/src/pricing/`)**: `shared/state/{alchemy-rpc-meter,ethereum-block-activity,state-backend}.ts`, `shared/rpc/{execution-error-classifier,gzip-json-rpc-provider}.ts` (5 files)
+- **Wave R3 (`crates/mev-botvm/`)**: `adapters/{actual-amount-flow,adapter-descriptors,assert-balance,erc20,index,registry,wrap}.ts`, `shared/adapters/index.ts`, `shared/compiler/{compiler,encoder}.ts`, `shared/constants/addresses.ts`, `shared/types/plan.ts`, `listener/src/{compiler,encoder,types}.ts` (15 files)
+- **Wave R3 (`crates/mev-core/src/accept/`)**: `searcher/test/protocol-acceptance-cli.ts`, `searcher/test/protocol-acceptance-test.ts` (2 files)
+- **Wave R4 (`crates/mev-core/src/{sizing,settlement}/`)**: `shared/coinbase-bribe.ts`, `shared/profit-mode.ts` (2 files)
+- **Wave R4 (`crates/mev-submitter/`)**: `shared/{bounded-live-session,builder-observations,fast-native-signer,pinned-wallet-balance,submission-fees,submission-followup}.ts`, `listener/src/submitter.ts` (7 files)
+
+> **Offline-half boundary note**: `parquet-edge-touch-bindings.ts`, `sql-ready-builder.ts`, and `strict-ready-runtime.ts` are imported by `live` ONLY for their read-only sealed artifact loaders (`sql-live-input.json`, `touch-bindings` JSON, Ready packages); their offline builder halves (`colab-*`, `parquet-trace-*`, `parquet-dql-cli.ts`, `sql-incremental-*`, `universe-rebuild-*`) stay offline TS and are NOT ported to Rust.
+
+---
+
+## 4. `/rust-anything` Pure-Unit Roster Per Wave (ADR-010, Local Layer)
+
+Every pure unit below executes: `thin zero-logic adapter.ts` -> `bridge --end-state scaffold` -> `record --pin-clock --inputs <Stage 0>` -> `core.rs` (zero-JSON typed) + `port.rs` -> `diff N/N -> fuzz --keep -> gate` (merge **`core.rs` only**):
+
+| Wave | Target Crate | Pure Deterministic Units for `/rust-anything gate` | State |
+|---|---|---|---|
+| **Wave R1** | `crates/mev-selector-vm/` | `adapter-request-program.ts` (RequestProgram IR), `declarative-execution.ts` (dynamic ABI/error codecs), `declarative-values.ts` (value/create2/packed-keccak evaluator), `call-tree-pool-folding.ts` (pool folding), `identity.ts` + `canonical-value.ts` (`l1FamilyFingerprint` / `semanticDigest` / `programHash`) | `open` |
+| **Wave R2** | `crates/mev-core/src/pricing/` | `blockscan-effective-mid.ts` (partial-fill `<99%` filter & rational token-to-WETH math), `blockscan-live-continuation.ts` (binary delta codec & `continuationIdentity` SHA-256), `shared/state/ethereum-block-activity.ts` (EIP-7702 authorization RLP/sig recovery) | `open` |
+| **Wave R3** | `crates/mev-botvm/` | `shared/executor/amount-rounding.ts`, `shared/executor/botvm-static-lowering.ts`, `shared/executor/botvm-v4-dynamic-compiler.ts` (pure bytecode lowering & offset calculation), `adapters/runtime-amount-program.ts`, `listener/src/encoder.ts` | `open` |
+| **Wave R4** | `crates/mev-core/src/{sizing,settlement}/`, `crates/mev-submitter/` | `execution/execution-settlement.ts`, `execution/disjoint-cycle-packer.ts`, `execution/bundle-router.ts`, `shared/coinbase-bribe.ts` (`0x17` formula), `shared/submission-fees.ts`, 4-channel EIP-1559 RLP / JSON-RPC wire encoders | `open` |
+
+*(Existing 76k-line pure-Rust bases in `mev-revm`, `mev-graph-enum`, `mev-core`, `mev-streams`, `mev-submitter` — including `econ_rules.rs`, `deadline_grid_abi.rs`, `state_stream_codec.rs`, `fast_sign.rs` — already passed Wave A–C `/rust-anything` gates and migrate directly in Wave R0-B.)*
+
+---
+
+## 5. Complete Module-to-Crate Migration Map (All 754 Files — 0 Orphans)
+
+Reachability legend: `L` = live (`main.ts`), `R` = replay (`live-dryrun-replay-cli.ts`), `A` = accept (`protocol-acceptance-{cli,test}.ts`), `-` = dynamically loaded / auxiliary / offline.
+
+### 5.1 Summary by Target Crate / Disposition
+
+| Wave | Target Crate / Path | Owner Role | Files | Total Lines | State |
+|---|---|---|---:|---:|---|
+| **Wave R1** | `crates/mev-selector-vm/` | `w1-selector-vm` | 373 | 85,367 | `open` |
+| **Wave R1** | `crates/mev-core/src/{ready,touch}/` | `w1-touch-ready` | 46 | 24,001 | `open` |
+| **Wave R1->R4** | `crates/mev-bin/` | `w1-bin-telemetry / w4-telemetry-bin` | 3 | 9,885 | `open` |
+| **Wave R1->R4** | `crates/mev-core/src/telemetry/` | `w1-bin-telemetry / w4-telemetry-bin` | 14 | 18,467 | `open` |
+| **Wave R2** | `crates/mev-core/src/pricing/` | `w2-l0-pricing` | 51 | 33,663 | `open` |
+| **Wave R2** | `crates/mev-core/src/r2_overlay/` | `w2-r2-overlay` | 33 | 36,052 | `open` |
+| **Wave R2** | `crates/mev-streams/src/block_feed/` | `w2-block-feeds` | 4 | 1,452 | `open` |
+| **Wave R3** | `crates/mev-graph-enum/` | `w3-graph-enum` | 31 | 18,440 | `open` |
+| **Wave R3** | `crates/mev-botvm/` | `w3-botvm` | 33 | 12,490 | `open` |
+| **Wave R3** | `crates/mev-core/src/accept/` | `w3-accept-core` | 31 | 25,700 | `open` |
+| **Wave R4** | `crates/mev-core/src/{sizing,settlement}/` | `w4-sizing-settle` | 28 | 15,582 | `open` |
+| **Wave R4** | `crates/mev-streams/src/orderflow/` | `w4-orderflow` | 17 | 14,258 | `open` |
+| **Wave R4** | `crates/mev-submitter/` | `w4-submitter-safety` | 18 | 9,111 | `open` |
+| **Wave R5** | `retired-napi-bridge` | `integrator-2` | 4 | 8,061 | `delete in R5` |
+| **Offline / Keep-TS** | `offline-discovery-tooling` | `offline-boundary` | 68 | 41,331 | `out-of-scope (offline TS)` |
+| **TOTAL** | **All scoped + runtime-imported online files (0 orphans)** | — | **754** | **353,860** | — |
+
+### 5.2 Exhaustive File Assignment Roster (754 / 754 Files)
+
+#### `crates/mev-selector-vm/` — Wave R1 (`w1-selector-vm`, 373 files, 85,367 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/adapter-credit-runtime.ts` | 1453 | `L/R/A` |
+| `listener/src/searcher/adapter-family-catalog-publication.ts` | 2684 | `L/R/A` |
+| `listener/src/searcher/adapter-family-discovery-checkpoint.ts` | 1207 | `L/R/A` |
+| `listener/src/searcher/adapter-family-discovery-continuity-composition.ts` | 250 | `-` |
+| `listener/src/searcher/adapter-family-discovery-inventory-enumerator.ts` | 76 | `-` |
+| `listener/src/searcher/adapter-family-discovery-inventory-writer.ts` | 111 | `-` |
+| `listener/src/searcher/adapter-family-exact-quote-cache.ts` | 536 | `L/R/A` |
+| `listener/src/searcher/adapter-family-graph-runtime.ts` | 554 | `L/R/A` |
+| `listener/src/searcher/adapter-family-lifecycle-content-cache.ts` | 369 | `L/R/A` |
+| `listener/src/searcher/adapter-family-observation-shadow-ingress.ts` | 2043 | `-` |
+| `listener/src/searcher/adapter-family-paired-live.ts` | 2482 | `-` |
+| `listener/src/searcher/adapter-family-shadow-catalog-publication.ts` | 1685 | `L/R/A` |
+| `listener/src/searcher/adapter-family-snapshot-inventory-closure.ts` | 1314 | `L/R/A` |
+| `listener/src/searcher/adapter-funding-runtime.ts` | 932 | `L/R/A` |
+| `listener/src/searcher/adapter-request-observation.ts` | 21 | `L/R/A` |
+| `listener/src/searcher/adapter-runtime-coordinator.ts` | 1318 | `L/R/A` |
+| `listener/src/searcher/adapter-work-intent.ts` | 1197 | `L/R/A` |
+| `listener/src/searcher/generated/production-family-entries.generated.ts` | 358 | `L/R/A` |
+| `listener/src/searcher/generated/selector-execution-families.generated.ts` | 180 | `-` |
+| `listener/src/searcher/identity-asset-metadata.ts` | 100 | `L/R/A` |
+| `listener/src/searcher/observed-call-bootstrap-context.ts` | 135 | `-` |
+| `listener/src/searcher/observed-call-evidence.ts` | 352 | `-` |
+| `listener/src/searcher/observed-call-probes.ts` | 195 | `-` |
+| `listener/src/searcher/physical-non-conversion-core.mjs` | 1 | `-` |
+| `listener/src/searcher/production-family-startup-manifest.ts` | 110 | `L` |
+| `listener/src/searcher/reth-adapter-work-runtime.ts` | 1821 | `-` |
+| `listener/src/searcher/strict-catalog-consumer-diagnostic.ts` | 68 | `-` |
+| `listener/src/searcher/strict-central-adapter-runtime.ts` | 1171 | `L/R/A` |
+| `listener/src/searcher/strict-current-runtime-coordinator.ts` | 2573 | `L/R/A` |
+| `listener/src/searcher/strict-edge-collection-policy.ts` | 34 | `L/R/A` |
+| `listener/src/searcher/strict-execution-projection.ts` | 137 | `-` |
+| `listener/src/searcher/strict-family-lifecycle-runner.ts` | 78 | `L/R/A` |
+| `listener/src/searcher/strict-identity-attestation.ts` | 1000 | `-` |
+| `listener/src/searcher/strict-production-family-declarations.ts` | 632 | `L/R/A` |
+| `listener/src/searcher/strict-production-runtime-session.ts` | 2945 | `L/R/A` |
+| `listener/src/searcher/strict-ready-graph-view.ts` | 187 | `L/R/A` |
+| `listener/src/searcher/strict-ready-runtime.ts` | 89 | `L/R/A` |
+| `listener/src/searcher/strict-solver-consumer.ts` | 88 | `-` |
+| `listener/src/searcher/strict-universe-source-fingerprints.ts` | 150 | `-` |
+| `listener/src/searcher/venues/adapter-amount-rejection.ts` | 7 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-family-identifiers.ts` | 37 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-family-plugin.ts` | 5465 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-family-registry.ts` | 1437 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-family-runtime.ts` | 6388 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-request-failure.ts` | 19 | `L/R/A` |
+| `listener/src/searcher/venues/adapter-request-program.ts` | 2076 | `L/R/A` |
+| `listener/src/searcher/venues/address-discovery.ts` | 37 | `-` |
+| `listener/src/searcher/venues/address-fast.ts` | 52 | `L/R/A` |
+| `listener/src/searcher/venues/address-surface-nomination.ts` | 97 | `L/R/A` |
+| `listener/src/searcher/venues/admission.ts` | 22 | `L/R/A` |
+| `listener/src/searcher/venues/badger-sett-withdraw-math.ts` | 275 | `-` |
+| `listener/src/searcher/venues/blockscan-state-capability.ts` | 1743 | `L/R/A` |
+| `listener/src/searcher/venues/blockscan-state-shared.ts` | 406 | `L/R/A` |
+| `listener/src/searcher/venues/call-tree-pool-folding.ts` | 944 | `R` |
+| `listener/src/searcher/venues/candidate-pool-identity.ts` | 40 | `L/R/A` |
+| `listener/src/searcher/venues/canonical-value.ts` | 141 | `L/R/A` |
+| `listener/src/searcher/venues/capability.ts` | 245 | `L/R/A` |
+| `listener/src/searcher/venues/capture-materialization.ts` | 656 | `L/R/A` |
+| `listener/src/searcher/venues/compound-ctoken-math.ts` | 154 | `-` |
+| `listener/src/searcher/venues/curve-assets.ts` | 26 | `L/R/A` |
+| `listener/src/searcher/venues/curve-state-codec.ts` | 121 | `L/R/A` |
+| `listener/src/searcher/venues/curve-underlying.ts` | 519 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-byte-layout.ts` | 96 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-bytecode.ts` | 171 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-call-codec.ts` | 305 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-callback-frames.ts` | 510 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-callback.ts` | 239 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-claim-proof.ts` | 627 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-conversion-admission.ts` | 222 | `-` |
+| `listener/src/searcher/venues/declarative-credit-domain.ts` | 335 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-definition.ts` | 59 | `-` |
+| `listener/src/searcher/venues/declarative-discovery.ts` | 648 | `-` |
+| `listener/src/searcher/venues/declarative-event-codec.ts` | 79 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-execution.ts` | 1508 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-identity.ts` | 126 | `-` |
+| `listener/src/searcher/venues/declarative-immutable-topology.ts` | 250 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-immutable.ts` | 57 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-instance-evidence.ts` | 57 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-math.ts` | 51 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-modules.ts` | 134 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-multicall-proof.ts` | 29 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-mutation-key.ts` | 132 | `-` |
+| `listener/src/searcher/venues/declarative-nomination.ts` | 68 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-oracle-victim.ts` | 168 | `-` |
+| `listener/src/searcher/venues/declarative-pricing-projection.ts` | 56 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-protocol-domain.ts` | 19 | `-` |
+| `listener/src/searcher/venues/declarative-quote-proof.ts` | 368 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-read-flow.ts` | 227 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-recent-call-nomination.ts` | 54 | `-` |
+| `listener/src/searcher/venues/declarative-runtime-evidence.ts` | 191 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-runtime-math.ts` | 164 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-simulation.ts` | 201 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-swap-domain.ts` | 299 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-trial-state.ts` | 192 | `-` |
+| `listener/src/searcher/venues/declarative-types.ts` | 167 | `-` |
+| `listener/src/searcher/venues/declarative-value-validation.ts` | 237 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-values.ts` | 329 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-variant.ts` | 171 | `-` |
+| `listener/src/searcher/venues/declarative-verified-getter-decode.ts` | 82 | `L/R/A` |
+| `listener/src/searcher/venues/family-capability-catalog.ts` | 765 | `L/R/A` |
+| `listener/src/searcher/venues/family-capability-shadow.ts` | 584 | `L/R/A` |
+| `listener/src/searcher/venues/family-owned-action.ts` | 342 | `L/R/A` |
+| `listener/src/searcher/venues/funding-capability.ts` | 251 | `L/R/A` |
+| `listener/src/searcher/venues/goldx-math.ts` | 62 | `-` |
+| `listener/src/searcher/venues/identity.ts` | 1298 | `L/R/A` |
+| `listener/src/searcher/venues/landed-event-registry.ts` | 603 | `L/R/A` |
+| `listener/src/searcher/venues/landed-event-scanner.ts` | 80 | `-` |
+| `listener/src/searcher/venues/landed-pool-discovery.ts` | 1853 | `L/R/A` |
+| `listener/src/searcher/venues/landed-pool-shared-identity.ts` | 682 | `L/R/A` |
+| `listener/src/searcher/venues/mid-readers.ts` | 324 | `L/R/A` |
+| `listener/src/searcher/venues/mutation-index.ts` | 71 | `-` |
+| `listener/src/searcher/venues/observed-call-runtime.ts` | 177 | `-` |
+| `listener/src/searcher/venues/observed-call-template.ts` | 231 | `-` |
+| `listener/src/searcher/venues/observed-execution-discovery.ts` | 125 | `-` |
+| `listener/src/searcher/venues/observed-execution-mutation.ts` | 75 | `L/R/A` |
+| `listener/src/searcher/venues/observed-execution-owner.ts` | 138 | `-` |
+| `listener/src/searcher/venues/observed-execution-schema.ts` | 76 | `-` |
+| `listener/src/searcher/venues/peapods-math.ts` | 139 | `-` |
+| `listener/src/searcher/venues/pool-adapter-policy.ts` | 45 | `L/R/A` |
+| `listener/src/searcher/venues/production-families/activation.ts` | 57 | `L/R/A` |
+| `listener/src/searcher/venues/production-families/loader.ts` | 382 | `L/R/A` |
+| `listener/src/searcher/venues/production-families/tracked-sources.ts` | 70 | `L/R/A` |
+| `listener/src/searcher/venues/production-family-composition.ts` | 157 | `L/R/A` |
+| `listener/src/searcher/venues/production-infra-actions.ts` | 39 | `L/R/A` |
+| `listener/src/searcher/venues/production-pool-log-scopes.ts` | 771 | `L/R/A` |
+| `listener/src/searcher/venues/production-verified-actors.ts` | 5 | `L/R/A` |
+| `listener/src/searcher/venues/psm-math.ts` | 145 | `-` |
+| `listener/src/searcher/venues/recent-log-lookup.ts` | 69 | `-` |
+| `listener/src/searcher/venues/registry-ids.ts` | 141 | `L/R/A` |
+| `listener/src/searcher/venues/route-family-manifest.ts` | 87 | `-` |
+| `listener/src/searcher/venues/route-immutable-binding.ts` | 174 | `L/R/A` |
+| `listener/src/searcher/venues/route-instance-availability.ts` | 22 | `L/R/A` |
+| `listener/src/searcher/venues/route-instance-identity.ts` | 305 | `L/R/A` |
+| `listener/src/searcher/venues/route-leg-adapter.ts` | 681 | `L/R/A` |
+| `listener/src/searcher/venues/route-leg-registry.ts` | 337 | `L/R/A` |
+| `listener/src/searcher/venues/route-observation-identity.ts` | 27 | `L/R/A` |
+| `listener/src/searcher/venues/route-state-resources.ts` | 53 | `L/R/A` |
+| `listener/src/searcher/venues/runtime-execution.ts` | 64 | `L/R/A` |
+| `listener/src/searcher/venues/selector-discovery-rule-hash.ts` | 100 | `L/R/A` |
+| `listener/src/searcher/venues/selector-execution-evidence.ts` | 188 | `L/R/A` |
+| `listener/src/searcher/venues/selector-execution-keys.ts` | 242 | `L/R/A` |
+| `listener/src/searcher/venues/selector-execution-observation.ts` | 137 | `L/R/A` |
+| `listener/src/searcher/venues/selector-family-call-folding.ts` | 145 | `R` |
+| `listener/src/searcher/venues/selector-family-definition.ts` | 35 | `L/R/A` |
+| `listener/src/searcher/venues/selector-family-module.ts` | 66 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native/paid-ranking-contract.ts` | 8 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native/paid-ranking-registry.ts` | 10 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts` | 45 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts` | 56 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-claim-discovery.ts` | 98 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-claim.ts` | 442 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-credit-definition.ts` | 84 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-credit.ts` | 329 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-definition.ts` | 1612 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-discovery.ts` | 342 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-edge-price.ts` | 175 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-execution-param-plan.ts` | 320 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-family.ts` | 275 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-funding-definition.ts` | 402 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-funding.ts` | 281 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-math.ts` | 36 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-pricing-activity.ts` | 193 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-runtime.ts` | 419 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-sql-live-binding.ts` | 65 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-sql-live-materializer.ts` | 296 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-sql-param-guard.ts` | 41 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-sql-param-hints.ts` | 237 | `L/R/A` |
+| `listener/src/searcher/venues/selector-native-sql-trial.ts` | 299 | `L/R/A` |
+| `listener/src/searcher/venues/selector-program-bindings.ts` | 463 | `L/R/A` |
+| `listener/src/searcher/venues/selector-program-role.ts` | 76 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-call-witness-seal.ts` | 75 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-call-witness.ts` | 135 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-graph.ts` | 86 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-identity-seal.ts` | 131 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-identity.ts` | 436 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-issued-route.ts` | 243 | `L/R/A` |
+| `listener/src/searcher/venues/selector-source-parameters.ts` | 38 | `L/R/A` |
+| `listener/src/searcher/venues/selector-sql-call-witness.ts` | 63 | `L/R/A` |
+| `listener/src/searcher/venues/selector-sql-pair-shape.ts` | 275 | `L/R/A` |
+| `listener/src/searcher/venues/self-burn-native-math.ts` | 92 | `-` |
+| `listener/src/searcher/venues/settlement-asset-ranking-activity.ts` | 24 | `L/R/A` |
+| `listener/src/searcher/venues/sql-edge-price-log-scopes.ts` | 194 | `L/R/A` |
+| `listener/src/searcher/venues/staked-usdat-math.ts` | 69 | `-` |
+| `listener/src/searcher/venues/strict-catalog-registry-projection.ts` | 1240 | `L/R/A` |
+| `listener/src/searcher/venues/swap-family-inventory.ts` | 181 | `-` |
+| `listener/src/searcher/venues/swap-observation.ts` | 342 | `L/R/A` |
+| `listener/src/searcher/venues/token-transfer-semantics/btb-bear.ts` | 27 | `-` |
+| `listener/src/searcher/venues/token-transfer-semantics/index.ts` | 35 | `-` |
+| `listener/src/searcher/venues/tx-evidence-nomination.ts` | 231 | `-` |
+| `listener/src/searcher/venues/v2-lineage.ts` | 239 | `L/R/A` |
+| `listener/src/searcher/venues/v4-pool-key.ts` | 104 | `L/R/A` |
+| `listener/src/searcher/venues/victim-model-registry.ts` | 180 | `L/R/A` |
+| `listener/src/searcher/venues/victim-runtime-capability.ts` | 102 | `L/R/A` |
+| `listener/src/searcher/venues/victim-runtime-policy.ts` | 183 | `-` |
+| `listener/src/searcher/venues/victim-runtime-shared.ts` | 105 | `-` |
+| `listener/src/searcher/venues/victim-runtime-supervisor.ts` | 103 | `-` |
+| `listener/src/searcher/venues/production-families/selector-*.production.ts` (**177** uniform family stubs: `selector-00aeef8a.production.ts` .. `selector-fea53be1.production.ts`) | 1239 | `L/R/A` |
+
+#### `crates/mev-core/src/{ready,touch}/` — Wave R1 (`w1-touch-ready`, 46 files, 24,001 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/blockscan-touched-state.ts` | 1316 | `L/R/A` |
+| `listener/src/searcher/claim/claim-candidate-source.ts` | 642 | `L/R/A` |
+| `listener/src/searcher/claim/claim-registry.ts` | 407 | `L/R/A` |
+| `listener/src/searcher/claim/claim-surplus-reader.ts` | 413 | `L/R/A` |
+| `listener/src/searcher/claim/claim-touch-bindings.ts` | 1517 | `L/R/A` |
+| `listener/src/searcher/force-include.ts` | 181 | `L/R` |
+| `listener/src/searcher/parquet-edge-touch-bindings.ts` | 4844 | `L/R/A` |
+| `listener/src/searcher/planner/planner.ts` | 915 | `L/R/A` |
+| `listener/src/searcher/planner/token-graph.ts` | 509 | `L/R/A` |
+| `listener/src/searcher/pool-activity-selection.ts` | 33 | `-` |
+| `listener/src/searcher/pool-registry-key.ts` | 69 | `L/R/A` |
+| `listener/src/searcher/pool-registry-merge.ts` | 35 | `-` |
+| `listener/src/searcher/pool-universe-arb-relevance.ts` | 76 | `-` |
+| `listener/src/searcher/pool-universe.ts` | 672 | `L/R/A` |
+| `listener/src/searcher/producer-generation-freeze.ts` | 13 | `-` |
+| `listener/src/searcher/production-startup-package.mjs` | 2695 | `L/R/A` |
+| `listener/src/searcher/ready-candidate-processing.ts` | 131 | `L/R/A` |
+| `listener/src/searcher/ready-input-reconciliation.ts` | 140 | `L/R/A` |
+| `listener/src/searcher/ready-proof-simulation.ts` | 90 | `-` |
+| `listener/src/searcher/ready-rpc-throttle.ts` | 222 | `L/R/A` |
+| `listener/src/searcher/ready-rule-bindings.ts` | 123 | `L/R/A` |
+| `listener/src/searcher/ready-selector-candidate-pattern.ts` | 26 | `-` |
+| `listener/src/searcher/ready-selector-census.ts` | 289 | `L/R/A` |
+| `listener/src/searcher/ready-selector-coverage.ts` | 210 | `L/R/A` |
+| `listener/src/searcher/ready-selector-edges.ts` | 144 | `-` |
+| `listener/src/searcher/ready-transaction-input.ts` | 303 | `-` |
+| `listener/src/searcher/ready-univ4-pool-key-reuse.ts` | 58 | `-` |
+| `listener/src/searcher/runtime/sql-ready-builder.ts` | 1729 | `L/R/A` |
+| `listener/src/searcher/sql-claim-tables.ts` | 930 | `L/R/A` |
+| `listener/src/searcher/sql-edge-live-producer.ts` | 459 | `L/R/A` |
+| `listener/src/searcher/sql-execution-selectors.ts` | 32 | `L/R/A` |
+| `listener/src/searcher/sql-live-intake.ts` | 812 | `L/R/A` |
+| `listener/src/searcher/sql-live-selected-authority.ts` | 765 | `L/R/A` |
+| `listener/src/searcher/sql-live-tables.ts` | 112 | `L/R/A` |
+| `listener/src/searcher/sql-live-witness-transport.ts` | 17 | `-` |
+| `listener/src/searcher/sql-oracle-touch-dependencies.ts` | 2205 | `L/R/A` |
+| `listener/src/searcher/sql-pool-leg-resolver.ts` | 402 | `L/R/A` |
+| `listener/src/searcher/sql-pool-touch-counts.ts` | 77 | `L/R/A` |
+| `listener/src/searcher/sql-selector-startup-check.ts` | 70 | `L/R/A` |
+| `listener/src/searcher/sql-source-identity-storage.ts` | 24 | `-` |
+| `listener/src/searcher/sql-trial-variant.ts` | 15 | `L/R/A` |
+| `listener/src/searcher/startup-dex-identity-retry.ts` | 21 | `-` |
+| `listener/src/searcher/startup-pool-reconciliation.ts` | 71 | `-` |
+| `listener/src/searcher/startup-prefix-failure.ts` | 34 | `L/R/A` |
+| `listener/src/searcher/templates/constraints.ts` | 33 | `L/R/A` |
+| `listener/src/searcher/templates/path-template.ts` | 120 | `L/R/A` |
+
+#### `crates/mev-bin/` — Wave R1->R4 (`w1-bin-telemetry / w4-telemetry-bin`, 3 files, 9,885 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/live-dryrun-replay-cli.ts` | 8293 | `R` |
+| `listener/src/searcher/main.ts` | 1164 | `L` |
+| `listener/src/searcher/runtime/runtime-environment.ts` | 428 | `L/R/A` |
+
+#### `crates/mev-core/src/telemetry/` — Wave R1->R4 (`w1-bin-telemetry / w4-telemetry-bin`, 14 files, 18,467 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/backrun/victim-flight-recorder.ts` | 1200 | `L/R/A` |
+| `listener/src/searcher/blockscan-trace-shadow-worker.ts` | 129 | `L/R/A` |
+| `listener/src/searcher/blockscan-trace-shadow.ts` | 410 | `L/R/A` |
+| `listener/src/searcher/canonical-header-journal.ts` | 350 | `L/R/A` |
+| `listener/src/searcher/coalescing-async-writer.ts` | 107 | `-` |
+| `listener/src/searcher/competitor-triage.ts` | 4039 | `R` |
+| `listener/src/searcher/effective-mid-progress-file.ts` | 24 | `L/R/A` |
+| `listener/src/searcher/events.ts` | 406 | `L/R/A` |
+| `listener/src/searcher/live-fixture-recorder.ts` | 79 | `L` |
+| `listener/src/searcher/live-run-gap-report.ts` | 4068 | `R` |
+| `listener/src/searcher/live-run-victim-selector.ts` | 3199 | `R` |
+| `listener/src/searcher/orderflow/observed-orderflow-journal.ts` | 2560 | `L/R/A` |
+| `listener/src/searcher/orderflow/orderflow-evidence.ts` | 1553 | `R` |
+| `listener/src/searcher/state-latency-diagnostics.ts` | 343 | `L/R/A` |
+
+#### `crates/mev-core/src/pricing/` — Wave R2 (`w2-l0-pricing`, 51 files, 33,663 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/blockscan-activity-mode.ts` | 29 | `L/R/A` |
+| `listener/src/searcher/blockscan-activity-prefetch.ts` | 194 | `L/R/A` |
+| `listener/src/searcher/blockscan-activity-transport.ts` | 318 | `L/R/A` |
+| `listener/src/searcher/blockscan-effective-mid-history.ts` | 66 | `L/R/A` |
+| `listener/src/searcher/blockscan-effective-mid.ts` | 3452 | `L/R/A` |
+| `listener/src/searcher/blockscan-live-continuation.ts` | 1744 | `L/R/A` |
+| `listener/src/searcher/blockscan-pricing-delta.ts` | 20 | `L/R/A` |
+| `listener/src/searcher/blockscan-pricing-source-mode.ts` | 67 | `L/R/A` |
+| `listener/src/searcher/blockscan-reorg-activity.ts` | 203 | `L/R/A` |
+| `listener/src/searcher/blockscan-startup-cache.ts` | 73 | `L/R/A` |
+| `listener/src/searcher/blockscan-startup-catchup.ts` | 211 | `L/R/A` |
+| `listener/src/searcher/blockscan-startup-execution-preflight.ts` | 617 | `L/R/A` |
+| `listener/src/searcher/blockscan-startup-filter.ts` | 50 | `L/R/A` |
+| `listener/src/searcher/blockscan-startup-node-simulation.ts` | 706 | `L/R/A` |
+| `listener/src/searcher/blockscan-state-cache.ts` | 213 | `L/R/A` |
+| `listener/src/searcher/blockscan-state-coordinator.ts` | 5464 | `L/R/A` |
+| `listener/src/searcher/blockscan-state-read-backend.ts` | 2989 | `L/R/A` |
+| `listener/src/searcher/live-backends/revm-live-backend.ts` | 538 | `-` |
+| `listener/src/searcher/live-backends/victim-overlay.ts` | 142 | `-` |
+| `listener/src/searcher/live-conversion-physics.mjs` | 2398 | `L/R/A` |
+| `listener/src/searcher/live-sql-pricing-admission.ts` | 562 | `L/R/A` |
+| `listener/src/searcher/live-state-backend.ts` | 162 | `L` |
+| `listener/src/searcher/node-strict-source-simulation.ts` | 24 | `L/R/A` |
+| `listener/src/searcher/on-touch-funding-cache.ts` | 717 | `L/R/A` |
+| `listener/src/searcher/pinned-reth-quote-backend.ts` | 2725 | `L/R/A` |
+| `listener/src/searcher/pinned-warm-pools.ts` | 228 | `-` |
+| `listener/src/searcher/pool-leg-refresh.ts` | 605 | `L/R/A` |
+| `listener/src/searcher/revm-fault-diagnostics.ts` | 31 | `L/R/A` |
+| `listener/src/searcher/revm-sim-client.ts` | 885 | `L/R/A` |
+| `listener/src/searcher/revm-strict-simulation-transport.ts` | 577 | `L/R/A` |
+| `listener/src/searcher/revm-strict-source-owner.ts` | 292 | `L/R/A` |
+| `listener/src/searcher/revm-strict-source-simulation.ts` | 62 | `L/R/A` |
+| `listener/src/searcher/simulator/credit-batch-probe.ts` | 490 | `L/R/A` |
+| `listener/src/searcher/simulator/node-input-funding.ts` | 379 | `L/R/A` |
+| `listener/src/searcher/simulator/node-program-quote.ts` | 179 | `L/R/A` |
+| `listener/src/searcher/simulator/node-simulate-v1.ts` | 412 | `L/R/A` |
+| `listener/src/searcher/simulator/node-strict-client.ts` | 850 | `L/R/A` |
+| `listener/src/searcher/simulator/node-trace-simulation.ts` | 95 | `L/R/A` |
+| `listener/src/searcher/simulator/prefix-replay.ts` | 82 | `L/R/A` |
+| `listener/src/searcher/simulator/source-block.ts` | 330 | `L/R/A` |
+| `listener/src/searcher/simulator/startup-prefix-batch-probe.ts` | 445 | `L/R/A` |
+| `listener/src/searcher/simulator/startup-prefix-program.ts` | 227 | `L/R/A` |
+| `listener/src/searcher/simulator/state-diff-override.ts` | 351 | `L/R/A` |
+| `listener/src/searcher/sql-edge-price-index.ts` | 218 | `L/R/A` |
+| `listener/src/searcher/sql-startup-price-input.ts` | 548 | `L/R/A` |
+| `listener/src/searcher/sql-startup-price-sessions.ts` | 135 | `L/R/A` |
+| `listener/src/shared/rpc/execution-error-classifier.ts` | 89 | `L/R/A` |
+| `listener/src/shared/rpc/gzip-json-rpc-provider.ts` | 178 | `L/R/A` |
+| `listener/src/shared/state/alchemy-rpc-meter.ts` | 204 | `L/R/A` |
+| `listener/src/shared/state/ethereum-block-activity.ts` | 200 | `L/R/A` |
+| `listener/src/shared/state/state-backend.ts` | 1887 | `L/R/A` |
+
+#### `crates/mev-core/src/r2_overlay/` — Wave R2 (`w2-r2-overlay`, 33 files, 36,052 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/backrun/types.ts` | 218 | `L/R/A` |
+| `listener/src/searcher/backrun/victim-touch.ts` | 168 | `L/R/A` |
+| `listener/src/searcher/blockscan-backrun-state-bridge.ts` | 278 | `L/R/A` |
+| `listener/src/searcher/blockscan-eth-view.ts` | 942 | `L/R/A` |
+| `listener/src/searcher/blockscan-ordered-pipeline.ts` | 189 | `L/R/A` |
+| `listener/src/searcher/blockscan-pass-deadline.ts` | 63 | `L/R/A` |
+| `listener/src/searcher/blockscan-pass-timeline.ts` | 158 | `L/R/A` |
+| `listener/src/searcher/blockscan-pending-evidence.ts` | 162 | `L/R/A` |
+| `listener/src/searcher/blockscan-pool-revert.ts` | 83 | `L/R/A` |
+| `listener/src/searcher/blockscan-runtime-loop.ts` | 6101 | `L/R/A` |
+| `listener/src/searcher/blockscan-seed-wave-barrier.ts` | 415 | `L/R/A` |
+| `listener/src/searcher/blockscan-sim-reject-cache.ts` | 276 | `L/R/A` |
+| `listener/src/searcher/blockscan-view-overrides.ts` | 51 | `-` |
+| `listener/src/searcher/fast-keccak.ts` | 62 | `L/R/A` |
+| `listener/src/searcher/latest-head-scheduler.ts` | 223 | `L/R/A` |
+| `listener/src/searcher/live-reth-read-priority.ts` | 288 | `L/R/A` |
+| `listener/src/searcher/reth-transport-scheduler.ts` | 445 | `L/R/A` |
+| `listener/src/searcher/rpc-throttle-guard.ts` | 139 | `L/R/A` |
+| `listener/src/searcher/runtime/backrun-victim-runtime.ts` | 3588 | `L/R/A` |
+| `listener/src/searcher/runtime/live-blockscan-runtime.ts` | 6847 | `L/R/A` |
+| `listener/src/searcher/simulator/direct-revert-hop.ts` | 131 | `L/R/A` |
+| `listener/src/searcher/simulator/eth-simulate-v1.ts` | 7567 | `L/R/A` |
+| `listener/src/searcher/simulator/r2-local.ts` | 4631 | `L/R/A` |
+| `listener/src/searcher/simulator/revert-hop.ts` | 52 | `L/R/A` |
+| `listener/src/searcher/simulator/state-stream-contracts.ts` | 470 | `L/R/A` |
+| `listener/src/searcher/solver/balance-slots.ts` | 98 | `-` |
+| `listener/src/searcher/solver/pool-state-cache.ts` | 1564 | `L/R/A` |
+| `listener/src/searcher/solver/pool-state-updater.ts` | 464 | `-` |
+| `listener/src/searcher/solver/post-impact-overrides.ts` | 176 | `-` |
+| `listener/src/searcher/solver/victim-apply.ts` | 114 | `-` |
+| `listener/src/searcher/transport-schedule-policy.ts` | 35 | `L/R/A` |
+| `listener/src/searcher/venues/local-state-models/resources.ts` | 10 | `-` |
+| `listener/src/searcher/venues/local-state-models/v3-state.ts` | 44 | `-` |
+
+#### `crates/mev-streams/src/block_feed/` — Wave R2 (`w2-block-feeds`, 4 files, 1,452 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/blockscan-head-feed.ts` | 377 | `L` |
+| `listener/src/searcher/blockscan-observed-header.ts` | 225 | `L/R/A` |
+| `listener/src/searcher/runtime/live-snapshot-client.ts` | 687 | `R` |
+| `listener/src/searcher/runtime/replay-recovery-orchestrator.ts` | 163 | `R` |
+
+#### `crates/mev-graph-enum/` — Wave R3 (`w3-graph-enum`, 31 files, 18,440 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/amount-quote-continuity.ts` | 175 | `L/R/A` |
+| `listener/src/searcher/backrun/backrun-overlay-graph.ts` | 5065 | `L/R/A` |
+| `listener/src/searcher/blockscan-amount-reference.ts` | 780 | `L/R/A` |
+| `listener/src/searcher/blockscan-enumeration-config.ts` | 46 | `L/R/A` |
+| `listener/src/searcher/blockscan-enumeration-solver-telemetry.ts` | 1746 | `L/R/A` |
+| `listener/src/searcher/blockscan-enumeration-solver-worker.ts` | 1546 | `-` |
+| `listener/src/searcher/blockscan-profit-priority.ts` | 16 | `L/R/A` |
+| `listener/src/searcher/blockscan-route-identity.ts` | 64 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-candidate-refinement.ts` | 1041 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-family-budget.ts` | 279 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-hop-quotes.ts` | 620 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-joint-dfs.ts` | 312 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-mid-batch.ts` | 46 | `-` |
+| `listener/src/searcher/detector/blockscan-nminus1-fallback.ts` | 291 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-paired-dfs.ts` | 375 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-paired-enumerator.ts` | 107 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-scanner-core.ts` | 819 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-scanner-production.ts` | 1687 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-scanner.ts` | 79 | `-` |
+| `listener/src/searcher/detector/blockscan-sizing-constants.ts` | 9 | `L/R/A` |
+| `listener/src/searcher/detector/cycle-fingerprint.ts` | 23 | `L/R/A` |
+| `listener/src/searcher/detector/detector.ts` | 309 | `L/R/A` |
+| `listener/src/searcher/detector/lossless-2pool-core.ts` | 428 | `L/R/A` |
+| `listener/src/searcher/detector/pool-impact.ts` | 1270 | `L/R/A` |
+| `listener/src/searcher/detector/victim-effect.ts` | 265 | `L/R/A` |
+| `listener/src/searcher/ev-evaluator.ts` | 468 | `L/R/A` |
+| `listener/src/searcher/hot-path.ts` | 148 | `-` |
+| `listener/src/searcher/profit-token-valuation.ts` | 71 | `L/R/A` |
+| `listener/src/searcher/scanned-profit-token-valuation.ts` | 95 | `L/R/A` |
+| `listener/src/searcher/strategy-taxonomy.ts` | 96 | `L/R/A` |
+| `listener/src/searcher/strategy-views.ts` | 164 | `L/R/A` |
+
+#### `crates/mev-botvm/` — Wave R3 (`w3-botvm`, 33 files, 12,490 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/adapters/actual-amount-flow.ts` | 97 | `L/R/A` |
+| `listener/src/adapters/adapter-descriptors.ts` | 32 | `L/R/A` |
+| `listener/src/adapters/assert-balance.ts` | 26 | `L/R/A` |
+| `listener/src/adapters/erc20.ts` | 92 | `L/R/A` |
+| `listener/src/adapters/index.ts` | 9 | `L/R/A` |
+| `listener/src/adapters/registry.ts` | 72 | `L/R/A` |
+| `listener/src/adapters/runtime-amount-program.ts` | 664 | `L/R/A` |
+| `listener/src/adapters/wrap.ts` | 67 | `L/R/A` |
+| `listener/src/compiler.ts` | 86 | `L/R/A` |
+| `listener/src/encoder.ts` | 298 | `L/R/A` |
+| `listener/src/searcher/backrun/backrun-route-compiler.ts` | 3184 | `L/R/A` |
+| `listener/src/searcher/claim/claim-exit-planner.ts` | 516 | `L/R/A` |
+| `listener/src/searcher/effective-input-path-policy.ts` | 61 | `L/R/A` |
+| `listener/src/searcher/execution/execution-leg-policy.ts` | 364 | `L/R/A` |
+| `listener/src/searcher/execution/execution-leg-session.ts` | 175 | `L/R/A` |
+| `listener/src/searcher/execution/production-leg-compiler.ts` | 844 | `L/R/A` |
+| `listener/src/searcher/execution-asset-boundary.ts` | 266 | `L/R/A` |
+| `listener/src/searcher/simulator/botvm-simulator.ts` | 123 | `L/R/A` |
+| `listener/src/searcher/simulator/final-sim-lowering.ts` | 161 | `L/R/A` |
+| `listener/src/searcher/simulator/runtime-program-match.ts` | 50 | `-` |
+| `listener/src/searcher/simulator/runtime-settlement.ts` | 128 | `L/R/A` |
+| `listener/src/shared/adapters/index.ts` | 2 | `L/R/A` |
+| `listener/src/shared/compiler/compiler.ts` | 2 | `L/R/A` |
+| `listener/src/shared/compiler/encoder.ts` | 2 | `L/R/A` |
+| `listener/src/shared/constants/addresses.ts` | 76 | `L/R/A` |
+| `listener/src/shared/executor/amount-rounding.ts` | 42 | `L/R/A` |
+| `listener/src/shared/executor/botvm-execution-optimizer.ts` | 298 | `L/R/A` |
+| `listener/src/shared/executor/botvm-executor.ts` | 370 | `L/R/A` |
+| `listener/src/shared/executor/botvm-program-entry.ts` | 21 | `L/R/A` |
+| `listener/src/shared/executor/botvm-static-lowering.ts` | 2423 | `L/R/A` |
+| `listener/src/shared/executor/botvm-v4-dynamic-compiler.ts` | 1782 | `L/R/A` |
+| `listener/src/shared/types/plan.ts` | 9 | `L/R/A` |
+| `listener/src/types.ts` | 148 | `L/R/A` |
+
+#### `crates/mev-core/src/accept/` — Wave R3 (`w3-accept-core`, 31 files, 25,700 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/blind-production-artifacts.ts` | 432 | `L/R/A` |
+| `listener/src/searcher/blind-production-audit.ts` | 481 | `L/R/A` |
+| `listener/src/searcher/blind-production-compatibility.ts` | 284 | `L/R/A` |
+| `listener/src/searcher/blind-production-runtime.ts` | 469 | `L/R/A` |
+| `listener/src/searcher/blind-production-sanitize.ts` | 101 | `L/R/A` |
+| `listener/src/searcher/blockscan-at-block-history.ts` | 232 | `L/R/A` |
+| `listener/src/searcher/blockscan-final-simulation-method.ts` | 71 | `L/R/A` |
+| `listener/src/searcher/blockscan-historical-benchmark.ts` | 126 | `L/R/A` |
+| `listener/src/searcher/blockscan-live-stage-settings.ts` | 106 | `L/R/A` |
+| `listener/src/searcher/blockscan-multicall.ts` | 9 | `L/R/A` |
+| `listener/src/searcher/claim/claim-acceptance-gates.ts` | 2120 | `L/R/A` |
+| `listener/src/searcher/claim/claim-rule4-causal-replay.ts` | 763 | `L/R/A` |
+| `listener/src/searcher/exact-prefix-context.ts` | 25 | `L/R/A` |
+| `listener/src/searcher/exact-prefix-plan.ts` | 57 | `L/R/A` |
+| `listener/src/searcher/exact-trial-state.ts` | 161 | `L/R/A` |
+| `listener/src/searcher/final-simulation-work-runtime.ts` | 1040 | `L/R/A` |
+| `listener/src/searcher/production-runtime.ts` | 448 | `L/R/A` |
+| `listener/src/searcher/protocol-acceptance-guard-core.mjs` | 1849 | `L/R/A` |
+| `listener/src/searcher/protocol-acceptance-receipt.ts` | 44 | `L/R/A` |
+| `listener/src/searcher/quoted-edge-exclusion-store.ts` | 415 | `A` |
+| `listener/src/searcher/quoted-edge-funnel-gate.ts` | 3634 | `A` |
+| `listener/src/searcher/rule4-causal-precision-replay.ts` | 2245 | `A` |
+| `listener/src/searcher/runtime-evidence.ts` | 3 | `L/R/A` |
+| `listener/src/searcher/simulator/acceptance-batch-rpc.ts` | 1341 | `L/R/A` |
+| `listener/src/searcher/solver-execution-input-recorder.ts` | 108 | `L/R/A` |
+| `listener/src/searcher/test/protocol-acceptance-cli.ts` | 328 | `A` |
+| `listener/src/searcher/test/protocol-acceptance-test.ts` | 6699 | `A` |
+| `listener/src/searcher/witness-replay/rule43-candidate-sampler.ts` | 413 | `L/R/A` |
+| `listener/src/searcher/witness-replay/witness-replay-runner.ts` | 1186 | `L/R/A` |
+| `listener/src/searcher/witness-replay/witness-selector.ts` | 119 | `L/R/A` |
+| `listener/src/searcher/witness-replay/witness-source-store.ts` | 391 | `L/R/A` |
+
+#### `crates/mev-core/src/{sizing,settlement}/` — Wave R4 (`w4-sizing-settle`, 28 files, 15,582 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/backrun/victim-evaluator.ts` | 7256 | `L/R/A` |
+| `listener/src/searcher/blockscan-solver-search-config.ts` | 127 | `L/R/A` |
+| `listener/src/searcher/execution/backrun-targets.ts` | 92 | `L/R/A` |
+| `listener/src/searcher/execution/disjoint-cycle-packer.ts` | 496 | `L/R/A` |
+| `listener/src/searcher/execution/execution-core.ts` | 385 | `L/R/A` |
+| `listener/src/searcher/execution/execution-settlement.ts` | 230 | `L/R/A` |
+| `listener/src/searcher/execution/solver-search-session.ts` | 148 | `L/R/A` |
+| `listener/src/searcher/simulator/blockscan-sim-amount-selector.ts` | 907 | `L/R/A` |
+| `listener/src/searcher/simulator/sim-amount-search.ts` | 580 | `L/R/A` |
+| `listener/src/searcher/simulator/sim-amount-selector.ts` | 130 | `L/R/A` |
+| `listener/src/searcher/simulator/solver-batch-probe.ts` | 1443 | `L/R/A` |
+| `listener/src/searcher/solver/amount-bounds.ts` | 88 | `L/R/A` |
+| `listener/src/searcher/solver/amount-propagation.ts` | 202 | `L/R/A` |
+| `listener/src/searcher/solver/amount-rejection.ts` | 8 | `L/R/A` |
+| `listener/src/searcher/solver/curve-math.ts` | 197 | `L/R/A` |
+| `listener/src/searcher/solver/final-verify-gate.ts` | 23 | `L/R/A` |
+| `listener/src/searcher/solver/flash-liquidity.ts` | 130 | `L/R/A` |
+| `listener/src/searcher/solver/plan-builder.ts` | 151 | `L/R/A` |
+| `listener/src/searcher/solver/plan-fragment-requirements.ts` | 41 | `L/R/A` |
+| `listener/src/searcher/solver/quoter.ts` | 74 | `L/R/A` |
+| `listener/src/searcher/solver/sequential-quote-error.ts` | 5 | `L/R/A` |
+| `listener/src/searcher/solver/solver.ts` | 1162 | `L/R/A` |
+| `listener/src/searcher/solver/v2-constant-product-math.ts` | 14 | `L/R/A` |
+| `listener/src/searcher/solver/v2-fee.ts` | 16 | `L/R/A` |
+| `listener/src/searcher/solver/v3-math.ts` | 406 | `L/R/A` |
+| `listener/src/searcher/solver/v4-math.ts` | 345 | `-` |
+| `listener/src/shared/coinbase-bribe.ts` | 892 | `L/R/A` |
+| `listener/src/shared/profit-mode.ts` | 34 | `L/R/A` |
+
+#### `crates/mev-streams/src/orderflow/` — Wave R4 (`w4-orderflow`, 17 files, 14,258 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/backrun/historical-victim-rpc.ts` | 96 | `R` |
+| `listener/src/searcher/backrun/state-stream-historical-replay.ts` | 2630 | `L/R/A` |
+| `listener/src/searcher/orderflow/builder-state-stream-source.ts` | 123 | `L/R/A` |
+| `listener/src/searcher/orderflow/kyberswap-dslo-source.ts` | 175 | `L` |
+| `listener/src/searcher/orderflow/kyberswap-dslo.ts` | 126 | `L` |
+| `listener/src/searcher/orderflow/manual-source.ts` | 150 | `L/R/A` |
+| `listener/src/searcher/orderflow/mev-blocker-source.ts` | 569 | `L/R/A` |
+| `listener/src/searcher/orderflow/mev-share-source.ts` | 920 | `L/R` |
+| `listener/src/searcher/orderflow/orderflow-observer.ts` | 113 | `L/R/A` |
+| `listener/src/searcher/orderflow/public-mempool-source.ts` | 1849 | `L/R` |
+| `listener/src/searcher/orderflow/servo-source.ts` | 833 | `L/R/A` |
+| `listener/src/searcher/orderflow/ws-handshake-timeout.ts` | 21 | `L/R/A` |
+| `listener/src/searcher/runtime/builder-state-stream-trigger.ts` | 2953 | `L/R/A` |
+| `listener/src/searcher/runtime/mev-blocker-backrun-trigger.ts` | 590 | `L/R/A` |
+| `listener/src/searcher/runtime/orderflow-listener-lifecycle.ts` | 498 | `L/R/A` |
+| `listener/src/searcher/runtime/public-mempool-backrun-trigger.ts` | 2257 | `L` |
+| `listener/src/searcher/runtime/public-quote-stream.ts` | 355 | `L` |
+
+#### `crates/mev-submitter/` — Wave R4 (`w4-submitter-safety`, 18 files, 9,111 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/execution/builder-bundle-channel.ts` | 3406 | `L/R/A` |
+| `listener/src/searcher/execution/bundle-router.ts` | 349 | `L/R/A` |
+| `listener/src/searcher/execution/inclusion-tracker.ts` | 119 | `L/R/A` |
+| `listener/src/searcher/execution/mev-blocker-channel.ts` | 785 | `L/R/A` |
+| `listener/src/searcher/execution/mev-share-channel.ts` | 813 | `L/R/A` |
+| `listener/src/searcher/execution/servo-channel.ts` | 675 | `L/R/A` |
+| `listener/src/searcher/execution/submission-coordinator.ts` | 78 | `L/R/A` |
+| `listener/src/searcher/execution/submission-preference.ts` | 53 | `L/R/A` |
+| `listener/src/searcher/live-envelope.ts` | 94 | `L/R/A` |
+| `listener/src/searcher/live-signer.ts` | 23 | `L/R/A` |
+| `listener/src/searcher/standing-guard.ts` | 48 | `L/R/A` |
+| `listener/src/shared/bounded-live-session.ts` | 191 | `L/R/A` |
+| `listener/src/shared/builder-observations.ts` | 367 | `L/R/A` |
+| `listener/src/shared/fast-native-signer.ts` | 450 | `L/R/A` |
+| `listener/src/shared/pinned-wallet-balance.ts` | 43 | `L/R/A` |
+| `listener/src/shared/submission-fees.ts` | 562 | `L/R/A` |
+| `listener/src/shared/submission-followup.ts` | 102 | `L` |
+| `listener/src/submitter.ts` | 953 | `L/R/A` |
+
+#### `retired-napi-bridge` — Wave R5 (`integrator-2`, 4 files, 8,061 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/detector/blockscan-paired-rust.ts` | 797 | `L/R/A` |
+| `listener/src/searcher/detector/blockscan-rust-artifact.ts` | 56 | `L/R/A` |
+| `listener/src/searcher/simulator/hot-wire-codec.ts` | 3596 | `L/R/A` |
+| `listener/src/searcher/simulator/rust-revm-state-bridge.ts` | 3612 | `L/R/A` |
+
+#### `offline-discovery-tooling` — Offline / Keep-TS (`offline-boundary`, 68 files, 41,331 lines)
+
+| Source File | Lines | Entry Reach |
+|---|---:|---|
+| `listener/src/searcher/all-selector-parquet-census.ts` | 451 | `L/R/A` |
+| `listener/src/searcher/analyze-address-live-coverage.ts` | 2086 | `R` |
+| `listener/src/searcher/analyze-live-enumeration-noise.ts` | 888 | `-` |
+| `listener/src/searcher/analyze-selector-funnel.ts` | 821 | `-` |
+| `listener/src/searcher/auto-close-route-gap.ts` | 283 | `-` |
+| `listener/src/searcher/blockscan-at-block-cli.ts` | 1102 | `-` |
+| `listener/src/searcher/blockscan-bigquery-activity.ts` | 244 | `-` |
+| `listener/src/searcher/blockscan-import-live-baseline-cli.ts` | 128 | `-` |
+| `listener/src/searcher/blockscan-import-live-baseline.ts` | 87 | `-` |
+| `listener/src/searcher/blockscan-startup-table-cli.ts` | 218 | `-` |
+| `listener/src/searcher/build-declarative-production.ts` | 325 | `-` |
+| `listener/src/searcher/build-family-capability-manifest.ts` | 1414 | `-` |
+| `listener/src/searcher/build-ready-rule-bindings.ts` | 70 | `-` |
+| `listener/src/searcher/build-selector-execution-source.ts` | 1342 | `A` |
+| `listener/src/searcher/check-selector-sources.ts` | 8 | `-` |
+| `listener/src/searcher/colab-a100-runner.ts` | 2386 | `L/R/A` |
+| `listener/src/searcher/colab-warm-pool.ts` | 1329 | `L/R/A` |
+| `listener/src/searcher/default-authority-cutover-gate.ts` | 55 | `-` |
+| `listener/src/searcher/dex-discovery-transport.ts` | 258 | `-` |
+| `listener/src/searcher/discover-indirect-callers.ts` | 408 | `-` |
+| `listener/src/searcher/discover-routers.ts` | 382 | `-` |
+| `listener/src/searcher/discovery-backfill-lane.ts` | 1002 | `-` |
+| `listener/src/searcher/discovery-dex-cursor.ts` | 95 | `-` |
+| `listener/src/searcher/discovery-source-watermark.ts` | 329 | `-` |
+| `listener/src/searcher/fixtures/default-token-graph.ts` | 140 | `-` |
+| `listener/src/searcher/fixtures/victims.ts` | 43 | `-` |
+| `listener/src/searcher/historical-resource-cleanup.ts` | 14 | `-` |
+| `listener/src/searcher/live-conversion-physics.d.mts` | 211 | `-` |
+| `listener/src/searcher/migration-cleanup-receipt.ts` | 476 | `-` |
+| `listener/src/searcher/node-paired-live-distill-dry-run.ts` | 101 | `-` |
+| `listener/src/searcher/node-serial-systemic-live.ts` | 75 | `-` |
+| `listener/src/searcher/parquet-dql-cli.ts` | 347 | `L/R/A` |
+| `listener/src/searcher/parquet-trace-engine.ts` | 2478 | `L/R/A` |
+| `listener/src/searcher/parquet-trace-worker.d.mts` | 41 | `-` |
+| `listener/src/searcher/parquet-trace-worker.mjs` | 1964 | `L/R/A` |
+| `listener/src/searcher/physical-non-conversion-core.d.mts` | 1 | `-` |
+| `listener/src/searcher/pool-discovery-read-backend.ts` | 103 | `-` |
+| `listener/src/searcher/production-startup-package.d.mts` | 610 | `-` |
+| `listener/src/searcher/protocol-acceptance-guard-core.d.mts` | 390 | `-` |
+| `listener/src/searcher/protocol-discovery-erc20-state.ts` | 220 | `-` |
+| `listener/src/searcher/ready-activity-archive.ts` | 650 | `-` |
+| `listener/src/searcher/ready-family-activation-cli.ts` | 56 | `-` |
+| `listener/src/searcher/ready-family-update-cli.ts` | 378 | `-` |
+| `listener/src/searcher/ready-rule-migration-cli.ts` | 122 | `-` |
+| `listener/src/searcher/rebuild-read-provider.ts` | 424 | `-` |
+| `listener/src/searcher/recent-call-seed-scan.ts` | 154 | `-` |
+| `listener/src/searcher/route-gap-watcher.ts` | 538 | `-` |
+| `listener/src/searcher/s1-cutover-readiness.ts` | 69 | `-` |
+| `listener/src/searcher/selector-discovery-parity-gate.ts` | 666 | `R` |
+| `listener/src/searcher/selector-parity-physical-exclusion.ts` | 273 | `L/R/A` |
+| `listener/src/searcher/serial-systemic-live-evidence.ts` | 144 | `-` |
+| `listener/src/searcher/source-code-cache.ts` | 102 | `-` |
+| `listener/src/searcher/sql-incremental-merge.ts` | 457 | `L/R/A` |
+| `listener/src/searcher/sql-incremental-window-cli.ts` | 1980 | `L/R/A` |
+| `listener/src/searcher/sql-live-input-cli.ts` | 56 | `L/R/A` |
+| `listener/src/searcher/startup-universe-rebuild.ts` | 52 | `-` |
+| `listener/src/searcher/systemic-live-gate.ts` | 120 | `-` |
+| `listener/src/searcher/templates/family-plugin/skeleton.ts` | 46 | `-` |
+| `listener/src/searcher/unadapted-activity-radar.ts` | 770 | `L/R/A` |
+| `listener/src/searcher/universe-rebuild-checkpoint.ts` | 3272 | `L/R/A` |
+| `listener/src/searcher/universe-rebuild-probe-cli.ts` | 217 | `-` |
+| `listener/src/searcher/universe-rebuild-production.ts` | 4612 | `-` |
+| `listener/src/searcher/universe-rebuild-runner.ts` | 2141 | `L/R/A` |
+| `listener/src/searcher/universe-rebuild-startup-cli.ts` | 143 | `-` |
+| `listener/src/searcher/universe-rebuild-status-cli.ts` | 127 | `-` |
+| `listener/src/searcher/universe-rebuild-status-snapshot.ts` | 51 | `-` |
+| `listener/src/searcher/venues/capability-content-hash.ts` | 675 | `L/R/A` |
+| `listener/src/searcher/venues/declarative-module-dependencies.ts` | 111 | `L/R/A` |

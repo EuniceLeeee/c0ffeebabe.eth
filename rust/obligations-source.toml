@@ -1,0 +1,207 @@
+# Global obligation registry scope for the pure-Rust rewrite of mev-searcher.
+# Authoritative blueprint: full_rust_architecture_and_fact_gates.md + rust/DECISIONS.md (ADR-001..ADR-012).
+#
+# NOTE (ADR-001): We intentionally skip `app front-door`, `app wire`, and `app lift`
+# (zero transitional Node fallback shell). This file provides the single canonical
+# scope for `rust-anything obligations . --evidence` and final `--check` verification.
+# NEVER run `waive`, `attest`, or write `rust/obligations-bindings.toml` without explicit user approval.
+
+lang = "ts"
+
+# Three synchronized online entrypoints (ADR-002: live | replay | accept)
+entry = [
+  "listener/src/searcher/main.ts",
+  "listener/src/searcher/live-dryrun-replay-cli.ts",
+  "listener/src/searcher/test/protocol-acceptance-cli.ts",
+  "listener/src/searcher/test/protocol-acceptance-test.ts",
+]
+
+# Online TypeScript scope (core searcher + shared/executor + runtime-amount-program
+# PLUS the 29 runtime-imported online TS files discovered by whole-app transitive audit)
+include = [
+  "listener/src/searcher/**",
+  "listener/src/shared/executor/**",
+  "listener/src/shared/**",
+  "listener/src/adapters/runtime-amount-program.ts",
+  "listener/src/adapters/actual-amount-flow.ts",
+  "listener/src/adapters/adapter-descriptors.ts",
+  "listener/src/adapters/assert-balance.ts",
+  "listener/src/adapters/erc20.ts",
+  "listener/src/adapters/index.ts",
+  "listener/src/adapters/registry.ts",
+  "listener/src/adapters/wrap.ts",
+  "listener/src/compiler.ts",
+  "listener/src/encoder.ts",
+  "listener/src/submitter.ts",
+  "listener/src/types.ts",
+]
+
+# Exclude unit/integration tests and the 25 offline selector discovery scripts
+exclude = [
+  "**/test/**",
+  "**/*.test.ts",
+  "**/*.test.mjs",
+  "**/*.spec.ts",
+  "listener/src/searcher/venues/selector-native/*/discover.mjs",
+]
+
+# Unified 3-entrypoint CLI subcommands (mev-searcher <subcommand>)
+commands = [
+  "live",
+  "replay",
+  "accept",
+]
+
+# Complete deduplicated CLI flags across main.ts (live), live-dryrun-replay-cli.ts (replay),
+# and protocol-acceptance-cli.ts / protocol-acceptance-test.ts (accept)
+flags = [
+  "-h",
+  "--acceptance-root",
+  "--address",
+  "--address-to-block",
+  "--allow-stale-ready",
+  "--analyze-only",
+  "--backrun-channel",
+  "--backrun-eval-budget-ms",
+  "--backrun-ignore-block-prefix",
+  "--backrun-source",
+  "--backrun-victim-tx",
+  "--blockscan-pricing-source",
+  "--botvm-address",
+  "--botvm-code-override",
+  "--botvm-owner",
+  "--compare-run",
+  "--disable-selectors",
+  "--enforce-active",
+  "--executor",
+  "--expected-run-id",
+  "--export-regression-fixture",
+  "--from-block",
+  "--gap-report",
+  "--head",
+  "--help",
+  "--include-filtered-drops",
+  "--json",
+  "--limit",
+  "--live-run",
+  "--live-runs-root",
+  "--max-blocks",
+  "--max-hops",
+  "--max-replays",
+  "--mev-share-frames-file",
+  "--no-auto-build-ready",
+  "--no-replay",
+  "--no-shared-live-state",
+  "--no-state-stream-replay",
+  "--orderflow-journal-dir",
+  "--orderflow-window",
+  "--out-dir",
+  "--parquet-store",
+  "--prefix-through-index",
+  "--prefix-tx-indices",
+  "--profit-mode",
+  "--ready-dir",
+  "--ready-pool-dir",
+  "--ready-window-blocks",
+  "--refresh-selectors",
+  "--refresh-tables",
+  "--release-dir",
+  "--replay-mode",
+  "--replay-observed-victims",
+  "--rpc-file",
+  "--rpc-url",
+  "--run-dir",
+  "--runtime-source",
+  "--seed-continuation-dir",
+  "--seed-export-dir",
+  "--seed-state-dir",
+  "--selector",
+  "--shadow-log",
+  "--shared-live-state-dir",
+  "--state-stream-frames-file",
+  "--state-stream-replay-file",
+  "--state-stream-timing",
+  "--strategy-kind",
+  "--strict-cutoff",
+  "--target-block",
+  "--through-block",
+  "--to-block",
+  "--triage-only",
+  "--tx",
+  "--tx-file",
+  "--venues-root",
+  "--victim-mode",
+  "--wallet",
+  "--warm-only",
+  "--weth-input",
+  "--window-file",
+]
+
+# Canonical SEARCHER_* environment variable inventory across the 3 online entrypoints
+# (automatically extracted by rust-anything's `process.env` detector from `entry` + `include`;
+# rust-anything 6.4.0 does not accept an `env` TOML key, so the entrypoint surface is catalogued
+# here for human/verifier audit):
+#
+# [live: listener/src/searcher/main.ts]
+#   SEARCHER_BACKRUN_GAS_USED, SEARCHER_BACKRUN_SHADOW_LOG, SEARCHER_BACKRUN_TRIGGER,
+#   SEARCHER_BEACON_SSE_URL, SEARCHER_BLIND_BASE_PRICING_CACHE_PATH,
+#   SEARCHER_BLIND_BASE_PRICING_RPC_URL, SEARCHER_BLIND_INSTALL_FORK_BOTVM,
+#   SEARCHER_BLIND_PREPARE_BUDGET_MS, SEARCHER_BLIND_RAW_AUDIT,
+#   SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, SEARCHER_BLOCKSCAN_MAX_HOPS,
+#   SEARCHER_BLOCKSCAN_PREEMPT_MARGIN_BPS, SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_SIZE,
+#   SEARCHER_BRIBE_GAS_BASIS, SEARCHER_DRY_RUN, SEARCHER_ENABLE_BLOCK_SCAN,
+#   SEARCHER_EVENTS_PATH, SEARCHER_FLIGHT_RECORDER_DIR, SEARCHER_LIVE_BACKEND,
+#   SEARCHER_LIVE_RPC_URL, SEARCHER_LIVE_SESSION_ID, SEARCHER_LIVE_SESSION_PATH,
+#   SEARCHER_LIVE_WS_URL, SEARCHER_MAX_CANDIDATES, SEARCHER_MAX_ROTATIONS_PER_PATH,
+#   SEARCHER_ORDERFLOW_JOURNAL_DIR, SEARCHER_RUNTIME_COMMIT, SEARCHER_TEST_DISABLE_DOTENV
+#   (+ BOTVM_ADDRESS, BOTVM_OWNER, MAINNET_RPC_URL, MAINNET_WS_URL, MEV_LIVE_MAX_WALLET_ETH)
+#
+# [replay: listener/src/searcher/live-dryrun-replay-cli.ts]
+#   SEARCHER_BACKRUN_GAS_USED, SEARCHER_BACKRUN_MIN_NET_WEI,
+#   SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT, SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+#   SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, SEARCHER_BLOCKSCAN_MAX_HOPS,
+#   SEARCHER_BLOCKSCAN_PREEMPT_MARGIN_BPS, SEARCHER_BLOCKSCAN_PROFIT_MODE,
+#   SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH, SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH,
+#   SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR, SEARCHER_CLAIM_BINDINGS_PATH,
+#   SEARCHER_CLAIM_BINDINGS_SHA256, SEARCHER_CLAIM_TOUCH_BINDINGS_PATH,
+#   SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256, SEARCHER_CREDIT_LIVE_MARKER_PATH,
+#   SEARCHER_DELEGATED_RELEASE_DIR, SEARCHER_DISCOVERY_TO_BLOCK, SEARCHER_DRY_RUN,
+#   SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE, SEARCHER_EVENTS_PATH, SEARCHER_LIVE_FIXTURE_DIR,
+#   SEARCHER_LIVE_RPC_URL, SEARCHER_LIVE_SESSION_ID, SEARCHER_LIVE_SESSION_PATH,
+#   SEARCHER_LOCKED_LIVE_RUN_DIR, SEARCHER_NODE_FUNDING_CACHE_PATH,
+#   SEARCHER_PINNED_QUOTE_MULTICALL3, SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE,
+#   SEARCHER_PROGRAM_BINDINGS_CACHE_FILE, SEARCHER_PROGRAM_BINDINGS_STATIC_DIR,
+#   SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH, SEARCHER_PROTOCOL_ACCEPTANCE_ROOT,
+#   SEARCHER_READY_ROOT, SEARCHER_RELEASE_RUNTIME_DELEGATED,
+#   SEARCHER_REPLAY_BATCH_SHARED_STATE, SEARCHER_RUNTIME_COMMIT,
+#   SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH, SEARCHER_SQL_LIVE_INPUT_PATH,
+#   SEARCHER_SQL_LIVE_INPUT_SHA256, SEARCHER_SQL_NATIVE_RESUME_REVIEW,
+#   SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256, SEARCHER_SQL_TOPOLOGY_CACHE_FILE,
+#   SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS, SEARCHER_STATE_STREAM_MAX_PROBE_EDGES,
+#   SEARCHER_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK, SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS,
+#   SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+#   SEARCHER_TEST_DISABLE_DOTENV, SEARCHER_TOUCH_BINDINGS_PATH, SEARCHER_TOUCH_BINDINGS_SHA256
+#
+# [accept: listener/src/searcher/test/protocol-acceptance-cli.ts + protocol-acceptance-test.ts]
+#   SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE, SEARCHER_BLOCKSCAN_ACTIVITY_MODE,
+#   SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND, SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT,
+#   SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND, SEARCHER_BLOCKSCAN_ENUMERATION_METHOD,
+#   SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY, SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD,
+#   SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED,
+#   SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH, SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED,
+#   SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR, SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE,
+#   SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS, SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER,
+#   SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_CONCURRENCY, SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_SIZE,
+#   SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY, SEARCHER_BLOCKSCAN_SUBMIT,
+#   SEARCHER_DISCOVERY_TO_BLOCK, SEARCHER_DRY_RUN, SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE,
+#   SEARCHER_EAGER_STATE_BACKEND, SEARCHER_ENABLE_BLOCK_SCAN, SEARCHER_EVENTS_PATH,
+#   SEARCHER_FAMILY_SELECTOR_<HEX>_ENABLED, SEARCHER_LIVE_BACKEND, SEARCHER_LIVE_SESSION_ID,
+#   SEARCHER_LIVE_SESSION_PATH, SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE,
+#   SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH, SEARCHER_READY_ROOT,
+#   SEARCHER_RPC_THROTTLE_MAX_DELAY_MS, SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE,
+#   SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY, SEARCHER_RUNTIME_COMMIT,
+#   SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH, SEARCHER_SQL_LIVE_INPUT_PATH,
+#   SEARCHER_SQL_LIVE_INPUT_SHA256, SEARCHER_SQL_NATIVE_RESUME_REVIEW,
+#   SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256, SEARCHER_SQL_TOPOLOGY_CACHE_FILE,
+#   SEARCHER_STARTUP_BATCH_BULK_MODE, SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL,
+#   SEARCHER_STARTUP_BATCH_PROBE, SEARCHER_SUBMIT, SEARCHER_TEST_DISABLE_DOTENV
