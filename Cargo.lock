@@ -2434,8 +2434,17 @@ name = "mev-botvm"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "hex",
+ "indexmap 2.15.0",
  "mev-contracts",
+ "mev-revm",
+ "num-bigint",
+ "num-integer",
+ "revm",
+ "rusqlite",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2460,6 +2469,7 @@ dependencies = [
  "hex",
  "indexmap 2.15.0",
  "libc",
+ "mev-botvm",
  "mev-contracts",
  "mev-graph-enum",
  "mev-revm",
