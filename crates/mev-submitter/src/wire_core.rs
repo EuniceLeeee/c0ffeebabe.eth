@@ -1,0 +1,1284 @@
+//! Pure-Rust 4-channel JSON-RPC & EIP-1559 RLP wire payload encoders (`#![forbid(unsafe_code)]`).
+//!
+//! Zero-JSON-Value typed port of `submitter.ts`, `builder-bundle-channel.ts`,
+//! `mev-share-channel.ts`, `mev-blocker-source.ts`, `servo-channel.ts`, `servo-source.ts`,
+//! `builder-observations.ts`, and ethers v6 EIP-1559/EIP-191 signing (`729c7db1`), verified
+//! 1:1 byte-exact via `/rust-anything gate`.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::OnceLock;
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_rlp::{Encodable, Header};
+use secp256k1::{Message, PublicKey, Secp256k1, SecretKey, SignOnly};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+
+const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
+/// Half of secp256k1 curve order `N / 2` for EIP-2 canonical low-S check.
+const SECP256K1_HALF_ORDER: U256 = U256::from_be_bytes([
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+]);
+
+const EIP191_PREFIX_66: &[u8; 28] = b"\x19Ethereum Signed Message:\n66";
+
+static SECP_SIGN: OnceLock<Secp256k1<SignOnly>> = OnceLock::new();
+
+#[inline]
+fn secp_ctx() -> &'static Secp256k1<SignOnly> {
+    SECP_SIGN.get_or_init(Secp256k1::signing_only)
+}
+
+#[inline]
+fn zeroize_safe(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(&*buf);
+    compiler_fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn trim_js(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn is_rfc4122_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_hash32_prefixed(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 66
+        && b[0] == b'0'
+        && (b[1] == b'x' || b[1] == b'X')
+        && b[2..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_hash32_maybe_prefixed(s: &str) -> bool {
+    let body = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    body.len() == 64 && body.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_raw_tx_hex(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 12 && b[0] == b'0' && b[1] == b'x' && b[2..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn uuid_v5_from_sha256(prefix: &str, payload: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(payload.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = hex::encode(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Deterministic Builder `replacementUuid` derivation matching `encodeBuilderWireReplacementUuid`.
+pub fn encode_builder_wire_replacement_uuid(logical_key: &str, domain: &str) -> String {
+    uuid_v5_from_sha256(
+        &format!("mev-builder-replacement-v1|{domain}|"),
+        logical_key,
+    )
+}
+
+/// Deterministic MEV-Share `replacementUuid` derivation matching `encodeMevShareWireReplacementUuid`.
+pub fn encode_mev_share_wire_replacement_uuid(logical_key: &str) -> String {
+    let trimmed = trim_js(logical_key);
+    if is_rfc4122_uuid(trimmed) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        uuid_v5_from_sha256("mev-share-replacement-v1|", trimmed)
+    }
+}
+
+/// Deterministic SERVO 2.0 `replacementUuid` derivation matching `encodeServoWireReplacementUuid`.
+pub fn encode_servo_wire_replacement_uuid(logical_key: &str) -> String {
+    let trimmed = trim_js(logical_key);
+    if is_rfc4122_uuid(trimmed) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        uuid_v5_from_sha256("mev-servo-replacement-v1|", trimmed)
+    }
+}
+
+#[derive(Serialize)]
+struct JsonRpcRequest<'a, P: Serialize> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'static str,
+    params: P,
+    #[serde(skip)]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EthSendBundleParam<'a> {
+    txs: &'a [String],
+    block_number: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement_uuid: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reverting_tx_hashes: Option<&'a [String]>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EthCancelBundleParam<'a> {
+    replacement_uuid: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MevShareInclusion<'a> {
+    block: &'a str,
+    max_block: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MevShareBodyItem<'a> {
+    Hash {
+        hash: String,
+    },
+    Tx {
+        tx: &'a str,
+        #[serde(rename = "canRevert")]
+        can_revert: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct MevShareBundleParam<'a> {
+    version: &'static str,
+    inclusion: MevShareInclusion<'a>,
+    body: Vec<MevShareBodyItem<'a>>,
+}
+
+/// Shapes a builder `eth_sendBundle` JSON-RPC 2.0 wire payload matching `shapeBuilderBundleWirePayload`.
+/// Returns `Ok(None)` when `reverting_tx_hashes` is non-empty and unsupported by the builder.
+pub fn shape_builder_bundle_json_rpc(
+    txs: &[String],
+    block_number_hex: &str,
+    replacement_uuid: Option<&str>,
+    reverting_tx_hashes: Option<&[String]>,
+    supports_replacement_uuid: bool,
+    supports_reverting_tx_hashes: bool,
+) -> Result<Option<String>, String> {
+    if !supports_reverting_tx_hashes && reverting_tx_hashes.is_some_and(|v| !v.is_empty()) {
+        return Ok(None);
+    }
+    let omit_uuid = !supports_replacement_uuid;
+    let omit_rev = !supports_reverting_tx_hashes;
+    let param = EthSendBundleParam {
+        txs,
+        block_number: block_number_hex,
+        replacement_uuid: if omit_uuid { None } else { replacement_uuid },
+        reverting_tx_hashes: if omit_rev { None } else { reverting_tx_hashes },
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_sendBundle",
+        params: [param],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req)
+        .map(Some)
+        .map_err(|e| format!("serialize eth_sendBundle: {e}"))
+}
+
+/// Encodes `eth_cancelBundle` JSON-RPC 2.0 wire payload byte-exact vs `cancelBundleAtBuilder`.
+pub fn encode_builder_cancel_json_rpc(replacement_uuid: &str) -> Result<String, String> {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_cancelBundle",
+        params: [EthCancelBundleParam { replacement_uuid }],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize eth_cancelBundle: {e}"))
+}
+
+/// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload byte-exact vs `mev-share-channel.ts`.
+pub fn encode_mev_share_send_bundle_json_rpc(
+    victim_hashes: &[String],
+    signed_backrun_raw_tx: &str,
+    target_block: u64,
+) -> Result<String, String> {
+    if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
+        return Err("MEV-Share target block must be a positive safe integer".to_string());
+    }
+    let block_hex = format!("0x{target_block:x}");
+    let mut body = Vec::with_capacity(victim_hashes.len() + 1);
+    for h in victim_hashes {
+        body.push(MevShareBodyItem::Hash {
+            hash: h.to_lowercase(),
+        });
+    }
+    body.push(MevShareBodyItem::Tx {
+        tx: signed_backrun_raw_tx,
+        can_revert: false,
+    });
+    let param = MevShareBundleParam {
+        version: "v0.1",
+        inclusion: MevShareInclusion {
+            block: &block_hex,
+            max_block: &block_hex,
+        },
+        body,
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "mev_sendBundle",
+        params: [param],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize mev_sendBundle: {e}"))
+}
+
+/// Encodes MEV-Blocker `eth_sendBundle` JSON-RPC 2.0 payload byte-exact vs `mev-blocker-source.ts`.
+pub fn encode_mev_blocker_send_bundle_json_rpc(
+    id: u64,
+    txs: &[String],
+    target_block: u64,
+    replacement_uuid: Option<&str>,
+) -> Result<String, String> {
+    if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
+        return Err(format!(
+            "MEV Blocker eth_sendBundle requires explicit positive blockNumber, got {target_block}"
+        ));
+    }
+    let block_hex = format!("0x{target_block:x}");
+    let param = EthSendBundleParam {
+        txs,
+        block_number: &block_hex,
+        replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        reverting_tx_hashes: None,
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method: "eth_sendBundle",
+        params: [param],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize mev-blocker eth_sendBundle: {e}"))
+}
+
+/// Encodes MEV-Blocker private RPC `eth_sendRawTransaction` JSON-RPC 2.0 payload.
+pub fn encode_mev_blocker_send_raw_tx_json_rpc(
+    id: u64,
+    signed_raw_tx: &str,
+) -> Result<String, String> {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method: "eth_sendRawTransaction",
+        params: [signed_raw_tx],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize eth_sendRawTransaction: {e}"))
+}
+
+/// Encodes SERVO 2.0 `eth_sendBundle` JSON-RPC 2.0 payload byte-exact vs `servo-source.ts`.
+pub fn encode_servo_send_bundle_json_rpc(
+    id: u64,
+    victim_hashes: &[String],
+    signed_backrun_raw_tx: &str,
+    target_block: u64,
+    replacement_uuid: Option<&str>,
+) -> Result<String, String> {
+    if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
+        return Err(format!(
+            "SERVO eth_sendBundle requires explicit positive blockNumber, got {target_block}"
+        ));
+    }
+    let mut txs = Vec::with_capacity(victim_hashes.len() + 1);
+    txs.extend(victim_hashes.iter().cloned());
+    txs.push(signed_backrun_raw_tx.to_string());
+    let block_hex = format!("0x{target_block:x}");
+    let param = EthSendBundleParam {
+        txs: &txs,
+        block_number: &block_hex,
+        replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        reverting_tx_hashes: None,
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method: "eth_sendBundle",
+        params: [param],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize servo eth_sendBundle: {e}"))
+}
+
+/// Encodes atomic 1-tx State-Stream `eth_sendBundle` (strictly forbidding `revertingTxHashes`).
+pub fn build_safe_state_stream_bundle_json_rpc(
+    signed_arb_raw_tx: &str,
+    target_block: u64,
+    replacement_uuid: Option<&str>,
+) -> Result<String, String> {
+    if !is_raw_tx_hex(signed_arb_raw_tx) {
+        return Err("state-stream bundle requires signedArbRawTx".to_string());
+    }
+    if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
+        return Err(format!(
+            "state-stream bundle requires positive targetBlock, got {target_block}"
+        ));
+    }
+    if (signed_arb_raw_tx.len() & 1) != 0 {
+        return Err("invalid BytesLike value".to_string());
+    }
+    let txs = [signed_arb_raw_tx.to_string()];
+    let block_hex = format!("0x{target_block:x}");
+    let param = EthSendBundleParam {
+        txs: &txs,
+        block_number: &block_hex,
+        replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        reverting_tx_hashes: None,
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_sendBundle",
+        params: [param],
+        _marker: std::marker::PhantomData,
+    };
+    serde_json::to_string(&req).map_err(|e| format!("serialize state-stream eth_sendBundle: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptStatusKind {
+    RpcAcknowledged,
+    RpcRejected,
+    Unconfirmed,
+}
+
+impl ReceiptStatusKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RpcAcknowledged => "rpc_acknowledged",
+            Self::RpcRejected => "rpc_rejected",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmissionReceiptClassification {
+    pub accepted: bool,
+    pub receipt_status: ReceiptStatusKind,
+    pub bundle_hash: Option<String>,
+    pub error: Option<String>,
+}
+
+impl SubmissionReceiptClassification {
+    fn unconfirmed(reason: impl Into<String>) -> Self {
+        Self {
+            accepted: false,
+            receipt_status: ReceiptStatusKind::Unconfirmed,
+            bundle_hash: None,
+            error: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum RpcIdField {
+    #[default]
+    Missing,
+    Null,
+    SafeInt(i64),
+    Other,
+}
+
+#[derive(Debug, Default)]
+enum RpcVersionField {
+    #[default]
+    Missing,
+    V2,
+    Other,
+}
+
+#[derive(Debug, Default)]
+enum RpcErrorField {
+    #[default]
+    MissingOrNull,
+    Object {
+        code: Option<i64>,
+        message: Option<String>,
+        raw_json: String,
+    },
+    NonObject(String),
+}
+
+#[derive(Debug, Default)]
+enum RpcResultField {
+    #[default]
+    MissingOrNull,
+    Str(String),
+    Object {
+        is_empty: bool,
+        has_non_null_bundle_hash: bool,
+        bundle_hash_str: Option<String>,
+    },
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct ParsedRpcEnvelope {
+    id: RpcIdField,
+    jsonrpc: RpcVersionField,
+    error: RpcErrorField,
+    result: RpcResultField,
+}
+
+impl<'de> Deserialize<'de> for RpcIdField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RpcIdField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON-RPC id")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RpcIdField::Null)
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                let lim = MAX_SAFE_INTEGER_U64 as i64;
+                Ok(if ((-lim)..=lim).contains(&v) {
+                    RpcIdField::SafeInt(v)
+                } else {
+                    RpcIdField::Other
+                })
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(if v <= MAX_SAFE_INTEGER_U64 {
+                    RpcIdField::SafeInt(v as i64)
+                } else {
+                    RpcIdField::Other
+                })
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                let lim = MAX_SAFE_INTEGER_U64 as f64;
+                if v.is_finite() && v.fract() == 0.0 && (-lim..=lim).contains(&v) {
+                    Ok(RpcIdField::SafeInt(v as i64))
+                } else {
+                    Ok(RpcIdField::Other)
+                }
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RpcIdField::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RpcIdField::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(RpcIdField::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(RpcIdField::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcVersionField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RpcVersionField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON-RPC version")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "2.0" {
+                    RpcVersionField::V2
+                } else {
+                    RpcVersionField::Other
+                })
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(RpcVersionField::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(RpcVersionField::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptStringSeed;
+impl<'de> DeserializeSeed<'de> for OptStringSeed {
+    type Value = (bool, Option<String>);
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = (bool, Option<String>);
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok((false, None))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok((true, Some(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok((true, Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok((true, None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok((true, None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok((true, None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok((true, None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok((true, None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok((true, None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcResultField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RpcResultField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON-RPC result")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RpcResultField::MissingOrNull)
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Str(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Str(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RpcResultField::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(RpcResultField::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut is_empty = true;
+                let mut has_non_null_bundle_hash = false;
+                let mut bundle_hash_str = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    is_empty = false;
+                    if k == "bundleHash" {
+                        let (non_null, s) = map.next_value_seed(OptStringSeed)?;
+                        has_non_null_bundle_hash = non_null;
+                        bundle_hash_str = s;
+                    } else {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(RpcResultField::Object {
+                    is_empty,
+                    has_non_null_bundle_hash,
+                    bundle_hash_str,
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Captures a compact JS-compatible JSON string for any raw JSON value (for fallback `JSON.stringify(rpc.error)`).
+#[derive(Debug)]
+enum CompactJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(String),
+    Array(Vec<CompactJson>),
+    Object(Vec<(String, CompactJson)>),
+}
+
+impl Serialize for CompactJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(n) => serializer.serialize_i64(*n),
+            Self::Uint(n) => serializer.serialize_u64(*n),
+            Self::Float(n) => {
+                if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    serializer.serialize_i64(*n as i64)
+                } else {
+                    serializer.serialize_f64(*n)
+                }
+            }
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Self::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CompactJson;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(CompactJson::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(CompactJson::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(CompactJson::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(CompactJson::Uint(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(CompactJson::Float(v))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CompactJson::Str(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CompactJson::Str(v))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(CompactJson::Array(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(String, CompactJson)> = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, CompactJson>()? {
+                    if let Some(slot) = entries.iter_mut().find(|(ek, _)| ek == &k) {
+                        slot.1 = v;
+                    } else {
+                        entries.push((k, v));
+                    }
+                }
+                Ok(CompactJson::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcErrorField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let cj = CompactJson::deserialize(deserializer)?;
+        match cj {
+            CompactJson::Null => Ok(RpcErrorField::MissingOrNull),
+            CompactJson::Object(ref entries) => {
+                let mut code = None;
+                let mut message = None;
+                for (k, v) in entries {
+                    if k == "code" {
+                        code = match v {
+                            CompactJson::Int(n) => {
+                                let lim = MAX_SAFE_INTEGER_U64 as i64;
+                                ((-lim)..=lim).contains(n).then_some(*n)
+                            }
+                            CompactJson::Uint(n) => {
+                                (*n <= MAX_SAFE_INTEGER_U64).then_some(*n as i64)
+                            }
+                            CompactJson::Float(n) => {
+                                let lim = MAX_SAFE_INTEGER_U64 as f64;
+                                (n.is_finite() && n.fract() == 0.0 && (-lim..=lim).contains(n))
+                                    .then_some(*n as i64)
+                            }
+                            _ => None,
+                        };
+                    } else if k == "message" {
+                        message = match v {
+                            CompactJson::Str(s) => Some(s.clone()),
+                            _ => None,
+                        };
+                    }
+                }
+                let raw_json = serde_json::to_string(&cj).unwrap_or_default();
+                Ok(RpcErrorField::Object {
+                    code,
+                    message,
+                    raw_json,
+                })
+            }
+            other => Ok(RpcErrorField::NonObject(
+                serde_json::to_string(&other).unwrap_or_default(),
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ParsedRpcEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ParsedRpcEnvelope;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON-RPC object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut env = ParsedRpcEnvelope::default();
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "id" => env.id = map.next_value()?,
+                        "jsonrpc" => env.jsonrpc = map.next_value()?,
+                        "error" => env.error = map.next_value()?,
+                        "result" => env.result = map.next_value()?,
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(env)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+/// Classifies Titan or standard JSON-RPC 2.0 bundle receipts 1:1 with `builder-observations.ts`.
+pub fn classify_submission_receipt(
+    is_titan: bool,
+    ok: bool,
+    status: u16,
+    body: &str,
+    expected_id: i64,
+) -> SubmissionReceiptClassification {
+    let parsed: ParsedRpcEnvelope = match serde_json::from_str(body) {
+        Ok(env) => env,
+        Err(_) => {
+            return if is_titan || ok {
+                SubmissionReceiptClassification::unconfirmed("malformed_response")
+            } else {
+                SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"))
+            };
+        }
+    };
+
+    if is_titan {
+        let id_ok = matches!(parsed.id, RpcIdField::SafeInt(v) if v == expected_id);
+        if !id_ok {
+            return SubmissionReceiptClassification::unconfirmed("response_id_mismatch");
+        }
+        if matches!(parsed.jsonrpc, RpcVersionField::Other) {
+            return SubmissionReceiptClassification::unconfirmed("invalid_rpc_version");
+        }
+        match parsed.error {
+            RpcErrorField::MissingOrNull => {}
+            RpcErrorField::NonObject(_) => {
+                return SubmissionReceiptClassification::unconfirmed("invalid_rpc_error");
+            }
+            RpcErrorField::Object { code, message, .. } => {
+                if !matches!(parsed.result, RpcResultField::MissingOrNull) {
+                    return SubmissionReceiptClassification::unconfirmed("invalid_rpc_error");
+                }
+                let Some(msg) = message.filter(|m| !m.is_empty()) else {
+                    return SubmissionReceiptClassification::unconfirmed("invalid_rpc_error");
+                };
+                if code.is_none() {
+                    return SubmissionReceiptClassification::unconfirmed("invalid_rpc_error");
+                }
+                return SubmissionReceiptClassification {
+                    accepted: false,
+                    receipt_status: ReceiptStatusKind::RpcRejected,
+                    bundle_hash: None,
+                    error: Some(msg),
+                };
+            }
+        }
+        if !ok {
+            return SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"));
+        }
+        return match parsed.result {
+            RpcResultField::Object {
+                bundle_hash_str: Some(hash),
+                ..
+            } if is_hash32_prefixed(&hash) => SubmissionReceiptClassification {
+                accepted: true,
+                receipt_status: ReceiptStatusKind::RpcAcknowledged,
+                bundle_hash: Some(hash),
+                error: None,
+            },
+            _ => SubmissionReceiptClassification::unconfirmed("missing_or_invalid_bundle_hash"),
+        };
+    }
+
+    // Standard JSON-RPC 2.0 classification
+    if matches!(parsed.jsonrpc, RpcVersionField::Other) {
+        return SubmissionReceiptClassification::unconfirmed("invalid_rpc_version");
+    }
+    match parsed.error {
+        RpcErrorField::MissingOrNull => {}
+        RpcErrorField::Object {
+            message, raw_json, ..
+        } => {
+            if !matches!(parsed.result, RpcResultField::MissingOrNull) {
+                return SubmissionReceiptClassification::unconfirmed(
+                    "conflicting_rpc_result_and_error",
+                );
+            }
+            let id_mismatch = match parsed.id {
+                RpcIdField::Missing | RpcIdField::Null => false,
+                RpcIdField::SafeInt(v) => v != expected_id,
+                RpcIdField::Other => true,
+            };
+            if id_mismatch {
+                return SubmissionReceiptClassification::unconfirmed("response_id_mismatch");
+            }
+            let err_msg = message
+                .filter(|m| !trim_js(m).is_empty())
+                .unwrap_or(raw_json);
+            return SubmissionReceiptClassification {
+                accepted: false,
+                receipt_status: if ok {
+                    ReceiptStatusKind::RpcRejected
+                } else {
+                    ReceiptStatusKind::Unconfirmed
+                },
+                bundle_hash: None,
+                error: Some(err_msg),
+            };
+        }
+        RpcErrorField::NonObject(raw_json) => {
+            if !matches!(parsed.result, RpcResultField::MissingOrNull) {
+                return SubmissionReceiptClassification::unconfirmed(
+                    "conflicting_rpc_result_and_error",
+                );
+            }
+            let id_mismatch = match parsed.id {
+                RpcIdField::Missing | RpcIdField::Null => false,
+                RpcIdField::SafeInt(v) => v != expected_id,
+                RpcIdField::Other => true,
+            };
+            if id_mismatch {
+                return SubmissionReceiptClassification::unconfirmed("response_id_mismatch");
+            }
+            return SubmissionReceiptClassification {
+                accepted: false,
+                receipt_status: if ok {
+                    ReceiptStatusKind::RpcRejected
+                } else {
+                    ReceiptStatusKind::Unconfirmed
+                },
+                bundle_hash: None,
+                error: Some(raw_json),
+            };
+        }
+    }
+    if !ok {
+        return SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"));
+    }
+    if !matches!(parsed.id, RpcIdField::SafeInt(v) if v == expected_id) {
+        return SubmissionReceiptClassification::unconfirmed("response_id_mismatch");
+    }
+    match parsed.result {
+        RpcResultField::MissingOrNull => {
+            SubmissionReceiptClassification::unconfirmed("missing_rpc_result")
+        }
+        RpcResultField::Str(s) => {
+            let trimmed = trim_js(&s);
+            if trimmed.is_empty() {
+                return SubmissionReceiptClassification::unconfirmed("empty_rpc_result");
+            }
+            if trimmed.starts_with("0x") && !is_hash32_prefixed(trimmed) {
+                return SubmissionReceiptClassification::unconfirmed("invalid_bundle_hash");
+            }
+            SubmissionReceiptClassification {
+                accepted: true,
+                receipt_status: ReceiptStatusKind::RpcAcknowledged,
+                bundle_hash: is_hash32_prefixed(trimmed).then(|| trimmed.to_string()),
+                error: None,
+            }
+        }
+        RpcResultField::Object {
+            is_empty,
+            has_non_null_bundle_hash,
+            bundle_hash_str,
+        } => {
+            if is_empty {
+                return SubmissionReceiptClassification::unconfirmed("empty_rpc_result");
+            }
+            if has_non_null_bundle_hash {
+                let Some(bh) = bundle_hash_str.filter(|h| is_hash32_maybe_prefixed(h)) else {
+                    return SubmissionReceiptClassification::unconfirmed("invalid_bundle_hash");
+                };
+                let normalized = if bh.starts_with("0x") || bh.starts_with("0X") {
+                    bh
+                } else {
+                    format!("0x{bh}")
+                };
+                return SubmissionReceiptClassification {
+                    accepted: true,
+                    receipt_status: ReceiptStatusKind::RpcAcknowledged,
+                    bundle_hash: Some(normalized),
+                    error: None,
+                };
+            }
+            SubmissionReceiptClassification {
+                accepted: true,
+                receipt_status: ReceiptStatusKind::RpcAcknowledged,
+                bundle_hash: None,
+                error: None,
+            }
+        }
+        RpcResultField::Other => SubmissionReceiptClassification::unconfirmed("invalid_rpc_result"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateChannelEndpointKind {
+    MevShare,
+    MevBlocker,
+    Servo,
+}
+
+/// Physical endpoint domain allowlist guard matching `mev-share-channel.ts`, `mev-blocker-source.ts`,
+/// and `servo-source.ts`.
+pub fn assert_channel_endpoint_allowed(
+    channel: PrivateChannelEndpointKind,
+    endpoint_url: &str,
+    allow_localhost_for_tests: bool,
+) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(endpoint_url).map_err(|_| match channel {
+        PrivateChannelEndpointKind::MevShare => "Invalid MEV-Share Relay endpoint URL".to_string(),
+        PrivateChannelEndpointKind::MevBlocker => "Invalid MEV Blocker endpoint URL".to_string(),
+        PrivateChannelEndpointKind::Servo => "Invalid SERVO endpoint URL".to_string(),
+    })?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let scheme = parsed.scheme();
+    let protocol = format!("{scheme}:");
+    let is_local = host == "127.0.0.1" || host == "localhost" || host == "::1";
+    let (protocol_ok, host_ok, label) = match channel {
+        PrivateChannelEndpointKind::MevShare => {
+            let p_ok = protocol == "https:"
+                || (allow_localhost_for_tests
+                    && (protocol == "http:" || protocol == "https:")
+                    && is_local);
+            let h_ok = matches!(host.as_str(), "relay.flashbots.net" | "rpc.buildernet.org")
+                || (allow_localhost_for_tests && is_local);
+            (
+                p_ok,
+                h_ok,
+                "MEV-Share Relay isolation violation: refused non-Flashbots endpoint",
+            )
+        }
+        PrivateChannelEndpointKind::MevBlocker => {
+            let p_ok = protocol == "wss:"
+                || protocol == "https:"
+                || (allow_localhost_for_tests
+                    && (protocol == "ws:" || protocol == "http:")
+                    && is_local);
+            let h_ok = matches!(
+                host.as_str(),
+                "searchers.mevblocker.io" | "rpc.mevblocker.io"
+            ) || (allow_localhost_for_tests && is_local);
+            (
+                p_ok,
+                h_ok,
+                "MEV Blocker isolation violation: refused non-MEV-Blocker endpoint",
+            )
+        }
+        PrivateChannelEndpointKind::Servo => {
+            let p_ok = protocol == "wss:"
+                || protocol == "https:"
+                || (allow_localhost_for_tests
+                    && (protocol == "ws:" || protocol == "http:")
+                    && is_local);
+            let h_ok =
+                host == "ethereum-rpc.servo.auction" || (allow_localhost_for_tests && is_local);
+            (
+                p_ok,
+                h_ok,
+                "SERVO isolation violation: refused non-SERVO endpoint",
+            )
+        }
+    };
+    if !protocol_ok || !host_ok {
+        return Err(format!("{label} host={host} protocol={protocol}"));
+    }
+    Ok(format!("{protocol}//{host}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Eip1559SignedTxAndHeader {
+    pub signed_tx_hex: String,
+    pub tx_hash_hex: String,
+    pub flashbots_header_value: String,
+}
+
+fn parse_secret_key_safe(private_key_hex: &str) -> Result<SecretKey, String> {
+    let trimmed = private_key_hex.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if body.len() != 64 {
+        return Err("privateKeyHex must be 32 bytes (64 hex chars)".to_string());
+    }
+    let mut sk_bytes = [0u8; 32];
+    if let Err(e) = hex::decode_to_slice(body, &mut sk_bytes) {
+        zeroize_safe(&mut sk_bytes);
+        return Err(format!("invalid privateKeyHex: {e}"));
+    }
+    let sk_res = SecretKey::from_byte_array(sk_bytes);
+    zeroize_safe(&mut sk_bytes);
+    sk_res.map_err(|e| format!("invalid secp256k1 secret key: {e}"))
+}
+
+/// Derives the Ethereum address corresponding to a 32-byte secp256k1 private key hex string.
+pub fn derive_signer_address(private_key_hex: &str) -> Result<Address, String> {
+    let mut sk = parse_secret_key_safe(private_key_hex)?;
+    let pk = PublicKey::from_secret_key(secp_ctx(), &sk);
+    sk.non_secure_erase();
+    let uncompressed = pk.serialize_uncompressed();
+    let digest = keccak256(&uncompressed[1..]);
+    Ok(Address::from_slice(&digest[12..]))
+}
+
+#[inline]
+fn encode_u256_canonical(val: &U256, out: &mut Vec<u8>) {
+    if val.is_zero() {
+        [0u8; 0].as_slice().encode(out);
+        return;
+    }
+    let be = val.to_be_bytes::<32>();
+    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(32);
+    be[first_nz..].encode(out);
+}
+
+#[inline]
+fn encode_be32_trimmed(bytes: &[u8; 32], out: &mut Vec<u8>) {
+    let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(32);
+    bytes[first_nz..].encode(out);
+}
+
+/// Signs an EIP-1559 (type 2) transaction + Flashbots `X-Flashbots-Signature` (`<checksumAddress>:<sig>`)
+/// with `#![forbid(unsafe_code)]`, byte-exact against `ethers` v6.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit typed EIP-1559 transaction fields"
+)]
+pub fn sign_eip1559_and_flashbots_header(
+    private_key_hex: &str,
+    chain_id: u64,
+    nonce: u64,
+    max_priority_fee_per_gas: U256,
+    max_fee_per_gas: U256,
+    gas_limit: u64,
+    to: Address,
+    value: U256,
+    data: &[u8],
+    rpc_body_utf8: &str,
+) -> Result<Eip1559SignedTxAndHeader, String> {
+    let mut sk = parse_secret_key_safe(private_key_hex)?;
+    let pk = PublicKey::from_secret_key(secp_ctx(), &sk);
+    let uncompressed = pk.serialize_uncompressed();
+    let addr_digest = keccak256(&uncompressed[1..]);
+    let signer_addr = Address::from_slice(&addr_digest[12..]);
+
+    let mut fields = Vec::with_capacity(128 + data.len());
+    encode_u256_canonical(&U256::from(chain_id), &mut fields);
+    encode_u256_canonical(&U256::from(nonce), &mut fields);
+    encode_u256_canonical(&max_priority_fee_per_gas, &mut fields);
+    encode_u256_canonical(&max_fee_per_gas, &mut fields);
+    encode_u256_canonical(&U256::from(gas_limit), &mut fields);
+    to.as_slice().encode(&mut fields);
+    encode_u256_canonical(&value, &mut fields);
+    data.encode(&mut fields);
+    Header {
+        list: true,
+        payload_length: 0,
+    }
+    .encode(&mut fields);
+
+    let mut unsigned = Vec::with_capacity(1 + 5 + fields.len());
+    unsigned.push(0x02u8);
+    Header {
+        list: true,
+        payload_length: fields.len(),
+    }
+    .encode(&mut unsigned);
+    unsigned.extend_from_slice(&fields);
+
+    let sighash = keccak256(&unsigned);
+    let tx_sig = secp_ctx().sign_ecdsa_recoverable(Message::from_digest(sighash.0), &sk);
+    let (recid, compact) = tx_sig.serialize_compact();
+    let y_parity_i32: i32 = recid.into();
+    if y_parity_i32 != 0 && y_parity_i32 != 1 {
+        sk.non_secure_erase();
+        return Err(format!("unexpected recovery id {y_parity_i32}"));
+    }
+    let mut r_bytes = [0u8; 32];
+    let mut s_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&compact[0..32]);
+    s_bytes.copy_from_slice(&compact[32..64]);
+    let s_val = U256::from_be_bytes(s_bytes);
+    if s_val.is_zero() || s_val > SECP256K1_HALF_ORDER {
+        sk.non_secure_erase();
+        return Err("non-canonical high-S ECDSA signature".to_string());
+    }
+    (y_parity_i32 as u8).encode(&mut fields);
+    encode_be32_trimmed(&r_bytes, &mut fields);
+    encode_be32_trimmed(&s_bytes, &mut fields);
+
+    let mut signed_tx = Vec::with_capacity(1 + 5 + fields.len());
+    signed_tx.push(0x02u8);
+    Header {
+        list: true,
+        payload_length: fields.len(),
+    }
+    .encode(&mut signed_tx);
+    signed_tx.extend_from_slice(&fields);
+    let tx_hash: B256 = keccak256(&signed_tx);
+
+    // Flashbots EIP-191 auth header: `<EIP55Address>:<65-byte sig over "\x19Ethereum Signed Message:\n66" + ethers.id(body)>`
+    let body_hash = keccak256(rpc_body_utf8.as_bytes());
+    let mut body_hash_hex = [0u8; 66];
+    body_hash_hex[0] = b'0';
+    body_hash_hex[1] = b'x';
+    hex::encode_to_slice(body_hash.as_slice(), &mut body_hash_hex[2..])
+        .map_err(|e| format!("hex encode body hash: {e}"))?;
+    let mut prefixed = [0u8; 28 + 66];
+    prefixed[..28].copy_from_slice(EIP191_PREFIX_66);
+    prefixed[28..].copy_from_slice(&body_hash_hex);
+    let msg_digest = keccak256(prefixed);
+    let hdr_sig = secp_ctx().sign_ecdsa_recoverable(Message::from_digest(msg_digest.0), &sk);
+    sk.non_secure_erase();
+
+    let (hdr_recid, hdr_compact) = hdr_sig.serialize_compact();
+    let hdr_recid_i32: i32 = hdr_recid.into();
+    if hdr_recid_i32 != 0 && hdr_recid_i32 != 1 {
+        return Err(format!("unexpected header recovery id {hdr_recid_i32}"));
+    }
+    let mut out65 = [0u8; 65];
+    out65[0..64].copy_from_slice(&hdr_compact);
+    out65[64] = 27u8 + (hdr_recid_i32 as u8);
+
+    Ok(Eip1559SignedTxAndHeader {
+        signed_tx_hex: format!("0x{}", hex::encode(&signed_tx)),
+        tx_hash_hex: format!("{tx_hash:#x}"),
+        flashbots_header_value: format!(
+            "{}:0x{}",
+            signer_addr.to_checksum(None),
+            hex::encode(out65)
+        ),
+    })
+}
+
+/// Parses an address string strictly (0x + 40 hex chars).
+pub fn parse_address_hex(raw: &str) -> Result<Address, String> {
+    Address::from_str(raw.trim()).map_err(|e| format!("invalid address '{raw}': {e}"))
+}

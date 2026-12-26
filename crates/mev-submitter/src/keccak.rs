@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
@@ -149,15 +150,14 @@ pub fn keccak256_raw(bytes: &[u8]) -> [u8; 32] {
 
 pub fn keccak256_to_prefixed_hex(bytes: &[u8]) -> String {
     let digest = keccak256_raw(bytes);
-    let mut out = [0u8; 66];
-    out[0] = b'0';
-    out[1] = b'x';
-    for (i, &b) in digest.iter().enumerate() {
-        out[2 + i * 2] = HEX_CHARS[(b >> 4) as usize];
-        out[3 + i * 2] = HEX_CHARS[(b & 0x0f) as usize];
+    let mut out = String::with_capacity(66);
+    out.push('0');
+    out.push('x');
+    for &b in &digest {
+        out.push(HEX_CHARS[(b >> 4) as usize] as char);
+        out.push(HEX_CHARS[(b & 0x0f) as usize] as char);
     }
-    // Safe: all bytes are ASCII ('0', 'x', '0'-'9', 'a'-'f').
-    String::from_utf8(out.to_vec()).unwrap()
+    out
 }
 
 #[inline]
