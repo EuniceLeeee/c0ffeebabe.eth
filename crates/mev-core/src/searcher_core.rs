@@ -394,66 +394,75 @@ impl SearcherCore {
         let mut block_done = false;
         let mut orderflow_done = false;
         let dry_run = self.safety_config.dry_run;
-        let mut pending_future_orderflow: VecDeque<(OrderflowEvent, Option<u64>)> = VecDeque::new();
+        // N03: Bounded `BTreeMap<u64, VecDeque<OrderflowEvent>>` keyed by resolved `target_block`
+        // (plus bounded untargeted queue while uncommitted) so out-of-order future events
+        // (e.g. `Servo target=202` before `Claim target=201`) NEVER head-of-line block ready events!
+        let mut pending_future_by_target: BTreeMap<u64, VecDeque<OrderflowEvent>> = BTreeMap::new();
+        let mut pending_untargeted_orderflow: VecDeque<OrderflowEvent> = VecDeque::new();
+        let mut pending_future_count: usize = 0;
         const MAX_PENDING_FUTURE_ORDERFLOW: usize = 1_024;
 
-        while !block_done || !orderflow_done || !pending_future_orderflow.is_empty() {
+        while !block_done || !orderflow_done || pending_future_count > 0 {
             if self.entry_mode == EntryMode::Live && block_done {
-                pending_future_orderflow.clear();
+                pending_future_by_target.clear();
+                pending_untargeted_orderflow.clear();
+                pending_future_count = 0;
                 if orderflow_done {
                     break;
                 }
             }
 
-            // N03: Drain any buffered future orderflow events whose target block is now eligible
-            // for the active parent snapshot (strictly BEFORE advancing to the next block!).
-            if !pending_future_orderflow.is_empty() {
+            // N03: Drain ALL buffered future orderflow events whose target block is now eligible
+            // (`<= current_block + 1` or `block_done`) strictly BEFORE advancing to the next block!
+            if pending_future_count > 0 {
                 let current_snap = self.r2_overlay.current_snapshot();
                 let current_block = current_snap.block_number;
+                let max_ready_tb = current_block.saturating_add(1);
                 let committed = self.r2_overlay.is_context_committed();
-                let mut still_future = VecDeque::new();
-                while let Some((ev, resolved_tb)) = pending_future_orderflow.pop_front() {
-                    if Self::is_orderflow_ready_for_snapshot(
-                        resolved_tb,
-                        current_block,
-                        committed,
-                        block_done,
-                    ) {
-                        match Self::normalize_orderflow_event(
-                            next_task_id,
+
+                if committed || block_done {
+                    while let Some(ev) = pending_untargeted_orderflow.pop_front() {
+                        pending_future_count = pending_future_count.saturating_sub(1);
+                        self.dispatch_ready_orderflow_event(
                             ev,
                             Arc::clone(&current_snap),
                             dry_run,
-                        ) {
-                            Ok(task) => {
-                                next_task_id = next_task_id.saturating_add(1);
-                                let outcome = self.evaluate_opportunity_task(&task, evaluator)?;
-                                if outcome.reason.as_deref() == Some("target_block_in_past") {
-                                    stale_orderflow_events_skipped += 1;
-                                } else {
-                                    opportunity_tasks_dispatched += 1;
-                                    *dispatched_by_source.entry(task.source).or_insert(0) += 1;
-                                }
-                            }
-                            Err(OrderflowTargetBindingError::TargetBlockInPast { .. }) => {
-                                stale_orderflow_events_skipped += 1;
-                            }
-                            Err(err @ OrderflowTargetBindingError::TargetBlockMismatch { .. }) => {
-                                return Err(err.to_string());
-                            }
-                        }
-                    } else {
-                        still_future.push_back((ev, resolved_tb));
+                            evaluator,
+                            &mut next_task_id,
+                            &mut stale_orderflow_events_skipped,
+                            &mut opportunity_tasks_dispatched,
+                            &mut dispatched_by_source,
+                        )?;
                     }
                 }
-                pending_future_orderflow = still_future;
+
+                while let Some(first_tb) = pending_future_by_target.keys().next().copied() {
+                    if first_tb > max_ready_tb && !block_done {
+                        break;
+                    }
+                    if let Some(mut bucket) = pending_future_by_target.remove(&first_tb) {
+                        while let Some(ev) = bucket.pop_front() {
+                            pending_future_count = pending_future_count.saturating_sub(1);
+                            self.dispatch_ready_orderflow_event(
+                                ev,
+                                Arc::clone(&current_snap),
+                                dry_run,
+                                evaluator,
+                                &mut next_task_id,
+                                &mut stale_orderflow_events_skipped,
+                                &mut opportunity_tasks_dispatched,
+                                &mut dispatched_by_source,
+                            )?;
+                        }
+                    }
+                }
             }
 
-            // N03: In finite Replay/Accept mode, drain immediately-ready orderflow events
-            // targeting `<= current_block + 1` BEFORE reading the next block from `block_feed`,
-            // eliminating unconditional `biased;` block-branch starvation in Sequential/EventOverlap!
+            // N03: In finite Replay/Accept mode, keep draining immediately-ready orderflow until
+            // exhausted, async-pending, OR future buffer cap hit — emitting ready events for
+            // `<= current_block + 1` immediately while buffering future blocks by `target_block`!
             if self.entry_mode != EntryMode::Live {
-                while !orderflow_done && pending_future_orderflow.is_empty() {
+                while !orderflow_done && pending_future_count < MAX_PENDING_FUTURE_ORDERFLOW {
                     let ready_of = tokio::select! {
                         biased;
                         ev = self.orderflow_feed.next_event(self.clock.as_ref()) => Some(ev),
@@ -477,56 +486,36 @@ impl SearcherCore {
                                 committed,
                                 block_done,
                             ) {
-                                match Self::normalize_orderflow_event(
-                                    next_task_id,
+                                self.dispatch_ready_orderflow_event(
                                     ev,
                                     snapshot,
                                     dry_run,
-                                ) {
-                                    Ok(task) => {
-                                        next_task_id = next_task_id.saturating_add(1);
-                                        let outcome =
-                                            self.evaluate_opportunity_task(&task, evaluator)?;
-                                        if outcome.reason.as_deref()
-                                            == Some("target_block_in_past")
-                                        {
-                                            stale_orderflow_events_skipped += 1;
-                                        } else {
-                                            opportunity_tasks_dispatched += 1;
-                                            *dispatched_by_source
-                                                .entry(task.source)
-                                                .or_insert(0) += 1;
-                                        }
-                                    }
-                                    Err(OrderflowTargetBindingError::TargetBlockInPast {
-                                        ..
-                                    }) => {
-                                        stale_orderflow_events_skipped += 1;
-                                    }
-                                    Err(
-                                        err @ OrderflowTargetBindingError::TargetBlockMismatch {
-                                            ..
-                                        },
-                                    ) => {
-                                        return Err(err.to_string());
-                                    }
-                                }
+                                    evaluator,
+                                    &mut next_task_id,
+                                    &mut stale_orderflow_events_skipped,
+                                    &mut opportunity_tasks_dispatched,
+                                    &mut dispatched_by_source,
+                                )?;
                             } else {
-                                if pending_future_orderflow.len() >= MAX_PENDING_FUTURE_ORDERFLOW {
-                                    let _ = pending_future_orderflow.pop_front();
-                                }
-                                pending_future_orderflow.push_back((ev, resolved_tb));
-                                break;
+                                Self::buffer_future_orderflow_event(
+                                    ev,
+                                    resolved_tb,
+                                    &mut pending_future_by_target,
+                                    &mut pending_untargeted_orderflow,
+                                    &mut pending_future_count,
+                                    MAX_PENDING_FUTURE_ORDERFLOW,
+                                    false,
+                                );
                             }
                         }
                     }
                 }
             }
 
-            if block_done && orderflow_done && pending_future_orderflow.is_empty() {
+            if block_done && orderflow_done && pending_future_count == 0 {
                 break;
             }
-            if block_done && !pending_future_orderflow.is_empty() {
+            if block_done && pending_future_count > 0 {
                 continue;
             }
 
@@ -548,8 +537,10 @@ impl SearcherCore {
                 }
             } else {
                 // Finite Replay / Accept mode polls fairly (NO `biased;` block starvation!)
-                // and pauses orderflow reads while holding a future-block lookahead event.
-                let poll_orderflow = !orderflow_done && pending_future_orderflow.is_empty();
+                // and keeps polling orderflow while future buffer has room so later `target_block`
+                // events never head-of-line block earlier `target_block` events!
+                let poll_orderflow =
+                    !orderflow_done && pending_future_count < MAX_PENDING_FUTURE_ORDERFLOW;
                 tokio::select! {
                     block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
                         NextFeedEvent::Block(block_ev)
@@ -726,37 +717,26 @@ impl SearcherCore {
                             committed,
                             block_done,
                         ) {
-                            match Self::normalize_orderflow_event(
-                                next_task_id,
+                            self.dispatch_ready_orderflow_event(
                                 ev,
                                 snapshot,
                                 dry_run,
-                            ) {
-                                Ok(task) => {
-                                    next_task_id = next_task_id.saturating_add(1);
-                                    let outcome =
-                                        self.evaluate_opportunity_task(&task, evaluator)?;
-                                    if outcome.reason.as_deref() == Some("target_block_in_past") {
-                                        stale_orderflow_events_skipped += 1;
-                                    } else {
-                                        opportunity_tasks_dispatched += 1;
-                                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
-                                    }
-                                }
-                                Err(OrderflowTargetBindingError::TargetBlockInPast { .. }) => {
-                                    stale_orderflow_events_skipped += 1;
-                                }
-                                Err(
-                                    err @ OrderflowTargetBindingError::TargetBlockMismatch { .. },
-                                ) => {
-                                    return Err(err.to_string());
-                                }
-                            }
+                                evaluator,
+                                &mut next_task_id,
+                                &mut stale_orderflow_events_skipped,
+                                &mut opportunity_tasks_dispatched,
+                                &mut dispatched_by_source,
+                            )?;
                         } else {
-                            if pending_future_orderflow.len() >= MAX_PENDING_FUTURE_ORDERFLOW {
-                                let _ = pending_future_orderflow.pop_front();
-                            }
-                            pending_future_orderflow.push_back((ev, resolved_tb));
+                            Self::buffer_future_orderflow_event(
+                                ev,
+                                resolved_tb,
+                                &mut pending_future_by_target,
+                                &mut pending_untargeted_orderflow,
+                                &mut pending_future_count,
+                                MAX_PENDING_FUTURE_ORDERFLOW,
+                                self.entry_mode == EntryMode::Live,
+                            );
                         }
                     }
                     None => {
@@ -798,6 +778,83 @@ impl SearcherCore {
         match resolved_target_block {
             Some(tb) => tb <= current_snapshot_block.saturating_add(1) || block_done,
             None => context_committed || block_done,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_ready_orderflow_event(
+        &self,
+        ev: OrderflowEvent,
+        snapshot: Arc<BlockSnapshot>,
+        dry_run: bool,
+        evaluator: &dyn OpportunityEvaluator,
+        next_task_id: &mut u64,
+        stale_orderflow_events_skipped: &mut u64,
+        opportunity_tasks_dispatched: &mut u64,
+        dispatched_by_source: &mut BTreeMap<OpportunitySource, u64>,
+    ) -> Result<(), String> {
+        match Self::normalize_orderflow_event(*next_task_id, ev, snapshot, dry_run) {
+            Ok(task) => {
+                *next_task_id = next_task_id.saturating_add(1);
+                let outcome = self.evaluate_opportunity_task(&task, evaluator)?;
+                if outcome.reason.as_deref() == Some("target_block_in_past") {
+                    *stale_orderflow_events_skipped += 1;
+                } else {
+                    *opportunity_tasks_dispatched += 1;
+                    *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                }
+                Ok(())
+            }
+            Err(OrderflowTargetBindingError::TargetBlockInPast { .. }) => {
+                *stale_orderflow_events_skipped += 1;
+                Ok(())
+            }
+            Err(err @ OrderflowTargetBindingError::TargetBlockMismatch { .. }) => {
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn buffer_future_orderflow_event(
+        ev: OrderflowEvent,
+        resolved_tb: Option<u64>,
+        by_target: &mut BTreeMap<u64, VecDeque<OrderflowEvent>>,
+        untargeted: &mut VecDeque<OrderflowEvent>,
+        total_buffered: &mut usize,
+        max_cap: usize,
+        evict_furthest_on_full: bool,
+    ) {
+        if *total_buffered >= max_cap {
+            if !evict_furthest_on_full {
+                return;
+            }
+            // In Live mode, evict one furthest-future event so near-term `H+1` / `H+2` traffic
+            // is NEVER displaced by distant-future bursts.
+            let mut evicted = false;
+            if let Some(last_key) = by_target.keys().next_back().copied() {
+                if let Some(q) = by_target.get_mut(&last_key) {
+                    if q.pop_back().is_some() {
+                        *total_buffered = total_buffered.saturating_sub(1);
+                        evicted = true;
+                    }
+                    if q.is_empty() {
+                        by_target.remove(&last_key);
+                    }
+                }
+            }
+            if !evicted && untargeted.pop_front().is_some() {
+                *total_buffered = total_buffered.saturating_sub(1);
+            }
+        }
+        match resolved_tb {
+            Some(tb) => {
+                by_target.entry(tb).or_default().push_back(ev);
+                *total_buffered = total_buffered.saturating_add(1);
+            }
+            None => {
+                untargeted.push_back(ev);
+                *total_buffered = total_buffered.saturating_add(1);
+            }
         }
     }
 
@@ -2363,6 +2420,237 @@ mod tests {
                 (OpportunitySource::BlockScan, 101, Some(102)),
                 (OpportunitySource::BlockScan, 101, Some(102)),
                 (OpportunitySource::BlockScan, 102, Some(103)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn n03_astra_out_of_order_future_buffer_no_head_of_line_blocking() {
+        // Astra N03 exact counterexample:
+        // Initial snapshot `199`, block queue `[200, 201, EOS]`,
+        // orderflow queue `[Servo target=202, Claim target=201]` ->
+        // `Claim (201)` MUST NOT be head-of-line blocked by `Servo (202)` and MUST evaluate
+        // against snapshot `200` (NEVER dropped as past!), while `Servo (202)` evaluates
+        // against snapshot `201`!
+        for yield_before_pop in [false, true] {
+            let topo = StaticTopology::build(1, "n03-hol-fp", B256::repeat_byte(0x73), Vec::new());
+            let init = mk_snap_at(Arc::clone(&topo), 199, 0x10, 0, 0);
+            let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_200_500_000));
+            let snapshots = Arc::new(BlockSnapshotStore::new(init));
+            let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+            let h200 = mk_header(200, 0x20, 0x10);
+            let h201 = mk_header(201, 0x21, 0x20);
+            let block_feed = ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![
+                    BlockEvent::NewHead {
+                        header: h200,
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 1,
+                        received_at_ms: 1_798_200_500_000,
+                    },
+                    BlockEvent::NewHead {
+                        header: h201,
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 2,
+                        received_at_ms: 1_798_200_512_000,
+                    },
+                    BlockEvent::EndOfStream {
+                        reason: "replay_blocks_exhausted".into(),
+                    },
+                ]),
+                yield_before_pop,
+                epoch: AtomicU64::new(0),
+            };
+            let orderflow_feed = ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::Servo,
+                        stream_name: "servo".into(),
+                        tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq: 1,
+                        target_block: Some(202),
+                        received_at_ms: 1_798_200_500_050,
+                        payload: OrderflowPayload::Servo {
+                            order_id: "servo-202".into(),
+                            target_block: 202,
+                            raw_payload: "{}".into(),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                    OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::Claim,
+                        stream_name: "claim".into(),
+                        tier: OrderflowStreamKind::Claim.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq: 2,
+                        target_block: Some(201),
+                        received_at_ms: 1_798_200_500_060,
+                        payload: OrderflowPayload::Claim {
+                            claim_id: "claim-201".into(),
+                            target_contract: CLAIM_TARGET,
+                            target_block: 201,
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    },
+                ]),
+                stopped: AtomicBool::new(false),
+            };
+
+            let recorder = TargetBindingRecorder {
+                records: Mutex::new(Vec::new()),
+            };
+            let mut core = SearcherCore {
+                entry_mode: EntryMode::Replay,
+                safety_config: mk_safety_config(),
+                clock,
+                snapshots,
+                r2_overlay,
+                block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+                block_feed: Box::new(block_feed),
+                orderflow_feed: Box::new(orderflow_feed),
+                wave_sink: Arc::new(MockWaveSink {
+                    tag: AtomicUsize::new(0),
+                }),
+                telemetry: Arc::new(MockTelemetry::default()),
+            };
+
+            let summary = core
+                .run_until_complete_with_evaluator(&recorder)
+                .await
+                .expect("N03 out-of-order future buffer run must succeed");
+            assert_eq!(summary.block_events_processed, 2);
+            assert_eq!(summary.orderflow_events_processed, 2);
+            assert_eq!(
+                summary.stale_orderflow_events_skipped, 0,
+                "N03 VIOLATION (yield={yield_before_pop}): Claim (201) was dropped as past!"
+            );
+
+            let recs = recorder.records.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            assert_eq!(
+                recs,
+                vec![
+                    (OpportunitySource::BlockScan, 200, Some(201)),
+                    (OpportunitySource::Claim, 200, Some(201)),
+                    (OpportunitySource::BlockScan, 201, Some(202)),
+                    (OpportunitySource::Servo, 201, Some(202)),
+                ],
+                "N03 VIOLATION (yield={yield_before_pop}): Claim(201) MUST evaluate against snapshot 200 and Servo(202) against snapshot 201!"
+            );
+        }
+
+        // Also test live async arrival where Block 200 is ALREADY committed BEFORE
+        // `[Servo(202), Claim(201)]` arrive asynchronously on the orderflow channel!
+        let topo = StaticTopology::build(1, "n03-hol-async", B256::repeat_byte(0x74), Vec::new());
+        let init = mk_snap_at(Arc::clone(&topo), 199, 0x10, 0, 0);
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_200_500_000));
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        let (btx, brx) = mpsc::channel(8);
+        let (otx, orx) = mpsc::channel(8);
+
+        let producer = tokio::spawn(async move {
+            let _ = btx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(200, 0x20, 0x10),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 1,
+                    received_at_ms: 1_798_200_500_000,
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Servo(202) arrives FIRST, then Claim(201) arrives right behind it while Block 200 is active!
+            let _ = otx
+                .send(OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::Servo,
+                    stream_name: "servo".into(),
+                    tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq: 1,
+                    target_block: None, // also verifies payload target_block inheritance!
+                    received_at_ms: 1_798_200_500_050,
+                    payload: OrderflowPayload::Servo {
+                        order_id: "servo-202-async".into(),
+                        target_block: 202,
+                        raw_payload: "{}".into(),
+                    },
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                })
+                .await;
+            let _ = otx
+                .send(OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::Claim,
+                    stream_name: "claim".into(),
+                    tier: OrderflowStreamKind::Claim.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq: 2,
+                    target_block: None, // also verifies payload target_block inheritance!
+                    received_at_ms: 1_798_200_500_060,
+                    payload: OrderflowPayload::Claim {
+                        claim_id: "claim-201-async".into(),
+                        target_contract: CLAIM_TARGET,
+                        target_block: 201,
+                    },
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let _ = btx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(201, 0x21, 0x20),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 2,
+                    received_at_ms: 1_798_200_512_000,
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = btx
+                .send(BlockEvent::EndOfStream {
+                    reason: "eos".into(),
+                })
+                .await;
+            drop(btx);
+            drop(otx);
+        });
+
+        let recorder = TargetBindingRecorder {
+            records: Mutex::new(Vec::new()),
+        };
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock,
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: brx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: orx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let summary = core
+            .run_until_complete_with_evaluator(&recorder)
+            .await
+            .expect("async N03 out-of-order run must succeed");
+        producer.await.expect("producer joined");
+        assert_eq!(summary.stale_orderflow_events_skipped, 0);
+        let recs = recorder.records.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            recs,
+            vec![
+                (OpportunitySource::BlockScan, 200, Some(201)),
+                (OpportunitySource::Claim, 200, Some(201)),
+                (OpportunitySource::BlockScan, 201, Some(202)),
+                (OpportunitySource::Servo, 201, Some(202)),
             ]
         );
     }

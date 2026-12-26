@@ -65,7 +65,6 @@ use mev_contracts::{
     StreamVenueSnapshot, VirtualClock, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_core::flight_recorder::StallCode;
-use mev_core::hot_pipeline::DEFAULT_R2_MAX_PROBE_EDGES;
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, classify_r2_probe_error,
     compile_selector_leg_runtime_program, compile_startup_prefix_batch_probe,
@@ -75,8 +74,8 @@ use mev_core::r2_overlay::{
     QuoteDependencyInvalidReason, QuoteDependencyValidationRequest, QuoteSnapshotRejectReason,
     QuoteVersionTracker, R2OverlayCoordinator, R2ProbeBatchRequest, R2ProbeExecutor,
     R2ProbeFailureClass, RegisteredProbeEntry, SingleLegProbeOutcome, SingleLegSelfHealer,
-    StartupPrefixLegSpec, StateStreamAddressIndex, SELF_HEAL_FORCE_REFRESH_CAP,
-    UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+    StartupPrefixLegSpec, StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES,
+    SELF_HEAL_FORCE_REFRESH_CAP, UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
 };
 use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions, WETH_ADDRESS};
 use mev_graph_enum::econ_rules::EdgeQuote;
@@ -541,7 +540,8 @@ fn deliverable1_multithreaded_lock_free_arcswap_stress_no_deadlock() -> Result<(
             b.wait();
             let mut local_count = 0usize;
             while !s.load(Ordering::Acquire) {
-                let snap = c.current_snapshot();
+                let bundle = c.current_committed_bundle();
+                let snap = &bundle.snapshot;
                 if !Arc::ptr_eq(&snap.static_topology, &t) {
                     mm.fetch_add(1, Ordering::Relaxed);
                 }
@@ -558,7 +558,7 @@ fn deliverable1_multithreaded_lock_free_arcswap_stress_no_deadlock() -> Result<(
                     vec![format!("{POOL_PROP_STANDBY:#x}")],
                     BTreeMap::new(),
                 );
-                let _exp = c.expand_frame_edges(&idx, &frame, &HashMap::new(), 400);
+                let _exp = c.expand_frame_edges(&bundle, &idx, &frame, &HashMap::new(), 400);
                 let _ov = c.read_fresh_overlay_validated(
                     Some("bombora"),
                     &OverlayFreshnessQuery {
@@ -764,7 +764,8 @@ fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<
         ],
         BTreeMap::new(),
     );
-    let exp_a = coord.expand_frame_edges(&index, &frame_a, &HashMap::new(), DEFAULT_R2_MAX_PROBE_EDGES);
+    let bundle_a = coord.current_committed_bundle();
+    let exp_a = coord.expand_frame_edges(&bundle_a, &index, &frame_a, &HashMap::new(), DEFAULT_MAX_R2_PROBE_EDGES);
     assert!(
         exp_a.woken_standby_edge_ids.is_empty(),
         "R-13 VIOLATION: standby edge woken by stateDiffAddresses alone!"
@@ -832,7 +833,8 @@ fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<
         vec![format!("{POOL_PROP_A:#x}")],
         BTreeMap::new(),
     );
-    let exp_b = coord.expand_frame_edges(&index, &frame_b, &HashMap::new(), DEFAULT_R2_MAX_PROBE_EDGES);
+    let bundle_b = coord.current_committed_bundle();
+    let exp_b = coord.expand_frame_edges(&bundle_b, &index, &frame_b, &HashMap::new(), DEFAULT_MAX_R2_PROBE_EDGES);
     assert_eq!(
         exp_b.woken_standby_edge_ids,
         vec!["edge-prop-standby-weth-usdc".to_string()],
@@ -915,7 +917,7 @@ fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<
         &mut tracker,
         stage0_frame,
         &HashMap::new(),
-        DEFAULT_R2_MAX_PROBE_EDGES,
+        DEFAULT_MAX_R2_PROBE_EDGES,
         |_| true,
     );
     assert_eq!(
@@ -1330,7 +1332,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         &mut own_tracker,
         frame1,
         &HashMap::new(),
-        DEFAULT_R2_MAX_PROBE_EDGES,
+        DEFAULT_MAX_R2_PROBE_EDGES,
         |e| probe_map.contains_key(e),
     );
     assert_eq!(exp1.r2_cap_count(), 0);
@@ -1450,7 +1452,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         &mut own_tracker,
         frame2,
         &HashMap::new(),
-        DEFAULT_R2_MAX_PROBE_EDGES,
+        DEFAULT_MAX_R2_PROBE_EDGES,
         |e| probe_map.contains_key(e),
     );
     let req2 = R2ProbeBatchRequest {
@@ -1568,7 +1570,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
                 &mut titan_own,
                 titan_frame,
                 &HashMap::new(),
-                DEFAULT_R2_MAX_PROBE_EDGES,
+                DEFAULT_MAX_R2_PROBE_EDGES,
                 |e| probe_map.contains_key(e),
             );
             let req_t = R2ProbeBatchRequest {
@@ -3181,6 +3183,7 @@ fn e2e7_p0_10_concurrent_authority_refresh_atomic_bundle_no_mixed_g1_g2() -> Res
                     m.fetch_add(1, Ordering::AcqRel);
                 }
                 let _deps = c.collect_wave_dependency_addresses(
+                    &bundle,
                     std::slice::from_ref(&expected_key),
                     &HashMap::new(),
                 );
@@ -3226,6 +3229,225 @@ fn e2e7_p0_10_concurrent_authority_refresh_atomic_bundle_no_mixed_g1_g2() -> Res
     assert_eq!(final_bundle.execution_epoch, 2);
     assert!(final_bundle.registered_probes.contains_key("probe-gen-201"));
     assert_eq!(final_bundle.registered_probes.len(), 1);
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 13 — P0-10 Residual (Astra Exact Cross-Call Counterexample):
+// `validate_frame_context()` -> `G1` bundle -> concurrent `G1 -> G2` ReplaceAll
+// authority refresh -> `expand_frame_edges(&g1_bundle, ...)` &
+// `collect_wave_dependency_addresses(&g1_bundle, ...)` strictly use `G1` probes!
+// ============================================================================
+
+#[test]
+fn e2e7_p0_10_cross_call_validate_then_expand_strictly_uses_g1_probes_after_g2_replace_all()
+-> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_700_000);
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&initial)));
+    let coord = R2OverlayCoordinator::new(store);
+    let index = StateStreamAddressIndex::from_static_topology(
+        Arc::clone(&topo),
+        BTreeSet::from([UNIV4_POOL_MANAGER]),
+        None,
+    );
+
+    // 1. Commit Block 101 at execution_epoch=2, graph_generation=1 (G1) with ONLY G1 probe
+    //    (`edge-prop-a-weth-usdc`, NOT `edge-prop-standby-weth-usdc`).
+    let tr = coord.on_new_head(&make_header(101, HASH_101_A, HASH_100), &clock);
+    assert_eq!(tr.execution_epoch, 2);
+    let g1_probe = make_synthetic_probe_spec("edge-prop-a-weth-usdc", POOL_PROP_A, false);
+    let snap_g1 = make_snapshot(Arc::clone(&topo), 2, 1, 101, HASH_101_A, HASH_100);
+    coord.commit_block_snapshot(
+        snap_g1,
+        CommitSnapshotMeta {
+            prop_amm_r2_probes: vec![g1_probe],
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+
+    // 2. Caller validates frame context and acquires atomic `G1` `Arc<CommittedBlockBundle>`.
+    let g1_bundle = coord
+        .validate_frame_context(2, 101, HASH_101_A)
+        .map_err(|e| format!("validate_frame_context G1 failed: {e}"))?;
+    assert_eq!(g1_bundle.execution_epoch, 2);
+    assert_eq!(g1_bundle.snapshot.graph_generation, 1);
+    assert_eq!(g1_bundle.registered_probes.len(), 1);
+    assert!(g1_bundle
+        .registered_probes
+        .contains_key("edge-prop-a-weth-usdc"));
+    assert!(!g1_bundle
+        .registered_probes
+        .contains_key("edge-prop-standby-weth-usdc"));
+
+    // 3. Concurrent intra-block authority refresh `G1 -> G2` with `ReplaceAll` replaces ALL probes
+    //    with ONLY `edge-prop-standby-weth-usdc` (using distinct synthetic pool address `0x22..22`)!
+    let g2_probe = make_synthetic_probe_spec("edge-prop-standby-weth-usdc", POOL_PROP_STANDBY, true);
+    let snap_g2 = make_snapshot(Arc::clone(&topo), 2, 2, 101, HASH_101_A, HASH_100);
+    coord.commit_block_snapshot(
+        snap_g2,
+        CommitSnapshotMeta {
+            is_authority_refresh: true,
+            incremental_quotes: true,
+            prop_amm_r2_probes: vec![g2_probe],
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+
+    // Confirm coordinator's live bundle is now strictly G2 (no G1 probe remaining).
+    let g2_bundle = coord
+        .validate_frame_context(2, 101, HASH_101_A)
+        .map_err(|e| format!("validate_frame_context G2 failed: {e}"))?;
+    assert_eq!(g2_bundle.snapshot.graph_generation, 2);
+    assert!(!g2_bundle
+        .registered_probes
+        .contains_key("edge-prop-a-weth-usdc"));
+    assert!(g2_bundle
+        .registered_probes
+        .contains_key("edge-prop-standby-weth-usdc"));
+
+    // 4. Caller now invokes `expand_frame_edges(&g1_bundle, ...)` AND
+    //    `collect_wave_dependency_addresses(&g1_bundle, ...)` on a frame referencing BOTH pools!
+    //    MUST strictly use G1 probes matching G1 snapshot (ZERO mixed G1 snapshot + G2 probes)!
+    let now_ms = clock.now_unix_ms();
+    let frame = make_stream_snapshot(
+        "bombora",
+        1,
+        1,
+        102,
+        now_ms,
+        5_000,
+        vec![StreamVenueSnapshot {
+            venue_key: "maker-cross-call".into(),
+            quote_address: Some(format!("{POOL_PROP_A:#x}")),
+            maker: Some("maker-cross-call".into()),
+            priced_addresses: vec![
+                format!("{POOL_PROP_A:#x}"),
+                format!("{POOL_PROP_STANDBY:#x}"),
+            ],
+            state_diff_addresses: vec![],
+            state_diff: BTreeMap::new(),
+            input_digest: "d-cross".into(),
+            updated_at_ms: now_ms as f64,
+            expires_at_ms: (now_ms + 5_000) as f64,
+        }],
+        vec![
+            format!("{POOL_PROP_A:#x}"),
+            format!("{POOL_PROP_STANDBY:#x}"),
+        ],
+        vec![],
+        BTreeMap::new(),
+    );
+
+    let exp_g1 = coord.expand_frame_edges(
+        &g1_bundle,
+        &index,
+        &frame,
+        &HashMap::new(),
+        DEFAULT_MAX_R2_PROBE_EDGES,
+    );
+    assert_eq!(
+        exp_g1.registered_probe_edge_ids,
+        vec!["edge-prop-a-weth-usdc".to_string()],
+        "P0-10 VIOLATION: expand_frame_edges(&g1_bundle) mixed G2 probe table into G1 frame!"
+    );
+    assert_eq!(
+        exp_g1.missing_probe_edge_ids,
+        vec!["edge-prop-standby-weth-usdc".to_string()],
+        "P0-10 VIOLATION: G2-only probe leaked into G1 bundle expansion!"
+    );
+
+    // Dependency address resolution against `g1_bundle` strictly reads G1's registered probes only!
+    let custom_g1_probe_only = make_synthetic_probe_spec(
+        "virtual-gen-probe",
+        Address::repeat_byte(0x91),
+        false,
+    );
+    let custom_g2_probe_only = make_synthetic_probe_spec(
+        "virtual-gen-probe",
+        Address::repeat_byte(0x92),
+        false,
+    );
+    let tr_102 = coord.on_new_head(&make_header(102, HASH_102, HASH_101_A), &clock);
+    coord.commit_block_snapshot(
+        make_snapshot(
+            Arc::clone(&topo),
+            tr_102.execution_epoch,
+            1,
+            102,
+            HASH_102,
+            HASH_101_A,
+        ),
+        CommitSnapshotMeta {
+            prop_amm_r2_probes: vec![custom_g1_probe_only],
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+    let b102_g1 = coord
+        .validate_frame_context(tr_102.execution_epoch, 102, HASH_102)
+        .map_err(|e| format!("validate 102 G1 failed: {e}"))?;
+    coord.commit_block_snapshot(
+        make_snapshot(
+            Arc::clone(&topo),
+            tr_102.execution_epoch,
+            2,
+            102,
+            HASH_102,
+            HASH_101_A,
+        ),
+        CommitSnapshotMeta {
+            is_authority_refresh: true,
+            prop_amm_r2_probes: vec![custom_g2_probe_only],
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+    let b102_g2 = coord
+        .validate_frame_context(tr_102.execution_epoch, 102, HASH_102)
+        .map_err(|e| format!("validate 102 G2 failed: {e}"))?;
+
+    let deps_g1 = coord.collect_wave_dependency_addresses(
+        &b102_g1,
+        &["virtual-gen-probe".to_string()],
+        &HashMap::new(),
+    );
+    assert!(deps_g1.contains(&Address::repeat_byte(0x91)));
+    assert!(
+        !deps_g1.contains(&Address::repeat_byte(0x92)),
+        "P0-10 VIOLATION: collect_wave_dependency_addresses(&b102_g1) leaked G2 probe address!"
+    );
+
+    let deps_g2 = coord.collect_wave_dependency_addresses(
+        &b102_g2,
+        &["virtual-gen-probe".to_string()],
+        &HashMap::new(),
+    );
+    assert!(deps_g2.contains(&Address::repeat_byte(0x92)));
+    assert!(!deps_g2.contains(&Address::repeat_byte(0x91)));
+
+    // Confirm `expand_frame_edges(&g2_bundle, ...)` strictly uses G2's probe (`edge-prop-standby-weth-usdc`).
+    let exp_g2 = coord.expand_frame_edges(
+        &g2_bundle,
+        &index,
+        &frame,
+        &HashMap::new(),
+        DEFAULT_MAX_R2_PROBE_EDGES,
+    );
+    assert_eq!(
+        exp_g2.registered_probe_edge_ids,
+        vec!["edge-prop-standby-weth-usdc".to_string()],
+        "expand_frame_edges(&g2_bundle) must strictly use G2 probes"
+    );
+    assert_eq!(
+        exp_g2.missing_probe_edge_ids,
+        vec!["edge-prop-a-weth-usdc".to_string()],
+        "expand_frame_edges(&g2_bundle) must not see G1-only probes"
+    );
 
     Ok(())
 }

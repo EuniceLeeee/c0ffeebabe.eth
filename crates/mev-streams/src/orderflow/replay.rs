@@ -1,0 +1,869 @@
+//! `ReplayOrderflowFeed`: Offline Stage 0 `state-stream-frames*.jsonl` & `orderflow-journal/*.bin`
+//! orderflow feed supporting `Sequential`, `EventOverlap`, and `Wall1x` (via injected
+//! `RebasedWall1xClock` with real-speed Latest-Wins coalescing & `< 1 ms` `cancel_token` preemption).
+//!
+//! Hard invariants:
+//! - `#![forbid(unsafe_code)]`, pure codec replay, ZERO raw `SystemTime::now()`.
+//! - Streams rotated `state-stream-frames*.jsonl` line-by-line (never loading multi-GB archives
+//!   blindly into RAM) and decodes 48-byte `orderflow-journal/segment-*.bin` segments.
+//! - 100% cancel-safe `OrderflowFeed::next_event` (peeks before `.await`, pops only on ready).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use alloy_primitives::{Address, Bytes, B256};
+use mev_contracts::{
+    BoxFuture, CanonicalStateDiff, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock, StreamFrameSnapshot,
+    StreamVenueSnapshot, REBASED_WALL_1X_MAX_GAP_MS,
+};
+use mev_core::state_stream_journal::disk_writer::discover_journal_segments;
+use mev_core::telemetry::orderflow_journal::{
+    decode_orderflow_buffer_with_stats, read_orderflow_journal_dir, OrderflowJournalRecord,
+    OrderflowTxSource,
+};
+use serde::Deserialize;
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+
+use crate::ws_stream::normalize_stream_label;
+
+const LINE_READER_BUF_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Configuration for [`ReplayOrderflowFeed`].
+#[derive(Debug, Clone)]
+pub struct ReplayOrderflowOptions {
+    /// Path to a single `state-stream-frames*.jsonl` segment, base `state-stream-frames.jsonl`,
+    /// or run directory containing `state-stream-frames.jsonl`.
+    pub state_stream_frames_path: Option<PathBuf>,
+    /// Path to an `orderflow-journal/` directory or single `segment-*.bin` file.
+    pub orderflow_journal_path: Option<PathBuf>,
+    pub timing_mode: ReplayTimingMode,
+    /// Maximum inter-event sleep clamp in `Wall1x` mode (default `12_000` ms).
+    pub max_gap_ms: u64,
+    /// Optional externally injected `RebasedWall1xClock` shared across replay components.
+    pub rebased_clock: Option<Arc<RebasedWall1xClock>>,
+    /// Optional stream name filter (e.g., `"bombora"` or `"titan-eu"`).
+    pub stream_filter: Option<String>,
+    /// Optional inclusive lower `target_block` filter.
+    pub from_block: Option<u64>,
+    /// Optional inclusive upper `target_block` filter.
+    pub to_block: Option<u64>,
+    /// Optional inclusive lower `seq` filter for state-stream frames.
+    pub start_seq: Option<u64>,
+    /// Optional inclusive upper `seq` filter for state-stream frames.
+    pub end_seq: Option<u64>,
+    /// Optional cap on total loaded events (prevents multi-GB full reads in bounded windows).
+    pub max_events: Option<usize>,
+    /// Optional yield/delay spacing in milliseconds for `ReplayTimingMode::EventOverlap`.
+    pub event_overlap_delay_ms: u64,
+    /// Enables real-speed Latest-Wins coalescing & `< 1 ms` `cancel_token` preemption in `Wall1x` mode.
+    pub wall1x_latest_wins_preemption: bool,
+}
+
+impl Default for ReplayOrderflowOptions {
+    fn default() -> Self {
+        Self {
+            state_stream_frames_path: None,
+            orderflow_journal_path: None,
+            timing_mode: ReplayTimingMode::Sequential,
+            max_gap_ms: REBASED_WALL_1X_MAX_GAP_MS,
+            rebased_clock: None,
+            stream_filter: None,
+            from_block: None,
+            to_block: None,
+            start_seq: None,
+            end_seq: None,
+            max_events: None,
+            event_overlap_delay_ms: 0,
+            wall1x_latest_wins_preemption: true,
+        }
+    }
+}
+
+/// Telemetry counters for [`ReplayOrderflowFeed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayOrderflowMetrics {
+    pub loaded_state_stream_frames: u64,
+    pub loaded_orderflow_journal_events: u64,
+    pub segments_read: usize,
+    pub emitted_events: u64,
+    pub coalesced_drops: u64,
+    pub preempted_frames: u64,
+    pub finished: bool,
+}
+
+#[derive(Default)]
+struct Wall1xDeliveryState {
+    /// Per-stream Latest-Wins pending StateStream slot.
+    ss_latest_by_stream: BTreeMap<String, OrderflowEvent>,
+    /// Active dispatched StateStream cancel token per stream (preempted in `< 1 ms` on newer arrival!).
+    ss_active_cancel_by_stream: HashMap<String, Arc<AtomicBool>>,
+    /// High-priority non-StateStream events (`MevShare`, `Servo`).
+    high_priority_queue: VecDeque<OrderflowEvent>,
+    /// Best-effort events (`PublicMempool`, `MevBlocker`, `Claim`).
+    best_effort_queue: VecDeque<OrderflowEvent>,
+    pacer_done: bool,
+}
+
+struct Wall1xShared {
+    delivery: Mutex<Wall1xDeliveryState>,
+    notify: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
+    emitted: AtomicU64,
+    coalesced_drops: AtomicU64,
+    preempted_frames: AtomicU64,
+}
+
+impl Wall1xShared {
+    fn deliver_event(&self, ev: OrderflowEvent) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut st = lock_ok(&self.delivery);
+            if ev.stream_kind == OrderflowStreamKind::StateStream {
+                let key = normalize_stream_label(&ev.stream_name);
+                // Real-speed `< 1 ms` preemption of active in-flight frame for this stream!
+                if let Some(active) = st.ss_active_cancel_by_stream.get(&key) {
+                    if !active.swap(true, Ordering::AcqRel) {
+                        self.preempted_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Latest-Wins coalescing if previous frame was not yet consumed!
+                if let Some(old) = st.ss_latest_by_stream.insert(key, ev) {
+                    old.cancel_token.store(true, Ordering::Release);
+                    self.coalesced_drops.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if ev.tier == HotPoolTier::HighPriority {
+                st.high_priority_queue.push_back(ev);
+            } else {
+                st.best_effort_queue.push_back(ev);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn try_pop(&self) -> Option<OrderflowEvent> {
+        let mut st = lock_ok(&self.delivery);
+        // R-29 priority: StateStream Latest-Wins -> HighPriority -> BestEffort.
+        if let Some(first_key) = st.ss_latest_by_stream.keys().next().cloned() {
+            if let Some(ev) = st.ss_latest_by_stream.remove(&first_key) {
+                st.ss_active_cancel_by_stream
+                    .insert(first_key, Arc::clone(&ev.cancel_token));
+                self.emitted.fetch_add(1, Ordering::Relaxed);
+                return Some(ev);
+            }
+        }
+        if let Some(ev) = st.high_priority_queue.pop_front() {
+            self.emitted.fetch_add(1, Ordering::Relaxed);
+            return Some(ev);
+        }
+        if let Some(ev) = st.best_effort_queue.pop_front() {
+            self.emitted.fetch_add(1, Ordering::Relaxed);
+            return Some(ev);
+        }
+        None
+    }
+
+    fn is_drained_and_done(&self) -> bool {
+        let st = lock_ok(&self.delivery);
+        st.pacer_done
+            && st.ss_latest_by_stream.is_empty()
+            && st.high_priority_queue.is_empty()
+            && st.best_effort_queue.is_empty()
+    }
+
+    fn cancel_all(&self) {
+        let mut st = lock_ok(&self.delivery);
+        for (_, ev) in std::mem::take(&mut st.ss_latest_by_stream) {
+            ev.cancel_token.store(true, Ordering::Release);
+        }
+        for (_, tok) in std::mem::take(&mut st.ss_active_cancel_by_stream) {
+            tok.store(true, Ordering::Release);
+        }
+        while let Some(ev) = st.high_priority_queue.pop_front() {
+            ev.cancel_token.store(true, Ordering::Release);
+        }
+        while let Some(ev) = st.best_effort_queue.pop_front() {
+            ev.cancel_token.store(true, Ordering::Release);
+        }
+        st.pacer_done = true;
+    }
+}
+
+/// Offline replay `OrderflowFeed` reading Stage 0 `state-stream-frames*.jsonl` &
+/// `orderflow-journal/*.bin` across `Sequential`, `EventOverlap`, and `Wall1x`.
+pub struct ReplayOrderflowFeed {
+    timing_mode: ReplayTimingMode,
+    max_gap_ms: u64,
+    event_overlap_delay_ms: u64,
+    wall1x_latest_wins_preemption: bool,
+    rebased_clock: Arc<RebasedWall1xClock>,
+    subscribed: Vec<OrderflowStreamKind>,
+    events: VecDeque<OrderflowEvent>,
+    loaded_ss_frames: u64,
+    loaded_journal_events: u64,
+    segments_read: usize,
+    emitted_seq_overlap: AtomicU64,
+    last_emitted_event: bool,
+    stopped: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    wall1x_shared: Arc<Wall1xShared>,
+    pacer_task: Option<JoinHandle<()>>,
+    pacer_started: bool,
+    finished: bool,
+}
+
+impl ReplayOrderflowFeed {
+    /// Loads events from Stage 0 `state-stream-frames*.jsonl` and/or `orderflow-journal/*.bin`.
+    pub fn from_options(options: ReplayOrderflowOptions) -> Result<Self, String> {
+        let mut combined: Vec<(u64, u64, OrderflowEvent)> = Vec::new();
+        let mut ord = 0u64;
+        let mut loaded_ss_frames = 0u64;
+        let mut loaded_journal_events = 0u64;
+        let mut segments_read = 0usize;
+
+        if let Some(ref ss_path) = options.state_stream_frames_path {
+            let (frames, segs) = load_state_stream_frames_bounded(ss_path, &options)?;
+            segments_read += segs;
+            for ev in frames {
+                ord += 1;
+                loaded_ss_frames += 1;
+                combined.push((ev.received_at_ms, ord, ev));
+            }
+        }
+
+        if let Some(ref oj_path) = options.orderflow_journal_path {
+            let remaining_cap = options
+                .max_events
+                .map(|m| m.saturating_sub(combined.len()));
+            if remaining_cap != Some(0) {
+                let (oj_events, segs) =
+                    load_orderflow_journal_events(oj_path, &options, remaining_cap)?;
+                segments_read += segs;
+                for ev in oj_events {
+                    ord += 1;
+                    loaded_journal_events += 1;
+                    combined.push((ev.received_at_ms, ord, ev));
+                }
+            }
+        }
+
+        combined.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let Some(cap) = options.max_events {
+            combined.truncate(cap);
+        }
+
+        let events: Vec<OrderflowEvent> = combined.into_iter().map(|(_, _, e)| e).collect();
+        Ok(Self::build_from_loaded(
+            events,
+            options,
+            loaded_ss_frames,
+            loaded_journal_events,
+            segments_read,
+        ))
+    }
+
+    /// Constructs a [`ReplayOrderflowFeed`] directly from pre-built events (e.g. deterministic tests).
+    pub fn from_events(events: Vec<OrderflowEvent>, options: ReplayOrderflowOptions) -> Self {
+        let ss_cnt = events
+            .iter()
+            .filter(|e| e.stream_kind == OrderflowStreamKind::StateStream)
+            .count() as u64;
+        let oj_cnt = (events.len() as u64).saturating_sub(ss_cnt);
+        Self::build_from_loaded(events, options, ss_cnt, oj_cnt, 0)
+    }
+
+    fn build_from_loaded(
+        events: Vec<OrderflowEvent>,
+        options: ReplayOrderflowOptions,
+        loaded_ss_frames: u64,
+        loaded_journal_events: u64,
+        segments_read: usize,
+    ) -> Self {
+        let mut streams_set = BTreeSet::new();
+        for ev in &events {
+            streams_set.insert(ev.stream_kind);
+        }
+        if streams_set.is_empty() {
+            streams_set.insert(OrderflowStreamKind::StateStream);
+        }
+        let max_gap_ms = if options.max_gap_ms == 0 {
+            REBASED_WALL_1X_MAX_GAP_MS
+        } else {
+            options.max_gap_ms
+        };
+        let first_ts = events.first().map_or(0, |e| e.received_at_ms);
+        let rebased_clock = options
+            .rebased_clock
+            .unwrap_or_else(|| Arc::new(RebasedWall1xClock::new(first_ts, max_gap_ms)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let wall1x_shared = Arc::new(Wall1xShared {
+            delivery: Mutex::new(Wall1xDeliveryState::default()),
+            notify: Arc::new(Notify::new()),
+            stopped: Arc::clone(&stopped),
+            emitted: AtomicU64::new(0),
+            coalesced_drops: AtomicU64::new(0),
+            preempted_frames: AtomicU64::new(0),
+        });
+
+        Self {
+            timing_mode: options.timing_mode,
+            max_gap_ms,
+            event_overlap_delay_ms: options.event_overlap_delay_ms,
+            wall1x_latest_wins_preemption: options.wall1x_latest_wins_preemption,
+            rebased_clock,
+            subscribed: streams_set.into_iter().collect(),
+            events: events.into(),
+            loaded_ss_frames,
+            loaded_journal_events,
+            segments_read,
+            emitted_seq_overlap: AtomicU64::new(0),
+            last_emitted_event: false,
+            stopped,
+            shutdown_tx,
+            shutdown_rx,
+            wall1x_shared,
+            pacer_task: None,
+            pacer_started: false,
+            finished: false,
+        }
+    }
+
+    pub fn rebased_clock(&self) -> Arc<RebasedWall1xClock> {
+        Arc::clone(&self.rebased_clock)
+    }
+
+    pub fn timing_mode(&self) -> ReplayTimingMode {
+        self.timing_mode
+    }
+
+    pub fn remaining_events(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn metrics(&self) -> ReplayOrderflowMetrics {
+        let emitted = if self.timing_mode == ReplayTimingMode::Wall1x && self.wall1x_latest_wins_preemption {
+            self.wall1x_shared.emitted.load(Ordering::Relaxed)
+        } else {
+            self.emitted_seq_overlap.load(Ordering::Relaxed)
+        };
+        ReplayOrderflowMetrics {
+            loaded_state_stream_frames: self.loaded_ss_frames,
+            loaded_orderflow_journal_events: self.loaded_journal_events,
+            segments_read: self.segments_read,
+            emitted_events: emitted,
+            coalesced_drops: self.wall1x_shared.coalesced_drops.load(Ordering::Relaxed),
+            preempted_frames: self.wall1x_shared.preempted_frames.load(Ordering::Relaxed),
+            finished: self.finished,
+        }
+    }
+
+    fn ensure_wall1x_pacer_started(&mut self) {
+        if self.pacer_started || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.pacer_started = true;
+        let pending = std::mem::take(&mut self.events);
+        let shared = Arc::clone(&self.wall1x_shared);
+        let clock = Arc::clone(&self.rebased_clock);
+        let mut shutdown_rx = self.shutdown_rx.clone();
+
+        if let Some(first) = pending.front() {
+            clock.rebase_now(first.received_at_ms);
+        }
+
+        self.pacer_task = Some(tokio::spawn(async move {
+            for ev in pending {
+                if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let sleep_ms = clock.compute_sleep_and_rebase(ev.received_at_ms);
+                if sleep_ms > 0 {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                    }
+                }
+                if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                shared.deliver_event(ev);
+            }
+            {
+                let mut st = lock_ok(&shared.delivery);
+                st.pacer_done = true;
+            }
+            shared.notify.notify_waiters();
+        }));
+    }
+}
+
+impl Drop for ReplayOrderflowFeed {
+    fn drop(&mut self) {
+        self.stop_ingress();
+        if let Some(h) = self.pacer_task.take() {
+            h.abort();
+        }
+    }
+}
+
+impl OrderflowFeed for ReplayOrderflowFeed {
+    fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+        self.subscribed.clone()
+    }
+
+    fn next_event<'a>(
+        &'a mut self,
+        _clock: &'a dyn RuntimeClock,
+    ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+        Box::pin(async move {
+            if self.stopped.load(Ordering::Acquire) || self.finished {
+                return None;
+            }
+
+            // Wall1x with real-speed Latest-Wins preemption & `< 1 ms` cancellation!
+            if self.timing_mode == ReplayTimingMode::Wall1x && self.wall1x_latest_wins_preemption {
+                self.ensure_wall1x_pacer_started();
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                loop {
+                    let notified = self.wall1x_shared.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    if self.stopped.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                        self.finished = true;
+                        return None;
+                    }
+                    if let Some(ev) = self.wall1x_shared.try_pop() {
+                        return Some(ev);
+                    }
+                    if self.wall1x_shared.is_drained_and_done() {
+                        self.finished = true;
+                        return None;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                self.finished = true;
+                                return None;
+                            }
+                        }
+                        () = &mut notified => {}
+                    }
+                }
+            }
+
+            // Cancel-safe Sequential / EventOverlap / Non-preempting Wall1x:
+            // Peek BEFORE any `.await`, pop ONLY after `.await` completes!
+            let Some(peek_ts) = self.events.front().map(|e| e.received_at_ms) else {
+                self.finished = true;
+                return None;
+            };
+
+            match self.timing_mode {
+                ReplayTimingMode::Sequential => {}
+                ReplayTimingMode::EventOverlap => {
+                    if self.event_overlap_delay_ms > 0 && self.last_emitted_event {
+                        tokio::time::sleep(Duration::from_millis(self.event_overlap_delay_ms)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                ReplayTimingMode::Wall1x => {
+                    let sleep_ms = self
+                        .rebased_clock
+                        .compute_sleep_and_rebase(peek_ts)
+                        .min(self.max_gap_ms);
+                    if sleep_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                }
+            }
+
+            if self.stopped.load(Ordering::Acquire) {
+                self.finished = true;
+                return None;
+            }
+            let ev = self.events.pop_front()?;
+            self.last_emitted_event = true;
+            self.emitted_seq_overlap.fetch_add(1, Ordering::Relaxed);
+            Some(ev)
+        })
+    }
+
+    fn stop_ingress(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.wall1x_shared.cancel_all();
+        self.wall1x_shared.notify.notify_waiters();
+    }
+}
+
+// ============================================================================
+// Stage 0 `state-stream-frames*.jsonl` & `orderflow-journal/*.bin` Loaders
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VenueInputDigestsWire {
+    Map(BTreeMap<String, String>),
+    Pairs(Vec<(String, String)>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedFrameInner {
+    stream_name: String,
+    #[serde(default)]
+    ws_url: String,
+    #[serde(default)]
+    connection_epoch: u64,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    target_block: Option<u64>,
+    #[serde(default)]
+    target_slot: Option<u64>,
+    #[serde(default)]
+    fee_recipient: Option<String>,
+    #[serde(default)]
+    has_trusted_metadata: bool,
+    #[serde(default)]
+    received_at_ms: f64,
+    #[serde(default)]
+    earliest_expires_at_ms: f64,
+    #[serde(default)]
+    active_venue_count: usize,
+    #[serde(default)]
+    venues: Vec<StreamVenueSnapshot>,
+    #[serde(default)]
+    priced_addresses: Vec<String>,
+    #[serde(default)]
+    state_diff_addresses: Vec<String>,
+    #[serde(default)]
+    withdrawn_addresses: Vec<String>,
+    #[serde(default)]
+    conflicting_addresses: Vec<String>,
+    #[serde(default)]
+    merged_state_diff: CanonicalStateDiff,
+    #[serde(default)]
+    state_diff_digest: String,
+    #[serde(default)]
+    slot_count: usize,
+    #[serde(default)]
+    venue_input_digests: Option<VenueInputDigestsWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedLineEnvelope {
+    #[serde(rename = "type")]
+    record_type: String,
+    #[serde(default)]
+    stream_name: Option<String>,
+    #[serde(default)]
+    connection_epoch: Option<u64>,
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
+    parent_block: Option<u64>,
+    #[serde(default)]
+    frame: Option<RecordedFrameInner>,
+}
+
+fn resolve_state_stream_segment_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if path.is_dir() {
+        let base = path.join("state-stream-frames.jsonl");
+        if base.exists() {
+            let segs = discover_journal_segments(&base)
+                .map_err(|e| format!("discover state-stream segments in {}: {e}", path.display()))?;
+            return Ok(segs.into_iter().map(|(_, p)| p).collect());
+        }
+        return Err(format!(
+            "state-stream-frames.jsonl not found in directory {}",
+            path.display()
+        ));
+    }
+    if !path.exists() {
+        return Err(format!("state-stream frames path does not exist: {}", path.display()));
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    // If a specific numbered segment like `state-stream-frames.0021.jsonl` was explicitly passed,
+    // read strictly that segment; if the base file `state-stream-frames.jsonl` was passed,
+    // discover all rotated segments in index order!
+    let is_numbered = name
+        .strip_suffix(".jsonl")
+        .and_then(|stem| stem.rsplit_once('.'))
+        .is_some_and(|(_, suffix)| {
+            suffix.len() >= 4 && suffix.bytes().all(|b| b.is_ascii_digit())
+        });
+    if is_numbered {
+        Ok(vec![path.to_path_buf()])
+    } else {
+        let segs = discover_journal_segments(path)
+            .map_err(|e| format!("discover state-stream segments for {}: {e}", path.display()))?;
+        Ok(segs.into_iter().map(|(_, p)| p).collect())
+    }
+}
+
+fn load_state_stream_frames_bounded(
+    path: &Path,
+    options: &ReplayOrderflowOptions,
+) -> Result<(Vec<OrderflowEvent>, usize), String> {
+    let seg_paths = resolve_state_stream_segment_paths(path)?;
+    let filter_stream = options.stream_filter.as_deref().map(normalize_stream_label);
+    let mut out = Vec::new();
+    let mut segments_read = 0usize;
+
+    for seg_path in seg_paths {
+        if options.max_events.is_some_and(|m| out.len() >= m) {
+            break;
+        }
+        let file = File::open(&seg_path)
+            .map_err(|e| format!("open {} failed: {e}", seg_path.display()))?;
+        let mut reader = BufReader::with_capacity(LINE_READER_BUF_BYTES, file);
+        let mut line = String::new();
+        segments_read += 1;
+
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("read {} failed: {e}", seg_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.contains("\"type\":\"frame\"") {
+                continue;
+            }
+            let Ok(env) = serde_json::from_str::<RecordedLineEnvelope>(trimmed) else {
+                continue;
+            };
+            if env.record_type != "frame" {
+                continue;
+            }
+            let Some(inner) = env.frame else {
+                continue;
+            };
+
+            let stream_name = normalize_stream_label(
+                if inner.stream_name.trim().is_empty() {
+                    env.stream_name.as_deref().unwrap_or("bombora")
+                } else {
+                    inner.stream_name.as_str()
+                },
+            );
+            if filter_stream.as_ref().is_some_and(|f| f != &stream_name) {
+                continue;
+            }
+
+            let seq = if inner.seq > 0 {
+                inner.seq
+            } else {
+                env.seq.unwrap_or(0)
+            };
+            if options.start_seq.is_some_and(|s| seq < s)
+                || options.end_seq.is_some_and(|e| seq > e)
+            {
+                continue;
+            }
+
+            let target_block = inner
+                .target_block
+                .or_else(|| env.parent_block.map(|pb| pb.saturating_add(1)));
+            if let Some(min_b) = options.from_block {
+                if target_block.is_none_or(|tb| tb < min_b) {
+                    continue;
+                }
+            }
+            if let Some(max_b) = options.to_block {
+                if target_block.is_none_or(|tb| tb > max_b) {
+                    continue;
+                }
+            }
+
+            let connection_epoch = if inner.connection_epoch > 0 {
+                inner.connection_epoch
+            } else {
+                env.connection_epoch.unwrap_or(1).max(1)
+            };
+            let received_at_ms = inner.received_at_ms.max(0.0) as u64;
+            let venue_input_digests = inner.venue_input_digests.map(|w| match w {
+                VenueInputDigestsWire::Map(m) => m.into_iter().collect(),
+                VenueInputDigestsWire::Pairs(v) => v,
+            });
+            let snapshot = StreamFrameSnapshot {
+                stream_name: stream_name.clone(),
+                ws_url: inner.ws_url,
+                connection_epoch,
+                seq,
+                target_block,
+                target_slot: inner.target_slot,
+                fee_recipient: inner.fee_recipient,
+                has_trusted_metadata: inner.has_trusted_metadata,
+                received_at_ms: inner.received_at_ms,
+                earliest_expires_at_ms: inner.earliest_expires_at_ms,
+                active_venue_count: inner.active_venue_count,
+                venues: inner.venues,
+                priced_addresses: inner.priced_addresses,
+                state_diff_addresses: inner.state_diff_addresses,
+                withdrawn_addresses: inner.withdrawn_addresses,
+                conflicting_addresses: inner.conflicting_addresses,
+                merged_state_diff: inner.merged_state_diff,
+                state_diff_digest: inner.state_diff_digest,
+                slot_count: inner.slot_count,
+                venue_input_digests,
+            };
+
+            out.push(OrderflowEvent {
+                stream_kind: OrderflowStreamKind::StateStream,
+                stream_name,
+                tier: HotPoolTier::HighPriority,
+                connection_epoch,
+                seq,
+                target_block,
+                received_at_ms,
+                payload: OrderflowPayload::StateStream(Box::new(snapshot)),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            });
+
+            if options.max_events.is_some_and(|m| out.len() >= m) {
+                break;
+            }
+        }
+    }
+
+    Ok((out, segments_read))
+}
+
+fn load_orderflow_journal_events(
+    path: &Path,
+    options: &ReplayOrderflowOptions,
+    max_events: Option<usize>,
+) -> Result<(Vec<OrderflowEvent>, usize), String> {
+    let (records, segs) = if path.is_dir() {
+        let stats = read_orderflow_journal_dir(path)?;
+        let seg_count = std::fs::read_dir(path)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .ends_with(".bin")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        (stats.records, seg_count)
+    } else {
+        let raw = std::fs::read(path)
+            .map_err(|e| format!("read orderflow journal {} failed: {e}", path.display()))?;
+        let stats = decode_orderflow_buffer_with_stats(&raw);
+        (stats.records, 1)
+    };
+
+    let filter_stream = options.stream_filter.as_deref().map(normalize_stream_label);
+    let mut out = Vec::new();
+    let mut seq = 0u64;
+
+    for rec in records {
+        if max_events.is_some_and(|m| out.len() >= m) {
+            break;
+        }
+        let OrderflowJournalRecord::TxAdmitted {
+            source,
+            head_block,
+            seen_at_ms,
+            hash,
+        } = rec
+        else {
+            continue;
+        };
+
+        let target_block = u64::from(head_block).saturating_add(1);
+        if options.from_block.is_some_and(|min_b| target_block < min_b)
+            || options.to_block.is_some_and(|max_b| target_block > max_b)
+        {
+            continue;
+        }
+
+        let stream_name = source.as_str().to_string();
+        if filter_stream.as_ref().is_some_and(|f| f != &stream_name) {
+            continue;
+        }
+
+        seq += 1;
+        let tx_hash = B256::from(hash);
+        let (stream_kind, payload) = match source {
+            OrderflowTxSource::PublicMempool => (
+                OrderflowStreamKind::PublicMempool,
+                OrderflowPayload::PublicMempool {
+                    tx_hash,
+                    from: Address::ZERO,
+                    to: None,
+                    raw_tx: Bytes::new(),
+                },
+            ),
+            OrderflowTxSource::MevBlocker => (
+                OrderflowStreamKind::MevBlocker,
+                OrderflowPayload::MevBlocker {
+                    tx_hash,
+                    hint_json: "{}".to_string(),
+                },
+            ),
+            OrderflowTxSource::Servo => (
+                OrderflowStreamKind::Servo,
+                OrderflowPayload::Servo {
+                    order_id: format!("{tx_hash:#x}"),
+                    target_block,
+                    raw_payload: "{}".to_string(),
+                },
+            ),
+            OrderflowTxSource::MevShare => (
+                OrderflowStreamKind::MevShare,
+                OrderflowPayload::MevShare {
+                    hint_hash: tx_hash,
+                    logs_json: "[]".to_string(),
+                },
+            ),
+        };
+
+        out.push(OrderflowEvent {
+            stream_kind,
+            stream_name,
+            tier: stream_kind.hot_pool_tier(),
+            connection_epoch: 1,
+            seq,
+            target_block: Some(target_block),
+            received_at_ms: seen_at_ms,
+            payload,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    Ok((out, segs))
+}

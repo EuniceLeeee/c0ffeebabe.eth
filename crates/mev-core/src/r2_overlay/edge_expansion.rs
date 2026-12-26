@@ -418,6 +418,11 @@ pub struct ExpandedFrameEdges {
     pub excluded_fallback_only_addresses: Vec<Address>,
     /// Selected R2 probe slice (bounded by `max_probe_edges`).
     pub probe_slice: Vec<String>,
+    /// Subset of `probe_slice` that has a registered R2 probe in the validated
+    /// `CommittedBlockBundle::registered_probes` (`P0-10` same-generation binding).
+    pub registered_probe_edge_ids: Vec<String>,
+    /// Subset of `probe_slice` lacking a registered R2 probe in the validated bundle (`P0-10`).
+    pub missing_probe_edge_ids: Vec<String>,
     /// Edges dropped due to `max_probe_edges` cap (`r2Cap` — must be `0` in production/Stage 0!).
     pub capped_edge_ids: Vec<String>,
     /// Cold edges deferred by `select_r2_probe_slice`.
@@ -526,8 +531,18 @@ where
         &diff_only_edge_ids,
         max_probe_edges.max(1),
         true,
-        has_probe,
+        &has_probe,
     );
+
+    let mut registered_probe_edge_ids = Vec::with_capacity(plan.target_slice.len());
+    let mut missing_probe_edge_ids = Vec::new();
+    for eid in &plan.target_slice {
+        if has_probe(eid) {
+            registered_probe_edge_ids.push(eid.clone());
+        } else {
+            missing_probe_edge_ids.push(eid.clone());
+        }
+    }
 
     ExpandedFrameEdges {
         suppressed_ever_priced_diff_edge_ids: ownership
@@ -540,6 +555,8 @@ where
         withdrawn_or_conflicting_edge_ids,
         excluded_fallback_only_addresses: excluded_fallback_set.into_iter().collect(),
         probe_slice: plan.target_slice,
+        registered_probe_edge_ids,
+        missing_probe_edge_ids,
         capped_edge_ids: plan.capped_edge_ids,
         deferred_cold_edge_ids: plan.deferred_cold_edge_ids,
         deduplicated_count: plan.deduplicated_count,
