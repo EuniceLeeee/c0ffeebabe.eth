@@ -1,54 +1,43 @@
 //! Wave R1 177-family declarative selector VM crate (`mev-selector-vm`).
 //!
 //! Uses `alloy-dyn-abi` + `alloy-json-abi` to replace `ethers.Interface` dynamic ABI parsing
-//! and encoding across all 177 declarative JSON families (`venues/selector-native/*`).
+//! and encoding across all 177 declarative JSON families (`venues/selector-native/*`), with
+//! zero N-API glue, zero raw `SystemTime::now()`, and 5 pure deterministic core modules
+//! verified 1:1 against frozen TS via `/rust-anything gate`.
 
 #![forbid(unsafe_code)]
+
+pub mod call_tree_folding;
+pub mod canonical_identity;
+pub mod declarative_execution;
+pub mod declarative_values;
+pub mod definition;
+pub mod domains;
+pub mod json_bridge;
+pub mod read_flow;
+pub mod request_program;
+pub mod runtime;
 
 use alloy_dyn_abi::{DynSolValue, FunctionExt, JsonAbiExt};
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::Bytes;
-use indexmap::IndexMap;
-use mev_contracts::EntryMode;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-pub mod definition {
-    //! Wave R1 placeholder for `selector-native-definition.ts` & `adapter-request-program.ts`.
-    use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct SelectorFamilyDescriptor {
-        pub family_id: String,
-        pub semantic_digest: String,
-        pub program_hash: String,
-    }
-
-    /// Deterministic insertion-ordered registry keyed by family ID (`indexmap`) + SHA-256 fingerprint (`sha2`).
-    #[derive(Debug, Clone, Default)]
-    pub struct SelectorFamilyRegistry {
-        pub entry_mode: Option<EntryMode>,
-        pub families: IndexMap<String, SelectorFamilyDescriptor>,
-    }
-
-    impl SelectorFamilyRegistry {
-        pub fn compute_fingerprint_sha256(&self) -> String {
-            let mut hasher = Sha256::new();
-            for (k, v) in &self.families {
-                hasher.update(k.as_bytes());
-                hasher.update(b":");
-                hasher.update(v.semantic_digest.as_bytes());
-                hasher.update(b"\n");
-            }
-            format!("0x{:x}", hasher.finalize())
-        }
-    }
-}
 
 pub mod execution {
-    //! Wave R1 placeholder for `declarative-execution.ts` backed by `alloy-dyn-abi` + `alloy-json-abi`.
+    //! Dynamic JSON ABI call encoding/decoding + declarative execution compiler re-exports.
     use super::*;
+
+    pub use crate::declarative_execution::{
+        BoundRuntimeMath, CallPatch, CompiledCallSignature, DeclarativeExecutionOptions,
+        EncodedDeclarativeCall, NativeSides, RuntimeAmountProgram, RuntimeCallOptions,
+        RuntimeMathOp, SettlementCapabilities, assert_public_runtime_capture_name,
+        build_declarative_execution_program, compiled_call_signature,
+        declarative_input_mode, declarative_settlement_capabilities,
+        declarative_static_return_words, encode_declarative_call, exec_subscript_calldata,
+        execution_native_sides, is_immutable_topology_static_call, list_static_return_words,
+        runtime_program_script, supports_declarative_settlement,
+        validate_declarative_callback_frame, validate_declarative_deferred_definition,
+        validate_declarative_quote_output,
+    };
 
     /// Parses a JSON ABI fragment and encodes a function call dynamically using `alloy-dyn-abi`.
     pub fn encode_dynamic_call(
@@ -86,7 +75,16 @@ pub mod execution {
 }
 
 pub mod folding {
-    //! Wave R1 placeholder for `call-tree-pool-folding.ts`.
+    //! Call-tree pool folding (`call-tree-pool-folding.ts`) re-exports & summary type.
+    pub use crate::call_tree_folding::{
+        CallTraceFrame, CatalogPoolStatusEntry, ConversionEdge, FamilyCallFoldingPolicy,
+        FoldedWrapperEntry, OnChainDirectionalSwapLeg, ResolveCallTreeFoldingInput,
+        TraceFramePath, TransactionCallTreeFolding, WinnerPoolClassification, WinnerPoolStatus,
+        classify_winner_pools, extract_call_selectors_by_address_from_trace,
+        extract_folded_directional_swap_legs, filter_subsumed_nested_conversion_edge_indices,
+        filter_subsumed_nested_conversion_edges, resolve_transaction_call_tree_folding,
+    };
+
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct FoldedPoolTransferSummary {
         pub folded_legs: usize,
@@ -94,11 +92,38 @@ pub mod folding {
 }
 
 pub mod identity {
-    //! Wave R1 placeholder for `identity.ts` (`l1FamilyFingerprint` parity).
+    //! Canonical value & L1 family fingerprint (`identity.ts` + `canonical-value.ts`).
+    pub use crate::canonical_identity::{
+        CanonicalVal, SelectorAbiValue, SelectorExecutionAsset, SelectorExecutionInstanceScope,
+        SelectorExecutionResourceScope, SelectorExecutionRouteScope, SelectorFamilyIdentity,
+        SelectorImmutableParameter, canonical_plain_json_string, compute_family_bundle_digest,
+        compute_independent_program_hash_from_parts, compute_source_bundle_sha256,
+        encode_canonical_json, hash_canonical, selector_execution_instance_key,
+        selector_execution_resource_key, selector_execution_route_key, selector_family_identity,
+    };
+    pub type CanonicalValue = CanonicalVal;
+    pub use crate::definition::{
+        compute_family_bundle_sha256, compute_independent_program_hash_from_dir,
+        compute_release_source_bundle_sha256, selector_native_program_key_from_json,
+    };
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct L1FamilyFingerprint {
         pub fingerprint: String,
         pub family_count: usize,
+    }
+
+    impl L1FamilyFingerprint {
+        pub fn from_release_files(
+            files: &[(String, String)],
+            family_count: usize,
+        ) -> Result<Self, String> {
+            let fingerprint = compute_release_source_bundle_sha256(files)?;
+            Ok(Self {
+                fingerprint,
+                family_count,
+            })
+        }
     }
 }
 

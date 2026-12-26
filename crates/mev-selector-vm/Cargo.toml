@@ -1,15 +1,27 @@
 [package]
 name = "mev-selector-vm"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 publish.workspace = true
 
 [dependencies]
 alloy-dyn-abi.workspace = true
 alloy-json-abi.workspace = true
 alloy-primitives.workspace = true
+hex.workspace = true
 indexmap.workspace = true
 mev-contracts.workspace = true
+mev-revm.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+regex.workspace = true
+revm.workspace = true
+revm-inspector.workspace = true
+secp256k1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+rusqlite.workspace = true
