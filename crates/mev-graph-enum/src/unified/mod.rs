@@ -3650,4 +3650,178 @@ mod tests {
             "N02 proto FAIL: cold-start BlockScan must find 4-hop ERC-4626 protocol-repeat cycle (120.54 bps > 100)"
         );
     }
+
+    /// Astra R3 Residual Regression (`P0-05`):
+    /// Exact 9-in x 2-out hub counterexample proving `ColdBlockScanPairCursor::next_batch()`
+    /// can NEVER double-spend the remaining memory budget between the live output `Vec`
+    /// (`out.capacity() * size_of::<SpanSignalPairSeed>()`) and hub `BinaryHeap` growth (`4 -> 8`)!
+    #[test]
+    fn astra_r3_p0_05_cold_cursor_9in_2out_hub_no_out_and_heap_double_spend() {
+        let hub_m = addr(0x01);
+        let in_tokens: Vec<Address> = (0..9u8).map(|i| addr(0x10 + i)).collect();
+        let out_tokens: Vec<Address> = (0..2u8).map(|j| addr(0x30 + j)).collect();
+
+        let mut edges = Vec::new();
+        let mut quotes = HashMap::new();
+        let mut marks = BTreeMap::new();
+        marks.insert(hub_m, TokenMarkRate::one());
+        for &t in in_tokens.iter().chain(out_tokens.iter()) {
+            marks.insert(t, TokenMarkRate::one());
+        }
+
+        // 9 incoming edges `u_i -> M` with tight descending spacing (1.0600 .. 1.0592)
+        // and 2 outgoing edges `M -> v_j` with wide spacing (1.060, 1.050) so pops strictly
+        // process `(0,0), (1,0), (2,0), (3,0)` before `(0,1)`, forcing hub heap growth `4 -> 8`
+        // (+4 * 24B = +96B) while `out` is simultaneously live with capacity >= 4!
+        let mut pool_id = 1u64;
+        let next_pool = |id: &mut u64| -> (Address, String) {
+            let cur = *id;
+            *id += 1;
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&cur.to_be_bytes());
+            (Address::from(b), format!("p9x2-{cur}"))
+        };
+
+        for (i, &u) in in_tokens.iter().enumerate() {
+            let (paddr, pkey) = next_pool(&mut pool_id);
+            let eid = format!("e-in-{i}");
+            edges.push(mk_spec(&eid, paddr, &pkey, u, hub_m, false, false, None));
+            quotes.insert(
+                eid,
+                (U256::from(10_000u64), U256::from(10_600u64 - i as u64)),
+            );
+        }
+        for (j, &v) in out_tokens.iter().enumerate() {
+            let (paddr, pkey) = next_pool(&mut pool_id);
+            let eid = format!("e-out-{j}");
+            edges.push(mk_spec(&eid, paddr, &pkey, hub_m, v, false, false, None));
+            quotes.insert(
+                eid,
+                (U256::from(10_000u64), U256::from(10_600u64 - (j as u64) * 100)),
+            );
+        }
+        // Closing edges `v_j -> u_i` with rate 0.96 -> 3-hop cycle `u_i -> M -> v_j -> u_i`
+        // has return `~1.06 * 1.06 * 0.96 = 1.0786 > 1.001` (profitable, zero 2-hop pairs!).
+        for (j, &v) in out_tokens.iter().enumerate() {
+            for (i, &u) in in_tokens.iter().enumerate() {
+                let (paddr, pkey) = next_pool(&mut pool_id);
+                let eid = format!("e-close-{j}-{i}");
+                edges.push(mk_spec(&eid, paddr, &pkey, v, u, false, false, None));
+                quotes.insert(eid, (U256::from(10_000u64), U256::from(9_600u64)));
+            }
+        }
+
+        let table = UnifiedEnumTable::build(UnifiedTableBuildInput {
+            static_topology: None,
+            edges,
+            base_quotes: quotes,
+            token_marks: marks,
+            base_disabled_edge_ids: BTreeSet::new(),
+            standby_edge_ids: BTreeSet::new(),
+            public_quote_edge_ids: BTreeSet::new(),
+            weth_address: in_tokens[0],
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: false,
+            initial_hub_tokens: vec![in_tokens[0]],
+        })
+        .expect("build 9-in x 2-out hub table");
+
+        let funding_id = table.token_id(&in_tokens[0]).expect("u0 funding");
+        let funding_slice = [funding_id];
+        let (_, closure) = table.ensure_closure_for_query(false, false).expect("closure");
+        let guard = table.session().read().expect("read session");
+
+        let mk_query = |limit_bytes: usize| UnifiedEnumQuery {
+            mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+            funding_tokens: &funding_slice,
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 3,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: false,
+            prefix_pruning_enabled: false,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(112),
+            threads: 1,
+            memory_limit_bytes: limit_bytes as f64,
+            deadline_at_ms: f64::INFINITY,
+            cancel_flag: None,
+            clock: None,
+        };
+
+        // Measure exact post-init cursor memory under an ample budget.
+        let ample_q = mk_query(1_048_576);
+        let init_cursor = match UnifiedSeedPlanner::plan(&guard, &closure, &ample_q, 1_048_576) {
+            SeedDecisionOutcome::Ready(UnifiedSeedPlan::BlockScanColdStream(c)) => c,
+            _ => panic!("expected cold stream cursor"),
+        };
+        let init_mem = init_cursor.mem_used_bytes();
+        let elem_bytes = std::mem::size_of::<seeds::SpanSignalPairSeed>();
+        // Hub heap grows from initial cap 4 to cap 8 -> +4 * 24B = +96B.
+        let heap_growth_delta = 4 * 24usize;
+        // Budget admits `init_mem + 4 * elem_bytes` alone AND admits `init_mem + heap_growth_delta`
+        // alone, but is strictly LESS than `init_mem + 4 * elem_bytes + heap_growth_delta`!
+        let double_spend_limit = init_mem + 4 * elem_bytes + (heap_growth_delta / 2);
+        let tight_q = mk_query(double_spend_limit);
+
+        let mut tight_cursor =
+            match UnifiedSeedPlanner::plan(&guard, &closure, &tight_q, double_spend_limit) {
+                SeedDecisionOutcome::Ready(UnifiedSeedPlan::BlockScanColdStream(c)) => c,
+                _ => panic!("init must fit within double_spend_limit={double_spend_limit}"),
+            };
+        assert_eq!(tight_cursor.mem_used_bytes(), init_mem);
+
+        match tight_cursor.next_batch(&closure, 8, 0.0, &tight_q) {
+            seeds::ColdCursorBatch::MemoryLimitHit => {}
+            seeds::ColdCursorBatch::Batch(b) => panic!(
+                "P0-05 FAIL: 9-in x 2-out hub double-spent remaining budget! \
+                 returned batch len={} cap={} (out_bytes={}) alongside heap growth (+{heap_growth_delta}B) \
+                 under limit={double_spend_limit} (init={init_mem}, peak={})",
+                b.len(),
+                b.capacity(),
+                b.capacity() * elem_bytes,
+                tight_cursor.mem_used_bytes()
+            ),
+            _ => panic!("expected MemoryLimitHit on double-spend budget"),
+        }
+        assert!(
+            tight_cursor.mem_used_bytes() <= double_spend_limit,
+            "peak_mem_used ({}) exceeded double_spend_limit ({double_spend_limit})",
+            tight_cursor.mem_used_bytes()
+        );
+
+        // End-to-end kernel check with the exact same budget MUST report `memory_limit_hit`.
+        drop(guard);
+        let kernel_res = UnifiedEnumKernel::enumerate(&table, mk_query(double_spend_limit))
+            .expect("kernel enumerate on tight 9x2 budget");
+        assert!(
+            kernel_res.memory_limit_hit && kernel_res.stats.phase == "memory_limit",
+            "P0-05 FAIL: UnifiedEnumKernel must propagate MemoryLimitHit on 9-in x 2-out double-spend budget"
+        );
+
+        // With exact combined headroom (`init_mem + 8 * elem_bytes + 12 * 24`), batch succeeds
+        // and `mem_used_bytes()` strictly includes live `out.capacity() * elem_bytes` + heap growth!
+        let enough_limit = init_mem + 8 * elem_bytes + 12 * 24;
+        let enough_q = mk_query(enough_limit);
+        let guard2 = table.session().read().expect("read session 2");
+        let mut ok_cursor =
+            match UnifiedSeedPlanner::plan(&guard2, &closure, &enough_q, enough_limit) {
+                SeedDecisionOutcome::Ready(UnifiedSeedPlan::BlockScanColdStream(c)) => c,
+                _ => panic!("expected cold stream cursor with enough headroom"),
+            };
+        match ok_cursor.next_batch(&closure, 8, 0.0, &enough_q) {
+            seeds::ColdCursorBatch::Batch(b) => {
+                assert_eq!(b.len(), 8, "expected full 8-item hub wave burst");
+                let min_expected_peak = init_mem + b.capacity() * elem_bytes + heap_growth_delta;
+                assert!(
+                    ok_cursor.mem_used_bytes() >= min_expected_peak,
+                    "expected peak mem ({}) >= init+out+heap ({min_expected_peak})",
+                    ok_cursor.mem_used_bytes()
+                );
+                assert!(ok_cursor.mem_used_bytes() <= enough_limit);
+            }
+            _ => panic!("expected Batch(8) when combined out+heap budget is sufficient"),
+        }
+    }
 }

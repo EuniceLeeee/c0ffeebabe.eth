@@ -169,6 +169,8 @@ pub struct ColdBlockScanPairCursor {
     max_hops: usize,
     allow_repeated_tokens: bool,
     mem_used: usize,
+    /// Monotonic high-water peak of simultaneously-live bytes (`mem_used + live_out_bytes`) (`P0-05`).
+    peak_mem_used: usize,
     mem_limit: usize,
     emitted_count: usize,
 }
@@ -406,14 +408,16 @@ impl ColdBlockScanPairCursor {
             max_hops,
             allow_repeated_tokens: query.allow_repeated_tokens,
             mem_used,
+            peak_mem_used: mem_used,
             mem_limit,
             emitted_count: 0,
         })
     }
 
-    /// Peak / high-water memory bytes charged by this cursor (`P0-05`).
+    /// Peak / high-water memory bytes charged by this cursor, including peak simultaneously-live
+    /// output batch capacity (`P0-05`).
     pub fn mem_used_bytes(&self) -> usize {
-        self.mem_used
+        self.peak_mem_used
     }
 
     /// Number of initial frontier seeds/hubs queued (strictly O(V + E_2hop), zero Cartesian explosion).
@@ -436,35 +440,48 @@ impl ColdBlockScanPairCursor {
         query: &UnifiedEnumQuery<'_>,
     ) -> ColdCursorBatch {
         let effective_floor = self.break_floor.max(min_active_floor);
-        // P0-05: Bound batch output buffer capacity to remaining memory budget (never blind pre-alloc).
-        let rem_for_out = self.mem_limit.saturating_sub(self.mem_used);
-        let max_out_cap_by_mem = rem_for_out / COLD_TWO_HOP_ELEM_BYTES.max(1);
-        let mut out: Vec<SpanSignalPairSeed> =
-            Vec::with_capacity(max_batch.min(512).min(max_out_cap_by_mem));
-        let mut out_cap_checked = out.capacity();
+        // P0-05: Lazily allocate `out` and track its exact live backing capacity (`live_out_bytes`)
+        // alongside persistent `self.mem_used` so `out` and hub-heap resizing can NEVER
+        // double-spend the remaining memory budget (`self.mem_used + live_out_bytes <= self.mem_limit`).
+        let mut out: Vec<SpanSignalPairSeed> = Vec::new();
+        let mut live_out_bytes: usize = 0;
+        let max_out_cap = max_batch.min(512);
         let push_out = |out: &mut Vec<SpanSignalPairSeed>,
-                        out_cap_checked: &mut usize,
+                        live_out_bytes: &mut usize,
+                        peak_mem_used: &mut usize,
                         mem_used: usize,
                         mem_limit: usize,
                         item: SpanSignalPairSeed|
          -> bool {
             if out.len() == out.capacity() {
-                let next_cap = out.capacity().saturating_mul(2).max(4);
-                let out_bytes = next_cap.saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
-                if mem_used.saturating_add(out_bytes) > mem_limit {
+                let rem_bytes = mem_limit.saturating_sub(mem_used);
+                let rem_elems = rem_bytes / COLD_TWO_HOP_ELEM_BYTES.max(1);
+                let needed = out.len().saturating_add(1);
+                if needed > rem_elems {
                     return false;
                 }
-                *out_cap_checked = next_cap;
+                let target_cap = out
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(4)
+                    .min(max_out_cap.max(needed))
+                    .min(rem_elems)
+                    .max(needed);
+                let target_bytes = target_cap.saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
+                if mem_used.saturating_add(target_bytes) > mem_limit {
+                    return false;
+                }
+                out.reserve_exact(target_cap.saturating_sub(out.len()));
             }
             out.push(item);
-            if out.capacity() > *out_cap_checked {
-                *out_cap_checked = out.capacity();
-                if mem_used
-                    .saturating_add(out.capacity().saturating_mul(COLD_TWO_HOP_ELEM_BYTES))
-                    > mem_limit
-                {
-                    return false;
-                }
+            let actual_out_bytes = out.capacity().saturating_mul(COLD_TWO_HOP_ELEM_BYTES);
+            let cur_live = mem_used.saturating_add(actual_out_bytes);
+            if cur_live > mem_limit {
+                return false;
+            }
+            *live_out_bytes = actual_out_bytes;
+            if cur_live > *peak_mem_used {
+                *peak_mem_used = cur_live;
             }
             true
         };
@@ -474,7 +491,14 @@ impl ColdBlockScanPairCursor {
             let s = self.two_hop_direct[self.two_hop_offset];
             self.two_hop_offset += 1;
             if !should_prune(s.cycle_ub_f64, effective_floor)
-                && !push_out(&mut out, &mut out_cap_checked, self.mem_used, self.mem_limit, s)
+                && !push_out(
+                    &mut out,
+                    &mut live_out_bytes,
+                    &mut self.peak_mem_used,
+                    self.mem_used,
+                    self.mem_limit,
+                    s,
+                )
             {
                 return ColdCursorBatch::MemoryLimitHit;
             }
@@ -574,10 +598,15 @@ impl ColdBlockScanPairCursor {
                             if next_cap > *charged_cap {
                                 let delta = (next_cap - *charged_cap)
                                     .saturating_mul(COLD_HEAP_NODE_BYTES);
-                                if self.mem_used.saturating_add(delta) > self.mem_limit {
+                                let next_live = self
+                                    .mem_used
+                                    .saturating_add(delta)
+                                    .saturating_add(live_out_bytes);
+                                if next_live > self.mem_limit {
                                     return ColdCursorBatch::MemoryLimitHit;
                                 }
                                 self.mem_used = self.mem_used.saturating_add(delta);
+                                self.peak_mem_used = self.peak_mem_used.max(next_live);
                                 *charged_cap = next_cap;
                             }
                         }
@@ -592,9 +621,11 @@ impl ColdBlockScanPairCursor {
                                 .saturating_mul(COLD_HEAP_NODE_BYTES);
                             self.mem_used = self.mem_used.saturating_add(extra);
                             *charged_cap = heap.capacity();
-                            if self.mem_used > self.mem_limit {
+                            let cur_live = self.mem_used.saturating_add(live_out_bytes);
+                            if cur_live > self.mem_limit {
                                 return ColdCursorBatch::MemoryLimitHit;
                             }
+                            self.peak_mem_used = self.peak_mem_used.max(cur_live);
                         }
                     }
                 }
@@ -614,10 +645,15 @@ impl ColdBlockScanPairCursor {
                             if next_cap > *charged_cap {
                                 let delta = (next_cap - *charged_cap)
                                     .saturating_mul(COLD_HEAP_NODE_BYTES);
-                                if self.mem_used.saturating_add(delta) > self.mem_limit {
+                                let next_live = self
+                                    .mem_used
+                                    .saturating_add(delta)
+                                    .saturating_add(live_out_bytes);
+                                if next_live > self.mem_limit {
                                     return ColdCursorBatch::MemoryLimitHit;
                                 }
                                 self.mem_used = self.mem_used.saturating_add(delta);
+                                self.peak_mem_used = self.peak_mem_used.max(next_live);
                                 *charged_cap = next_cap;
                             }
                         }
@@ -632,9 +668,11 @@ impl ColdBlockScanPairCursor {
                                 .saturating_mul(COLD_HEAP_NODE_BYTES);
                             self.mem_used = self.mem_used.saturating_add(extra);
                             *charged_cap = heap.capacity();
-                            if self.mem_used > self.mem_limit {
+                            let cur_live = self.mem_used.saturating_add(live_out_bytes);
+                            if cur_live > self.mem_limit {
                                 return ColdCursorBatch::MemoryLimitHit;
                             }
+                            self.peak_mem_used = self.peak_mem_used.max(cur_live);
                         }
                     }
                 }
@@ -660,7 +698,8 @@ impl ColdBlockScanPairCursor {
                 }
                 if !push_out(
                     &mut out,
-                    &mut out_cap_checked,
+                    &mut live_out_bytes,
+                    &mut self.peak_mem_used,
                     self.mem_used,
                     self.mem_limit,
                     SpanSignalPairSeed {
