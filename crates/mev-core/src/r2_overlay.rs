@@ -274,8 +274,9 @@ impl R2OverlayCoordinator {
         Arc::clone(&self.committed_bundle.load().snapshot)
     }
 
-    /// Low-level atomic snapshot publish (preserves Wave R0-B method signature while keeping
-    /// `CommittedBlockBundle` and `BlockSnapshotStore` synchronized atomically).
+    /// Low-level atomic snapshot publish (test-only; ZERO production path may bypass validated
+    /// [`Self::commit_block_snapshot`] — `P0-10`).
+    #[cfg(test)]
     #[inline]
     pub fn publish_snapshot(&self, next: Arc<BlockSnapshot>) -> Arc<BlockSnapshot> {
         let mut g = lock_unpoisoned(&self.transition_guard);
@@ -594,13 +595,19 @@ impl R2OverlayCoordinator {
 
     /// Convenience helper validating whether a frame's `(execution_epoch, head_number, head_hash)`
     /// matches the currently committed canonical block context (rejecting stale-epoch and
-    /// same-height reorg frames fail-closed — R-10).
+    /// same-height reorg frames fail-closed — R-10 / `P0-10`).
+    ///
+    /// Returns the atomic [`Arc<CommittedBlockBundle>`] containing same-generation
+    /// `(snapshot, registered_probes, execution_epoch)` so subsequent calls to
+    /// [`Self::expand_frame_edges`] and [`Self::collect_wave_dependency_addresses`] strictly use
+    /// probes from the EXACT same generation as the validated snapshot even across a concurrent
+    /// intra-block authority refresh (`G1 -> G2`).
     pub fn validate_frame_context(
         &self,
         execution_epoch: u64,
         parent_block: u64,
         parent_hash: B256,
-    ) -> Result<Arc<BlockSnapshot>, &'static str> {
+    ) -> Result<Arc<CommittedBlockBundle>, &'static str> {
         if !self.is_context_committed() {
             return Err("execution_context_invalidated_or_uncommitted");
         }
@@ -615,7 +622,10 @@ impl R2OverlayCoordinator {
         if bundle.snapshot.block_number != parent_block || bundle.snapshot.block_hash != parent_hash {
             return Err("stale_or_reorged_parent_head");
         }
-        Ok(Arc::clone(&bundle.snapshot))
+        if !self.is_context_committed() || self.current_execution_epoch() != cur_epoch {
+            return Err("execution_context_invalidated_or_uncommitted");
+        }
+        Ok(bundle)
     }
 
     /// Lock-free hot-read compatible R2 probe registration (copy-on-write `ArcSwap::store`
@@ -652,15 +662,16 @@ impl R2OverlayCoordinator {
     }
 
     /// Stage 2B.1 convenience entry point expanding one frame's `pricedAddresses` / `stateDiffAddresses`
-    /// using the coordinator's per-stream `EdgeOwnershipTracker` and atomic registered probe table.
+    /// using the coordinator's per-stream `EdgeOwnershipTracker` and the caller's validated
+    /// same-generation [`CommittedBlockBundle`] (`P0-10`: ZERO cross-call `G1 + G2` mix).
     pub fn expand_frame_edges(
         &self,
+        bundle: &CommittedBlockBundle,
         index: &StateStreamAddressIndex,
         snapshot: &StreamFrameSnapshot,
         base_quotes: &HashMap<String, (U256, U256)>,
         max_probe_edges: usize,
     ) -> ExpandedFrameEdges {
-        let bundle = self.current_committed_bundle();
         let probes = &bundle.registered_probes;
         let stream_key = normalize_stream_key(&snapshot.stream_name);
         let mut trackers = lock_unpoisoned(&self.ownership_trackers);
@@ -737,14 +748,14 @@ impl R2OverlayCoordinator {
     }
 
     /// Collects all unique dependency addresses for a wave's used edges (topology pool/tokens/resources
-    /// + complete R2 `touched_accounts` from witness cache hits — R-06/R-07/R-08).
+    /// and complete R2 `touched_accounts` from witness cache hits — R-06/R-07/R-08), reading strictly
+    /// from the caller's validated same-generation [`CommittedBlockBundle`] (`P0-10`).
     pub fn collect_wave_dependency_addresses(
         &self,
+        bundle: &CommittedBlockBundle,
         edge_ids: &[String],
         touched_accounts_by_edge: &HashMap<String, Vec<Address>>,
     ) -> BTreeSet<Address> {
-        // P0-10: Single atomic load so topology and registered probes are ALWAYS same-generation.
-        let bundle = self.current_committed_bundle();
         let topo = &bundle.snapshot.static_topology;
         let probes = &bundle.registered_probes;
         let mut addrs = BTreeSet::new();
