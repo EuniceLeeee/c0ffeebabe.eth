@@ -19,9 +19,11 @@
 pub mod artifacts;
 pub mod flight_sqlite;
 pub mod live_log;
+pub mod manifest;
 pub mod orderflow_journal;
 pub mod shutdown;
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -32,7 +34,7 @@ use chrono::{DateTime, SecondsFormat};
 use mev_contracts::{
     BlockTimingRecord, EntryMode, JournalRunIdentity, RecordedEvaluationFacts, RunDirContract,
     RuntimeClock, ShutdownPhase, SqlTraceEventRow, StreamFrameSnapshot, SystemClock,
-    TelemetryAndJournal, WaveDisposition,
+    TelemetryAndJournal, WaveDisposition, WaveDispositionKind,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -52,19 +54,30 @@ pub use artifacts::{
     GapReportV2, GapRpcCallCounts, GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow,
     OrderflowFunnelSummary, OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner,
     RouteTelemetryRecord, RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowRecord,
-    StrategyKindSlice, GAP_REPORT_V2_SCHEMA,
+    StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
+    WideCapRecallOpportunity, WideCapRecallTotals, DEFAULT_LIVE_CAP_MAX_CANDIDATES,
+    DEFAULT_LIVE_SEAT_CAP, DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE,
+    GAP_REPORT_V2_SCHEMA, WIDE_CAP_2000_RECALL_SCHEMA,
 };
 pub use flight_sqlite::{
     compress_frbin_segments_gzip, encode_frbin_segment_bytes, flight_event_to_sql_row,
     gzip_compress, gzip_decompress, list_frbin_segments, make_state_stream_priced_addresses_row,
     read_frbin_segment, source_kind_from_name, source_name_by_kind, stage_name_by_id,
-    stall_name_by_code, write_frbin_segment, FlightRecorderIndexSummary, FlightRecorderSqlite,
-    FlightRecorderStallMetrics, LatencyQuantilesMs, FLIGHT_RECORDER_SQLITE_SCHEMA,
+    stall_name_by_code, write_frbin_segment, FlightRecorderIndexSummary, FlightRecorderLatencyMs,
+    FlightRecorderSqlite, FlightRecorderStallMetrics, LatencyQuantilesMs,
+    FLIGHT_RECORDER_SQLITE_SCHEMA,
 };
 pub use live_log::{
     format_block_timing_line, format_bootstrap_mode_line, parse_state_stream_log_kv, redact_ws_url,
     scrub_log_secrets, validate_rpc_error_reason, StateStreamEvalOutcome, StateStreamLogRecord,
     STATE_STREAM_LOG_PREFIX,
+};
+pub use manifest::{
+    build_run_artifacts_manifest, discover_orderflow_segments_strict,
+    discover_state_stream_segments_strict, verify_run_artifacts_manifest,
+    write_run_artifacts_manifest, FlightRecorderSqliteSummary, OrderflowJournalSummary,
+    RunArtifactsManifest, StateStreamSegmentsSummary, RUN_ARTIFACTS_MANIFEST_FILENAME,
+    RUN_ARTIFACTS_MANIFEST_SCHEMA,
 };
 pub use orderflow_journal::{
     compute_orderflow_run_id_hash64, decode_orderflow_buffer_with_stats, decode_orderflow_record,
@@ -194,6 +207,7 @@ pub fn validate_journal_identity(
 pub struct UnifiedTelemetryConfig {
     pub contract: RunDirContract,
     pub clock: Arc<dyn RuntimeClock>,
+    pub entry_mode: EntryMode,
     pub run_id: String,
     pub chain_id: u64,
     pub enable_state_stream_journal: bool,
@@ -201,6 +215,7 @@ pub struct UnifiedTelemetryConfig {
     pub enable_flight_recorder_bin: bool,
     pub enable_routes_jsonl: bool,
     pub enable_shadow_jsonl: bool,
+    pub state_stream_max_segment_bytes: Option<u64>,
     pub drain_timeout: Duration,
 }
 
@@ -209,6 +224,7 @@ impl UnifiedTelemetryConfig {
         Self {
             contract,
             clock,
+            entry_mode: EntryMode::Live,
             run_id: new_run_uuid(),
             chain_id: 1,
             enable_state_stream_journal: false,
@@ -216,6 +232,7 @@ impl UnifiedTelemetryConfig {
             enable_flight_recorder_bin: false,
             enable_routes_jsonl: false,
             enable_shadow_jsonl: false,
+            state_stream_max_segment_bytes: None,
             drain_timeout: DEFAULT_SIGTERM_DRAIN_TIMEOUT,
         }
     }
@@ -226,9 +243,20 @@ impl UnifiedTelemetryConfig {
         run_id: String,
         chain_id: u64,
     ) -> Self {
+        Self::full_for_entry_mode(EntryMode::Live, contract, clock, run_id, chain_id)
+    }
+
+    pub fn full_for_entry_mode(
+        entry_mode: EntryMode,
+        contract: RunDirContract,
+        clock: Arc<dyn RuntimeClock>,
+        run_id: String,
+        chain_id: u64,
+    ) -> Self {
         Self {
             contract,
             clock,
+            entry_mode,
             run_id,
             chain_id,
             enable_state_stream_journal: true,
@@ -236,9 +264,68 @@ impl UnifiedTelemetryConfig {
             enable_flight_recorder_bin: true,
             enable_routes_jsonl: true,
             enable_shadow_jsonl: true,
+            state_stream_max_segment_bytes: None,
             drain_timeout: DEFAULT_SIGTERM_DRAIN_TIMEOUT,
         }
     }
+
+    pub fn with_entry_mode(mut self, entry_mode: EntryMode) -> Self {
+        self.entry_mode = entry_mode;
+        self
+    }
+
+    pub fn with_state_stream_max_segment_bytes(mut self, max_bytes: u64) -> Self {
+        self.state_stream_max_segment_bytes = Some(max_bytes);
+        self
+    }
+}
+
+/// Profitable frame evaluation staged strictly awaiting single-owner finalization via
+/// [`TelemetryAndJournal::record_wave_disposition`] (eliminates `frame_lifecycle` steal races).
+#[derive(Debug, Clone)]
+pub struct PendingProfitableFrame {
+    pub trace_id: i64,
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub seq: u64,
+    pub target_block: u64,
+    pub parent_block: u64,
+    pub parent_block_hash: String,
+    pub is_hot_frame: bool,
+    pub used_frozen_closure: bool,
+    pub log_record: StateStreamLogRecord,
+    pub recording_facts: RecordedEvaluationFacts,
+    pub callback_emit_to_ts_enter_ms: Option<u64>,
+    pub shadow_record: Option<StateStreamShadowRecord>,
+}
+
+impl PendingProfitableFrame {
+    pub fn from_completion(rec: &FrameCompletionRecord) -> Self {
+        Self {
+            trace_id: rec.trace_id,
+            stream_name: rec.stream_name.clone(),
+            connection_epoch: rec.connection_epoch,
+            seq: rec.seq,
+            target_block: rec.target_block,
+            parent_block: rec.parent_block,
+            parent_block_hash: rec.parent_block_hash.clone(),
+            is_hot_frame: rec.is_hot_frame,
+            used_frozen_closure: rec.used_frozen_closure,
+            log_record: rec.log_record.clone(),
+            recording_facts: rec.recording_facts.clone(),
+            callback_emit_to_ts_enter_ms: rec.callback_emit_to_ts_enter_ms,
+            shadow_record: rec.shadow_record.clone(),
+        }
+    }
+}
+
+type FrameKey = (String, u64, u64);
+
+#[derive(Default)]
+struct LifecycleOwnershipState {
+    pending_profitable: HashMap<FrameKey, PendingProfitableFrame>,
+    emitted_terminal: HashSet<FrameKey>,
+    dispositions: Vec<WaveDisposition>,
 }
 
 /// Complete frame lifecycle record payload submitted to [`UnifiedTelemetrySink::record_state_stream_frame_complete`].
@@ -291,8 +378,12 @@ fn open_live_log_0600(path: &Path) -> std::io::Result<fs::File> {
 pub struct UnifiedTelemetrySink {
     contract: RunDirContract,
     clock: Arc<dyn RuntimeClock>,
+    entry_mode: EntryMode,
     run_id: String,
     chain_id: u64,
+    orderflow_enabled: bool,
+    routes_enabled: bool,
+    shadow_enabled: bool,
     drain_timeout: Duration,
     live_log_file: Mutex<fs::File>,
     sqlite: FlightRecorderSqlite,
@@ -301,7 +392,9 @@ pub struct UnifiedTelemetrySink {
     orderflow_journal: Mutex<Option<OrderflowJournalWriter>>,
     routes_writer: Mutex<Option<RoutesJsonlWriter>>,
     shadow_writer: Mutex<Option<ShadowJsonlWriter>>,
-    dispositions: Mutex<Vec<WaveDisposition>>,
+    lifecycle_ownership: Mutex<LifecycleOwnershipState>,
+    extra_required_artifacts: Mutex<BTreeSet<String>>,
+    last_manifest: Mutex<Option<RunArtifactsManifest>>,
     shutdown_coordinator: Arc<ShutdownCoordinator>,
 }
 
@@ -347,6 +440,9 @@ impl UnifiedTelemetrySink {
                 cfg.contract.run_dir.clone(),
             );
             jcfg.run_id = Some(cfg.run_id.clone());
+            if let Some(max_seg) = cfg.state_stream_max_segment_bytes {
+                jcfg.max_segment_bytes = max_seg.max(256);
+            }
             Some(JournalActor::open(jcfg)?)
         } else {
             None
@@ -387,8 +483,12 @@ impl UnifiedTelemetrySink {
         Ok(Self {
             contract: cfg.contract,
             clock: cfg.clock,
+            entry_mode: cfg.entry_mode,
             run_id: cfg.run_id,
             chain_id: cfg.chain_id,
+            orderflow_enabled: cfg.enable_orderflow_journal,
+            routes_enabled: cfg.enable_routes_jsonl,
+            shadow_enabled: cfg.enable_shadow_jsonl,
             drain_timeout: cfg.drain_timeout,
             live_log_file: Mutex::new(live_log_file),
             sqlite,
@@ -397,9 +497,15 @@ impl UnifiedTelemetrySink {
             orderflow_journal: Mutex::new(orderflow_journal),
             routes_writer: Mutex::new(routes_writer),
             shadow_writer: Mutex::new(shadow_writer),
-            dispositions: Mutex::new(Vec::new()),
+            lifecycle_ownership: Mutex::new(LifecycleOwnershipState::default()),
+            extra_required_artifacts: Mutex::new(BTreeSet::new()),
+            last_manifest: Mutex::new(None),
             shutdown_coordinator: Arc::new(ShutdownCoordinator::new()),
         })
+    }
+
+    pub fn entry_mode(&self) -> EntryMode {
+        self.entry_mode
     }
 
     pub fn run_id(&self) -> &str {
@@ -428,7 +534,48 @@ impl UnifiedTelemetrySink {
     }
 
     pub fn recorded_dispositions(&self) -> Vec<WaveDisposition> {
-        self.dispositions
+        self.lifecycle_ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispositions
+            .clone()
+    }
+
+    /// Returns the number of profitable frames currently staged and awaiting single-owner
+    /// [`TelemetryAndJournal::record_wave_disposition`] finalization.
+    pub fn pending_profitable_frame_count(&self) -> usize {
+        self.lifecycle_ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_profitable
+            .len()
+    }
+
+    /// Ensures `<run_dir>/price-continuation` exists with `0700` permissions (never touches harness files).
+    pub fn ensure_price_continuation_dir(&self) -> Result<(), String> {
+        assert_not_harness_owned(&self.contract.run_dir, &self.contract.price_continuation_dir)?;
+        fs::create_dir_all(&self.contract.price_continuation_dir).map_err(|e| {
+            format!(
+                "failed to create {}: {e}",
+                self.contract.price_continuation_dir.display()
+            )
+        })?;
+        set_dir_0700(&self.contract.price_continuation_dir);
+        self.register_required_artifact("price-continuation");
+        Ok(())
+    }
+
+    /// Registers a relative searcher-owned artifact path to be included in `run-artifacts-manifest.json`.
+    pub fn register_required_artifact(&self, rel_path: impl Into<String>) {
+        let rel = rel_path.into();
+        if let Ok(mut guard) = self.extra_required_artifacts.lock() {
+            guard.insert(rel);
+        }
+    }
+
+    /// Returns the last persisted `RunArtifactsManifest` generated during Step 3/4 shutdown.
+    pub fn last_run_artifacts_manifest(&self) -> Option<RunArtifactsManifest> {
+        self.last_manifest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -612,53 +759,173 @@ impl UnifiedTelemetrySink {
         Ok(())
     }
 
-    /// Completes a state-stream frame across all synchronized outputs (`live.log`, `state-stream-frames.jsonl`
-    /// `frame_submitted_mark` + single-owner `frame_lifecycle`, `flight-recorder/index.sqlite` `S4/S5/S9`,
-    /// and `state-stream-shadow.jsonl`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_s4_s5_trace_rows(
+        &self,
+        trace_id: i64,
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+        target_block: u64,
+        outcome_str: &str,
+        log_record: &StateStreamLogRecord,
+    ) -> Result<(), String> {
+        let src = source_kind_from_name(stream_name) as u8;
+        let key_hex = format!(
+            "0x{}",
+            hex::encode(encode_victim_key_prefix(&format!("{stream_name}:{seq}")))
+        );
+        let received_at_ms = log_record.received_at_ms;
+        for (stage, elapsed_us) in [
+            (
+                StageId::S4R2Probe,
+                (log_record.r2_ms * 1000.0).round() as i64,
+            ),
+            (StageId::S5Enum, (log_record.enum_ms * 1000.0).round() as i64),
+        ] {
+            let sid = stage as u8;
+            self.record_trace_event(&SqlTraceEventRow {
+                trace_id,
+                timestamp_ns: format!("{}000000", received_at_ms + u64::from(sid)),
+                elapsed_us: elapsed_us.max(1),
+                target_block: i64::try_from(target_block).unwrap_or(i64::MAX),
+                stage_id: i64::from(sid),
+                stage_name: stage_name_by_id(sid),
+                source_kind: i64::from(src),
+                source_name: source_name_by_kind(src),
+                stall_code: i64::from(StallCode::Ok as u16),
+                stall_name: stall_name_by_code(StallCode::Ok as u16),
+                is_terminal: 0,
+                victim_key: key_hex.clone(),
+                victim_tx_hash: None,
+                stream_name: Some(stream_name.to_string()),
+                stream_seq: Some(i64::try_from(seq).unwrap_or(i64::MAX)),
+                outcome: Some(outcome_str.to_string()),
+                gross_wei: None,
+                net_wei: None,
+                onchain_winner_tx: None,
+                postmortem_verdict: None,
+                payload_json: Some(format!("{{\"connectionEpoch\":{connection_epoch}}}")),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Stages a profitable frame's evaluation context (`S4/S5` non-terminal telemetry ONLY) while
+    /// reserving terminal `frame_lifecycle`, `frame_submitted_mark`, and `S9_SIGN_WIRE` emission
+    /// EXCLUSIVELY for [`TelemetryAndJournal::record_wave_disposition`] (zero steal races).
+    pub fn stage_profitable_frame_for_disposition(
+        &self,
+        pending: PendingProfitableFrame,
+    ) -> Result<(), String> {
+        if pending.log_record.outcome != StateStreamEvalOutcome::ProfitableOpportunity {
+            return Err(format!(
+                "stage_profitable_frame_for_disposition requires ProfitableOpportunity outcome, got '{}'",
+                pending.log_record.outcome.as_str()
+            ));
+        }
+        let key: FrameKey = (
+            pending.stream_name.clone(),
+            pending.connection_epoch,
+            pending.seq,
+        );
+        let should_emit_s4_s5 = {
+            let mut guard = self
+                .lifecycle_ownership
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.emitted_terminal.contains(&key) {
+                return Err(format!(
+                    "terminal frame_lifecycle already emitted for {}:{}:{}",
+                    key.0, key.1, key.2
+                ));
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                guard.pending_profitable.entry(key)
+            {
+                e.insert(pending.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit_s4_s5 {
+            self.emit_s4_s5_trace_rows(
+                pending.trace_id,
+                &pending.stream_name,
+                pending.connection_epoch,
+                pending.seq,
+                pending.target_block,
+                pending.log_record.outcome.as_str(),
+                &pending.log_record,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Completes a state-stream frame across synchronized outputs (`live.log`, `state-stream-frames.jsonl`,
+    /// `flight-recorder/index.sqlite`, and `state-stream-shadow.jsonl`).
+    ///
+    /// **Single-owner profitable invariant (zero steal races)**:
+    /// - For profitable frames (`ProfitableOpportunity`), this method NEVER directly writes a terminal
+    ///   `frame_lifecycle`, `frame_submitted_mark`, or `S9_SIGN_WIRE`. It stages the frame context and
+    ///   delegates terminal emission EXCLUSIVELY to [`TelemetryAndJournal::record_wave_disposition`]
+    ///   when `rec.disposition` is present (or leaves it staged for the later `record_wave_disposition`
+    ///   callback when `rec.disposition` is `None`).
+    /// - For non-profitable frames, this method refuses any `rec.disposition` and claims terminal
+    ///   ownership atomically so profitable frames can never be stolen.
     pub fn record_state_stream_frame_complete(
         &self,
         rec: &FrameCompletionRecord,
     ) -> Result<(), String> {
+        let is_profit = rec.log_record.outcome == StateStreamEvalOutcome::ProfitableOpportunity;
+
+        if is_profit {
+            self.stage_profitable_frame_for_disposition(PendingProfitableFrame::from_completion(
+                rec,
+            ))?;
+            if let Some(ref disp) = rec.disposition {
+                self.record_wave_disposition(disp)?;
+            }
+            return Ok(());
+        }
+
+        if rec.disposition.is_some() {
+            return Err(format!(
+                "non-profitable frame ({}) must not carry a WaveDisposition",
+                rec.log_record.outcome.as_str()
+            ));
+        }
+
+        let key: FrameKey = (rec.stream_name.clone(), rec.connection_epoch, rec.seq);
+        let claimed = {
+            let mut guard = self
+                .lifecycle_ownership
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.pending_profitable.contains_key(&key) {
+                return Err(format!(
+                    "refusing to steal pending profitable frame {}:{}:{} with non-profitable outcome '{}'",
+                    key.0,
+                    key.1,
+                    key.2,
+                    rec.log_record.outcome.as_str()
+                ));
+            }
+            guard.emitted_terminal.insert(key)
+        };
+        if !claimed {
+            return Ok(());
+        }
+
         let now_ms = self.clock.now_unix_ms();
         let outcome_str = rec.log_record.outcome.as_str();
-        let is_profit = rec.log_record.outcome == StateStreamEvalOutcome::ProfitableOpportunity;
 
         // 1. Validate & emit `[searcher/state-stream] ...` line to `live.log`
         let log_line = rec.log_record.format_line()?;
         self.emit_live_log_line(&log_line)?;
 
-        // 2. Record WaveDisposition + `frame_submitted_mark` (if signed/submitted)
-        if let Some(ref disp) = rec.disposition {
-            self.record_wave_disposition(disp)?;
-            let guard = self
-                .state_stream_journal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref journal) = *guard {
-                let mark_node = CoreObj::new("frame_submitted_mark")
-                    .s("runId", &self.run_id)
-                    .s("streamName", &rec.stream_name)
-                    .u("connectionEpoch", rec.connection_epoch)
-                    .u("seq", rec.seq)
-                    .u("targetBlock", rec.target_block)
-                    .u("parentBlock", rec.parent_block)
-                    .s("parentBlockHash", &rec.parent_block_hash)
-                    .b("submitted", true)
-                    .os("submissionId", disp.submission_id.as_deref())
-                    .u("wave", u64::from(disp.wave_index))
-                    .build();
-                let _ = journal.send_submitted_mark_once(
-                    &rec.stream_name,
-                    rec.connection_epoch,
-                    rec.seq,
-                    disp.submission_id.as_deref().unwrap_or(""),
-                    mark_node,
-                    now_ms,
-                );
-            }
-        }
-
-        // 3. Emit single-owner `frame_lifecycle` into `JournalActor`
+        // 2. Emit non-profitable terminal `frame_lifecycle` into `JournalActor`
         {
             let guard = self
                 .state_stream_journal
@@ -680,24 +947,15 @@ impl UnifiedTelemetrySink {
                     .u("evalStartedAtMs", rec.log_record.eval_started_at_ms)
                     .of("evalMs", Some(rec.log_record.total_ms))
                     .b("isHotFrame", rec.is_hot_frame)
-                    .s(
-                        "lifecycleOutcome",
-                        if rec.disposition.is_some() {
-                            "submitted"
-                        } else {
-                            "evaluated"
-                        },
-                    )
+                    .s("lifecycleOutcome", "evaluated")
                     .s("evalOutcome", outcome_str)
                     .n("enumBreakdown", enum_bd)
-                    .n("recordingFacts", journal_core::facts_to_node(&rec.recording_facts));
+                    .n(
+                        "recordingFacts",
+                        journal_core::facts_to_node(&rec.recording_facts),
+                    );
                 if let Some(ref reason) = rec.log_record.reason {
                     lc = lc.s("reason", scrub_log_secrets(reason));
-                }
-                if let Some(ready_ms) = rec.log_record.first_wave_ready_at_ms {
-                    lc = lc
-                        .u("firstWaveReadyAtMs", ready_ms)
-                        .u("callbackEmitToTsEnterMs", rec.callback_emit_to_ts_enter_ms.unwrap_or(0));
                 }
                 let _ = journal.send_terminal_lifecycle_once(
                     &rec.stream_name,
@@ -709,89 +967,39 @@ impl UnifiedTelemetrySink {
             }
         }
 
-        // 4. Persist S4_R2_PROBE, S5_ENUM, and (if profitable) S9_SIGN_WIRE to `index.sqlite`
-        let src = source_kind_from_name(&rec.stream_name) as u8;
-        let key_hex = format!(
-            "0x{}",
-            hex::encode(encode_victim_key_prefix(&format!(
-                "{}:{}",
-                rec.stream_name, rec.seq
-            )))
-        );
-        let received_at_ms = rec.log_record.received_at_ms;
-        for (stage, elapsed_us) in [
-            (
-                StageId::S4R2Probe,
-                (rec.log_record.r2_ms * 1000.0).round() as i64,
-            ),
-            (
-                StageId::S5Enum,
-                (rec.log_record.enum_ms * 1000.0).round() as i64,
-            ),
-        ] {
-            let sid = stage as u8;
-            self.record_trace_event(&SqlTraceEventRow {
-                trace_id: rec.trace_id,
-                timestamp_ns: format!("{}000000", received_at_ms + u64::from(sid)),
-                elapsed_us: elapsed_us.max(1),
-                target_block: i64::try_from(rec.target_block).unwrap_or(i64::MAX),
-                stage_id: i64::from(sid),
-                stage_name: stage_name_by_id(sid),
-                source_kind: i64::from(src),
-                source_name: source_name_by_kind(src),
-                stall_code: i64::from(StallCode::Ok as u16),
-                stall_name: stall_name_by_code(StallCode::Ok as u16),
-                is_terminal: 0,
-                victim_key: key_hex.clone(),
-                victim_tx_hash: None,
-                stream_name: Some(rec.stream_name.clone()),
-                stream_seq: Some(i64::try_from(rec.seq).unwrap_or(i64::MAX)),
-                outcome: Some(outcome_str.to_string()),
-                gross_wei: None,
-                net_wei: None,
-                onchain_winner_tx: None,
-                postmortem_verdict: None,
-                payload_json: Some(format!("{{\"connectionEpoch\":{}}}", rec.connection_epoch)),
-            })?;
-        }
-        if is_profit {
-            let ready_ms = rec
-                .log_record
-                .first_wave_ready_at_ms
-                .unwrap_or(received_at_ms);
-            let s9 = StageId::S9SignWire as u8;
-            let gross = rec.log_record.best_gross_wei.clone();
-            let net = rec.shadow_record.as_ref().map(|s| s.net_profit_wei.clone());
-            self.record_trace_event(&SqlTraceEventRow {
-                trace_id: rec.trace_id,
-                timestamp_ns: format!("{ready_ms}000000"),
-                elapsed_us: (rec.log_record.total_ms * 1000.0).round().max(1.0) as i64,
-                target_block: i64::try_from(rec.target_block).unwrap_or(i64::MAX),
-                stage_id: i64::from(s9),
-                stage_name: stage_name_by_id(s9),
-                source_kind: i64::from(src),
-                source_name: source_name_by_kind(src),
-                stall_code: i64::from(StallCode::SubmittedToBuilder as u16),
-                stall_name: stall_name_by_code(StallCode::SubmittedToBuilder as u16),
-                is_terminal: 1,
-                victim_key: key_hex,
-                victim_tx_hash: None,
-                stream_name: Some(rec.stream_name.clone()),
-                stream_seq: Some(i64::try_from(rec.seq).unwrap_or(i64::MAX)),
-                outcome: Some(outcome_str.to_string()),
-                gross_wei: gross,
-                net_wei: net,
-                onchain_winner_tx: None,
-                postmortem_verdict: None,
-                payload_json: Some(format!("{{\"connectionEpoch\":{}}}", rec.connection_epoch)),
-            })?;
-        }
+        // 3. Persist S4_R2_PROBE and S5_ENUM to `index.sqlite`
+        self.emit_s4_s5_trace_rows(
+            rec.trace_id,
+            &rec.stream_name,
+            rec.connection_epoch,
+            rec.seq,
+            rec.target_block,
+            outcome_str,
+            &rec.log_record,
+        )?;
 
-        // 5. Append shadow record to `state-stream-shadow.jsonl` when present
+        // 4. Append shadow record when present
         if let Some(ref shadow) = rec.shadow_record {
             self.write_shadow_record(shadow)?;
         }
 
+        Ok(())
+    }
+
+    fn refresh_post_shutdown_manifest_with_artifact(&self, rel_path: &str) -> Result<(), String> {
+        let updated = {
+            let mut guard = self.last_manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut manifest) = *guard else {
+                return Ok(());
+            };
+            if !manifest.required_artifacts.iter().any(|r| r == rel_path) {
+                manifest.required_artifacts.push(rel_path.to_string());
+                manifest.required_artifacts.sort();
+            }
+            manifest.clone()
+        };
+        let nonce = format!("{}-{}", std::process::id(), self.clock.now_unix_ms());
+        let _ = write_run_artifacts_manifest(&self.contract.run_dir, &updated, &nonce)?;
         Ok(())
     }
 
@@ -803,7 +1011,9 @@ impl UnifiedTelemetrySink {
             &self.contract.effective_mid_progress,
             progress,
             &nonce,
-        )
+        )?;
+        self.register_required_artifact("effective-mid-progress.json");
+        self.refresh_post_shutdown_manifest_with_artifact("effective-mid-progress.json")
     }
 
     /// Writes a telemetry line into locked `routes.jsonl`.
@@ -856,11 +1066,44 @@ impl UnifiedTelemetrySink {
         let out_path = self.contract.run_dir.join("gap-report-v2.json");
         let nonce = format!("{}-{}", std::process::id(), self.clock.now_unix_ms());
         report.write_to_file(&self.contract.run_dir, &out_path, &nonce)?;
+        self.register_required_artifact("gap-report-v2.json");
+        self.refresh_post_shutdown_manifest_with_artifact("gap-report-v2.json")?;
+        Ok(report)
+    }
+
+    /// Generates and atomically writes `wide-cap-2000-recall.json` inside `run_dir` matching Stage 0
+    /// `wide-cap-propamm-same-frame-recall/v1` schema 1:1 (never touches harness files).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_wide_cap_2000_recall(
+        &self,
+        release_dir: Option<&Path>,
+        first_block: u64,
+        last_block: u64,
+        opportunities: Vec<WideCapRecallOpportunity>,
+        non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
+    ) -> Result<WideCap2000RecallReport, String> {
+        let now_ms = self.clock.now_unix_ms();
+        let report = WideCap2000RecallReport::build(
+            &self.run_id,
+            &self.contract.run_dir,
+            release_dir,
+            format_utc_iso8601_ms(now_ms as i64),
+            first_block,
+            last_block,
+            opportunities,
+            non_adapted_or_unresolved,
+        );
+        let out_path = self.contract.run_dir.join("wide-cap-2000-recall.json");
+        let nonce = format!("{}-{now_ms}", std::process::id());
+        report.write_to_file(&self.contract.run_dir, &out_path, &nonce)?;
+        self.register_required_artifact("wide-cap-2000-recall.json");
+        self.refresh_post_shutdown_manifest_with_artifact("wide-cap-2000-recall.json")?;
         Ok(report)
     }
 
     /// Executes the exact 5-step Stage 6.5.4 ordered shutdown sequence with caller hooks for
-    /// Step 1 (`stop_feeds`) and Step 2 (`drain_lifecycles`), returning full metrics.
+    /// Step 1 (`stop_feeds`) and Step 2 (`drain_lifecycles`), writing `run-artifacts-manifest.json`
+    /// during Step 4 after SQLite checkpointing completes and returning full metrics.
     pub fn execute_ordered_shutdown_with_hooks<F1, F2>(
         &self,
         had_external_gap: bool,
@@ -871,18 +1114,29 @@ impl UnifiedTelemetrySink {
         F1: FnOnce(),
         F2: FnOnce(usize) -> Result<(), String>,
     {
-        self.shutdown_coordinator.execute_5_step(
+        self.shutdown_coordinator.execute_5_step_with_manifest(
             had_external_gap,
             self.drain_timeout,
             step1_stop_feeds,
             |remaining| {
                 step2_drain_lifecycles(remaining)?;
+                let unfinalized_profitable = self.pending_profitable_frame_count();
                 let mut f = self.live_log_file.lock().unwrap_or_else(|e| e.into_inner());
                 f.flush()
-                    .map_err(|e| format!("flush live.log during Step 2 failed: {e}"))
+                    .map_err(|e| format!("flush live.log during Step 2 failed: {e}"))?;
+                Ok(unfinalized_profitable > 0)
             },
             |effective_had_gap| self.step3_flush_journals_and_close_receipts(effective_had_gap),
             || self.step4_commit_flight_recorder_sqlite(),
+            |final_had_gap, journal_metrics, orderflow_receipt, sqlite_rows, flush_errors| {
+                self.step4_write_run_artifacts_manifest(
+                    final_had_gap,
+                    journal_metrics,
+                    orderflow_receipt,
+                    sqlite_rows,
+                    flush_errors,
+                )
+            },
         )
     }
 
@@ -1025,6 +1279,56 @@ impl UnifiedTelemetrySink {
         self.sqlite.flush_and_checkpoint()?;
         self.sqlite.count_events()
     }
+
+    fn step4_write_run_artifacts_manifest(
+        &self,
+        final_had_gap: bool,
+        journal_metrics: Option<&DiskWriterMetrics>,
+        orderflow_receipt: Option<&OrderflowJournalCloseReceipt>,
+        sqlite_rows: i64,
+        flush_errors: &[String],
+    ) -> Result<Option<RunArtifactsManifest>, String> {
+        let now_ms = self.clock.now_unix_ms();
+        let distinct_traces = self.sqlite.count_distinct_traces()?;
+        let extra = self
+            .extra_required_artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let manifest = build_run_artifacts_manifest(
+            self.entry_mode,
+            &self.run_id,
+            self.chain_id,
+            now_ms,
+            &self.contract,
+            self.orderflow_enabled,
+            self.routes_enabled,
+            self.shadow_enabled,
+            &extra,
+            journal_metrics,
+            orderflow_receipt,
+            sqlite_rows,
+            distinct_traces,
+            final_had_gap,
+            flush_errors,
+        )?;
+        let nonce = format!("{}-{now_ms}", std::process::id());
+        let _ = write_run_artifacts_manifest(&self.contract.run_dir, &manifest, &nonce)?;
+        *self.last_manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.clone());
+        Ok(Some(manifest))
+    }
+}
+
+fn wave_disposition_kind_str(kind: WaveDispositionKind) -> &'static str {
+    match kind {
+        WaveDispositionKind::Submitted => "submitted",
+        WaveDispositionKind::DryRunSignedReady => "dry_run_signed_ready",
+        WaveDispositionKind::RejectedStaleQuote => "rejected_stale_quote",
+        WaveDispositionKind::RejectedSafetyGuard => "rejected_safety_guard",
+        WaveDispositionKind::RejectedExpired => "rejected_expired",
+        WaveDispositionKind::RemoteOrderUnknown => "remote_order_unknown",
+        WaveDispositionKind::ChannelError => "channel_error",
+    }
 }
 
 impl TelemetryAndJournal for UnifiedTelemetrySink {
@@ -1043,9 +1347,290 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         self.emit_live_log_line(&line)
     }
 
+    /// SOLE authorized writer of profitable terminal `frame_lifecycle` records,
+    /// `frame_submitted_mark`, and `S9_SIGN_WIRE` SQLite trace rows (eliminates steal races).
     fn record_wave_disposition(&self, disposition: &WaveDisposition) -> Result<(), String> {
-        let mut guard = self.dispositions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(disposition.clone());
+        let key: FrameKey = (
+            disposition.stream_name.clone(),
+            disposition.connection_epoch,
+            disposition.seq,
+        );
+        let (claimed, staged) = {
+            let mut guard = self
+                .lifecycle_ownership
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.dispositions.push(disposition.clone());
+            let first_owner = guard.emitted_terminal.insert(key.clone());
+            let staged = if first_owner {
+                guard.pending_profitable.remove(&key)
+            } else {
+                None
+            };
+            (first_owner, staged)
+        };
+        if !claimed {
+            return Ok(());
+        }
+
+        let now_ms = self.clock.now_unix_ms();
+        let is_signed_wave = matches!(
+            disposition.kind,
+            WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+        );
+        let disp_str = wave_disposition_kind_str(disposition.kind);
+        let lifecycle_outcome = if is_signed_wave {
+            "submitted"
+        } else if disposition.remote_order_unknown
+            || disposition.kind == WaveDispositionKind::RemoteOrderUnknown
+        {
+            "remote_order_unknown"
+        } else {
+            "rejected"
+        };
+
+        if let Some(mut pending) = staged {
+            if is_signed_wave {
+                if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
+                    pending.log_record.first_wave_ready_at_ms = Some(ready_ms);
+                }
+                let log_line = pending.log_record.format_line()?;
+                self.emit_live_log_line(&log_line)?;
+
+                {
+                    let guard = self
+                        .state_stream_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref journal) = *guard {
+                        let mark_node = CoreObj::new("frame_submitted_mark")
+                            .s("runId", &self.run_id)
+                            .s("streamName", &pending.stream_name)
+                            .u("connectionEpoch", pending.connection_epoch)
+                            .u("seq", pending.seq)
+                            .u("targetBlock", pending.target_block)
+                            .u("parentBlock", pending.parent_block)
+                            .s("parentBlockHash", &pending.parent_block_hash)
+                            .b("submitted", true)
+                            .os("submissionId", disposition.submission_id.as_deref())
+                            .u("wave", u64::from(disposition.wave_index))
+                            .build();
+                        let _ = journal.send_submitted_mark_once(
+                            &pending.stream_name,
+                            pending.connection_epoch,
+                            pending.seq,
+                            disposition.submission_id.as_deref().unwrap_or(""),
+                            mark_node,
+                            now_ms,
+                        );
+
+                        let enum_bd = CoreObj::empty()
+                            .b("usedFrozenClosure", pending.used_frozen_closure)
+                            .build();
+                        let mut lc = CoreObj::new("frame_lifecycle")
+                            .s("runId", &self.run_id)
+                            .s("streamName", &pending.stream_name)
+                            .u("connectionEpoch", pending.connection_epoch)
+                            .u("seq", pending.seq)
+                            .u("targetBlock", pending.target_block)
+                            .u("parentBlock", pending.parent_block)
+                            .s("parentBlockHash", &pending.parent_block_hash)
+                            .u("receivedAtMs", pending.log_record.received_at_ms)
+                            .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
+                            .of("evalMs", Some(pending.log_record.total_ms))
+                            .b("isHotFrame", pending.is_hot_frame)
+                            .s("lifecycleOutcome", lifecycle_outcome)
+                            .s("evalOutcome", pending.log_record.outcome.as_str())
+                            .os("submissionId", disposition.submission_id.as_deref())
+                            .u("wave", u64::from(disposition.wave_index))
+                            .u("revision", disposition.revision)
+                            .s("disposition", disp_str)
+                            .n("enumBreakdown", enum_bd)
+                            .n(
+                                "recordingFacts",
+                                journal_core::facts_to_node(&pending.recording_facts),
+                            );
+                        if let Some(ref reason) = pending.log_record.reason {
+                            lc = lc.s("reason", scrub_log_secrets(reason));
+                        }
+                        if let Some(ready_ms) = pending.log_record.first_wave_ready_at_ms {
+                            lc = lc.u("firstWaveReadyAtMs", ready_ms).u(
+                                "callbackEmitToTsEnterMs",
+                                pending.callback_emit_to_ts_enter_ms.unwrap_or(0),
+                            );
+                        }
+                        let _ = journal.send_disposition_lifecycle(
+                            &pending.stream_name,
+                            pending.connection_epoch,
+                            pending.seq,
+                            lc.build(),
+                            now_ms,
+                        );
+                    }
+                }
+
+                // Emit S9_SIGN_WIRE terminal SQLite row
+                let src = source_kind_from_name(&pending.stream_name) as u8;
+                let key_hex = format!(
+                    "0x{}",
+                    hex::encode(encode_victim_key_prefix(&format!(
+                        "{}:{}",
+                        pending.stream_name, pending.seq
+                    )))
+                );
+                let ready_ms = pending
+                    .log_record
+                    .first_wave_ready_at_ms
+                    .unwrap_or(pending.log_record.received_at_ms);
+                let s9 = StageId::S9SignWire as u8;
+                let gross = pending.log_record.best_gross_wei.clone();
+                let net = pending
+                    .shadow_record
+                    .as_ref()
+                    .map(|s| s.net_profit_wei.clone());
+                self.record_trace_event(&SqlTraceEventRow {
+                    trace_id: pending.trace_id,
+                    timestamp_ns: format!("{ready_ms}000000"),
+                    elapsed_us: (pending.log_record.total_ms * 1000.0).round().max(1.0) as i64,
+                    target_block: i64::try_from(pending.target_block).unwrap_or(i64::MAX),
+                    stage_id: i64::from(s9),
+                    stage_name: stage_name_by_id(s9),
+                    source_kind: i64::from(src),
+                    source_name: source_name_by_kind(src),
+                    stall_code: i64::from(StallCode::SubmittedToBuilder as u16),
+                    stall_name: stall_name_by_code(StallCode::SubmittedToBuilder as u16),
+                    is_terminal: 1,
+                    victim_key: key_hex,
+                    victim_tx_hash: None,
+                    stream_name: Some(pending.stream_name.clone()),
+                    stream_seq: Some(i64::try_from(pending.seq).unwrap_or(i64::MAX)),
+                    outcome: Some(pending.log_record.outcome.as_str().to_string()),
+                    gross_wei: gross,
+                    net_wei: net,
+                    onchain_winner_tx: None,
+                    postmortem_verdict: None,
+                    payload_json: Some(format!(
+                        "{{\"connectionEpoch\":{}}}",
+                        pending.connection_epoch
+                    )),
+                })?;
+
+                if let Some(ref shadow) = pending.shadow_record {
+                    self.write_shadow_record(shadow)?;
+                }
+            } else {
+                // Honest rejected / unknown disposition: never write `frame_submitted_mark` or S9!
+                let reject_reason = disposition
+                    .reason
+                    .clone()
+                    .or_else(|| pending.log_record.reason.clone())
+                    .unwrap_or_else(|| disp_str.to_string());
+                pending.log_record.outcome = StateStreamEvalOutcome::DeadlineOrAborted;
+                pending.log_record.first_wave_ready_at_ms = None;
+                pending.log_record.reason = Some(reject_reason.clone());
+                let log_line = pending.log_record.format_line()?;
+                self.emit_live_log_line(&log_line)?;
+
+                let guard = self
+                    .state_stream_journal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(ref journal) = *guard {
+                    let enum_bd = CoreObj::empty()
+                        .b("usedFrozenClosure", pending.used_frozen_closure)
+                        .build();
+                    let lc = CoreObj::new("frame_lifecycle")
+                        .s("runId", &self.run_id)
+                        .s("streamName", &pending.stream_name)
+                        .u("connectionEpoch", pending.connection_epoch)
+                        .u("seq", pending.seq)
+                        .u("targetBlock", pending.target_block)
+                        .u("parentBlock", pending.parent_block)
+                        .s("parentBlockHash", &pending.parent_block_hash)
+                        .u("receivedAtMs", pending.log_record.received_at_ms)
+                        .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
+                        .of("evalMs", Some(pending.log_record.total_ms))
+                        .b("isHotFrame", pending.is_hot_frame)
+                        .s("lifecycleOutcome", lifecycle_outcome)
+                        .s("evalOutcome", pending.log_record.outcome.as_str())
+                        .s("disposition", disp_str)
+                        .b("remoteOrderUnknown", disposition.remote_order_unknown)
+                        .s("reason", scrub_log_secrets(&reject_reason))
+                        .n("enumBreakdown", enum_bd)
+                        .n(
+                            "recordingFacts",
+                            journal_core::facts_to_node(&pending.recording_facts),
+                        );
+                    let _ = journal.send_disposition_lifecycle(
+                        &pending.stream_name,
+                        pending.connection_epoch,
+                        pending.seq,
+                        lc.build(),
+                        now_ms,
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        // Direct disposition emission without a pre-staged `PendingProfitableFrame`
+        let guard = self
+            .state_stream_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref journal) = *guard {
+            let parent_block = disposition.target_block.saturating_sub(1);
+            if is_signed_wave {
+                let mark_node = CoreObj::new("frame_submitted_mark")
+                    .s("runId", &self.run_id)
+                    .s("streamName", &disposition.stream_name)
+                    .u("connectionEpoch", disposition.connection_epoch)
+                    .u("seq", disposition.seq)
+                    .u("targetBlock", disposition.target_block)
+                    .u("parentBlock", parent_block)
+                    .b("submitted", true)
+                    .os("submissionId", disposition.submission_id.as_deref())
+                    .u("wave", u64::from(disposition.wave_index))
+                    .build();
+                let _ = journal.send_submitted_mark_once(
+                    &disposition.stream_name,
+                    disposition.connection_epoch,
+                    disposition.seq,
+                    disposition.submission_id.as_deref().unwrap_or(""),
+                    mark_node,
+                    now_ms,
+                );
+            }
+            let mut lc = CoreObj::new("frame_lifecycle")
+                .s("runId", &self.run_id)
+                .s("streamName", &disposition.stream_name)
+                .u("connectionEpoch", disposition.connection_epoch)
+                .u("seq", disposition.seq)
+                .u("targetBlock", disposition.target_block)
+                .u("parentBlock", parent_block)
+                .s("lifecycleOutcome", lifecycle_outcome)
+                .s("disposition", disp_str)
+                .b("remoteOrderUnknown", disposition.remote_order_unknown)
+                .os("submissionId", disposition.submission_id.as_deref())
+                .u("wave", u64::from(disposition.wave_index))
+                .u("revision", disposition.revision);
+            if is_signed_wave {
+                lc = lc.s("evalOutcome", StateStreamEvalOutcome::ProfitableOpportunity.as_str());
+                if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
+                    lc = lc.u("firstWaveReadyAtMs", ready_ms);
+                }
+            }
+            if let Some(ref reason) = disposition.reason {
+                lc = lc.s("reason", scrub_log_secrets(reason));
+            }
+            let _ = journal.send_disposition_lifecycle(
+                &disposition.stream_name,
+                disposition.connection_epoch,
+                disposition.seq,
+                lc.build(),
+                now_ms,
+            );
+        }
         Ok(())
     }
 

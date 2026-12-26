@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use mev_contracts::ShutdownPhase;
 
+use super::manifest::RunArtifactsManifest;
 use super::orderflow_journal::OrderflowJournalCloseReceipt;
 use crate::state_stream_journal::disk_writer::DiskWriterMetrics;
 
@@ -58,6 +59,8 @@ pub struct OrderedShutdownReport {
     pub sqlite_event_count: i64,
     /// Non-empty when any Step 3 journal flush/close (e.g. orderflow-journal final `flush()`) failed (`P1-06`).
     pub flush_errors: Vec<String>,
+    /// Machine-readable `run-artifacts-manifest.json` generated at Step 3/4 shutdown completion.
+    pub run_artifacts_manifest: Option<RunArtifactsManifest>,
 }
 
 /// Pure-Rust Stage 6.5.4 5-step shutdown state machine driven by `mev-bin`'s Tokio `SIGTERM` handler
@@ -147,7 +150,111 @@ impl ShutdownCoordinator {
             .clone()
     }
 
-    /// Executes the exact 5-step Stage 6.5.4 shutdown sequence idempotently.
+    /// Executes the exact 5-step Stage 6.5.4 shutdown sequence idempotently, writing
+    /// `run-artifacts-manifest.json` during Step 4 after SQLite checkpointing completes.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn execute_5_step_with_manifest<F1, F2, F3, F4, F5>(
+        &self,
+        had_external_gap: bool,
+        drain_timeout: Duration,
+        step1_stop_feeds: F1,
+        step2_drain_lifecycles: F2,
+        step3_flush_journals: F3,
+        step4_commit_sqlite: F4,
+        step4_write_manifest: F5,
+    ) -> Result<OrderedShutdownReport, String>
+    where
+        F1: FnOnce(),
+        F2: FnOnce(usize) -> Result<bool, String>,
+        F3: FnOnce(
+            bool,
+        ) -> Result<
+            (
+                Option<DiskWriterMetrics>,
+                Option<OrderflowJournalCloseReceipt>,
+                Vec<String>,
+            ),
+            String,
+        >,
+        F4: FnOnce() -> Result<i64, String>,
+        F5: FnOnce(
+            bool,
+            Option<&DiskWriterMetrics>,
+            Option<&OrderflowJournalCloseReceipt>,
+            i64,
+            &[String],
+        ) -> Result<Option<RunArtifactsManifest>, String>,
+    {
+        if let Some(existing) = self
+            .final_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(existing);
+        }
+
+        let mut phases = Vec::with_capacity(5);
+
+        // Step 1: Stop intake of new frames/events.
+        self.stop_ingress();
+        step1_stop_feeds();
+        phases.push(ShutdownPhase::StopIngress);
+        self.record_phase(ShutdownPhase::StopIngress);
+
+        // Step 2: Drain in-flight evaluations & write final single-owner `frame_lifecycle` records.
+        let remaining_in_flight = self.wait_in_flight_drain(drain_timeout);
+        let drain_timed_out = remaining_in_flight > 0;
+        let step2_had_gap = step2_drain_lifecycles(remaining_in_flight)?;
+        let effective_had_gap = had_external_gap || drain_timed_out || step2_had_gap;
+        phases.push(ShutdownPhase::DrainInFlightFrames);
+        self.record_phase(ShutdownPhase::DrainInFlightFrames);
+
+        // Step 3: Flush `recorder_close` & `orderflow-journal-close-receipt.json` & companion files.
+        let (journal_metrics, orderflow_receipt, flush_errors) =
+            step3_flush_journals(effective_had_gap)?;
+        let final_had_gap = effective_had_gap
+            || !flush_errors.is_empty()
+            || journal_metrics
+                .as_ref()
+                .is_some_and(|m| m.has_any_gap || m.write_errors > 0)
+            || orderflow_receipt.as_ref().is_some_and(|r| !r.clean);
+        phases.push(ShutdownPhase::FlushJournalsAndCloseReceipts);
+        self.record_phase(ShutdownPhase::FlushJournalsAndCloseReceipts);
+
+        // Step 4: Flush & checkpoint `rusqlite` `flight-recorder/index.sqlite` and persist
+        // `run-artifacts-manifest.json` reflecting exact finalized on-disk artifacts.
+        let sqlite_event_count = step4_commit_sqlite()?;
+        let run_artifacts_manifest = step4_write_manifest(
+            final_had_gap,
+            journal_metrics.as_ref(),
+            orderflow_receipt.as_ref(),
+            sqlite_event_count,
+            &flush_errors,
+        )?;
+        phases.push(ShutdownPhase::CommitFlightRecorderSqlite);
+        self.record_phase(ShutdownPhase::CommitFlightRecorderSqlite);
+
+        // Step 5: Clean exit.
+        phases.push(ShutdownPhase::CleanExit);
+        self.record_phase(ShutdownPhase::CleanExit);
+
+        let report = OrderedShutdownReport {
+            phases,
+            had_gap: final_had_gap,
+            drain_timed_out,
+            remaining_in_flight,
+            journal_metrics,
+            orderflow_receipt,
+            sqlite_event_count,
+            flush_errors,
+            run_artifacts_manifest,
+        };
+        *self.final_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        Ok(report)
+    }
+
+    /// Executes the exact 5-step Stage 6.5.4 shutdown sequence idempotently (backward-compatible helper).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn execute_5_step<F1, F2, F3, F4>(
         &self,
@@ -173,61 +280,18 @@ impl ShutdownCoordinator {
         >,
         F4: FnOnce() -> Result<i64, String>,
     {
-        if let Some(existing) = self
-            .final_report
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            return Ok(existing);
-        }
-
-        let mut phases = Vec::with_capacity(5);
-
-        // Step 1: Stop intake of new frames/events.
-        self.stop_ingress();
-        step1_stop_feeds();
-        phases.push(ShutdownPhase::StopIngress);
-        self.record_phase(ShutdownPhase::StopIngress);
-
-        // Step 2: Drain in-flight evaluations & write final single-owner `frame_lifecycle` records.
-        let remaining_in_flight = self.wait_in_flight_drain(drain_timeout);
-        let drain_timed_out = remaining_in_flight > 0;
-        let effective_had_gap = had_external_gap || drain_timed_out;
-        step2_drain_lifecycles(remaining_in_flight)?;
-        phases.push(ShutdownPhase::DrainInFlightFrames);
-        self.record_phase(ShutdownPhase::DrainInFlightFrames);
-
-        // Step 3: Flush `recorder_close` & `orderflow-journal-close-receipt.json` & companion files.
-        let (journal_metrics, orderflow_receipt, flush_errors) =
-            step3_flush_journals(effective_had_gap)?;
-        let final_had_gap = effective_had_gap
-            || !flush_errors.is_empty()
-            || orderflow_receipt.as_ref().is_some_and(|r| !r.clean);
-        phases.push(ShutdownPhase::FlushJournalsAndCloseReceipts);
-        self.record_phase(ShutdownPhase::FlushJournalsAndCloseReceipts);
-
-        // Step 4: Flush & checkpoint `rusqlite` `flight-recorder/index.sqlite`.
-        let sqlite_event_count = step4_commit_sqlite()?;
-        phases.push(ShutdownPhase::CommitFlightRecorderSqlite);
-        self.record_phase(ShutdownPhase::CommitFlightRecorderSqlite);
-
-        // Step 5: Clean exit.
-        phases.push(ShutdownPhase::CleanExit);
-        self.record_phase(ShutdownPhase::CleanExit);
-
-        let report = OrderedShutdownReport {
-            phases,
-            had_gap: final_had_gap,
-            drain_timed_out,
-            remaining_in_flight,
-            journal_metrics,
-            orderflow_receipt,
-            sqlite_event_count,
-            flush_errors,
-        };
-        *self.final_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        Ok(report)
+        self.execute_5_step_with_manifest(
+            had_external_gap,
+            drain_timeout,
+            step1_stop_feeds,
+            |rem| {
+                step2_drain_lifecycles(rem)?;
+                Ok(false)
+            },
+            step3_flush_journals,
+            step4_commit_sqlite,
+            |_, _, _, _, _| Ok(None),
+        )
     }
 
     fn record_phase(&self, phase: ShutdownPhase) {

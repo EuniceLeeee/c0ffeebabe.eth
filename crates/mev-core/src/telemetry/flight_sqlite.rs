@@ -610,14 +610,23 @@ impl FlightRecorderSqlite {
 
     pub fn query_stall_summary(&self) -> Result<FlightRecorderStallMetrics, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        const EXCLUDE_L08_CLAUSE: &str =
+            "(payload_json IS NULL OR payload_json NOT LIKE '%\"event\":\"state_stream_priced_addresses\"%')";
+
         let total_traces: i64 = conn
-            .query_row("SELECT COUNT(DISTINCT trace_id) FROM trace_events", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                &format!(
+                    "SELECT COUNT(DISTINCT trace_id) FROM trace_events WHERE {EXCLUDE_L08_CLAUSE}"
+                ),
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| format!("query total_traces failed: {e}"))?;
         let submitted_count: i64 = conn
             .query_row(
-                "SELECT COUNT(DISTINCT trace_id) FROM trace_events WHERE stage_id = 9",
+                &format!(
+                    "SELECT COUNT(DISTINCT trace_id) FROM trace_events WHERE stage_id = 9 AND {EXCLUDE_L08_CLAUSE}"
+                ),
                 [],
                 |r| r.get(0),
             )
@@ -626,7 +635,9 @@ impl FlightRecorderSqlite {
         let mut by_source: BTreeMap<String, u64> = BTreeMap::new();
         {
             let mut stmt = conn
-                .prepare("SELECT source_name, COUNT(*) FROM trace_events GROUP BY source_name")
+                .prepare(&format!(
+                    "SELECT source_name, COUNT(*) FROM trace_events WHERE {EXCLUDE_L08_CLAUSE} GROUP BY source_name"
+                ))
                 .map_err(|e| format!("prepare by_source failed: {e}"))?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -640,7 +651,9 @@ impl FlightRecorderSqlite {
         let mut by_stage: BTreeMap<String, u64> = BTreeMap::new();
         {
             let mut stmt = conn
-                .prepare("SELECT stage_name, COUNT(*) FROM trace_events GROUP BY stage_name")
+                .prepare(&format!(
+                    "SELECT stage_name, COUNT(*) FROM trace_events WHERE {EXCLUDE_L08_CLAUSE} GROUP BY stage_name"
+                ))
                 .map_err(|e| format!("prepare by_stage failed: {e}"))?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -654,9 +667,9 @@ impl FlightRecorderSqlite {
         let mut by_stall: BTreeMap<String, u64> = BTreeMap::new();
         {
             let mut stmt = conn
-                .prepare(
-                    "SELECT stall_name, COUNT(*) FROM trace_events WHERE is_terminal = 1 GROUP BY stall_name",
-                )
+                .prepare(&format!(
+                    "SELECT stall_name, COUNT(*) FROM trace_events WHERE is_terminal = 1 AND {EXCLUDE_L08_CLAUSE} GROUP BY stall_name"
+                ))
                 .map_err(|e| format!("prepare by_stall failed: {e}"))?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -667,17 +680,25 @@ impl FlightRecorderSqlite {
             }
         }
 
-        let mut elapsed_ms_samples: Vec<f64> = Vec::new();
+        let mut ss_elapsed_ms: Vec<f64> = Vec::new();
+        let mut br_elapsed_ms: Vec<f64> = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT elapsed_us FROM trace_events WHERE elapsed_us > 0 ORDER BY elapsed_us ASC")
+                .prepare(&format!(
+                    "SELECT source_name, elapsed_us FROM trace_events WHERE elapsed_us > 0 AND {EXCLUDE_L08_CLAUSE} ORDER BY elapsed_us ASC"
+                ))
                 .map_err(|e| format!("prepare elapsed_us failed: {e}"))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, i64>(0))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(|e| format!("query elapsed_us failed: {e}"))?;
             for item in rows {
-                let us = item.map_err(|e| format!("read elapsed_us row failed: {e}"))?;
-                elapsed_ms_samples.push((us as f64) / 1000.0);
+                let (src_name, us) = item.map_err(|e| format!("read elapsed_us row failed: {e}"))?;
+                let ms = (us as f64) / 1000.0;
+                if matches!(src_name.as_str(), "bombora" | "titan-eu" | "state-stream") {
+                    ss_elapsed_ms.push(ms);
+                } else {
+                    br_elapsed_ms.push(ms);
+                }
             }
         }
 
@@ -689,7 +710,7 @@ impl FlightRecorderSqlite {
             )
             .map_err(|e| format!("query pushed_blocks failed: {e}"))?;
 
-        let latency_ms = LatencyQuantilesMs::from_sorted(&elapsed_ms_samples);
+        let latency_ms = FlightRecorderLatencyMs::from_sorted_streams(&ss_elapsed_ms, &br_elapsed_ms);
         Ok(FlightRecorderStallMetrics {
             total_traces: total_traces.max(0) as u64,
             submitted_count: submitted_count.max(0) as u64,
@@ -739,15 +760,46 @@ impl LatencyQuantilesMs {
     }
 }
 
+/// Stage 0 `gap-report-v2.json` `flightRecorderStalls.latencyMs` schema
+/// (`stateStreamP50`, `stateStreamP90`, `backrunP50`, `backrunP90`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightRecorderLatencyMs {
+    pub state_stream_p50: Option<f64>,
+    pub state_stream_p90: Option<f64>,
+    pub backrun_p50: Option<f64>,
+    pub backrun_p90: Option<f64>,
+}
+
+impl FlightRecorderLatencyMs {
+    fn percentile_ms(sorted: &[f64], p: f64) -> Option<f64> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let idx = ((sorted.len() as f64) * p).ceil() as usize;
+        let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
+        Some((sorted[clamped] * 100.0).round() / 100.0)
+    }
+
+    pub fn from_sorted_streams(state_stream_sorted: &[f64], backrun_sorted: &[f64]) -> Self {
+        Self {
+            state_stream_p50: Self::percentile_ms(state_stream_sorted, 0.50),
+            state_stream_p90: Self::percentile_ms(state_stream_sorted, 0.90),
+            backrun_p50: Self::percentile_ms(backrun_sorted, 0.50),
+            backrun_p90: Self::percentile_ms(backrun_sorted, 0.90),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlightRecorderStallMetrics {
     pub total_traces: u64,
     pub submitted_count: u64,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, default)]
     pub pushed_blocks_covered: u64,
     pub by_source: BTreeMap<String, u64>,
     pub by_stage: BTreeMap<String, u64>,
     pub by_stall: BTreeMap<String, u64>,
-    pub latency_ms: LatencyQuantilesMs,
+    pub latency_ms: FlightRecorderLatencyMs,
 }

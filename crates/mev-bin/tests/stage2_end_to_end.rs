@@ -15,7 +15,7 @@ use mev_contracts::{
     LiveSafetyConfig, OrderflowStreamKind, QuoteOverlay, ReplayTimingMode, RunDirContract,
     RuntimeClock, ShardedQuoteMap, StaticEdgeRecord, StaticTopology, VirtualClock,
 };
-use mev_core::hot_pipeline::SingleLegProbeOutcome;
+use mev_core::r2_overlay::self_healer::SingleLegProbeOutcome;
 use mev_core::pricing::{
     EdgeProbeRequest, EdgeProbeResult, L0EdgeQuoter, L0PricingConfig, L0PricingEngine,
     OverlayPublishMode,

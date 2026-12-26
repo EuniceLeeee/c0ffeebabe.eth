@@ -7,20 +7,31 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use alloy_primitives::{hex, B256};
+use alloy_primitives::{hex, B256, U256};
+use mev_botvm::{
+    exit_edges_from_block_snapshot, select_claim_exit_paths,
+    value_token_in_weth_from_block_snapshot, BribePaymentMode,
+};
 use mev_contracts::{
     BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode, JournalRunIdentity,
-    LiveSafetyConfig, QuoteOverlay, RunDirContract, RuntimeClock, SqlTraceEventRow, StaticTopology,
-    TelemetryAndJournal,
+    LiveSafetyConfig, OpportunitySource, OpportunityTask, OrderflowFeed, QuoteOverlay,
+    RunDirContract, RuntimeClock, SqlTraceEventRow, StaticTopology, TelemetryAndJournal,
+    WaveChannelKind, WaveSink,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
+use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::ready::{
     build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyLoadConfig,
     SealedPackageLoadOptions,
+};
+use mev_core::searcher_core::{
+    OpportunityEvalContext, OpportunityEvalOutcome, OpportunityEvaluator,
 };
 use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
@@ -30,6 +41,9 @@ use mev_core::telemetry::{
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
+use mev_streams::UnifiedOrderflowFeed;
+use mev_submitter::safety::{assert_pending_bounded_live_session, validate_live_envelope};
+use mev_submitter::DryRunWaveSink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -882,13 +896,15 @@ pub fn bootstrap_ready_and_telemetry(
         .map_err(|e| format!("safety_config validation failed: {e}"))?;
 
     let contract = RunDirContract::from_run_dir(&cfg.run_dir);
-    let telemetry_cfg = UnifiedTelemetryConfig::full_for_mode(
+    let telemetry_cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+        cfg.entry_mode,
         contract,
         Arc::clone(&cfg.clock),
         cfg.run_id.clone(),
         cfg.chain_id,
     );
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
+    telemetry.ensure_price_continuation_dir()?;
 
     // 1. Load & SHA-256 verify Ready topology + identity
     let ready_report = ready_provider.load(cfg)?;
@@ -995,24 +1011,30 @@ pub fn bootstrap_ready_and_telemetry(
         ),
     })?;
 
-    if cfg.verify_ready_only {
-        telemetry.record_block_timing(&BlockTimingRecord {
-            phase: "publication-observer".to_string(),
-            status: "returned".to_string(),
-            source_block: effective_block,
-            wall_ms: 1.0,
-        })?;
-        telemetry.record_block_timing(&BlockTimingRecord {
-            phase: "endpoint-prewarm".to_string(),
-            status: "returned".to_string(),
-            source_block: effective_block,
-            wall_ms: 0.2,
-        })?;
+    if cfg.verify_ready_only || cfg.entry_mode == EntryMode::Replay {
+        if cfg.verify_ready_only {
+            telemetry.record_block_timing(&BlockTimingRecord {
+                phase: "publication-observer".to_string(),
+                status: "returned".to_string(),
+                source_block: effective_block,
+                wall_ms: 1.0,
+            })?;
+            telemetry.record_block_timing(&BlockTimingRecord {
+                phase: "endpoint-prewarm".to_string(),
+                status: "returned".to_string(),
+                source_block: effective_block,
+                wall_ms: 0.2,
+            })?;
+        }
         telemetry.write_effective_mid_progress(&EffectiveMidProgress {
             source_block: effective_block,
             source_block_hash: format!("{:#x}", ready_report.cutoff_hash),
             generation: 1,
-            phase: "ready-verified".to_string(),
+            phase: if cfg.verify_ready_only {
+                "ready-verified".to_string()
+            } else {
+                "initialized".to_string()
+            },
             total_directions: ready_report.expected_edge_rows,
             processed_directions: 0,
             pending_directions: ready_report.expected_edge_rows,
@@ -1059,4 +1081,182 @@ pub fn bootstrap_ready_and_telemetry(
         ready_report,
         selector_report,
     })
+}
+
+/// Deterministic offline Anvil test key #0 strictly for `DryRunWaveSink` EIP-1559 signing
+/// verification (NEVER used for live broadcast).
+const DRY_RUN_SIGNING_TEST_KEY: &str =
+    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+const WETH_MAINNET_HEX: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+/// Single Wave R4 production `WaveSink` builder (`DryRunWaveSink` for dry-run / replay / accept,
+/// strictly Stage-6.5-gated 4-channel `LiveMultiChannelWaveSink` wiring point for `--broadcast`).
+pub fn build_production_wave_sink(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+) -> Result<Arc<dyn WaveSink>, String> {
+    if cfg.dry_run && !cfg.broadcast_enabled {
+        return Ok(Arc::new(DryRunWaveSink::new(
+            boot.chain_id,
+            DRY_RUN_SIGNING_TEST_KEY,
+            boot.safety_config.clone(),
+        )));
+    }
+
+    // Defense-in-depth Stage 6.5 live broadcast verification right before sink construction.
+    validate_live_envelope(
+        &boot.safety_config,
+        boot.safety_config.min_owner_eth_balance_wei,
+        U256::ZERO,
+        boot.safety_config.max_gas_price_wei,
+    )
+    .map_err(|e| format!("Stage 6.5 broadcast envelope failed: {e}"))?;
+    assert_pending_bounded_live_session(
+        &boot.safety_config,
+        cfg.bounded_live_session.as_ref(),
+        boot.clock.now_unix_ms(),
+    )
+    .map_err(|e| format!("Stage 6.5 broadcast session guard failed: {e}"))?;
+
+    // Wave R4 merge plug-in point (`w4-submitter-safety`):
+    // Construct the 4-channel `LiveMultiChannelWaveSink` across `cfg.enabled_channels`
+    // (`BuilderBundle`, `MevShare`, `MevBlocker`, `Servo`) here after `@integrator-2` merges all 4
+    // Wave R4 branches. Fail closed cleanly until the live 4-channel submitter is attached.
+    let channels_desc: Vec<String> = cfg
+        .enabled_channels
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect();
+    Err(format!(
+        "Stage 6.5 live broadcast channels [{}] await Wave R4 4-channel LiveMultiChannelWaveSink merge",
+        channels_desc.join(",")
+    ))
+}
+
+/// Single Wave R4 production `OrderflowFeed` builder covering all 6 streams (`StateStream`,
+/// `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`) across `live | replay | accept`.
+pub fn build_production_orderflow_feed(
+    cfg: &ResolvedRuntimeConfig,
+    _boot: &BootstrappedRuntime,
+) -> Result<Box<dyn OrderflowFeed>, String> {
+    // Wave R4 merge plug-in point (`w4-orderflow-core`):
+    // - `EntryMode::Live`: attach the 6 live Tokio feeds filtered by `cfg.enabled_streams`
+    // - `EntryMode::Replay`: attach `ReplayOrderflowFeed` reading `cfg.replay_frames_dir` and
+    //   `cfg.orderflow_journal_dir` under `cfg.replay_timing` (`Sequential | EventOverlap | Wall1x`)
+    // - `EntryMode::Accept`: empty/anchor orderflow feed
+    Ok(Box::new(UnifiedOrderflowFeed::from_events(
+        cfg.enabled_streams.clone(),
+        Vec::new(),
+    )))
+}
+
+/// Unified Wave R4 production `OpportunityEvaluator` wiring shell shared across `BlockScan`,
+/// all 5 Swap Backrun modes (`StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`),
+/// and `Claim` (`D2`).
+///
+/// Right after `@integrator-2` merges all 4 Wave R4 branches, `w4-sizing-settle`'s `SizingEngine`
+/// and `SettlementAndPacker` plug straight into this single struct with ZERO duplicate glue in
+/// `main.rs` or `SearcherCore`.
+pub struct ProductionOpportunityEvaluator {
+    pub entry_mode: EntryMode,
+    pub max_hops: u32,
+    pub bribe_bps: u32,
+    pub enabled_channels: Vec<WaveChannelKind>,
+    pub r2_overlay: Arc<R2OverlayCoordinator>,
+    pub wave_sink: Arc<dyn WaveSink>,
+    pub loaded_runtime: Option<Arc<LoadedReadyRuntime>>,
+    pub selector_catalog: Option<Arc<SelectorNativeCatalog>>,
+    pub folding_policy: Option<Arc<FamilyCallFoldingPolicy>>,
+    pub package_b_state_fixture: Option<PathBuf>,
+    pub seed_continuation_dir: Option<PathBuf>,
+    pub mdbx_path: Option<PathBuf>,
+}
+
+impl OpportunityEvaluator for ProductionOpportunityEvaluator {
+    fn evaluate_opportunity_task(
+        &self,
+        task: &OpportunityTask,
+        ctx: &OpportunityEvalContext<'_>,
+    ) -> Result<OpportunityEvalOutcome, String> {
+        if task.cancel_token.load(Ordering::Acquire) {
+            return Ok(OpportunityEvalOutcome {
+                evaluated: false,
+                skipped_cancelled: true,
+                waves_submitted: 0,
+                reason: Some("cancelled_before_eval".to_string()),
+            });
+        }
+
+        // Unified Claim exit-path pre-check sharing `Arc<BlockSnapshot>` (`D1-H` / `D9`).
+        if task.source == OpportunitySource::Claim {
+            let exit_edges = exit_edges_from_block_snapshot(&task.block_snapshot, None);
+            if !exit_edges.is_empty() {
+                let settlement_tokens = BTreeSet::from([WETH_MAINNET_HEX.to_string()]);
+                let _cands = select_claim_exit_paths(
+                    &exit_edges[0].token_in,
+                    &exit_edges[0].amount_in,
+                    &settlement_tokens,
+                    &exit_edges,
+                    BribePaymentMode::CoinbaseTransfer,
+                    self.max_hops.min(4) as usize,
+                    |tok, amt| value_token_in_weth_from_block_snapshot(&task.block_snapshot, tok, amt),
+                );
+            }
+        }
+
+        // Single dispatch boundary for `BlockScan`, all 5 Swap Backrun modes, and `Claim`:
+        // Wave R4 merge attaches `SizingEngine` + `SettlementAndPacker` here and emits settled
+        // `WaveCandidate`s through `ctx.wave_sink.submit_wave(...)` ->
+        // `ctx.telemetry.record_wave_disposition(...)` (SOLE profitable `frame_lifecycle` writer).
+        let _ = (
+            self.entry_mode,
+            ctx.entry_mode,
+            ctx.clock.now_unix_ms(),
+            ctx.r2_overlay.current_execution_epoch(),
+            ctx.wave_sink.channel_kind(),
+            ctx.telemetry.run_dir_contract(),
+            self.bribe_bps,
+            &self.enabled_channels,
+            &self.r2_overlay,
+            &self.wave_sink,
+            &self.loaded_runtime,
+            &self.selector_catalog,
+            &self.folding_policy,
+            &self.package_b_state_fixture,
+            &self.seed_continuation_dir,
+            &self.mdbx_path,
+        );
+
+        Ok(OpportunityEvalOutcome {
+            evaluated: true,
+            skipped_cancelled: false,
+            waves_submitted: 0,
+            reason: None,
+        })
+    }
+}
+
+/// Clean Wave R4 wiring point constructing the unified `OpportunityEvaluator` (BlockScan + 5 Swap
+/// Backrun modes + Claim) from bootstrapped Ready, SelectorVM, R2Overlay, and WaveSink handles.
+pub fn build_production_opportunity_evaluator(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    r2_overlay: Arc<R2OverlayCoordinator>,
+    wave_sink: Arc<dyn WaveSink>,
+) -> Result<Arc<dyn OpportunityEvaluator>, String> {
+    Ok(Arc::new(ProductionOpportunityEvaluator {
+        entry_mode: boot.entry_mode,
+        max_hops: cfg.max_hops,
+        bribe_bps: cfg.bribe_bps,
+        enabled_channels: cfg.enabled_channels.clone(),
+        r2_overlay,
+        wave_sink,
+        loaded_runtime: boot.ready_report.loaded_runtime.clone(),
+        selector_catalog: boot.selector_report.catalog.clone(),
+        folding_policy: boot.selector_report.folding_policy.clone(),
+        package_b_state_fixture: cfg.package_b_state_fixture.clone(),
+        seed_continuation_dir: cfg.seed_continuation_dir.clone(),
+        mdbx_path: cfg.mdbx_path.clone(),
+    }))
 }

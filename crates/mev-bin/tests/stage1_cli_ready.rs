@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mev_contracts::{RuntimeClock, SystemClock, HARNESS_OWNED_ARTIFACTS};
+use mev_contracts::{RuntimeClock, SystemClock, HARNESS_OWNED_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS};
+use mev_core::telemetry::verify_run_artifacts_manifest;
 
 const STAGE0_ACCEPTANCE_PKG: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
@@ -153,6 +154,7 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         );
         assert_eq!(summary["shutdownPhases"], 5);
         assert_eq!(summary["orderflowClean"], true);
+        assert_eq!(summary["manifestWritten"], true);
         assert_eq!(summary["exitTrigger"], "completed");
 
         // Verify unified telemetry artifacts
@@ -188,6 +190,10 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         assert!(!dir.join("routes.jsonl.lock").exists());
 
         verify_sqlite_with_node26(&dir.join("flight-recorder/index.sqlite"), 1);
+        let manifest = verify_run_artifacts_manifest(&dir)
+            .expect("run-artifacts-manifest.json must verify cleanly");
+        assert!(!manifest.had_gap);
+        assert!(manifest.orderflow_journal.clean);
         assert_harness_sentinels_untouched(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -278,6 +284,10 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
 
     assert!(!dir.join("routes.jsonl.lock").exists());
     verify_sqlite_with_node26(&dir.join("flight-recorder/index.sqlite"), 1);
+    let sigterm_manifest = verify_run_artifacts_manifest(&dir)
+        .expect("run-artifacts-manifest.json must verify cleanly after SIGTERM 5-step drain");
+    assert!(!sigterm_manifest.had_gap);
+    assert!(sigterm_manifest.orderflow_journal.clean);
     assert_harness_sentinels_untouched(&dir);
 
     let _ = fs::remove_dir_all(&dir);
@@ -868,4 +878,170 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manifest_and_broadcast_gates() {
+    const STAGE0_CONT_DIR: &str =
+        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
+    const STAGE0_DRYRUN_DIR: &str =
+        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun";
+    const PACKAGE_B_STATE_DIR: &str =
+        "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture";
+
+    assert!(Path::new(STAGE0_ACCEPTANCE_PKG).is_dir());
+    assert!(Path::new(STAGE0_CONT_DIR).is_dir());
+    assert!(Path::new(PACKAGE_B_STATE_DIR).is_dir());
+
+    // 1. Offline Wave R4 `mev-searcher replay --mode sequential|wall-1x` + `--emit-gap-report` +
+    //    `--emit-wide-cap-recall`: writes ALL 8 owned artifacts + `gap-report-v2.json` +
+    //    `wide-cap-2000-recall.json` + `run-artifacts-manifest.json` while leaving all 7
+    //    harness-owned sentinels untouched!
+    for mode in ["sequential", "wall-1x"] {
+        let dir = unique_temp_dir(&format!("w4_replay_{mode}"));
+        seed_harness_sentinels(&dir);
+
+        let out = Command::new(bin_path())
+            .env_remove("SEARCHER_DRY_RUN")
+            .env_remove("SEARCHER_SUBMIT")
+            .env_remove("MEV_EXPECTED_RELEASE_SHA256")
+            .args([
+                "replay",
+                "--mode",
+                mode,
+                "--ready-dir",
+                STAGE0_ACCEPTANCE_PKG,
+                "--expected-release-sha256",
+                STAGE0_EXPECTED_RELEASE_SHA256,
+                "--replay-frames-dir",
+                STAGE0_DRYRUN_DIR,
+                "--orderflow-journal-dir",
+                &format!("{STAGE0_DRYRUN_DIR}/orderflow-journal"),
+                "--package-b-state-fixture",
+                PACKAGE_B_STATE_DIR,
+                "--seed-continuation-dir",
+                STAGE0_CONT_DIR,
+                "--from-block",
+                "26708683",
+                "--to-block",
+                "26708685",
+                "--emit-gap-report",
+                "--emit-wide-cap-recall",
+                "--json",
+                "--run-dir",
+            ])
+            .arg(&dir)
+            .output()
+            .expect("spawn mev-searcher replay");
+        assert!(
+            out.status.success(),
+            "replay mode={mode} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let summary: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse replay --json stdout");
+        assert_eq!(summary["mode"], "replay");
+        assert_eq!(summary["dryRun"], true);
+        assert_eq!(summary["blockEvents"], 3);
+        assert_eq!(summary["shutdownPhases"], 5);
+        assert_eq!(summary["hadGap"], false);
+        assert_eq!(summary["manifestWritten"], true);
+        assert_eq!(summary["gapReportWritten"], true);
+
+        // ALL 8 Stage 6.5.4 owned artifacts MUST exist on disk!
+        for rel in SEARCHER_OWNED_ARTIFACTS {
+            assert!(
+                dir.join(rel).exists(),
+                "replay mode={mode} missing owned artifact '{rel}'"
+            );
+        }
+        assert!(dir.join("gap-report-v2.json").is_file());
+        assert!(dir.join("wide-cap-2000-recall.json").is_file());
+        assert!(dir.join("run-artifacts-manifest.json").is_file());
+        assert!(!dir.join("routes.jsonl.lock").exists());
+
+        // Manifest MUST verify cleanly fail-closed!
+        let manifest = verify_run_artifacts_manifest(&dir)
+            .expect("replay run-artifacts-manifest.json must verify cleanly");
+        assert!(!manifest.had_gap);
+        assert!(manifest.orderflow_journal.clean);
+        assert!(manifest.required_artifacts.contains(&"gap-report-v2.json".to_string()));
+        assert!(manifest
+            .required_artifacts
+            .contains(&"wide-cap-2000-recall.json".to_string()));
+
+        // Negative tamper check: deleting `flight-recorder/index.sqlite` fails verification!
+        fs::remove_file(dir.join("flight-recorder/index.sqlite")).expect("delete sqlite");
+        assert!(
+            verify_run_artifacts_manifest(&dir).is_err(),
+            "deleting index.sqlite must fail verify_run_artifacts_manifest"
+        );
+
+        assert_harness_sentinels_untouched(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Subprocess Stage 6.5 `live --broadcast` fail-closed checks (NEVER touches network!)
+    let bc_dir = unique_temp_dir("w4_broadcast_neg");
+    let unarmed_sess = bc_dir.join("unarmed.json");
+    fs::write(
+        &unarmed_sess,
+        r#"{"sessionId":"s1","maxBlocks":5,"maxSpendWei":"10000000000000000","expiresAtMs":4102444800000,"armed":false}"#,
+    )
+    .expect("write unarmed session");
+
+    let out_bc_no_session = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .env_remove("SEARCHER_LIVE_SESSION_PATH")
+        .args([
+            "live",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--expected-release-sha256",
+            STAGE0_EXPECTED_RELEASE_SHA256,
+            "--coinbase-tipper",
+            "0x1111111111111111111111111111111111111111",
+            "--run-dir",
+        ])
+        .arg(bc_dir.join("r_nosess"))
+        .output()
+        .expect("run live --broadcast without bounded session");
+    assert!(!out_bc_no_session.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_bc_no_session.stderr).contains("--bounded-live-session"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_bc_no_session.stderr)
+    );
+
+    let out_bc_unarmed = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .args([
+            "live",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--ready-dir",
+            STAGE0_ACCEPTANCE_PKG,
+            "--expected-release-sha256",
+            STAGE0_EXPECTED_RELEASE_SHA256,
+            "--coinbase-tipper",
+            "0x1111111111111111111111111111111111111111",
+            "--bounded-live-session",
+        ])
+        .arg(&unarmed_sess)
+        .arg("--run-dir")
+        .arg(bc_dir.join("r_unarmed"))
+        .output()
+        .expect("run live --broadcast with unarmed session");
+    assert!(!out_bc_unarmed.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_bc_unarmed.stderr).contains("not armed"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_bc_unarmed.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&bc_dir);
 }
