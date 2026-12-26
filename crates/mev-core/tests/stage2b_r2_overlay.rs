@@ -65,21 +65,23 @@ use mev_contracts::{
     StreamVenueSnapshot, VirtualClock, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_core::flight_recorder::StallCode;
-use mev_core::hot_pipeline::{SingleLegProbeOutcome, DEFAULT_R2_MAX_PROBE_EDGES};
+use mev_core::hot_pipeline::DEFAULT_R2_MAX_PROBE_EDGES;
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, classify_r2_probe_error,
     compile_selector_leg_runtime_program, compile_startup_prefix_batch_probe,
     compute_effective_disabled_edges_r13, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
     resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides, CommitSnapshotMeta,
-    GuardedOverlayStore, OfflineSqliteStateFixture, QuoteDependencyInvalidReason,
-    QuoteDependencyValidationRequest, QuoteVersionTracker, R2OverlayCoordinator,
-    R2ProbeBatchRequest, R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry,
+    GuardedOverlayStore, OfflineSqliteStateFixture, ProbeCommitPolicy,
+    QuoteDependencyInvalidReason, QuoteDependencyValidationRequest, QuoteSnapshotRejectReason,
+    QuoteVersionTracker, R2OverlayCoordinator, R2ProbeBatchRequest, R2ProbeExecutor,
+    R2ProbeFailureClass, RegisteredProbeEntry, SingleLegProbeOutcome, SingleLegSelfHealer,
     StartupPrefixLegSpec, StateStreamAddressIndex, SELF_HEAL_FORCE_REFRESH_CAP,
     UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
 };
 use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions, WETH_ADDRESS};
 use mev_graph_enum::econ_rules::EdgeQuote;
 use mev_graph_enum::joint_dfs::{CompactJointSlices, JointDfsSessionHandle, JointSessionState};
+use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::exec_facts::{
     parse_address_strict, CanonicalStateDiff, ExecFact, OverlayFreshnessQuery,
     PropAmmKeepaliveEvent, PropAmmOverlayQuote, PropAmmPublishInput, PropAmmPublishedOverlay,
@@ -674,7 +676,7 @@ fn deliverable1_multithreaded_lock_free_arcswap_stress_no_deadlock() -> Result<(
                     vec![],
                     BTreeMap::new(),
                 );
-                c.overlay_store().apply_snapshot(&frame);
+                let _ = c.overlay_store().apply_snapshot(&frame);
                 let _ = c.self_healer().force_refresh_snapshot();
                 seq += 1;
             }
@@ -1985,7 +1987,7 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
         vec![format!("{POOL_PROP_A:#x}")],
         diff1.clone(),
     );
-    tracker.apply_snapshot(&snap1);
+    assert_eq!(tracker.apply_snapshot(&snap1), Ok(()));
     assert_eq!(tracker.venue_version("venue-a"), Some(1));
     assert_eq!(tracker.venue_version("venue-b"), Some(1));
     assert_eq!(tracker.shared_state_version_or_sentinel(POOL_PROP_A), 1);
@@ -2090,7 +2092,7 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
         vec![format!("{POOL_PROP_A:#x}")],
         diff1.clone(),
     );
-    tracker.apply_snapshot(&snap2_unrelated);
+    assert_eq!(tracker.apply_snapshot(&snap2_unrelated), Ok(()));
     assert_eq!(tracker.venue_version("venue-a"), Some(1));
     assert_eq!(tracker.venue_version("venue-b"), Some(2));
     assert_eq!(
@@ -2117,7 +2119,7 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
         vec![format!("{POOL_PROP_A:#x}"), format!("{ORACLE_CONTRACT:#x}")],
         diff_oracle_write,
     );
-    tracker.apply_snapshot(&snap3_oracle);
+    assert_eq!(tracker.apply_snapshot(&snap3_oracle), Ok(()));
     assert_eq!(
         tracker.validate_quote_dependencies(&req_v1, now0 + 2_200),
         Err(QuoteDependencyInvalidReason::SharedStateFirstWriteMutation),
@@ -2142,7 +2144,7 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
         vec![format!("{POOL_PROP_A:#x}")],
         diff_a2,
     );
-    tracker.apply_snapshot(&snap4_change);
+    assert_eq!(tracker.apply_snapshot(&snap4_change), Ok(()));
     assert_eq!(tracker.venue_version("venue-a"), Some(2));
     assert_eq!(
         tracker.validate_quote_dependencies(&req_v1, now0 + 2_400),
@@ -2167,8 +2169,18 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
         tracker.validate_quote_dependencies(&req_v2, now0 + 2_450),
         Err(QuoteDependencyInvalidReason::VenueWithdrawn)
     );
-    // Re-quote with exact same digest-a-v2 -> fresh version 3, NEVER revives version 2!
-    tracker.apply_snapshot(&snap4_change);
+    // Re-applying stale seq 4 MUST be rejected (`P0-11`)!
+    assert_eq!(
+        tracker.apply_snapshot(&snap4_change),
+        Err(QuoteSnapshotRejectReason::StaleSnapshotSeq {
+            last_seq: 4,
+            snapshot_seq: 4,
+        })
+    );
+    // Re-quote with exact same digest-a-v2 at monotonic seq 5 -> fresh version 3, NEVER revives version 2!
+    let mut snap5_requote = snap4_change.clone();
+    snap5_requote.seq = 5;
+    assert_eq!(tracker.apply_snapshot(&snap5_requote), Ok(()));
     assert_eq!(tracker.venue_version("venue-a"), Some(3));
     assert_eq!(
         tracker.validate_quote_dependencies(&req_v2, now0 + 2_500),
@@ -2205,7 +2217,7 @@ fn stage2b_3_quote_versions_0_sentinel_keepalive_withdraw_and_guarded_bucket_b()
     let gstore = GuardedOverlayStore::new();
     gstore.on_stream_connect("bombora", 1);
     gstore.set_execution_context_all(HASH_100, 1, 7);
-    gstore.apply_snapshot(&snap1);
+    assert_eq!(gstore.apply_snapshot(&snap1), Ok(()));
 
     let wit_epoch = gstore.current_witness_epoch("bombora");
     let state_diff_typed = parse_canonical_hex_diff(&snap1.merged_state_diff);
@@ -2557,6 +2569,538 @@ fn stage2b_4_detached_self_healer_and_r22_closure_bound_refresh() -> Result<(), 
     let snap_cap = sh.force_refresh_snapshot();
     assert_eq!(snap_cap.cap, SELF_HEAL_FORCE_REFRESH_CAP);
     assert_eq!(snap_cap.edge_ids.len(), SELF_HEAL_FORCE_REFRESH_CAP);
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 8 — E2E #7 (`P0-10`): Stale Commit Zero Probe/Snapshot Pollution & Empty Replace
+// ============================================================================
+
+#[test]
+fn e2e7_p0_10_stale_commit_zero_probe_or_snapshot_pollution_and_empty_replace() -> Result<(), String>
+{
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&initial)));
+    let coord = R2OverlayCoordinator::new(store);
+
+    // Phase 1: Hash-A (epoch=2) starts, then same-height reorg Hash-B (epoch=3) supersedes it
+    // and commits WITH probes-B!
+    let tr_a = coord.on_new_head(&make_header(101, HASH_101_A, HASH_100), &clock);
+    assert_eq!(tr_a.execution_epoch, 2);
+
+    let tr_b = coord.on_new_head(&make_header(101, HASH_101_B, HASH_100), &clock);
+    assert_eq!(tr_b.execution_epoch, 3);
+
+    let probe_b = make_synthetic_probe_spec("probe-block-b", POOL_PROP_A, false);
+    let snap_b = make_snapshot(
+        Arc::clone(&topo),
+        tr_b.execution_epoch,
+        2,
+        101,
+        HASH_101_B,
+        HASH_100,
+    );
+    let commit_b = coord.commit_block_snapshot(
+        Arc::clone(&snap_b),
+        CommitSnapshotMeta {
+            prop_amm_r2_probes: vec![probe_b],
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+    assert_eq!(commit_b.block_hash, HASH_101_B);
+    assert_eq!(commit_b.probe_audit.succeeded_edges, 1);
+
+    let probes_before = coord.load_registered_probes();
+    assert_eq!(probes_before.len(), 1);
+    assert!(probes_before.contains_key("probe-block-b"));
+
+    // Late stale commit from Hash-A / epoch=2 carrying `probe-stale-a` MUST FAIL CLOSED
+    // with LITERALLY ZERO side effects on `registered_probes` OR `BlockSnapshot` (`P0-10`)!
+    let probe_a = make_synthetic_probe_spec("probe-stale-a", POOL_PROP_STANDBY, false);
+    let snap_a = make_snapshot(
+        Arc::clone(&topo),
+        tr_a.execution_epoch,
+        2,
+        101,
+        HASH_101_A,
+        HASH_100,
+    );
+    let stale_err = coord
+        .commit_block_snapshot(
+            snap_a,
+            CommitSnapshotMeta {
+                prop_amm_r2_probes: vec![probe_a.clone()],
+                ..CommitSnapshotMeta::default()
+            },
+        )
+        .expect_err("late stale Hash-A / epoch=2 commit must be rejected");
+    assert!(stale_err.contains("stale execution_epoch"));
+
+    let probes_after_stale = coord.load_registered_probes();
+    assert!(
+        Arc::ptr_eq(&probes_before, &probes_after_stale),
+        "P0-10 VIOLATION: rejected stale commit mutated registered_probes Arc!"
+    );
+    assert!(probes_after_stale.contains_key("probe-block-b"));
+    assert!(!probes_after_stale.contains_key("probe-stale-a"));
+    assert_eq!(coord.current_snapshot().block_hash, HASH_101_B);
+    assert_eq!(coord.current_execution_epoch(), 3);
+
+    // Same-epoch conflicting Hash-A commit (even claiming epoch=3!) must ALSO fail with ZERO side effects!
+    let snap_a_spoofed = make_snapshot(Arc::clone(&topo), 3, 3, 101, HASH_101_A, HASH_100);
+    assert!(coord
+        .commit_block_snapshot(
+            snap_a_spoofed,
+            CommitSnapshotMeta {
+                prop_amm_r2_probes: vec![probe_a.clone()],
+                ..CommitSnapshotMeta::default()
+            },
+        )
+        .is_err());
+    assert!(Arc::ptr_eq(&probes_before, &coord.load_registered_probes()));
+    assert_eq!(coord.current_snapshot().block_hash, HASH_101_B);
+
+    // Rejected authority_refresh for wrong hash MUST ALSO have ZERO probe side effects!
+    let snap_auth_bad = make_snapshot(Arc::clone(&topo), 3, 3, 101, HASH_101_A, HASH_100);
+    assert!(coord
+        .commit_block_snapshot(
+            snap_auth_bad,
+            CommitSnapshotMeta {
+                is_authority_refresh: true,
+                prop_amm_r2_probes: vec![probe_a],
+                ..CommitSnapshotMeta::default()
+            },
+        )
+        .is_err());
+    assert!(Arc::ptr_eq(&probes_before, &coord.load_registered_probes()));
+
+    // Normal block cutover to Block 102 with EMPTY `prop_amm_r2_probes` MUST explicitly replace
+    // (clear) Block 101's probes rather than leaking stale probes into Block 102 (`P0-10`)!
+    let tr_102 = coord.on_new_head(&make_header(102, HASH_102, HASH_101_B), &clock);
+    let snap_102 = make_snapshot(
+        Arc::clone(&topo),
+        tr_102.execution_epoch,
+        3,
+        102,
+        HASH_102,
+        HASH_101_B,
+    );
+    let commit_102 = coord.commit_block_snapshot(
+        snap_102,
+        CommitSnapshotMeta {
+            prop_amm_r2_probes: Vec::new(),
+            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            ..CommitSnapshotMeta::default()
+        },
+    )?;
+    assert_eq!(commit_102.block_number, 102);
+    assert!(
+        coord.load_registered_probes().is_empty(),
+        "P0-10 VIOLATION: empty probe list on block cutover failed to replace prior block probes!"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 9 — E2E #7 (`P0-11`): Connection-Lifecycle-Only Epoch & Execution-Context Inheritance
+// ============================================================================
+
+#[test]
+fn e2e7_p0_11_disconnect_rejects_late_epoch_and_new_tracker_inherits_context() -> Result<(), String>
+{
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let now0 = clock.now_unix_ms();
+    let topo = build_synthetic_topology();
+    let initial = make_snapshot(Arc::clone(&topo), 1, 1, 100, HASH_100, B256::ZERO);
+    let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(initial)));
+
+    let mk_frame = |stream: &str, ep: u64, seq: u64, block: u64, digest: &str| {
+        make_stream_snapshot(
+            stream,
+            ep,
+            seq,
+            block,
+            now0,
+            5_000,
+            vec![StreamVenueSnapshot {
+                venue_key: "venue-a".into(),
+                quote_address: Some(format!("{POOL_PROP_A:#x}")),
+                maker: Some("venue-a".into()),
+                priced_addresses: vec![format!("{POOL_PROP_A:#x}")],
+                state_diff_addresses: vec![format!("{POOL_PROP_A:#x}")],
+                state_diff: BTreeMap::new(),
+                input_digest: digest.into(),
+                updated_at_ms: now0 as f64,
+                expires_at_ms: (now0 + 5_000) as f64,
+            }],
+            vec![format!("{POOL_PROP_A:#x}")],
+            vec![format!("{POOL_PROP_A:#x}")],
+            BTreeMap::from([(
+                format!("{POOL_PROP_A:#x}"),
+                BTreeMap::from([(
+                    format!("{:#x}", B256::ZERO),
+                    format!("{:#x}", B256::repeat_byte(0x11)),
+                )]),
+            )]),
+        )
+    };
+
+    // 1. Connect stream "bombora" on epoch=1, apply seq=1.
+    coord.overlay_store().on_stream_connect("bombora", 1);
+    let frame_ep1_s1 = mk_frame("bombora", 1, 1, 101, "d1");
+    assert_eq!(coord.overlay_store().apply_snapshot(&frame_ep1_s1), Ok(()));
+
+    // Stale/duplicate seq within same epoch MUST be rejected!
+    assert_eq!(
+        coord.overlay_store().apply_snapshot(&frame_ep1_s1),
+        Err(QuoteSnapshotRejectReason::StaleSnapshotSeq {
+            last_seq: 1,
+            snapshot_seq: 1,
+        })
+    );
+
+    // 2. Disconnect epoch=1 -> epoch=2; late epoch=1 frame MUST BE REJECTED and NEVER resurrect tracker!
+    let _ = coord.overlay_store().on_stream_disconnect("bombora", 2);
+    let late_ep1_s2 = mk_frame("bombora", 1, 2, 101, "d2-late");
+    assert_eq!(
+        coord.overlay_store().apply_snapshot(&late_ep1_s2),
+        Err(QuoteSnapshotRejectReason::StreamDisconnected)
+    );
+    coord
+        .overlay_store()
+        .with_tracker("bombora", |t| {
+            assert!(!t.is_connected(), "P0-11 VIOLATION: late frame resurrected disconnected tracker!");
+            assert_eq!(t.connection_epoch(), 2);
+            assert!(t.venue_version("venue-a").is_none());
+        })
+        .ok_or("missing bombora tracker")?;
+
+    // 3. Reconnect on epoch=2; late epoch=1 frame MUST STILL BE REJECTED with StaleConnectionEpoch!
+    coord.overlay_store().on_stream_connect("bombora", 2);
+    assert_eq!(
+        coord.overlay_store().apply_snapshot(&late_ep1_s2),
+        Err(QuoteSnapshotRejectReason::StaleConnectionEpoch {
+            expected_epoch: 2,
+            snapshot_epoch: 1,
+        })
+    );
+    coord
+        .overlay_store()
+        .with_tracker("bombora", |t| {
+            assert!(t.is_connected());
+            assert_eq!(t.connection_epoch(), 2);
+            assert!(t.venue_version("venue-a").is_none());
+        })
+        .ok_or("missing bombora tracker")?;
+
+    // 4. Commit a new block (Block 101 / HASH_101_B / graph_gen=7 / execution_epoch=2) BEFORE
+    //    brand-new stream "titan-eu" has EVER connected!
+    let tr = coord.on_new_head(&make_header(101, HASH_101_B, HASH_100), &clock);
+    assert_eq!(tr.execution_epoch, 2);
+    let snap_101 = make_snapshot(Arc::clone(&topo), tr.execution_epoch, 7, 101, HASH_101_B, HASH_100);
+    let _ = coord.commit_block_snapshot(snap_101, CommitSnapshotMeta::default())?;
+
+    // Now create brand-new stream "titan-eu" AFTER commit_block_snapshot!
+    // It MUST immediately inherit authoritative `{execution_epoch=2, head_hash=HASH_101_B, graph_generation=7}`!
+    coord.overlay_store().on_stream_connect("titan-eu", 1);
+    let titan_frame = mk_frame("titan-eu", 1, 1, 102, "titan-d1");
+    assert_eq!(coord.overlay_store().apply_snapshot(&titan_frame), Ok(()));
+
+    coord
+        .overlay_store()
+        .with_tracker("titan-eu", |t| {
+            assert_eq!(t.execution_epoch(), Some(2));
+            assert_eq!(t.head_hash(), Some(HASH_101_B));
+            assert_eq!(t.graph_generation(), Some(7));
+        })
+        .ok_or("missing newly created titan-eu tracker")?;
+
+    let deps = coord
+        .overlay_store()
+        .with_tracker("titan-eu", |t| {
+            t.snapshot_dependencies_for_keys(
+                &BTreeSet::from(["venue-a".to_string()]),
+                &BTreeSet::from([POOL_PROP_A]),
+            )
+        })
+        .flatten()
+        .ok_or("missing titan-eu deps")?;
+    let val_req = QuoteDependencyValidationRequest {
+        connection_epoch: 1,
+        execution_epoch: Some(2),
+        head_hash: Some(HASH_101_B),
+        graph_generation: Some(7),
+        target_block: Some(102),
+        target_slot: Some(50_102),
+        deadline_ms: Some(now0 + 10_000),
+        quote_expiry_ms: None,
+        require_trusted_metadata: true,
+        deps,
+    };
+    assert_eq!(
+        coord
+            .overlay_store()
+            .validate_quote_dependencies("titan-eu", &val_req, &clock),
+        Ok(()),
+        "P0-11 VIOLATION: newly created stream tracker failed to inherit authoritative execution context!"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 10 — E2E #7 (`P1-04`): Same-Pool Opposite-Direction SimRejectCache Isolation
+// ============================================================================
+
+#[test]
+fn e2e7_p1_04_direction_scoped_sim_reject_cache_opposite_direction_unaffected() -> Result<(), String>
+{
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    let executor = R2ProbeExecutor::new(Arc::clone(&revm_core));
+    executor.advance_block_scope(HASH_100, 1);
+
+    let shared_pool_instance_key = format!("{POOL_PROP_A:#x}");
+    let edge_a_to_b = "edge-pool-a:weth->usdc";
+    let edge_b_to_a = "edge-pool-a:usdc->weth";
+    let dep_digest_ab = B256::repeat_byte(0x41);
+    let dep_digest_other = B256::repeat_byte(0x42);
+
+    let deterministic_revert = ExecFact::classify_revm_outcome(RevmOutcomeInput::Revert {
+        reason: "Error(ZERO_OUTPUT_DIRECTION_A_TO_B)".into(),
+        revert_witness_eligible: true,
+        near_gas_cap: false,
+        unwitnessed_account_read: false,
+        touched_accounts: vec![POOL_PROP_A],
+        witnessed_slots: vec![(POOL_PROP_A, B256::ZERO)],
+    });
+
+    // Record direction-scoped revert strictly for A->B on `shared_pool_instance_key`.
+    assert!(executor.record_direction_reject_if_eligible(
+        HASH_100,
+        1,
+        edge_a_to_b,
+        dep_digest_ab,
+        &deterministic_revert,
+        &clock,
+    ));
+
+    // A->B under the same execution dependency digest IS rejected!
+    assert!(executor.is_direction_rejected(
+        HASH_100,
+        1,
+        edge_a_to_b,
+        Some(&shared_pool_instance_key),
+        dep_digest_ab,
+    ));
+
+    // P1-04: Opposite direction B->A on the EXACT SAME pool & EXACT SAME digest MUST NOT be rejected!
+    assert!(
+        !executor.is_direction_rejected(
+            HASH_100,
+            1,
+            edge_b_to_a,
+            Some(&shared_pool_instance_key),
+            dep_digest_ab,
+        ),
+        "P1-04 VIOLATION: A->B revert falsely rejected opposite direction B->A on same pool!"
+    );
+
+    // Whole-pool query MUST ALSO return false (single-direction evidence never poisons pool)!
+    assert!(
+        !executor.is_pool_rejected(HASH_100, 1, &shared_pool_instance_key, dep_digest_ab),
+        "P1-04 VIOLATION: single-direction revert leaked into whole-pool rejection!"
+    );
+
+    // Different execution dependency digest for A->B MUST NOT be rejected!
+    assert!(!executor.is_direction_rejected(
+        HASH_100,
+        1,
+        edge_a_to_b,
+        Some(&shared_pool_instance_key),
+        dep_digest_other,
+    ));
+
+    // ONLY explicit pool-wide invalidation evidence spreads to both directions of the pool!
+    assert!(executor.record_pool_wide_reject_if_eligible(
+        HASH_100,
+        1,
+        &shared_pool_instance_key,
+        dep_digest_other,
+        &deterministic_revert,
+        &clock,
+    ));
+    assert!(executor.is_pool_rejected(
+        HASH_100,
+        1,
+        &shared_pool_instance_key,
+        dep_digest_other,
+    ));
+    assert!(executor.is_direction_rejected(
+        HASH_100,
+        1,
+        edge_b_to_a,
+        Some(&shared_pool_instance_key),
+        dep_digest_other,
+    ));
+
+    Ok(())
+}
+
+// ============================================================================
+// Test 11 — D5 + P0-06: Standalone SingleLegSelfHealer Refreshing Single UnifiedEnumTable
+// ============================================================================
+
+#[test]
+fn d5_p0_06_standalone_self_healer_refreshes_single_unified_enum_table() -> Result<(), String> {
+    let topo = StaticTopology::build(
+        1,
+        "d5-p0-06-fp",
+        B256::repeat_byte(0x99),
+        vec![
+            StaticEdgeRecord {
+                edge_id: "e-weth-usdc-healthy".into(),
+                pool_address: POOL_U1,
+                instance_key: format!("{POOL_U1:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_U1:#x}"),
+                conflict_resources: vec![format!("{POOL_U1:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+            StaticEdgeRecord {
+                edge_id: "e-usdc-weth-downgraded".into(),
+                pool_address: POOL_PROP_A,
+                instance_key: format!("{POOL_PROP_A:#x}"),
+                token_in: USDC,
+                token_out: WETH_ADDRESS,
+                state_resource_key: format!("{POOL_PROP_A:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_A:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+            StaticEdgeRecord {
+                edge_id: "e-usdc-weth-reverted".into(),
+                pool_address: POOL_PROP_STANDBY,
+                instance_key: format!("{POOL_PROP_STANDBY:#x}"),
+                token_in: USDC,
+                token_out: WETH_ADDRESS,
+                state_resource_key: format!("{POOL_PROP_STANDBY:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_STANDBY:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+        ],
+    );
+
+    let mut overlay = QuoteOverlay {
+        block_number: 100,
+        block_hash: HASH_100,
+        ..QuoteOverlay::default()
+    };
+    overlay.quotes.insert(
+        "e-weth-usdc-healthy".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(10_000u64),
+            amount_out_raw: U256::from(10_000u64),
+        },
+    );
+    overlay.quotes.insert(
+        "e-usdc-weth-downgraded".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(10_000u64),
+            amount_out_raw: U256::from(11_000u64), // stale +10%
+        },
+    );
+    overlay.quotes.insert(
+        "e-usdc-weth-reverted".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: U256::from(10_000u64),
+            amount_out_raw: U256::from(11_500u64), // stale +15%
+        },
+    );
+    overlay.token_to_weth_ratios = BTreeMap::from([
+        (WETH_ADDRESS, mev_contracts::TokenMarkRate::one()),
+        (USDC, mev_contracts::TokenMarkRate::one()),
+    ]);
+    let snap = Arc::new(BlockSnapshot {
+        execution_epoch: 1,
+        graph_generation: 1,
+        block_number: 100,
+        block_hash: HASH_100,
+        parent_hash: B256::ZERO,
+        timestamp_sec: 1_798_217_555,
+        base_fee_per_gas_wei: 10_000_000_000,
+        next_base_fee_wei: 10_500_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        static_topology: Arc::clone(&topo),
+        quote_overlay: Arc::new(overlay),
+    });
+
+    let table = UnifiedEnumTable::from_block_snapshot(&snap, WETH_ADDRESS, true)?;
+    let before_closure = table.ensure_closure(true)?;
+
+    // Drive standalone `r2_overlay::self_healer::SingleLegSelfHealer` + `DetachedSelfHealCoordinator`.
+    let standalone_healer = Arc::new(SingleLegSelfHealer::with_defaults());
+    let sh_coord = mev_core::r2_overlay::DetachedSelfHealCoordinator::new(standalone_healer, 10);
+    let (_, ep100) = sh_coord.on_commit_block(100, HASH_100, &[], &[], false, false);
+
+    assert!(sh_coord.record_single_leg_outcome(
+        "e-usdc-weth-downgraded",
+        ep100,
+        table.base_quote("e-usdc-weth-downgraded"),
+        SingleLegProbeOutcome::LiveDrifted {
+            amount_in: U256::from(10_000u64),
+            amount_out: U256::from(9_000u64),
+            deviation_bps: 1_818,
+        },
+    ));
+    assert!(sh_coord.record_single_leg_outcome(
+        "e-usdc-weth-reverted",
+        ep100,
+        table.base_quote("e-usdc-weth-reverted"),
+        SingleLegProbeOutcome::ConfirmedSelfRevert {
+            reason: "Error(STALE_POOL)".into(),
+        },
+    ));
+
+    // Refresh SINGLE authoritative `UnifiedEnumTable` on BULK_POOL under concurrent read lock (R-22 + P0-06)!
+    let _concurrent_reader = table.session().read().unwrap_or_else(|p| p.into_inner());
+    let outcome = sh_coord.refresh_unified_enum_table_bounds(&table, ep100);
+    drop(_concurrent_reader);
+
+    assert!(outcome.refreshed);
+    assert_eq!(outcome.disabled_slot_count, 1);
+    assert_eq!(outcome.downgraded_slot_count, 1);
+
+    let after_closure = table
+        .load_closure()
+        .ok_or("missing refreshed UnifiedEnumTable closure")?;
+    assert!(
+        !Arc::ptr_eq(&before_closure, &after_closure),
+        "P0-06 VIOLATION: UnifiedEnumTable closure pointer was NOT atomically updated!"
+    );
 
     Ok(())
 }

@@ -21,7 +21,7 @@ pub mod live;
 pub mod replay;
 
 pub use accept::AcceptBlockFeed;
-pub use dedup::{CanonicalHeadTracker, HeadIngestDecision, HeadTrackerMetrics};
+pub use dedup::{CanonicalHeadTracker, HeadClassification, HeadIngestDecision, HeadTrackerMetrics};
 pub use header_parse::{
     fetch_eth_header_by_hash, fetch_eth_header_by_number, is_loopback_url,
     parse_beacon_head_sse_event, parse_eth_header_value, parse_observed_header_details,

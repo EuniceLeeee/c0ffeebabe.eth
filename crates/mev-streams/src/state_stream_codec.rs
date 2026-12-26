@@ -2713,307 +2713,13 @@ impl StateStreamAccumulator {
 /// (NEVER whole-frame union, and shared-oracle writers can NEVER take over a priced edge).
 pub use mev_contracts::stream_snapshot::{EdgeOwnershipTracker, FrameEdgeOwnership, pin_venues_for_wave};
 
-/// `P0-02`: Rust authoritative monotonic quote dependency version tracker for Phase 2 `ws_stream.rs`.
-/// - Same-content keepalive preserves `venueQuoteVersion` and renews `expires_at_ms`.
-/// - Actual quote mutation increments `venueQuoteVersion`.
-/// - Unrelated venue updates never perturb other venues' versions.
-/// - Withdraw/expiry invalidates immediately; re-quote ALWAYS receives a strictly higher version.
-/// - Disconnect invalidates `connection_epoch` and clears active tables.
-/// - `shared_state_versions` tracks monotonic versions per contract address in `mergedStateDiff`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveVenueVersion {
-    pub version: u64,
-    pub input_digest_hash: WordBytes,
-    pub expires_at_ms: u64,
-    pub has_trusted_meta: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveSharedContractVersion {
-    pub version: u64,
-    pub slots_digest: WordBytes,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QuoteDependencySet {
-    pub pinned_venue_versions: BTreeMap<String, u64>,
-    pub shared_state_versions: BTreeMap<AddressBytes, u64>,
-}
-
-impl QuoteDependencySet {
-    /// Takes union across `0x16` multi-cycle packed routes from the same frame.
-    pub fn merge_from(&mut self, other: &Self) -> Result<(), CodecError> {
-        for (vk, &ver) in &other.pinned_venue_versions {
-            if let Some(&prev) = self.pinned_venue_versions.get(vk) {
-                if prev != ver {
-                    return Err(CodecError::InvalidStateDiff(format!(
-                        "conflicting venue version pin for {vk}: {prev} vs {ver}"
-                    )));
-                }
-            }
-            self.pinned_venue_versions.insert(vk.clone(), ver);
-        }
-        for (&addr, &ver) in &other.shared_state_versions {
-            if let Some(&prev) = self.shared_state_versions.get(&addr) {
-                if prev != ver {
-                    return Err(CodecError::InvalidStateDiff(format!(
-                        "conflicting shared state version pin for {}: {prev} vs {ver}",
-                        format_address_bytes(&addr)
-                    )));
-                }
-            }
-            self.shared_state_versions.insert(addr, ver);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuoteDependencyValidationRequest {
-    pub connection_epoch: u64,
-    pub head_hash: Option<WordBytes>,
-    pub graph_generation: Option<u64>,
-    pub target_block: Option<u64>,
-    pub target_slot: Option<u64>,
-    pub deadline_ms: Option<u64>,
-    pub quote_expiry_ms: Option<u64>,
-    pub require_trusted_metadata: bool,
-    pub deps: QuoteDependencySet,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuoteDependencyInvalidReason {
-    StreamDisconnected,
-    StaleConnectionEpoch,
-    StaleHeadHash,
-    StaleGraphGeneration,
-    StaleTargetBlock,
-    StaleTargetSlot,
-    DeadlineExpired,
-    QuoteExpired,
-    VenueWithdrawn,
-    VenueVersionChanged,
-    UntrustedMetadata,
-    SharedStateWithdrawn,
-    SharedStateVersionChanged,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct QuoteVersionTracker {
-    connected: bool,
-    connection_epoch: u64,
-    head_hash: Option<WordBytes>,
-    graph_generation: Option<u64>,
-    target_block: Option<u64>,
-    target_slot: Option<u64>,
-    venue_high_water: BTreeMap<String, u64>,
-    active_venues: BTreeMap<String, ActiveVenueVersion>,
-    shared_high_water: BTreeMap<AddressBytes, u64>,
-    active_shared: BTreeMap<AddressBytes, ActiveSharedContractVersion>,
-}
-
-impl QuoteVersionTracker {
-    pub fn on_connect(&mut self, connection_epoch: u64) {
-        self.connected = true;
-        self.connection_epoch = connection_epoch;
-        self.active_venues.clear();
-        self.active_shared.clear();
-        self.target_block = None;
-        self.target_slot = None;
-    }
-
-    pub fn on_disconnect(&mut self, new_connection_epoch: u64) {
-        self.connected = false;
-        self.connection_epoch = new_connection_epoch;
-        self.active_venues.clear();
-        self.active_shared.clear();
-        self.target_block = None;
-        self.target_slot = None;
-    }
-
-    pub fn set_execution_context(&mut self, head_hash: WordBytes, graph_generation: u64) {
-        self.head_hash = Some(head_hash);
-        self.graph_generation = Some(graph_generation);
-    }
-
-    pub fn apply_snapshot(&mut self, snapshot: &StreamFrameSnapshot) {
-        self.connection_epoch = snapshot.connection_epoch;
-        self.target_block = snapshot.target_block;
-        self.target_slot = snapshot.target_slot;
-
-        let mut next_active = BTreeMap::new();
-        for v in &snapshot.venues {
-            let digest_hash = keccak256(v.input_digest.as_bytes()).0;
-            let expires_at_ms = v.expires_at_ms.max(0.0) as u64;
-            let version = match self.active_venues.get(&v.venue_key) {
-                Some(prev) if prev.input_digest_hash == digest_hash => prev.version,
-                _ => {
-                    let hw = self
-                        .venue_high_water
-                        .entry(v.venue_key.clone())
-                        .or_insert(0);
-                    *hw += 1;
-                    *hw
-                }
-            };
-            next_active.insert(
-                v.venue_key.clone(),
-                ActiveVenueVersion {
-                    version,
-                    input_digest_hash: digest_hash,
-                    expires_at_ms,
-                    has_trusted_meta: snapshot.has_trusted_metadata,
-                },
-            );
-        }
-        self.active_venues = next_active;
-
-        let mut next_shared = BTreeMap::new();
-        for (addr_str, raw_slots) in &snapshot.merged_state_diff {
-            let Some(addr) = parse_address_bytes(addr_str) else {
-                continue;
-            };
-            let mut typed_slots = BTreeMap::new();
-            for (sk, sv) in raw_slots {
-                if let (Some(k), Some(v)) = (parse_word_bytes(sk), parse_word_bytes(sv)) {
-                    typed_slots.insert(k, v);
-                }
-            }
-            if typed_slots.is_empty() {
-                continue;
-            }
-            let slots_digest = compute_contract_slots_digest(&typed_slots);
-            let version = match self.active_shared.get(&addr) {
-                Some(prev) if prev.slots_digest == slots_digest => prev.version,
-                _ => {
-                    let hw = self.shared_high_water.entry(addr).or_insert(0);
-                    *hw += 1;
-                    *hw
-                }
-            };
-            next_shared.insert(
-                addr,
-                ActiveSharedContractVersion {
-                    version,
-                    slots_digest,
-                },
-            );
-        }
-        self.active_shared = next_shared;
-    }
-
-    pub fn apply_keepalive(&mut self, ev: &StreamKeepaliveEvent) {
-        if self.connection_epoch != ev.connection_epoch {
-            return;
-        }
-        let digest_map: HashMap<&str, &str> = ev
-            .venue_input_digests
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        for (vk, exp) in &ev.venue_expires_at_ms {
-            if let Some(cur) = self.active_venues.get_mut(vk) {
-                if let Some(&d) = digest_map.get(vk.as_str()) {
-                    if keccak256(d.as_bytes()).0 == cur.input_digest_hash {
-                        cur.expires_at_ms = (*exp).max(0.0) as u64;
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn snapshot_dependencies_for_route(
-        &self,
-        pinned_venue_keys: &BTreeSet<String>,
-        shared_contracts: &BTreeSet<AddressBytes>,
-    ) -> Option<QuoteDependencySet> {
-        let mut deps = QuoteDependencySet::default();
-        for vk in pinned_venue_keys {
-            let cur = self.active_venues.get(vk)?;
-            deps.pinned_venue_versions.insert(vk.clone(), cur.version);
-        }
-        for addr in shared_contracts {
-            let cur = self.active_shared.get(addr)?;
-            deps.shared_state_versions.insert(*addr, cur.version);
-        }
-        Some(deps)
-    }
-
-    pub fn venue_version(&self, venue_key: &str) -> Option<u64> {
-        self.active_venues.get(venue_key).map(|v| v.version)
-    }
-
-    pub fn shared_state_version(&self, contract: &AddressBytes) -> Option<u64> {
-        self.active_shared.get(contract).map(|v| v.version)
-    }
-
-    /// Lightweight read-only O(|pinned| + |shared|) validation (`< 1 us`, zero hashing).
-    pub fn validate_quote_dependencies(
-        &self,
-        req: &QuoteDependencyValidationRequest,
-        now_ms: u64,
-    ) -> Result<(), QuoteDependencyInvalidReason> {
-        if !self.connected {
-            return Err(QuoteDependencyInvalidReason::StreamDisconnected);
-        }
-        if self.connection_epoch != req.connection_epoch {
-            return Err(QuoteDependencyInvalidReason::StaleConnectionEpoch);
-        }
-        if let Some(expected_hash) = req.head_hash {
-            if self.head_hash != Some(expected_hash) {
-                return Err(QuoteDependencyInvalidReason::StaleHeadHash);
-            }
-        }
-        if let Some(expected_gen) = req.graph_generation {
-            if self.graph_generation != Some(expected_gen) {
-                return Err(QuoteDependencyInvalidReason::StaleGraphGeneration);
-            }
-        }
-        if let (Some(ctb), Some(rtb)) = (self.target_block, req.target_block) {
-            if ctb != rtb {
-                return Err(QuoteDependencyInvalidReason::StaleTargetBlock);
-            }
-        }
-        if let (Some(cts), Some(rts)) = (self.target_slot, req.target_slot) {
-            if cts != rts {
-                return Err(QuoteDependencyInvalidReason::StaleTargetSlot);
-            }
-        }
-        if let Some(dl) = req.deadline_ms {
-            if now_ms >= dl {
-                return Err(QuoteDependencyInvalidReason::DeadlineExpired);
-            }
-        }
-        if let Some(qe) = req.quote_expiry_ms {
-            if now_ms >= qe {
-                return Err(QuoteDependencyInvalidReason::QuoteExpired);
-            }
-        }
-        for (vk, &expected_ver) in &req.deps.pinned_venue_versions {
-            let Some(cur) = self.active_venues.get(vk) else {
-                return Err(QuoteDependencyInvalidReason::VenueWithdrawn);
-            };
-            if cur.version != expected_ver {
-                return Err(QuoteDependencyInvalidReason::VenueVersionChanged);
-            }
-            if now_ms >= cur.expires_at_ms {
-                return Err(QuoteDependencyInvalidReason::QuoteExpired);
-            }
-            if req.require_trusted_metadata && !cur.has_trusted_meta {
-                return Err(QuoteDependencyInvalidReason::UntrustedMetadata);
-            }
-        }
-        for (addr, &expected_ver) in &req.deps.shared_state_versions {
-            let Some(cur) = self.active_shared.get(addr) else {
-                return Err(QuoteDependencyInvalidReason::SharedStateWithdrawn);
-            };
-            if cur.version != expected_ver {
-                return Err(QuoteDependencyInvalidReason::SharedStateVersionChanged);
-            }
-        }
-        Ok(())
-    }
-}
+/// `P0-02` / `P0-11` / `D6`: Single canonical fast compact-Vec `QuoteVersionTracker` re-exported
+/// directly from `mev-core::r2_overlay::quote_versions` (duplicate BTreeMap tracker deleted!).
+pub use mev_core::r2_overlay::quote_versions::{
+    ActiveSharedContractVersion, ActiveVenueVersion, QuoteDependencyInvalidReason,
+    QuoteDependencySet, QuoteDependencyValidationRequest, QuoteSnapshotRejectReason,
+    QuoteVersionTracker, UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+};
 
 #[cfg(test)]
 mod tests {
@@ -3282,13 +2988,15 @@ mod tests {
 
     #[test]
     fn p0_02_monotonic_venue_and_shared_state_versions_and_validation() {
+        use alloy_primitives::{Address, B256};
+
         let pool_a = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
         let pool_b = "0x77047af6cd8f7f84d96a020a2833d24916b75fde";
         let oracle = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
-        let oracle_bytes = parse_address_bytes(oracle).unwrap_or([0u8; 20]);
+        let oracle_addr = Address::from(parse_address_bytes(oracle).unwrap_or([0u8; 20]));
         let key_a = format!("quote:{pool_a}");
         let key_b = format!("quote:{pool_b}");
-        let head_hash = [0xabu8; 32];
+        let head_hash = B256::repeat_byte(0xab);
 
         let cfg = SourceConfigInput {
             ws_url: Some(DEFAULT_BUILDER_STATE_STREAM_URL.to_string()),
@@ -3306,7 +3014,7 @@ mod tests {
 
         let mut versions = QuoteVersionTracker::default();
         versions.on_connect(acc.current_connection_epoch());
-        versions.set_execution_context(head_hash, 42);
+        versions.set_execution_context(head_hash, 42, 1);
 
         let now0 = 1_797_217_000_000u64;
         let f1 = format!(
@@ -3318,17 +3026,18 @@ mod tests {
         let IngestResult::Snapshot(s1) = acc.ingest_raw_text(&f1, now0 as f64) else {
             return;
         };
-        versions.apply_snapshot(&s1);
+        assert_eq!(versions.apply_snapshot(&s1), Ok(()));
         assert_eq!(versions.venue_version(&key_a), Some(1));
         assert_eq!(versions.venue_version(&key_b), Some(1));
-        assert_eq!(versions.shared_state_version(&oracle_bytes), Some(1));
+        assert_eq!(versions.shared_state_version(oracle_addr), Some(1));
 
         let deps_a = versions
-            .snapshot_dependencies_for_route(&BTreeSet::from([key_a.clone()]), &BTreeSet::new());
+            .snapshot_dependencies_for_keys(&BTreeSet::from([key_a.clone()]), &BTreeSet::new());
         assert!(deps_a.is_some());
         let Some(deps_a) = deps_a else { return };
         let req_a = QuoteDependencyValidationRequest {
             connection_epoch: 1,
+            execution_epoch: Some(1),
             head_hash: Some(head_hash),
             graph_generation: Some(42),
             target_block: Some(100),
@@ -3349,7 +3058,7 @@ mod tests {
             now0 + 400
         );
         if let IngestResult::Keepalive(ka) = acc.ingest_raw_text(&f_ka, (now0 + 400) as f64) {
-            versions.apply_keepalive(&ka);
+            assert!(versions.apply_keepalive(&ka));
         }
         assert_eq!(versions.venue_version(&key_a), Some(1));
         assert_eq!(
@@ -3364,11 +3073,11 @@ mod tests {
             now0 + 500
         );
         if let IngestResult::Snapshot(s2) = acc.ingest_raw_text(&f_b_update, (now0 + 500) as f64) {
-            versions.apply_snapshot(&s2);
+            assert_eq!(versions.apply_snapshot(&s2), Ok(()));
         }
         assert_eq!(versions.venue_version(&key_a), Some(1));
         assert_eq!(versions.venue_version(&key_b), Some(2));
-        assert_eq!(versions.shared_state_version(&oracle_bytes), Some(2));
+        assert_eq!(versions.shared_state_version(oracle_addr), Some(2));
         assert_eq!(
             versions.validate_quote_dependencies(&req_a, now0 + 600),
             Ok(())
@@ -3378,7 +3087,7 @@ mod tests {
         let req_shared = QuoteDependencyValidationRequest {
             deps: QuoteDependencySet {
                 pinned_venue_versions: BTreeMap::from([(key_a.clone(), 1)]),
-                shared_state_versions: BTreeMap::from([(oracle_bytes, 1)]),
+                shared_state_versions: BTreeMap::from([(oracle_addr, 1)]),
             },
             ..req_a.clone()
         };
@@ -3393,7 +3102,7 @@ mod tests {
         );
         if let IngestResult::Snapshot(s3) = acc.ingest_raw_text(&f_a_withdraw, (now0 + 700) as f64)
         {
-            versions.apply_snapshot(&s3);
+            assert_eq!(versions.apply_snapshot(&s3), Ok(()));
         }
         assert_eq!(
             versions.validate_quote_dependencies(&req_a, now0 + 700),
@@ -3404,7 +3113,7 @@ mod tests {
             now0 + 800
         );
         if let IngestResult::Snapshot(s4) = acc.ingest_raw_text(&f_a_requote, (now0 + 800) as f64) {
-            versions.apply_snapshot(&s4);
+            assert_eq!(versions.apply_snapshot(&s4), Ok(()));
         }
         assert_eq!(versions.venue_version(&key_a), Some(2));
         assert_eq!(
@@ -3419,17 +3128,23 @@ mod tests {
         };
         let other_deps = QuoteDependencySet {
             pinned_venue_versions: BTreeMap::from([(key_b.clone(), 2)]),
-            shared_state_versions: BTreeMap::from([(oracle_bytes, 3)]),
+            shared_state_versions: BTreeMap::from([(oracle_addr, 3)]),
         };
         assert!(union_deps.merge_from(&other_deps).is_ok());
         assert_eq!(union_deps.pinned_venue_versions.len(), 2);
         assert_eq!(
-            union_deps.shared_state_versions.get(&oracle_bytes),
+            union_deps.shared_state_versions.get(&oracle_addr),
             Some(&3)
         );
 
-        // 5. Disconnect invalidates connection_epoch immediately!
+        // 5. Disconnect invalidates connection_epoch immediately AND late epoch=1 snapshot is REJECTED (P0-11)!
         versions.on_disconnect(2);
+        assert_eq!(
+            versions.apply_snapshot(&s1),
+            Err(QuoteSnapshotRejectReason::StreamDisconnected)
+        );
+        assert!(!versions.is_connected());
+        assert_eq!(versions.connection_epoch(), 2);
         assert_eq!(
             versions.validate_quote_dependencies(&req_a, now0 + 900),
             Err(QuoteDependencyInvalidReason::StreamDisconnected)

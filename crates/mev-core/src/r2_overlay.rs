@@ -45,6 +45,7 @@ use mev_contracts::{
     RefreshedBaseQuoteEntry, RuntimeClock, StreamFrameSnapshot,
 };
 use mev_graph_enum::joint_dfs::JointDfsSessionHandle;
+use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::exec_facts::{
     OverlayFreshnessQuery, PropAmmPublishInput, PropAmmPublishedOverlay, PublishOverlayOutcome,
     WitnessCacheEpochToken,
@@ -64,18 +65,21 @@ pub use probe_exec::{
     resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides,
     CompiledStartupPrefixProbe, OfflineFixtureHeader, OfflineSqliteSeedStats,
     OfflineSqliteStateFixture, R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest,
-    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SplitProbeOverrides,
-    StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR, BOTVM_EXECUTE_SELECTOR,
+    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SimRejectScope,
+    SplitProbeOverrides, StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR,
+    BOTVM_EXECUTE_SELECTOR,
 };
 pub use quote_versions::{
     compute_contract_slots_digest_b256, ActiveSharedContractVersion, ActiveVenueVersion,
-    GuardedOverlayStore, QuoteDependencyInvalidReason, QuoteDependencySet,
-    QuoteDependencyValidationRequest, QuoteVersionTracker,
-    UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+    AuthoritativeExecutionContext, GuardedOverlayStore, QuoteDependencyInvalidReason,
+    QuoteDependencySet, QuoteDependencyValidationRequest, QuoteSnapshotRejectReason,
+    QuoteVersionTracker, UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
 };
 pub use self_healer::{
-    ClosureBoundRefreshOutcome, DetachedSelfHealCoordinator, DetachedSelfHealReport,
-    DetachedSelfHealVerifyInput, SELF_HEAL_FORCE_REFRESH_CAP,
+    compute_quote_deviation_bps, ClosureBoundRefreshOutcome, DetachedSelfHealCoordinator,
+    DetachedSelfHealReport, DetachedSelfHealVerifyInput, SingleLegProbeOutcome,
+    SingleLegSelfHealer, DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT, DEFAULT_SELF_HEAL_DRIFT_BPS,
+    DEFAULT_SELF_HEAL_MIN_SPREAD_BPS, FORCE_REFRESH_LIST_CAP, SELF_HEAL_FORCE_REFRESH_CAP,
 };
 
 #[inline]
@@ -101,6 +105,18 @@ pub struct NewHeadTransition {
     pub force_refresh_keys: ForceRefreshSnapshot,
 }
 
+/// Explicit probe-table replacement semantics for [`R2OverlayCoordinator::commit_block_snapshot`] (`P0-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeCommitPolicy {
+    /// Atomically replace the entire `registered_probes` table with the candidate map (even when
+    /// empty, clearing stale probes from the previous block!).
+    ReplaceAll,
+    /// Merge parsed candidate probes into the current block's `registered_probes` map.
+    MergeExisting,
+    /// Preserve the current `registered_probes` map untouched.
+    PreserveExisting,
+}
+
 /// Optional metadata supplied to [`R2OverlayCoordinator::commit_block_snapshot`].
 #[derive(Debug, Clone, Default)]
 pub struct CommitSnapshotMeta {
@@ -110,6 +126,12 @@ pub struct CommitSnapshotMeta {
     pub incremental_quotes: bool,
     pub prop_amm_r2_probes: Vec<PropAmmR2ProbeSpec>,
     pub pre_commit_failed_probes: Vec<(String, String)>,
+    /// Explicit probe-table update policy (`P0-10`).
+    /// When `None`: non-authority block commits default to [`ProbeCommitPolicy::ReplaceAll`]
+    /// (explicitly replacing even when `prop_amm_r2_probes` is empty!), while same-block
+    /// `is_authority_refresh` defaults to `MergeExisting` when probes are supplied or
+    /// `PreserveExisting` when empty.
+    pub probe_commit_policy: Option<ProbeCommitPolicy>,
 }
 
 /// Result returned by [`R2OverlayCoordinator::commit_block_snapshot`].
@@ -194,6 +216,15 @@ impl R2OverlayCoordinator {
         init_epoch: u64,
         revm_core: Option<Arc<RevmCoreInner>>,
     ) -> Self {
+        let initial = snapshots.load();
+        let overlay_store = GuardedOverlayStore::new();
+        if init_epoch > 0 {
+            overlay_store.set_execution_context_all(
+                initial.block_hash,
+                initial.graph_generation,
+                init_epoch,
+            );
+        }
         Self {
             snapshots,
             transition_guard: Mutex::new(HeadTransitionGuard {
@@ -208,7 +239,7 @@ impl R2OverlayCoordinator {
             probe_write_lock: Mutex::new(()),
             ownership_trackers: Mutex::new(HashMap::new()),
             probe_executor: revm_core.map(R2ProbeExecutor::new),
-            overlay_store: GuardedOverlayStore::new(),
+            overlay_store,
             self_healer: DetachedSelfHealCoordinator::with_defaults(),
         }
     }
@@ -222,6 +253,11 @@ impl R2OverlayCoordinator {
     /// Low-level atomic snapshot publish (preserves Wave R0-B method signature).
     #[inline]
     pub fn publish_snapshot(&self, next: Arc<BlockSnapshot>) -> Arc<BlockSnapshot> {
+        self.overlay_store.set_execution_context_all(
+            next.block_hash,
+            next.graph_generation,
+            next.execution_epoch,
+        );
         let prev = self.snapshots.publish(Arc::clone(&next));
         self.current_execution_epoch
             .store(next.execution_epoch, Ordering::Release);
@@ -327,34 +363,47 @@ impl R2OverlayCoordinator {
         }
     }
 
-    /// Deliverable 1 (`P0-01` / R-10 / R-28): Unified block transition Phase 2 (`commit_block_snapshot`).
+    /// Deliverable 1 + `P0-10` (`P0-01` / R-10 / R-28): Atomic block transition Phase 2 (`commit_block_snapshot`).
     ///
-    /// - Rejects stale `execution_epoch` OR wrong `(block_number, block_hash)` (e.g., `Hash-A`
-    ///   arriving late after same-height reorg `Hash-B`);
-    /// - Advances `SingleLegSelfHealer` (clearing intra-block temporary state while keeping
-    ///   cross-block bounded `force_refresh_keys` cap `2,048` intact);
-    /// - Registers any supplied R2 probes atomically via lock-free `ArcSwap::store` (fail-closed audit);
-    /// - Performs a single atomic lock-free `ArcSwap::store` via `BlockSnapshotStore::publish`
+    /// - Parses and constructs candidate `registered_probes` completely lock-free into a local map
+    ///   BEFORE acquiring `transition_guard` (ZERO shared-state writes prior to validation!);
+    /// - Inside `transition_guard`, validates `execution_epoch`, `pending_head`, `(block_number,
+    ///   block_hash)`, and `is_authority_refresh` FIRST — late/stale commits return `Err` with
+    ///   literally ZERO side effects on `registered_probes`, `BlockSnapshot`, `self_healer`, or
+    ///   `overlay_store` (`P0-10`);
+    /// - ONLY AFTER ALL CHECKS PASS, atomically publishes BOTH `registered_probes` (with explicit
+    ///   replacement semantics even when empty!) AND `BlockSnapshot` via lock-free `ArcSwap::store`
     ///   verifying zero-copy `Arc<StaticTopology>` pointer reuse (`Arc::ptr_eq`).
     pub fn commit_block_snapshot(
         &self,
         next_snapshot: Arc<BlockSnapshot>,
         meta: CommitSnapshotMeta,
     ) -> Result<CommitSnapshotOutcome, String> {
-        let probe_audit = if !meta.prop_amm_r2_probes.is_empty()
-            || !meta.pre_commit_failed_probes.is_empty()
-        {
-            self.register_probes_with_pre_failed(
-                &meta.prop_amm_r2_probes,
-                &meta.pre_commit_failed_probes,
-                !meta.is_authority_refresh,
-            )
-        } else {
-            R2ProbeRegistrationAudit::default()
-        };
+        // Step 1 (`P0-10`): Parse and construct candidate probe map completely lock-free BEFORE
+        // acquiring `transition_guard`, producing ZERO shared-state writes.
+        let (candidate_probes, probe_audit) = Self::parse_candidate_probes(
+            &meta.prop_amm_r2_probes,
+            &meta.pre_commit_failed_probes,
+        );
+        let probe_policy = meta.probe_commit_policy.unwrap_or(
+            if meta.is_authority_refresh {
+                if candidate_probes.is_empty() && meta.pre_commit_failed_probes.is_empty() {
+                    ProbeCommitPolicy::PreserveExisting
+                } else {
+                    ProbeCommitPolicy::MergeExisting
+                }
+            } else {
+                ProbeCommitPolicy::ReplaceAll
+            },
+        );
 
         let (committed_epoch, self_heal_epoch, sh_summary, ptr_reused) = {
             let mut g = lock_unpoisoned(&self.transition_guard);
+            let current_committed = self.context_committed.load(Ordering::Acquire);
+            let prev_loaded = self.snapshots.load();
+
+            // Step 2 (`P0-10`): Validate ALL epoch, pending_head, hash, and authority checks
+            // BEFORE mutating ANY shared state!
             if g.current_epoch > 0
                 && (next_snapshot.execution_epoch == 0
                     || next_snapshot.execution_epoch < g.current_epoch)
@@ -373,20 +422,35 @@ impl R2OverlayCoordinator {
                         next_snapshot.block_number, next_snapshot.block_hash
                     ));
                 }
+            } else if current_committed
+                && !meta.is_authority_refresh
+                && g.current_epoch > 0
+                && next_snapshot.execution_epoch == g.current_epoch
+                && (prev_loaded.block_number != next_snapshot.block_number
+                    || prev_loaded.block_hash != next_snapshot.block_hash)
+            {
+                return Err(format!(
+                    "commit_block_snapshot: conflicting head at committed epoch={} active={}/{:#x} got={}/{:#x}",
+                    g.current_epoch,
+                    prev_loaded.block_number,
+                    prev_loaded.block_hash,
+                    next_snapshot.block_number,
+                    next_snapshot.block_hash
+                ));
             }
-            if meta.is_authority_refresh {
-                let prev = self.snapshots.load();
-                if !self.context_committed.load(Ordering::Acquire)
-                    || prev.block_number != next_snapshot.block_number
-                    || prev.block_hash != next_snapshot.block_hash
-                {
-                    return Err(
-                        "commit_block_snapshot: authority_refresh rejected for invalidated or mismatched head"
-                            .into(),
-                    );
-                }
+            if meta.is_authority_refresh
+                && (!current_committed
+                    || g.pending_head.is_some()
+                    || prev_loaded.block_number != next_snapshot.block_number
+                    || prev_loaded.block_hash != next_snapshot.block_hash)
+            {
+                return Err(
+                    "commit_block_snapshot: authority_refresh rejected for invalidated or mismatched head"
+                        .into(),
+                );
             }
 
+            // Step 3: ALL checks passed — advance state and atomically publish probes + snapshot!
             let (sh_summary, sh_epoch) = self.self_healer.on_commit_block(
                 next_snapshot.block_number,
                 next_snapshot.block_hash,
@@ -412,6 +476,26 @@ impl R2OverlayCoordinator {
                 next_epoch,
             );
 
+            // Publish candidate `registered_probes` + `BlockSnapshot` together inside `transition_guard`.
+            {
+                let _probe_guard = lock_unpoisoned(&self.probe_write_lock);
+                match probe_policy {
+                    ProbeCommitPolicy::ReplaceAll => {
+                        self.registered_probes.store(Arc::new(candidate_probes));
+                    }
+                    ProbeCommitPolicy::MergeExisting => {
+                        let cur = self.registered_probes.load_full();
+                        let mut merged = (*cur).clone();
+                        merged.reserve(candidate_probes.len());
+                        for (eid, entry) in candidate_probes {
+                            merged.insert(eid, entry);
+                        }
+                        self.registered_probes.store(Arc::new(merged));
+                    }
+                    ProbeCommitPolicy::PreserveExisting => {}
+                }
+            }
+
             // Single atomic lock-free ArcSwap::store!
             let prev = self.snapshots.publish(Arc::clone(&next_snapshot));
             let ptr_reused = Arc::ptr_eq(&prev.static_topology, &next_snapshot.static_topology);
@@ -435,6 +519,35 @@ impl R2OverlayCoordinator {
             prior_block_self_heal_summary: sh_summary,
             probe_audit,
         })
+    }
+
+    fn parse_candidate_probes(
+        specs: &[PropAmmR2ProbeSpec],
+        pre_failed: &[(String, String)],
+    ) -> (
+        HashMap<String, RegisteredProbeEntry>,
+        R2ProbeRegistrationAudit,
+    ) {
+        let mut audit = R2ProbeRegistrationAudit {
+            failed_edges: pre_failed.len() as u32,
+            failed_reasons: pre_failed.to_vec(),
+            ..R2ProbeRegistrationAudit::default()
+        };
+        let mut parsed = HashMap::with_capacity(specs.len());
+        for spec in specs {
+            match RegisteredProbeEntry::from_spec(spec) {
+                Ok(entry) => {
+                    audit.succeeded_edges = audit.succeeded_edges.saturating_add(1);
+                    parsed.insert(spec.edge_id.clone(), entry);
+                }
+                Err(reason) => {
+                    audit.failed_edges = audit.failed_edges.saturating_add(1);
+                    audit.failed_reasons.push((spec.edge_id.clone(), reason));
+                }
+            }
+        }
+        audit.target_edges = audit.succeeded_edges.saturating_add(audit.failed_edges);
+        (parsed, audit)
     }
 
     /// Convenience helper validating whether a frame's `(execution_epoch, head_number, head_hash)`
@@ -475,38 +588,19 @@ impl R2OverlayCoordinator {
         pre_failed: &[(String, String)],
         replace_existing: bool,
     ) -> R2ProbeRegistrationAudit {
-        let mut audit = R2ProbeRegistrationAudit {
-            failed_edges: pre_failed.len() as u32,
-            failed_reasons: pre_failed.to_vec(),
-            ..R2ProbeRegistrationAudit::default()
-        };
-        let mut parsed = Vec::with_capacity(specs.len());
-        for spec in specs {
-            match RegisteredProbeEntry::from_spec(spec) {
-                Ok(entry) => {
-                    audit.succeeded_edges = audit.succeeded_edges.saturating_add(1);
-                    parsed.push((spec.edge_id.clone(), entry));
-                }
-                Err(reason) => {
-                    audit.failed_edges = audit.failed_edges.saturating_add(1);
-                    audit.failed_reasons.push((spec.edge_id.clone(), reason));
-                }
-            }
-        }
-        audit.target_edges = audit.succeeded_edges.saturating_add(audit.failed_edges);
-
+        let (parsed, audit) = Self::parse_candidate_probes(specs, pre_failed);
         let _write_guard = lock_unpoisoned(&self.probe_write_lock);
-        let mut next_map = if replace_existing {
-            HashMap::with_capacity(parsed.len())
+        let next_map = if replace_existing {
+            parsed
         } else {
             let cur = self.registered_probes.load_full();
             let mut cloned = (*cur).clone();
             cloned.reserve(parsed.len());
+            for (eid, entry) in parsed {
+                cloned.insert(eid, entry);
+            }
             cloned
         };
-        for (eid, entry) in parsed {
-            next_map.insert(eid, entry);
-        }
         self.registered_probes.store(Arc::new(next_map));
         audit
     }
@@ -569,6 +663,15 @@ impl R2OverlayCoordinator {
         let exec_epoch = self.current_execution_epoch();
         self.overlay_store
             .read_fresh_overlay_validated(stream_opt, query, exec_epoch)
+    }
+
+    /// Stage 2B.4 + `P0-06` + R-22 single-authority [`UnifiedEnumTable`] bound-refresh hook.
+    pub fn refresh_unified_enum_table_bounds(
+        &self,
+        table: &UnifiedEnumTable,
+    ) -> ClosureBoundRefreshOutcome {
+        self.self_healer
+            .refresh_unified_enum_table_bounds(table, self.current_self_heal_epoch())
     }
 
     /// Stage 2B.4 R-22 read-lock `FrozenClosureTable` bound-refresh hook.

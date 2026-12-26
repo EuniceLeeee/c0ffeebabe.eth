@@ -174,7 +174,34 @@ impl QuoteDependencyInvalidReason {
     }
 }
 
-/// Pure-Rust authoritative per-stream quote-version & shared-state version tracker (R-07/R-08/R-09).
+/// Explicit rejection reason returned by [`QuoteVersionTracker::apply_snapshot`] (`P0-11`).
+///
+/// Connection status and `connection_epoch` may ONLY be mutated by [`QuoteVersionTracker::on_connect`]
+/// and [`QuoteVersionTracker::on_disconnect`]; late or disconnected frames are strictly rejected
+/// without mutating tracker state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteSnapshotRejectReason {
+    StreamDisconnected,
+    StaleConnectionEpoch {
+        expected_epoch: u64,
+        snapshot_epoch: u64,
+    },
+    StaleSnapshotSeq {
+        last_seq: u64,
+        snapshot_seq: u64,
+    },
+}
+
+/// Authoritative block execution context held inside [`GuardedOverlayStore`] and inherited
+/// atomically by every newly created [`QuoteVersionTracker`] (`P0-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthoritativeExecutionContext {
+    pub execution_epoch: u64,
+    pub head_hash: Option<B256>,
+    pub graph_generation: Option<u64>,
+}
+
+/// Pure-Rust authoritative per-stream quote-version & shared-state version tracker (R-07/R-08/R-09, `P0-11`, `D6`).
 ///
 /// Active venue and shared-state tables are kept in compact sorted contiguous `Vec` slices so
 /// read-only `validate_quote_dependencies()` runs with zero hashing, zero pointer-chasing,
@@ -183,6 +210,7 @@ impl QuoteDependencyInvalidReason {
 pub struct QuoteVersionTracker {
     connected: bool,
     connection_epoch: u64,
+    last_applied_seq: Option<u64>,
     execution_epoch: Option<u64>,
     head_hash: Option<B256>,
     graph_generation: Option<u64>,
@@ -261,11 +289,30 @@ impl QuoteVersionTracker {
         self.connection_epoch
     }
 
+    pub fn last_applied_seq(&self) -> Option<u64> {
+        self.last_applied_seq
+    }
+
+    pub fn execution_epoch(&self) -> Option<u64> {
+        self.execution_epoch
+    }
+
+    pub fn head_hash(&self) -> Option<B256> {
+        self.head_hash
+    }
+
+    pub fn graph_generation(&self) -> Option<u64> {
+        self.graph_generation
+    }
+
     /// Marks stream connected on a new `connection_epoch`, clearing active quotes while
     /// preserving monotonic high-water marks so re-quotes never resurrect prior versions.
+    ///
+    /// ONLY `on_connect` and `on_disconnect` may mutate `connected` and `connection_epoch` (`P0-11`).
     pub fn on_connect(&mut self, connection_epoch: u64) {
         self.connected = true;
         self.connection_epoch = connection_epoch;
+        self.last_applied_seq = None;
         self.active_venues.clear();
         self.active_shared.clear();
         self.target_block = None;
@@ -273,10 +320,13 @@ impl QuoteVersionTracker {
     }
 
     /// Marks stream disconnected, immediately invalidating all active venues/shared state
-    /// and advancing `connection_epoch` so prior-epoch bundles fail closed immediately (R-09).
+    /// and advancing `connection_epoch` so prior-epoch bundles fail closed immediately (R-09, `P0-11`).
+    ///
+    /// ONLY `on_connect` and `on_disconnect` may mutate `connected` and `connection_epoch`.
     pub fn on_disconnect(&mut self, new_connection_epoch: u64) {
         self.connected = false;
         self.connection_epoch = new_connection_epoch.max(self.connection_epoch.saturating_add(1));
+        self.last_applied_seq = None;
         self.active_venues.clear();
         self.active_shared.clear();
         self.target_block = None;
@@ -306,14 +356,37 @@ impl QuoteVersionTracker {
         self.target_slot = None;
     }
 
-    /// Applies an authoritative State-Stream frame snapshot:
+    /// Applies an authoritative State-Stream frame snapshot (`P0-11`):
+    /// - Strictly rejects (`Err`) if `!self.connected` or `snapshot.connection_epoch != self.connection_epoch`
+    ///   (NEVER resurrects a disconnected or newer-epoch tracker with a late stale frame!);
+    /// - Strictly rejects (`Err`) stale/duplicate monotonic `seq` (`snapshot.seq <= last_applied_seq`)
+    ///   within the same `connection_epoch`;
     /// - Identical venue content preserves version & renews TTL;
     /// - New, changed, or re-quoted (post-withdrawal) venue bumps `venue_high_water` monotonically;
     /// - Absent previously-active venue is immediately withdrawn;
     /// - Shared-state contracts track per-contract slot digest versions monotonically.
-    pub fn apply_snapshot(&mut self, snapshot: &StreamFrameSnapshot) {
-        self.connected = true;
-        self.connection_epoch = snapshot.connection_epoch;
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot: &StreamFrameSnapshot,
+    ) -> Result<(), QuoteSnapshotRejectReason> {
+        if !self.connected {
+            return Err(QuoteSnapshotRejectReason::StreamDisconnected);
+        }
+        if snapshot.connection_epoch != self.connection_epoch {
+            return Err(QuoteSnapshotRejectReason::StaleConnectionEpoch {
+                expected_epoch: self.connection_epoch,
+                snapshot_epoch: snapshot.connection_epoch,
+            });
+        }
+        if let Some(last_seq) = self.last_applied_seq {
+            if snapshot.seq <= last_seq {
+                return Err(QuoteSnapshotRejectReason::StaleSnapshotSeq {
+                    last_seq,
+                    snapshot_seq: snapshot.seq,
+                });
+            }
+        }
+        self.last_applied_seq = Some(snapshot.seq);
         self.target_block = snapshot.target_block;
         self.target_slot = snapshot.target_slot;
 
@@ -376,6 +449,7 @@ impl QuoteVersionTracker {
             );
         }
         self.active_shared = next_shared_map.into_iter().collect();
+        Ok(())
     }
 
     /// Applies a same-content keepalive: renews TTL (`expires_at_ms`) **WITHOUT** incrementing
@@ -435,6 +509,12 @@ impl QuoteVersionTracker {
     #[inline]
     pub fn venue_expires_at_ms(&self, venue_key: &str) -> Option<u64> {
         self.find_venue(venue_key).map(|v| v.expires_at_ms)
+    }
+
+    /// Returns the active shared-state version for `contract` when present.
+    #[inline]
+    pub fn shared_state_version(&self, contract: Address) -> Option<u64> {
+        self.find_shared(contract).map(|v| v.version)
     }
 
     /// Returns the active shared-state version for `contract`, or `0` (`UNTOUCHED_SHARED_STATE_VERSION_SENTINEL`)
@@ -653,21 +733,46 @@ impl QuoteVersionTracker {
     }
 }
 
+#[derive(Debug, Default)]
+struct GuardedTrackersState {
+    execution_context: Option<AuthoritativeExecutionContext>,
+    trackers: BTreeMap<String, QuoteVersionTracker>,
+}
+
+impl GuardedTrackersState {
+    fn get_or_create_tracker(&mut self, key: String) -> &mut QuoteVersionTracker {
+        let ctx = self.execution_context;
+        self.trackers.entry(key).or_insert_with(|| {
+            let mut t = QuoteVersionTracker::new();
+            if let Some(c) = ctx {
+                match (c.head_hash, c.graph_generation) {
+                    (Some(hh), Some(gg)) => t.set_execution_context(hh, gg, c.execution_epoch),
+                    _ => t.clear_execution_context(c.execution_epoch),
+                }
+            }
+            t
+        })
+    }
+}
+
 /// Guarded Bucket B `OverlayStore` combining `NativePropAmmOverlayStore` with live per-stream
-/// `QuoteVersionTracker` state (R-14).
+/// `QuoteVersionTracker` state and authoritative [`AuthoritativeExecutionContext`] (`P0-11`, R-14).
 ///
 /// Lock discipline (zero ABBA deadlock surface):
 /// - `publish_overlay_guarded`: acquires `NativePropAmmOverlayStore` write lock, then acquires
-///   `trackers.read()` inside the critical section.
+///   `state.read()` inside the critical section.
 /// - `read_fresh_overlay_validated`: reads `NativePropAmmOverlayStore` and releases it BEFORE
-///   acquiring `trackers.read()` for secondary validation!
+///   acquiring `state.read()` for secondary validation!
 /// - Tracker mutations (`on_connect`, `on_disconnect`, `apply_snapshot`, `withdraw_venue`) NEVER
-///   hold `trackers.write()` while acquiring `NativePropAmmOverlayStore` (always release `trackers`
+///   hold `state.write()` while acquiring `NativePropAmmOverlayStore` (always release `state`
 ///   lock before touching `store`!).
+/// - `AuthoritativeExecutionContext` lives under the SAME `RwLock` as `trackers`, so any new
+///   stream tracker created after a block commit inherits `{execution_epoch, head_hash, graph_generation}`
+///   atomically (`P0-11`).
 #[derive(Debug, Default)]
 pub struct GuardedOverlayStore {
     store: NativePropAmmOverlayStore,
-    trackers: RwLock<BTreeMap<String, QuoteVersionTracker>>,
+    state: RwLock<GuardedTrackersState>,
 }
 
 impl GuardedOverlayStore {
@@ -686,12 +791,16 @@ impl GuardedOverlayStore {
         self.store.current_witness_epoch(stream_name)
     }
 
+    /// Returns the current authoritative block execution context stored inside this overlay store.
+    pub fn authoritative_execution_context(&self) -> Option<AuthoritativeExecutionContext> {
+        read_unpoisoned(&self.state).execution_context
+    }
+
     pub fn on_stream_connect(&self, stream_name: &str, connection_epoch: u64) {
         let key = normalize_stream_key(stream_name);
         {
-            let mut map = write_unpoisoned(&self.trackers);
-            map.entry(key.clone())
-                .or_default()
+            let mut st = write_unpoisoned(&self.state);
+            st.get_or_create_tracker(key.clone())
                 .on_connect(connection_epoch);
         }
         let _ = self.store.clear_overlay(Some(&key));
@@ -704,9 +813,8 @@ impl GuardedOverlayStore {
     ) -> WitnessCacheEpochToken {
         let key = normalize_stream_key(stream_name);
         {
-            let mut map = write_unpoisoned(&self.trackers);
-            map.entry(key.clone())
-                .or_default()
+            let mut st = write_unpoisoned(&self.state);
+            st.get_or_create_tracker(key.clone())
                 .on_disconnect(new_connection_epoch);
         }
         self.store.clear_overlay(Some(&key))
@@ -718,39 +826,61 @@ impl GuardedOverlayStore {
         graph_generation: u64,
         execution_epoch: u64,
     ) {
-        let mut map = write_unpoisoned(&self.trackers);
-        for tracker in map.values_mut() {
+        let mut st = write_unpoisoned(&self.state);
+        st.execution_context = Some(AuthoritativeExecutionContext {
+            execution_epoch,
+            head_hash: Some(head_hash),
+            graph_generation: Some(graph_generation),
+        });
+        for tracker in st.trackers.values_mut() {
             tracker.set_execution_context(head_hash, graph_generation, execution_epoch);
         }
     }
 
     pub fn clear_for_new_head(&self, new_execution_epoch: u64) -> WitnessCacheEpochToken {
         {
-            let mut map = write_unpoisoned(&self.trackers);
-            for tracker in map.values_mut() {
+            let mut st = write_unpoisoned(&self.state);
+            st.execution_context = Some(AuthoritativeExecutionContext {
+                execution_epoch: new_execution_epoch,
+                head_hash: None,
+                graph_generation: None,
+            });
+            for tracker in st.trackers.values_mut() {
                 tracker.clear_execution_context(new_execution_epoch);
             }
         }
         self.store.clear_overlay(None)
     }
 
-    pub fn apply_snapshot(&self, snapshot: &StreamFrameSnapshot) {
+    /// Applies `snapshot` to an existing connected stream tracker (`P0-11`).
+    ///
+    /// Rejects cleanly if the stream was never connected, is currently disconnected, carries a
+    /// mismatched `connection_epoch`, or carries a stale/duplicate `seq`.
+    pub fn apply_snapshot(
+        &self,
+        snapshot: &StreamFrameSnapshot,
+    ) -> Result<(), QuoteSnapshotRejectReason> {
         let key = normalize_stream_key(&snapshot.stream_name);
-        let mut map = write_unpoisoned(&self.trackers);
-        map.entry(key).or_default().apply_snapshot(snapshot);
+        let mut st = write_unpoisoned(&self.state);
+        let Some(tracker) = st.trackers.get_mut(&key) else {
+            return Err(QuoteSnapshotRejectReason::StreamDisconnected);
+        };
+        tracker.apply_snapshot(snapshot)
     }
 
     pub fn withdraw_venue(&self, stream_name: &str, venue_key: &str) -> bool {
         let key = normalize_stream_key(stream_name);
-        let mut map = write_unpoisoned(&self.trackers);
-        map.get_mut(&key)
+        let mut st = write_unpoisoned(&self.state);
+        st.trackers
+            .get_mut(&key)
             .is_some_and(|t| t.withdraw_venue(venue_key))
     }
 
     pub fn withdraw_shared_contract(&self, stream_name: &str, contract: Address) -> bool {
         let key = normalize_stream_key(stream_name);
-        let mut map = write_unpoisoned(&self.trackers);
-        map.get_mut(&key)
+        let mut st = write_unpoisoned(&self.state);
+        st.trackers
+            .get_mut(&key)
             .is_some_and(|t| t.withdraw_shared_contract(contract))
     }
 
@@ -763,8 +893,9 @@ impl GuardedOverlayStore {
     ) -> KeepaliveApplyResult {
         let key = normalize_stream_key(&stream_ev.stream_name);
         let tracker_ok = {
-            let mut map = write_unpoisoned(&self.trackers);
-            map.get_mut(&key)
+            let mut st = write_unpoisoned(&self.state);
+            st.trackers
+                .get_mut(&key)
                 .is_some_and(|t| t.apply_keepalive(stream_ev))
         };
         if !tracker_ok {
@@ -778,8 +909,8 @@ impl GuardedOverlayStore {
     /// Executes a read-only closure against a stream's `QuoteVersionTracker`.
     pub fn with_tracker<R>(&self, stream_name: &str, f: impl FnOnce(&QuoteVersionTracker) -> R) -> Option<R> {
         let key = normalize_stream_key(stream_name);
-        let map = read_unpoisoned(&self.trackers);
-        map.get(&key).map(f)
+        let st = read_unpoisoned(&self.state);
+        st.trackers.get(&key).map(f)
     }
 
     /// Validates a `QuoteDependencyValidationRequest` against `stream_name`'s live tracker in `< 1 µs`.
@@ -791,8 +922,8 @@ impl GuardedOverlayStore {
     ) -> Result<(), QuoteDependencyInvalidReason> {
         let key = normalize_stream_key(stream_name);
         let now_ms = clock.now_unix_ms();
-        let map = read_unpoisoned(&self.trackers);
-        let Some(tracker) = map.get(&key) else {
+        let st = read_unpoisoned(&self.state);
+        let Some(tracker) = st.trackers.get(&key) else {
             return Err(QuoteDependencyInvalidReason::StreamDisconnected);
         };
         tracker.validate_quote_dependencies(req, now_ms)
@@ -831,8 +962,8 @@ impl GuardedOverlayStore {
                 if current_execution_epoch() != overlay_exec_epoch {
                     return false;
                 }
-                let map = read_unpoisoned(&self.trackers);
-                let Some(tracker) = map.get(&stream_key) else {
+                let st = read_unpoisoned(&self.state);
+                let Some(tracker) = st.trackers.get(&stream_key) else {
                     return false;
                 };
                 tracker
@@ -899,8 +1030,8 @@ impl GuardedOverlayStore {
         }
         let key = normalize_stream_key(&ov.stream_name);
         let req = overlay_validation_request(ov, query.require_trusted_metadata);
-        let map = read_unpoisoned(&self.trackers);
-        let Some(tracker) = map.get(&key) else {
+        let st = read_unpoisoned(&self.state);
+        let Some(tracker) = st.trackers.get(&key) else {
             return false;
         };
         tracker

@@ -533,7 +533,10 @@ impl PerStreamSlot {
 
     fn snapshot_current_versions(&self, snap: &StreamFrameSnapshot) -> (BTreeMap<String, u64>, BTreeMap<Address, u64>) {
         let vv = snap.venues.iter().filter_map(|v| self.quote_versions.venue_version(&v.venue_key).map(|ver| (v.venue_key.clone(), ver))).collect();
-        let sv = snap.merged_state_diff.keys().filter_map(|a| parse_address_bytes(a).and_then(|ab| self.quote_versions.shared_state_version(&ab).map(|ver| (Address::from(ab), ver)))).collect();
+        let sv = snap.merged_state_diff.keys().filter_map(|a| {
+            let addr = Address::from(parse_address_bytes(a)?);
+            self.quote_versions.shared_state_version(addr).map(|ver| (addr, ver))
+        }).collect();
         (vv, sv)
     }
 
@@ -811,7 +814,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 if let Some(mut empty) = s.accumulator.on_canonical_head_advanced(req.new_head_number as f64, now_ms as f64) {
                     empty.connection_epoch = s.logical_epoch.max(1);
                     lock_ok(&self.observed_addresses).record_snapshot(&empty, now_ms);
-                    s.quote_versions.apply_snapshot(&empty);
+                    let _ = s.quote_versions.apply_snapshot(&empty);
                 }
                 s.last_edge_owners.clear();
                 if let Some(b) = s.active_submitted.as_ref().filter(|b| b.target_block <= req.new_head_number).cloned() {
@@ -869,7 +872,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             let (mut stale, mut stale_why, mut promoted_unwritten, mut should_spawn) = (None, "superseded_on_block_commit", None, false);
             {
                 let mut s = write_ok(&slot_arc);
-                if let Some(hb) = hash_bytes { s.quote_versions.set_execution_context(hb, gg); }
+                if let Some(hb) = hash_bytes { s.quote_versions.set_execution_context(B256::from(hb), gg, eff_ep); }
                 if let Some(mut fut) = s.pending_future.take() {
                     let tb = fut.snapshot.target_block.unwrap_or(0);
                     if tb == expected_tb {
@@ -912,7 +915,9 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             let hb = updated.head_hash_bytes;
             self.head_state.store(Some(Arc::new(updated)));
             if let Some(hb) = hb {
-                for slot_arc in read_ok(&self.streams).values() { write_ok(slot_arc).quote_versions.set_execution_context(hb, next_gen); }
+                for slot_arc in read_ok(&self.streams).values() {
+                    write_ok(slot_arc).quote_versions.set_execution_context(B256::from(hb), next_gen, cur.execution_epoch);
+                }
             }
         }
         Ok(())
@@ -945,20 +950,19 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         for (a, ev) in &req.shared_state_versions {
             match parse_address_bytes(a) {
                 Some(ab) => {
-                    let cur_ver = slot.quote_versions.shared_state_version(&ab).unwrap_or(0);
-                    if *ev == 0 {
-                        // `P0-08A` 0-sentinel: valid only while addr remains absent (cur_ver == 0).
-                        if cur_ver != 0 { stale_s.push(a.to_ascii_lowercase()); }
-                    } else {
-                        deps.shared_state_versions.insert(ab, *ev);
-                        if cur_ver != *ev { stale_s.push(a.to_ascii_lowercase()); }
-                    }
+                    let addr = Address::from(ab);
+                    let cur_ver = slot.quote_versions.shared_state_version_or_sentinel(addr);
+                    deps.shared_state_versions.insert(addr, *ev);
+                    if cur_ver != *ev { stale_s.push(a.to_ascii_lowercase()); }
                 }
                 None => stale_s.push(a.to_ascii_lowercase()),
             }
         }
         let check = QuoteDependencyValidationRequest {
-            connection_epoch: req.connection_epoch, head_hash: head.head_hash_bytes, graph_generation: Some(req.graph_generation),
+            connection_epoch: req.connection_epoch,
+            execution_epoch: Some(head.execution_epoch),
+            head_hash: head.head_hash_bytes.map(B256::from),
+            graph_generation: Some(req.graph_generation),
             target_block: Some(req.target_block), target_slot: None,
             deadline_ms: (req.frame_deadline_ms > 0).then_some(req.frame_deadline_ms),
             quote_expiry_ms: (req.quote_expiry_ms > 0).then_some(req.quote_expiry_ms),
@@ -970,6 +974,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             Err(r) => QuoteDependencyCheckResult::invalid(match r {
                 QuoteDependencyInvalidReason::StreamDisconnected => "stream_disconnected",
                 QuoteDependencyInvalidReason::StaleConnectionEpoch => "stale_connection_epoch",
+                QuoteDependencyInvalidReason::StaleExecutionEpoch => "stale_execution_epoch",
                 QuoteDependencyInvalidReason::StaleHeadHash => "stale_head_hash",
                 QuoteDependencyInvalidReason::StaleGraphGeneration => "stale_graph_generation",
                 QuoteDependencyInvalidReason::StaleTargetBlock => "stale_target_block",
@@ -979,6 +984,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 QuoteDependencyInvalidReason::VenueWithdrawn => "venue_withdrawn",
                 QuoteDependencyInvalidReason::VenueVersionChanged => "venue_version_changed",
                 QuoteDependencyInvalidReason::UntrustedMetadata => "untrusted_metadata",
+                QuoteDependencyInvalidReason::SharedStateFirstWriteMutation => "shared_state_version_changed",
                 QuoteDependencyInvalidReason::SharedStateWithdrawn => "shared_state_withdrawn",
                 QuoteDependencyInvalidReason::SharedStateVersionChanged => "shared_state_version_changed",
             }, stale_v, stale_s),
@@ -997,7 +1003,9 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         };
         let mut raw_slot = PerStreamSlot::new(ep, &self.config.protected_addresses)?;
         if let Some(h) = self.head_state.load_full() {
-            if let Some(hb) = h.head_hash_bytes { raw_slot.quote_versions.set_execution_context(hb, h.graph_generation); }
+            if let Some(hb) = h.head_hash_bytes {
+                raw_slot.quote_versions.set_execution_context(B256::from(hb), h.graph_generation, h.execution_epoch);
+            }
         }
         let slot = Arc::new(RwLock::new(raw_slot));
         g.insert(key, Arc::clone(&slot));
@@ -1021,7 +1029,11 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 let ep = s.logical_epoch.max(1);
                 s.quote_versions.on_connect(ep);
                 if let Some(hb) = head.as_deref().and_then(|h| h.head_hash_bytes) {
-                    s.quote_versions.set_execution_context(hb, head.as_deref().map_or(0, |h| h.graph_generation));
+                    s.quote_versions.set_execution_context(
+                        B256::from(hb),
+                        head.as_deref().map_or(0, |h| h.graph_generation),
+                        head.as_deref().map_or(0, |h| h.execution_epoch),
+                    );
                 }
                 s.last_business_activity_ms = now_ms;
                 (s.connection_status(), ep)
@@ -1144,9 +1156,13 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         let (venue_versions, shared_state_versions, cancel_gen) = {
             let edge_map = read_ok(&self.committed_edge_maps);
             let mut s = write_ok(&slot_arc);
-            s.quote_versions.apply_snapshot(&snap);
+            let _ = s.quote_versions.apply_snapshot(&snap);
             if let Some(hb) = head.as_deref().and_then(|h| h.head_hash_bytes) {
-                s.quote_versions.set_execution_context(hb, head.as_deref().map_or(0, |h| h.graph_generation));
+                s.quote_versions.set_execution_context(
+                    B256::from(hb),
+                    head.as_deref().map_or(0, |h| h.graph_generation),
+                    head.as_deref().map_or(0, |h| h.execution_epoch),
+                );
             }
             if snap.active_venue_count > 0 {
                 let own = s.edge_ownership.assign_frame_owners(&snap, |a| edge_map.get(&a.to_ascii_lowercase()).cloned().unwrap_or_default());
@@ -1337,7 +1353,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 if v_vers.iter().any(|(vk, ver)| s.quote_versions.venue_version(vk) != Some(*ver)) {
                     return false;
                 }
-                if s_vers.iter().any(|(addr, ver)| s.quote_versions.shared_state_version(&addr.0).unwrap_or(0) != *ver) {
+                if s_vers.iter().any(|(addr, ver)| s.quote_versions.shared_state_version_or_sentinel(*addr) != *ver) {
                     return false;
                 }
                 true
@@ -1531,7 +1547,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             .map(|(vk, _)| vk.clone()).collect();
         if !stale_v.is_empty() { return Some(("venue_version_changed", stale_v)); }
         if b.shared_state_versions.iter().any(|(a, ev)| {
-            parse_address_bytes(a).is_none_or(|ab| s.quote_versions.shared_state_version(&ab).unwrap_or(0) != *ev)
+            parse_address_bytes(a).is_none_or(|ab| s.quote_versions.shared_state_version_or_sentinel(Address::from(ab)) != *ev)
         }) {
             return Some(("shared_state_version_changed", Vec::new()));
         }
@@ -1607,7 +1623,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 if s.logical_epoch > 0 {
                     if !s.accumulator.is_connected() || s.logical_epoch != ov.connection_epoch { continue; }
                     if ov.pinned_venue_versions.iter().any(|(vk, ver)| s.quote_versions.venue_version(vk) != Some(*ver)) { continue; }
-                    if ov.shared_state_versions.iter().any(|(addr, ver)| s.quote_versions.shared_state_version(&addr.0).unwrap_or(0) != *ver) { continue; }
+                    if ov.shared_state_versions.iter().any(|(addr, ver)| s.quote_versions.shared_state_version_or_sentinel(*addr) != *ver) { continue; }
                 }
             }
             out.push(format_overlay_out(ov));
@@ -1676,15 +1692,19 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             s.ensure_epoch_started(req.received_at_ms);
             let ep = s.logical_epoch.max(1);
             let snap_opt = match s.accumulator.ingest_raw_text(&req.raw_json, req.received_at_ms as f64) {
-                IngestResult::Snapshot(mut snap) => { snap.connection_epoch = ep; s.quote_versions.apply_snapshot(&snap); Some(snap) }
+                IngestResult::Snapshot(mut snap) => { snap.connection_epoch = ep; let _ = s.quote_versions.apply_snapshot(&snap); Some(snap) }
                 IngestResult::Keepalive(mut ka) => {
-                    ka.connection_epoch = ep; s.quote_versions.apply_keepalive(&ka);
+                    ka.connection_epoch = ep; let _ = s.quote_versions.apply_keepalive(&ka);
                     s.accumulator.latest_snapshot().cloned().map(|mut sn| { sn.connection_epoch = ep; sn.received_at_ms = req.received_at_ms as f64; sn.earliest_expires_at_ms = ka.earliest_expires_at_ms; sn })
                 }
                 IngestResult::NoChange => s.accumulator.latest_snapshot().cloned().map(|mut sn| { sn.connection_epoch = ep; sn.received_at_ms = req.received_at_ms as f64; sn }),
             };
             if let Some(hb) = head.as_deref().and_then(|h| h.head_hash_bytes) {
-                s.quote_versions.set_execution_context(hb, head.as_deref().map_or(0, |h| h.graph_generation));
+                s.quote_versions.set_execution_context(
+                    B256::from(hb),
+                    head.as_deref().map_or(0, |h| h.graph_generation),
+                    head.as_deref().map_or(0, |h| h.execution_epoch),
+                );
             }
             let (vv, sv) = snap_opt.as_ref().map_or_else(|| (BTreeMap::new(), BTreeMap::new()), |sn| s.snapshot_current_versions(sn));
             (snap_opt, vv, sv, s.resolved_fee_recipient, s.scrubbed_url.clone())
@@ -1794,7 +1814,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: ttl_ms, strict_wire_protocol: decoded.strict_wire_protocol,
         };
         let mut slot = PerStreamSlot::new(ep, &self.config.protected_addresses)?;
-        if let Some(h) = self.head_state.load_full() { if let Some(hb) = h.head_hash_bytes { slot.quote_versions.set_execution_context(hb, h.graph_generation); } }
+        if let Some(h) = self.head_state.load_full() { if let Some(hb) = h.head_hash_bytes { slot.quote_versions.set_execution_context(B256::from(hb), h.graph_generation, h.execution_epoch); } }
         write_ok(&self.streams).insert(stream_key.clone(), Arc::new(RwLock::new(slot)));
         let first_ts = decoded.events.first().map(|(t, _)| *t).or(decoded.now_ms).unwrap_or_else(|| self.clock.now_unix_ms());
         let wall_clock = RebasedWall1xClock::with_default_clamp(first_ts);

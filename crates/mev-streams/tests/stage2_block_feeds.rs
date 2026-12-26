@@ -1459,3 +1459,176 @@ async fn all_three_block_feeds_share_dyn_trait_object_and_rustls_client() {
         assert_eq!(feed.current_execution_epoch(), ep_inv);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e6_p0_07_full_queue_dual_source_no_loss_and_concurrent_monotonic_ordering() {
+    let h100 = make_header(26_709_000, 0xb0, 0xaf, Some(12_000_000));
+    let h101 = make_header(26_709_001, 0xb1, 0xb0, Some(12_000_001));
+    let h102 = make_header(26_709_002, 0xb2, 0xb1, Some(12_000_002));
+    let h103 = make_header(26_709_003, 0xb3, 0xb2, Some(12_000_003));
+    let h104 = make_header(26_709_004, 0xb4, 0xb3, Some(12_000_004));
+
+    let map = Arc::new(Mutex::new(HashMap::from([
+        (h100.hash, h100.clone()),
+        (h101.hash, h101.clone()),
+        (h102.hash, h102.clone()),
+        (h103.hash, h103.clone()),
+        (h104.hash, h104.clone()),
+    ])));
+    let latest = Arc::new(Mutex::new(Some(h100.clone())));
+    let (el_url, _el_calls, el_handle) = spawn_mock_el_rpc(map, latest).await;
+    let (beacon_url, beacon_tx, _bc, beacon_ready, beacon_handle) = spawn_mock_beacon_sse().await;
+    let (ws_url, ws_tx, _wc, ws_ready, ws_handle) = spawn_mock_ws_new_heads().await;
+
+    let clock = Arc::new(VirtualClock::new(1_798_900_000_000));
+    // Deliberately tiny bounded capacity=2 to deterministically trigger full-queue backpressure!
+    let cfg = LiveBlockFeedConfig {
+        beacon_sse_url: Some(beacon_url),
+        reth_ws_url: Some(ws_url),
+        el_rpc_url: Some(el_url),
+        reconnect_base_ms: 25,
+        reconnect_max_ms: 200,
+        handshake_timeout_ms: 2_000,
+        el_rpc_timeout_ms: 2_000,
+        ws_head_watchdog_ms: 0,
+        custom_tls_ca_pem: None,
+        channel_capacity: 2,
+    };
+    let mut feed = LiveBlockFeed::with_config(cfg, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
+    feed.start().expect("start live block feed");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !feed.metrics().beacon_connected {
+            beacon_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !feed.metrics().ws_connected {
+            ws_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both transports connected");
+
+    // Step 1: Consumer is PAUSED! Fill the bounded queue (capacity=2) with h100 and h101 via WS.
+    let _ = ws_tx.send(header_to_rpc_json(&h100));
+    let _ = ws_tx.send(header_to_rpc_json(&h101));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while feed.metrics().tracker.new_heads_emitted < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queue filled with 2 heads");
+    assert_eq!(feed.canonical_head().map(|h| h.number), Some(h101.number));
+    assert!(!feed.catch_up_required());
+
+    // Step 2: With queue FULL and consumer still PAUSED, Beacon SSE emits H = h102,
+    //         and then Reth WS ALSO emits H = h102!
+    let _ = beacon_tx.send(format!(
+        "event: head\ndata: {{\"slot\":\"12000002\",\"block\":\"{:#x}\"}}\n\n",
+        h102.hash
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while feed.metrics().delivery_backpressure_deferrals < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Beacon SSE deferral observed");
+    // P0-07: tracker MUST NOT have prematurely marked h102 as delivered/seen!
+    assert_eq!(feed.canonical_head().map(|h| h.number), Some(h101.number));
+    assert!(feed.catch_up_required());
+
+    // Second source (Reth WS) now emits H = h102 while queue is STILL full!
+    let _ = ws_tx.send(header_to_rpc_json(&h102));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while feed.metrics().ws_heads_received < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Reth WS h102 received");
+
+    // Step 3: Consumer RESUMES and drains! MUST receive h100, h101, AND h102 (ZERO loss, ZERO dup)!
+    let mut got_numbers = Vec::new();
+    let mut got_epochs = Vec::new();
+    for _ in 0..3 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), feed.next_event(clock.as_ref()))
+            .await
+            .expect("drain event timeout")
+            .expect("expected event");
+        match ev {
+            BlockEvent::NewHead {
+                header,
+                execution_epoch,
+                ..
+            } => {
+                got_numbers.push(header.number);
+                got_epochs.push(execution_epoch);
+            }
+            other => panic!("expected NewHead, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        got_numbers,
+        vec![h100.number, h101.number, h102.number],
+        "P0-07 VIOLATION: H (h102) was lost under full-queue backpressure!"
+    );
+    assert_eq!(got_epochs, vec![1, 2, 3]);
+
+    // Verify no duplicate h102 was emitted.
+    let no_dup = tokio::time::timeout(Duration::from_millis(60), feed.next_event(clock.as_ref())).await;
+    assert!(no_dup.is_err(), "h102 must NOT be delivered twice");
+
+    // Step 4: Concurrent H (h103 via Beacon SSE) and H+1 (h104 via Reth WS) race ->
+    // MUST NEVER deliver out of order (never h104 followed by h103)!
+    let _ = beacon_tx.send(format!(
+        "event: head\ndata: {{\"slot\":\"12000003\",\"block\":\"{:#x}\"}}\n\n",
+        h103.hash
+    ));
+    let _ = ws_tx.send(header_to_rpc_json(&h104));
+
+    let mut race_events = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(2), feed.next_event(clock.as_ref()))
+        .await
+        .expect("race first event")
+        .expect("some");
+    race_events.push(first);
+    if let Ok(Some(second)) =
+        tokio::time::timeout(Duration::from_millis(120), feed.next_event(clock.as_ref())).await
+    {
+        race_events.push(second);
+    }
+
+    let mut prev_num = h102.number;
+    let mut prev_ep = 3u64;
+    for ev in &race_events {
+        let (num, ep) = match ev {
+            BlockEvent::NewHead {
+                header,
+                execution_epoch,
+                ..
+            } => (header.number, *execution_epoch),
+            BlockEvent::Reorg {
+                new_head,
+                execution_epoch,
+                ..
+            } => (new_head.number, *execution_epoch),
+            other => panic!("unexpected race event: {other:?}"),
+        };
+        assert!(
+            num > prev_num,
+            "P0-07 VIOLATION: out-of-order concurrent H/H+1 delivery ({num} after {prev_num})!"
+        );
+        assert!(ep > prev_ep);
+        prev_num = num;
+        prev_ep = ep;
+    }
+    assert_eq!(prev_num, h104.number);
+
+    feed.shutdown();
+    el_handle.abort();
+    beacon_handle.abort();
+    ws_handle.abort();
+}

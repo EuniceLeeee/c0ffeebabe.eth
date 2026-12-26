@@ -1,22 +1,23 @@
-//! Stage 2B.4 — Intra-Block Detached `SingleLegSelfHealer` & Read-Lock `FrozenClosureTable`
-//! Bound-Refresh Hook (R-03, R-10, R-22).
+//! Stage 2B.4 — Standalone Authoritative `SingleLegSelfHealer`, Detached Coordinator,
+//! & Single-Authority `UnifiedEnumTable` Bound-Refresh Hook (`D5`, `P0-06`, R-03, R-10, R-22).
 //!
-//! Composes directly with the authoritative Rust `hot_pipeline::SingleLegSelfHealer` (cap `2,048`,
-//! zero TS mirror) and exposes:
-//! - Single-leg verification strictly detached from flashloan / multi-hop cycle execution, running
-//!   background probes on `BULK_POOL` (yielding when `HOT_IN_FLIGHT > 0` per R-03);
-//! - Emission of:
-//!   * `disabled_edge_ids` (block-local confirmed self-reverts, NEVER killing proven-positive healthy pools);
-//!   * Intra-block `passive` refreshed `(amount_in, amount_out)` quotes (on live drift `> 10 bps`);
-//!   * Cross-block bounded `force_refresh_keys` (`ForceRefreshSnapshot`, hard cap `2,048`);
-//! - Read-lock `FrozenClosureTable` bound-refresh trigger (`refresh_frozen_closure_bounds` — R-22):
-//!   acquires ONLY `session_arc.read()` (ZERO hot-thread write-lock stall!) and atomically swaps
-//!   the refreshed `FrozenClosureTable` pointer when self-heal disables or downgrades a high-spread edge.
+//! Zero imports from `hot_pipeline.rs`:
+//! - Owns the single authoritative Rust [`SingleLegSelfHealer`] preserving ALL live optimizations:
+//!   * `2,048` hard cap on cross-block `force_refresh_keys` with deterministic oldest-flagged eviction;
+//!   * `10 bps` silent drift detection strictly on pools absent from `block_touched_state_keys`;
+//!   * Clean-block eviction (`5` clean blocks by default);
+//!   * Never killing proven-positive healthy pools in the current block;
+//!   * Same-block `is_authority_refresh` preservation of per-block self-heal state & epoch;
+//! - Executes detached single-leg verification strictly on `BULK_POOL` (yielding whenever
+//!   `HOT_IN_FLIGHT > 0` per R-03, detached from flashloan / multi-hop cycle execution);
+//! - Directly refreshes the SINGLE authoritative [`UnifiedEnumTable`] via
+//!   `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool(&disabled, &downgraded)` on `BULK_POOL`
+//!   under read-lock only (fixing `P0-06` and preserving R-22 zero hot-thread write-lock stall!).
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, RwLockReadGuard};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard};
 
 use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
@@ -25,21 +26,35 @@ use mev_contracts::{
 };
 use mev_graph_enum::deadline_grid_abi::{decode_solidity_revert_bytes, SolidityRevertDecoded};
 use mev_graph_enum::joint_dfs::JointDfsSessionHandle;
+use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::exec_facts::{dispatch_probe_return, BatchProbeOutcome};
-use mev_revm::revm_core::{RevmCoreInner, BULK_POOL_THREADS};
+use mev_revm::revm_core::{is_hot_in_flight, shared_bulk_pool, RevmCoreInner, BULK_POOL_THREADS};
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeReq, WireTargetEnv,
 };
 use num_bigint::BigUint;
 
-use crate::hot_pipeline::{
-    compute_quote_deviation_bps, SingleLegProbeOutcome, SingleLegSelfHealer,
-    DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT, DEFAULT_SELF_HEAL_DRIFT_BPS,
-};
 use crate::r2_overlay::probe_exec::RegisteredProbeEntry;
+use crate::state_stream_journal::core::RecordedSelfHealFacts;
 
-/// Hard cap on cross-block `force_refresh_keys` held solely by Rust `SingleLegSelfHealer`.
+/// Hard cap on cross-block `force_refresh_keys` held solely by Rust [`SingleLegSelfHealer`].
 pub const SELF_HEAL_FORCE_REFRESH_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
+/// Canonical alias matching `hot_pipeline` constant name (`2,048` cap).
+pub const FORCE_REFRESH_LIST_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
+/// Default silent-drift threshold (`10 bps`) for flagging untouched pools into `force_refresh`.
+pub const DEFAULT_SELF_HEAL_DRIFT_BPS: u64 = 10;
+/// Default number of consecutive clean blocks before evicting an edge from `force_refresh`.
+pub const DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT: u32 = 5;
+/// Default minimum spread (bps) for self-heal prioritization.
+pub const DEFAULT_SELF_HEAL_MIN_SPREAD_BPS: f64 = 10.0;
+
+/// Bounded yield passes on `BULK_POOL` when `HOT_IN_FLIGHT > 0` before refreshing closure bounds.
+const MAX_BULK_HOT_YIELD_SPINS: usize = 16;
+
+#[inline]
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[inline]
 fn read_unpoisoned<T>(rw: &std::sync::RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -47,9 +62,465 @@ fn read_unpoisoned<T>(rw: &std::sync::RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 #[inline]
+fn normalize_key_lower(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+#[inline]
+fn parse_u256_strict(raw: &str) -> Option<U256> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Some(hex_body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (!hex_body.is_empty() && hex_body.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| U256::from_str_radix(hex_body, 16).ok())?
+    } else {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| U256::from_str_radix(s, 10).ok())?
+    }
+}
+
+#[inline]
 fn u256_to_biguint(v: U256) -> BigUint {
     BigUint::from_bytes_be(&v.to_be_bytes::<32>())
 }
+
+// ============================================================================
+// 1. Standalone Authoritative `SingleLegSelfHealer` (`D5`, `ARCH-01`, `P0-01`)
+// ============================================================================
+
+/// Exact integer deviation in basis points between `(old_in, old_out)` and `(new_in, new_out)`.
+pub fn compute_quote_deviation_bps(
+    old_in: U256,
+    old_out: U256,
+    new_in: U256,
+    new_out: U256,
+) -> u64 {
+    if old_in.is_zero() || old_out.is_zero() || new_in.is_zero() || new_out.is_zero() {
+        return u64::MAX;
+    }
+    let lhs = U512::from(new_out) * U512::from(old_in);
+    let rhs = U512::from(old_out) * U512::from(new_in);
+    let diff = if lhs >= rhs { lhs - rhs } else { rhs - lhs };
+    u64::try_from((diff * U512::from(10_000u64)) / rhs).unwrap_or(u64::MAX)
+}
+
+/// Classification of one detached single-leg verification probe result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleLegProbeOutcome {
+    ConfirmedSelfRevert {
+        reason: String,
+    },
+    LiveDrifted {
+        amount_in: U256,
+        amount_out: U256,
+        deviation_bps: u64,
+    },
+    InconclusiveOrHealthy {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ForceRefreshEntry {
+    first_flagged_block: u64,
+    last_flagged_block: u64,
+    clean_blocks: u32,
+    #[allow(dead_code)]
+    reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct PriorBaseQuoteRecord {
+    amount_in: U256,
+    amount_out: U256,
+    pool_lower: String,
+    res_lower: Vec<String>,
+}
+
+struct SingleLegSelfHealState {
+    cap: usize,
+    drift_threshold_bps: u64,
+    clean_blocks_to_evict: u32,
+    current_block_number: u64,
+    current_block_hash: B256,
+    block_epoch: u64,
+    force_refresh: BTreeMap<String, ForceRefreshEntry>,
+    disabled_edge_ids: BTreeSet<String>,
+    refreshed_quotes_this_block: HashMap<String, (U256, U256)>,
+    probed_this_block: HashSet<String>,
+    proven_positive_this_block: HashSet<String>,
+    prior_base_quotes: HashMap<String, PriorBaseQuoteRecord>,
+    bulk_probes_scheduled: u32,
+    bulk_probes_confirmed_revert: u32,
+    bulk_probes_inconclusive: u32,
+    triggered_edges_this_block: BTreeSet<String>,
+    missing_probe_edges_this_block: BTreeSet<String>,
+}
+
+/// Single-authority Rust `SingleLegSelfHealer` (`D5`, `ARCH-01`, `P0-01`, cap `2,048`, zero TS mirror).
+pub struct SingleLegSelfHealer {
+    state: Mutex<SingleLegSelfHealState>,
+}
+
+impl SingleLegSelfHealer {
+    pub fn new(cap: usize, drift_threshold_bps: u64, clean_blocks_to_evict: u32) -> Self {
+        Self {
+            state: Mutex::new(SingleLegSelfHealState {
+                cap: cap.clamp(1, FORCE_REFRESH_LIST_CAP),
+                drift_threshold_bps: drift_threshold_bps.max(1),
+                clean_blocks_to_evict: clean_blocks_to_evict.max(1),
+                current_block_number: 0,
+                current_block_hash: B256::ZERO,
+                block_epoch: 0,
+                force_refresh: BTreeMap::new(),
+                disabled_edge_ids: BTreeSet::new(),
+                refreshed_quotes_this_block: HashMap::new(),
+                probed_this_block: HashSet::new(),
+                proven_positive_this_block: HashSet::new(),
+                prior_base_quotes: HashMap::new(),
+                bulk_probes_scheduled: 0,
+                bulk_probes_confirmed_revert: 0,
+                bulk_probes_inconclusive: 0,
+                triggered_edges_this_block: BTreeSet::new(),
+                missing_probe_edges_this_block: BTreeSet::new(),
+            }),
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        Self::new(
+            FORCE_REFRESH_LIST_CAP,
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT,
+        )
+    }
+
+    pub fn set_clean_blocks_to_evict(&self, n: u32) {
+        lock_unpoisoned(&self.state).clean_blocks_to_evict = n.max(1);
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        lock_unpoisoned(&self.state).block_epoch
+    }
+
+    pub fn get_force_refresh_snapshot(&self) -> ForceRefreshSnapshot {
+        let g = lock_unpoisoned(&self.state);
+        ForceRefreshSnapshot {
+            edge_ids: g.force_refresh.keys().take(g.cap).cloned().collect(),
+            cap: g.cap,
+        }
+    }
+
+    pub fn mark_proven_positive_edges<'a, I>(&self, edge_ids: I, expected_epoch: u64)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.block_epoch != expected_epoch {
+            return;
+        }
+        for eid in edge_ids {
+            g.proven_positive_this_block.insert(eid.to_string());
+            g.disabled_edge_ids.remove(eid);
+        }
+    }
+
+    pub fn current_block_disabled_edges(&self) -> BTreeSet<String> {
+        lock_unpoisoned(&self.state).disabled_edge_ids.clone()
+    }
+
+    pub fn current_block_disabled_edges_for_epoch(&self, expected_epoch: u64) -> BTreeSet<String> {
+        let g = lock_unpoisoned(&self.state);
+        if g.block_epoch == expected_epoch {
+            g.disabled_edge_ids.clone()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    pub fn current_block_refreshed_quotes_for_epoch(
+        &self,
+        expected_epoch: u64,
+    ) -> HashMap<String, (U256, U256)> {
+        let g = lock_unpoisoned(&self.state);
+        if g.block_epoch == expected_epoch {
+            g.refreshed_quotes_this_block.clone()
+        } else {
+            HashMap::new()
+        }
+    }
+
+    pub fn snapshot_self_heal_facts(&self) -> RecordedSelfHealFacts {
+        let g = lock_unpoisoned(&self.state);
+        RecordedSelfHealFacts {
+            triggered_edges: g.triggered_edges_this_block.iter().cloned().collect(),
+            missing_probe_edges: g.missing_probe_edges_this_block.iter().cloned().collect(),
+            force_refresh_count: Some(g.force_refresh.len() as u64),
+            epoch: Some(g.block_epoch),
+        }
+    }
+
+    pub fn record_missing_probe_edge(&self, edge_id: &str, expected_epoch: u64) {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.block_epoch == expected_epoch {
+            g.missing_probe_edges_this_block.insert(edge_id.to_string());
+        }
+    }
+
+    pub fn clear_missing_probe_edges(&self, edge_ids: &[String]) {
+        let mut g = lock_unpoisoned(&self.state);
+        for eid in edge_ids {
+            g.missing_probe_edges_this_block.remove(eid);
+        }
+    }
+
+    pub fn claim_probe_slot(&self, edge_id: &str, expected_epoch: u64) -> bool {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.block_epoch != expected_epoch
+            || g.proven_positive_this_block.contains(edge_id)
+            || g.probed_this_block.contains(edge_id)
+        {
+            return false;
+        }
+        g.probed_this_block.insert(edge_id.to_string());
+        g.triggered_edges_this_block.insert(edge_id.to_string());
+        g.bulk_probes_scheduled = g.bulk_probes_scheduled.saturating_add(1);
+        true
+    }
+
+    fn insert_force_refresh_locked(
+        g: &mut SingleLegSelfHealState,
+        edge_id: &str,
+        blk: u64,
+        reason: String,
+    ) -> u32 {
+        if let Some(ex) = g.force_refresh.get_mut(edge_id) {
+            ex.last_flagged_block = blk;
+            ex.clean_blocks = 0;
+            ex.reason = reason;
+            return 0;
+        }
+        let mut evicted = 0u32;
+        while g.force_refresh.len() >= g.cap {
+            let Some(k) = g
+                .force_refresh
+                .iter()
+                .min_by_key(|(k, v)| (v.last_flagged_block, v.first_flagged_block, (*k).as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            g.force_refresh.remove(&k);
+            evicted = evicted.saturating_add(1);
+        }
+        g.force_refresh.insert(
+            edge_id.to_string(),
+            ForceRefreshEntry {
+                first_flagged_block: blk,
+                last_flagged_block: blk,
+                clean_blocks: 0,
+                reason,
+            },
+        );
+        evicted
+    }
+
+    pub fn apply_probe_outcome(
+        &self,
+        edge_id: &str,
+        expected_epoch: u64,
+        outcome: SingleLegProbeOutcome,
+    ) {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.block_epoch != expected_epoch {
+            return;
+        }
+        let blk = g.current_block_number;
+        match outcome {
+            SingleLegProbeOutcome::ConfirmedSelfRevert { reason } => {
+                if g.proven_positive_this_block.contains(edge_id) {
+                    return;
+                }
+                g.bulk_probes_confirmed_revert = g.bulk_probes_confirmed_revert.saturating_add(1);
+                g.disabled_edge_ids.insert(edge_id.to_string());
+                Self::insert_force_refresh_locked(
+                    &mut g,
+                    edge_id,
+                    blk,
+                    format!("self_revert:{reason}"),
+                );
+            }
+            SingleLegProbeOutcome::LiveDrifted {
+                amount_in,
+                amount_out,
+                deviation_bps,
+            } => {
+                if !amount_in.is_zero() && !amount_out.is_zero() {
+                    g.refreshed_quotes_this_block
+                        .insert(edge_id.to_string(), (amount_in, amount_out));
+                }
+                Self::insert_force_refresh_locked(
+                    &mut g,
+                    edge_id,
+                    blk,
+                    format!("live_drift:{deviation_bps}bps"),
+                );
+            }
+            SingleLegProbeOutcome::InconclusiveOrHealthy { .. } => {
+                g.bulk_probes_inconclusive = g.bulk_probes_inconclusive.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn on_commit_block(
+        &self,
+        new_head_number: u64,
+        new_head_hash: B256,
+        refreshed_quotes: &[RefreshedBaseQuoteEntry],
+        block_touched_state_keys: &[String],
+        is_authority_refresh: bool,
+        incremental_quotes: bool,
+    ) -> (PriorBlockSelfHealSummary, u64) {
+        let mut g = lock_unpoisoned(&self.state);
+        // P0-03B: same-block authority refresh preserves per-block self-heal state & epoch.
+        if is_authority_refresh
+            && g.current_block_number > 0
+            && g.current_block_number == new_head_number
+            && g.current_block_hash == new_head_hash
+        {
+            return (
+                PriorBlockSelfHealSummary {
+                    prior_block_number: g.current_block_number,
+                    active_force_refresh_count: g.force_refresh.len() as u32,
+                    ..PriorBlockSelfHealSummary::default()
+                },
+                g.block_epoch,
+            );
+        }
+        let (prior_block, prior_sched, prior_rev, prior_inc) = (
+            g.current_block_number,
+            g.bulk_probes_scheduled,
+            g.bulk_probes_confirmed_revert,
+            g.bulk_probes_inconclusive,
+        );
+        let touched: HashSet<String> = block_touched_state_keys
+            .iter()
+            .map(|s| normalize_key_lower(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let advancing = prior_block > 0
+            && (new_head_number != prior_block || new_head_hash != g.current_block_hash);
+        let (mut checked, mut flagged, mut evicted) = (0u32, 0u32, 0u32);
+        let mut flagged_ids = HashSet::new();
+        let mut next_quotes = HashMap::with_capacity(refreshed_quotes.len());
+
+        for entry in refreshed_quotes {
+            let (Some(ni), Some(no)) = (
+                parse_u256_strict(&entry.amount_in_raw).filter(|v| !v.is_zero()),
+                parse_u256_strict(&entry.amount_out_raw).filter(|v| !v.is_zero()),
+            ) else {
+                continue;
+            };
+            let pool_l = normalize_key_lower(&entry.pool_address);
+            let res_l: Vec<String> = entry
+                .state_resource_keys
+                .iter()
+                .map(|k| normalize_key_lower(k))
+                .filter(|k| !k.is_empty())
+                .collect();
+            if advancing {
+                if let Some(prev) = g.prior_base_quotes.get(&entry.edge_id) {
+                    let was_touched = touched.contains(&normalize_key_lower(&entry.edge_id))
+                        || (!pool_l.is_empty() && touched.contains(&pool_l))
+                        || (!prev.pool_lower.is_empty() && touched.contains(&prev.pool_lower))
+                        || res_l.iter().any(|k| touched.contains(k))
+                        || prev.res_lower.iter().any(|k| touched.contains(k));
+                    if !was_touched {
+                        checked = checked.saturating_add(1);
+                        let dev =
+                            compute_quote_deviation_bps(prev.amount_in, prev.amount_out, ni, no);
+                        if dev > g.drift_threshold_bps {
+                            flagged = flagged.saturating_add(1);
+                            flagged_ids.insert(entry.edge_id.clone());
+                            evicted = evicted.saturating_add(Self::insert_force_refresh_locked(
+                                &mut g,
+                                &entry.edge_id,
+                                new_head_number,
+                                format!("silent_drift:{dev}bps"),
+                            ));
+                        }
+                    }
+                }
+            }
+            next_quotes.insert(
+                entry.edge_id.clone(),
+                PriorBaseQuoteRecord {
+                    amount_in: ni,
+                    amount_out: no,
+                    pool_lower: pool_l,
+                    res_lower: res_l,
+                },
+            );
+        }
+
+        if new_head_number > prior_block && prior_block > 0 {
+            let thresh = g.clean_blocks_to_evict;
+            let mut drop_ids = Vec::new();
+            for (eid, e) in &mut g.force_refresh {
+                if !flagged_ids.contains(eid) && e.last_flagged_block < new_head_number {
+                    e.clean_blocks = e.clean_blocks.saturating_add(1);
+                    if e.clean_blocks >= thresh {
+                        drop_ids.push(eid.clone());
+                    }
+                }
+            }
+            for eid in drop_ids {
+                g.force_refresh.remove(&eid);
+            }
+        }
+
+        g.disabled_edge_ids.clear();
+        g.refreshed_quotes_this_block.clear();
+        g.probed_this_block.clear();
+        g.proven_positive_this_block.clear();
+        g.bulk_probes_scheduled = 0;
+        g.bulk_probes_confirmed_revert = 0;
+        g.bulk_probes_inconclusive = 0;
+        g.triggered_edges_this_block.clear();
+        g.missing_probe_edges_this_block.clear();
+        if incremental_quotes {
+            for (eid, rec) in next_quotes {
+                g.prior_base_quotes.insert(eid, rec);
+            }
+        } else if !next_quotes.is_empty() {
+            g.prior_base_quotes = next_quotes;
+        }
+        g.current_block_number = new_head_number;
+        g.current_block_hash = new_head_hash;
+        g.block_epoch = g.block_epoch.saturating_add(1);
+
+        (
+            PriorBlockSelfHealSummary {
+                prior_block_number: prior_block,
+                silent_drift_edges_checked: checked,
+                silent_drift_edges_flagged: flagged,
+                bulk_probes_scheduled: prior_sched,
+                bulk_probes_confirmed_revert: prior_rev,
+                bulk_probes_inconclusive: prior_inc,
+                active_force_refresh_count: g.force_refresh.len() as u32,
+                evicted_oldest_count: evicted,
+            },
+            g.block_epoch,
+        )
+    }
+}
+
+// ============================================================================
+// 2. Detached Self-Heal Coordinator & Single `UnifiedEnumTable` Refresh (`P0-06`)
+// ============================================================================
 
 /// Input parameters for a detached single-leg self-heal verification run on `BULK_POOL`.
 pub struct DetachedSelfHealVerifyInput<'a> {
@@ -80,7 +551,7 @@ pub struct DetachedSelfHealReport {
     pub closure_bounds_refreshed: bool,
 }
 
-/// Outcome of the R-22 read-lock `FrozenClosureTable` bound-refresh trigger.
+/// Outcome of the R-22 / `P0-06` read-lock bound-refresh trigger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClosureBoundRefreshOutcome {
     pub disabled_slot_count: usize,
@@ -88,7 +559,7 @@ pub struct ClosureBoundRefreshOutcome {
     pub refreshed: bool,
 }
 
-/// Pure-Rust Stage 2B.4 detached single-leg self-heal coordinator wrapping `SingleLegSelfHealer`.
+/// Pure-Rust Stage 2B.4 detached single-leg self-heal coordinator wrapping [`SingleLegSelfHealer`].
 pub struct DetachedSelfHealCoordinator {
     healer: Arc<SingleLegSelfHealer>,
     drift_threshold_bps: u64,
@@ -153,7 +624,7 @@ impl DetachedSelfHealCoordinator {
     }
 
     /// Applies an explicit single-leg verification outcome directly (e.g. from custom probe driver
-    /// or unit test) and returns `true` iff a `FrozenClosureTable` bound refresh is required (R-22).
+    /// or unit test) and returns `true` iff a bound refresh is required (`P0-06` / R-22).
     pub fn record_single_leg_outcome(
         &self,
         edge_id: &str,
@@ -185,6 +656,41 @@ impl DetachedSelfHealCoordinator {
         &self,
         revm_core: &RevmCoreInner,
         input: &DetachedSelfHealVerifyInput<'_>,
+        joint_session: Option<&JointDfsSessionHandle>,
+        edge_slot_map: Option<&HashMap<String, u32>>,
+    ) -> Result<DetachedSelfHealReport, String> {
+        self.verify_suspected_edges_detached_inner(
+            revm_core,
+            input,
+            None,
+            joint_session,
+            edge_slot_map,
+        )
+    }
+
+    /// `P0-06` unified variant: runs detached single-leg verification strictly on `BULK_POOL` and,
+    /// when any edge is disabled or downgraded, directly refreshes the SINGLE authoritative
+    /// [`UnifiedEnumTable`] via `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool`!
+    pub fn verify_suspected_edges_detached_for_unified_table(
+        &self,
+        revm_core: &RevmCoreInner,
+        input: &DetachedSelfHealVerifyInput<'_>,
+        unified_table: &UnifiedEnumTable,
+    ) -> Result<DetachedSelfHealReport, String> {
+        self.verify_suspected_edges_detached_inner(
+            revm_core,
+            input,
+            Some(unified_table),
+            None,
+            None,
+        )
+    }
+
+    fn verify_suspected_edges_detached_inner(
+        &self,
+        revm_core: &RevmCoreInner,
+        input: &DetachedSelfHealVerifyInput<'_>,
+        unified_table: Option<&UnifiedEnumTable>,
         joint_session: Option<&JointDfsSessionHandle>,
         edge_slot_map: Option<&HashMap<String, u32>>,
     ) -> Result<DetachedSelfHealReport, String> {
@@ -255,7 +761,9 @@ impl DetachedSelfHealCoordinator {
                                 ..
                             }) => match input.base_quotes.get(eid).copied() {
                                 Some((oi, oo)) => {
-                                    let dev = compute_quote_deviation_bps(oi, oo, amount_in, amount_out);
+                                    let dev = compute_quote_deviation_bps(
+                                        oi, oo, amount_in, amount_out,
+                                    );
                                     if dev > drift_bps {
                                         if U512::from(amount_out) * U512::from(oi)
                                             < U512::from(oo) * U512::from(amount_in)
@@ -302,7 +810,10 @@ impl DetachedSelfHealCoordinator {
 
         let mut closure_bounds_refreshed = false;
         if needs_closure_refresh {
-            if let (Some(session), Some(slot_map)) = (joint_session, edge_slot_map) {
+            if let Some(table) = unified_table {
+                let res = self.refresh_unified_enum_table_bounds(table, sh_epoch);
+                closure_bounds_refreshed = res.refreshed;
+            } else if let (Some(session), Some(slot_map)) = (joint_session, edge_slot_map) {
                 let res = self.refresh_frozen_closure_bounds(
                     session,
                     slot_map,
@@ -324,10 +835,59 @@ impl DetachedSelfHealCoordinator {
         })
     }
 
-    /// R-22 Closure-Bound Refresh Hook: acquires ONLY `session.read()` (read-lock on
-    /// `JointDfsSessionHandle` — ZERO hot-thread write-lock stall!) and atomically swaps
-    /// the recomputed `FrozenClosureTable` pointer masking disabled slots and clamping
-    /// downward-drifted edges.
+    /// `P0-06` + `R-03` + `R-22`: Refreshes the SINGLE authoritative [`UnifiedEnumTable`] directly
+    /// on `BULK_POOL` (yielding briefly while `HOT_IN_FLIGHT > 0`, read-lock only on the underlying
+    /// session, ZERO hot-thread write-lock stall!) by calling
+    /// `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool(&disabled, &downgraded)`.
+    pub fn refresh_unified_enum_table_bounds(
+        &self,
+        table: &UnifiedEnumTable,
+        expected_epoch: u64,
+    ) -> ClosureBoundRefreshOutcome {
+        let disabled = self.current_disabled_edges(expected_epoch);
+        let mut downgraded: HashMap<String, (U256, U256)> = HashMap::new();
+        for (eid, (ai, ao)) in self.current_passive_refreshed_quotes(expected_epoch) {
+            if let Some((oi, oo)) = table.base_quote(&eid) {
+                if U512::from(ao) * U512::from(oi) < U512::from(oo) * U512::from(ai) {
+                    downgraded.insert(eid, (ai, ao));
+                }
+            }
+        }
+
+        let disabled_slot_count = disabled
+            .iter()
+            .filter(|eid| table.edge_slot(eid).is_some())
+            .count();
+        let downgraded_slot_count = downgraded
+            .keys()
+            .filter(|eid| table.edge_slot(eid).is_some())
+            .count();
+
+        if disabled_slot_count == 0 && downgraded_slot_count == 0 {
+            return ClosureBoundRefreshOutcome::default();
+        }
+
+        // Dispatch strictly onto `BULK_POOL`, yielding while `HOT_IN_FLIGHT > 0` (R-03),
+        // and update the single authoritative `UnifiedEnumTable` (fixing `P0-06`!).
+        let refreshed = shared_bulk_pool().install(|| {
+            for _ in 0..MAX_BULK_HOT_YIELD_SPINS {
+                if !is_hot_in_flight() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            table.refresh_upper_bounds_on_bulk_pool(&disabled, &downgraded)
+        });
+
+        ClosureBoundRefreshOutcome {
+            disabled_slot_count,
+            downgraded_slot_count,
+            refreshed,
+        }
+    }
+
+    /// Legacy R-22 session-level bound-refresh hook retained for direct `JointDfsSessionHandle`
+    /// callers; prefer [`Self::refresh_unified_enum_table_bounds`] for `P0-06` single-table authority.
     pub fn refresh_frozen_closure_bounds(
         &self,
         session: &JointDfsSessionHandle,
@@ -344,7 +904,9 @@ impl DetachedSelfHealCoordinator {
             }
         }
         for (eid, (ai, ao)) in self.current_passive_refreshed_quotes(expected_epoch) {
-            if let (Some(&sl), Some((oi, oo))) = (edge_slot_map.get(&eid), base_quotes.get(&eid).copied()) {
+            if let (Some(&sl), Some((oi, oo))) =
+                (edge_slot_map.get(&eid), base_quotes.get(&eid).copied())
+            {
                 if U512::from(ao) * U512::from(oi) < U512::from(oo) * U512::from(ai) {
                     patched_quotes.insert(sl, (u256_to_biguint(ao), u256_to_biguint(ai)));
                 }
