@@ -18,7 +18,10 @@ use mev_contracts::{
     TelemetryAndJournal,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
-use mev_core::ready::{build_static_topology, ReadyLoadConfig};
+use mev_core::ready::{
+    build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyLoadConfig,
+    SealedPackageLoadOptions,
+};
 use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
     sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
@@ -30,18 +33,27 @@ use serde_json::Value;
 
 use crate::env_config::ResolvedRuntimeConfig;
 
-/// Result returned by a [`ReadyTopologyProvider`] (hook point for `w1-touch-ready::ReadyLoader`).
+/// Result returned by a [`ReadyTopologyProvider`] (connected to `mev_core::ready::load_ready_runtime`).
 #[derive(Debug, Clone)]
 pub struct ReadyBootstrapReport {
     pub topology: Arc<StaticTopology>,
+    /// Complete Stage 1 loaded runtime (`ReadyTopologyBundle`, 177-family `SelectorFamilyCatalog`,
+    /// `ProductionTouchedScopes`, and compiled `TouchIndex`) when loaded from a sealed release.
+    pub loaded_runtime: Option<Arc<LoadedReadyRuntime>>,
     pub identity: JournalRunIdentity,
     pub package_root: Option<PathBuf>,
     pub expected_edge_rows: u64,
+    pub admitted_edge_count: usize,
+    pub standby_edge_count: usize,
+    pub verified_call_target_count: usize,
+    pub funding_token_count: usize,
     pub claim_rows: u64,
     pub anchor_block: u64,
     pub cutoff_hash: B256,
     pub active_selectors: Vec<String>,
     pub verified_files: Vec<String>,
+    pub verified_release_file_count: usize,
+    pub ready_load_elapsed_ms: u64,
 }
 
 /// Pluggable Ready topology provider (`@integrator-2` connects `w1-touch-ready::ReadyLoader` here).
@@ -160,15 +172,208 @@ fn resolve_package_root(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
         .or_else(|| cfg.acceptance_root.clone())
 }
 
-/// Default Stage 1 Ready package loader & SHA-256 integrity verifier targeting sealed Stage 0
-/// `package-a-sealed-acceptance/` (`sql-live-input.json`, `fixed-edge-manifest.json`,
-/// `candidate-instances.ndjson.gz`, `funding.json`, `claim-manifest.json`, `claim-instances.ndjson.gz`,
-/// `release.json`, `profile.json`, `acceptance/activation.json`, `acceptance/protocol-acceptance-receipt.json`).
+fn resolve_selector_native_root(
+    cfg: &ResolvedRuntimeConfig,
+    pkg_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(ref venues) = cfg.venues_root {
+        let nested = venues.join("selector-native");
+        if nested.is_dir() {
+            return Ok(nested);
+        }
+        if venues.is_dir() {
+            return Ok(venues.clone());
+        }
+        return Err(format!(
+            "--venues-root '{}' does not exist or is not a directory",
+            venues.display()
+        ));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(root) = pkg_root {
+        candidates.push(root.join("selector-native"));
+        candidates.push(root.join("venues").join("selector-native"));
+    }
+    candidates.push(PathBuf::from("listener/src/searcher/venues/selector-native"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("listener/src/searcher/venues/selector-native"),
+    );
+
+    for cand in &candidates {
+        if cand.is_dir() {
+            return Ok(cand.clone());
+        }
+    }
+
+    Err(format!(
+        "unable to locate selector-native venues directory (tried: {}); pass --venues-root",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Production Stage 1 Ready package loader wired directly to `mev_core::ready::load_ready_runtime`:
+/// verifies `releaseSha256` + all sealed manifests, loads all 178,495 SQL edges -> 178,061 admitted
+/// edges into a cross-block zero-copy `Arc<StaticTopology>`, and compiles the 177-family
+/// `SelectorFamilyCatalog` + `TouchIndex` (`directPools`, `passiveStateKeys`, `claimTouched`).
 pub struct SealedStage0ReadyProvider;
 
 impl ReadyTopologyProvider for SealedStage0ReadyProvider {
     fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String> {
         let pkg_root = resolve_package_root(cfg);
+
+        // Full Stage 1 path: sealed release directory containing `release.json` -> delegate directly
+        // to `mev_core::ready::load_ready_runtime` (R-01 fail-closed SHA-256 + 178k `StaticTopology`
+        // + `TouchIndex`).
+        if let Some(ref root) = pkg_root {
+            let release_path = root.join("release.json");
+            if release_path.is_file() {
+                let selector_native_root = resolve_selector_native_root(cfg, Some(root))?;
+                let loaded = load_ready_runtime(
+                    root,
+                    &selector_native_root,
+                    &SealedPackageLoadOptions::default(),
+                    cfg.clock.as_ref(),
+                )?;
+
+                if let Some(ref expected) = cfg.sql_live_input_sha256 {
+                    let norm = expected
+                        .trim()
+                        .strip_prefix("0x")
+                        .or_else(|| expected.trim().strip_prefix("0X"))
+                        .unwrap_or(expected.trim())
+                        .to_ascii_lowercase();
+                    if loaded.topology.ready24_input_sha256.to_ascii_lowercase() != norm {
+                        return Err(format!(
+                            "SEARCHER_SQL_LIVE_INPUT_SHA256 mismatch: expected={norm} actual={}",
+                            loaded.topology.ready24_input_sha256
+                        ));
+                    }
+                }
+
+                // Read release.json / profile.json / receipt metadata (already cryptographically verified).
+                let rel_doc: Value = serde_json::from_slice(
+                    &fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?,
+                )
+                .map_err(|e| format!("parse release.json: {e}"))?;
+
+                let release_commit = rel_doc
+                    .get("head")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| cfg.runtime_commit.clone())
+                    .unwrap_or_else(|| "729c7db1".to_string());
+
+                let mut anchor_block = if cfg.anchor_block > 0 {
+                    cfg.anchor_block
+                } else {
+                    rel_doc
+                        .get("ready24")
+                        .and_then(|r| r.get("toBlock"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(26_656_516)
+                };
+
+                let cutoff_hash_str = rel_doc
+                    .get("ready24")
+                    .and_then(|r| r.get("cutoffHash"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "release.json missing ready24.cutoffHash".to_string())?;
+                let cutoff_hash = parse_b256_strict("ready24.cutoffHash", cutoff_hash_str)?;
+
+                let mut botvm_address = format!("{:#x}", cfg.safety_config.executor_address);
+                let mut botvm_code_hash = format!("0x{}", "22".repeat(32));
+                let mut verified_files = vec![
+                    "release.json".to_string(),
+                    "runtime-input/sql-live-input.json".to_string(),
+                    "acceptance/activation.json".to_string(),
+                    "acceptance/protocol-acceptance-receipt.json".to_string(),
+                ];
+
+                let profile_path = root.join("profile.json");
+                if profile_path.is_file() {
+                    let prof_doc: Value = serde_json::from_slice(
+                        &fs::read(&profile_path).map_err(|e| format!("read profile.json: {e}"))?,
+                    )
+                    .map_err(|e| format!("parse profile.json: {e}"))?;
+                    if let Some(exec) = prof_doc.get("executor").and_then(Value::as_str) {
+                        botvm_address = exec.to_ascii_lowercase();
+                    }
+                    if let Some(ch) = prof_doc.get("executorCodeHash").and_then(Value::as_str) {
+                        botvm_code_hash = ch.to_ascii_lowercase();
+                    }
+                    verified_files.push("profile.json".to_string());
+                }
+
+                let receipt_path = root
+                    .join("acceptance")
+                    .join("protocol-acceptance-receipt.json");
+                if cfg.anchor_block == 0 && receipt_path.is_file() {
+                    let rec_doc: Value = serde_json::from_slice(
+                        &fs::read(&receipt_path)
+                            .map_err(|e| format!("read protocol-acceptance-receipt.json: {e}"))?,
+                    )
+                    .map_err(|e| format!("parse protocol-acceptance-receipt.json: {e}"))?;
+                    if let Some(tab) = rec_doc.get("tableAnchorBlock").and_then(Value::as_u64) {
+                        anchor_block = tab;
+                    }
+                }
+
+                let runtime_input_edge_sha256 =
+                    hex::encode(loaded.topology.runtime_input_edge_sha256.as_slice());
+                let identity = JournalRunIdentity {
+                    release_commit,
+                    l0_pricing_kernel_id: loaded.topology.continuation_identity.clone(),
+                    l1_family_fingerprint: loaded.topology.l1_family_fingerprint.clone(),
+                    runtime_input_edge_sha256,
+                    botvm_address,
+                    botvm_code_hash,
+                };
+
+                let topology = Arc::clone(&loaded.topology.static_topology);
+                let expected_edge_rows = loaded.topology.total_sql_edges as u64;
+                let admitted_edge_count = topology.edges.len();
+                let standby_edge_count = loaded.topology.standby_edge_keys.len();
+                let verified_call_target_count = loaded.topology.verified_call_targets.len();
+                let funding_token_count = loaded.topology.funding_tokens.len();
+                let claim_rows = loaded.topology.claim_instances.len() as u64;
+                let active_selectors = loaded
+                    .topology
+                    .activation
+                    .active_selectors
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                let verified_release_file_count = loaded.verified_release_file_count;
+                let ready_load_elapsed_ms = loaded.load_elapsed_ms;
+
+                return Ok(ReadyBootstrapReport {
+                    topology,
+                    loaded_runtime: Some(Arc::new(loaded)),
+                    identity,
+                    package_root: pkg_root,
+                    expected_edge_rows,
+                    admitted_edge_count,
+                    standby_edge_count,
+                    verified_call_target_count,
+                    funding_token_count,
+                    claim_rows,
+                    anchor_block,
+                    cutoff_hash,
+                    active_selectors,
+                    verified_files,
+                    verified_release_file_count,
+                    ready_load_elapsed_ms,
+                });
+            }
+        }
+
         let sql_input_path = if let Some(ref explicit) = cfg.sql_live_input_path {
             Some(explicit.clone())
         } else if let Some(ref root) = pkg_root {
@@ -180,7 +385,7 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
                 Some(candidate_b)
             } else {
                 return Err(format!(
-                    "sealed Ready package at '{}' is missing runtime-input/sql-live-input.json",
+                    "sealed Ready package at '{}' is missing release.json and runtime-input/sql-live-input.json",
                     root.display()
                 ));
             }
@@ -221,14 +426,21 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
             };
             return Ok(ReadyBootstrapReport {
                 topology: topo,
+                loaded_runtime: None,
                 identity,
                 package_root: None,
                 expected_edge_rows: 0,
+                admitted_edge_count: 0,
+                standby_edge_count: 0,
+                verified_call_target_count: 0,
+                funding_token_count: 0,
                 claim_rows: 0,
                 anchor_block: cfg.anchor_block,
                 cutoff_hash: B256::repeat_byte(0xaa),
                 active_selectors: Vec::new(),
                 verified_files: Vec::new(),
+                verified_release_file_count: 0,
+                ready_load_elapsed_ms: 0,
             });
         };
 
@@ -466,16 +678,24 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
             botvm_code_hash,
         };
 
+        let verified_count = verified_files.len();
         Ok(ReadyBootstrapReport {
             topology,
+            loaded_runtime: None,
             identity,
             package_root: pkg_root,
             expected_edge_rows: sql_doc.swaps.rows,
+            admitted_edge_count: 0,
+            standby_edge_count: 0,
+            verified_call_target_count: 0,
+            funding_token_count: 0,
             claim_rows: sql_doc.claims.rows,
             anchor_block,
             cutoff_hash,
             active_selectors,
             verified_files,
+            verified_release_file_count: verified_count,
+            ready_load_elapsed_ms: 0,
         })
     }
 }
@@ -566,15 +786,21 @@ pub fn bootstrap_ready_and_telemetry(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_string());
     telemetry.emit_live_log_line(&format!(
-        "[searcher/ready-bootstrap] mode={:?} runId={} chainId={} anchorBlock={} expectedRows={} claims={} activeSelectors={} verifiedFiles={} packageRoot={} l1Fp={} edgeSha256={}",
+        "[searcher/ready-bootstrap] mode={:?} runId={} chainId={} anchorBlock={} expectedRows={} admittedEdges={} standbyEdges={} verifiedCallTargets={} fundingTokens={} claims={} activeSelectors={} verifiedFiles={} verifiedReleaseFiles={} readyLoadMs={} packageRoot={} l1Fp={} edgeSha256={}",
         cfg.entry_mode,
         cfg.run_id,
         cfg.chain_id,
         ready_report.anchor_block,
         ready_report.expected_edge_rows,
+        ready_report.admitted_edge_count,
+        ready_report.standby_edge_count,
+        ready_report.verified_call_target_count,
+        ready_report.funding_token_count,
         ready_report.claim_rows,
         selector_report.family_count,
         ready_report.verified_files.len(),
+        ready_report.verified_release_file_count,
+        ready_report.ready_load_elapsed_ms,
         pkg_label,
         ready_report.identity.l1_family_fingerprint,
         ready_report.identity.runtime_input_edge_sha256,

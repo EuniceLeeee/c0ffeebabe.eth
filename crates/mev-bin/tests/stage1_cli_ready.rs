@@ -126,6 +126,12 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         assert_eq!(summary["mode"], mode);
         assert_eq!(summary["verifyReadyOnly"], true);
         assert_eq!(summary["expectedEdgeRows"], 178_495);
+        assert_eq!(summary["admittedEdgeCount"], 178_061);
+        assert_eq!(summary["standbyEdgeCount"], 1_273);
+        assert_eq!(summary["verifiedCallTargetCount"], 426);
+        assert_eq!(summary["fundingTokenCount"], 229);
+        assert_eq!(summary["touchIndexReady"], true);
+        assert_eq!(summary["verifiedReleaseFileCount"], 106);
         assert_eq!(summary["claimRows"], 207);
         assert_eq!(summary["activeSelectors"], 108);
         assert_eq!(
@@ -144,6 +150,7 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
         assert!(live_log.contains("SEARCHER_DRY_RUN=1 dryRun=true"));
         assert!(live_log.contains("[searcher/ready-bootstrap]"));
+        assert!(live_log.contains("admittedEdges=178061"));
         assert!(live_log.contains("publication-observer"));
         assert!(live_log.contains("endpoint-prewarm"));
 
@@ -206,9 +213,10 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
 
     let pid = child.id();
 
-    // Poll until bootstrap completes and process enters signal-hold window
+    // Poll until bootstrap completes (loads full 178,495-edge Ready topology + TouchIndex)
+    // and process enters signal-hold window.
     let live_log_path = dir.join("live.log");
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     let mut ready_for_signal = false;
     while Instant::now() < wait_deadline {
         if let Ok(text) = fs::read_to_string(&live_log_path) {
@@ -221,7 +229,7 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
     }
     assert!(
         ready_for_signal,
-        "mev-searcher did not reach hold state within 10s"
+        "mev-searcher did not reach hold state within 60s"
     );
 
     // Send real POSIX SIGTERM
