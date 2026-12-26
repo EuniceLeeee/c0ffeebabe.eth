@@ -911,18 +911,19 @@ pub fn evaluate_rule3_witness_replay(
     let mut in_window_exact_0_wei_count = 0usize;
     let mut in_window_failed_count = 0usize;
 
-    if let Some(fixture) = package_b_fixture {
+    if package_b_fixture.is_some() || recent_100b_fixture.is_some() {
         for case in &cases {
-            let target_fixture = if case.block_number >= fixture.base_block()
-                && case.block_number <= fixture.base_block().saturating_add(104)
-            {
-                Some(fixture)
-            } else {
-                recent_100b_fixture.filter(|&rec| {
-                    case.block_number >= rec.base_block()
-                        && case.block_number <= rec.base_block().saturating_add(100)
+            let target_fixture = package_b_fixture
+                .filter(|&fix| {
+                    case.block_number >= fix.base_block()
+                        && case.block_number <= fix.base_block().saturating_add(104)
                 })
-            };
+                .or_else(|| {
+                    recent_100b_fixture.filter(|&rec| {
+                        case.block_number >= rec.base_block()
+                            && case.block_number <= rec.base_block().saturating_add(100)
+                    })
+                });
             let Some(tf) = target_fixture else {
                 continue;
             };
@@ -1000,32 +1001,29 @@ pub fn evaluate_rule3_witness_replay(
                     }
                 });
 
-            // 1. Live in-window replay verdict takes highest authority (fail-closed: ANY failing
-            //    witness sharing `(selector, program_id)` fails the program and records all failure reasons!).
+            // 1. Live in-window replay verdict takes highest authority (fail-closed across ALL
+            //    witnesses sharing `(selector, program_id)` so a later pass never masks an earlier fail).
             if let Some(witnesses) = in_window_by_sel_prog.get(&(sel.clone(), pid.clone())) {
                 if let Some(verdict) = aggregate_in_window_program_verdict(witnesses) {
-                    let combined_reason = if verdict.failure_reasons.is_empty() {
-                        None
-                    } else {
-                        for r in &verdict.failure_reasons {
-                            failure_reasons.push(r.clone());
-                        }
+                    if !verdict.ok {
+                        failure_reasons.extend(verdict.failure_reasons.iter().cloned());
                         all_ok = false;
-                        Some(verdict.failure_reasons.join("; "))
-                    };
+                    }
+                    let joined_reason = (!verdict.failure_reasons.is_empty())
+                        .then(|| verdict.failure_reasons.join("; "));
                     programs_out.push(ProgramVerificationOutcome {
                         program_id: pid.clone(),
                         program_key: pkey,
                         program_hash: phash,
                         quoted_edges: live_quoted,
-                        backrun_replay_ok: verdict.passed,
+                        backrun_replay_ok: verdict.ok,
                         standby_zero_hit: None,
-                        witness_tx_hash: verdict.representative_edge_id,
-                        witness_block_number: verdict.representative_block_number,
+                        witness_tx_hash: Some(verdict.representative_edge_id),
+                        witness_block_number: Some(verdict.representative_block_number),
                         witness_status: verdict.representative_status,
-                        pre_state_exact_match: verdict.passed,
-                        post_victim_backrun_ok: verdict.passed,
-                        failure_reason: combined_reason,
+                        pre_state_exact_match: verdict.ok,
+                        post_victim_backrun_ok: verdict.ok,
+                        failure_reason: joined_reason,
                     });
                     continue;
                 }
@@ -1166,122 +1164,62 @@ pub fn evaluate_rule3_witness_replay(
     })
 }
 
-/// Aggregated fail-closed verdict across ALL in-window witness replays sharing `(selector, program_id)`.
-#[derive(Debug, Clone)]
+/// Fail-closed aggregated verdict across all in-window witnesses for a single `(selector, program_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InWindowProgramVerdict {
-    pub passed: bool,
+    pub ok: bool,
+    pub total_witnesses: usize,
+    pub exact_0_wei_count: usize,
+    pub failed_count: usize,
+    pub representative_edge_id: String,
+    pub representative_block_number: u64,
     pub representative_status: WitnessReplayStatus,
-    pub representative_edge_id: Option<String>,
-    pub representative_block_number: Option<u64>,
     pub failure_reasons: Vec<String>,
 }
 
-/// Fail-closed aggregation across ALL in-window witness results sharing `(selector, program_id)`.
+/// Aggregate all in-window witness results for a `(selector, program_id)` pair.
 ///
-/// Fails closed if ANY witness in `witnesses` is not `WitnessReplayStatus::ExactMatch0Wei`, recording
-/// every failing witness reason (never letting a later passing witness overwrite an earlier failure!).
+/// Strictly fail-closed: if ANY witness is not `WitnessReplayStatus::ExactMatch0Wei`,
+/// `ok` is `false`, every failing witness reason is recorded, and the first failing witness
+/// is selected as the representative outcome (never masked by a sibling `ExactMatch0Wei`).
 pub fn aggregate_in_window_program_verdict(
     witnesses: &[&InWindowWitnessResult],
 ) -> Option<InWindowProgramVerdict> {
-    let first = *witnesses.first()?;
-    let mut failed_witnesses: Vec<&InWindowWitnessResult> = Vec::new();
+    let first = witnesses.first().copied()?;
+    let mut exact_0_wei_count = 0usize;
+    let mut failed_count = 0usize;
     let mut failure_reasons = Vec::new();
+    let mut first_failed: Option<&InWindowWitnessResult> = None;
+
     for &iw in witnesses {
-        if iw.status != WitnessReplayStatus::ExactMatch0Wei {
-            failed_witnesses.push(iw);
+        if iw.status == WitnessReplayStatus::ExactMatch0Wei {
+            exact_0_wei_count += 1;
+        } else {
+            failed_count += 1;
+            if first_failed.is_none() {
+                first_failed = Some(iw);
+            }
             failure_reasons.push(format!(
                 "Rule 3 FAIL: in-window witness {} non-zero diff={} wei ({:?})",
                 iw.label, iw.diff_wei, iw.status
             ));
         }
     }
-    if let Some(&first_fail) = failed_witnesses.first() {
-        Some(InWindowProgramVerdict {
-            passed: false,
-            representative_status: first_fail.status.clone(),
-            representative_edge_id: Some(first_fail.edge_id.clone()),
-            representative_block_number: Some(first_fail.block_number),
-            failure_reasons,
-        })
-    } else {
-        Some(InWindowProgramVerdict {
-            passed: true,
-            representative_status: first.status.clone(),
-            representative_edge_id: Some(first.edge_id.clone()),
-            representative_block_number: Some(first.block_number),
-            failure_reasons: Vec::new(),
-        })
-    }
+
+    let rep = first_failed.unwrap_or(first);
+    Some(InWindowProgramVerdict {
+        ok: failed_count == 0,
+        total_witnesses: witnesses.len(),
+        exact_0_wei_count,
+        failed_count,
+        representative_edge_id: rep.edge_id.clone(),
+        representative_block_number: rep.block_number,
+        representative_status: rep.status.clone(),
+        failure_reasons,
+    })
 }
 
 /// Helper for formatting an address lowercase inside witness diagnostics.
 pub fn format_witness_address(addr: Address) -> String {
     format_addr_lower(addr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_witness(label: &str, status: WitnessReplayStatus, diff_wei: u128) -> InWindowWitnessResult {
-        InWindowWitnessResult {
-            label: label.to_string(),
-            selector: "0x022c0d9f".to_string(),
-            program_id: "v2-swap".to_string(),
-            edge_id: format!("edge-{label}"),
-            block_number: 26_708_684,
-            amount_in: "1000000".to_string(),
-            expected_amount_out: "1000".to_string(),
-            actual_amount_out: Some((1000u128.saturating_sub(diff_wei)).to_string()),
-            diff_wei: diff_wei.to_string(),
-            status,
-            executed_on_pool: "mev-hot-0".to_string(),
-        }
-    }
-
-    #[test]
-    fn rule3_multi_witness_same_program_fails_closed_when_earlier_witness_fails() {
-        let w_fail_1 = mk_witness(
-            "v2-mismatch",
-            WitnessReplayStatus::MismatchWei {
-                expected: "1000".to_string(),
-                actual: "958".to_string(),
-                diff_wei: "42".to_string(),
-            },
-            42,
-        );
-        let w_fail_2 = mk_witness(
-            "v2-revert",
-            WitnessReplayStatus::Reverted {
-                reason: "INSUFFICIENT_OUTPUT_AMOUNT".to_string(),
-            },
-            1000,
-        );
-        let w_pass = mk_witness("v2-ok", WitnessReplayStatus::ExactMatch0Wei, 0);
-
-        // Failing witness followed by passing witness MUST FAIL CLOSED!
-        let v1 = aggregate_in_window_program_verdict(&[&w_fail_1, &w_pass]).expect("non-empty");
-        assert!(!v1.passed, "later passing witness must NEVER mask earlier failure");
-        assert!(matches!(
-            v1.representative_status,
-            WitnessReplayStatus::MismatchWei { .. }
-        ));
-        assert_eq!(v1.representative_edge_id.as_deref(), Some("edge-v2-mismatch"));
-        assert_eq!(v1.failure_reasons.len(), 1);
-        assert!(v1.failure_reasons[0].contains("v2-mismatch"));
-
-        // Multiple failing witnesses + passing witness records ALL failure reasons!
-        let v2 = aggregate_in_window_program_verdict(&[&w_fail_1, &w_fail_2, &w_pass])
-            .expect("non-empty");
-        assert!(!v2.passed);
-        assert_eq!(v2.failure_reasons.len(), 2);
-        assert!(v2.failure_reasons[0].contains("v2-mismatch"));
-        assert!(v2.failure_reasons[1].contains("v2-revert"));
-
-        // All passing witnesses -> PASS!
-        let v3 = aggregate_in_window_program_verdict(&[&w_pass, &w_pass]).expect("non-empty");
-        assert!(v3.passed);
-        assert_eq!(v3.representative_status, WitnessReplayStatus::ExactMatch0Wei);
-        assert!(v3.failure_reasons.is_empty());
-    }
 }

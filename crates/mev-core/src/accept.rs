@@ -82,11 +82,12 @@ pub use rule2_funnel::{
     evaluate_rule2_quoted_edge_funnel,
 };
 pub use rule3_witness::{
-    BackrunReplayCache, CachedBackrunProof, InWindowWitnessCase, InWindowWitnessResult,
-    ProgramVerificationOutcome, ReplayStateWindow, Rule3FamilyEvaluation, Rule3WitnessReport,
-    WitnessReceiptRecord, WitnessReplayStatus, WitnessSourceIndexEntry, WitnessSourceRecord,
-    WitnessSourceStore, WitnessTxRecord, build_default_stage0_in_window_witnesses,
-    evaluate_rule3_witness_replay, probe_local_reth_head_readonly,
+    BackrunReplayCache, CachedBackrunProof, InWindowProgramVerdict, InWindowWitnessCase,
+    InWindowWitnessResult, ProgramVerificationOutcome, ReplayStateWindow, Rule3FamilyEvaluation,
+    Rule3WitnessReport, WitnessReceiptRecord, WitnessReplayStatus, WitnessSourceIndexEntry,
+    WitnessSourceRecord, WitnessSourceStore, WitnessTxRecord, aggregate_in_window_program_verdict,
+    build_default_stage0_in_window_witnesses, evaluate_rule3_witness_replay,
+    probe_local_reth_head_readonly,
 };
 pub use rule4_touch::{
     CachedRule43Proof, GlobalTouchIntegrity, LogWindowTouchMetrics, Rule4FamilyEvaluation,

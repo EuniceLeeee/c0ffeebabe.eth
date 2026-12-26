@@ -495,5 +495,94 @@ fn stage6_5_3_unit_graph_physics_claim_conservation_and_0cu_loopback_guard() -> 
     let d: WitnessReplayStatus = serde_json::from_str(&s).map_err(|e| format!("de: {e}"))?;
     assert_eq!(st, d);
 
+    // 5. Rule 3 multi-witness fail-closed aggregation (a later ExactMatch0Wei MUST NOT mask an earlier failure)
+    let mk_witness = |label: &str, edge_id: &str, status: WitnessReplayStatus, diff_wei: u128| {
+        mev_core::accept::InWindowWitnessResult {
+            label: label.to_string(),
+            selector: "0x022c0d9f".to_string(),
+            program_id: "v2-swap".to_string(),
+            edge_id: edge_id.to_string(),
+            block_number: 26_708_786,
+            amount_in: "1000".to_string(),
+            expected_amount_out: "2000".to_string(),
+            actual_amount_out: if diff_wei == 0 {
+                Some("2000".to_string())
+            } else {
+                Some((2000u128.saturating_sub(diff_wei)).to_string())
+            },
+            diff_wei: diff_wei.to_string(),
+            executed_on_pool: "HOT_POOL".to_string(),
+            status,
+        }
+    };
+
+    assert!(mev_core::accept::aggregate_in_window_program_verdict(&[]).is_none());
+
+    let w_pass_1 = mk_witness("w-pass-1", "edge-1", WitnessReplayStatus::ExactMatch0Wei, 0);
+    let w_pass_2 = mk_witness("w-pass-2", "edge-2", WitnessReplayStatus::ExactMatch0Wei, 0);
+    let w_mismatch = mk_witness(
+        "w-mismatch",
+        "edge-bad-1",
+        WitnessReplayStatus::MismatchWei {
+            expected: "2000".to_string(),
+            actual: "1993".to_string(),
+            diff_wei: "7".to_string(),
+        },
+        7,
+    );
+    let w_revert = mk_witness(
+        "w-revert",
+        "edge-bad-2",
+        WitnessReplayStatus::Reverted {
+            reason: "execution reverted".to_string(),
+        },
+        2000,
+    );
+
+    // [fail, pass] -> MUST fail closed and surface the failing witness!
+    let v_fail_then_pass =
+        mev_core::accept::aggregate_in_window_program_verdict(&[&w_mismatch, &w_pass_1])
+            .ok_or_else(|| "expected verdict".to_string())?;
+    assert!(!v_fail_then_pass.ok);
+    assert_eq!(v_fail_then_pass.exact_0_wei_count, 1);
+    assert_eq!(v_fail_then_pass.failed_count, 1);
+    assert_eq!(v_fail_then_pass.representative_edge_id, "edge-bad-1");
+    assert_eq!(v_fail_then_pass.failure_reasons.len(), 1);
+    assert!(v_fail_then_pass.failure_reasons[0].contains("w-mismatch"));
+
+    // [pass, fail] -> MUST fail closed!
+    let v_pass_then_fail =
+        mev_core::accept::aggregate_in_window_program_verdict(&[&w_pass_1, &w_revert])
+            .ok_or_else(|| "expected verdict".to_string())?;
+    assert!(!v_pass_then_fail.ok);
+    assert_eq!(v_pass_then_fail.representative_edge_id, "edge-bad-2");
+    assert!(matches!(
+        v_pass_then_fail.representative_status,
+        WitnessReplayStatus::Reverted { .. }
+    ));
+
+    // [fail1, fail2] -> records ALL failed witness reasons!
+    let v_both_fail =
+        mev_core::accept::aggregate_in_window_program_verdict(&[&w_mismatch, &w_revert])
+            .ok_or_else(|| "expected verdict".to_string())?;
+    assert!(!v_both_fail.ok);
+    assert_eq!(v_both_fail.failed_count, 2);
+    assert_eq!(v_both_fail.failure_reasons.len(), 2);
+    assert!(v_both_fail.failure_reasons[0].contains("w-mismatch"));
+    assert!(v_both_fail.failure_reasons[1].contains("w-revert"));
+
+    // [pass1, pass2] -> passes cleanly!
+    let v_all_pass =
+        mev_core::accept::aggregate_in_window_program_verdict(&[&w_pass_1, &w_pass_2])
+            .ok_or_else(|| "expected verdict".to_string())?;
+    assert!(v_all_pass.ok);
+    assert_eq!(v_all_pass.exact_0_wei_count, 2);
+    assert_eq!(v_all_pass.failed_count, 0);
+    assert_eq!(
+        v_all_pass.representative_status,
+        WitnessReplayStatus::ExactMatch0Wei
+    );
+    assert!(v_all_pass.failure_reasons.is_empty());
+
     Ok(())
 }
