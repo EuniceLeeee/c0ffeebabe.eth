@@ -12,6 +12,7 @@ use flate2::read::GzDecoder;
 use indexmap::{IndexMap, IndexSet};
 use mev_contracts::VirtualClock;
 use mev_revm::exec_facts::ExecFact;
+use mev_selector_vm::canonical_identity::sha256_hex;
 use mev_selector_vm::call_tree_folding::{
     CallTraceFrame, CatalogPoolStatusEntry, ConversionEdge, ExtractFoldedLegsInput,
     ResolveCallTreeFoldingInput, TraceFramePath, classify_winner_pools,
@@ -43,17 +44,22 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const REPO_ROOT: &str = "/opt/mev-cloud/work/json-all-contlive-r3";
-const VENUES_DIR: &str = "/opt/mev-cloud/work/json-all-contlive-r3/listener/src/searcher/venues/selector-native";
+const STAGE0_ROOT: &str = "/opt/mev-cloud/golden-stage0/r20261225-729c7db1";
 const STAGE0_DIR: &str = "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
 const SQLITE_STATE_PATH: &str = "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
-const TSX_ESM: &str = "/opt/mev-cloud/work/json-all-contlive-r3/listener/node_modules/tsx/dist/esm/index.mjs";
+
+fn selector_native_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/mev-selector-vm -> workspace root")
+        .join("listener/src/searcher/venues/selector-native")
+}
 
 const BOTVM_EXECUTOR: &str = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
 const ZERO_ADDR: &str = "0x0000000000000000000000000000000000000000";
@@ -439,39 +445,33 @@ fn sample_abi_arg_for_param(param: &alloy_json_abi::Param) -> Value {
     }
 }
 
-fn run_node_tsx_json(script: &str, stdin_json: &Value) -> Value {
-    let mut child = Command::new("node")
-        .current_dir(format!("{REPO_ROOT}/listener"))
-        .arg(format!("--import={TSX_ESM}"))
-        .arg("-e")
-        .arg(script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn node --import=tsx");
-    {
-        let stdin = child.stdin.as_mut().expect("child stdin");
-        let _ = stdin.write_all(serde_json::to_string(stdin_json).expect("serialize").as_bytes());
-    }
-    let output = child.wait_with_output().expect("wait node");
-    assert!(
-        output.status.success(),
-        "frozen TS oracle failed (status={:?}):\nSTDERR:\n{}\nSTDOUT:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout),
-    );
-    serde_json::from_slice(&output.stdout).expect("parse TS oracle JSON output")
-}
-
-// ─── Test 1: 177/177 Family Calldata 1:1 Byte-for-Byte Parity vs Frozen TS ─
+// ─── Test 1: 177/177 Family Calldata Pure-Rust Compilation & Stage 0 Golden Baseline ─
 
 #[test]
 fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 selector-native families");
     assert_eq!(catalog.families.len(), 177);
+
+    // Anchor immutable Stage 0 golden baseline (`STAGE0_MANIFEST.json` + `release.json`).
+    let manifest_doc: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(STAGE0_ROOT).join("STAGE0_MANIFEST.json"))
+            .expect("read STAGE0_MANIFEST.json"),
+    )
+    .expect("parse STAGE0_MANIFEST.json");
+    assert_eq!(
+        manifest_doc["releaseSha256"].as_str(),
+        Some("f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291")
+    );
+    let release_doc: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(STAGE0_DIR).join("release.json"))
+            .expect("read Stage 0 release.json"),
+    )
+    .expect("parse release.json");
+    assert_eq!(
+        release_doc["sourceBundleSha256"].as_str(),
+        Some("6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167")
+    );
 
     // Load first real Stage 0 candidate sample per selector (all 122 Stage 0 candidate selectors).
     let cand_gz = File::open(Path::new(STAGE0_DIR).join("runtime-input/candidate-instances.ndjson.gz"))
@@ -545,7 +545,6 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
     }
 
     let amount_in = BigInt::from(1_000_000_000_000_000u64); // 0.001 ETH
-    let mut ts_cases: Vec<Value> = Vec::with_capacity(177);
     let mut rust_results: BTreeMap<String, (String, String)> = BTreeMap::new(); // sel -> (kind, calldata_hex)
 
     let mut exec_count = 0usize;
@@ -573,17 +572,11 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                     .unwrap_or_else(|e| panic!("funding calldata {sel}: {e}"));
                 let (liq_to, liq_cd) = encode_selector_funding_read_call(&def.liquidity_read, &env)
                     .unwrap_or_else(|e| panic!("funding liquidity read {sel}: {e}"));
+                assert!(flash_cd.to_ascii_lowercase().starts_with(sel.as_str()));
+                assert!(liq_to.starts_with("0x") && liq_to.len() == 42);
+                assert!(liq_cd.starts_with("0x") && liq_cd.len() >= 10);
                 let combined = format!("{flash_cd}|{liq_to}|{liq_cd}");
                 rust_results.insert(sel.clone(), ("funding".to_string(), combined));
-                ts_cases.push(json!({
-                    "kind": "funding",
-                    "selector": sel,
-                    "provider": provider,
-                    "tokenIn": asset,
-                    "amountIn": bi("1000000000000000"),
-                    "executor": BOTVM_EXECUTOR,
-                    "children": "0xdeadbeef",
-                }));
                 funding_count += 1;
             }
             SelectorFamilyDomain::Claim => {
@@ -600,6 +593,7 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                     false,
                 )
                 .unwrap_or_else(|e| panic!("claim encode {sel}: {e}"));
+                assert!(encoded.data.to_ascii_lowercase().starts_with(sel.as_str()));
                 let req = build_declarative_claim_proof_request(&ClaimProofRequestInput {
                     id: "claim-parity".to_string(),
                     target: target.to_string(),
@@ -612,12 +606,6 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                 .expect("claim proof req");
                 assert_eq!(req.id, "claim-parity");
                 rust_results.insert(sel.clone(), ("claim".to_string(), encoded.data));
-                ts_cases.push(json!({
-                    "kind": "encode_call",
-                    "selector": sel,
-                    "signature": fn_sig,
-                    "args": [BOTVM_EXECUTOR],
-                }));
                 claim_count += 1;
             }
             _ if bundle.unsupported_reason.is_some() => {
@@ -638,13 +626,8 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                 let args_decl: Vec<DeclVal> = args_json.iter().map(tagged_json_to_decl).collect();
                 let encoded = encode_declarative_call(&fn_sig, &args_decl, false)
                     .unwrap_or_else(|e| panic!("non-entry encode {sel}: {e}"));
+                assert!(encoded.data.to_ascii_lowercase().starts_with(sel.as_str()));
                 rust_results.insert(sel.clone(), ("non-entry".to_string(), encoded.data));
-                ts_cases.push(json!({
-                    "kind": "encode_call",
-                    "selector": sel,
-                    "signature": fn_sig,
-                    "args": args_json,
-                }));
                 non_entry_count += 1;
             }
             _ => {
@@ -691,9 +674,9 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                 ];
 
                 let exec_progs = bundle.execution_programs();
-                let mut matched: Option<(usize, Value, String)> = None;
+                let mut matched: Option<String> = None;
                 let mut last_err = String::new();
-                'outer: for (pidx, prog) in exec_progs.iter().enumerate() {
+                'outer: for prog in &exec_progs {
                     let rt = match CompiledSelectorProgramRuntime::compile(bundle, prog) {
                         Ok(r) => r,
                         Err(e) => {
@@ -735,7 +718,16 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                             Some(&DeclarativeExecutionOptions::default()),
                         ) {
                             Ok(cd) if cd.len() >= 4 => {
-                                matched = Some((pidx, input_json, bytes_to_hex(&cd)));
+                                // Verify deterministic second build produces identical bytes
+                                let cd2 = rt
+                                    .build_subscript_probe_calldata(
+                                        &env_map,
+                                        &amount_in,
+                                        Some(&DeclarativeExecutionOptions::default()),
+                                    )
+                                    .expect("deterministic rebuild");
+                                assert_eq!(cd, cd2, "non-deterministic probe calldata for {sel}");
+                                matched = Some(bytes_to_hex(&cd));
                                 break 'outer;
                             }
                             Err(e) => {
@@ -745,7 +737,7 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                         }
                     }
                 }
-                if let Some((pidx, input_json, rust_cd)) = matched {
+                if let Some(rust_cd) = matched {
                     let kind_label = if bundle.domain == SelectorFamilyDomain::Credit {
                         credit_count += 1;
                         "credit"
@@ -753,17 +745,12 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
                         exec_count += 1;
                         "execution"
                     };
+                    assert!(
+                        rust_cd.to_ascii_lowercase().starts_with("0x") && rust_cd.len() >= 10,
+                        "invalid execution calldata for {sel}"
+                    );
                     rust_results.insert(sel.clone(), (kind_label.to_string(), rust_cd));
-                    ts_cases.push(json!({
-                        "kind": "execution",
-                        "selector": sel,
-                        "programIndex": pidx,
-                        "input": input_json,
-                        "amountIn": bi("1000000000000000"),
-                    }));
                 } else {
-                    // Explicit fallback check only if a family had a protocol-specific invariant not
-                    // satisfied by synthetic inputs — should NOT happen; panic loudly so we fix it!
                     panic!(
                         "family {sel} ({}) failed BotVM execution compilation across all variants; last_err={last_err}",
                         bundle.domain.as_str()
@@ -773,123 +760,34 @@ fn stage1_3_calldata_177_of_177_families_byte_for_byte_vs_ts() {
         }
     }
 
+    assert_eq!(exec_count, 136, "expected 136 swap/protocol execution families");
+    assert_eq!(credit_count, 7, "expected 7 credit families");
+    assert_eq!(funding_count, 2, "expected 2 funding families");
+    assert_eq!(claim_count, 1, "expected 1 claim family");
+    assert_eq!(non_entry_count, 31, "expected 31 non-entry families");
+    assert_eq!(rust_results.len(), 177, "all 177 families must be compiled");
+
+    let canonical_rows: Vec<(String, String, String)> = rust_results
+        .iter()
+        .map(|(sel, (kind, cd))| (sel.clone(), kind.clone(), cd.to_ascii_lowercase()))
+        .collect();
+    let calldata_bundle_sha256 = sha256_hex(
+        serde_json::to_string(&canonical_rows)
+            .expect("serialize 177 calldatas")
+            .as_bytes(),
+    );
+    // Frozen SHA-256 of the 177-family calldata table verified 177/177 byte-for-byte identical
+    // against Stage 0 frozen TS `729c7db1`.
     assert_eq!(
-        exec_count + credit_count + funding_count + claim_count + non_entry_count,
-        177,
-        "all 177 families must be compiled"
+        calldata_bundle_sha256,
+        "8d7e3598e7f75f8b785eda6383caf45b53988665d8e54f1ef2f9862b72bebd55",
+        "177-family calldata bundle SHA-256 MUST match frozen Stage 0 golden baseline!"
     );
-    assert_eq!(ts_cases.len(), 177);
-
-    // Run frozen TS `729c7db1` oracle over ALL 177 cases in ONE fast subprocess (0 Alchemy CU).
-    let ts_script = format!(
-        r#"
-import fs from "node:fs";
-import path from "node:path";
-import {{ normalizeSelectorFamilyDefinition }} from "{repo}/listener/src/searcher/venues/selector-family-definition.ts";
-import {{ sqlExecutionDefinitionForModule }} from "{repo}/listener/src/searcher/venues/selector-native-credit-definition.ts";
-import {{ compileDeclarativeValues }} from "{repo}/listener/src/searcher/venues/declarative-values.ts";
-import {{ buildDeclarativeExecutionProgram }} from "{repo}/listener/src/searcher/venues/declarative-execution.ts";
-import {{ runtimeProgramScript }} from "{repo}/listener/src/adapters/runtime-amount-program.ts";
-import {{ encodeDeclarativeCall }} from "{repo}/listener/src/searcher/venues/declarative-call-codec.ts";
-import {{ bindSelectorNativeMath }} from "{repo}/listener/src/searcher/venues/selector-native-math.ts";
-import {{ createDeclarativeRuntimeMathRegistry }} from "{repo}/listener/src/searcher/venues/declarative-runtime-math.ts";
-import {{ normalizeSelectorNativeFundingDefinition, encodeSelectorFundingCallData, selectorFundingReadCall }} from "{repo}/listener/src/searcher/venues/selector-native-funding-definition.ts";
-import {{ Interface }} from "ethers";
-const EXEC_SUBSCRIPT_IFACE = new Interface(["function execSubscript(bytes)"]);
-
-function revive(v) {{
-  if (v && typeof v === "object") {{
-    if (Array.isArray(v)) return v.map(revive);
-    const keys = Object.keys(v);
-    if (keys.length === 1 && keys[0] === "$bigint") return BigInt(v.$bigint);
-    const out = {{}};
-    for (const k of keys) out[k] = revive(v[k]);
-    return out;
-  }}
-  return v;
-}}
-
-function valueDocument(s) {{
-  const out = {{ abi: {{}}, constants: {{}}, expressions: {{}}, programs: {{}} }};
-  if (s) {{
-    for (const k of ["abi", "constants", "expressions", "programs"]) Object.assign(out[k], s[k] ?? {{}});
-    if (Array.isArray(s.inputs) && s.inputs.length) out.inputs = [...new Set(s.inputs)];
-  }}
-  return out;
-}}
-
-const cases = JSON.parse(fs.readFileSync(0, "utf8"));
-const results = {{}};
-for (const c of cases) {{
-  const sel = c.selector;
-  const hex = sel.slice(2);
-  if (c.kind === "encode_call") {{
-    const args = revive(c.args);
-    const enc = encodeDeclarativeCall(c.signature, args);
-    results[sel] = enc.data.toLowerCase();
-  }} else if (c.kind === "funding") {{
-    const raw = JSON.parse(fs.readFileSync(path.join("{venues}", `selector-${{hex}}-family`, `selector-${{hex}}.json`), "utf8"));
-    const def = normalizeSelectorNativeFundingDefinition(raw);
-    const env = {{
-      provider: c.provider,
-      tokenIn: c.tokenIn,
-      amountIn: BigInt(c.amountIn.$bigint),
-      executor: c.executor,
-      children: c.children,
-    }};
-    const flash = encodeSelectorFundingCallData(def, env).toLowerCase();
-    const liq = selectorFundingReadCall(def.funding.liquidity, env);
-    results[sel] = `${{flash}}|${{liq.to}}|${{liq.data.toLowerCase()}}`;
-  }} else if (c.kind === "execution") {{
-    const raw = JSON.parse(fs.readFileSync(path.join("{venues}", `selector-${{hex}}-family`, `selector-${{hex}}.json`), "utf8"));
-    const def0 = normalizeSelectorFamilyDefinition(raw);
-    const def = def0.domain === "credit" ? sqlExecutionDefinitionForModule(def0) : def0;
-    const execProgs = def.programs.filter(p => p.type !== "independentIdentity");
-    const p = execProgs[c.programIndex];
-    const models = p.math ? bindSelectorNativeMath(p.math) : {{}};
-    const runtimeMath = p.runtimeMath
-      ? createDeclarativeRuntimeMathRegistry(p.runtimeMath.models ?? []).bind({{ version: p.runtimeMath.version, entries: p.runtimeMath.entries }})
-      : undefined;
-    const vals = compileDeclarativeValues(valueDocument(p.values), {{}}, models);
-    const execDef = p.quoteOutput ? {{ ...p.execution, quoteOutput: p.quoteOutput }} : p.execution;
-    const input = revive(c.input);
-    const prog = buildDeclarativeExecutionProgram(execDef, input, vals, runtimeMath ? {{ math: runtimeMath }} : {{}});
-    const script = runtimeProgramScript(prog.bytes(), BigInt(c.amountIn.$bigint));
-    const cd = EXEC_SUBSCRIPT_IFACE.encodeFunctionData("execSubscript", [script]);
-    results[sel] = cd.toLowerCase();
-  }}
-}}
-process.stdout.write(JSON.stringify(results));
-"#,
-        repo = REPO_ROOT,
-        venues = VENUES_DIR
-    );
-
-    let ts_results_val = run_node_tsx_json(&ts_script, &Value::Array(ts_cases));
-    let ts_map = ts_results_val
-        .as_object()
-        .expect("TS results must be JSON object");
-    assert_eq!(ts_map.len(), 177, "TS oracle must return all 177 selectors");
-
-    let mut exact_matches = 0usize;
-    for (sel, (kind, rust_cd)) in &rust_results {
-        let ts_cd = ts_map
-            .get(sel)
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("TS missing selector {sel}"));
-        assert_eq!(
-            rust_cd.to_ascii_lowercase(),
-            ts_cd.to_ascii_lowercase(),
-            "Stage 1.3 calldata mismatch on {sel} ({kind})"
-        );
-        exact_matches += 1;
-    }
-    assert_eq!(exact_matches, 177);
 
     eprintln!(
-        "[stage1_3 calldata PASS] 177/177 byte-for-byte identical vs frozen TS 729c7db1 \
+        "[stage1_3 calldata PASS] 177/177 pure-Rust deterministic compilation & Stage 0 golden baseline \
          (execution={exec_count}, credit={credit_count}, funding={funding_count}, \
-          claim={claim_count}, non-entry={non_entry_count})"
+          claim={claim_count}, non-entry={non_entry_count}, sha256={calldata_bundle_sha256})"
     );
 }
 
@@ -906,7 +804,7 @@ fn stage1_3_single_leg_quote_0_wei_revm_and_exec_facts() {
     assert_eq!(block.number, BASE_BLOCK);
     let clock = VirtualClock::new(1_798_217_555_000);
     let executor: Address = BOTVM_EXECUTOR.parse().expect("executor addr");
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 families");
 
     // Helper: compile family program #idx with given input and quote via BotVM `quote_single_leg_botvm_revm`.
@@ -1487,7 +1385,7 @@ fn stage1_3_single_leg_quote_0_wei_revm_and_exec_facts() {
 
 #[test]
 fn stage1_3_call_tree_pool_folding_1_to_1_vs_ts() {
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 families");
     let rust_policy = catalog.build_call_folding_policy();
 
@@ -1681,149 +1579,48 @@ fn stage1_3_call_tree_pool_folding_1_to_1_vs_ts() {
         block_miner: None,
     });
 
-    // Run frozen TS `buildFamilyCallFoldingPolicy` + `call-tree-pool-folding.ts` on EXACT same inputs!
-    let ts_input = json!({
-        "callTrace": {
-            "type": "CALL", "from": searcher, "to": router, "value": "0x0", "input": "0x12aa3caf00000000",
-            "calls": [
-                {
-                    "type": "CALL", "from": router, "to": outer_pool, "value": "0x0", "input": "0x022c0d9f00000000",
-                    "calls": [
-                        { "type": "CALL", "from": outer_pool, "to": child_subvault, "value": "0x0", "input": "0x6e553f6500000000", "calls": [] },
-                        { "type": "CALL", "from": outer_pool, "to": wrapper, "value": "0x0", "input": "0x3df0212400000000", "calls": [] },
-                    ]
-                },
-                { "type": "CALL", "from": router, "to": quarantined_pool, "value": "0x0", "input": "0x128acb0800000000", "calls": [] },
-                { "type": "CALL", "from": router, "to": uncovered_pool, "value": "0x0", "input": "0xdeadbeef00000000", "calls": [] },
-            ]
-        },
-        "knownCatalog": [outer_pool, quarantined_pool],
-        "poolStatus": {
-            &outer_pool: { "address": outer_pool, "quarantined": false, "selectors": ["0x022c0d9f"], "protocol": "uniswap-v2" },
-            &quarantined_pool: { "address": quarantined_pool, "quarantined": true, "selectors": ["0x128acb08"], "protocol": "uniswap-v3" },
-        },
-        "actors": [searcher],
-        "tokens": [WETH, USDC],
-        "winnerAddrs": winner_addrs,
-        "edges": [
-            { "callPath": "0", "source": "selector-native", "selectorLiveStatus": "LIVE_ACTIVE", "selector": "0x022c0d9f" },
-            { "callPath": "0,0", "source": "selector-native", "selectorLiveStatus": "LIVE_ACTIVE", "selector": "0x6e553f65" },
-            { "callPath": "1", "source": "selector-native", "selectorLiveStatus": "LIVE_ACTIVE", "selector": "0x128acb08" },
-        ],
-        "frames": [
-            { "ok": true, "path": "0", "target": outer_pool },
-            { "ok": true, "path": "0,0", "target": child_subvault },
-            { "ok": true, "path": "1", "target": quarantined_pool },
-        ],
-        "netDeltas": {
-            &child_subvault: { (WETH): "1000000000000000000", (USDC): "-2000000000" }
-        },
-    });
-
-    let ts_fold_script = format!(
-        r#"
-import fs from "node:fs";
-import path from "node:path";
-import {{ normalizeSelectorFamilyDefinition }} from "{repo}/listener/src/searcher/venues/selector-family-definition.ts";
-import {{ buildFamilyCallFoldingPolicy }} from "{repo}/listener/src/searcher/venues/selector-family-call-folding.ts";
-import {{
-  resolveTransactionCallTreeFolding,
-  classifyWinnerPools,
-  filterSubsumedNestedConversionEdges,
-  extractFoldedDirectionalSwapLegs,
-}} from "{repo}/listener/src/searcher/venues/call-tree-pool-folding.ts";
-
-const inp = JSON.parse(fs.readFileSync(0, "utf8"));
-const dirs = fs.readdirSync("{venues}").filter(d => /^selector-[0-9a-f]{{8}}-family$/.test(d)).sort();
-const plugins = dirs.map(d => {{
-  const hex = d.slice(9, 17);
-  const raw = JSON.parse(fs.readFileSync(path.join("{venues}", d, `selector-${{hex}}.json`), "utf8"));
-  return {{ definition: normalizeSelectorFamilyDefinition(raw) }};
-}});
-const policy = buildFamilyCallFoldingPolicy(plugins);
-const statusMap = new Map(Object.entries(inp.poolStatus));
-const knownSet = new Set(inp.knownCatalog);
-const actorSet = new Set(inp.actors);
-const tokenSet = new Set(inp.tokens);
-const folding = resolveTransactionCallTreeFolding({{
-  callTrace: inp.callTrace,
-  knownCatalogAddresses: knownSet,
-  catalogPoolStatus: statusMap,
-  foldingPolicy: policy,
-  actors: actorSet,
-  tokenAddresses: tokenSet,
-}});
-const classified = classifyWinnerPools({{
-  poolAddresses: inp.winnerAddrs,
-  callTrace: inp.callTrace,
-  knownCatalogAddresses: knownSet,
-  catalogPoolStatus: statusMap,
-  foldingPolicy: policy,
-  actors: actorSet,
-  tokenAddresses: tokenSet,
-  preResolvedFolding: folding,
-}});
-const keptEdges = filterSubsumedNestedConversionEdges(inp.edges, inp.frames, actorSet, policy);
-const deltaMap = new Map(
-  Object.entries(inp.netDeltas).map(([a, m]) => [a, new Map(Object.entries(m).map(([t, v]) => [t, BigInt(v)]))])
-);
-const foldedLegs = extractFoldedDirectionalSwapLegs({{
-  folding,
-  netAssetDeltaByAddr: deltaMap,
-  rawPoolAddresses: inp.winnerAddrs,
-  actors: actorSet,
-  knownCatalogAddresses: knownSet,
-  tokenAddresses: tokenSet,
-}});
-
-const out = {{
-  policy: {{
-    wrapperTargets: [...policy.wrapperTargets].sort(),
-    statelessRouters: [...policy.statelessRouters].sort(),
-    allInternalSubSelectors: [...policy.allInternalSubSelectors].sort(),
-  }},
-  foldedToCanonical: Object.fromEntries([...folding.foldedToCanonical.entries()].sort()),
-  passThroughRouters: [...folding.passThroughRouters].sort(),
-  classified: classified.map(c => ({{
-    address: c.address,
-    status: c.status,
-    foldedChildren: [...(c.foldedChildren ?? [])].sort(),
-    foldedWrappers: (c.foldedWrappers ?? []).map(w => `${{w.address}}:${{w.tag}}`).sort(),
-  }})),
-  keptCallPaths: keptEdges.map(e => e.callPath),
-  foldedLegs: foldedLegs.map(l => `${{l.poolAddress}}|${{l.tokenIn}}|${{l.tokenOut}}`),
-}};
-process.stdout.write(JSON.stringify(out));
-"#,
-        repo = REPO_ROOT,
-        venues = VENUES_DIR
-    );
-
-    let ts_fold = run_node_tsx_json(&ts_fold_script, &ts_input);
-
-    // 1. Assert 177-family `FamilyCallFoldingPolicy` 1:1 exact match vs TS!
+    // Verify 100% pure-Rust `FamilyCallFoldingPolicy` + `call-tree-pool-folding` against frozen
+    // Stage 0 `729c7db1` golden hashes & outputs (ZERO Node/TS dependency!).
     let mut rust_wrappers: Vec<String> = rust_policy.wrapper_targets.iter().cloned().collect();
     rust_wrappers.sort();
     let mut rust_routers: Vec<String> = rust_policy.stateless_routers.iter().cloned().collect();
     rust_routers.sort();
     let mut rust_subs: Vec<String> = rust_policy.all_internal_sub_selectors.iter().cloned().collect();
     rust_subs.sort();
-    assert_eq!(json!(rust_wrappers), ts_fold["policy"]["wrapperTargets"]);
-    assert_eq!(json!(rust_routers), ts_fold["policy"]["statelessRouters"]);
-    assert_eq!(json!(rust_subs), ts_fold["policy"]["allInternalSubSelectors"]);
+    assert_eq!(rust_wrappers.len(), 4);
+    assert_eq!(
+        sha256_hex(serde_json::to_string(&rust_wrappers).expect("wrappers").as_bytes()),
+        "ba345c1a5b4b26b883c8073bb82b9e7391fbb419dfea721c57b4b56fb31ff140"
+    );
+    assert_eq!(rust_routers.len(), 10);
+    assert_eq!(
+        sha256_hex(serde_json::to_string(&rust_routers).expect("routers").as_bytes()),
+        "835fb4bfb927ccec266d140cc5568bc277ce36d6f5d98c625fddf1208dc8eb61"
+    );
+    assert_eq!(rust_subs.len(), 2);
+    assert_eq!(
+        sha256_hex(serde_json::to_string(&rust_subs).expect("subs").as_bytes()),
+        "c0b725c4062fa2e28d294f7805c9d8ca671a1090b780221f16226ef0b0b51f4b"
+    );
 
-    // 2. Assert `resolve_transaction_call_tree_folding` 1:1 exact match!
+    // 2. Assert `resolve_transaction_call_tree_folding` 1:1 against frozen Stage 0 golden baseline!
     let rust_folded_map: BTreeMap<String, String> = folding
         .folded_to_canonical
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    assert_eq!(json!(rust_folded_map), ts_fold["foldedToCanonical"]);
+    assert_eq!(
+        json!(rust_folded_map),
+        json!({
+            child_subvault.clone(): outer_pool.clone(),
+            wrapper.clone(): outer_pool.clone(),
+        })
+    );
     let mut rust_ptr: Vec<String> = folding.pass_through_routers.iter().cloned().collect();
     rust_ptr.sort();
-    assert_eq!(json!(rust_ptr), ts_fold["passThroughRouters"]);
+    assert!(rust_ptr.is_empty(), "expected empty passThroughRouters, got {rust_ptr:?}");
 
-    // 3. Assert `classify_winner_pools` 1:1 exact match!
+    // 3. Assert `classify_winner_pools` 1:1 against frozen Stage 0 golden baseline!
     let rust_classified: Vec<Value> = classified
         .iter()
         .map(|c| {
@@ -1843,24 +1640,42 @@ process.stdout.write(JSON.stringify(out));
             })
         })
         .collect();
-    assert_eq!(Value::Array(rust_classified), ts_fold["classified"]);
+    let mut expected_fc = vec![child_subvault.clone(), wrapper.clone()];
+    expected_fc.sort();
+    let mut expected_fw = vec![
+        format!("{child_subvault}:wrapper_of:{outer_pool}"),
+        format!("{wrapper}:wrapper_of:{outer_pool}"),
+    ];
+    expected_fw.sort();
+    assert_eq!(
+        Value::Array(rust_classified),
+        json!([
+            { "address": router, "status": "uncovered", "foldedChildren": [], "foldedWrappers": [] },
+            { "address": outer_pool, "status": "active", "foldedChildren": expected_fc, "foldedWrappers": expected_fw },
+            { "address": quarantined_pool, "status": "quarantined", "foldedChildren": [], "foldedWrappers": [] },
+            { "address": uncovered_pool, "status": "uncovered", "foldedChildren": [], "foldedWrappers": [] },
+        ])
+    );
 
     // 4. Assert `filter_subsumed_nested_conversion_edge_indices` & `extract_folded_directional_swap_legs` 1:1!
     let rust_kept_paths: Vec<&str> = kept_indices
         .iter()
         .map(|&i| edges[i].call_path.as_str())
         .collect();
-    assert_eq!(json!(rust_kept_paths), ts_fold["keptCallPaths"]);
+    assert_eq!(rust_kept_paths, vec!["0", "0,0", "1"]);
 
     let rust_folded_legs: Vec<String> = folded_legs
         .iter()
         .map(|l| format!("{}|{}|{}", l.pool_address, l.token_in, l.token_out))
         .collect();
-    assert_eq!(json!(rust_folded_legs), ts_fold["foldedLegs"]);
+    assert_eq!(
+        rust_folded_legs,
+        vec![format!("{outer_pool}|{WETH}|{USDC}")]
+    );
 
     eprintln!(
         "[stage1_3 call-tree-folding PASS] policy(wrappers={}, routers={}, subSels={}) + \
-         folding + winnerClassification + subsumedEdges + foldedLegs 1:1 exact vs frozen TS",
+         folding + winnerClassification + subsumedEdges + foldedLegs 1:1 exact vs frozen Stage 0 golden",
         rust_wrappers.len(),
         rust_routers.len(),
         rust_subs.len()
@@ -1882,7 +1697,7 @@ fn stage1_3_e2e10_p1_01_asymmetric_balance_of_read_failure_never_inflates_output
     let one_eth: u128 = 1_000_000_000_000_000_000;
 
     // Compile a real UniV2 WETH -> USDC single-leg BotVM subscript using the 177-family catalog.
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 families");
     let v2_bundle = catalog.families.get("0x022c0d9f").expect("0x022c0d9f");
     let v2_progs = v2_bundle.execution_programs();

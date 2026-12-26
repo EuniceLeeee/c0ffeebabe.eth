@@ -1,12 +1,85 @@
-import { isRpcThrottleError } from "./rpc-throttle-guard.js";
-import type { PhysicalHit, PoolTouchCounts } from "./sql-pool-touch-counts.js";
-import type { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
-import type { UnifiedObservation } from "./venues/adapter-family-plugin.js";
-import { settlementAssetRankingActors } from "./venues/settlement-asset-ranking-activity.js";
+type RpcErrorShape = { code?: unknown; data?: unknown; message?: unknown };
+function getEthersCallRpcError(error: unknown): RpcErrorShape | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const item = error as { code?: unknown; info?: { error?: unknown; payload?: { method?: unknown } } };
+  const method = item.info?.payload?.method;
+  const inner = item.info?.error;
+  return item.code === "CALL_EXCEPTION" && (method === "eth_call" || method === "eth_estimateGas") &&
+    inner !== null && typeof inner === "object" ? inner as RpcErrorShape : undefined;
+}
+function isRpcThrottleError(error: unknown): boolean {
+  let cause: unknown = error;
+  for (let depth = 0; depth < 8 && cause; depth++) {
+    const item = cause as { code?: unknown; data?: unknown; status?: unknown; statusCode?: unknown; message?: unknown; cause?: unknown };
+    const rpcError = getEthersCallRpcError(cause);
+    if (rpcError !== undefined) { cause = rpcError; continue; }
+    if (item.code === 3 || item.code === "CALL_EXCEPTION" ||
+        (item.code === -32000 && typeof item.data === "string" && /^0x[0-9a-f]*$/i.test(item.data))) return false;
+    if (item.code === 429 || item.status === 429 || item.statusCode === 429) return true;
+    const message = typeof item.message === "string" ? item.message : String(cause);
+    if (/\bexecution revert(?:ed)?\b/i.test(message)) { cause = item.cause; continue; }
+    if (/\bHTTP[ :]+429\b|\btoo many requests\b|\brate.?limit\b|(?:compute units|throughput|quota).*(?:exceed|limit|capacity)/i.test(message) ||
+        /\b(?:quota|compute[ -]units?)\b.*\b(?:exhaust(?:ed|ion)|deplet(?:ed|ion))\b/i.test(message)) return true;
+    cause = item.cause;
+  }
+  return false;
+}
 
+const RANK_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const RANK_APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+const RANK_DEPOSIT_TOPIC = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
+const RANK_WITHDRAWAL_TOPIC = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
+const RANK_WETH_ADDR = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+function settlementAssetRankingActors(log: { address: string; topics: readonly string[]; data: string }): readonly string[] | { readonly possibleSupplyHolder: string } | null {
+  const [topic, ...words] = log.topics;
+  if (!/^0x[0-9a-f]{64}$/i.test(log.data) || !words.every(w => /^0x0{24}[0-9a-f]{40}$/i.test(w))) return null;
+  const owners = words.map(w => "0x" + w.slice(-40).toLowerCase());
+  const t = topic?.toLowerCase();
+  if (owners.some(a => /^0x0{40}$/.test(a))) {
+    const nonzero = owners.filter(a => !/^0x0{40}$/.test(a));
+    return t === RANK_TRANSFER_TOPIC && owners.length === 2 && nonzero.length === 1 ? { possibleSupplyHolder: nonzero[0]! } : null;
+  }
+  if ((t === RANK_TRANSFER_TOPIC || t === RANK_APPROVAL_TOPIC) && owners.length === 2) return owners;
+  if (log.address.toLowerCase() === RANK_WETH_ADDR && (t === RANK_DEPOSIT_TOPIC || t === RANK_WITHDRAWAL_TOPIC) && owners.length === 1) return owners;
+  return null;
+}
+
+export interface PhysicalHit {
+  readonly directPools: readonly { poolAddress: string; poolId?: string }[];
+  readonly directLegIds: readonly string[];
+  readonly fallbackLegIds: readonly string[];
+  readonly fallbackManagers: readonly string[];
+  readonly invalidatedLegIds?: readonly string[];
+  readonly invalidatedManagers?: readonly string[];
+}
+export interface PoolTouchCounts {
+  discard(hash: string): void;
+  begin(n: number, hash: string, parent: string, mode: string): {
+    hit(h: PhysicalHit): void;
+    seal(complete: boolean): void;
+  };
+}
+export interface UnadaptedActivityRadar {
+  observeBlock?(...args: readonly unknown[]): void;
+}
 export type BlockTouchedObservation =
-  | Omit<Extract<UnifiedObservation, { kind: "log" }>, "source">
-  | Omit<Extract<UnifiedObservation, { kind: "call" }>, "source">;
+  | {
+      readonly kind: "call";
+      readonly target: string;
+      readonly sender?: string;
+      readonly data: string;
+      readonly transactionHash?: string;
+      readonly traceAddress?: readonly number[];
+      readonly opaque?: unknown;
+      readonly evidenceSource?: unknown;
+    }
+  | {
+      readonly kind: "log";
+      readonly address: string;
+      readonly topics: readonly string[];
+      readonly data: string;
+      readonly transactionHash?: string;
+    };
 
 function isHexChar(c: number): boolean {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);

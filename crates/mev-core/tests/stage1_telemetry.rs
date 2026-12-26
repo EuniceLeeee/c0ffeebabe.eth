@@ -889,22 +889,177 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
         )
         .expect("symlink node_modules");
         symlink(
-            listener_root.join("package.json"),
+            repo_root.join("listener/package.json"),
             c08_stage.join("listener/package.json"),
         )
         .expect("symlink package.json");
-        for entry in fs::read_dir(listener_root.join("src/searcher")).expect("read searcher") {
-            let entry = entry.expect("entry");
-            let name = entry.file_name();
-            if name != "test" {
-                symlink(
-                    entry.path(),
-                    c08_stage.join("listener/src/searcher").join(name),
-                )
-                .expect("symlink searcher entry");
-            }
-        }
     }
+    // Pure Node 26 ephemeral C08 boundary shims (ZERO symlinks into deleted online TS!)
+    // so unmodified host `abc-journal.ts` / `abc-evidence.ts` resolve cleanly on Node 26 `node:sqlite`.
+    let shim_root = c08_stage.join("listener/src/searcher");
+    for sub in ["backrun", "orderflow", "simulator", "detector"] {
+        fs::create_dir_all(shim_root.join(sub)).expect("create c08 shim subdir");
+    }
+    fs::write(
+        shim_root.join("backrun/victim-flight-recorder.js"),
+        r#"import { DatabaseSync } from "node:sqlite";
+export function openNodeSqliteDatabase(dbPath, options = { readOnly: true }) {
+  return new DatabaseSync(dbPath, options);
+}
+"#,
+    )
+    .expect("write sqlite shim");
+    fs::write(
+        shim_root.join("orderflow/observed-orderflow-journal.js"),
+        r#"const ORDERFLOW_RECORD_VERSION = 1;
+const ORDERFLOW_RECORD_BYTES = 48;
+const CODE_TO_KIND = {
+  1: "head_observed",
+  2: "tx_filtered_drop",
+  3: "tx_admitted",
+  4: "state_stream_address_observed",
+  5: "journal_gap_marker",
+  6: "block_window_sealed",
+  7: "block_window_integrity",
+};
+const CODE_TO_SEAL_REASON = { 1: "head_advanced", 2: "clean_shutdown" };
+const CODE_TO_SOURCE = { 1: "mev-blocker", 2: "public-mempool", 3: "servo", 4: "mev-share" };
+const CODE_TO_STREAM = { 1: "bombora", 2: "titan-eu", 3: "other" };
+const CODE_TO_ROLE = { 1: "priced", 2: "stateDiff", 3: "withdrawn" };
+const CODE_TO_GAP_REASON = { 1: "buffer_overflow", 2: "flush_error" };
+const CODE_TO_DROP = {
+  0: "none",
+  1: "unmatched_address",
+  2: "no_target",
+  3: "raw_serialize_failed",
+  4: "static_gas_filtered",
+  5: "queue_dropped",
+};
+export function normalizeOrderflowStateStreamName(raw) {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "bombora" || lower.includes("bombora")) return "bombora";
+  if (lower === "titan-eu" || lower.includes("titan")) return "titan-eu";
+  return "other";
+}
+function decodeRecord(buf, offset) {
+  if (offset < 0 || offset + ORDERFLOW_RECORD_BYTES > buf.length) return null;
+  if (buf[offset] !== ORDERFLOW_RECORD_VERSION) return null;
+  const kind = CODE_TO_KIND[buf[offset + 1]];
+  if (!kind) return null;
+  const byte2 = buf[offset + 2];
+  const byte3 = buf[offset + 3];
+  const headBlock = buf.readUInt32BE(offset + 4);
+  if (kind === "block_window_integrity") {
+    const sealReason = CODE_TO_SEAL_REASON[byte2];
+    if (!sealReason || byte3 !== 0x01) return null;
+    return Object.freeze({
+      kind,
+      sealReason,
+      headBlock,
+      runIdHash64: buf.subarray(offset + 8, offset + 16).toString("hex"),
+      recordCount: buf.readUInt32BE(offset + 16),
+      contentDigest28: buf.subarray(offset + 20, offset + 48).toString("hex"),
+    });
+  }
+  const seenAtBig = buf.readBigUInt64BE(offset + 8);
+  if (seenAtBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  const seenAtMs = Number(seenAtBig);
+  if (kind === "head_observed") {
+    return Object.freeze({
+      kind,
+      headBlock,
+      seenAtMs,
+      hash: "0x" + buf.subarray(offset + 16, offset + 48).toString("hex"),
+      flagsMask: byte2,
+      flags: Object.freeze({
+        mevBlockerConnected: (byte2 & 0x01) !== 0,
+        publicMempoolConnected: (byte2 & 0x02) !== 0,
+        publicMempoolSpan2: (byte2 & 0x04) !== 0,
+        mevBlockerSpan2: (byte2 & 0x08) !== 0,
+        stateStreamBomboraConnected: (byte2 & 0x10) !== 0,
+        stateStreamTitanEuConnected: (byte2 & 0x20) !== 0,
+        stateStreamOtherConnected: (byte2 & 0x40) !== 0,
+        servoConnected: (byte2 & 0x80) !== 0,
+        servoSpan2: (byte3 & 0x01) !== 0,
+        mevShareConnected: (byte3 & 0x02) !== 0,
+        mevShareSpan2: (byte3 & 0x04) !== 0,
+      }),
+    });
+  }
+  if (kind === "state_stream_address_observed") {
+    const stream = CODE_TO_STREAM[byte2];
+    const role = CODE_TO_ROLE[byte3];
+    if (!stream || !role) return null;
+    return Object.freeze({
+      kind,
+      stream,
+      role,
+      headBlock,
+      targetBlock: headBlock + 1,
+      seenAtMs,
+      address: "0x" + buf.subarray(offset + 28, offset + 48).toString("hex"),
+    });
+  }
+  if (kind === "journal_gap_marker") {
+    const gapReason = CODE_TO_GAP_REASON[byte2];
+    if (!gapReason) return null;
+    const droppedBig = buf.readBigUInt64BE(offset + 40);
+    if (droppedBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Object.freeze({ kind, gapReason, headBlock, seenAtMs, droppedCount: Number(droppedBig) });
+  }
+  if (kind === "block_window_sealed") {
+    const sealReason = CODE_TO_SEAL_REASON[byte2];
+    if (!sealReason) return null;
+    return Object.freeze({
+      kind,
+      sealReason,
+      headBlock,
+      seenAtMs,
+      hash: "0x" + buf.subarray(offset + 16, offset + 48).toString("hex"),
+    });
+  }
+  const source = CODE_TO_SOURCE[byte2];
+  const dropReason = CODE_TO_DROP[byte3];
+  if (!source || !dropReason) return null;
+  return Object.freeze({
+    kind,
+    source,
+    dropReason,
+    headBlock,
+    seenAtMs,
+    hash: "0x" + buf.subarray(offset + 16, offset + 48).toString("hex"),
+  });
+}
+export function decodeOrderflowBufferWithStats(bytes) {
+  const fullChunks = Math.floor(bytes.length / ORDERFLOW_RECORD_BYTES);
+  const truncatedTailBytes = bytes.length % ORDERFLOW_RECORD_BYTES;
+  const records = [];
+  let invalidRecordsSkipped = 0;
+  for (let i = 0; i < fullChunks; i++) {
+    const rec = decodeRecord(bytes, i * ORDERFLOW_RECORD_BYTES);
+    if (rec) records.push(rec);
+    else invalidRecordsSkipped++;
+  }
+  return Object.freeze({ records, fullChunks, truncatedTailBytes, invalidRecordsSkipped });
+}
+"#,
+    )
+    .expect("write orderflow shim");
+    fs::write(
+        shim_root.join("backrun/state-stream-historical-replay.js"),
+        "export function parseRecordedLiveStateStreamFramesFiles() { throw new Error('unused in C08 live/fullEvidence'); }\nexport function reconcileRecordedStateStreamFrames() { throw new Error('unused in C08 live/fullEvidence'); }\n",
+    )
+    .expect("write replay stub");
+    fs::write(
+        shim_root.join("detector/blockscan-rust-artifact.js"),
+        "export function verifyRustEnumerationArtifact() { throw new Error('retired N-API artifact deleted in Stage 2'); }\n",
+    )
+    .expect("write rust-artifact stub");
+    fs::write(
+        shim_root.join("simulator/state-diff-override.js"),
+        "export function computeStateDiffDigest() { throw new Error('unused in C08 live/fullEvidence'); }\n",
+    )
+    .expect("write state-diff stub");
     for entry in fs::read_dir(wave_abc).expect("read wave_abc") {
         let entry = entry.expect("entry");
         if entry.path().is_file() {
@@ -918,6 +1073,7 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
         import assert from "node:assert/strict";
         import { readFileSync } from "node:fs";
         import { join } from "node:path";
+        import { DatabaseSync } from "node:sqlite";
         import { fullEvidence } from "./abc-live.js";
         import { gap, budget } from "./abc-perf.js";
 
@@ -945,6 +1101,14 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
         const perf = budget(samples, [2.3]);
         assert.equal(perf.frames, 4);
         assert.equal(perf.profit, 2);
+
+        const db = new DatabaseSync(join(dir, "flight-recorder", "index.sqlite"), { readOnly: true });
+        try {
+          const s9 = db.prepare("SELECT COUNT(*) as c FROM trace_events WHERE stage_id = 9").get() as { c: number };
+          assert.equal(s9.c, 2, "expected 2 S9_SIGN_WIRE rows via Node 26 node:sqlite");
+        } finally {
+          db.close();
+        }
         "#,
     )
     .expect("write verifier script");

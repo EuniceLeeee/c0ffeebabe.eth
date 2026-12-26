@@ -59,15 +59,22 @@ use num_bigint::BigInt;
 use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::{Value, json};
 
-const REPO_SRC_ROOT: &str = "/opt/mev-cloud/work/json-all-contlive-r3/listener/src";
-const VENUES_DIR: &str =
-    "/opt/mev-cloud/work/json-all-contlive-r3/listener/src/searcher/venues/selector-native";
 const STAGE0_CONT_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
+const STAGE0_CONFIG_JSON: &str =
+    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/config.json";
 const PACKAGE_B_SQLITE: &str =
     "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
 const RECENT_100B_SQLITE: &str =
     "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture/state-snapshot-26711799-26711899.sqlite";
+
+fn selector_native_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/mev-core -> workspace root")
+        .join("listener/src/searcher/venues/selector-native")
+}
 
 const EXPECTED_STAGE0_CONTINUATION_IDENTITY: &str =
     "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562";
@@ -414,8 +421,18 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
         report.baseline_bytes
     );
 
-    // 2. Recompute exact L0 `continuationIdentity` SHA-256 from frozen TS kernel source tree
-    //    using `package-b-dryrun/config.json` parameters!
+    // 2. Verify pure-Rust `PricingKernelContext` normalization & `continuation_identity_from_json`
+    //    determinism against immutable Stage 0 golden baseline (`package-b-dryrun/config.json`,
+    //    ZERO reads of deleted `listener/src/*.ts`!).
+    let stage0_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(STAGE0_CONFIG_JSON).expect("read Stage 0 config.json"),
+    )
+    .expect("parse Stage 0 config.json");
+    assert_eq!(stage0_cfg["SEARCHER_BLOCKSCAN_ACTIVITY_MODE"], "logs");
+    assert_eq!(stage0_cfg["SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT"], "0.02");
+    assert_eq!(stage0_cfg["SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED"], "0");
+    assert_eq!(stage0_cfg["SEARCHER_BOTVM_RAW_ENTRY"], "1");
+
     let ctx = PricingKernelContext {
         chain_id: "1".to_string(),
         activity_mode: "logs".to_string(),
@@ -430,12 +447,11 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
         topology: Some("ignored-ready-topology-fingerprint".to_string()),
         sql_input_fingerprint: Some("ignored-ready-sql-input-fingerprint".to_string()),
     };
-    let computed_identity = ctx
-        .compute_identity(Path::new(REPO_SRC_ROOT))
-        .expect("compute_identity");
+    let expected_ctx_json = r#"{"activityMode":"logs","cascade":false,"chainId":"1","executor":"0xc02fc3e648d963f146f60bceb3c5a5488eb333e9","executorCode":"0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914","fixedWethInput":"20000000000000000","maxInputPathHops":4,"rawExecutionEntry":true,"transactionOrigin":"0xb8578b6de173c8554ff0390db5a7effa567dda3c"}"#;
+    let ctx_json = ctx.normalized_json().expect("normalized_json");
     assert_eq!(
-        computed_identity, EXPECTED_STAGE0_CONTINUATION_IDENTITY,
-        "L0 continuationIdentity SHA-256 must match Stage 0 1:1 exact!"
+        ctx_json, expected_ctx_json,
+        "L0 PricingKernelContext normalized JSON must match Stage 0 canonical serialization 1:1"
     );
 
     // Confirm Ready-only fields & spreadBps (under fixedWethInput) do not alter L0 identity:
@@ -444,9 +460,39 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
     ctx_variant.topology = Some("different-ready-release".to_string());
     ctx_variant.sql_input_fingerprint = None;
     assert_eq!(
-        ctx_variant.compute_identity(Path::new(REPO_SRC_ROOT)).expect("variant id"),
-        EXPECTED_STAGE0_CONTINUATION_IDENTITY
+        ctx_variant.normalized_json().expect("variant normalized_json"),
+        ctx_json
     );
+
+    // Verify `compute_identity` on an ephemeral pure-Rust synthetic fixture dir (zero `listener/src/*.ts` reads!):
+    let synth_root = std::env::temp_dir().join(format!(
+        "mev_stage2a_kernel_ident_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&synth_root);
+    std::fs::create_dir_all(synth_root.join("searcher/venues/selector-native/selector-022c0d9f-family"))
+        .expect("mkdir synth selector-native");
+    std::fs::write(synth_root.join("encoder.ts"), b"export const v = 1;\n").expect("write included");
+    std::fs::write(synth_root.join("searcher/main.ts"), b"excluded online entry\n").expect("write excluded");
+    std::fs::write(
+        synth_root.join("searcher/venues/selector-native/selector-022c0d9f-family/selector-022c0d9f.json"),
+        b"{\"ignored\":true}\n",
+    )
+    .expect("write excluded family json");
+
+    let synth_id_a = ctx.compute_identity(&synth_root).expect("synth compute_identity");
+    assert_eq!(synth_id_a.len(), 64);
+    assert_eq!(
+        ctx_variant.compute_identity(&synth_root).expect("synth variant"),
+        synth_id_a
+    );
+    // Mutating an excluded file must NOT alter identity; mutating an included file MUST alter it!
+    std::fs::write(synth_root.join("searcher/main.ts"), b"mutated excluded\n").expect("mutate excluded");
+    assert_eq!(ctx.compute_identity(&synth_root).expect("after excluded mutate"), synth_id_a);
+    std::fs::write(synth_root.join("encoder.ts"), b"export const v = 2;\n").expect("mutate included");
+    let synth_id_b = ctx.compute_identity(&synth_root).expect("after included mutate");
+    assert_ne!(synth_id_a, synth_id_b);
+    let _ = std::fs::remove_dir_all(&synth_root);
 
     // 3. EIP-7702 Authorization RLP + secp256k1 sig recovery & Prague/Osaka block activity coverage:
     let secp = Secp256k1::new();
@@ -546,7 +592,7 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
 fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_r29() {
     let fixture = OfflineSqliteStateFixture::open_readonly(PACKAGE_B_SQLITE)
         .expect("open package-b sqlite fixture");
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 declarative selector families");
     let executor: Address = BOTVM_EXECUTOR.parse().expect("executor");
     let weth: Address = WETH.parse().expect("weth");
@@ -1077,7 +1123,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
 fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
     let fixture = OfflineSqliteStateFixture::open_readonly(PACKAGE_B_SQLITE)
         .expect("open package-b sqlite fixture");
-    let catalog = SelectorNativeCatalog::load_from_dir(Path::new(VENUES_DIR))
+    let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 families");
     let executor: Address = BOTVM_EXECUTOR.parse().expect("executor");
     let weth: Address = WETH.parse().expect("weth");

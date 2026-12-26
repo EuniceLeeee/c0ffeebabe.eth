@@ -1,10 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
-import { compileSqlExecutionParamPlan } from "./venues/selector-native-execution-param-plan.js";
-import { computeFamilyBundleSha256 } from "./protocol-acceptance-guard-core.mjs";
 
 const sha256 = (data: string | Buffer): string =>
   createHash("sha256").update(data).digest("hex");
@@ -400,58 +395,4 @@ export function mergeRawFundingRows(
     if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
     return a.selector < b.selector ? -1 : a.selector > b.selector ? 1 : 0;
   });
-}
-
-/** Compute per-selector fingerprints (`definitionSha256` + `discoverySha256`) so
- * incremental updates detect any changed `discover.mjs` / `edge-discovery.json` / `.program.json`
- * and refresh only those changed selectors while scanning only delta blocks for all others. */
-export function computeSelectorIncrementalFingerprints(
-  definitions: readonly SelectorNativeExecutionDefinition[],
-  repoRoot: string,
-): Map<string, SelectorIncrementalFingerprint> {
-  const out = new Map<string, SelectorIncrementalFingerprint>();
-  const livePhysicsPath = path.join(repoRoot, "listener/src/searcher/live-conversion-physics.mjs");
-  const fallbackPhysicsPath = path.join(repoRoot, "listener/src/searcher/physical-non-conversion-core.mjs");
-  const physicalCoreSha = fs.existsSync(livePhysicsPath)
-    ? sha256(fs.readFileSync(livePhysicsPath))
-    : fs.existsSync(fallbackPhysicsPath)
-      ? sha256(fs.readFileSync(fallbackPhysicsPath))
-      : null;
-  const discRuntimeRelPaths = [
-    "scripts/selector-family-event-discovery.mjs",
-    "scripts/selector-discovery/hex.mjs",
-    "scripts/selector-discovery/settlement.mjs",
-    "scripts/selector-discovery/engines.mjs",
-    "scripts/selector-direct-f3/receipt-call-owners.mjs",
-    "scripts/selector-family-discovery-compose.mjs",
-  ];
-  const discRuntimeParts: string[] = [];
-  for (const rel of discRuntimeRelPaths) {
-    const p = path.join(repoRoot, rel);
-    if (fs.existsSync(p)) discRuntimeParts.push(sha256(fs.readFileSync(p)));
-  }
-  const eventDiscRuntimeSha = discRuntimeParts.length > 0 ? sha256(discRuntimeParts.join(":")) : null;
-  for (const def of [...definitions].sort((a, b) => a.selector.localeCompare(b.selector))) {
-    const selector = def.selector.toLowerCase();
-    const definitionSha256 = sha256(JSON.stringify(def));
-    const {
-      programs: _omitPrograms,
-      activation: _omitActivation,
-      ...discoveryDefMeta
-    } = def as unknown as Record<string, unknown>;
-    const paramPlan = compileSqlExecutionParamPlan(def);
-    const paramPlanSha256 = sha256(JSON.stringify({ meta: discoveryDefMeta, recipes: paramPlan.recipes }));
-    const venuesRoot = path.join(repoRoot, "listener/src/searcher/venues/selector-native");
-    const famDir = path.join(venuesRoot, `selector-${selector.slice(2)}-family`);
-    const familyBundleSha = computeFamilyBundleSha256(selector, venuesRoot);
-    const edgeDiscPath = path.join(famDir, "edge-discovery.json");
-    const parts: string[] = [`family-bundle:${familyBundleSha}`];
-    if (fs.existsSync(edgeDiscPath)) {
-      if (physicalCoreSha !== null) parts.push("physical-core:" + physicalCoreSha);
-      if (eventDiscRuntimeSha !== null) parts.push("event-discovery-runtime:" + eventDiscRuntimeSha);
-    }
-    const discoverySha256 = sha256(parts.join("|"));
-    out.set(selector, { selector, definitionSha256, discoverySha256, paramPlanSha256 });
-  }
-  return out;
 }

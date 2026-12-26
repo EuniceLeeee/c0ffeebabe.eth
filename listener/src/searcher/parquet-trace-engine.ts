@@ -38,8 +38,43 @@ import {
   type RawFundingWitnessRow,
   type UpstreamEdgeRow,
 } from "./sql-incremental-merge.js";
-import type { SelectorTxCensusEntry } from "./sql-incremental-window-cli.js";
-import type { RawClaimObservationRow } from "./sql-claim-tables.js";
+export interface SelectorTxCensusUncoveredTarget {
+  readonly target: string;
+  readonly count: number;
+}
+export interface SelectorTxCensusEntry {
+  readonly censusSchemaVersion?: number;
+  readonly selectorTxCount?: number;
+  readonly coveredTxCount?: number;
+  readonly rawFullyCoveredTxCount?: number;
+  readonly fullyCoveredTxCount?: number;
+  readonly classifiedExcludedTxCount?: number;
+  readonly selectorCallCount?: number;
+  readonly preDedupDiscoveredCallCount: number;
+  readonly classifiedExcludedCallCount?: number;
+  readonly classifiedExcludedByReason?: Readonly<Record<string, number>>;
+  readonly uncoveredTargets?: readonly SelectorTxCensusUncoveredTarget[];
+  readonly rawUncoveredTargets?: readonly SelectorTxCensusUncoveredTarget[];
+  readonly crossFamilyCollisionBuckets?: Readonly<Record<string, number>>;
+}
+export interface RawClaimObservationRow {
+  readonly chainId: 1;
+  readonly selector: string;
+  readonly target: string;
+  readonly poolNamespace: string | null;
+  readonly poolId: string | null;
+  readonly tokenOut: string;
+  readonly blockNumber: number;
+  readonly blockHash: string;
+  readonly txHash: string;
+  readonly transactionIndex: number;
+  readonly traceAddress: string;
+  readonly calldata: string;
+  readonly recipient: string;
+  readonly amountOutRaw: string;
+  readonly netClaimRaw: string;
+  readonly prepaidInRaw: string;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listenerDir = path.resolve(__dirname, "../..");

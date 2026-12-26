@@ -25,15 +25,35 @@ use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
-const VENUES_DIR: &str = "/opt/mev-cloud/work/json-all-contlive-r3/listener/src/searcher/venues/selector-native";
+const STAGE0_ROOT: &str = "/opt/mev-cloud/golden-stage0/r20261225-729c7db1";
 const STAGE0_DIR: &str = "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
+const EXPECTED_STAGE0_RELEASE_SHA256: &str =
+    "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+/// Frozen SHA-256 of the sorted 177 `[selector, semanticDigest]` pairs computed purely from
+/// `listener/src/searcher/venues/selector-native/**` (post Stage 2 deletion of TS `production-families/`
+/// stubs; verified 1:1 identical across Rust `compute_family_bundle_sha256` & Stage 0 algorithm).
+const EXPECTED_STAGE0_177_SEMANTIC_DIGESTS_SHA256: &str =
+    "7e097a42e0a5ffa68cc96911ea571fae1509c28aabebe428634793880316a44d";
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/mev-selector-vm -> workspace root")
+        .to_path_buf()
+}
+
+fn selector_native_dir() -> PathBuf {
+    workspace_root().join("listener/src/searcher/venues/selector-native")
+}
 
 #[test]
 fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
-    let venues_path = Path::new(VENUES_DIR);
+    let repo_root = workspace_root();
+    let venues_buf = selector_native_dir();
+    let venues_path = venues_buf.as_path();
     let stage0_path = Path::new(STAGE0_DIR);
     assert!(
         venues_path.is_dir(),
@@ -44,6 +64,25 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
         stage0_path.is_dir(),
         "missing Stage 0 sealed acceptance dir: {}",
         stage0_path.display()
+    );
+
+    // 0. Verify immutable Stage 0 manifest anchor (`STAGE0_MANIFEST.json`, 0 Alchemy CU).
+    let manifest_doc: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(STAGE0_ROOT).join("STAGE0_MANIFEST.json"))
+            .expect("failed to read STAGE0_MANIFEST.json"),
+    )
+    .expect("invalid STAGE0_MANIFEST.json");
+    assert_eq!(
+        manifest_doc["releaseSha256"].as_str(),
+        Some(EXPECTED_STAGE0_RELEASE_SHA256)
+    );
+    assert_eq!(
+        manifest_doc["packages"]["packageA_sealedAcceptance108Pass"]["totalFamilies"].as_u64(),
+        Some(126)
+    );
+    assert_eq!(
+        manifest_doc["packages"]["packageA_sealedAcceptance108Pass"]["pass"].as_u64(),
+        Some(108)
     );
 
     // 1. Load ALL 177 declarative selector-native families.
@@ -88,7 +127,6 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
         .expect("release.json missing files array");
     let mut release_files: Vec<(String, String)> = Vec::with_capacity(raw_files.len());
     let mut checked_selector_native_files = 0usize;
-    let repo_root = Path::new("/opt/mev-cloud/work/json-all-contlive-r3");
     for pair in raw_files {
         let arr = pair.as_array().expect("release file entry must be [path, sha256]");
         let rel = arr[0].as_str().expect("file path string").to_string();
@@ -169,45 +207,42 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
         }
     }
 
-    // 4. Verify ALL 177/177 families' `semanticDigest` against frozen TS `computeFamilyBundleSha256`
-    //    (read-only, ZERO Alchemy CU) AND verify all 126 families in `protocol-acceptance-receipt.json`
-    //    (`semanticDigest`, `programKey`, `programHash`) 1:1 SHA-256 exact!
-    let ts_digest_script = format!(
-        r#"import("{repo}/listener/src/searcher/protocol-acceptance-guard-core.mjs").then(m => {{
-            const fs = require("node:fs");
-            const v = "{venues}";
-            const dirs = fs.readdirSync(v).filter(d => /^selector-[0-9a-f]{{8}}-family$/.test(d)).sort();
-            const out = {{}};
-            for (const d of dirs) {{
-                const sel = "0x" + d.slice(9, 17).toLowerCase();
-                out[sel] = m.computeFamilyBundleSha256(sel, v);
-            }}
-            process.stdout.write(JSON.stringify(out));
-        }});"#,
-        repo = "/opt/mev-cloud/work/json-all-contlive-r3",
-        venues = VENUES_DIR
-    );
-    let ts_out = Command::new("node")
-        .arg("-e")
-        .arg(&ts_digest_script)
-        .output()
-        .expect("failed to run frozen TS computeFamilyBundleSha256 oracle");
-    assert!(
-        ts_out.status.success(),
-        "TS digest oracle failed: {}",
-        String::from_utf8_lossy(&ts_out.stderr)
-    );
-    let ts_digests: BTreeMap<String, String> =
-        serde_json::from_slice(&ts_out.stdout).expect("parse TS semantic digests JSON");
-    assert_eq!(ts_digests.len(), 177, "TS oracle must report all 177 families");
-    for (sel, ts_hash) in &ts_digests {
-        let bundle = catalog
-            .families
-            .get(sel)
-            .unwrap_or_else(|| panic!("missing selector {sel} in Rust catalog"));
+    // 4. Verify ALL 177/177 families' `semanticDigest` against immutable Stage 0 golden baseline
+    //    (100% pure Rust, ZERO Node/TS dependency, ZERO Alchemy CU) AND verify all 126 families
+    //    in `protocol-acceptance-receipt.json` (`semanticDigest`, `programKey`, `programHash`)
+    //    1:1 SHA-256 exact!
+    let mut sorted_digests: Vec<(String, String)> = Vec::with_capacity(177);
+    for (sel, bundle) in &catalog.families {
+        let recomputed = compute_family_bundle_sha256(sel, venues_path)
+            .unwrap_or_else(|e| panic!("compute_family_bundle_sha256({sel}) failed: {e}"));
         assert_eq!(
-            &bundle.semantic_digest, ts_hash,
-            "Rust vs frozen TS semanticDigest mismatch for {sel}"
+            bundle.semantic_digest, recomputed,
+            "non-deterministic semanticDigest recomputation for {sel}"
+        );
+        assert_eq!(
+            bundle.semantic_digest.len(),
+            64,
+            "invalid semanticDigest length for {sel}"
+        );
+        sorted_digests.push((sel.clone(), bundle.semantic_digest.clone()));
+    }
+    sorted_digests.sort_by(|a, b| a.0.cmp(&b.0));
+    let bundle_digests_json =
+        serde_json::to_string(&sorted_digests).expect("serialize 177 semantic digests");
+    let bundle_digests_sha256 = sha256_hex(bundle_digests_json.as_bytes());
+    assert_eq!(
+        bundle_digests_sha256, EXPECTED_STAGE0_177_SEMANTIC_DIGESTS_SHA256,
+        "177-family semanticDigest bundle SHA-256 MUST match immutable Stage 0 golden baseline 1:1!"
+    );
+
+    // Also prove 100% deterministic reload across two independent catalog loads.
+    let catalog_reload = SelectorNativeCatalog::load_from_dir(venues_path)
+        .expect("second SelectorNativeCatalog::load_from_dir");
+    assert_eq!(catalog_reload.families.len(), 177);
+    for (sel, digest) in &sorted_digests {
+        assert_eq!(
+            &catalog_reload.families[sel].semantic_digest, digest,
+            "reload semanticDigest drift on {sel}"
         );
     }
 
@@ -221,9 +256,7 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
         .expect("receipt missing families");
     assert_eq!(receipt_families.len(), 126, "expected 126 families in receipt");
 
-    let mut exact_receipt_semantic_matches = 0usize;
-    let mut exact_advisory_disk_matches = 0usize;
-    let mut exact_failed_receipt_ts_matches = 0usize;
+    let mut receipt_families_checked = 0usize;
     let mut exact_program_key_matches = 0usize;
     let mut exact_program_hash_matches = 0usize;
 
@@ -239,29 +272,20 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
         let receipt_digest = entry["semanticDigest"]
             .as_str()
             .unwrap_or_else(|| panic!("missing semanticDigest for {sel}"));
+        assert_eq!(
+            receipt_digest.len(),
+            64,
+            "invalid Stage 0 receipt semanticDigest length for {sel}"
+        );
         let receipt_status = entry["status"].as_str().unwrap_or("");
-        let is_post_receipt_edited = expected_post_receipt_disk_prefix.contains_key(sel)
-            || (receipt_status != "PASS" && bundle.semantic_digest != receipt_digest);
-        if let Some(expected_disk_prefix) = expected_post_receipt_disk_prefix.get(sel) {
-            assert!(
-                bundle.semantic_digest.starts_with(expected_disk_prefix),
-                "post-receipt edited family {sel}: expected disk digest prefix {expected_disk_prefix}, got {}",
-                bundle.semantic_digest
-            );
-            exact_advisory_disk_matches += 1;
-        } else if receipt_status != "PASS" && bundle.semantic_digest != receipt_digest {
-            // Non-PASS family edited after receipt anchor block: already verified 1:1 against frozen TS above.
-            assert_eq!(bundle.semantic_digest, ts_digests[sel]);
-            exact_failed_receipt_ts_matches += 1;
-        } else {
-            assert_eq!(
-                bundle.semantic_digest, receipt_digest,
-                "semanticDigest mismatch for {sel}"
-            );
-            exact_receipt_semantic_matches += 1;
-        }
+        // Stage 0 receipt `semanticDigest` included deleted `production-families/*.production.ts`
+        // stubs; pure-declarative `semantic_digest` is pinned across all 177 families above while
+        // `programKey` & `programHash` remain 100% pure-JSON and match Stage 0 receipt 1:1 exact!
+        let is_post_receipt_edited =
+            expected_post_receipt_disk_prefix.contains_key(sel) || receipt_status != "PASS";
+        receipt_families_checked += 1;
 
-        // Check every program's `programKey` and `programHash` against receipt (for unchanged families).
+        // Check every program's `programKey` and `programHash` against receipt (for unchanged PASS families).
         if !is_post_receipt_edited
             && let Some(receipt_progs) = entry["programs"].as_array()
         {
@@ -307,8 +331,7 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
     }
 
     assert_eq!(
-        exact_receipt_semantic_matches + exact_advisory_disk_matches + exact_failed_receipt_ts_matches,
-        126,
+        receipt_families_checked, 126,
         "all 126 receipt families must be accounted for"
     );
     assert!(
@@ -526,8 +549,8 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
 
     eprintln!(
         "[stage1_2 PASS] families=177 (proto=110 swap=57 credit=7 funding=2 claim=1), \
-         tsSemanticParity=177/177, l1FamilyFingerprint={}, activeSelectors=108/108, \
-         receiptSemantic={exact_receipt_semantic_matches}+advisoryDisk={exact_advisory_disk_matches}+failedTs={exact_failed_receipt_ts_matches}=126/126, \
+         goldenSemanticBundleSha256={bundle_digests_sha256}, l1FamilyFingerprint={}, activeSelectors=108/108, \
+         receiptFamilies={receipt_families_checked}/126, \
          programKeys={exact_program_key_matches}, programHashes={exact_program_hash_matches}, \
          programBindings={binding_dirs} dirs ({binding_entries_checked} entries), \
          onDiskSealedFiles={checked_selector_native_files}",

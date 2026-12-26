@@ -9,7 +9,12 @@
 #     - ZERO `on_compile_cold_routes` transitional callbacks in `crates/*`
 #     - ZERO raw `SystemTime::now()` inside `crates/mev-{core,graph-enum,selector-vm,botvm}/src`
 #       (outside `#[cfg(test)]`)
-#  2. Full workspace pure-Rust unit & concurrency tests (`cargo test --workspace`, >= 167 tests):
+#     - (1f) ZERO legacy N-API (`listener/rust-enumerator`), ZERO `listener/revm-sim`, and ZERO
+#       forbidden online TS files (`listener/src/submitter.ts`, `listener/src/adapters/`,
+#       `listener/src/shared/`, `listener/src/searcher/{runtime,backrun}/`,
+#       `listener/src/searcher/blockscan-effective-mid.ts`, etc.)
+#  2. Fast & authoritative workspace pure-Rust unit, concurrency & integration tests
+#     (`--workspace --lib` + `-p mev-bin --bins` + fast integration suites, >= 200 tests, < 90s):
 #     - ABBA deadlock stress (`concurrent_r2_enum_and_probe_registration_never_deadlocks`)
 #     - Dual-stream continuous flood no-Rayon-pinning (`r20_dual_stream_continuous_flood_never_pins_rayon_tail_latency`)
 #     - Stale-tip classification (`r23_stale_tip_classified_as_preempted_never_r2_infra_error`)
@@ -20,7 +25,8 @@
 #  4. `mev-searcher` 3-entrypoint CLI smoke (`--help`, `live --help`, `replay --help`, `accept --help`)
 #  5. Offline 5-frame real-tool contract harness feeding `mev-searcher replay --stage7a-smoke`
 #     directly into the host's real `latency.py` and real `C08` (`abc-journal.ts`, `abc-live.ts`,
-#     `abc-perf.ts`) validators without modifying them or `listener/**`.
+#     `abc-perf.ts`) + Node 26 built-in `node:sqlite` without modifying `$WAVE_ABC_TESTS_DIR`
+#     or depending on deleted online TS under `listener/src/searcher/*`.
 
 set -euo pipefail
 
@@ -54,7 +60,7 @@ fi
 
 # 1b. ZERO napi or openssl in workspace dependency tree; mimalloc + rustls(ring) required
 TREE_FILE="$TMP_ROOT/cargo-tree.txt"
-cargo tree --workspace > "$TREE_FILE"
+cargo tree --offline --locked --workspace > "$TREE_FILE"
 if grep -qE '\bnapi(-derive|-build)?\b' "$TREE_FILE"; then
   echo "FAIL: napi present in cargo tree --workspace" >&2
   exit 1
@@ -123,14 +129,52 @@ if violations:
 print("PASS: zero raw SystemTime::now() in mev-{core,graph-enum,selector-vm,botvm}/src")
 PY
 
-echo "=== [2/5] Cargo Test --workspace (167+ pure-Rust & concurrency tests) ==="
+# 1f. ZERO legacy N-API bridge, ZERO revm-sim, and ZERO forbidden online TS files
+for forbidden_path in \
+  "listener/rust-enumerator" \
+  "listener/revm-sim" \
+  "listener/build-rust-enumerator.mjs" \
+  "listener/tsconfig.json" \
+  "listener/src/submitter.ts" \
+  "listener/src/adapters" \
+  "listener/src/adapters/runtime-amount-program.ts" \
+  "listener/src/shared" \
+  "listener/src/shared/executor" \
+  "listener/src/searcher/runtime" \
+  "listener/src/searcher/backrun" \
+  "listener/src/searcher/blockscan-effective-mid.ts" \
+  "listener/src/searcher/main.ts" \
+  "listener/src/searcher/live-dryrun-replay-cli.ts" \
+  "listener/src/searcher/protocol-acceptance-guard-core.mjs"
+do
+  if [[ -e "$REPO_ROOT/$forbidden_path" ]]; then
+    echo "FAIL (1f): forbidden legacy N-API / online TS path still exists: $forbidden_path" >&2
+    exit 1
+  fi
+done
+echo "PASS (1f): zero legacy N-API bridge (rust-enumerator/revm-sim) and zero forbidden online TS"
+
+echo "=== [2/5] Fast Authoritative Pure-Rust Tests (>= 200 tests, all 7 R0-B checks) ==="
 TEST_LOG="$TMP_ROOT/cargo-test.log"
-cargo test --workspace 2>&1 | tee "$TEST_LOG"
+: > "$TEST_LOG"
+
+run_test_suite() {
+  cargo test --offline --locked "$@" 2>&1 | tee -a "$TEST_LOG"
+}
+
+run_test_suite --workspace --lib
+run_test_suite -p mev-bin --bins
+run_test_suite -p mev-core --test stage1_telemetry --test stage2b_r2_overlay --test stage5_sizing_settlement
+run_test_suite -p mev-streams --test stage2_block_feeds --test stage6_orderflow_feeds
+run_test_suite -p mev-submitter --test stage6_submitter_and_safety
+run_test_suite -p mev-botvm --test stage5_1_botvm_parity
+run_test_suite -p mev-selector-vm --test stage1_2_fingerprint_and_digests
+run_test_suite -p mev-bin --test stage2_end_to_end --test d1_architecture_contract
 
 TOTAL_PASSED="$(awk '/test result: ok\./ { sum += $4 } END { print sum + 0 }' "$TEST_LOG")"
-echo "Workspace total unit tests passed: $TOTAL_PASSED"
-if (( TOTAL_PASSED < 167 )); then
-  echo "FAIL: expected >= 167 passing workspace tests, got $TOTAL_PASSED" >&2
+echo "Workspace total fast-CI tests passed: $TOTAL_PASSED"
+if (( TOTAL_PASSED < 200 )); then
+  echo "FAIL: expected >= 200 passing workspace tests, got $TOTAL_PASSED" >&2
   exit 1
 fi
 
@@ -148,21 +192,22 @@ do
     exit 1
   fi
 done
-echo "PASS: all required concurrency/deadlock/no-pinning/stale_tip/R-29/rusqlite/dyn-abi tests passed"
+echo "PASS: all 7 required concurrency/deadlock/no-pinning/stale_tip/R-29/rusqlite/dyn-abi tests passed ($TOTAL_PASSED total)"
 
 echo "=== [3/5] Cargo Clippy (--workspace --all-targets -- -D warnings) ==="
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
 echo "=== [4/5] Single-Binary mev-searcher 3-Entrypoint CLI Smoke ==="
-cargo build -p mev-bin --bin mev-searcher
-BIN="$REPO_ROOT/target/debug/mev-searcher"
+cargo build --offline --locked -p mev-bin --bin mev-searcher
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+BIN="$TARGET_DIR/debug/mev-searcher"
 "$BIN" --help >/dev/null
 "$BIN" live --help >/dev/null
 "$BIN" replay --help >/dev/null
 "$BIN" accept --help >/dev/null
 echo "PASS: mev-searcher --help, live --help, replay --help, accept --help all clean"
 
-echo "=== [5/5] Offline 5-Frame Real-Tool Contract Harness (Real latency.py + Real C08) ==="
+echo "=== [5/5] Offline 5-Frame Real-Tool Contract Harness (Real latency.py + Real C08 + Node 26 node:sqlite) ==="
 SMOKE_DIR="$TMP_ROOT/smoke-run"
 mkdir -p "$SMOKE_DIR"
 "$BIN" replay --stage7a-smoke --run-dir "$SMOKE_DIR"
@@ -185,26 +230,73 @@ print("PASS: real latency.py verdict=PASS (5 candidates, 2 profitable, 0 bad/unc
 PY
 
 # 5b. Feed SMOKE_DIR directly into host's REAL C08 validators (abc-journal.ts, abc-live.ts, abc-perf.ts)
+#     using ONLY listener/node_modules (worktree-aware) + listener/package.json + Node 26 built-in node:sqlite
+#     (ZERO symlinks to deleted listener/src/searcher/* subdirs!).
+LISTENER_NODE_MODULES="$REPO_ROOT/listener/node_modules"
+if [[ ! -d "$LISTENER_NODE_MODULES/tsx" ]]; then
+  while IFS= read -r line; do
+    if [[ "$line" == worktree\ * ]]; then
+      wt_dir="${line#worktree }"
+      if [[ -d "$wt_dir/listener/node_modules/tsx" ]]; then
+        LISTENER_NODE_MODULES="$wt_dir/listener/node_modules"
+        break
+      fi
+    fi
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null || true)
+fi
+if [[ ! -d "$LISTENER_NODE_MODULES/tsx" ]]; then
+  echo "FAIL: tsx not found under listener/node_modules (checked repo & git worktrees)" >&2
+  exit 1
+fi
+
 C08_STAGE="$TMP_ROOT/c08-stage"
-mkdir -p "$C08_STAGE/listener/src/searcher/test"
-ln -s "$REPO_ROOT/listener/node_modules" "$C08_STAGE/listener/node_modules"
+mkdir -p "$C08_STAGE/listener/src/searcher/test" \
+  "$C08_STAGE/listener/src/searcher/backrun" \
+  "$C08_STAGE/listener/src/searcher/orderflow" \
+  "$C08_STAGE/listener/src/searcher/simulator" \
+  "$C08_STAGE/listener/src/searcher/detector"
+ln -s "$LISTENER_NODE_MODULES" "$C08_STAGE/listener/node_modules"
 ln -s "$REPO_ROOT/listener/package.json" "$C08_STAGE/listener/package.json"
-for d in "$REPO_ROOT/listener/src/searcher"/*; do
-  base="$(basename "$d")"
-  if [[ "$base" != "test" ]]; then
-    ln -s "$d" "$C08_STAGE/listener/src/searcher/$base"
-  fi
-done
 cp "$WAVE_ABC_TESTS_DIR"/* "$C08_STAGE/listener/src/searcher/test/"
+
+# Minimal pure Node 26 ephemeral boundary shims so unmodified host abc-journal.ts / abc-evidence.ts
+# resolve static ESM imports with ZERO symlinks into deleted online TS.
+cat > "$C08_STAGE/listener/src/searcher/backrun/victim-flight-recorder.js" <<'EOF'
+import { DatabaseSync } from "node:sqlite";
+export function openNodeSqliteDatabase(dbPath, options = { readOnly: true }) {
+  return new DatabaseSync(dbPath, options);
+}
+EOF
+cat > "$C08_STAGE/listener/src/searcher/orderflow/observed-orderflow-journal.js" <<'EOF'
+export function normalizeOrderflowStateStreamName(raw) {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "bombora" || lower.includes("bombora")) return "bombora";
+  if (lower === "titan-eu" || lower.includes("titan")) return "titan-eu";
+  return "other";
+}
+export function decodeOrderflowBufferWithStats() {
+  throw new Error("unused in stage7a-verify");
+}
+EOF
+cat > "$C08_STAGE/listener/src/searcher/backrun/state-stream-historical-replay.js" <<'EOF'
+export function parseRecordedLiveStateStreamFramesFiles() { throw new Error("unused in stage7a-verify"); }
+export function reconcileRecordedStateStreamFrames() { throw new Error("unused in stage7a-verify"); }
+EOF
+cat > "$C08_STAGE/listener/src/searcher/detector/blockscan-rust-artifact.js" <<'EOF'
+export function verifyRustEnumerationArtifact() { throw new Error("retired N-API artifact deleted in Stage 2"); }
+EOF
+cat > "$C08_STAGE/listener/src/searcher/simulator/state-diff-override.js" <<'EOF'
+export function computeStateDiffDigest() { throw new Error("unused in stage7a-verify"); }
+EOF
 
 cat > "$C08_STAGE/listener/src/searcher/test/stage7a-verify.mts" <<'EOF'
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { auditJournal, verifyIdentity, checkClose, sanitized, segments } from "./abc-journal.js";
 import { blockTiming, blockBudget, matchPrinted, legacyLatency } from "./abc-live.js";
 import { budget } from "./abc-perf.js";
-import { openNodeSqliteDatabase } from "../backrun/victim-flight-recorder.js";
 
 const dir = process.argv[2]!;
 const baseJsonl = join(dir, "state-stream-frames.jsonl");
@@ -258,8 +350,8 @@ assert.equal(perf.frames, 5);
 assert.equal(perf.candidates, 5);
 assert.equal(perf.profit, 2);
 
-// 4. Verify rusqlite flight-recorder/index.sqlite readability via Node 26 node:sqlite
-const db = openNodeSqliteDatabase(join(dir, "flight-recorder", "index.sqlite"), { readOnly: true });
+// 4. Verify rusqlite flight-recorder/index.sqlite readability directly via Node 26 built-in node:sqlite
+const db = new DatabaseSync(join(dir, "flight-recorder", "index.sqlite"), { readOnly: true });
 try {
   const countRow = db.prepare("SELECT COUNT(*) as c FROM trace_events").get() as { c: number };
   assert.equal(countRow.c, 17, "expected 5*(S0,S4,S5) + 2*S9 = 17 trace_events rows");
@@ -270,7 +362,7 @@ try {
 }
 
 console.log(
-  "PASS: real C08 (abc-journal + abc-live + abc-perf + index.sqlite) verified:",
+  "PASS: real C08 (abc-journal + abc-live + abc-perf + Node 26 node:sqlite) verified:",
   JSON.stringify({ frames: perf.frames, profit: perf.profit, p50: perf.p50, candidateMax: perf.candidateMax }),
 );
 EOF

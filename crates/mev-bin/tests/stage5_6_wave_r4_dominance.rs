@@ -2604,8 +2604,28 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     let c08_test_dir = c08_stage.join("listener/src/searcher/test");
     fs::create_dir_all(&c08_test_dir).map_err(|e| format!("mkdir c08_stage: {e}"))?;
     let repo_root = workspace_root();
+    let listener_node_modules = {
+        let local = repo_root.join("listener/node_modules");
+        if local.join("tsx").exists() {
+            local
+        } else {
+            let wt_out = Command::new("git")
+                .args(["-C", &repo_root.display().to_string(), "worktree", "list", "--porcelain"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            wt_out
+                .lines()
+                .filter_map(|l| l.strip_prefix("worktree "))
+                .map(|wt| Path::new(wt.trim()).join("listener/node_modules"))
+                .find(|p| p.join("tsx").exists())
+                .unwrap_or(local)
+        }
+    };
     std::os::unix::fs::symlink(
-        repo_root.join("listener/node_modules"),
+        &listener_node_modules,
         c08_stage.join("listener/node_modules"),
     )
     .map_err(|e| format!("symlink node_modules: {e}"))?;
@@ -2614,19 +2634,51 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         c08_stage.join("listener/package.json"),
     )
     .map_err(|e| format!("symlink package.json: {e}"))?;
-    for entry in fs::read_dir(repo_root.join("listener/src/searcher"))
-        .map_err(|e| format!("read searcher dir: {e}"))?
-    {
-        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
-        let name = entry.file_name();
-        if name != "test" {
-            std::os::unix::fs::symlink(
-                entry.path(),
-                c08_stage.join("listener/src/searcher").join(&name),
-            )
-            .map_err(|e| format!("symlink searcher entry: {e}"))?;
-        }
+    // Minimal pure Node 26 ephemeral shims (ZERO symlinks into deleted online TS!)
+    // so unmodified host `abc-journal.ts` / `abc-evidence.ts` resolve cleanly on Node 26 `node:sqlite`.
+    let shim_root = c08_stage.join("listener/src/searcher");
+    for sub in ["backrun", "orderflow", "simulator", "detector"] {
+        fs::create_dir_all(shim_root.join(sub))
+            .map_err(|e| format!("mkdir c08 shim {sub}: {e}"))?;
     }
+    fs::write(
+        shim_root.join("backrun/victim-flight-recorder.js"),
+        r#"import { DatabaseSync } from "node:sqlite";
+export function openNodeSqliteDatabase(dbPath, options = { readOnly: true }) {
+  return new DatabaseSync(dbPath, options);
+}
+"#,
+    )
+    .map_err(|e| format!("write sqlite shim: {e}"))?;
+    fs::write(
+        shim_root.join("orderflow/observed-orderflow-journal.js"),
+        r#"export function normalizeOrderflowStateStreamName(raw) {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "bombora" || lower.includes("bombora")) return "bombora";
+  if (lower === "titan-eu" || lower.includes("titan")) return "titan-eu";
+  return "other";
+}
+export function decodeOrderflowBufferWithStats() {
+  throw new Error("unused in gate-b-c08-verify");
+}
+"#,
+    )
+    .map_err(|e| format!("write orderflow shim: {e}"))?;
+    fs::write(
+        shim_root.join("backrun/state-stream-historical-replay.js"),
+        "export function parseRecordedLiveStateStreamFramesFiles() { throw new Error('unused'); }\nexport function reconcileRecordedStateStreamFrames() { throw new Error('unused'); }\n",
+    )
+    .map_err(|e| format!("write replay stub: {e}"))?;
+    fs::write(
+        shim_root.join("detector/blockscan-rust-artifact.js"),
+        "export function verifyRustEnumerationArtifact() { throw new Error('retired N-API artifact deleted in Stage 2'); }\n",
+    )
+    .map_err(|e| format!("write rust-artifact stub: {e}"))?;
+    fs::write(
+        shim_root.join("simulator/state-diff-override.js"),
+        "export function computeStateDiffDigest() { throw new Error('unused'); }\n",
+    )
+    .map_err(|e| format!("write state-diff stub: {e}"))?;
     for entry in
         fs::read_dir(WAVE_ABC_TESTS_DIR).map_err(|e| format!("read wave-abc tests dir: {e}"))?
     {
@@ -2642,9 +2694,9 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         r#"import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { auditJournal, verifyIdentity, checkClose, sanitized, segments } from "./abc-journal.js";
 import { blockTiming, matchPrinted, legacyLatency } from "./abc-live.js";
-import { openNodeSqliteDatabase } from "../backrun/victim-flight-recorder.js";
 
 const dir = process.argv[2]!;
 const baseJsonl = join(dir, "state-stream-frames.jsonl");
@@ -2688,7 +2740,7 @@ assert.ok(warm.size >= 1, "expected >= 1 endpoint-prewarm timing");
 matchPrinted(samples, prints);
 const lat = legacyLatency(join(dir, "live.log"));
 
-const db = openNodeSqliteDatabase(join(dir, "flight-recorder", "index.sqlite"), { readOnly: true });
+const db = new DatabaseSync(join(dir, "flight-recorder", "index.sqlite"), { readOnly: true });
 try {
   const countRow = db.prepare("SELECT COUNT(*) as c FROM trace_events").get() as { c: number };
   assert.ok(countRow.c >= 8, `expected >= 8 trace_events rows, got ${countRow.c}`);
