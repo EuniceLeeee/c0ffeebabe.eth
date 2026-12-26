@@ -29,12 +29,15 @@ use mev_core::telemetry::{
     assert_not_harness_owned, compress_frbin_segments_gzip, decode_orderflow_buffer_with_stats,
     encode_orderflow_record, format_bootstrap_mode_line, format_utc_iso8601_ms,
     parse_state_stream_log_kv, read_frbin_segment, read_orderflow_journal_dir, redact_ws_url,
-    scrub_log_secrets, validate_journal_identity, validate_rpc_error_reason, write_frbin_segment,
-    EffectiveMidProgress, FlightRecorderSqlite, FrameCompletionRecord, GapReportV2,
-    OrderflowDropReason, OrderflowHeadFlags, OrderflowJournalCloseReceipt, OrderflowJournalRecord,
-    OrderflowJournalWriter, OrderflowTxSource,
-    RouteTelemetryRecord, StateStreamEvalOutcome, StateStreamLogRecord, StateStreamShadowRecord,
-    UnifiedTelemetryConfig, UnifiedTelemetrySink, GAP_REPORT_V2_SCHEMA, STATE_STREAM_LOG_PREFIX,
+    scrub_log_secrets, validate_journal_identity, validate_rpc_error_reason,
+    verify_run_artifacts_manifest, write_frbin_segment, EffectiveMidProgress, FlightRecorderSqlite,
+    FrameCompletionRecord, GapReportV2, OrderflowDropReason, OrderflowHeadFlags,
+    OrderflowJournalCloseReceipt, OrderflowJournalRecord, OrderflowJournalWriter,
+    OrderflowTxSource, RouteTelemetryRecord, StateStreamEvalOutcome, StateStreamLogRecord,
+    StateStreamShadowRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink, WideCap2000RecallReport,
+    WideCapMatchedFrame, WideCapNonAdaptedEntry, WideCapRecallOpportunity, GAP_REPORT_V2_SCHEMA,
+    RUN_ARTIFACTS_MANIFEST_FILENAME, RUN_ARTIFACTS_MANIFEST_SCHEMA, STATE_STREAM_LOG_PREFIX,
+    WIDE_CAP_2000_RECALL_SCHEMA,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -818,10 +821,13 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
         .write_gap_report_v2(target_block, target_block, 120, 2, 2, 1)
         .expect("write gap-report-v2.json");
     assert_eq!(gap.schema, GAP_REPORT_V2_SCHEMA);
-    assert_eq!(gap.source_mode, "flight-recorder");
-    assert_eq!(gap.priced_address_source, "flight-recorder");
-    assert!(gap.trace_failed_blocks.is_empty());
-    assert_eq!(gap.direction_leg_diagnostics.count, 0);
+    gap.verify_stage0_invariants()
+        .expect("gap-report-v2 stage0 invariants");
+    let manifest = verify_run_artifacts_manifest(&dir)
+        .expect("run-artifacts-manifest.json must verify cleanly after C08 E2E");
+    assert!(!manifest.had_gap);
+    assert!(manifest.orderflow_journal.clean);
+    assert!(manifest.required_artifacts.contains(&"gap-report-v2.json".to_string()));
 
     // 1. Run REAL host `latency.py` directly on `live.log`
     let lat_out = Command::new("python3")
@@ -1170,4 +1176,643 @@ fn p1_06_orderflow_multi_segment_flush_failure_preserves_segments_records_all_ga
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir_close);
     let _ = fs::remove_dir_all(&dir_sink);
+}
+
+#[test]
+fn run_artifacts_manifest_positive_and_fail_closed_negative_verification() {
+    let dir = unique_temp_dir("manifest_pos_neg");
+
+    // Pre-seed all 7 harness-owned sentinel files to verify zero mutation.
+    for rel in HARNESS_OWNED_ARTIFACTS {
+        fs::write(dir.join(rel), format!("{{\"harness\":\"{rel}\"}}\n"))
+            .expect("seed harness sentinel");
+    }
+
+    let base_ms: u64 = 1_798_300_000_000;
+    let clock = Arc::new(VirtualClock::new(base_ms));
+    let contract = RunDirContract::from_run_dir(&dir);
+    // Force real multi-segment rotation (`state-stream-frames.jsonl`, `.0001.jsonl`, `.0002.jsonl`, ...)
+    let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+        EntryMode::Replay,
+        contract,
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "run-manifest-rotation-001".to_string(),
+        1,
+    )
+    .with_state_stream_max_segment_bytes(1_024);
+
+    let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open sink");
+    sink.ensure_price_continuation_dir()
+        .expect("init price-continuation dir");
+    sink.emit_bootstrap_mode_marker(EntryMode::Replay, true)
+        .expect("emit bootstrap marker");
+    sink.emit_state_stream_policy(&sample_identity(), Some("bombora"), None)
+        .expect("emit policy");
+
+    let parent_block: u64 = 26_708_684;
+    let target_block: u64 = 26_708_685;
+    let parent_hash_bytes = [0xab; 32];
+    let parent_hash_hex = format!("0x{}", hex::encode(parent_hash_bytes));
+    let pool_hex = "0x1111111111111111111111111111111111111111";
+
+    sink.record_orderflow_head_observed(
+        parent_block,
+        parent_hash_bytes,
+        OrderflowHeadFlags {
+            state_stream_bombora_connected: true,
+            ..OrderflowHeadFlags::default()
+        },
+    )
+    .expect("record head");
+
+    // Emit 8 frames so JournalActor rotates across >= 3 segments (`0`, `1`, `2`, ...)
+    for idx in 1u64..=8 {
+        let received_at_ms = base_ms + idx * 25;
+        let eval_started_at_ms = received_at_ms + 1;
+        clock.set_ms(eval_started_at_ms + 2);
+        let mut merged = BTreeMap::new();
+        let mut slots = BTreeMap::new();
+        slots.insert(format!("0x{:064x}", 1), format!("0x{:064x}", idx));
+        merged.insert(pool_hex.to_string(), slots);
+
+        let snap = StreamFrameSnapshot {
+            stream_name: "bombora".into(),
+            ws_url: "wss://us-rpc.bombora.build".into(),
+            connection_epoch: 1,
+            seq: idx,
+            target_block: Some(target_block),
+            target_slot: Some(11_000_000),
+            fee_recipient: Some(DEFAULT_BOMBORA_FEE_RECIPIENT.to_string()),
+            has_trusted_metadata: true,
+            received_at_ms: received_at_ms as f64,
+            earliest_expires_at_ms: (received_at_ms + 5_000) as f64,
+            active_venue_count: 1,
+            venues: vec![StreamVenueSnapshot {
+                venue_key: format!("quote:{pool_hex}"),
+                quote_address: Some(pool_hex.to_string()),
+                maker: Some("0x2222222222222222222222222222222222222222".to_string()),
+                priced_addresses: vec![pool_hex.to_string()],
+                state_diff_addresses: vec![pool_hex.to_string()],
+                state_diff: merged.clone(),
+                input_digest: format!("0x{:064x}", idx + 10),
+                updated_at_ms: received_at_ms as f64,
+                expires_at_ms: (received_at_ms + 5_000) as f64,
+            }],
+            priced_addresses: vec![pool_hex.to_string()],
+            state_diff_addresses: vec![pool_hex.to_string()],
+            withdrawn_addresses: vec![],
+            conflicting_addresses: vec![],
+            merged_state_diff: merged,
+            state_diff_digest: format!("0x{:064x}", idx + 100),
+            slot_count: 1,
+            venue_input_digests: None,
+        };
+        sink.record_state_stream_frame_ingress(
+            1000 + idx as i64,
+            &snap,
+            "wss://us-rpc.bombora.build",
+            parent_block,
+            &parent_hash_hex,
+            false,
+        )
+        .expect("ingress");
+
+        sink.record_state_stream_frame_complete(&FrameCompletionRecord {
+            trace_id: 1000 + idx as i64,
+            stream_name: "bombora".into(),
+            connection_epoch: 1,
+            seq: idx,
+            target_block,
+            parent_block,
+            parent_block_hash: parent_hash_hex.clone(),
+            is_hot_frame: true,
+            used_frozen_closure: true,
+            log_record: StateStreamLogRecord {
+                stream_name: "bombora".into(),
+                connection_epoch: 1,
+                target_block,
+                seq: idx,
+                outcome: StateStreamEvalOutcome::NoProfitableAmount,
+                venues: 1,
+                slots: 1,
+                probed: 1,
+                cycles: 1,
+                r2_cap: 0,
+                r2_ms: 0.5,
+                enum_ms: 0.6,
+                r3a_ms: 0.7,
+                r3a_build_ms: 0.1,
+                r3a_rust_ms: 0.5,
+                total_ms: 1.9,
+                closure_fallback: false,
+                received_at_ms,
+                queued_at_ms: received_at_ms,
+                eval_started_at_ms,
+                first_wave_ready_at_ms: None,
+                r2_cache_hit: None,
+                r2_wit_hit: None,
+                r2_dirty: None,
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: None,
+                best_gross_wei: None,
+                gas_used: None,
+                reason: None,
+            },
+            recording_facts: RecordedEvaluationFacts {
+            r2_quotes: Vec::new(),
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            compilation: None,
+            self_heal: None,
+        },
+            disposition: None,
+            callback_emit_to_ts_enter_ms: None,
+            shadow_record: None,
+        })
+        .expect("complete");
+    }
+
+    let report = sink
+        .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+        .expect("5-step ordered shutdown");
+    assert_eq!(report.phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
+    assert!(!report.had_gap);
+
+    let embedded_manifest = report
+        .run_artifacts_manifest
+        .as_ref()
+        .expect("OrderedShutdownReport must contain run_artifacts_manifest");
+    assert_eq!(embedded_manifest.schema, RUN_ARTIFACTS_MANIFEST_SCHEMA);
+    assert_eq!(embedded_manifest.entry_mode, EntryMode::Replay);
+    assert_eq!(embedded_manifest.run_id, "run-manifest-rotation-001");
+    assert!(!embedded_manifest.had_gap);
+    assert!(
+        embedded_manifest.state_stream_segments.count >= 3,
+        "expected >= 3 rotated state-stream segments, got {}",
+        embedded_manifest.state_stream_segments.count
+    );
+    assert!(embedded_manifest.state_stream_segments.contiguous);
+    assert!(embedded_manifest.state_stream_segments.recorder_close_written);
+    assert_eq!(
+        embedded_manifest.state_stream_segments.files[0],
+        "state-stream-frames.jsonl"
+    );
+    assert_eq!(
+        embedded_manifest.state_stream_segments.files[1],
+        "state-stream-frames.0001.jsonl"
+    );
+    assert!(embedded_manifest.orderflow_journal.clean);
+    assert!(embedded_manifest.orderflow_journal.segment_count >= 1);
+    assert_eq!(embedded_manifest.flight_recorder_sqlite.row_count, 24);
+    assert!(dir.join(RUN_ARTIFACTS_MANIFEST_FILENAME).is_file());
+
+    // POSITIVE: verify_run_artifacts_manifest passes on intact run_dir!
+    let verified = verify_run_artifacts_manifest(&dir)
+        .expect("positive verify_run_artifacts_manifest must pass");
+    assert_eq!(verified, *embedded_manifest);
+
+    // NEGATIVE 1: Deleting segment 1 (`state-stream-frames.0001.jsonl`) MUST fail closed!
+    let seg1_path = dir.join("state-stream-frames.0001.jsonl");
+    let seg1_backup = fs::read(&seg1_path).expect("backup seg1");
+    fs::remove_file(&seg1_path).expect("delete seg1");
+    let err_seg1 = verify_run_artifacts_manifest(&dir)
+        .expect_err("deleting segment 1 MUST fail verify_run_artifacts_manifest");
+    assert!(
+        err_seg1.contains("state-stream-frames.0001.jsonl")
+            || err_seg1.contains("broken state-stream-frames segment sequence"),
+        "unexpected err_seg1={err_seg1}"
+    );
+    fs::write(&seg1_path, &seg1_backup).expect("restore seg1");
+    assert!(verify_run_artifacts_manifest(&dir).is_ok());
+
+    // NEGATIVE 2: Deleting `flight-recorder/index.sqlite` MUST fail closed AND must NOT recreate it!
+    let sqlite_path = dir.join("flight-recorder/index.sqlite");
+    let sqlite_backup = fs::read(&sqlite_path).expect("backup sqlite");
+    fs::remove_file(&sqlite_path).expect("delete index.sqlite");
+    let err_sqlite = verify_run_artifacts_manifest(&dir)
+        .expect_err("deleting index.sqlite MUST fail verify_run_artifacts_manifest");
+    assert!(
+        err_sqlite.contains("index.sqlite"),
+        "unexpected err_sqlite={err_sqlite}"
+    );
+    assert!(
+        !sqlite_path.exists(),
+        "verify_run_artifacts_manifest MUST open sqlite read-only and never auto-create missing DB"
+    );
+    fs::write(&sqlite_path, &sqlite_backup).expect("restore sqlite");
+    assert!(verify_run_artifacts_manifest(&dir).is_ok());
+
+    // NEGATIVE 3: Deleting required `live.log` MUST fail closed!
+    let live_log_path = dir.join("live.log");
+    let live_log_backup = fs::read(&live_log_path).expect("backup live.log");
+    fs::remove_file(&live_log_path).expect("delete live.log");
+    let err_log = verify_run_artifacts_manifest(&dir)
+        .expect_err("deleting live.log MUST fail verify_run_artifacts_manifest");
+    assert!(err_log.contains("live.log"), "unexpected err_log={err_log}");
+    fs::write(&live_log_path, &live_log_backup).expect("restore live.log");
+    assert!(verify_run_artifacts_manifest(&dir).is_ok());
+
+    // NEGATIVE 4: Damaging an orderflow binary segment (truncating 1 byte) MUST fail closed!
+    let of_seg_name = &verified.orderflow_journal.segment_files[0];
+    let of_seg_path = dir.join("orderflow-journal").join(of_seg_name);
+    let mut of_bytes = fs::read(&of_seg_path).expect("read of seg");
+    of_bytes.pop();
+    fs::write(&of_seg_path, &of_bytes).expect("write truncated of seg");
+    let err_of = verify_run_artifacts_manifest(&dir)
+        .expect_err("damaged orderflow segment MUST fail verify_run_artifacts_manifest");
+    assert!(
+        err_of.contains("damaged orderflow segment"),
+        "unexpected err_of={err_of}"
+    );
+
+    // All 7 harness-owned sentinel files MUST stay byte-for-byte untouched!
+    for rel in HARNESS_OWNED_ARTIFACTS {
+        let got = fs::read_to_string(dir.join(rel)).expect("read harness sentinel");
+        assert_eq!(
+            got,
+            format!("{{\"harness\":\"{rel}\"}}\n"),
+            "harness-owned file {rel} was modified!"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn record_wave_disposition_is_sole_writer_of_profitable_terminal_lifecycle_zero_steal_races() {
+    let dir = unique_temp_dir("sole_writer_disposition");
+    let base_ms: u64 = 1_798_310_000_000;
+    let clock = Arc::new(VirtualClock::new(base_ms));
+    let contract = RunDirContract::from_run_dir(&dir);
+    let sink = UnifiedTelemetrySink::open_with_config(UnifiedTelemetryConfig::full_for_entry_mode(
+        EntryMode::Live,
+        contract,
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "run-sole-writer-001".to_string(),
+        1,
+    ))
+    .expect("open sink");
+
+    sink.emit_bootstrap_mode_marker(EntryMode::Live, true)
+        .expect("bootstrap marker");
+    sink.emit_state_stream_policy(&sample_identity(), Some("bombora"), None)
+        .expect("policy");
+
+    let parent_block = 26_708_684u64;
+    let target_block = 26_708_685u64;
+    let parent_hash_hex = format!("0x{}", "cc".repeat(32));
+
+    let make_profit_rec = |seq: u64, trace_id: i64| FrameCompletionRecord {
+        trace_id,
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        seq,
+        target_block,
+        parent_block,
+        parent_block_hash: parent_hash_hex.clone(),
+        is_hot_frame: true,
+        used_frozen_closure: true,
+        log_record: StateStreamLogRecord {
+            stream_name: "bombora".into(),
+            connection_epoch: 1,
+            target_block,
+            seq,
+            outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+            venues: 1,
+            slots: 1,
+            probed: 1,
+            cycles: 1,
+            r2_cap: 0,
+            r2_ms: 0.7,
+            enum_ms: 0.8,
+            r3a_ms: 0.9,
+            r3a_build_ms: 0.1,
+            r3a_rust_ms: 0.7,
+            total_ms: 2.5,
+            closure_fallback: false,
+            received_at_ms: base_ms + seq * 10,
+            queued_at_ms: base_ms + seq * 10,
+            eval_started_at_ms: base_ms + seq * 10 + 1,
+            first_wave_ready_at_ms: None,
+            r2_cache_hit: None,
+            r2_wit_hit: None,
+            r2_dirty: None,
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(1),
+            best_gross_wei: Some("20000000000000000".into()),
+            gas_used: Some(210_000),
+            reason: None,
+        },
+        recording_facts: RecordedEvaluationFacts {
+            r2_quotes: Vec::new(),
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            compilation: None,
+            self_heal: None,
+        },
+        disposition: None,
+        callback_emit_to_ts_enter_ms: Some(0),
+        shadow_record: None,
+    };
+
+    // 1. Stage profitable seq=1 with disposition=None: ZERO terminal lifecycle or S9 emitted yet!
+    let rec1 = make_profit_rec(1, 2001);
+    sink.record_state_stream_frame_complete(&rec1)
+        .expect("stage profitable seq=1");
+    assert_eq!(sink.pending_profitable_frame_count(), 1);
+    assert_eq!(sink.sqlite().count_events().expect("sqlite count"), 2); // ONLY S4 + S5
+
+    // 2. Competing non-profitable completion on seq=1 MUST fail closed (cannot steal pending profitable frame!)
+    let mut steal_attempt = rec1.clone();
+    steal_attempt.log_record.outcome = StateStreamEvalOutcome::NoProfitableAmount;
+    let steal_err = sink
+        .record_state_stream_frame_complete(&steal_attempt)
+        .expect_err("non-profitable caller must NOT steal pending profitable frame");
+    assert!(steal_err.contains("refusing to steal"), "err={steal_err}");
+
+    // 3. Re-staging seq=1 with disposition=None is idempotent (still 2 S4/S5 rows, zero steal)
+    sink.record_state_stream_frame_complete(&rec1)
+        .expect("idempotent restage");
+    assert_eq!(sink.sqlite().count_events().expect("sqlite count"), 2);
+
+    // 4. `record_wave_disposition()` finalizes seq=1 as SOLE writer (stamping post-sign ready ms + S9!)
+    let disp1 = WaveDisposition {
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        seq: 1,
+        target_block,
+        logical_replacement_uuid: "state-stream:bombora:26708685".into(),
+        cancel_gen: 0,
+        revision: 1,
+        wave_index: 1,
+        channel: WaveChannelKind::DryRun,
+        kind: WaveDispositionKind::DryRunSignedReady,
+        first_wave_ready_at_ms: Some(base_ms + 15),
+        signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0x77)),
+        submission_id: Some("sub-sole-1".into()),
+        reason: None,
+        remote_order_unknown: false,
+    };
+    sink.record_wave_disposition(&disp1)
+        .expect("sole writer disposition seq=1");
+    assert_eq!(sink.pending_profitable_frame_count(), 0);
+    assert_eq!(sink.sqlite().count_events().expect("sqlite count"), 3); // S4 + S5 + S9
+
+    // 5. Duplicate `record_wave_disposition(&disp1)` MUST NOT emit a second frame_lifecycle or S9!
+    sink.record_wave_disposition(&disp1)
+        .expect("duplicate disposition ignored safely");
+    assert_eq!(sink.sqlite().count_events().expect("sqlite count"), 3);
+
+    // 6. Stage profitable seq=2 and reject via `RejectedStaleQuote`: honest rejected lifecycle, ZERO submitted mark, ZERO S9!
+    let rec2 = make_profit_rec(2, 2002);
+    sink.record_state_stream_frame_complete(&rec2)
+        .expect("stage profitable seq=2");
+    let disp2_rej = WaveDisposition {
+        stream_name: "bombora".into(),
+        connection_epoch: 1,
+        seq: 2,
+        target_block,
+        logical_replacement_uuid: "state-stream:bombora:26708685".into(),
+        cancel_gen: 0,
+        revision: 2,
+        wave_index: 1,
+        channel: WaveChannelKind::DryRun,
+        kind: WaveDispositionKind::RejectedStaleQuote,
+        first_wave_ready_at_ms: None,
+        signed_tx_hash: None,
+        submission_id: None,
+        reason: Some("quote_expired".into()),
+        remote_order_unknown: false,
+    };
+    sink.record_wave_disposition(&disp2_rej)
+        .expect("rejected disposition seq=2");
+    assert_eq!(sink.pending_profitable_frame_count(), 0);
+    assert_eq!(sink.sqlite().count_events().expect("sqlite count"), 5); // seq1(3) + seq2(S4+S5, NO S9!)
+
+    let report = sink
+        .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+        .expect("5-step shutdown");
+    assert!(!report.had_gap);
+
+    let ss_jsonl = fs::read_to_string(dir.join("state-stream-frames.jsonl")).expect("read jsonl");
+    let rows: Vec<serde_json::Value> = ss_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse row"))
+        .collect();
+    let lifecycles: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["type"] == "frame_lifecycle")
+        .collect();
+    let marks: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["type"] == "frame_submitted_mark")
+        .collect();
+    assert_eq!(lifecycles.len(), 2, "expected exactly 1 lifecycle per frame");
+    assert_eq!(marks.len(), 1, "only signed seq=1 may have frame_submitted_mark");
+    assert_eq!(lifecycles[0]["seq"], 1);
+    assert_eq!(lifecycles[0]["lifecycleOutcome"], "submitted");
+    assert_eq!(lifecycles[0]["firstWaveReadyAtMs"], base_ms + 15);
+    assert_eq!(lifecycles[1]["seq"], 2);
+    assert_eq!(lifecycles[1]["lifecycleOutcome"], "rejected");
+    assert_eq!(lifecycles[1]["disposition"], "rejected_stale_quote");
+
+    verify_run_artifacts_manifest(&dir).expect("manifest verifies cleanly");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage0_gap_report_v2_and_wide_cap_2000_recall_schema_fidelity_and_roundtrip() {
+    // 1. Deserialize REAL Stage 0 `gap-report-v2.json` and `wide-cap-2000-recall.json` directly into
+    //    our Rust structs to prove 100% Stage 0 schema parity!
+    let stage0_gap_path = Path::new(
+        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/gap-report-v2.json",
+    );
+    if stage0_gap_path.is_file() {
+        let stage0_gap = GapReportV2::from_json_file(stage0_gap_path)
+            .expect("Stage 0 gap-report-v2.json must deserialize cleanly into Rust GapReportV2");
+        stage0_gap
+            .verify_stage0_invariants()
+            .expect("Stage 0 gap-report-v2 invariants");
+        assert_eq!(stage0_gap.blocks_scanned, 103);
+        assert_eq!(stage0_gap.summary.total_opportunities, 287);
+        let stalls = stage0_gap
+            .flight_recorder_stalls
+            .as_ref()
+            .expect("flightRecorderStalls");
+        assert_eq!(stalls.total_traces, 84_774);
+        assert_eq!(stalls.latency_ms.state_stream_p50, Some(97.58));
+        assert_eq!(stalls.latency_ms.state_stream_p90, Some(134.04));
+        assert_eq!(stalls.latency_ms.backrun_p50, Some(82.12));
+        assert_eq!(stalls.latency_ms.backrun_p90, Some(487.66));
+    }
+
+    let stage0_wide_path = Path::new(
+        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/wide-cap-2000-recall.json",
+    );
+    if stage0_wide_path.is_file() {
+        let stage0_wide = WideCap2000RecallReport::from_json_file(stage0_wide_path)
+            .expect("Stage 0 wide-cap-2000-recall.json must deserialize cleanly into Rust struct");
+        assert_eq!(stage0_wide.schema, WIDE_CAP_2000_RECALL_SCHEMA);
+        assert_eq!(stage0_wide.blocks_scanned, 103);
+        assert_eq!(stage0_wide.wide_cap_max_candidates, 2_000);
+        assert_eq!(stage0_wide.live_cap_max_candidates, 112);
+        assert_eq!(stage0_wide.live_seat_cap, 28);
+        assert_eq!(stage0_wide.totals.adapted_on_chain_prop_amm_count, 66);
+        assert_eq!(stage0_wide.totals.found_in_2000_count, 7);
+        assert_eq!(stage0_wide.totals.found_in_dfs_2000_only_count, 0);
+        assert_eq!(stage0_wide.totals.found_in_112_count, 7);
+        assert_eq!(stage0_wide.totals.seated_in_28_count, 6);
+        assert_eq!(stage0_wide.totals.r3a_executed_count, 3);
+        assert_eq!(stage0_wide.totals.submitted_count, 6);
+        assert_eq!(stage0_wide.totals.non_adapted_or_unresolved_count, 24);
+    }
+
+    // 2. Write fresh `gap-report-v2.json` + `wide-cap-2000-recall.json` via UnifiedTelemetrySink
+    //    and verify exact camelCase keys, post-shutdown manifest refresh, and untouched harness files!
+    let dir = unique_temp_dir("wide_cap_roundtrip");
+    for rel in HARNESS_OWNED_ARTIFACTS {
+        fs::write(dir.join(rel), format!("{{\"sentinel\":\"{rel}\"}}\n"))
+            .expect("seed harness sentinel");
+    }
+    let clock = Arc::new(VirtualClock::new(1_798_320_000_000));
+    let sink = UnifiedTelemetrySink::open_with_config(UnifiedTelemetryConfig::full_for_entry_mode(
+        EntryMode::Replay,
+        RunDirContract::from_run_dir(&dir),
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "run-wide-cap-001".to_string(),
+        1,
+    ))
+    .expect("open sink");
+    sink.emit_bootstrap_mode_marker(EntryMode::Replay, true)
+        .expect("bootstrap");
+    sink.emit_state_stream_policy(&sample_identity(), Some("bombora"), None)
+        .expect("policy");
+    let report = sink
+        .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+        .expect("shutdown");
+    assert!(!report.had_gap);
+
+    let gap = sink
+        .write_gap_report_v2(26_708_685, 26_708_787, 500, 9, 6, 3)
+        .expect("write gap-report-v2.json");
+    gap.verify_stage0_invariants().expect("gap invariants");
+
+    let opps = vec![
+        WideCapRecallOpportunity {
+            block_number: 26_708_698,
+            tx_hash: format!("0x{}", "11".repeat(32)),
+            tx_index: 151,
+            block_builder: "titan".into(),
+            total_builder_payment_wei: "23469229011350".into(),
+            total_builder_payment_ueth: 23.47,
+            gap_verdict: "WE_WON".into(),
+            pipeline_stage_verdict: "WE_WON".into(),
+            pipeline_stage_detail: "won".into(),
+            directional_legs_count: 2,
+            evaluated_frames_in_block: 71,
+            matched_frame: Some(WideCapMatchedFrame {
+                stream_name: "titan-eu".into(),
+                connection_epoch: 1,
+                seq: 5403,
+                same_builder_stream: true,
+                eval_outcome: "profitable_opportunity".into(),
+                eval_ms: 4.5,
+                used_frozen_closure: true,
+            }),
+            rank_in_2000: Some(12),
+            dfs_rank_in_2000: None,
+            rank_in_112: Some(12),
+            in_bucket_rank: Some(2),
+            seat_in_28: Some(4),
+            spread_bps: Some(14.5),
+            r2_all_prop_amm_legs_valid: true,
+            enum_table_all_prop_amm_legs_admitted: true,
+            r3a_executed: true,
+            r3a_pos_gross: true,
+            r3a_pos_est_net: true,
+            submitted: true,
+            our_bid_wei: "39003577225688".into(),
+            wide_cap_replayed: true,
+            wide_cap_used_frozen_closure: true,
+            wide_cap_total_candidates: 24,
+            blockers: vec![],
+        },
+        WideCapRecallOpportunity {
+            block_number: 26_708_699,
+            tx_hash: format!("0x{}", "22".repeat(32)),
+            tx_index: 42,
+            block_builder: "bombora.build".into(),
+            total_builder_payment_wei: "12000000000000".into(),
+            total_builder_payment_ueth: 12.0,
+            gap_verdict: "LOSS_FILTERED_OR_TIMEOUT".into(),
+            pipeline_stage_verdict: "SEAT_CAP_FILTERED".into(),
+            pipeline_stage_detail: "seat_cap_28".into(),
+            directional_legs_count: 3,
+            evaluated_frames_in_block: 44,
+            matched_frame: None,
+            rank_in_2000: None,
+            dfs_rank_in_2000: Some(310),
+            rank_in_112: None,
+            in_bucket_rank: None,
+            seat_in_28: None,
+            spread_bps: Some(2.1),
+            r2_all_prop_amm_legs_valid: true,
+            enum_table_all_prop_amm_legs_admitted: true,
+            r3a_executed: false,
+            r3a_pos_gross: false,
+            r3a_pos_est_net: false,
+            submitted: false,
+            our_bid_wei: "0".into(),
+            wide_cap_replayed: true,
+            wide_cap_used_frozen_closure: true,
+            wide_cap_total_candidates: 350,
+            blockers: vec!["seat_cap_28".into()],
+        },
+    ];
+    let non_adapted = vec![WideCapNonAdaptedEntry {
+        block_number: 26_708_685,
+        tx_hash: format!("0x{}", "33".repeat(32)),
+        reason: "uncovered_pool".into(),
+        total_builder_payment_ueth: 38.89,
+    }];
+
+    let wide = sink
+        .write_wide_cap_2000_recall(None, 26_708_685, 26_708_787, opps, non_adapted)
+        .expect("write wide-cap-2000-recall.json");
+    assert_eq!(wide.totals.adapted_on_chain_prop_amm_count, 2);
+    assert_eq!(wide.totals.found_in_2000_count, 2);
+    assert_eq!(wide.totals.found_in_dfs_2000_only_count, 1);
+    assert_eq!(wide.totals.found_in_112_count, 1);
+    assert_eq!(wide.totals.seated_in_28_count, 1);
+    assert_eq!(wide.totals.submitted_count, 1);
+    assert_eq!(wide.totals.non_adapted_or_unresolved_count, 1);
+
+    let wide_json_raw = fs::read_to_string(dir.join("wide-cap-2000-recall.json"))
+        .expect("read wide-cap-2000-recall.json");
+    assert!(wide_json_raw.contains("\"foundInDfs2000OnlyCount\": 1"));
+    assert!(wide_json_raw.contains("\"foundIn112Count\": 1"));
+    assert!(wide_json_raw.contains("\"seatedIn28Count\": 1"));
+    assert!(wide_json_raw.contains("\"submittedCount\": 1"));
+    let parsed_back = WideCap2000RecallReport::from_json_file(&dir.join("wide-cap-2000-recall.json"))
+        .expect("parse back wide-cap");
+    assert_eq!(parsed_back, wide);
+
+    // Manifest refreshed post-shutdown must verify cleanly with both reports listed!
+    let verified = verify_run_artifacts_manifest(&dir)
+        .expect("manifest must verify after gap-report-v2 + wide-cap-2000-recall");
+    assert!(verified.required_artifacts.contains(&"gap-report-v2.json".to_string()));
+    assert!(verified
+        .required_artifacts
+        .contains(&"wide-cap-2000-recall.json".to_string()));
+
+    for rel in HARNESS_OWNED_ARTIFACTS {
+        let got = fs::read_to_string(dir.join(rel)).expect("read harness sentinel");
+        assert_eq!(got, format!("{{\"sentinel\":\"{rel}\"}}\n"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

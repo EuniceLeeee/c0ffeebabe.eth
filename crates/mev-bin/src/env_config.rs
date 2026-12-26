@@ -11,14 +11,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
 use mev_contracts::{
-    EntryMode, LiveSafetyConfig, RebasedWall1xClock, ReplayTimingMode, RuntimeClock, SystemClock,
-    VirtualClock,
+    EntryMode, LiveSafetyConfig, OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode,
+    RuntimeClock, SystemClock, VirtualClock, WaveChannelKind,
 };
+use mev_submitter::safety::{assert_pending_bounded_live_session, BoundedLiveSessionMarker};
+use serde::Deserialize;
 
 use crate::cli::{AcceptArgs, CommonBootstrapArgs, LiveArgs, ReplayArgs};
 
@@ -189,9 +192,20 @@ pub struct ResolvedRuntimeConfig {
     pub acceptance_root: Option<PathBuf>,
     pub venues_root: Option<PathBuf>,
     pub corpus_dir: Option<PathBuf>,
+    pub replay_frames_dir: Option<PathBuf>,
+    pub orderflow_journal_dir: Option<PathBuf>,
     pub seed_continuation_dir: Option<PathBuf>,
     pub package_b_state_fixture: Option<PathBuf>,
     pub recent_100b_logs_fixture: Option<PathBuf>,
+    pub mdbx_path: Option<PathBuf>,
+    pub enabled_streams: Vec<OrderflowStreamKind>,
+    pub enabled_channels: Vec<WaveChannelKind>,
+    pub bounded_live_session_path: Option<PathBuf>,
+    pub bounded_live_session: Option<BoundedLiveSessionMarker>,
+    pub emit_gap_report: bool,
+    pub emit_wide_cap_recall: bool,
+    pub replay_from_block: Option<u64>,
+    pub replay_to_block: Option<u64>,
     pub enforce_active: bool,
     pub accept_selectors: Vec<String>,
     /// Explicit prior-active selector set from `MEV_ACCEPTANCE_ORIG_ACTIVE` (matching TS `!== undefined`).
@@ -243,6 +257,17 @@ impl ResolvedRuntimeConfig {
             "hasExpectedReleaseSha256": self.expected_release_sha256.is_some(),
             "allowUnpinnedRelease": self.allow_unpinned_release,
             "hasCorpusDir": self.corpus_dir.is_some(),
+            "hasReplayFramesDir": self.replay_frames_dir.is_some(),
+            "hasOrderflowJournalDir": self.orderflow_journal_dir.is_some(),
+            "hasPackageBStateFixture": self.package_b_state_fixture.is_some(),
+            "hasSeedContinuationDir": self.seed_continuation_dir.is_some(),
+            "hasMdbxPath": self.mdbx_path.is_some(),
+            "enabledStreams": self.enabled_streams.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>(),
+            "enabledChannels": self.enabled_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            "hasBoundedLiveSession": self.bounded_live_session.is_some(),
+            "hasBoundedLiveSessionPath": self.bounded_live_session_path.is_some(),
+            "emitGapReport": self.emit_gap_report,
+            "emitWideCapRecall": self.emit_wide_cap_recall,
             "hasTouchBindings": self.touch_bindings_path.is_some() || self.touch_bindings_sha256.is_some(),
             "hasClaimBindings": self.claim_bindings_path.is_some() || self.claim_bindings_sha256.is_some(),
             "hasClaimTouchBindings": self.claim_touch_bindings_path.is_some() || self.claim_touch_bindings_sha256.is_some(),
@@ -448,12 +473,160 @@ fn validate_blind_audit_env(env: &dyn EnvSource, dry_run: bool) -> Result<(), St
     Ok(())
 }
 
+pub const ALL_ORDERFLOW_STREAMS: [OrderflowStreamKind; 6] = [
+    OrderflowStreamKind::StateStream,
+    OrderflowStreamKind::PublicMempool,
+    OrderflowStreamKind::MevBlocker,
+    OrderflowStreamKind::Servo,
+    OrderflowStreamKind::MevShare,
+    OrderflowStreamKind::Claim,
+];
+
+pub const ALL_LIVE_CHANNELS: [WaveChannelKind; 4] = [
+    WaveChannelKind::BuilderBundle,
+    WaveChannelKind::MevShare,
+    WaveChannelKind::MevBlocker,
+    WaveChannelKind::Servo,
+];
+
+/// Parses comma-separated `--streams` (`state-stream,mempool,mev-blocker,servo,mev-share,claim`) fail-closed.
+pub fn parse_enabled_streams_strict(raw: &str) -> Result<Vec<OrderflowStreamKind>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let kind = match token.as_str() {
+            "state-stream" | "state_stream" => OrderflowStreamKind::StateStream,
+            "mempool" | "public-mempool" | "public_mempool" => OrderflowStreamKind::PublicMempool,
+            "mev-blocker" | "mev_blocker" => OrderflowStreamKind::MevBlocker,
+            "servo" => OrderflowStreamKind::Servo,
+            "mev-share" | "mev_share" => OrderflowStreamKind::MevShare,
+            "claim" => OrderflowStreamKind::Claim,
+            other => {
+                return Err(format!(
+                    "Invalid --streams entry '{other}' (expected state-stream | mempool | mev-blocker | servo | mev-share | claim)"
+                ));
+            }
+        };
+        if seen.insert(kind) {
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        return Err("--streams must specify at least one valid orderflow stream".to_string());
+    }
+    Ok(out)
+}
+
+/// Parses comma-separated `--channels` (`builder-bundle,mev-share,mev-blocker,servo`) fail-closed.
+pub fn parse_enabled_channels_strict(
+    raw: &str,
+    dry_run: bool,
+) -> Result<Vec<WaveChannelKind>, String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let kind = match token.as_str() {
+            "builder-bundle" | "builder_bundle" | "builder" => WaveChannelKind::BuilderBundle,
+            "mev-share" | "mev_share" => WaveChannelKind::MevShare,
+            "mev-blocker" | "mev_blocker" => WaveChannelKind::MevBlocker,
+            "servo" => WaveChannelKind::Servo,
+            "dry-run" | "dry_run" => {
+                if !dry_run {
+                    return Err(
+                        "Invalid --channels entry 'dry-run' when --broadcast is enabled".to_string(),
+                    );
+                }
+                WaveChannelKind::DryRun
+            }
+            other => {
+                return Err(format!(
+                    "Invalid --channels entry '{other}' (expected builder-bundle | mev-share | mev-blocker | servo)"
+                ));
+            }
+        };
+        if !seen.contains(&kind) {
+            seen.push(kind);
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        return Err("--channels must specify at least one valid submission channel".to_string());
+    }
+    Ok(out)
+}
+
+fn validate_endpoint_scheme(name: &str, url: &str, allowed_schemes: &[&str]) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !allowed_schemes.iter().any(|s| lower.starts_with(s)) {
+        return Err(format!(
+            "invalid {name} scheme in '{trimmed}' (expected one of {})",
+            allowed_schemes.join(" | ")
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundedLiveSessionJson {
+    session_id: String,
+    max_blocks: u64,
+    max_spend_wei: String,
+    expires_at_ms: u64,
+    armed: bool,
+}
+
+fn load_bounded_live_session_marker(path: &Path) -> Result<BoundedLiveSessionMarker, String> {
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "Stage 6.5 bounded live session marker '{}' unreadable: {e}",
+            path.display()
+        )
+    })?;
+    let raw: BoundedLiveSessionJson = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "Stage 6.5 bounded live session marker '{}' invalid JSON: {e}",
+            path.display()
+        )
+    })?;
+    let max_spend_wei = parse_u256_strict("boundedLiveSession.maxSpendWei", &raw.max_spend_wei)?;
+    Ok(BoundedLiveSessionMarker {
+        session_id: raw.session_id,
+        max_blocks: raw.max_blocks,
+        max_spend_wei,
+        expires_at_ms: raw.expires_at_ms,
+        armed: raw.armed,
+    })
+}
+
+#[derive(Default)]
+struct SafetyOverrideInputs<'a> {
+    coinbase_tipper: Option<&'a str>,
+    max_single_tx_eth: Option<&'a str>,
+    min_owner_eth: Option<&'a str>,
+    max_gas_gwei: Option<u64>,
+    min_net_profit_wei: Option<&'a str>,
+}
+
 fn resolve_shared_fields(
     entry_mode: EntryMode,
     common: &CommonBootstrapArgs,
     explicit_run_dir_fallback: Option<PathBuf>,
     dry_run: bool,
     broadcast_enabled: bool,
+    safety_overrides: SafetyOverrideInputs<'_>,
     env: &dyn EnvSource,
 ) -> Result<SharedResolvedFields, String> {
     validate_live_backend(env)?;
@@ -587,14 +760,69 @@ fn resolve_shared_fields(
         .unwrap_or_else(|| CANONICAL_DRY_RUN_OWNER.to_string());
     let owner_address = parse_address_strict("BOTVM_OWNER/--botvm-owner", &owner_raw)?;
 
-    let tipper_address = parse_address_strict("coinbase_tipper_address", CANONICAL_DRY_RUN_TIPPER)?;
+    let tipper_raw = safety_overrides
+        .coinbase_tipper
+        .map(str::to_string)
+        .or_else(|| non_empty(env.get("SEARCHER_COINBASE_TIPPER_ADDRESS")));
+    if broadcast_enabled && tipper_raw.is_none() {
+        return Err(
+            "Stage 6.5 broadcast guard: --coinbase-tipper or SEARCHER_COINBASE_TIPPER_ADDRESS is required when --broadcast is enabled"
+                .to_string(),
+        );
+    }
+    let tipper_str = tipper_raw.unwrap_or_else(|| CANONICAL_DRY_RUN_TIPPER.to_string());
+    let tipper_address = parse_address_strict("coinbase_tipper_address", &tipper_str)?;
+    if broadcast_enabled && tipper_str.eq_ignore_ascii_case(CANONICAL_DRY_RUN_TIPPER) {
+        return Err(
+            "Stage 6.5 broadcast guard: placeholder dry-run coinbase tipper address is forbidden when --broadcast is enabled"
+                .to_string(),
+        );
+    }
 
-    let max_single_tx_eth_wei = match non_empty(env.get("MEV_LIVE_MAX_WALLET_ETH")) {
-        Some(v) => parse_eth_to_wei_strict("MEV_LIVE_MAX_WALLET_ETH", &v)?,
+    let max_single_tx_eth_wei = match safety_overrides
+        .max_single_tx_eth
+        .map(str::to_string)
+        .or_else(|| non_empty(env.get("MEV_LIVE_MAX_WALLET_ETH")))
+    {
+        Some(v) => parse_eth_to_wei_strict("MEV_LIVE_MAX_WALLET_ETH/--max-single-tx-eth", &v)?,
         None => U256::from(1_000_000_000_000_000_000u128),
     };
-    let min_net_profit_wei = match non_empty(env.get("SEARCHER_BACKRUN_MIN_NET_WEI")) {
-        Some(v) => parse_u256_strict("SEARCHER_BACKRUN_MIN_NET_WEI", &v)?,
+    let min_owner_eth_balance_wei = match safety_overrides
+        .min_owner_eth
+        .map(str::to_string)
+        .or_else(|| non_empty(env.get("SEARCHER_MIN_OWNER_ETH")))
+    {
+        Some(v) => parse_eth_to_wei_strict("SEARCHER_MIN_OWNER_ETH/--min-owner-eth", &v)?,
+        None => U256::from(100_000_000_000_000_000u128),
+    };
+    let max_gas_price_wei = match safety_overrides.max_gas_gwei {
+        Some(gwei) => {
+            if gwei == 0 {
+                return Err("--max-gas-gwei must be > 0".to_string());
+            }
+            U256::from(gwei)
+                .checked_mul(U256::from(1_000_000_000u64))
+                .ok_or_else(|| "overflow in --max-gas-gwei".to_string())?
+        }
+        None => match non_empty(env.get("SEARCHER_MAX_GAS_GWEI")) {
+            Some(v) => {
+                let gwei = parse_u64_strict("SEARCHER_MAX_GAS_GWEI", &v)?;
+                if gwei == 0 {
+                    return Err("SEARCHER_MAX_GAS_GWEI must be > 0".to_string());
+                }
+                U256::from(gwei)
+                    .checked_mul(U256::from(1_000_000_000u64))
+                    .ok_or_else(|| "overflow in SEARCHER_MAX_GAS_GWEI".to_string())?
+            }
+            None => U256::from(100_000_000_000u128),
+        },
+    };
+    let min_net_profit_wei = match safety_overrides
+        .min_net_profit_wei
+        .map(str::to_string)
+        .or_else(|| non_empty(env.get("SEARCHER_BACKRUN_MIN_NET_WEI")))
+    {
+        Some(v) => parse_u256_strict("SEARCHER_BACKRUN_MIN_NET_WEI/--min-net-profit-wei", &v)?,
         None => U256::from(1_000_000_000_000_000u128),
     };
 
@@ -603,8 +831,8 @@ fn resolve_shared_fields(
         dry_run,
         broadcast_enabled,
         max_single_tx_eth_wei,
-        min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
-        max_gas_price_wei: U256::from(100_000_000_000u128),
+        min_owner_eth_balance_wei,
+        max_gas_price_wei,
         min_net_profit_wei,
         require_pending_bounded_live_session: entry_mode == EntryMode::Live && !dry_run,
         require_coinbase_tipper_deployed: true,
@@ -678,27 +906,78 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         );
     };
 
-    let broadcast_enabled =
-        args.broadcast || (!dry_run && (env_submit == Some(true) || env_blockscan_submit == Some(true)));
-    if !dry_run || broadcast_enabled {
+    let broadcast_enabled = args.broadcast
+        || (!dry_run && (env_submit == Some(true) || env_blockscan_submit == Some(true)));
+    if !dry_run && !broadcast_enabled {
         return Err(
-            "Wave R1 fail-closed guard refuses live mainnet broadcast; run with --dry-run / SEARCHER_DRY_RUN=1 until Wave R5 cutover"
+            "fail-closed live guard: SEARCHER_DRY_RUN=0 without --broadcast or SEARCHER_SUBMIT=1 is ambiguous; pass --dry-run or Stage-6.5-gated --broadcast"
                 .to_string(),
         );
     }
 
-    if let Some(ref src) = args.blockscan_pricing_source {
+    if args.fresh_prices && args.no_fresh_prices {
+        return Err("contradictory live flags: --fresh-prices and --no-fresh-prices cannot both be set".to_string());
+    }
+    let fresh_prices = if let Some(ref src) = args.blockscan_pricing_source {
         match src.trim().to_ascii_lowercase().as_str() {
-            "fresh-prices" | "shared-live-journal" | "live-continuation" => {}
+            "fresh-prices" => {
+                if args.no_fresh_prices {
+                    return Err(
+                        "contradictory live flags: --no-fresh-prices conflicts with --blockscan-pricing-source=fresh-prices"
+                            .to_string(),
+                    );
+                }
+                true
+            }
+            "shared-live-journal" | "live-continuation" => {
+                if args.fresh_prices {
+                    return Err(format!(
+                        "contradictory live flags: --fresh-prices conflicts with --blockscan-pricing-source={src}"
+                    ));
+                }
+                false
+            }
             other => {
                 return Err(format!(
                     "Invalid --blockscan-pricing-source '{other}' (expected fresh-prices | shared-live-journal | live-continuation)"
                 ));
             }
         }
-    }
+    } else if args.no_fresh_prices {
+        false
+    } else {
+        // Default `--fresh-prices` (clean cold start over local MDBX, 0 CU) for Wave R4 `live`.
+        true
+    };
 
-    let shared = resolve_shared_fields(EntryMode::Live, &args.common, None, dry_run, false, env)?;
+    let enabled_streams = match non_empty(args.streams.clone())
+        .or_else(|| non_empty(env.get("SEARCHER_STREAMS")))
+    {
+        Some(raw) => parse_enabled_streams_strict(&raw)?,
+        None => ALL_ORDERFLOW_STREAMS.to_vec(),
+    };
+    let enabled_channels = match non_empty(args.channels.clone())
+        .or_else(|| non_empty(env.get("SEARCHER_CHANNELS")))
+    {
+        Some(raw) => parse_enabled_channels_strict(&raw, dry_run)?,
+        None => ALL_LIVE_CHANNELS.to_vec(),
+    };
+
+    let shared = resolve_shared_fields(
+        EntryMode::Live,
+        &args.common,
+        None,
+        dry_run,
+        broadcast_enabled,
+        SafetyOverrideInputs {
+            coinbase_tipper: args.coinbase_tipper.as_deref(),
+            max_single_tx_eth: args.max_single_tx_eth.as_deref(),
+            min_owner_eth: args.min_owner_eth.as_deref(),
+            max_gas_gwei: args.max_gas_gwei,
+            min_net_profit_wei: args.min_net_profit_wei.as_deref(),
+        },
+        env,
+    )?;
 
     let ready_dir = args
         .common
@@ -714,34 +993,84 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
     });
 
-    // P0-15: Sealed `live` mode strictly requires an external `--expected-release-sha256` /
-    // `MEV_EXPECTED_RELEASE_SHA256` identity lock by default and forbids `--allow-unpinned-release`!
+    // P0-15: `live` mode strictly requires an external `--expected-release-sha256` /
+    // `MEV_EXPECTED_RELEASE_SHA256` identity lock and ALWAYS forbids `--allow-unpinned-release`!
     if shared.allow_unpinned_release {
         return Err(
             "fail-closed sealed identity guard (P0-15): `live` mode forbids --allow-unpinned-release; pass --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
                 .to_string(),
         );
     }
-    let has_sealed_live_pkg =
-        ready_dir.is_some() || release_dir.is_some() || acceptance_root.is_some();
-    if has_sealed_live_pkg && shared.expected_release_sha256.is_none() {
+    if shared.expected_release_sha256.is_none() {
         return Err(
-            "fail-closed sealed identity guard (P0-15): sealed `live` mode requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
+            "fail-closed sealed identity guard (P0-15): `live` mode requires external --expected-release-sha256 or MEV_EXPECTED_RELEASE_SHA256"
                 .to_string(),
         );
     }
 
-    let beacon_sse_url = args
+    let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+    let bounded_live_session_path = args
+        .bounded_live_session
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_PATH")).map(PathBuf::from));
+    let mut bounded_live_session = None;
+
+    if broadcast_enabled {
+        // Strict Stage 6.5 fail-closed broadcast gate:
+        // 1. Sealed release/ready directory required
+        if ready_dir.is_none() && release_dir.is_none() {
+            return Err(
+                "Stage 6.5 broadcast guard: --broadcast requires sealed --release-dir or --ready-dir"
+                    .to_string(),
+            );
+        }
+        // 2. Explicit Stage 6.5 arm switch required
+        let env_armed = match non_empty(env.get("SEARCHER_LIVE_BROADCAST_ARMED")) {
+            Some(v) => parse_bool_strict("SEARCHER_LIVE_BROADCAST_ARMED", &v)?,
+            None => false,
+        };
+        if !args.confirm_stage65_broadcast && !env_armed {
+            return Err(
+                "Stage 6.5 broadcast guard: --broadcast requires explicit --confirm-stage65-broadcast or SEARCHER_LIVE_BROADCAST_ARMED=1"
+                    .to_string(),
+            );
+        }
+        // 3. Armed, unexpired bounded live session marker JSON required and verified via mev-submitter
+        let session_path = bounded_live_session_path.as_ref().ok_or_else(|| {
+            "Stage 6.5 broadcast guard: --broadcast requires --bounded-live-session <PATH> or SEARCHER_LIVE_SESSION_PATH"
+                .to_string()
+        })?;
+        let marker = load_bounded_live_session_marker(session_path)?;
+        assert_pending_bounded_live_session(
+            &shared.safety_config,
+            Some(&marker),
+            clock.now_unix_ms(),
+        )
+        .map_err(|e| format!("Stage 6.5 broadcast guard: {e}"))?;
+        bounded_live_session = Some(marker);
+    } else if let Some(ref session_path) = bounded_live_session_path {
+        if session_path.is_file() {
+            bounded_live_session = Some(load_bounded_live_session_marker(session_path)?);
+        }
+    }
+
+    let beacon_sse_raw = args
         .beacon_sse_url
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_BEACON_SSE_URL")))
         .unwrap_or_else(|| "http://127.0.0.1:5052/eth/v1/events?topics=head".to_string());
-    let reth_ws_url = args
+    let beacon_sse_url =
+        validate_endpoint_scheme("--beacon-sse-url/SEARCHER_BEACON_SSE_URL", &beacon_sse_raw, &["http://", "https://"])?;
+
+    let reth_ws_raw = args
         .reth_ws_url
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_WS_URL")))
         .or_else(|| non_empty(env.get("MAINNET_WS_URL")))
         .unwrap_or_else(|| "ws://127.0.0.1:8546".to_string());
+    let reth_ws_url =
+        validate_endpoint_scheme("--reth-ws-url/SEARCHER_LIVE_WS_URL", &reth_ws_raw, &["ws://", "wss://"])?;
+
     let rpc_url = args
         .common
         .rpc_url
@@ -749,7 +1078,19 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_RPC_URL")))
         .or_else(|| non_empty(env.get("MAINNET_RPC_URL")));
 
-    let run_id = non_empty(env.get("SEARCHER_LIVE_SESSION_ID"))
+    let mdbx_path = args
+        .mdbx_path
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_RETH_MDBX_PATH")).map(PathBuf::from));
+    let orderflow_journal_dir = args
+        .orderflow_journal_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
+
+    let run_id = bounded_live_session
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_ID")))
         .unwrap_or_else(|| format!("live-{}", mev_core::telemetry::new_run_uuid()));
 
     Ok(ResolvedRuntimeConfig {
@@ -757,11 +1098,11 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         run_dir: shared.run_dir,
         run_id,
         chain_id: shared.chain_id,
-        dry_run: true,
-        broadcast_enabled: false,
+        dry_run,
+        broadcast_enabled,
         safety_config: shared.safety_config,
         // Mandatory Live clock: `SystemClock`
-        clock: Arc::new(SystemClock),
+        clock,
         replay_timing: ReplayTimingMode::Sequential,
         replay_execution_mode: ReplayExecutionMode::Production,
         runtime_source: RuntimeCodeSourceMode::Workspace,
@@ -773,9 +1114,20 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
+        replay_frames_dir: None,
+        orderflow_journal_dir,
         seed_continuation_dir: None,
         package_b_state_fixture: None,
         recent_100b_logs_fixture: None,
+        mdbx_path,
+        enabled_streams,
+        enabled_channels,
+        bounded_live_session_path,
+        bounded_live_session,
+        emit_gap_report: false,
+        emit_wide_cap_recall: false,
+        replay_from_block: None,
+        replay_to_block: None,
         enforce_active: false,
         accept_selectors: Vec::new(),
         accept_orig_active: None,
@@ -791,7 +1143,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         beacon_sse_url,
         reth_ws_url,
         rpc_url,
-        fresh_prices: args.fresh_prices,
+        fresh_prices,
         anchor_block: 0,
         max_hops: shared.max_hops,
         bribe_bps: shared.bribe_bps,
@@ -925,6 +1277,7 @@ pub fn resolve_replay_config(
         args.out_dir.clone(),
         true,
         false,
+        SafetyOverrideInputs::default(),
         env,
     )?;
 
@@ -967,6 +1320,23 @@ pub fn resolve_replay_config(
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_ID")))
         .unwrap_or_else(|| format!("replay-{}", mev_core::telemetry::new_run_uuid()));
 
+    let replay_frames_dir = args
+        .replay_frames_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_REPLAY_FRAMES_DIR")).map(PathBuf::from));
+    let orderflow_journal_dir = args
+        .orderflow_journal_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
+    let seed_continuation_dir = args
+        .seed_continuation_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR")).map(PathBuf::from));
+    let package_b_state_fixture = args
+        .package_b_state_fixture
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_LIVE_FIXTURE_DIR")).map(PathBuf::from));
+
     Ok(ResolvedRuntimeConfig {
         entry_mode: EntryMode::Replay,
         run_dir: shared.run_dir,
@@ -987,9 +1357,20 @@ pub fn resolve_replay_config(
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: args.corpus_dir.clone(),
-        seed_continuation_dir: None,
-        package_b_state_fixture: None,
+        replay_frames_dir,
+        orderflow_journal_dir,
+        seed_continuation_dir,
+        package_b_state_fixture,
         recent_100b_logs_fixture: None,
+        mdbx_path: None,
+        enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
+        enabled_channels: vec![WaveChannelKind::DryRun],
+        bounded_live_session_path: None,
+        bounded_live_session: None,
+        emit_gap_report: args.emit_gap_report || args.gap_report,
+        emit_wide_cap_recall: args.emit_wide_cap_recall,
+        replay_from_block: args.from_block.or(args.target_block),
+        replay_to_block: args.to_block.or(args.through_block).or(args.target_block),
         enforce_active: false,
         accept_selectors: Vec::new(),
         accept_orig_active: None,
@@ -1107,7 +1488,15 @@ pub fn resolve_accept_config(
         }
     }
 
-    let shared = resolve_shared_fields(EntryMode::Accept, &args.common, None, true, false, env)?;
+    let shared = resolve_shared_fields(
+        EntryMode::Accept,
+        &args.common,
+        None,
+        true,
+        false,
+        SafetyOverrideInputs::default(),
+        env,
+    )?;
 
     let ready_dir = args
         .common
@@ -1188,9 +1577,20 @@ pub fn resolve_accept_config(
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
+        replay_frames_dir: None,
+        orderflow_journal_dir: None,
         seed_continuation_dir: args.seed_continuation_dir.clone(),
         package_b_state_fixture: args.package_b_state_fixture.clone(),
         recent_100b_logs_fixture: args.recent_100b_logs_fixture.clone(),
+        mdbx_path: None,
+        enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
+        enabled_channels: vec![WaveChannelKind::DryRun],
+        bounded_live_session_path: None,
+        bounded_live_session: None,
+        emit_gap_report: false,
+        emit_wide_cap_recall: false,
+        replay_from_block: None,
+        replay_to_block: None,
         enforce_active: args.enforce_active,
         accept_selectors,
         accept_orig_active,

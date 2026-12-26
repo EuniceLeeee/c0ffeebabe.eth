@@ -1,13 +1,15 @@
-//! Searcher-owned run-dir companion artifacts & `gap-report-v2.json` schema generator:
+//! Searcher-owned run-dir companion artifacts, `gap-report-v2.json`, and `wide-cap-2000-recall.json`
+//! schema generators:
 //! - `effective-mid-progress.json` (atomic `O_CREAT|O_EXCL` `0600` + `rename`)
 //! - `routes.jsonl` + `routes.jsonl.lock` (exclusive PID/nonce lock + `0600` append)
 //! - `*-shadow.jsonl` (`state-stream-shadow.jsonl`, `backrun-*-shadow.jsonl`)
 //! - `gap-report-v2.json` (`schema: "live-run-gap-report/v2"`, verified by `abc-perf.ts::gap`)
+//! - `wide-cap-2000-recall.json` (`schema: "wide-cap-propamm-same-frame-recall/v1"`, Stage 0 exact)
 //! - Strict `RunDirContract` harness-owned file write-protection guard.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -622,20 +624,29 @@ impl GapReportV2 {
 
         // Build OrderflowFunnelSummary directly from binary orderflow-journal segments
         let orderflow_integrity = read_orderflow_journal_dir(orderflow_dir)?;
-        let mut by_chan: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        let mut by_chan: BTreeMap<&'static str, (BTreeSet<[u8; 32]>, u64, u64)> = BTreeMap::new();
         for ch in ["mev-blocker", "servo", "public-mempool", "mev-share"] {
-            by_chan.insert(ch, (0, 0));
+            by_chan.insert(ch, (BTreeSet::new(), 0, 0));
         }
+        let mut all_unique_txs: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut metadata_records_filtered = 0u64;
         for rec in &orderflow_integrity.records {
             match rec {
-                OrderflowJournalRecord::TxAdmitted { source, .. } => {
-                    let entry = by_chan.entry(source.as_str()).or_insert((0, 0));
-                    entry.0 += 1;
-                }
-                OrderflowJournalRecord::TxFilteredDrop { source, .. } => {
-                    let entry = by_chan.entry(source.as_str()).or_insert((0, 0));
+                OrderflowJournalRecord::TxAdmitted { source, hash, .. } => {
+                    all_unique_txs.insert(*hash);
+                    let entry = by_chan
+                        .entry(source.as_str())
+                        .or_insert_with(|| (BTreeSet::new(), 0, 0));
+                    entry.0.insert(*hash);
                     entry.1 += 1;
+                }
+                OrderflowJournalRecord::TxFilteredDrop { source, hash, .. } => {
+                    all_unique_txs.insert(*hash);
+                    let entry = by_chan
+                        .entry(source.as_str())
+                        .or_insert_with(|| (BTreeSet::new(), 0, 0));
+                    entry.0.insert(*hash);
+                    entry.2 += 1;
                 }
                 _ => {
                     metadata_records_filtered += 1;
@@ -646,12 +657,15 @@ impl GapReportV2 {
         let mut total_admitted = 0u64;
         let mut total_filtered_drop = 0u64;
         for ch in ["mev-blocker", "servo", "public-mempool", "mev-share"] {
-            let (adm, drop_cnt) = by_chan.get(ch).copied().unwrap_or((0, 0));
+            let (unique_cnt, adm, drop_cnt) = by_chan
+                .get(ch)
+                .map(|(set, a, d)| (set.len() as u64, *a, *d))
+                .unwrap_or((0, 0, 0));
             total_admitted += adm;
             total_filtered_drop += drop_cnt;
             by_channel.push(OrderflowChannelFunnelRow {
                 source: ch.to_string(),
-                unique_txs_seen: adm + drop_cnt,
+                unique_txs_seen: unique_cnt,
                 admitted_count: adm,
                 filtered_drop_count: drop_cnt,
                 pre_queue_drop_count: 0,
@@ -789,7 +803,7 @@ impl GapReportV2 {
             orderflow_funnel: OrderflowFunnelSummary {
                 journal_dir: Some(orderflow_dir.display().to_string()),
                 metadata_records_filtered,
-                total_unique_txs_seen: total_admitted + total_filtered_drop,
+                total_unique_txs_seen: all_unique_txs.len() as u64,
                 total_admitted,
                 total_filtered_drop,
                 total_pre_queue_drop: 0,
@@ -803,10 +817,286 @@ impl GapReportV2 {
         })
     }
 
+    /// Reads and parses an existing `gap-report-v2.json` file (verifying Stage 0 schema parity).
+    pub fn from_json_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path)
+            .map_err(|e| format!("read gap-report-v2 '{}': {e}", path.display()))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse gap-report-v2 '{}': {e}", path.display()))
+    }
+
+    /// Verifies hard Stage 0 `gap-report-v2.json` invariants (`abc-perf.ts::gap` + ADR-009):
+    /// `schema == "live-run-gap-report/v2"`, `sourceMode == "flight-recorder"`,
+    /// `pricedAddressSource == "flight-recorder"`, `traceFailedBlocks == []`, and
+    /// `directionLegDiagnostics == { count: 0, totalPaymentWei: "0" }`.
+    pub fn verify_stage0_invariants(&self) -> Result<(), String> {
+        if self.schema != GAP_REPORT_V2_SCHEMA {
+            return Err(format!(
+                "gap-report-v2 schema mismatch: got '{}' expected '{GAP_REPORT_V2_SCHEMA}'",
+                self.schema
+            ));
+        }
+        if self.source_mode != "flight-recorder" {
+            return Err(format!(
+                "gap-report-v2 sourceMode must be 'flight-recorder', got '{}'",
+                self.source_mode
+            ));
+        }
+        if self.priced_address_source != "flight-recorder" {
+            return Err(format!(
+                "gap-report-v2 pricedAddressSource must be 'flight-recorder', got '{}'",
+                self.priced_address_source
+            ));
+        }
+        if !self.trace_failed_blocks.is_empty() {
+            return Err(format!(
+                "gap-report-v2 traceFailedBlocks must be empty, got {:?}",
+                self.trace_failed_blocks
+            ));
+        }
+        if self.direction_leg_diagnostics.count != 0
+            || self.direction_leg_diagnostics.total_payment_wei != "0"
+        {
+            return Err(format!(
+                "gap-report-v2 directionLegDiagnostics must be zero, got {:?}",
+                self.direction_leg_diagnostics
+            ));
+        }
+        Ok(())
+    }
+
     pub fn write_to_file(&self, run_dir: &Path, target_path: &Path, nonce: &str) -> Result<(), String> {
         assert_not_harness_owned(run_dir, target_path)?;
         let serialized = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize GapReportV2 failed: {e}"))?;
+        let contents = format!("{serialized}\n");
+        write_atomic_0600(target_path, contents.as_bytes(), nonce)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `wide-cap-2000-recall.json` Schema Generator (Stage 0 1:1 Parity)
+// ---------------------------------------------------------------------------
+
+pub const WIDE_CAP_2000_RECALL_SCHEMA: &str = "wide-cap-propamm-same-frame-recall/v1";
+pub const DEFAULT_WIDE_CAP_MODE: &str = "wide_cap_2000_continuation_replayed";
+pub const DEFAULT_WIDE_CAP_MAX_CANDIDATES: u32 = 2_000;
+pub const DEFAULT_LIVE_CAP_MAX_CANDIDATES: u32 = 112;
+pub const DEFAULT_LIVE_SEAT_CAP: u32 = 28;
+
+/// Matched state-stream frame summary inside a `wide-cap-2000-recall.json` opportunity record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WideCapMatchedFrame {
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub seq: u64,
+    pub same_builder_stream: bool,
+    pub eval_outcome: String,
+    pub eval_ms: f64,
+    pub used_frozen_closure: bool,
+}
+
+/// Per-opportunity recall diagnostics matching Stage 0 `wide-cap-2000-recall.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WideCapRecallOpportunity {
+    pub block_number: u64,
+    pub tx_hash: String,
+    pub tx_index: u32,
+    pub block_builder: String,
+    pub total_builder_payment_wei: String,
+    pub total_builder_payment_ueth: f64,
+    pub gap_verdict: String,
+    pub pipeline_stage_verdict: String,
+    pub pipeline_stage_detail: String,
+    pub directional_legs_count: u32,
+    pub evaluated_frames_in_block: u64,
+    pub matched_frame: Option<WideCapMatchedFrame>,
+    pub rank_in_2000: Option<u32>,
+    pub dfs_rank_in_2000: Option<u32>,
+    pub rank_in_112: Option<u32>,
+    pub in_bucket_rank: Option<u32>,
+    pub seat_in_28: Option<u32>,
+    pub spread_bps: Option<f64>,
+    pub r2_all_prop_amm_legs_valid: bool,
+    pub enum_table_all_prop_amm_legs_admitted: bool,
+    pub r3a_executed: bool,
+    pub r3a_pos_gross: bool,
+    pub r3a_pos_est_net: bool,
+    pub submitted: bool,
+    pub our_bid_wei: String,
+    pub wide_cap_replayed: bool,
+    pub wide_cap_used_frozen_closure: bool,
+    pub wide_cap_total_candidates: u32,
+    pub blockers: Vec<String>,
+}
+
+/// Non-adapted or unresolved opportunity entry in `wide-cap-2000-recall.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WideCapNonAdaptedEntry {
+    pub block_number: u64,
+    pub tx_hash: String,
+    pub reason: String,
+    pub total_builder_payment_ueth: f64,
+}
+
+/// Aggregate recall totals matching Stage 0 `wide-cap-2000-recall.json` & `rust/GLOSSARY.md`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WideCapRecallTotals {
+    pub adapted_on_chain_prop_amm_count: u64,
+    #[serde(rename = "foundIn2000Count")]
+    pub found_in_2000_count: u64,
+    #[serde(rename = "foundInDfs2000OnlyCount")]
+    pub found_in_dfs_2000_only_count: u64,
+    #[serde(rename = "foundIn112Count")]
+    pub found_in_112_count: u64,
+    #[serde(rename = "seatedIn28Count")]
+    pub seated_in_28_count: u64,
+    pub r3a_executed_count: u64,
+    pub submitted_count: u64,
+    #[serde(rename = "recall2000Pct")]
+    pub recall_2000_pct: f64,
+    #[serde(rename = "recall112Pct")]
+    pub recall_112_pct: f64,
+    #[serde(rename = "seat28Pct")]
+    pub seat_28_pct: f64,
+    pub blocker_counts: BTreeMap<String, u64>,
+    pub non_adapted_or_unresolved_count: u64,
+}
+
+/// Complete `wide-cap-2000-recall.json` report matching Stage 0 `package-b-dryrun/wide-cap-2000-recall.json` 1:1.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WideCap2000RecallReport {
+    pub schema: String,
+    pub generated_at: String,
+    pub run_id: String,
+    pub run_dir: String,
+    pub release_dir: Option<String>,
+    pub first_block: u64,
+    pub last_block: u64,
+    pub blocks_scanned: u64,
+    pub wide_cap_mode: String,
+    pub wide_cap_max_candidates: u32,
+    pub live_cap_max_candidates: u32,
+    pub live_seat_cap: u32,
+    pub totals: WideCapRecallTotals,
+    pub opportunities: Vec<WideCapRecallOpportunity>,
+    pub non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
+}
+
+fn round_pct_2(num: u64, den: u64) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        ((num as f64) * 10_000.0 / (den as f64)).round() / 100.0
+    }
+}
+
+impl WideCap2000RecallReport {
+    /// Builds a schema-exact `wide-cap-propamm-same-frame-recall/v1` report computing all
+    /// Stage 0 recall counters (`foundIn2000Count`, `foundInDfs2000OnlyCount`, `foundIn112Count`,
+    /// `seatedIn28Count`, `submittedCount`, `recall2000Pct`, `recall112Pct`, `seat28Pct`, and
+    /// `blockerCounts`) deterministically from the supplied opportunities and injected timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        run_id: &str,
+        run_dir: &Path,
+        release_dir: Option<&Path>,
+        generated_at_iso: String,
+        first_block: u64,
+        last_block: u64,
+        opportunities: Vec<WideCapRecallOpportunity>,
+        non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
+    ) -> Self {
+        let blocks_scanned = if last_block >= first_block && first_block > 0 {
+            last_block - first_block + 1
+        } else {
+            0
+        };
+        let adapted = opportunities.len() as u64;
+        let mut found_in_2000 = 0u64;
+        let mut found_in_dfs_2000_only = 0u64;
+        let mut found_in_112 = 0u64;
+        let mut seated_in_28 = 0u64;
+        let mut r3a_executed = 0u64;
+        let mut submitted = 0u64;
+        let mut blocker_counts: BTreeMap<String, u64> = BTreeMap::new();
+
+        for opp in &opportunities {
+            let in_2000 = opp.rank_in_2000.is_some() || opp.dfs_rank_in_2000.is_some();
+            if in_2000 {
+                found_in_2000 += 1;
+            }
+            if opp.rank_in_2000.is_none() && opp.dfs_rank_in_2000.is_some() {
+                found_in_dfs_2000_only += 1;
+            }
+            if opp.rank_in_112.is_some() {
+                found_in_112 += 1;
+            }
+            if opp.seat_in_28.is_some() {
+                seated_in_28 += 1;
+            }
+            if opp.r3a_executed {
+                r3a_executed += 1;
+            }
+            if opp.submitted {
+                submitted += 1;
+            }
+            for blocker in &opp.blockers {
+                *blocker_counts.entry(blocker.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let totals = WideCapRecallTotals {
+            adapted_on_chain_prop_amm_count: adapted,
+            found_in_2000_count: found_in_2000,
+            found_in_dfs_2000_only_count: found_in_dfs_2000_only,
+            found_in_112_count: found_in_112,
+            seated_in_28_count: seated_in_28,
+            r3a_executed_count: r3a_executed,
+            submitted_count: submitted,
+            recall_2000_pct: round_pct_2(found_in_2000, adapted),
+            recall_112_pct: round_pct_2(found_in_112, adapted),
+            seat_28_pct: round_pct_2(seated_in_28, adapted),
+            blocker_counts,
+            non_adapted_or_unresolved_count: non_adapted_or_unresolved.len() as u64,
+        };
+
+        Self {
+            schema: WIDE_CAP_2000_RECALL_SCHEMA.to_string(),
+            generated_at: generated_at_iso,
+            run_id: run_id.to_string(),
+            run_dir: run_dir.display().to_string(),
+            release_dir: release_dir.map(|p| p.display().to_string()),
+            first_block,
+            last_block,
+            blocks_scanned,
+            wide_cap_mode: DEFAULT_WIDE_CAP_MODE.to_string(),
+            wide_cap_max_candidates: DEFAULT_WIDE_CAP_MAX_CANDIDATES,
+            live_cap_max_candidates: DEFAULT_LIVE_CAP_MAX_CANDIDATES,
+            live_seat_cap: DEFAULT_LIVE_SEAT_CAP,
+            totals,
+            opportunities,
+            non_adapted_or_unresolved,
+        }
+    }
+
+    /// Reads and parses an existing `wide-cap-2000-recall.json` file (Stage 0 schema check).
+    pub fn from_json_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path)
+            .map_err(|e| format!("read wide-cap-2000-recall '{}': {e}", path.display()))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse wide-cap-2000-recall '{}': {e}", path.display()))
+    }
+
+    pub fn write_to_file(&self, run_dir: &Path, target_path: &Path, nonce: &str) -> Result<(), String> {
+        assert_not_harness_owned(run_dir, target_path)?;
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize WideCap2000RecallReport failed: {e}"))?;
         let contents = format!("{serialized}\n");
         write_atomic_0600(target_path, contents.as_bytes(), nonce)
     }

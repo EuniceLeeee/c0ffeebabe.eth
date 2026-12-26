@@ -42,7 +42,8 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
     let base_ts_ms: u64 = 1_798_000_000_000;
     let clock = Arc::new(VirtualClock::new(base_ts_ms));
 
-    let mut telemetry_cfg = UnifiedTelemetryConfig::full_for_mode(
+    let mut telemetry_cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+        EntryMode::Replay,
         contract,
         Arc::clone(&clock) as Arc<dyn RuntimeClock>,
         run_id.to_string(),
@@ -50,6 +51,7 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
     );
     telemetry_cfg.enable_flight_recorder_bin = false;
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
+    telemetry.ensure_price_continuation_dir()?;
 
     // Anvil deterministic test key #0 strictly for offline dry-run signing verification.
     let test_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";

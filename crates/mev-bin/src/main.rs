@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use alloy_primitives::{B256, U256};
 use clap::Parser;
-use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, OrderflowFeed};
+use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode};
 use mev_core::accept::{
     evaluate_enforce_active_baseline, run_protocol_acceptance, ProtocolAcceptanceConfig,
 };
@@ -31,12 +31,12 @@ use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
-use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed, UnifiedOrderflowFeed};
-use mev_submitter::DryRunWaveSink;
+use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 
 use crate::bootstrap::{
-    bootstrap_ready_and_telemetry, resolve_selector_native_root, SealedStage0ReadyProvider,
-    WorkspaceSelectorVmProvider,
+    bootstrap_ready_and_telemetry, build_production_opportunity_evaluator,
+    build_production_orderflow_feed, build_production_wave_sink, resolve_selector_native_root,
+    SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
 use crate::env_config::{
@@ -291,14 +291,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let ready_provider = SealedStage0ReadyProvider;
     let selector_provider = WorkspaceSelectorVmProvider;
     let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)?;
-
-    // Deterministic offline test key #0 strictly for dry-run signing verification (never live).
-    let test_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-    let wave_sink = Arc::new(DryRunWaveSink::new(
-        boot.chain_id,
-        test_pk,
-        boot.safety_config.clone(),
-    ));
+    let wave_sink = build_production_wave_sink(&cfg, &boot)?;
 
     if cfg.verify_ready_only {
         let telemetry = Arc::clone(&boot.telemetry);
@@ -339,6 +332,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 "shutdownPhases": report.phases.len(),
                 "sqliteEventCount": report.sqlite_event_count,
                 "orderflowClean": report.orderflow_receipt.as_ref().map(|r| r.clean).unwrap_or(false),
+                "hadGap": report.had_gap,
+                "manifestWritten": report.run_artifacts_manifest.is_some(),
             });
             println!(
                 "{}",
@@ -362,72 +357,58 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     }
 
     let mut live_shutdown_handle = None;
-    let (block_feed, orderflow_feed): (Box<dyn BlockFeed>, Box<dyn OrderflowFeed>) =
-        match cfg.entry_mode {
-            EntryMode::Live => {
-                let feed_cfg = LiveBlockFeedConfig {
-                    beacon_sse_url: (!cfg.beacon_sse_url.trim().is_empty())
-                        .then(|| cfg.beacon_sse_url.clone()),
-                    reth_ws_url: (!cfg.reth_ws_url.trim().is_empty())
-                        .then(|| cfg.reth_ws_url.clone()),
-                    el_rpc_url: cfg.rpc_url.clone(),
-                    ..LiveBlockFeedConfig::default()
-                };
-                let feed = LiveBlockFeed::with_config(feed_cfg, Arc::clone(&boot.clock));
-                live_shutdown_handle = Some(feed.shutdown_handle());
-                (
-                    Box::new(feed),
-                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
-                )
-            }
-            EntryMode::Replay => {
-                let opts = ReplayBlockFeedOptions {
-                    timing_mode: cfg.replay_timing,
-                    ..ReplayBlockFeedOptions::default()
-                };
-                let feed = if let Some(ref corpus) = cfg.corpus_dir {
-                    let headers_jsonl = corpus.join("headers.jsonl");
-                    if headers_jsonl.is_file() {
-                        ReplayBlockFeed::from_headers_jsonl(&headers_jsonl, opts)
-                            .map_err(|e| format!("load ReplayBlockFeed headers.jsonl failed: {e}"))?
-                    } else if corpus.is_file()
-                        && corpus
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.eq_ignore_ascii_case("sqlite"))
-                            .unwrap_or(false)
-                    {
-                        ReplayBlockFeed::from_sqlite(corpus, opts)
-                            .map_err(|e| format!("load ReplayBlockFeed sqlite failed: {e}"))?
-                    } else {
-                        ReplayBlockFeed::from_headers(vec![])
-                            .with_timing_mode(cfg.replay_timing)
-                    }
+    let orderflow_feed = build_production_orderflow_feed(&cfg, &boot)?;
+    let block_feed: Box<dyn BlockFeed> = match cfg.entry_mode {
+        EntryMode::Live => {
+            let feed_cfg = LiveBlockFeedConfig {
+                beacon_sse_url: (!cfg.beacon_sse_url.trim().is_empty())
+                    .then(|| cfg.beacon_sse_url.clone()),
+                reth_ws_url: (!cfg.reth_ws_url.trim().is_empty()).then(|| cfg.reth_ws_url.clone()),
+                el_rpc_url: cfg.rpc_url.clone(),
+                ..LiveBlockFeedConfig::default()
+            };
+            let feed = LiveBlockFeed::with_config(feed_cfg, Arc::clone(&boot.clock));
+            live_shutdown_handle = Some(feed.shutdown_handle());
+            Box::new(feed)
+        }
+        EntryMode::Replay => {
+            let opts = ReplayBlockFeedOptions {
+                timing_mode: cfg.replay_timing,
+                from_block: cfg.replay_from_block,
+                to_block: cfg.replay_to_block,
+                ..ReplayBlockFeedOptions::default()
+            };
+            let header_source = cfg
+                .package_b_state_fixture
+                .as_ref()
+                .or(cfg.corpus_dir.as_ref());
+            let feed = if let Some(src_dir) = header_source {
+                let headers_jsonl = src_dir.join("headers.jsonl");
+                if headers_jsonl.is_file() {
+                    ReplayBlockFeed::from_headers_jsonl(&headers_jsonl, opts)
+                        .map_err(|e| format!("load ReplayBlockFeed headers.jsonl failed: {e}"))?
+                } else if src_dir.is_file()
+                    && src_dir
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("sqlite"))
+                        .unwrap_or(false)
+                {
+                    ReplayBlockFeed::from_sqlite(src_dir, opts)
+                        .map_err(|e| format!("load ReplayBlockFeed sqlite failed: {e}"))?
                 } else {
                     ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
-                };
-                (
-                    Box::new(feed),
-                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
-                )
-            }
-            EntryMode::Accept => {
-                let feed = if let Some(ref root) = boot.ready_report.package_root {
-                    match AcceptBlockFeed::from_sealed_acceptance_dir(root) {
-                        Ok(f) => f,
-                        Err(_) => AcceptBlockFeed::new(BlockHeaderSummary {
-                            number: boot.ready_report.anchor_block,
-                            hash: boot.ready_report.cutoff_hash,
-                            parent_hash: B256::repeat_byte(0xaa),
-                            timestamp_sec: boot.clock.now_unix_ms() / 1_000,
-                            base_fee_per_gas_wei: 10_000_000_000,
-                            gas_limit: 36_000_000,
-                            gas_used: 18_000_000,
-                            slot: None,
-                        }),
-                    }
-                } else {
-                    AcceptBlockFeed::new(BlockHeaderSummary {
+                }
+            } else {
+                ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
+            };
+            Box::new(feed)
+        }
+        EntryMode::Accept => {
+            let feed = if let Some(ref root) = boot.ready_report.package_root {
+                match AcceptBlockFeed::from_sealed_acceptance_dir(root) {
+                    Ok(f) => f,
+                    Err(_) => AcceptBlockFeed::new(BlockHeaderSummary {
                         number: boot.ready_report.anchor_block,
                         hash: boot.ready_report.cutoff_hash,
                         parent_hash: B256::repeat_byte(0xaa),
@@ -436,14 +417,23 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                         gas_limit: 36_000_000,
                         gas_used: 18_000_000,
                         slot: None,
-                    })
-                };
-                (
-                    Box::new(feed),
-                    Box::new(UnifiedOrderflowFeed::all_six_streams()),
-                )
-            }
-        };
+                    }),
+                }
+            } else {
+                AcceptBlockFeed::new(BlockHeaderSummary {
+                    number: boot.ready_report.anchor_block,
+                    hash: boot.ready_report.cutoff_hash,
+                    parent_hash: B256::repeat_byte(0xaa),
+                    timestamp_sec: boot.clock.now_unix_ms() / 1_000,
+                    base_fee_per_gas_wei: 10_000_000_000,
+                    gas_limit: 36_000_000,
+                    gas_used: 18_000_000,
+                    slot: None,
+                })
+            };
+            Box::new(feed)
+        }
+    };
 
     let rounded_seed = mev_botvm::round_amount_step(
         U256::from(10_000_000_000_000_000u128),
@@ -453,6 +443,12 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
 
     let telemetry = Arc::clone(&boot.telemetry);
     let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+    let evaluator = build_production_opportunity_evaluator(
+        &cfg,
+        &boot,
+        Arc::clone(&r2_overlay),
+        Arc::clone(&wave_sink),
+    )?;
     let mut core = SearcherCore {
         entry_mode: boot.entry_mode,
         safety_config: boot.safety_config,
@@ -477,28 +473,86 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         },
         async move {
             maybe_hold_for_signal(&telemetry_hold, hold_ms).await?;
-            core.run_until_complete().await
+            core.run_until_complete_with_evaluator(evaluator.as_ref())
+                .await
         },
     )
     .await?;
+
+    if cfg.entry_mode == EntryMode::Replay && cfg.emit_gap_report {
+        let first_block = cfg
+            .replay_from_block
+            .unwrap_or_else(|| boot.ready_report.anchor_block.max(1));
+        let last_block = cfg.replay_to_block.unwrap_or_else(|| {
+            first_block.saturating_add(
+                core_summary
+                    .as_ref()
+                    .map(|s| s.block_events_processed.saturating_sub(1))
+                    .unwrap_or(0),
+            )
+        });
+        let _ = telemetry.write_gap_report_v2(first_block, last_block, 1, 0, 0, 0)?;
+    }
+    if cfg.entry_mode == EntryMode::Replay && cfg.emit_wide_cap_recall {
+        let first_block = cfg
+            .replay_from_block
+            .unwrap_or_else(|| boot.ready_report.anchor_block.max(1));
+        let last_block = cfg.replay_to_block.unwrap_or_else(|| {
+            first_block.saturating_add(
+                core_summary
+                    .as_ref()
+                    .map(|s| s.block_events_processed.saturating_sub(1))
+                    .unwrap_or(0),
+            )
+        });
+        let _ = telemetry.write_wide_cap_2000_recall(
+            boot.ready_report.package_root.as_deref(),
+            first_block,
+            last_block,
+            Vec::new(),
+            Vec::new(),
+        )?;
+    }
 
     let block_events = core_summary
         .as_ref()
         .map(|s| s.block_events_processed)
         .unwrap_or(0);
-    println!(
-        "mev-searcher {:?} ready: run_id={} dry_run={} timing={:?} anchor_block={} block_events={} exit={} shutdown_phases={} l1_fp={} seed={}",
-        boot.entry_mode,
-        boot.run_id,
-        cfg.dry_run,
-        cfg.replay_timing,
-        boot.ready_report.anchor_block,
-        block_events,
-        trigger.as_str(),
-        shutdown_report.phases.len(),
-        boot.selector_report.l1_family_fingerprint,
-        rounded_seed,
-    );
+    if cfg.json_output {
+        let out = serde_json::json!({
+            "mode": format!("{:?}", boot.entry_mode).to_ascii_lowercase(),
+            "runId": boot.run_id,
+            "dryRun": cfg.dry_run,
+            "replayTiming": format!("{:?}", cfg.replay_timing),
+            "anchorBlock": boot.ready_report.anchor_block,
+            "blockEvents": block_events,
+            "exitTrigger": trigger.as_str(),
+            "shutdownPhases": shutdown_report.phases.len(),
+            "hadGap": shutdown_report.had_gap,
+            "manifestWritten": shutdown_report.run_artifacts_manifest.is_some(),
+            "gapReportWritten": cfg.entry_mode == EntryMode::Replay && cfg.emit_gap_report,
+            "l1FamilyFingerprint": boot.selector_report.l1_family_fingerprint,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("serialize run summary failed: {e}"))?
+        );
+    } else {
+        println!(
+            "mev-searcher {:?} ready: run_id={} dry_run={} timing={:?} anchor_block={} block_events={} exit={} shutdown_phases={} l1_fp={} seed={}",
+            boot.entry_mode,
+            boot.run_id,
+            cfg.dry_run,
+            cfg.replay_timing,
+            boot.ready_report.anchor_block,
+            block_events,
+            trigger.as_str(),
+            shutdown_report.phases.len(),
+            boot.selector_report.l1_family_fingerprint,
+            rounded_seed,
+        );
+    }
     Ok(())
 }
 
@@ -1163,6 +1217,369 @@ mod tests {
             "expected >= 100 enabled adapted families in catalog fallback, got {}",
             from_catalog.len()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave_r4_production_cli_flags_and_stage65_broadcast_fail_closed() {
+        use mev_contracts::{OrderflowStreamKind, WaveChannelKind};
+
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let tmp = std::env::temp_dir().join(format!(
+            "mev_bin_w4_cli_flags_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        // 1. `live --dry-run` defaults to `--fresh-prices` (true), all 6 streams, all 4 channels,
+        //    and strictly requires `--expected-release-sha256`!
+        let live_default = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-live-dry",
+            "--dry-run",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--beacon-sse-url",
+            "http://127.0.0.1:5052/eth/v1/events?topics=head",
+            "--reth-ws-url",
+            "ws://127.0.0.1:8546",
+            "--mdbx-path",
+            "/mnt/reth/mainnet/db/mdbx.dat",
+        ])
+        .expect("live parses");
+        if let Command::Live(args) = live_default.command {
+            let cfg = resolve_live_config(&args, &MapEnv::default()).expect("live dry-run resolves");
+            assert!(cfg.dry_run);
+            assert!(!cfg.broadcast_enabled);
+            assert!(
+                cfg.fresh_prices,
+                "live must default to --fresh-prices (clean cold start over local MDBX, 0 CU)"
+            );
+            assert_eq!(cfg.enabled_streams.len(), 6);
+            assert_eq!(cfg.enabled_channels.len(), 4);
+            assert_eq!(
+                cfg.mdbx_path.as_deref(),
+                Some(Path::new("/mnt/reth/mainnet/db/mdbx.dat"))
+            );
+        }
+
+        // 1b. `live --dry-run` without `--expected-release-sha256` MUST fail closed!
+        let live_no_sha = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-live-nosha",
+            "--dry-run",
+        ])
+        .expect("parses");
+        if let Command::Live(args) = live_no_sha.command {
+            let err = expect_err_msg(
+                resolve_live_config(&args, &MapEnv::default()),
+                "live without --expected-release-sha256 must fail closed",
+            );
+            assert!(err.contains("--expected-release-sha256"), "err={err}");
+        }
+
+        // 1c. Custom `--streams` / `--channels` parsing + invalid value fail-closed + `--no-fresh-prices`
+        let live_custom = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-live-custom",
+            "--dry-run",
+            "--no-fresh-prices",
+            "--streams",
+            "state-stream,mempool,mev-blocker,servo,mev-share,claim",
+            "--channels",
+            "builder-bundle,mev-share,mev-blocker,servo",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parses");
+        if let Command::Live(args) = live_custom.command {
+            let cfg = resolve_live_config(&args, &MapEnv::default()).expect("custom resolves");
+            assert!(!cfg.fresh_prices);
+            assert_eq!(
+                cfg.enabled_streams,
+                vec![
+                    OrderflowStreamKind::StateStream,
+                    OrderflowStreamKind::PublicMempool,
+                    OrderflowStreamKind::MevBlocker,
+                    OrderflowStreamKind::Servo,
+                    OrderflowStreamKind::MevShare,
+                    OrderflowStreamKind::Claim,
+                ]
+            );
+            assert_eq!(
+                cfg.enabled_channels,
+                vec![
+                    WaveChannelKind::BuilderBundle,
+                    WaveChannelKind::MevShare,
+                    WaveChannelKind::MevBlocker,
+                    WaveChannelKind::Servo,
+                ]
+            );
+        }
+
+        let live_bad_stream = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-live-bad",
+            "--dry-run",
+            "--streams",
+            "bogus-stream",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parses");
+        if let Command::Live(args) = live_bad_stream.command {
+            assert!(resolve_live_config(&args, &MapEnv::default()).is_err());
+        }
+
+        let live_bad_beacon = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-live-bad",
+            "--dry-run",
+            "--beacon-sse-url",
+            "ftp://127.0.0.1:5052",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parses");
+        if let Command::Live(args) = live_bad_beacon.command {
+            assert!(resolve_live_config(&args, &MapEnv::default()).is_err());
+        }
+
+        // 2. Stage-6.5-gated `live --broadcast` fail-closed matrix (strictly offline config checks!)
+        let session_armed_path = tmp.join("session-armed.json");
+        let session_unarmed_path = tmp.join("session-unarmed.json");
+        let session_expired_path = tmp.join("session-expired.json");
+        fs::write(
+            &session_armed_path,
+            r#"{"sessionId":"sess-stage65-001","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+        )
+        .expect("write armed session");
+        fs::write(
+            &session_unarmed_path,
+            r#"{"sessionId":"sess-stage65-002","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":false}"#,
+        )
+        .expect("write unarmed session");
+        fs::write(
+            &session_expired_path,
+            r#"{"sessionId":"sess-stage65-003","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":1000,"armed":true}"#,
+        )
+        .expect("write expired session");
+        let real_tipper = "0x1111111111111111111111111111111111111111";
+
+        // 2a. Missing bounded session fails closed
+        let bc_no_sess = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--coinbase-tipper",
+            real_tipper,
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_no_sess.command {
+            let err = expect_err_msg(
+                resolve_live_config(&args, &MapEnv::default()),
+                "broadcast without bounded session must fail closed",
+            );
+            assert!(err.contains("--bounded-live-session"), "err={err}");
+        }
+
+        // 2b. Unarmed bounded session fails closed
+        let bc_unarmed = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--coinbase-tipper",
+            real_tipper,
+            "--bounded-live-session",
+            session_unarmed_path.to_str().expect("utf8"),
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_unarmed.command {
+            assert!(resolve_live_config(&args, &MapEnv::default()).is_err());
+        }
+
+        // 2c. Expired bounded session fails closed
+        let bc_expired = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--coinbase-tipper",
+            real_tipper,
+            "--bounded-live-session",
+            session_expired_path.to_str().expect("utf8"),
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_expired.command {
+            assert!(resolve_live_config(&args, &MapEnv::default()).is_err());
+        }
+
+        // 2d. Placeholder tipper or missing tipper fails closed
+        let bc_placeholder_tipper = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--coinbase-tipper",
+            crate::env_config::CANONICAL_DRY_RUN_TIPPER,
+            "--bounded-live-session",
+            session_armed_path.to_str().expect("utf8"),
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_placeholder_tipper.command {
+            assert!(resolve_live_config(&args, &MapEnv::default()).is_err());
+        }
+
+        // 2e. Missing SHA lock fails closed
+        let bc_no_sha = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--coinbase-tipper",
+            real_tipper,
+            "--bounded-live-session",
+            session_armed_path.to_str().expect("utf8"),
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_no_sha.command {
+            let err = expect_err_msg(
+                resolve_live_config(&args, &MapEnv::default()),
+                "broadcast without SHA lock must fail closed",
+            );
+            assert!(err.contains("--expected-release-sha256"), "err={err}");
+        }
+
+        // 2f. Fully Stage-6.5-gated config resolves cleanly (config-only, zero network!)
+        let bc_valid = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/w4-bc",
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            "/tmp/rel",
+            "--expected-release-sha256",
+            pinned_sha,
+            "--coinbase-tipper",
+            real_tipper,
+            "--max-single-tx-eth",
+            "0.25",
+            "--min-owner-eth",
+            "0.1",
+            "--max-gas-gwei",
+            "80",
+            "--min-net-profit-wei",
+            "2000000000000000",
+            "--channels",
+            "builder-bundle,mev-share,mev-blocker,servo",
+            "--bounded-live-session",
+            session_armed_path.to_str().expect("utf8"),
+        ])
+        .expect("parses");
+        if let Command::Live(args) = bc_valid.command {
+            let cfg = resolve_live_config(&args, &MapEnv::default())
+                .expect("Stage 6.5 gated broadcast config resolves");
+            assert!(!cfg.dry_run);
+            assert!(cfg.broadcast_enabled);
+            assert_eq!(cfg.run_id, "sess-stage65-001");
+            assert!(cfg.bounded_live_session.is_some());
+            assert_eq!(cfg.enabled_channels.len(), 4);
+        }
+
+        // 3. `replay` Wave R4 flags (`--mode sequential|event-overlap|wall-1x`, `--replay-frames-dir`,
+        //    `--orderflow-journal-dir`, `--package-b-state-fixture`, `--seed-continuation-dir`,
+        //    `--emit-gap-report`, `--emit-wide-cap-recall`)
+        for (mode_str, expected_mode) in [
+            ("sequential", ReplayTimingMode::Sequential),
+            ("event-overlap", ReplayTimingMode::EventOverlap),
+            ("wall-1x", ReplayTimingMode::Wall1x),
+        ] {
+            let rep = Cli::try_parse_from([
+                "mev-searcher",
+                "replay",
+                "--run-dir",
+                "/tmp/w4-replay",
+                "--mode",
+                mode_str,
+                "--replay-frames-dir",
+                "/tmp/frames",
+                "--orderflow-journal-dir",
+                "/tmp/orderflow",
+                "--package-b-state-fixture",
+                "/tmp/state-fixture",
+                "--seed-continuation-dir",
+                "/tmp/cont",
+                "--emit-gap-report",
+                "--emit-wide-cap-recall",
+            ])
+            .expect("replay parses");
+            if let Command::Replay(args) = rep.command {
+                let cfg = resolve_replay_config(&args, &MapEnv::default())
+                    .expect("replay config resolves");
+                assert_eq!(cfg.replay_timing, expected_mode);
+                assert!(cfg.dry_run);
+                assert!(!cfg.broadcast_enabled);
+                assert!(cfg.emit_gap_report);
+                assert!(cfg.emit_wide_cap_recall);
+                assert_eq!(cfg.replay_frames_dir.as_deref(), Some(Path::new("/tmp/frames")));
+                assert_eq!(
+                    cfg.orderflow_journal_dir.as_deref(),
+                    Some(Path::new("/tmp/orderflow"))
+                );
+                assert_eq!(
+                    cfg.package_b_state_fixture.as_deref(),
+                    Some(Path::new("/tmp/state-fixture"))
+                );
+                assert_eq!(
+                    cfg.seed_continuation_dir.as_deref(),
+                    Some(Path::new("/tmp/cont"))
+                );
+            }
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

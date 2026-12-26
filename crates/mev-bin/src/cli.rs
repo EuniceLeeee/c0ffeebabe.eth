@@ -109,18 +109,53 @@ pub struct LiveArgs {
     /// Explicitly run in dry-run mode (real `fast_sign` signing, zero network broadcast)
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
-    /// Explicitly request live broadcast (fail-closed until Wave R5 cutover)
+    /// Explicitly request Stage-6.5-gated live broadcast (strictly requires bounded live session,
+    /// non-placeholder coinbase tipper, safety limits, `--expected-release-sha256`, and
+    /// `--confirm-stage65-broadcast` / `SEARCHER_LIVE_BROADCAST_ARMED=1`)
     #[arg(long, default_value_t = false)]
     pub broadcast: bool,
-    /// Beacon SSE head feed URL
+    /// Explicit Stage 6.5 live broadcast arming confirmation (`SEARCHER_LIVE_BROADCAST_ARMED=1`)
+    #[arg(long, default_value_t = false)]
+    pub confirm_stage65_broadcast: bool,
+    /// Beacon SSE head feed URL (`http://` or `https://`)
     #[arg(long)]
     pub beacon_sse_url: Option<String>,
-    /// Local Reth WebSocket URL
+    /// Local Reth WebSocket URL (`ws://` or `wss://`)
     #[arg(long)]
     pub reth_ws_url: Option<String>,
-    /// Force cold L0 fresh-prices startup
+    /// Local Reth MDBX database path for 0-CU cold L0 pricing (`SEARCHER_RETH_MDBX_PATH`)
+    #[arg(long)]
+    pub mdbx_path: Option<PathBuf>,
+    /// Clean cold start L0 fresh-prices over local MDBX (0 CU; default true for `live`)
     #[arg(long, default_value_t = false)]
     pub fresh_prices: bool,
+    /// Opt out of cold L0 fresh-prices startup (uses continuation / shared state instead)
+    #[arg(long, default_value_t = false)]
+    pub no_fresh_prices: bool,
+    /// Comma-separated enabled orderflow streams (`state-stream,mempool,mev-blocker,servo,mev-share,claim`)
+    #[arg(long)]
+    pub streams: Option<String>,
+    /// Comma-separated enabled submission channels (`builder-bundle,mev-share,mev-blocker,servo`)
+    #[arg(long)]
+    pub channels: Option<String>,
+    /// Path to armed Stage 6.5 bounded live session JSON marker (`SEARCHER_LIVE_SESSION_PATH`)
+    #[arg(long)]
+    pub bounded_live_session: Option<PathBuf>,
+    /// Deployed coinbase tipper contract address (`SEARCHER_COINBASE_TIPPER_ADDRESS`)
+    #[arg(long)]
+    pub coinbase_tipper: Option<String>,
+    /// Maximum single transaction spend ceiling in ETH (`MEV_LIVE_MAX_WALLET_ETH`)
+    #[arg(long)]
+    pub max_single_tx_eth: Option<String>,
+    /// Minimum owner ETH balance floor in ETH (`SEARCHER_MIN_OWNER_ETH`)
+    #[arg(long)]
+    pub min_owner_eth: Option<String>,
+    /// Maximum gas price cap in Gwei (`SEARCHER_MAX_GAS_GWEI`)
+    #[arg(long)]
+    pub max_gas_gwei: Option<u64>,
+    /// Minimum net profit threshold in wei (`SEARCHER_BACKRUN_MIN_NET_WEI`)
+    #[arg(long)]
+    pub min_net_profit_wei: Option<String>,
     /// BlockScan pricing source mode (`fresh-prices` | `shared-live-journal` | `live-continuation`)
     #[arg(long)]
     pub blockscan_pricing_source: Option<String>,
@@ -188,6 +223,21 @@ pub struct ReplayArgs {
     /// Optional Stage 0 corpus directory (e.g. `package-b-dryrun`)
     #[arg(long)]
     pub corpus_dir: Option<PathBuf>,
+    /// Directory containing recorded `state-stream-frames*.jsonl` segments for offline replay
+    #[arg(long)]
+    pub replay_frames_dir: Option<PathBuf>,
+    /// Offline Stage 0 `package-b-state-fixture` directory (0 Alchemy CU replay state fixture)
+    #[arg(long)]
+    pub package_b_state_fixture: Option<PathBuf>,
+    /// Seed L0 prices / continuation state from existing `price-continuation` directory
+    #[arg(long)]
+    pub seed_continuation_dir: Option<PathBuf>,
+    /// Emit `gap-report-v2.json` alongside the 8 owned artifacts + `run-artifacts-manifest.json`
+    #[arg(long, default_value_t = false)]
+    pub emit_gap_report: bool,
+    /// Emit `wide-cap-2000-recall.json` alongside replay artifacts
+    #[arg(long, default_value_t = false)]
+    pub emit_wide_cap_recall: bool,
     /// Run the offline 5-frame Stage 7A real-tool contract smoke harness into `--run-dir`
     #[arg(long, default_value_t = false)]
     pub stage7a_smoke: bool,
