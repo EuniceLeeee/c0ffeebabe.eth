@@ -1,0 +1,1795 @@
+//! High-speed `PoolLegRefreshIndex`, `ScopedPoolLegDispatcher`, `TouchIndex`, and
+//! `ClaimTouchIndex` for 1:1 log-to-touch & passive-state matching.
+//!
+//! 1:1 port of:
+//! - `listener/src/searcher/pool-leg-refresh.ts`
+//! - `listener/src/searcher/sql-pool-leg-resolver.ts`
+//! - `listener/src/searcher/blockscan-touched-state.ts` (`blockTransferEndpoints`)
+//! - `listener/src/searcher/strict-production-runtime-session.ts` (`passiveStateKeys` +
+//!   SQL pool/extra refresh index construction)
+//! - `listener/src/searcher/claim/claim-touch-bindings.ts` (`buildClaimRefreshIndicesFromTables`,
+//!   `isOrdinaryNonTargetTokenLog`, `evaluateClaimRefreshObservations`)
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use alloy_primitives::{b256, Address, Bytes, B256};
+use rayon::prelude::*;
+
+use crate::ready::canonical::{
+    format_addr_lower, is_hex_word64, parse_eth_address, selector_execution_resource_key,
+};
+use crate::ready::family_defs::{FamilyDomain, SelectorFamilyCatalog};
+use crate::ready::sealed_package::{ClaimInstanceRow, SqlPriceEdge};
+use crate::ready::topology::build_sql_runtime_refresh_bindings;
+use crate::touch::bindings::{
+    pad_asset_pool_id, ActivityKind, ClaimBindingEntry, ClaimTouchBindingRow,
+    EdgeTouchBindingsTable, PoolActivityRule,
+};
+use crate::touch::log_scopes::{
+    CompiledPoolLogScopes, LogView, ProductionTouchedScopes, POOL_LOG_SCOPE_ALL_ASSETS,
+    POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
+};
+
+pub const ERC20_TRANSFER_TOPIC: B256 =
+    b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+pub const ERC20_APPROVAL_TOPIC: B256 =
+    b256!("8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925");
+pub const WETH_DEPOSIT_TOPIC: B256 =
+    b256!("e1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c");
+pub const WETH_WITHDRAWAL_TOPIC: B256 =
+    b256!("7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65");
+
+const KIND_MASK_CALL_TARGET: u8 = 1;
+const KIND_MASK_LOG_EMITTER: u8 = 2;
+const KIND_MASK_POOL_ID_EVENT: u8 = 4;
+const KIND_MASK_ORACLE: u8 = 8;
+const KIND_MASK_ASSET_SCOPED: u8 = 16;
+const KIND_MASK_RATE_ORACLE_EMITTER: u8 = 32;
+
+fn activity_kind_bit(kind: ActivityKind) -> u8 {
+    match kind {
+        ActivityKind::CallTarget => KIND_MASK_CALL_TARGET,
+        ActivityKind::LogEmitter => KIND_MASK_LOG_EMITTER,
+        ActivityKind::PoolIdEvent => KIND_MASK_POOL_ID_EVENT,
+        ActivityKind::Oracle => KIND_MASK_ORACLE,
+        ActivityKind::AssetScopedPool => KIND_MASK_ASSET_SCOPED,
+        ActivityKind::RateOracleEmitter => KIND_MASK_RATE_ORACLE_EMITTER,
+        ActivityKind::AssetTransferEndpoint => 0,
+    }
+}
+
+/// Raw Ethereum log record (`address`, `topics`, `data`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEthLog {
+    pub address: Address,
+    pub topics: Vec<B256>,
+    pub data: Bytes,
+}
+
+impl RawEthLog {
+    pub fn as_view(&self) -> LogView<'_> {
+        LogView {
+            address: self.address,
+            topics: &self.topics,
+            data: self.data.as_ref(),
+        }
+    }
+}
+
+/// Observation fed into `PoolLegRefreshIndex` / `TouchIndex` (`BlockTouchedObservation`).
+#[derive(Debug, Clone, Copy)]
+pub enum TouchObservation<'a> {
+    Log(LogView<'a>),
+    Call { target: Address },
+}
+
+/// Direct physical pool identifier (`{ poolAddress, poolId? }`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DirectPoolHit {
+    pub pool_address: Address,
+    pub pool_id: Option<String>,
+}
+
+impl DirectPoolHit {
+    /// Canonical formatted key: `"0xaddr"` or `"0xaddr:0xpoolid"`.
+    pub fn display_key(&self) -> String {
+        match &self.pool_id {
+            Some(pid) => format!("{}:{pid}", format_addr_lower(self.pool_address)),
+            None => format_addr_lower(self.pool_address),
+        }
+    }
+}
+
+/// Binding entry used to construct a `PoolLegRefreshIndex` (`PoolLegBinding`).
+#[derive(Debug, Clone)]
+pub struct PoolLegBinding {
+    pub pool_address: Address,
+    pub pool_id: Option<String>,
+    pub pool_namespace: Option<String>,
+    pub leg_id: String,
+    pub state_key: String,
+    pub activity: Option<PoolActivityRule>,
+}
+
+/// Immutable selection slice stored per pool key inside `PoolLegRefreshIndex`.
+#[derive(Debug, Clone, Default)]
+pub struct PoolLegSelection {
+    pub leg_ids: Arc<[Arc<str>]>,
+    pub state_keys: Arc<[Arc<str>]>,
+}
+
+impl PoolLegSelection {
+    fn is_empty(&self) -> bool {
+        self.leg_ids.is_empty() && self.state_keys.is_empty()
+    }
+}
+
+/// Result of observing a single log or call against a `PoolLegRefreshIndex` or `ScopedPoolLegDispatcher`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedPoolLegRefresh {
+    pub leg_ids: Vec<String>,
+    pub state_keys: Vec<String>,
+    pub direct_leg_ids: Vec<String>,
+    pub direct_state_keys: Vec<String>,
+    pub direct_pools: Vec<DirectPoolHit>,
+    pub touched_pool_keys: Vec<String>,
+    pub fallback_leg_ids: Vec<String>,
+    pub fallback_managers: Vec<Address>,
+    pub invalidated_leg_ids: Vec<String>,
+    pub invalidated_managers: Vec<Address>,
+}
+
+impl ObservedPoolLegRefresh {
+    pub fn is_empty(&self) -> bool {
+        self.leg_ids.is_empty()
+            && self.fallback_managers.is_empty()
+            && self.touched_pool_keys.is_empty()
+            && self.invalidated_leg_ids.is_empty()
+            && self.invalidated_managers.is_empty()
+    }
+}
+
+/// Full aggregated touch output for a block of raw Ethereum logs (or observations).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockTouchMatchResult {
+    pub direct_pools: BTreeSet<DirectPoolHit>,
+    pub direct_public_legs: BTreeSet<String>,
+    pub fallback_managers: BTreeSet<Address>,
+    pub fallback_legs: BTreeSet<String>,
+    pub invalidated_legs: BTreeSet<String>,
+    pub invalidated_managers: BTreeSet<Address>,
+    pub passive_state_keys: BTreeSet<String>,
+    pub claim_touched: BTreeSet<String>,
+}
+
+/// Canonicalizes a physical pool ID (lowercasing `0x` 32-byte hex words, keeping opaque strings intact).
+pub fn canonical_physical_pool_id(id: Option<&str>) -> Option<String> {
+    id.map(|s| {
+        if is_hex_word64(s, true) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
+    })
+}
+
+/// Formats `touchedPoolKey(poolAddress, poolId)` identically to `pool-leg-refresh.ts:L45`.
+pub fn touched_pool_key(pool_address: Address, pool_id: Option<&str>) -> String {
+    let addr_low = format_addr_lower(pool_address);
+    let canon = canonical_physical_pool_id(pool_id);
+    match canon {
+        Some(pid) => format!(
+            "[\"{addr_low}\",{}]",
+            serde_json::to_string(&pid).unwrap_or_else(|_| format!("\"{pid}\""))
+        ),
+        None => format!("[\"{addr_low}\",null]"),
+    }
+}
+
+/// Exact port of `blockTransferEndpoints` (`blockscan-touched-state.ts:L48`).
+#[inline]
+pub fn block_transfer_endpoints(topics: &[B256]) -> ([Address; 2], usize) {
+    let mut out = [Address::ZERO; 2];
+    if topics.len() != 3 || topics[0] != ERC20_TRANSFER_TOPIC {
+        return (out, 0);
+    }
+    let mut count = 0usize;
+    if topics[1].as_slice()[..12].iter().all(|&b| b == 0) {
+        out[count] = Address::from_slice(&topics[1].as_slice()[12..32]);
+        count += 1;
+    }
+    if topics[2].as_slice()[..12].iter().all(|&b| b == 0) {
+        out[count] = Address::from_slice(&topics[2].as_slice()[12..32]);
+        count += 1;
+    }
+    (out, count)
+}
+
+#[derive(Default)]
+struct SelectionBuilder {
+    legs: HashSet<Arc<str>>,
+    states: HashSet<Arc<str>>,
+}
+
+impl SelectionBuilder {
+    fn insert(&mut self, leg_id: &Arc<str>, state_key: &Arc<str>) {
+        if !self.legs.contains(leg_id) {
+            self.legs.insert(Arc::clone(leg_id));
+        }
+        if !self.states.contains(state_key) {
+            self.states.insert(Arc::clone(state_key));
+        }
+    }
+
+    fn freeze(self) -> PoolLegSelection {
+        let legs: Vec<Arc<str>> = self.legs.into_iter().collect();
+        let states: Vec<Arc<str>> = self.states.into_iter().collect();
+        PoolLegSelection {
+            leg_ids: Arc::from(legs),
+            state_keys: Arc::from(states),
+        }
+    }
+}
+
+/// Exact port of `PoolLegRefreshIndex` (`pool-leg-refresh.ts:L83`).
+#[derive(Debug, Clone)]
+pub struct PoolLegRefreshIndex {
+    pub published_pool_resources: bool,
+    single_addr_entries: HashMap<Address, PoolLegSelection>,
+    rate_oracle_entries: HashMap<Address, PoolLegSelection>,
+    manager_pool_entries: HashMap<Address, HashMap<String, PoolLegSelection>>,
+    unscoped_manager_entries: HashMap<Address, PoolLegSelection>,
+    asset_entries_by_addr: HashMap<Address, HashMap<String, PoolLegSelection>>,
+    asset_ids_by_pool: HashMap<Address, Vec<String>>,
+    known_addresses: HashSet<Address>,
+    managers: HashSet<Address>,
+    asset_scoped: HashSet<Address>,
+    activity_addrs: HashSet<Address>,
+    undeclared_activity_addrs: HashSet<Address>,
+    accepts_kind_mask: HashMap<Address, u8>,
+    accepts_transfer_tokens: HashMap<Address, HashSet<Address>>,
+    pub addresses: Vec<Address>,
+}
+
+impl PoolLegRefreshIndex {
+    /// Builds an immutable `PoolLegRefreshIndex` validating every binding identically to TS.
+    pub fn build(rows: &[PoolLegBinding], published_pool_resources: bool) -> Result<Self, String> {
+        let mut single_addr_groups: HashMap<Address, SelectionBuilder> = HashMap::new();
+        let mut rate_oracle_groups: HashMap<Address, SelectionBuilder> = HashMap::new();
+        let mut manager_id_groups: HashMap<Address, HashMap<String, SelectionBuilder>> =
+            HashMap::new();
+        let mut unscoped_manager_groups: HashMap<Address, SelectionBuilder> = HashMap::new();
+        let mut asset_groups: HashMap<Address, HashMap<String, SelectionBuilder>> = HashMap::new();
+        let mut asset_ids: HashMap<Address, HashSet<String>> = HashMap::new();
+        let mut known_addresses: HashSet<Address> = HashSet::new();
+        let mut managers: HashSet<Address> = HashSet::new();
+        let mut asset_scoped: HashSet<Address> = HashSet::new();
+        let mut activity_addrs: HashSet<Address> = HashSet::new();
+        let mut undeclared_activity_addrs: HashSet<Address> = HashSet::new();
+        let mut accepts_kind_mask: HashMap<Address, u8> = HashMap::new();
+        let mut accepts_transfer_tokens: HashMap<Address, HashSet<Address>> = HashMap::new();
+
+        let mut interned_legs: HashMap<&str, Arc<str>> = HashMap::with_capacity(rows.len());
+        let mut interned_states: HashMap<&str, Arc<str>> = HashMap::with_capacity(rows.len());
+
+        for row in rows {
+            let addr = row.pool_address;
+            let id = canonical_physical_pool_id(row.pool_id.as_deref());
+            let ns = row.pool_namespace.as_deref();
+            if addr == Address::ZERO
+                || row.leg_id.is_empty()
+                || row.state_key.is_empty()
+                || id.as_deref().is_some_and(|s| s.is_empty() || s.len() > 256)
+                || ns.is_some_and(|s| s.is_empty() || s.len() > 256 || id.is_none())
+            {
+                return Err("invalid pool to leg binding".into());
+            }
+            known_addresses.insert(addr);
+            let leg_arc = interned_legs
+                .entry(row.leg_id.as_str())
+                .or_insert_with(|| Arc::from(row.leg_id.as_str()))
+                .clone();
+            let state_arc = interned_states
+                .entry(row.state_key.as_str())
+                .or_insert_with(|| Arc::from(row.state_key.as_str()))
+                .clone();
+
+            let (is_asset_scoped, has_rate_oracle, is_rate_oracle_only) =
+                if let Some(act) = &row.activity {
+                    // Check duplicate kinds
+                    let mut uniq = HashSet::with_capacity(act.on.len());
+                    for &k in &act.on {
+                        if !uniq.insert(k) {
+                            return Err("invalid declared pool activity: duplicate kind".into());
+                        }
+                    }
+                    let direct_on: Vec<ActivityKind> = act
+                        .on
+                        .iter()
+                        .copied()
+                        .filter(|&k| k != ActivityKind::Oracle)
+                        .collect();
+                    if direct_on.is_empty() {
+                        return Err("invalid declared pool activity: empty direct_on".into());
+                    }
+                    let is_as =
+                        direct_on.len() == 1 && direct_on[0] == ActivityKind::AssetScopedPool;
+                    let has_ro = direct_on.contains(&ActivityKind::RateOracleEmitter);
+                    let is_ro_only =
+                        has_ro && direct_on.iter().all(|&k| k == ActivityKind::RateOracleEmitter);
+                    if is_as {
+                        if act.assets.is_empty() || act.assets.contains(&Address::ZERO) {
+                            return Err("invalid declared asset-scoped pool activity".into());
+                        }
+                    } else if id.is_some() {
+                        if direct_on.len() != 1 || direct_on[0] != ActivityKind::PoolIdEvent {
+                            return Err("invalid declared pool-id activity".into());
+                        }
+                    } else if direct_on.iter().any(|k| {
+                        !matches!(
+                            k,
+                            ActivityKind::CallTarget
+                                | ActivityKind::LogEmitter
+                                | ActivityKind::RateOracleEmitter
+                                | ActivityKind::AssetTransferEndpoint
+                        )
+                    }) {
+                        return Err("invalid declared single-address pool activity".into());
+                    }
+                    (is_as, has_ro, is_ro_only)
+                } else {
+                    (false, false, false)
+                };
+
+            if is_asset_scoped {
+                asset_scoped.insert(addr);
+                if let Some(act) = &row.activity {
+                    let pid_set = asset_ids.entry(addr).or_default();
+                    let inner = asset_groups.entry(addr).or_default();
+                    for &raw_asset in &act.assets {
+                        let pid = pad_asset_pool_id(raw_asset)?;
+                        pid_set.insert(pid.clone());
+                        inner
+                            .entry(pid)
+                            .or_default()
+                            .insert(&leg_arc, &state_arc);
+                    }
+                }
+                continue;
+            }
+
+            if has_rate_oracle && id.is_none() && ns.is_none() {
+                rate_oracle_groups
+                    .entry(addr)
+                    .or_default()
+                    .insert(&leg_arc, &state_arc);
+            }
+            if !is_rate_oracle_only && id.is_none() && ns.is_none() {
+                single_addr_groups
+                    .entry(addr)
+                    .or_default()
+                    .insert(&leg_arc, &state_arc);
+            }
+
+            activity_addrs.insert(addr);
+            match &row.activity {
+                None => {
+                    undeclared_activity_addrs.insert(addr);
+                }
+                Some(act) => {
+                    let mut mask = accepts_kind_mask.get(&addr).copied().unwrap_or(0);
+                    let mut has_transfer = false;
+                    for &k in &act.on {
+                        let bit = activity_kind_bit(k);
+                        if bit != 0 {
+                            mask |= bit;
+                        } else if k == ActivityKind::AssetTransferEndpoint {
+                            has_transfer = true;
+                        }
+                    }
+                    if mask != 0 {
+                        accepts_kind_mask.insert(addr, mask);
+                    }
+                    if has_transfer {
+                        let tokens = accepts_transfer_tokens.entry(addr).or_default();
+                        for &t in &act.assets {
+                            tokens.insert(t);
+                        }
+                    }
+                }
+            }
+
+            if let Some(pid) = id {
+                managers.insert(addr);
+                manager_id_groups
+                    .entry(addr)
+                    .or_default()
+                    .entry(pid)
+                    .or_default()
+                    .insert(&leg_arc, &state_arc);
+                unscoped_manager_groups
+                    .entry(addr)
+                    .or_default()
+                    .insert(&leg_arc, &state_arc);
+            }
+        }
+
+        let addresses: Vec<Address> = known_addresses.iter().copied().collect();
+        let single_addr_entries = single_addr_groups
+            .into_iter()
+            .map(|(k, b)| (k, b.freeze()))
+            .collect();
+        let rate_oracle_entries = rate_oracle_groups
+            .into_iter()
+            .map(|(k, b)| (k, b.freeze()))
+            .collect();
+        let manager_pool_entries = manager_id_groups
+            .into_iter()
+            .map(|(addr, inner)| {
+                let frozen = inner.into_iter().map(|(pid, b)| (pid, b.freeze())).collect();
+                (addr, frozen)
+            })
+            .collect();
+        let unscoped_manager_entries = unscoped_manager_groups
+            .into_iter()
+            .map(|(k, b)| (k, b.freeze()))
+            .collect();
+        let asset_entries_by_addr = asset_groups
+            .into_iter()
+            .map(|(addr, inner)| {
+                let frozen = inner.into_iter().map(|(pid, b)| (pid, b.freeze())).collect();
+                (addr, frozen)
+            })
+            .collect();
+        let asset_ids_by_pool = asset_ids
+            .into_iter()
+            .map(|(k, set)| (k, set.into_iter().collect()))
+            .collect();
+
+        Ok(Self {
+            published_pool_resources,
+            single_addr_entries,
+            rate_oracle_entries,
+            manager_pool_entries,
+            unscoped_manager_entries,
+            asset_entries_by_addr,
+            asset_ids_by_pool,
+            known_addresses,
+            managers,
+            asset_scoped,
+            activity_addrs,
+            undeclared_activity_addrs,
+            accepts_kind_mask,
+            accepts_transfer_tokens,
+            addresses,
+        })
+    }
+
+    /// Exact port of `publishedPoolLegIndex` (`pool-leg-refresh.ts:L223`).
+    pub fn build_published(rows: &[PoolLegBinding]) -> Result<Self, String> {
+        let mut resources: HashMap<&str, (Address, Option<String>)> = HashMap::new();
+        let mut seen_legs: HashSet<&str> = HashSet::with_capacity(rows.len());
+        let mut normalized: Vec<PoolLegBinding> = Vec::with_capacity(rows.len());
+
+        for r in rows {
+            if r.state_key.is_empty() || !seen_legs.insert(r.leg_id.as_str()) {
+                return Err("duplicate SQL leg or missing published pool resource".into());
+            }
+            let pid = canonical_physical_pool_id(r.pool_id.as_deref());
+            if let Some((prev_addr, prev_pid)) = resources.get(r.state_key.as_str()) {
+                if *prev_addr != r.pool_address || *prev_pid != pid {
+                    return Err("published pool resource aliases distinct physical pools".into());
+                }
+            } else {
+                resources.insert(r.state_key.as_str(), (r.pool_address, pid.clone()));
+            }
+            normalized.push(PoolLegBinding {
+                pool_address: r.pool_address,
+                pool_id: pid,
+                pool_namespace: None,
+                leg_id: r.leg_id.clone(),
+                state_key: r.state_key.clone(),
+                activity: r.activity.clone(),
+            });
+        }
+        Self::build(&normalized, true)
+    }
+
+    #[inline]
+    pub fn has_address(&self, addr: Address) -> bool {
+        self.known_addresses.contains(&addr)
+    }
+
+    #[inline]
+    pub fn is_manager(&self, addr: Address) -> bool {
+        self.managers.contains(&addr)
+    }
+
+    #[inline]
+    pub fn is_asset_scoped(&self, addr: Address) -> bool {
+        self.asset_scoped.contains(&addr)
+    }
+
+    #[inline]
+    pub fn asset_pool_ids_for(&self, addr: Address) -> &[String] {
+        self.asset_ids_by_pool
+            .get(&addr)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn for_asset_pool(&self, addr: Address, padded_asset_id: &str) -> Option<&PoolLegSelection> {
+        self.asset_entries_by_addr
+            .get(&addr)
+            .and_then(|m| m.get(padded_asset_id))
+    }
+
+    #[inline]
+    pub fn accepts_activity(
+        &self,
+        addr: Address,
+        kind: ActivityKind,
+        token: Option<Address>,
+    ) -> bool {
+        if !self.known_addresses.contains(&addr) {
+            return false;
+        }
+        if !self.activity_addrs.contains(&addr) {
+            return !self.asset_scoped.contains(&addr);
+        }
+        if self.undeclared_activity_addrs.contains(&addr) {
+            return true;
+        }
+        if kind == ActivityKind::AssetTransferEndpoint {
+            let Some(tok) = token else {
+                return false;
+            };
+            return self
+                .accepts_transfer_tokens
+                .get(&addr)
+                .is_some_and(|set| set.contains(&tok));
+        }
+        let bit = activity_kind_bit(kind);
+        bit != 0
+            && (self.accepts_kind_mask.get(&addr).copied().unwrap_or(0) & bit) != 0
+    }
+
+    #[inline]
+    pub fn for_single_pool(&self, addr: Address) -> Option<&PoolLegSelection> {
+        self.single_addr_entries.get(&addr)
+    }
+
+    #[inline]
+    pub fn for_manager_pool(&self, addr: Address, pool_id: &str) -> Option<&PoolLegSelection> {
+        let canon = canonical_physical_pool_id(Some(pool_id))?;
+        self.manager_pool_entries
+            .get(&addr)
+            .and_then(|m| m.get(&canon))
+    }
+
+    #[inline]
+    pub fn for_unscoped_manager(&self, addr: Address) -> Option<&PoolLegSelection> {
+        self.unscoped_manager_entries.get(&addr)
+    }
+
+    #[inline]
+    pub fn for_rate_oracle(&self, addr: Address) -> Option<&PoolLegSelection> {
+        self.rate_oracle_entries.get(&addr)
+    }
+}
+
+struct CollectItem {
+    address: Address,
+    ids: Option<Vec<String>>,
+    asset_ids: Option<Vec<String>>,
+    rate_oracle: bool,
+}
+
+fn collect_refresh(
+    index: &PoolLegRefreshIndex,
+    inputs: &[CollectItem],
+    invalidated_legs: HashSet<String>,
+    invalidated_managers: HashSet<Address>,
+) -> ObservedPoolLegRefresh {
+    let mut direct_pools_map: HashMap<String, DirectPoolHit> = HashMap::new();
+    let mut fallback_managers_set: HashSet<Address> = HashSet::new();
+    let mut known_groups: Vec<&PoolLegSelection> = Vec::new();
+    let mut unknown_groups: Vec<&PoolLegSelection> = Vec::new();
+
+    for v in inputs {
+        let a = v.address;
+        if v.rate_oracle {
+            if let Some(ro) = index.for_rate_oracle(a) {
+                if !ro.is_empty() {
+                    direct_pools_map.insert(
+                        touched_pool_key(a, None),
+                        DirectPoolHit {
+                            pool_address: a,
+                            pool_id: None,
+                        },
+                    );
+                    known_groups.push(ro);
+                }
+            }
+            continue;
+        }
+        if let Some(asset_ids) = &v.asset_ids {
+            for pid in asset_ids {
+                if let Some(canon) = canonical_physical_pool_id(Some(pid)) {
+                    if let Some(scoped) = index.for_asset_pool(a, &canon) {
+                        if !scoped.is_empty() {
+                            direct_pools_map.insert(
+                                touched_pool_key(a, Some(&canon)),
+                                DirectPoolHit {
+                                    pool_address: a,
+                                    pool_id: Some(canon),
+                                },
+                            );
+                            known_groups.push(scoped);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(single) = index.for_single_pool(a) {
+            if !single.is_empty() {
+                if index.published_pool_resources && index.is_manager(a) {
+                    unknown_groups.push(single);
+                } else {
+                    direct_pools_map.insert(
+                        touched_pool_key(a, None),
+                        DirectPoolHit {
+                            pool_address: a,
+                            pool_id: None,
+                        },
+                    );
+                    known_groups.push(single);
+                }
+            }
+        }
+        if !index.is_manager(a) {
+            continue;
+        }
+        match &v.ids {
+            None => {
+                fallback_managers_set.insert(a);
+                if let Some(unscoped) = index.for_unscoped_manager(a) {
+                    if !unscoped.is_empty() {
+                        unknown_groups.push(unscoped);
+                    }
+                }
+            }
+            Some(ids) => {
+                for item in ids {
+                    if let Some(canon) = canonical_physical_pool_id(Some(item)) {
+                        if let Some(scoped) = index.for_manager_pool(a, &canon) {
+                            if !scoped.is_empty() {
+                                direct_pools_map.insert(
+                                    touched_pool_key(a, Some(&canon)),
+                                    DirectPoolHit {
+                                        pool_address: a,
+                                        pool_id: Some(canon),
+                                    },
+                                );
+                                known_groups.push(scoped);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (direct_leg_ids, direct_state_keys) = combine_selections(&known_groups);
+    let (fallback_leg_ids, fallback_state_keys) = combine_selections(&unknown_groups);
+
+    let (leg_ids, state_keys) = if fallback_leg_ids.is_empty() {
+        (direct_leg_ids.clone(), direct_state_keys.clone())
+    } else if direct_leg_ids.is_empty() {
+        (fallback_leg_ids.clone(), fallback_state_keys)
+    } else {
+        let mut all_legs: HashSet<String> =
+            HashSet::with_capacity(direct_leg_ids.len() + fallback_leg_ids.len());
+        for s in &direct_leg_ids {
+            all_legs.insert(s.clone());
+        }
+        for s in &fallback_leg_ids {
+            all_legs.insert(s.clone());
+        }
+        let mut all_states: HashSet<String> =
+            HashSet::with_capacity(direct_state_keys.len() + fallback_state_keys.len());
+        for s in &direct_state_keys {
+            all_states.insert(s.clone());
+        }
+        for s in fallback_state_keys {
+            all_states.insert(s);
+        }
+        (all_legs.into_iter().collect(), all_states.into_iter().collect())
+    };
+
+    let touched_pool_keys: Vec<String> = direct_pools_map.keys().cloned().collect();
+    let direct_pools: Vec<DirectPoolHit> = direct_pools_map.into_values().collect();
+
+    ObservedPoolLegRefresh {
+        leg_ids,
+        state_keys,
+        direct_leg_ids,
+        direct_state_keys,
+        direct_pools,
+        touched_pool_keys,
+        fallback_leg_ids,
+        fallback_managers: fallback_managers_set.into_iter().collect(),
+        invalidated_leg_ids: invalidated_legs.into_iter().collect(),
+        invalidated_managers: invalidated_managers.into_iter().collect(),
+    }
+}
+
+fn combine_selections(groups: &[&PoolLegSelection]) -> (Vec<String>, Vec<String>) {
+    if groups.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if groups.len() == 1 {
+        return (
+            groups[0].leg_ids.iter().map(|s| s.to_string()).collect(),
+            groups[0].state_keys.iter().map(|s| s.to_string()).collect(),
+        );
+    }
+    let mut legs: HashSet<&str> = HashSet::new();
+    let mut states: HashSet<&str> = HashSet::new();
+    for g in groups {
+        for l in g.leg_ids.iter() {
+            legs.insert(l.as_ref());
+        }
+        for s in g.state_keys.iter() {
+            states.insert(s.as_ref());
+        }
+    }
+    (
+        legs.into_iter().map(ToOwned::to_owned).collect(),
+        states.into_iter().map(ToOwned::to_owned).collect(),
+    )
+}
+
+#[inline]
+fn address_to_topic_word(addr: Address) -> B256 {
+    let mut bytes = [0u8; 32];
+    bytes[12..32].copy_from_slice(addr.as_slice());
+    B256::from(bytes)
+}
+
+/// Exact port of `isNonPriceErc20EmitterLog` (`pool-leg-refresh.ts:L330`).
+pub fn is_non_price_erc20_emitter_log(
+    log: LogView<'_>,
+    p2p_share_transfer_topics: Option<&HashSet<B256>>,
+) -> bool {
+    if log.topics.len() != 3 {
+        return false;
+    }
+    let t0 = log.topics[0];
+    if t0 == ERC20_APPROVAL_TOPIC {
+        return true;
+    }
+    let is_transfer_or_p2p = t0 == ERC20_TRANSFER_TOPIC
+        || p2p_share_transfer_topics.is_some_and(|set| set.contains(&t0));
+    if !is_transfer_or_p2p {
+        return false;
+    }
+    let t1 = log.topics[1];
+    let t2 = log.topics[2];
+    if t1 == B256::ZERO || t2 == B256::ZERO {
+        return false;
+    }
+    let self_word = address_to_topic_word(log.address);
+    t1 != self_word && t2 != self_word
+}
+
+/// Exact port of `isNonRateChangeVaultEmitterLog` (`pool-leg-refresh.ts:L352`).
+pub fn is_non_rate_change_vault_emitter_log(
+    log: LogView<'_>,
+    rate_conserving_vault_topics: Option<&HashSet<B256>>,
+    p2p_share_transfer_topics: Option<&HashSet<B256>>,
+) -> bool {
+    if is_non_price_erc20_emitter_log(log, p2p_share_transfer_topics) {
+        return true;
+    }
+    let Some(&t0) = log.topics.first() else {
+        return false;
+    };
+    if rate_conserving_vault_topics.is_some_and(|set| set.contains(&t0)) {
+        return true;
+    }
+    if t0 == ERC20_TRANSFER_TOPIC
+        && log.topics.len() == 3
+        && (log.topics[1] == B256::ZERO || log.topics[2] == B256::ZERO)
+    {
+        return true;
+    }
+    false
+}
+
+/// Exact port of `observePoolBalanceRefresh` (`pool-leg-refresh.ts:L294`).
+pub fn observe_pool_balance_refresh(
+    index: &PoolLegRefreshIndex,
+    addresses: &[Address],
+) -> ObservedPoolLegRefresh {
+    let mut items = Vec::with_capacity(addresses.len());
+    for &addr in addresses {
+        items.push(CollectItem {
+            address: addr,
+            ids: None,
+            asset_ids: None,
+            rate_oracle: false,
+        });
+        if index.is_asset_scoped(addr) {
+            items.push(CollectItem {
+                address: addr,
+                ids: None,
+                asset_ids: Some(index.asset_pool_ids_for(addr).to_vec()),
+                rate_oracle: false,
+            });
+        }
+        if index.accepts_activity(addr, ActivityKind::RateOracleEmitter, None) {
+            items.push(CollectItem {
+                address: addr,
+                ids: None,
+                asset_ids: None,
+                rate_oracle: true,
+            });
+        }
+    }
+    collect_refresh(index, &items, HashSet::new(), HashSet::new())
+}
+
+/// Fast zero-allocation passive leg collector for `passiveStateKeys`.
+fn collect_passive_leg_ids_into(
+    index: &PoolLegRefreshIndex,
+    addr: Address,
+    out: &mut HashSet<Arc<str>>,
+) {
+    if let Some(single) = index.for_single_pool(addr) {
+        for lid in single.leg_ids.iter() {
+            out.insert(Arc::clone(lid));
+        }
+    }
+    if index.is_manager(addr) {
+        if let Some(unscoped) = index.for_unscoped_manager(addr) {
+            for lid in unscoped.leg_ids.iter() {
+                out.insert(Arc::clone(lid));
+            }
+        }
+    }
+    if index.is_asset_scoped(addr) {
+        for pid in index.asset_pool_ids_for(addr) {
+            if let Some(scoped) = index.for_asset_pool(addr, pid) {
+                for lid in scoped.leg_ids.iter() {
+                    out.insert(Arc::clone(lid));
+                }
+            }
+        }
+    }
+    if index.accepts_activity(addr, ActivityKind::RateOracleEmitter, None) {
+        if let Some(ro) = index.for_rate_oracle(addr) {
+            for lid in ro.leg_ids.iter() {
+                out.insert(Arc::clone(lid));
+            }
+        }
+    }
+}
+
+/// Exact port of `observePoolLegRefresh` (`pool-leg-refresh.ts:L370`).
+pub fn observe_pool_leg_refresh(
+    index: &PoolLegRefreshIndex,
+    obs: TouchObservation<'_>,
+    scopes: Option<&CompiledPoolLogScopes>,
+) -> ObservedPoolLegRefresh {
+    match obs {
+        TouchObservation::Call { target } => {
+            if !index.has_address(target) {
+                return ObservedPoolLegRefresh::default();
+            }
+            let mut items = Vec::new();
+            if index.accepts_activity(target, ActivityKind::CallTarget, None) {
+                items.push(CollectItem {
+                    address: target,
+                    ids: None,
+                    asset_ids: None,
+                    rate_oracle: false,
+                });
+            }
+            if index.is_asset_scoped(target) {
+                items.push(CollectItem {
+                    address: target,
+                    ids: None,
+                    asset_ids: Some(index.asset_pool_ids_for(target).to_vec()),
+                    rate_oracle: false,
+                });
+            }
+            if items.is_empty() {
+                ObservedPoolLegRefresh::default()
+            } else {
+                collect_refresh(index, &items, HashSet::new(), HashSet::new())
+            }
+        }
+        TouchObservation::Log(log) => {
+            let has_emitter = index.has_address(log.address);
+            let (endpoints_arr, ep_count) = block_transfer_endpoints(log.topics);
+            let endpoints = &endpoints_arr[..ep_count];
+            let any_endpoint_known = endpoints.iter().any(|&ep| index.has_address(ep));
+            if !has_emitter && !any_endpoint_known {
+                return ObservedPoolLegRefresh::default();
+            }
+
+            let is_mgr = has_emitter && index.is_manager(log.address);
+            let ids = if is_mgr {
+                scopes.and_then(|s| s.read_pool_ids(log))
+            } else {
+                None
+            };
+            let canonical_amount =
+                any_endpoint_known && endpoints.len() == 2 && log.data.len() == 32;
+
+            let mut items: Vec<CollectItem> = Vec::new();
+            let mut invalidated_legs: HashSet<String> = HashSet::new();
+            let mut invalidated_managers: HashSet<Address> = HashSet::new();
+
+            let mut record_manager_invalidation = |addr: Address| {
+                let mut added = false;
+                if let Some(s) = index.for_unscoped_manager(addr) {
+                    for lid in s.leg_ids.iter() {
+                        invalidated_legs.insert(lid.to_string());
+                        added = true;
+                    }
+                }
+                if let Some(s) = index.for_single_pool(addr) {
+                    for lid in s.leg_ids.iter() {
+                        invalidated_legs.insert(lid.to_string());
+                        added = true;
+                    }
+                }
+                for pid in index.asset_pool_ids_for(addr) {
+                    if let Some(s) = index.for_asset_pool(addr, pid) {
+                        for lid in s.leg_ids.iter() {
+                            invalidated_legs.insert(lid.to_string());
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    invalidated_managers.insert(addr);
+                }
+            };
+
+            if has_emitter {
+                let is_invalidate_ids = ids
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(|x| x == POOL_LOG_SCOPE_INVALIDATE_BINDINGS));
+                if is_invalidate_ids {
+                    record_manager_invalidation(log.address);
+                } else {
+                    let accepts_emitter =
+                        index.accepts_activity(log.address, ActivityKind::LogEmitter, None);
+                    let accepts_rate_oracle =
+                        index.accepts_activity(log.address, ActivityKind::RateOracleEmitter, None);
+                    let accepts_pool_id = ids.as_ref().is_some_and(|v| !v.is_empty())
+                        && index.accepts_activity(log.address, ActivityKind::PoolIdEvent, None);
+                    if accepts_pool_id {
+                        items.push(CollectItem {
+                            address: log.address,
+                            ids: ids.clone(),
+                            asset_ids: None,
+                            rate_oracle: false,
+                        });
+                    } else if accepts_emitter {
+                        if is_mgr {
+                            items.push(CollectItem {
+                                address: log.address,
+                                ids: ids.clone(),
+                                asset_ids: None,
+                                rate_oracle: false,
+                            });
+                        } else if !is_non_price_erc20_emitter_log(
+                            log,
+                            scopes.map(|s| &s.p2p_share_transfer_topics),
+                        ) {
+                            let non_mgr_scope = scopes.and_then(|s| s.read_pool_ids(log));
+                            if non_mgr_scope.as_ref().is_some_and(|v| {
+                                v.iter().any(|x| x == POOL_LOG_SCOPE_INVALIDATE_BINDINGS)
+                            }) {
+                                record_manager_invalidation(log.address);
+                            } else if non_mgr_scope.as_ref().is_none_or(|v| !v.is_empty()) {
+                                items.push(CollectItem {
+                                    address: log.address,
+                                    ids: ids.clone(),
+                                    asset_ids: None,
+                                    rate_oracle: false,
+                                });
+                            }
+                        }
+                    }
+                    if accepts_rate_oracle
+                        && !is_non_rate_change_vault_emitter_log(
+                            log,
+                            scopes.map(|s| &s.rate_conserving_vault_topics),
+                            scopes.map(|s| &s.p2p_share_transfer_topics),
+                        )
+                    {
+                        let ro_scope = scopes.and_then(|s| s.read_pool_ids(log));
+                        if ro_scope.as_ref().is_some_and(|v| {
+                            v.iter().any(|x| x == POOL_LOG_SCOPE_INVALIDATE_BINDINGS)
+                        }) {
+                            record_manager_invalidation(log.address);
+                        } else if ro_scope.as_ref().is_none_or(|v| !v.is_empty()) {
+                            items.push(CollectItem {
+                                address: log.address,
+                                ids: None,
+                                asset_ids: None,
+                                rate_oracle: true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if has_emitter && index.is_asset_scoped(log.address) {
+                let decoded = scopes.and_then(|s| s.read_assets(log));
+                match decoded {
+                    None => {
+                        items.push(CollectItem {
+                            address: log.address,
+                            ids: None,
+                            asset_ids: Some(index.asset_pool_ids_for(log.address).to_vec()),
+                            rate_oracle: false,
+                        });
+                    }
+                    Some(list) if list.iter().any(|x| x == POOL_LOG_SCOPE_INVALIDATE_BINDINGS) => {
+                        record_manager_invalidation(log.address);
+                    }
+                    Some(list) if !list.is_empty() => {
+                        let all = list.iter().any(|x| x == POOL_LOG_SCOPE_ALL_ASSETS);
+                        let asset_ids: Vec<String> = if all {
+                            index.asset_pool_ids_for(log.address).to_vec()
+                        } else {
+                            list.iter()
+                                .filter_map(|raw| parse_eth_address(raw).ok())
+                                .filter(|&a| a != Address::ZERO)
+                                .filter_map(|a| pad_asset_pool_id(a).ok())
+                                .collect()
+                        };
+                        if !asset_ids.is_empty() {
+                            items.push(CollectItem {
+                                address: log.address,
+                                ids: None,
+                                asset_ids: Some(asset_ids),
+                                rate_oracle: false,
+                            });
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            if any_endpoint_known {
+                for &ep in endpoints {
+                    if !index.has_address(ep) {
+                        continue;
+                    }
+                    let token_opt = if canonical_amount {
+                        Some(log.address)
+                    } else {
+                        None
+                    };
+                    if index.accepts_activity(ep, ActivityKind::AssetTransferEndpoint, token_opt) {
+                        if canonical_amount
+                            && scopes.is_some_and(|s| s.settlement_balance_only(ep))
+                        {
+                            if index.is_manager(ep) {
+                                items.push(CollectItem {
+                                    address: ep,
+                                    ids: Some(Vec::new()),
+                                    asset_ids: None,
+                                    rate_oracle: false,
+                                });
+                            }
+                        } else {
+                            items.push(CollectItem {
+                                address: ep,
+                                ids: None,
+                                asset_ids: None,
+                                rate_oracle: false,
+                            });
+                        }
+                    }
+                    if canonical_amount
+                        && index.is_asset_scoped(ep)
+                        && !scopes.is_some_and(|s| s.settlement_balance_only(ep))
+                        && log.address != Address::ZERO
+                    {
+                        if let Ok(padded) = pad_asset_pool_id(log.address) {
+                            items.push(CollectItem {
+                                address: ep,
+                                ids: None,
+                                asset_ids: Some(vec![padded]),
+                                rate_oracle: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if items.is_empty() && invalidated_legs.is_empty() && invalidated_managers.is_empty() {
+                ObservedPoolLegRefresh::default()
+            } else {
+                collect_refresh(index, &items, invalidated_legs, invalidated_managers)
+            }
+        }
+    }
+}
+
+/// One per-selector isolated slice inside `ScopedPoolLegDispatcher`.
+#[derive(Debug, Clone)]
+pub struct ScopedPoolLegSlice {
+    pub scope_id: String,
+    pub index: PoolLegRefreshIndex,
+    pub pool_log_scopes: Arc<CompiledPoolLogScopes>,
+}
+
+/// Exact port of `ScopedPoolLegDispatcher` (`pool-leg-refresh.ts:L480`).
+#[derive(Debug, Clone)]
+pub struct ScopedPoolLegDispatcher {
+    slices: Vec<ScopedPoolLegSlice>,
+    slices_by_addr: HashMap<Address, Vec<usize>>,
+}
+
+impl ScopedPoolLegDispatcher {
+    pub fn new(slices: Vec<ScopedPoolLegSlice>) -> Self {
+        let mut slices_by_addr: HashMap<Address, Vec<usize>> = HashMap::new();
+        for (idx, slice) in slices.iter().enumerate() {
+            for &addr in &slice.index.addresses {
+                slices_by_addr.entry(addr).or_default().push(idx);
+            }
+        }
+        Self {
+            slices,
+            slices_by_addr,
+        }
+    }
+
+    pub fn observe(&self, obs: TouchObservation<'_>) -> ObservedPoolLegRefresh {
+        match obs {
+            TouchObservation::Call { target } => {
+                let Some(slice_idxs) = self.slices_by_addr.get(&target) else {
+                    return ObservedPoolLegRefresh::default();
+                };
+                if slice_idxs.len() == 1 {
+                    let s = &self.slices[slice_idxs[0]];
+                    return observe_pool_leg_refresh(&s.index, obs, Some(s.pool_log_scopes.as_ref()));
+                }
+                let results: Vec<ObservedPoolLegRefresh> = slice_idxs
+                    .iter()
+                    .map(|&i| {
+                        let s = &self.slices[i];
+                        observe_pool_leg_refresh(&s.index, obs, Some(s.pool_log_scopes.as_ref()))
+                    })
+                    .collect();
+                merge_observed_refreshes(&results)
+            }
+            TouchObservation::Log(log) => {
+                let emitter_slices = self.slices_by_addr.get(&log.address);
+                let (ep_arr, ep_cnt) = block_transfer_endpoints(log.topics);
+                let mut candidate: Option<usize> = None;
+                let mut multi: Option<Vec<usize>> = None;
+
+                let mut add_slice = |idx: usize| {
+                    match candidate {
+                        None => candidate = Some(idx),
+                        Some(first) if first == idx => {}
+                        Some(first) => {
+                            let vec = multi.get_or_insert_with(|| vec![first]);
+                            if !vec.contains(&idx) {
+                                vec.push(idx);
+                            }
+                        }
+                    }
+                };
+
+                if let Some(list) = emitter_slices {
+                    for &i in list {
+                        add_slice(i);
+                    }
+                }
+                for &ep in &ep_arr[..ep_cnt] {
+                    if let Some(list) = self.slices_by_addr.get(&ep) {
+                        for &i in list {
+                            add_slice(i);
+                        }
+                    }
+                }
+
+                let Some(first_idx) = candidate else {
+                    return ObservedPoolLegRefresh::default();
+                };
+                if let Some(indices) = multi {
+                    let mut results = Vec::new();
+                    for idx in indices {
+                        let s = &self.slices[idx];
+                        let r = observe_pool_leg_refresh(
+                            &s.index,
+                            obs,
+                            Some(s.pool_log_scopes.as_ref()),
+                        );
+                        if !r.is_empty() {
+                            results.push(r);
+                        }
+                    }
+                    merge_observed_refreshes(&results)
+                } else {
+                    let s = &self.slices[first_idx];
+                    observe_pool_leg_refresh(&s.index, obs, Some(s.pool_log_scopes.as_ref()))
+                }
+            }
+        }
+    }
+}
+
+fn merge_observed_refreshes(results: &[ObservedPoolLegRefresh]) -> ObservedPoolLegRefresh {
+    let mut single_idx: Option<usize> = None;
+    let mut non_empty = 0usize;
+    for (i, r) in results.iter().enumerate() {
+        if r.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if non_empty == 1 {
+            single_idx = Some(i);
+        }
+    }
+    if non_empty == 0 {
+        return ObservedPoolLegRefresh::default();
+    }
+    if non_empty == 1 {
+        if let Some(idx) = single_idx {
+            return results[idx].clone();
+        }
+    }
+    let mut leg_ids = HashSet::new();
+    let mut state_keys = HashSet::new();
+    let mut direct_leg_ids = HashSet::new();
+    let mut direct_state_keys = HashSet::new();
+    let mut direct_pools: HashMap<String, DirectPoolHit> = HashMap::new();
+    let mut touched_pool_keys = HashSet::new();
+    let mut fallback_leg_ids = HashSet::new();
+    let mut fallback_managers = HashSet::new();
+    let mut invalidated_leg_ids = HashSet::new();
+    let mut invalidated_managers = HashSet::new();
+
+    for r in results {
+        for x in &r.leg_ids {
+            leg_ids.insert(x.clone());
+        }
+        for x in &r.state_keys {
+            state_keys.insert(x.clone());
+        }
+        for x in &r.direct_leg_ids {
+            direct_leg_ids.insert(x.clone());
+        }
+        for x in &r.direct_state_keys {
+            direct_state_keys.insert(x.clone());
+        }
+        for p in &r.direct_pools {
+            direct_pools.insert(
+                touched_pool_key(p.pool_address, p.pool_id.as_deref()),
+                p.clone(),
+            );
+        }
+        for x in &r.touched_pool_keys {
+            touched_pool_keys.insert(x.clone());
+        }
+        for x in &r.fallback_leg_ids {
+            fallback_leg_ids.insert(x.clone());
+        }
+        for &m in &r.fallback_managers {
+            fallback_managers.insert(m);
+        }
+        for x in &r.invalidated_leg_ids {
+            invalidated_leg_ids.insert(x.clone());
+        }
+        for &m in &r.invalidated_managers {
+            invalidated_managers.insert(m);
+        }
+    }
+
+    ObservedPoolLegRefresh {
+        leg_ids: leg_ids.into_iter().collect(),
+        state_keys: state_keys.into_iter().collect(),
+        direct_leg_ids: direct_leg_ids.into_iter().collect(),
+        direct_state_keys: direct_state_keys.into_iter().collect(),
+        direct_pools: direct_pools.into_values().collect(),
+        touched_pool_keys: touched_pool_keys.into_iter().collect(),
+        fallback_leg_ids: fallback_leg_ids.into_iter().collect(),
+        fallback_managers: fallback_managers.into_iter().collect(),
+        invalidated_leg_ids: invalidated_leg_ids.into_iter().collect(),
+        invalidated_managers: invalidated_managers.into_iter().collect(),
+    }
+}
+
+/// Exact port of `buildClaimRefreshIndicesFromTables` (`claim/claim-touch-bindings.ts:L785`).
+#[derive(Debug, Clone)]
+pub struct ClaimTouchIndex {
+    pub pair_and_dependency_index: PoolLegRefreshIndex,
+    pub token_contract_index: PoolLegRefreshIndex,
+    pub known_targets: HashSet<Address>,
+    pub pool_log_scopes: Arc<CompiledPoolLogScopes>,
+}
+
+impl ClaimTouchIndex {
+    pub fn build(
+        instances: &[ClaimInstanceRow],
+        bindings: &BTreeMap<String, ClaimBindingEntry>,
+        touch_bindings_by_key: &BTreeMap<String, ClaimTouchBindingRow>,
+        pool_log_scopes: Arc<CompiledPoolLogScopes>,
+    ) -> Result<Self, String> {
+        let mut pair_and_dep_bindings: Vec<PoolLegBinding> = Vec::new();
+        let mut token_bindings: Vec<PoolLegBinding> = Vec::new();
+        let mut known_targets: HashSet<Address> = HashSet::new();
+        let mut tokens_by_group: BTreeMap<String, BTreeSet<Address>> = BTreeMap::new();
+        let mut target_by_group: BTreeMap<String, Address> = BTreeMap::new();
+        let mut extra_seen_by_group: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for inst in instances {
+            let Some(binding) = bindings.get(&inst.claim_instance_key) else {
+                continue;
+            };
+            let touch_row = touch_bindings_by_key.get(&inst.claim_instance_key);
+            if touch_row.is_some_and(|r| r.quarantined) {
+                continue;
+            }
+            let group_key = &binding.action_group_key;
+            known_targets.insert(inst.target);
+            target_by_group.insert(group_key.clone(), inst.target);
+
+            let tok_set = tokens_by_group.entry(group_key.clone()).or_default();
+            if inst.token_out != Address::ZERO {
+                tok_set.insert(inst.token_out);
+            }
+            for other_raw in &binding.other_tokens {
+                if let Ok(other_addr) = parse_eth_address(other_raw) {
+                    if other_addr != Address::ZERO {
+                        tok_set.insert(other_addr);
+                    }
+                }
+            }
+
+            let seen_extra = extra_seen_by_group.entry(group_key.clone()).or_default();
+            if let Some(tr) = touch_row {
+                for extra in &tr.touches {
+                    if extra.pool_address == Address::ZERO || extra.pool_address == inst.target {
+                        continue;
+                    }
+                    let dep_key = format!(
+                        "{}:{}:{}",
+                        format_addr_lower(extra.pool_address),
+                        extra.pool_id.as_deref().unwrap_or(""),
+                        extra.pool_namespace.as_deref().unwrap_or("")
+                    );
+                    if !seen_extra.insert(dep_key) {
+                        continue;
+                    }
+                    let eff_act = extra.activity.clone().unwrap_or_else(|| PoolActivityRule {
+                        on: if extra.pool_id.is_some() {
+                            vec![ActivityKind::PoolIdEvent]
+                        } else {
+                            vec![ActivityKind::CallTarget, ActivityKind::LogEmitter]
+                        },
+                        assets: Vec::new(),
+                    });
+                    pair_and_dep_bindings.push(PoolLegBinding {
+                        leg_id: group_key.clone(),
+                        state_key: group_key.clone(),
+                        pool_address: extra.pool_address,
+                        pool_id: extra.pool_id.clone(),
+                        pool_namespace: extra.pool_namespace.clone(),
+                        activity: Some(eff_act),
+                    });
+                }
+            }
+        }
+
+        for (group_key, target_addr) in target_by_group {
+            let assets: Vec<Address> = tokens_by_group
+                .get(&group_key)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            pair_and_dep_bindings.push(PoolLegBinding {
+                leg_id: group_key.clone(),
+                state_key: group_key.clone(),
+                pool_address: target_addr,
+                pool_id: None,
+                pool_namespace: None,
+                activity: Some(PoolActivityRule {
+                    on: vec![
+                        ActivityKind::CallTarget,
+                        ActivityKind::LogEmitter,
+                        ActivityKind::AssetTransferEndpoint,
+                    ],
+                    assets: assets.clone(),
+                }),
+            });
+            for tok in assets {
+                token_bindings.push(PoolLegBinding {
+                    leg_id: group_key.clone(),
+                    state_key: group_key.clone(),
+                    pool_address: tok,
+                    pool_id: None,
+                    pool_namespace: None,
+                    activity: Some(PoolActivityRule {
+                        on: vec![ActivityKind::CallTarget, ActivityKind::LogEmitter],
+                        assets: Vec::new(),
+                    }),
+                });
+            }
+        }
+
+        Ok(Self {
+            pair_and_dependency_index: PoolLegRefreshIndex::build(&pair_and_dep_bindings, false)?,
+            token_contract_index: PoolLegRefreshIndex::build(&token_bindings, false)?,
+            known_targets,
+            pool_log_scopes,
+        })
+    }
+
+    /// Exact port of `isOrdinaryNonTargetTokenLog` (`claim/claim-touch-bindings.ts:L886`).
+    pub fn is_ordinary_non_target_token_log(&self, obs: TouchObservation<'_>) -> bool {
+        let TouchObservation::Log(log) = obs else {
+            return false;
+        };
+        let Some(&t0) = log.topics.first() else {
+            return false;
+        };
+        if t0 == ERC20_TRANSFER_TOPIC || t0 == ERC20_APPROVAL_TOPIC {
+            return true;
+        }
+        if t0 == WETH_DEPOSIT_TOPIC || t0 == WETH_WITHDRAWAL_TOPIC {
+            if let Some(holder_topic) = log.topics.get(1) {
+                let holder = Address::from_slice(&holder_topic.as_slice()[12..32]);
+                return !self.known_targets.contains(&holder);
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Evaluates a single observation against `pair_and_dependency_index` and `token_contract_index`.
+    pub fn observe_into(&self, obs: TouchObservation<'_>, out: &mut BTreeSet<String>) {
+        let scopes = Some(self.pool_log_scopes.as_ref());
+        let direct = observe_pool_leg_refresh(&self.pair_and_dependency_index, obs, scopes);
+        for id in direct.leg_ids {
+            out.insert(id);
+        }
+        if matches!(obs, TouchObservation::Call { .. })
+            || !self.is_ordinary_non_target_token_log(obs)
+        {
+            let tok_hits = observe_pool_leg_refresh(&self.token_contract_index, obs, scopes);
+            for id in tok_hits.leg_ids {
+                out.insert(id);
+            }
+        }
+    }
+
+    /// Exact port of `evaluateClaimRefreshObservations` (`claim/claim-touch-bindings.ts:L904`).
+    pub fn evaluate_observations(&self, observations: &[TouchObservation<'_>]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for &obs in observations {
+            self.observe_into(obs, &mut out);
+        }
+        out
+    }
+}
+
+/// Complete online `TouchIndex` uniting:
+/// - Per-selector isolated primary & extra `ScopedPoolLegDispatcher` (`sql-pool-leg-resolver.ts`)
+/// - Fast zero-duplicate `passive_state_keys(addresses)` across all slices
+///   (`strict-production-runtime-session.ts`)
+/// - Optional `ClaimTouchIndex` (`claim-touch-bindings.ts`)
+#[derive(Debug, Clone)]
+pub struct TouchIndex {
+    pub primary_dispatcher: ScopedPoolLegDispatcher,
+    pub extra_dispatcher: Option<ScopedPoolLegDispatcher>,
+    extra_manager_addrs: HashSet<Address>,
+    pub claim_index: Option<ClaimTouchIndex>,
+    pub aggregate_scopes: Arc<CompiledPoolLogScopes>,
+}
+
+impl TouchIndex {
+    /// Builds the production-identical `TouchIndex` from SQL edges, verified touch bindings,
+    /// 177-family catalog & compiled `ProductionTouchedScopes`, plus optional claim tables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        edges: &[SqlPriceEdge],
+        touch_bindings: Option<&EdgeTouchBindingsTable>,
+        catalog: &SelectorFamilyCatalog,
+        scopes: &ProductionTouchedScopes,
+        claim_instances: &[ClaimInstanceRow],
+        claim_bindings: Option<&BTreeMap<String, ClaimBindingEntry>>,
+        claim_touch_bindings: Option<&BTreeMap<String, ClaimTouchBindingRow>>,
+        admit_candidate_selectors: bool,
+    ) -> Result<Self, String> {
+        let quarantined = touch_bindings.map(|tb| &tb.quarantined_edge_keys);
+        let active_edge_ids: HashSet<String> = edges
+            .iter()
+            .filter(|e| {
+                if quarantined.is_some_and(|q| q.contains(&e.candidate_instance_key)) {
+                    return false;
+                }
+                catalog.get(&e.selector).is_some_and(|d| {
+                    d.domain != FamilyDomain::Funding
+                        && d.is_admitted_sql_leg(admit_candidate_selectors)
+                })
+            })
+            .map(|e| e.candidate_instance_key.clone())
+            .collect();
+
+        let refresh = build_sql_runtime_refresh_bindings(
+            edges,
+            Some(&active_edge_ids),
+            catalog,
+            scopes,
+            touch_bindings,
+            admit_candidate_selectors,
+        )?;
+
+        // Compute per-edge primary & extra bindings in parallel, then group by selector.
+        let per_edge_rows: Result<Vec<(String, PoolLegBinding, Vec<PoolLegBinding>)>, String> =
+            edges
+                .par_iter()
+                .filter(|e| active_edge_ids.contains(&e.candidate_instance_key))
+                .map(|e| {
+                    let id = &e.candidate_instance_key;
+                    let sel = e.selector.to_ascii_lowercase();
+                    let state_key = selector_execution_resource_key(
+                        e.chain_id,
+                        &format_addr_lower(e.pool_address),
+                        e.pool_id.as_deref(),
+                        if e.pool_id.is_some() {
+                            e.pool_namespace.as_deref()
+                        } else {
+                            None
+                        },
+                    )?;
+                    let activity = refresh.sql_pool_activity.get(id).cloned();
+                    let primary_row = PoolLegBinding {
+                        leg_id: id.clone(),
+                        state_key: state_key.clone(),
+                        pool_address: e.pool_address,
+                        pool_id: e.pool_id.clone(),
+                        pool_namespace: None,
+                        activity,
+                    };
+
+                    let mut extras_out = Vec::new();
+                    if let Some(extras) = refresh.final_extra_pool_touches.get(id) {
+                        let phys_key = touched_pool_key(e.pool_address, e.pool_id.as_deref());
+                        let mut seen_extra = HashSet::with_capacity(extras.len() + 1);
+                        seen_extra.insert(phys_key);
+                        for extra in extras {
+                            if extra.pool_address == Address::ZERO {
+                                continue;
+                            }
+                            let e_key =
+                                touched_pool_key(extra.pool_address, extra.pool_id.as_deref());
+                            if !seen_extra.insert(e_key) {
+                                continue;
+                            }
+                            let eff_activity = if extra.pool_id.is_some() {
+                                Some(extra.activity.clone().unwrap_or_else(|| PoolActivityRule {
+                                    on: vec![ActivityKind::PoolIdEvent],
+                                    assets: Vec::new(),
+                                }))
+                            } else {
+                                extra.activity.clone()
+                            };
+                            extras_out.push(PoolLegBinding {
+                                leg_id: id.clone(),
+                                state_key: state_key.clone(),
+                                pool_address: extra.pool_address,
+                                pool_id: extra.pool_id.clone(),
+                                pool_namespace: extra.pool_namespace.clone(),
+                                activity: eff_activity,
+                            });
+                        }
+                    }
+                    Ok((sel, primary_row, extras_out))
+                })
+                .collect();
+
+        let mut primary_by_sel: BTreeMap<String, Vec<PoolLegBinding>> = BTreeMap::new();
+        let mut extra_by_sel: BTreeMap<String, Vec<PoolLegBinding>> = BTreeMap::new();
+        for (sel, primary_row, extras_out) in per_edge_rows? {
+            primary_by_sel
+                .entry(sel.clone())
+                .or_default()
+                .push(primary_row);
+            if !extras_out.is_empty() {
+                extra_by_sel.entry(sel).or_default().extend(extras_out);
+            }
+        }
+
+        let aggregate_scopes = Arc::new(scopes.aggregate.clone());
+        let mut scope_arc_by_sel: HashMap<String, Arc<CompiledPoolLogScopes>> = HashMap::new();
+        for (sel, fam) in &scopes.by_selector {
+            scope_arc_by_sel.insert(sel.clone(), Arc::new(fam.scopes.clone()));
+        }
+
+        let primary_vec: Vec<(String, Vec<PoolLegBinding>)> = primary_by_sel.into_iter().collect();
+        let primary_slices: Result<Vec<ScopedPoolLegSlice>, String> = primary_vec
+            .into_par_iter()
+            .map(|(sel, rows)| {
+                let s_arc = scope_arc_by_sel
+                    .get(&sel)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&aggregate_scopes));
+                Ok(ScopedPoolLegSlice {
+                    scope_id: sel,
+                    index: PoolLegRefreshIndex::build_published(&rows)?,
+                    pool_log_scopes: s_arc,
+                })
+            })
+            .collect();
+        let primary_dispatcher = ScopedPoolLegDispatcher::new(primary_slices?);
+
+        let mut extra_manager_addrs = HashSet::new();
+        let extra_dispatcher = if extra_by_sel.is_empty() {
+            None
+        } else {
+            let extra_vec: Vec<(String, Vec<PoolLegBinding>)> = extra_by_sel.into_iter().collect();
+            let extra_slices: Result<Vec<ScopedPoolLegSlice>, String> = extra_vec
+                .into_par_iter()
+                .map(|(sel, rows)| {
+                    let s_arc = scope_arc_by_sel
+                        .get(&sel)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::clone(&aggregate_scopes));
+                    Ok(ScopedPoolLegSlice {
+                        scope_id: sel,
+                        index: PoolLegRefreshIndex::build(&rows, false)?,
+                        pool_log_scopes: s_arc,
+                    })
+                })
+                .collect();
+            let extra_slices = extra_slices?;
+            for s in &extra_slices {
+                for &m in &s.index.managers {
+                    extra_manager_addrs.insert(m);
+                }
+            }
+            Some(ScopedPoolLegDispatcher::new(extra_slices))
+        };
+
+        let claim_index = match (claim_bindings, claim_touch_bindings) {
+            (Some(cb), Some(ctb)) if !claim_instances.is_empty() => Some(ClaimTouchIndex::build(
+                claim_instances,
+                cb,
+                ctb,
+                Arc::clone(&aggregate_scopes),
+            )?),
+            _ => None,
+        };
+
+        Ok(Self {
+            primary_dispatcher,
+            extra_dispatcher,
+            extra_manager_addrs,
+            claim_index,
+            aggregate_scopes,
+        })
+    }
+
+    /// Matches a single observation (`Log` or `Call`) across primary + extra scoped dispatchers
+    /// identically to `sql-pool-leg-resolver.ts:L288-342`.
+    pub fn observe_sql(&self, obs: TouchObservation<'_>) -> ObservedPoolLegRefresh {
+        let pool = self.primary_dispatcher.observe(obs);
+        let extra = self.extra_dispatcher.as_ref().map(|d| d.observe(obs));
+        match extra {
+            None => pool,
+            Some(ex)
+                if ex.is_empty()
+                    && ex.direct_pools.is_empty()
+                    && ex.direct_leg_ids.is_empty()
+                    && ex.fallback_leg_ids.is_empty() =>
+            {
+                pool
+            }
+            Some(ex) => merge_observed_refreshes(&[pool, ex]),
+        }
+    }
+
+    /// Exact port of `StrictProductionRuntimeRoot.resolveBlockTouchedStateKeys.passiveStateKeys(addresses)`
+    /// (`strict-production-runtime-session.ts:L995-1010`).
+    pub fn passive_state_keys(&self, addresses: &[Address]) -> BTreeSet<String> {
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        for &addr in addresses {
+            if let Some(slice_idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
+                for &idx in slice_idxs {
+                    collect_passive_leg_ids_into(
+                        &self.primary_dispatcher.slices[idx].index,
+                        addr,
+                        &mut seen,
+                    );
+                }
+            }
+            if !self.extra_manager_addrs.contains(&addr) {
+                if let Some(extra_disp) = &self.extra_dispatcher {
+                    if let Some(slice_idxs) = extra_disp.slices_by_addr.get(&addr) {
+                        for &idx in slice_idxs {
+                            collect_passive_leg_ids_into(
+                                &extra_disp.slices[idx].index,
+                                addr,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        seen.into_iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Evaluates a full block of raw Ethereum logs returning:
+    /// `{ direct_pools, direct_public_legs, fallback_managers, fallback_legs,
+    ///    invalidated_legs, invalidated_managers, passive_state_keys, claim_touched }`.
+    pub fn match_block_logs(
+        &self,
+        logs: &[RawEthLog],
+        extra_passive_addresses: Option<&[Address]>,
+    ) -> BlockTouchMatchResult {
+        let mut res = BlockTouchMatchResult::default();
+        let mut touched_addrs: HashSet<Address> = HashSet::with_capacity(logs.len().min(4096));
+
+        for log in logs {
+            let view = log.as_view();
+            touched_addrs.insert(view.address);
+            let (ep_arr, ep_cnt) = block_transfer_endpoints(view.topics);
+            for &ep in &ep_arr[..ep_cnt] {
+                touched_addrs.insert(ep);
+            }
+
+            let obs = TouchObservation::Log(view);
+            let hit = self.observe_sql(obs);
+            for p in hit.direct_pools {
+                res.direct_pools.insert(p);
+            }
+            for lid in hit.direct_leg_ids {
+                res.direct_public_legs.insert(lid);
+            }
+            for m in hit.fallback_managers {
+                res.fallback_managers.insert(m);
+            }
+            for lid in hit.fallback_leg_ids {
+                res.fallback_legs.insert(lid);
+            }
+            for lid in hit.invalidated_leg_ids {
+                res.invalidated_legs.insert(lid);
+            }
+            for m in hit.invalidated_managers {
+                res.invalidated_managers.insert(m);
+            }
+
+            if let Some(ci) = &self.claim_index {
+                ci.observe_into(obs, &mut res.claim_touched);
+            }
+        }
+
+        if let Some(extra_addrs) = extra_passive_addresses {
+            for &a in extra_addrs {
+                touched_addrs.insert(a);
+            }
+        }
+        let passive_addrs: Vec<Address> = touched_addrs.into_iter().collect();
+        res.passive_state_keys = self.passive_state_keys(&passive_addrs);
+        res
+    }
+}
