@@ -3268,18 +3268,18 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "expected 2 provenance lines: {text}");
         assert!(
-            lines[0].contains("\"schema_version\":1")
-                && lines[0].contains("\"stream_source\":\"public-mempool\"")
-                && lines[0].contains("\"observed_at_ms\":")
-                && lines[0].contains("\"simulated_call\":")
+            lines[0].contains("\"schemaVersion\":1")
+                && lines[0].contains("\"streamSource\":\"public-mempool\"")
+                && lines[0].contains("\"observedAtMs\":")
+                && lines[0].contains("\"simulatedCall\":")
                 && lines[0].contains("0xdeadbeef"),
             "unexpected canonical line 0: {}",
             lines[0]
         );
         assert!(
-            lines[1].contains("\"schema_version\":1")
-                && lines[1].contains("\"stream_source\":\"public-mempool\"")
-                && lines[1].contains("\"raw_tx_hex\":\"0x02f80102\""),
+            lines[1].contains("\"schemaVersion\":1")
+                && lines[1].contains("\"streamSource\":\"public-mempool\"")
+                && lines[1].contains("\"rawTxHex\":\"0x02f80102\""),
             "unexpected canonical line 1: {}",
             lines[1]
         );

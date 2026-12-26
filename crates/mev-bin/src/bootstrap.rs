@@ -1807,7 +1807,7 @@ fn parse_env_eth_wei_optional(env: &dyn EnvSource, var: &str) -> Result<Option<U
 /// Single Wave R4 production `WaveSink` builder constructing:
 /// - [`DryRunWaveSink`] for `live --dry-run`, `replay`, and `accept` (real `fast_sign` EIP-1559
 ///   signing + live `< 1 µs` `QuoteDependencyValidator` against `r2_overlay.overlay_store()`);
-/// - Stage-6.5-gated multi-channel [`MultiChannelWaveSinkRouter`] over ALL configured
+/// - Stage-6.5-gated multi-channel [`LiveMultiChannelWaveSink`] over ALL configured
 ///   `cfg.enabled_channels` (`BuilderBundle`, `MevShare`, `MevBlocker`, `Servo`) with real
 ///   on-chain verified safety state (`P0-12`), synchronized on-chain pending nonce (`P0-13`),
 ///   attached `SubmissionFollowup` circuit-breaker (`P0-12`), and zero `.first()` channel
@@ -4997,7 +4997,7 @@ pub fn aggregate_replay_gap_and_recall_metrics(
 /// - `block_pricer` (`ProductionBlockPricer` / `L0EngineBlockPricer` at frozen `0.02 WETH`),
 /// - `r2_overlay` (`R2OverlayCoordinator::with_revm` with registered PropAMM R2 probes),
 /// - `evaluator` (`Arc<UnifiedOpportunityEvaluator>` with `ReadyClaimOpportunityProvider` + `TouchIndex`),
-/// - `wave_sink` (`DryRunWaveSink` or Stage-6.5-gated multi-channel `MultiChannelWaveSinkRouter`).
+/// - `wave_sink` (`DryRunWaveSink` or Stage-6.5-gated multi-channel `LiveMultiChannelWaveSink`).
 pub struct ProductionRuntimeComponents {
     pub shared_revm_core: Arc<RevmCoreInner>,
     pub r2_overlay: Arc<R2OverlayCoordinator>,

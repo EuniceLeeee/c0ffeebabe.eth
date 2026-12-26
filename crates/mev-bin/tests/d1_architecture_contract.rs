@@ -1861,3 +1861,206 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
     let _ = rpc_handle.join();
     let _ = fs::remove_dir_all(&run_dir);
 }
+
+#[tokio::test]
+async fn g03_shared_canonical_record_writer_telemetry_to_replay_reader_roundtrip_all_five_kinds() {
+    use mev_contracts::{OrderflowFeed, ReplayTimingMode, SimulatedCallPayload, TelemetryAndJournal};
+    use mev_streams::orderflow::{ReplayOrderflowFeed, ReplayOrderflowOptions};
+
+    let run_dir = std::env::temp_dir().join(format!(
+        "mev_g03_shared_writer_reader_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&run_dir);
+    fs::create_dir_all(&run_dir).expect("mkdir run_dir");
+
+    let clock = Arc::new(VirtualClock::new(1_798_950_000_000));
+    let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+        RunDirContract::from_run_dir(&run_dir),
+        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        "g03-writer-reader-roundtrip".to_string(),
+        1,
+    );
+    tcfg.enable_flight_recorder_bin = false;
+    let telemetry =
+        UnifiedTelemetrySink::open_with_config(tcfg).expect("open UnifiedTelemetrySink");
+
+    // Sign a real EIP-1559 raw tx so ReplayOrderflowFeed decodes sender/to/tx_hash cleanly.
+    let signed = mev_submitter::fast_sign::fast_sign_eip1559_tx_impl(
+        mev_submitter::fast_sign::FastSignEip1559Input {
+            private_key_hex:
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".into(),
+            chain_id: "1".into(),
+            nonce: "7".into(),
+            max_priority_fee_per_gas: "1000000000".into(),
+            max_fee_per_gas: "20000000000".into(),
+            gas_limit: "120000".into(),
+            to: format!("{:#x}", address!("2222222222222222222222222222222222222222")),
+            value: "0".into(),
+            data_hex: "0xaabbccdd".into(),
+            access_list: None,
+        },
+    )
+    .expect("sign eip1559 raw tx");
+    let raw_bytes = alloy_primitives::hex::decode(
+        signed
+            .signed_tx_hex
+            .strip_prefix("0x")
+            .unwrap_or(&signed.signed_tx_hex),
+    )
+    .expect("decode signed tx hex");
+    let raw_tx = Bytes::from(raw_bytes);
+    let h_raw = alloy_primitives::keccak256(&raw_tx);
+    let h_sim = B256::repeat_byte(0x52);
+    let h_mb = B256::repeat_byte(0x53);
+    let h_ms = B256::repeat_byte(0x55);
+
+    let sim_payload = SimulatedCallPayload {
+        tx_hash: h_sim,
+        from: address!("1111111111111111111111111111111111111111"),
+        to: Some(address!("3333333333333333333333333333333333333333")),
+        data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+        value: U256::from(1000u64),
+        gas_limit: 210_000,
+        max_fee_per_gas_wei: 25_000_000_000,
+        nonce: 11,
+        target_block: Some(26_708_901),
+    };
+    let mb_json = format!(r#"{{"hash":"{h_mb:#x}","txs":["0x02f8"]}}"#);
+    let servo_json = r#"{"orderId":"servo-99","txs":["0x02f9"]}"#.to_string();
+    let ms_logs = r#"[{"address":"0x4444444444444444444444444444444444444444"}]"#;
+    let head_block = 26_708_900u64;
+
+    let events = vec![
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(head_block + 1),
+            received_at_ms: 1_798_950_000_001,
+            payload: OrderflowPayload::PublicMempool {
+                tx_hash: h_raw,
+                from: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+                to: Some(address!("2222222222222222222222222222222222222222")),
+                raw_tx: raw_tx.clone(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 2,
+            target_block: Some(head_block + 1),
+            received_at_ms: 1_798_950_000_002,
+            payload: OrderflowPayload::SimulatedCall(sim_payload.clone()),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: OrderflowStreamKind::MevBlocker.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 3,
+            target_block: Some(head_block + 1),
+            received_at_ms: 1_798_950_000_003,
+            payload: OrderflowPayload::MevBlocker {
+                tx_hash: h_mb,
+                hint_json: mb_json.clone(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::Servo,
+            stream_name: "servo".into(),
+            tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 4,
+            target_block: Some(head_block + 1),
+            received_at_ms: 1_798_950_000_004,
+            payload: OrderflowPayload::Servo {
+                order_id: "servo-99".into(),
+                target_block: head_block + 1,
+                raw_payload: servo_json.clone(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::MevShare,
+            stream_name: "mev-share".into(),
+            tier: OrderflowStreamKind::MevShare.hot_pool_tier(),
+            connection_epoch: 1,
+            seq: 5,
+            target_block: Some(head_block + 1),
+            received_at_ms: 1_798_950_000_005,
+            payload: OrderflowPayload::MevShare {
+                hint_hash: h_ms,
+                logs_json: ms_logs.into(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+    ];
+
+    for ev in &events {
+        telemetry
+            .record_orderflow_payload_provenance_event(head_block, ev)
+            .expect("writer records canonical payload provenance");
+    }
+    telemetry
+        .execute_ordered_shutdown(false)
+        .expect("5-step ordered shutdown flushes journal and payloads.jsonl");
+
+    // Verify type identity: `mev_core::telemetry::OrderflowPayloadProvenanceRecord` IS
+    // `mev_contracts::CanonicalOrderflowPayloadRecord` (single struct shared across writer & reader).
+    let parsed_by_core: Vec<mev_contracts::CanonicalOrderflowPayloadRecord> =
+        mev_core::telemetry::read_orderflow_payload_provenance_jsonl(
+            &run_dir.join("orderflow-journal").join("payloads.jsonl"),
+        )
+        .expect("read canonical records");
+    assert_eq!(parsed_by_core.len(), 5);
+
+    // Feed the exact writer output dir into `ReplayOrderflowFeed` (`mev-streams`) and verify all 5 kinds!
+    let mut feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+        orderflow_journal_path: Some(run_dir.join("orderflow-journal")),
+        require_complete_payload_provenance: true,
+        timing_mode: ReplayTimingMode::Sequential,
+        ..ReplayOrderflowOptions::default()
+    })
+    .expect("ReplayOrderflowFeed auto-discovers canonical payloads.jsonl written by mev-core");
+    assert!(!feed.payload_provenance_incomplete());
+
+    let mut replayed = Vec::new();
+    while let Some(ev) = feed.next_event(clock.as_ref()).await {
+        replayed.push(ev);
+    }
+    assert_eq!(
+        replayed.len(),
+        5,
+        "all 5 written payload kinds must roundtrip losslessly through ReplayOrderflowFeed"
+    );
+    assert!(matches!(
+        &replayed[0].payload,
+        OrderflowPayload::PublicMempool { tx_hash, raw_tx: r, .. } if *tx_hash == h_raw && *r == raw_tx
+    ));
+    assert!(matches!(
+        &replayed[1].payload,
+        OrderflowPayload::SimulatedCall(s) if *s == sim_payload
+    ));
+    assert!(matches!(
+        &replayed[2].payload,
+        OrderflowPayload::MevBlocker { tx_hash, hint_json } if *tx_hash == h_mb && *hint_json == mb_json
+    ));
+    assert!(matches!(
+        &replayed[3].payload,
+        OrderflowPayload::Servo { raw_payload, .. } if *raw_payload == servo_json
+    ));
+    assert!(matches!(
+        &replayed[4].payload,
+        OrderflowPayload::MevShare { hint_hash, logs_json } if *hint_hash == h_ms && *logs_json == ms_logs
+    ));
+
+    let _ = fs::remove_dir_all(&run_dir);
+}

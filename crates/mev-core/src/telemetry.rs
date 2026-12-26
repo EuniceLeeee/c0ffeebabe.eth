@@ -93,7 +93,12 @@ pub use shutdown::{
     InFlightFrameGuard, OrderedShutdownReport, ShutdownCoordinator, DEFAULT_SIGTERM_DRAIN_TIMEOUT,
 };
 
-pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION: u8 = 1;
+pub use mev_contracts::{
+    CanonicalOrderflowPayloadRecord, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+};
+
+pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION: u8 =
+    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION;
 pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA: &str = "orderflow-payload-provenance/v1";
 pub const ORDERFLOW_PAYLOADS_FILENAME: &str = "payloads.jsonl";
 
@@ -101,26 +106,9 @@ pub const ORDERFLOW_PAYLOADS_FILENAME: &str = "payloads.jsonl";
 /// (`0600`) alongside the 48-byte binary orderflow journal so replay of PublicMempool /
 /// MEV-Blocker / SERVO / MEV-Share victim payloads is 100% lossless (`G-03`).
 ///
-/// Field names and types match `mev_contracts::CanonicalOrderflowPayloadRecord` 1:1.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct OrderflowPayloadProvenanceRecord {
-    pub schema_version: u8,
-    pub stream_source: String,
-    pub head_block: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_block: Option<u64>,
-    pub observed_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_tx_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simulated_call: Option<mev_contracts::SimulatedCallPayload>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mev_share_hint_json: Option<String>,
-}
+/// Unified directly onto the single canonical struct [`mev_contracts::CanonicalOrderflowPayloadRecord`]
+/// shared 1:1 with `mev-streams::orderflow::replay::ReplayOrderflowFeed`.
+pub type OrderflowPayloadProvenanceRecord = CanonicalOrderflowPayloadRecord;
 
 /// Reads and parses all companion orderflow payload provenance records from `payloads.jsonl` (`G-03`).
 pub fn read_orderflow_payload_provenance_jsonl(
@@ -2414,12 +2402,12 @@ mod tests {
             assert_eq!(mode, 0o600, "G-03: payloads.jsonl MUST have mode 0600");
         }
         let raw_lines = fs::read_to_string(&payloads_path).expect("read payloads raw");
-        assert!(raw_lines.contains("\"schema_version\":1"));
-        assert!(raw_lines.contains("\"stream_source\":\"public-mempool\""));
-        assert!(raw_lines.contains("\"observed_at_ms\":"));
-        assert!(raw_lines.contains("\"raw_tx_hex\":\"0x02f80102\""));
-        assert!(raw_lines.contains("\"simulated_call\":"));
-        assert!(raw_lines.contains("\"mev_share_hint_json\":"));
+        assert!(raw_lines.contains("\"schemaVersion\":1"));
+        assert!(raw_lines.contains("\"streamSource\":\"public-mempool\""));
+        assert!(raw_lines.contains("\"observedAtMs\":"));
+        assert!(raw_lines.contains("\"rawTxHex\":\"0x02f80102\""));
+        assert!(raw_lines.contains("\"simulatedCall\":"));
+        assert!(raw_lines.contains("\"mevShareHintJson\":"));
 
         let parsed = read_orderflow_payload_provenance_jsonl(&payloads_path)
             .expect("read back payloads.jsonl");
