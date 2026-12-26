@@ -1,0 +1,171 @@
+//! Pure-Rust EIP-1559 signing, Keccak-256 primitives, 4-channel `WaveSink`, and Stage 6.5.1 safety guards.
+
+pub mod fast_sign;
+pub mod keccak;
+pub mod safety;
+pub mod wave_sink;
+
+pub use fast_sign::{
+    fast_sign_eip1559_tx_impl, fast_sign_flashbots_header_impl, AccessListItemInput,
+    FastSignEip1559Input, FastSignEip1559Output,
+};
+pub use keccak::{keccak256_hex_str, keccak256_raw, keccak256_to_prefixed_hex};
+pub use safety::{
+    assert_coinbase_tipper_deployed, assert_pending_bounded_live_session, standing_position_safety,
+    validate_live_envelope, BoundedLiveSessionMarker, LiveSafetyViolation,
+};
+pub use wave_sink::{DryRunWaveSink, LiveMultiChannelWaveSink};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use mev_contracts::{
+        LiveSafetyConfig, RevokeOrReplaceOutcome, RevokeOrReplaceRequest, VirtualClock,
+        WaveCandidate, WaveChannelKind, WaveDispositionKind, WaveSink,
+    };
+
+    fn sample_safety_config(broadcast: bool) -> LiveSafetyConfig {
+        LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: !broadcast,
+            broadcast_enabled: broadcast,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: Address::repeat_byte(0x22),
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        }
+    }
+
+    #[test]
+    fn stage651_safety_guards_fail_closed() {
+        let live_cfg = sample_safety_config(true);
+
+        // Low owner balance rejected
+        assert!(matches!(
+            validate_live_envelope(
+                &live_cfg,
+                U256::from(1u64),
+                U256::ZERO,
+                U256::from(10_000_000_000u64)
+            ),
+            Err(LiveSafetyViolation::OwnerBalanceBelowFloor { .. })
+        ));
+
+        // Missing bounded live session rejected
+        assert!(matches!(
+            assert_pending_bounded_live_session(&live_cfg, None, 1_700_000_000_000),
+            Err(LiveSafetyViolation::MissingBoundedLiveSession(_))
+        ));
+
+        // Armed & unexpired session accepted
+        let marker = BoundedLiveSessionMarker {
+            session_id: "bounded-1".into(),
+            max_blocks: 10,
+            max_spend_wei: U256::from(1_000_000_000_000_000_000u128),
+            expires_at_ms: 1_700_000_060_000,
+            armed: true,
+        };
+        assert!(
+            assert_pending_bounded_live_session(&live_cfg, Some(&marker), 1_700_000_000_000)
+                .is_ok()
+        );
+
+        // Empty coinbase tipper bytecode rejected
+        assert!(matches!(
+            assert_coinbase_tipper_deployed(&live_cfg, &[], None),
+            Err(LiveSafetyViolation::CoinbaseTipperNotDeployed { .. })
+        ));
+        assert!(assert_coinbase_tipper_deployed(&live_cfg, &[0x60, 0x00], None).is_ok());
+
+        // Standing position residual rejected
+        assert!(matches!(
+            standing_position_safety(&live_cfg, Address::repeat_byte(0xaa), true, U256::ZERO),
+            Err(LiveSafetyViolation::StandingPositionUnsafe { .. })
+        ));
+        assert!(
+            standing_position_safety(&live_cfg, Address::repeat_byte(0xaa), false, U256::ZERO)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn dry_run_wave_sink_signs_with_fast_sign_and_handles_revoke() {
+        // Anvil/Hardhat deterministic test key #0 (non-secret test fixture)
+        let test_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let sink = DryRunWaveSink::new(1, test_pk, sample_safety_config(false));
+        assert_eq!(sink.channel_kind(), WaveChannelKind::DryRun);
+        let clock = VirtualClock::new(1_798_000_000_123);
+
+        let cand = WaveCandidate {
+            stream_name: "bombora".into(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block: 26_708_685,
+            parent_block: 26_708_684,
+            head_hash: B256::repeat_byte(0xaa),
+            graph_generation: 1,
+            execution_epoch: 1,
+            logical_replacement_uuid: "state-stream:bombora:26708685".into(),
+            cancel_gen: 0,
+            revision: 1,
+            wave_index: 1,
+            edge_ids: vec!["e1".into(), "e2".into()],
+            executor_address: Address::repeat_byte(0x11),
+            profit_token: Address::repeat_byte(0xc0),
+            gross_profit_wei: U256::from(10_000_000_000_000_000u128),
+            net_profit_wei: U256::from(8_000_000_000_000_000u128),
+            coinbase_bid_wei: U256::from(7_000_000_000_000_000u128),
+            gas_limit: 350_000,
+            max_fee_per_gas_wei: 20_000_000_000,
+            max_priority_fee_per_gas_wei: 1_000_000_000,
+            nonce: 7,
+            calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            pinned_venue_versions: vec![("v1".into(), 1)],
+            shared_state_versions: vec![],
+            quote_expiry_ms: 1_798_000_010_000,
+            frame_deadline_ms: 1_798_000_005_000,
+            received_at_ms: 1_798_000_000_100,
+            eval_started_at_ms: 1_798_000_000_105,
+        };
+
+        let disp = sink.submit_wave(&cand, &clock);
+        assert_eq!(disp.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(disp.first_wave_ready_at_ms, Some(1_798_000_000_123));
+        assert!(disp.signed_tx_hash.is_some());
+
+        // Expired quote fails pre-sign validation
+        let mut expired = cand.clone();
+        expired.quote_expiry_ms = 1_798_000_000_100;
+        let disp_exp = sink.submit_wave(&expired, &clock);
+        assert_eq!(disp_exp.kind, WaveDispositionKind::RejectedStaleQuote);
+
+        // Day-1 revoke_or_replace works
+        let rev = sink
+            .revoke_or_replace(
+                &RevokeOrReplaceRequest {
+                    stream_name: "bombora".into(),
+                    target_block: 26_708_685,
+                    logical_replacement_uuid: "state-stream:bombora:26708685".into(),
+                    cancel_gen: 1,
+                    reason: "venue_withdrawn".into(),
+                    revoked_venue_keys: vec!["v1".into()],
+                    replacement: None,
+                    requested_at_ms: 1_798_000_000_200,
+                },
+                &clock,
+            )
+            .expect("revoke should succeed");
+        assert_eq!(rev, RevokeOrReplaceOutcome::DryRunRecorded);
+        assert_eq!(sink.recorded_revocations().len(), 1);
+    }
+}

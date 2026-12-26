@@ -1,0 +1,16 @@
+[package]
+name = "mev-submitter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+hex.workspace = true
+mev-contracts.workspace = true
+reqwest.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

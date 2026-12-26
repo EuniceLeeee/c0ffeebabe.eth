@@ -1,0 +1,10 @@
+[package]
+name = "mev-botvm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+mev-contracts.workspace = true
+serde.workspace = true

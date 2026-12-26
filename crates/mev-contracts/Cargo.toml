@@ -1,0 +1,13 @@
+[package]
+name = "mev-contracts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+arc-swap.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

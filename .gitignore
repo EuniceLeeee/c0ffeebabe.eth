@@ -7,6 +7,7 @@ cache/
 broadcast/
 node_modules/
 listener/dist/
+/target/
 listener/revm-sim/target/
 listener/rust-enumerator/target/
 listener/rust-enumerator/blockscan_enumerator.node

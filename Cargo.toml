@@ -1,0 +1,93 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mev-contracts",
+    "crates/mev-revm",
+    "crates/mev-selector-vm",
+    "crates/mev-botvm",
+    "crates/mev-graph-enum",
+    "crates/mev-core",
+    "crates/mev-streams",
+    "crates/mev-submitter",
+    "crates/mev-bin",
+]
+exclude = [
+    "listener/rust-enumerator",
+    "rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+mev-contracts = { path = "crates/mev-contracts" }
+mev-revm = { path = "crates/mev-revm" }
+mev-selector-vm = { path = "crates/mev-selector-vm" }
+mev-botvm = { path = "crates/mev-botvm" }
+mev-graph-enum = { path = "crates/mev-graph-enum" }
+mev-core = { path = "crates/mev-core" }
+mev-streams = { path = "crates/mev-streams" }
+mev-submitter = { path = "crates/mev-submitter" }
+
+# Core EVM / ABI / Crypto
+revm = { version = "40.0.3", features = ["optional_eip3607", "optional_balance_check", "optional_block_gas_limit", "optional_no_base_fee"] }
+revm-inspector = "21.0.3"
+alloy-primitives = "1.6.0"
+alloy-rlp = "0.3.15"
+alloy-dyn-abi = { version = "1.8.1", features = ["eip712"] }
+alloy-json-abi = "1.8.1"
+secp256k1 = { version = "0.31.1", features = ["recovery"] }
+signet-libmdbx = "0.8.3"
+
+# Async / Networking / TLS (pure rustls + ring, zero openssl)
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "http2", "gzip", "stream"] }
+futures-util = "0.3"
+url = "2"
+
+# Runtime / Concurrency / Storage / CLI
+rayon = "1.12"
+mimalloc = { version = "0.1", default-features = false }
+arc-swap = "1.7"
+rusqlite = { version = "0.38", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+
+# Serialization / Numerics / Utilities / System (per global rust-anything audit #455)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+num-bigint = "0.4"
+num-integer = "0.1"
+hex = "0.4"
+libc = "0.2"
+sha2 = "0.10"
+flate2 = "1"
+uuid = { version = "1", features = ["v4"] }
+indexmap = { version = "2", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+
+[profile.dev]
+opt-level = 0
+debug = 0
+lto = false
+incremental = true
+
+[profile.test]
+opt-level = 0
+debug = 0
+lto = false
+incremental = true
+
+[profile.test.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
