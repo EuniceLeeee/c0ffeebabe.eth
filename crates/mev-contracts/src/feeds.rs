@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::RuntimeClock;
@@ -124,6 +124,92 @@ pub enum OrderflowBackpressure {
     CoalescedLatestWins,
     DroppedHighWatermark,
     Cancelled,
+}
+
+/// Structured unsigned RPC call payload emitted when signed EIP-2718 `raw` / `rawTx`
+/// bytes are unavailable (`P0-07`).
+///
+/// Strictly separated from [`OrderflowPayload::PublicMempool`] (`raw_tx`) so plain RPC
+/// calldata (`input`/`data`) is NEVER fed into an EIP-2718 signed-transaction decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatedCallPayload {
+    pub tx_hash: B256,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub data: Bytes,
+    pub value: U256,
+    pub gas_limit: u64,
+    pub max_fee_per_gas_wei: u128,
+    pub nonce: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_block: Option<u64>,
+}
+
+/// Strictly discriminated Public Mempool transaction representation (`P0-07`).
+///
+/// - [`PublicMempoolTxPayload::RawTx`] holds ONLY real signed RLP `raw`/`rawTx` bytes.
+/// - [`PublicMempoolTxPayload::SimulatedCall`] holds an unsigned RPC transaction object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PublicMempoolTxPayload {
+    RawTx {
+        tx_hash: B256,
+        from: Address,
+        to: Option<Address>,
+        raw_tx: Bytes,
+    },
+    SimulatedCall(SimulatedCallPayload),
+}
+
+impl PublicMempoolTxPayload {
+    #[inline]
+    pub const fn tx_hash(&self) -> B256 {
+        match self {
+            Self::RawTx { tx_hash, .. } => *tx_hash,
+            Self::SimulatedCall(c) => c.tx_hash,
+        }
+    }
+
+    #[inline]
+    pub const fn from_address(&self) -> Address {
+        match self {
+            Self::RawTx { from, .. } => *from,
+            Self::SimulatedCall(c) => c.from,
+        }
+    }
+
+    #[inline]
+    pub const fn to_address(&self) -> Option<Address> {
+        match self {
+            Self::RawTx { to, .. } => *to,
+            Self::SimulatedCall(c) => c.to,
+        }
+    }
+
+    #[inline]
+    pub fn is_signed_raw_tx(&self) -> bool {
+        matches!(self, Self::RawTx { raw_tx, .. } if !raw_tx.is_empty())
+    }
+
+    /// Converts ONLY real signed non-empty RLP `RawTx` into [`OrderflowPayload::PublicMempool`].
+    /// Returns `None` for [`PublicMempoolTxPayload::SimulatedCall`] or empty `raw_tx`.
+    pub fn into_signed_orderflow_payload(self) -> Option<OrderflowPayload> {
+        match self {
+            Self::RawTx {
+                tx_hash,
+                from,
+                to,
+                raw_tx,
+            } if !raw_tx.is_empty() => Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                from,
+                to,
+                raw_tx,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Typed payload across all 6 orderflow streams.

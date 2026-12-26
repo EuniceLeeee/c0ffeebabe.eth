@@ -25,26 +25,32 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{address, B256};
+use alloy_primitives::{address, Address, Bytes, B256, U256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
     FeeRecipientSpec, HotPoolAdmissionConfig, HotPoolTier, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock,
+    OrderflowStreamKind, PublicMempoolTxPayload, QuoteVersionSyncSink, QuoteVersionSyncSnapshot,
+    RebasedWall1xClock, ReplayTimingMode, RuntimeClock, SimulatedCallPayload,
     StateStreamEndpointConfig, StreamFrameSnapshot, SystemClock, VirtualClock,
 };
+use mev_core::r2_overlay::GuardedOverlayStore;
+use mev_core::telemetry::orderflow_journal::{OrderflowJournalWriter, OrderflowTxSource};
 use mev_core::touch::{
     ClaimTouchBindingRow, ClaimTouchBindingsHeader, ClaimTouchBindingsTable, SqlExtraPoolTouch,
 };
 use mev_streams::orderflow::{
     assert_mev_blocker_endpoint_allowed, assert_mev_share_endpoint_allowed,
-    assert_servo_endpoint_allowed, ClaimFeedConfig, ClaimOrderflowFeed, ClaimTargetRegistration,
-    MevBlockerFeedConfig, MevBlockerOrderflowFeed, MevShareFeedConfig, MevShareOrderflowFeed,
+    assert_servo_endpoint_allowed, parse_pending_tx_payload, ClaimFeedConfig, ClaimLogTriggerEvent,
+    ClaimOrderflowFeed, ClaimTargetRegistration, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
+    MevShareFeedConfig, MevShareOrderflowFeed, OrderflowPayloadSidecarRecord,
     PublicMempoolFeedConfig, PublicMempoolOrderflowFeed, ReplayOrderflowFeed,
     ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed, StateStreamFeedConfig,
     StateStreamOrderflowFeed, UnifiedOrderflowFeed,
 };
 use mev_streams::state_stream_codec::QuoteSnapshotRejectReason;
-use mev_streams::ws_stream::{ensure_rustls_crypto_provider, StateStreamIngestOutcome};
+use mev_streams::ws_stream::{
+    ensure_rustls_crypto_provider, GuardedOverlayQuoteVersionSyncSink, StateStreamIngestOutcome,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
@@ -347,6 +353,7 @@ async fn fact_gate_1_self_signed_tls_wss_ping_pong_under_5ms_under_concurrent_fr
             watchdog_timeout_ms: 0,
             custom_tls_ca_pem: Some(ca_pem),
             require_trusted_metadata_for_wave: false,
+            ..StateStreamFeedConfig::default()
         },
         Arc::clone(&clock),
     )
@@ -1436,4 +1443,612 @@ fn fact_gate_5_state_stream_p0_11_strict_rejection_and_endpoint_isolation_guards
     assert_eq!(handle.notify_head_touches(500, &[claim_target]), 0); // deduped same target_block!
     assert_eq!(handle.notify_head_touches(501, &[claim_target]), 1); // cancels 501, queues 502!
     assert!(claim_feed.metrics().stale_cancelled >= 1);
+}
+
+// ============================================================================
+// Astra #2 Closure Tests: P0-07, P0-09, P1-06, G-03
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_p0_07_public_mempool_strict_raw_tx_vs_simulated_call_discrimination() {
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_700_000_000));
+    let captured_calls: Arc<std::sync::Mutex<Vec<SimulatedCallPayload>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured_calls);
+
+    let (mp_url, mp_tx, mp_ready, mp_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+    let mut feed = PublicMempoolOrderflowFeed::new(
+        PublicMempoolFeedConfig {
+            ws_url: mp_url,
+            full_transactions: true,
+            ..PublicMempoolFeedConfig::default()
+        },
+        Arc::clone(&clock),
+    )
+    .expect("construct public mempool feed")
+    .with_simulated_call_sink(move |call| {
+        captured_bg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(call);
+    });
+    feed.start().expect("start feed");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !feed.metrics().connected {
+            mp_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mempool feed connected");
+
+    // 1. Plain RPC tx object with `input` calldata and NO `raw`/`rawTx` MUST classify as
+    //    `SimulatedCall` and NEVER be shoved into `OrderflowPayload::PublicMempool { raw_tx }`!
+    let rpc_call_hash = B256::repeat_byte(0x71);
+    let rpc_only = json!({
+        "hash": format!("{rpc_call_hash:#x}"),
+        "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222",
+        "input": "0x38ed1739deadbeef",
+        "value": "0xde0b6b3a7640000",
+        "gas": "0x5208",
+        "maxFeePerGas": "0x4a817c800",
+        "nonce": "0x7"
+    });
+    let parsed_call = parse_pending_tx_payload(rpc_only.as_object().expect("obj"))
+        .expect("valid RPC tx object must parse as SimulatedCall");
+    assert_eq!(
+        parsed_call,
+        PublicMempoolTxPayload::SimulatedCall(SimulatedCallPayload {
+            tx_hash: rpc_call_hash,
+            from: address!("1111111111111111111111111111111111111111"),
+            to: Some(address!("2222222222222222222222222222222222222222")),
+            data: Bytes::from_static(&[0x38, 0xed, 0x17, 0x39, 0xde, 0xad, 0xbe, 0xef]),
+            value: U256::from(1_000_000_000_000_000_000u128),
+            gas_limit: 21_000,
+            max_fee_per_gas_wei: 20_000_000_000,
+            nonce: 7,
+            target_block: None,
+        })
+    );
+    assert!(parsed_call.clone().into_signed_orderflow_payload().is_none());
+
+    // 2. Hollow / malformed tx (no `raw`/`rawTx` AND missing `from`/`gas`) MUST be rejected (`None`)!
+    let hollow = json!({
+        "hash": format!("{:#x}", B256::repeat_byte(0x72)),
+        "input": "0xdeadbeef"
+    });
+    assert!(parse_pending_tx_payload(hollow.as_object().expect("obj")).is_none());
+
+    // 3. Real signed tx with `raw` bytes emits `OrderflowPayload::PublicMempool { raw_tx }`!
+    let signed_hash = B256::repeat_byte(0x73);
+    let signed_tx_json = json!({
+        "hash": format!("{signed_hash:#x}"),
+        "from": "0x3333333333333333333333333333333333333333",
+        "to": "0x4444444444444444444444444444444444444444",
+        "raw": "0x02f802aa",
+        "input": "0xdeadbeef"
+    });
+
+    // Send hollow, RPC-only, and real signed over the live WS transport!
+    let _ = mp_tx.send(hollow);
+    let _ = mp_tx.send(rpc_only);
+    let _ = mp_tx.send(signed_tx_json);
+
+    let ev = tokio::time::timeout(Duration::from_secs(3), feed.next_event(clock.as_ref()))
+        .await
+        .expect("signed raw tx timeout")
+        .expect("signed raw tx emitted");
+    match ev.payload {
+        OrderflowPayload::PublicMempool {
+            tx_hash, raw_tx, ..
+        } => {
+            assert_eq!(tx_hash, signed_hash);
+            assert_eq!(raw_tx.as_ref(), &[0x02, 0xf8, 0x02, 0xaa]);
+        }
+        other => panic!("expected PublicMempool RawTx, got {other:?}"),
+    }
+
+    let calls = feed.drain_simulated_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tx_hash, rpc_call_hash);
+    assert_eq!(
+        calls[0].data.as_ref(),
+        &[0x38, 0xed, 0x17, 0x39, 0xde, 0xad, 0xbe, 0xef]
+    );
+    assert_eq!(
+        captured_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
+    assert!(feed.metrics().invalid_payloads_dropped >= 1);
+    assert_eq!(feed.metrics().simulated_calls_captured, 1);
+    assert!(!feed.ingest_pending_tx(
+        B256::repeat_byte(0x74),
+        Address::repeat_byte(0x11),
+        Some(Address::repeat_byte(0x22)),
+        Bytes::new(),
+        clock.now_unix_ms()
+    ));
+
+    feed.stop_ingress();
+    mp_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_p0_09_state_stream_quote_version_sync_sink_keeps_r2_overlay_authoritative() {
+    #[derive(Default)]
+    struct RecordingSyncSink {
+        overlay: Arc<GuardedOverlayStore>,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl QuoteVersionSyncSink for RecordingSyncSink {
+        fn on_stream_connected(&self, stream: &str, epoch: u64) {
+            self.overlay.on_stream_connect(stream, epoch);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("connect:{stream}:{epoch}"));
+        }
+
+        fn on_stream_disconnected(&self, stream: &str, epoch: u64) {
+            let _ = self.overlay.on_stream_disconnect(stream, epoch);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("disconnect:{stream}:{epoch}"));
+        }
+
+        fn on_frame_quote_versions(
+            &self,
+            stream: &str,
+            epoch: u64,
+            seq: u64,
+            snapshot: &StreamFrameSnapshot,
+            quote_versions: &QuoteVersionSyncSnapshot,
+        ) {
+            let inner = GuardedOverlayQuoteVersionSyncSink::new(Arc::clone(&self.overlay));
+            inner.on_frame_quote_versions(stream, epoch, seq, snapshot, quote_versions);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!(
+                    "frame:{stream}:{epoch}:{seq}:active={}:withdrawn={}",
+                    quote_versions.active_venue_count,
+                    quote_versions.withdrawn_venues.len()
+                ));
+        }
+    }
+
+    let overlay_store = Arc::new(GuardedOverlayStore::new());
+    let sink = Arc::new(RecordingSyncSink {
+        overlay: Arc::clone(&overlay_store),
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_710_000_000));
+    let (ss_url, ss_tx, ss_ready, ss_srv) = spawn_mock_state_stream_ws().await;
+
+    let mut feed = StateStreamOrderflowFeed::new(
+        StateStreamFeedConfig {
+            endpoints: vec![StateStreamEndpointConfig {
+                stream_name: "bombora".into(),
+                ws_url: ss_url,
+                ws_headers: BTreeMap::new(),
+                fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+                venue_ttl_ms: 5_000,
+                strict_wire_protocol: false,
+            }],
+            ..StateStreamFeedConfig::default()
+        }
+        .with_version_sync_sink(Arc::clone(&sink) as Arc<dyn QuoteVersionSyncSink>),
+        Arc::clone(&clock),
+    )
+    .expect("construct state stream feed with version_sync_sink");
+    feed.start().expect("start feed");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !feed.stream_status("bombora").is_some_and(|s| s.connected) {
+            ss_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("state stream connected");
+
+    // Immediately after connect, GuardedOverlayStore MUST already be connected at epoch 1!
+    let connected_epoch = overlay_store
+        .with_tracker("bombora", |t| (t.is_connected(), t.connection_epoch()))
+        .expect("tracker created synchronously on connect");
+    assert_eq!(connected_epoch, (true, 1));
+
+    let qa = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
+    let orc = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
+    let ts = clock.now_unix_ms();
+
+    // Emit frame 1 -> GuardedOverlayStore MUST be updated synchronously BEFORE next_event returns!
+    let _ = ss_tx.send(make_state_stream_wire_frame(26_708_900, ts, qa, "M1", orc, 1));
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), feed.next_event(clock.as_ref()))
+        .await
+        .expect("frame 1 timeout")
+        .expect("frame 1");
+    assert_eq!(ev1.seq, 1);
+    let venue_key = match &ev1.payload {
+        OrderflowPayload::StateStream(s) => s.venues[0].venue_key.clone(),
+        _ => panic!("expected StateStream"),
+    };
+    let v1 = overlay_store
+        .with_tracker("bombora", |t| t.venue_version(&venue_key))
+        .flatten();
+    assert_eq!(v1, Some(1), "R2 GuardedOverlayStore must reflect version 1 synchronously");
+
+    // Emit mutated frame 2 -> version bumps to 2 synchronously!
+    let _ = ss_tx.send(make_state_stream_wire_frame(
+        26_708_900,
+        ts + 50,
+        qa,
+        "M1",
+        orc,
+        2,
+    ));
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), feed.next_event(clock.as_ref()))
+        .await
+        .expect("frame 2 timeout")
+        .expect("frame 2");
+    assert_eq!(ev2.seq, 2);
+    let v2 = overlay_store
+        .with_tracker("bombora", |t| t.venue_version(&venue_key))
+        .flatten();
+    assert_eq!(v2, Some(2), "R2 GuardedOverlayStore must reflect version 2 synchronously");
+
+    // Emit full withdrawal -> GuardedOverlayStore immediately withdraws venue!
+    let _ = ss_tx.send(format!(
+        r#"{{"venues":[{{"maker":null,"quoteAddress":"{qa}","blockNumber":26708900}}]}}"#
+    ));
+    let wd_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wd_deadline {
+        let cur = overlay_store
+            .with_tracker("bombora", |t| t.venue_version(&venue_key))
+            .flatten();
+        if cur.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        overlay_store
+            .with_tracker("bombora", |t| t.venue_version(&venue_key))
+            .flatten(),
+        None,
+        "withdrawal MUST evict venue synchronously in GuardedOverlayStore"
+    );
+
+    // Stop/disconnect -> GuardedOverlayStore synchronously marks disconnected and bumps epoch!
+    feed.stop_ingress();
+    let after_stop = overlay_store
+        .with_tracker("bombora", |t| (t.is_connected(), t.connection_epoch()))
+        .expect("tracker after disconnect");
+    assert_eq!(after_stop, (false, 2));
+
+    let log = sink.events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(log.iter().any(|e| e == "connect:bombora:1"));
+    assert!(log.iter().any(|e| e.starts_with("frame:bombora:1:1:active=1")));
+    assert!(log.iter().any(|e| e.starts_with("frame:bombora:1:2:active=1")));
+    assert!(log.iter().any(|e| e.contains("active=0:withdrawn=1")));
+    assert!(log.iter().any(|e| e == "disconnect:bombora:2"));
+
+    ss_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_p1_06_claim_block_hash_dedup_and_removed_reorg_revocation() {
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_720_000_000));
+    let claim_target = address!("6666666666666666666666666666666666666666");
+    let watched_pool = address!("7777777777777777777777777777777777777777");
+
+    let (cl_url, cl_tx, cl_ready, cl_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+    let mut feed = ClaimOrderflowFeed::new(
+        ClaimFeedConfig {
+            registrations: vec![ClaimTargetRegistration {
+                claim_id: "claim-reorg-1".into(),
+                target_contract: claim_target,
+                watched_addresses: vec![watched_pool],
+                quarantined: false,
+            }],
+            ws_url: Some(cl_url),
+            ..ClaimFeedConfig::default()
+        },
+        Arc::clone(&clock),
+    );
+    let handle = feed.trigger_handle();
+    feed.start().expect("start claim feed");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !feed.metrics().ws_connected {
+            cl_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("claim ws connected");
+
+    let hash_fork_a = B256::repeat_byte(0xaa);
+    let hash_fork_b = B256::repeat_byte(0xbb);
+    let tx_a = B256::repeat_byte(0x1a);
+    let tx_b = B256::repeat_byte(0x1b);
+
+    // 1. Fork A log at block 1000 (target_block 1001) emits claim trigger.
+    let log_a = ClaimLogTriggerEvent {
+        block_number: 1000,
+        block_hash: hash_fork_a,
+        tx_hash: tx_a,
+        log_index: 3,
+        target_block: 1001,
+        addresses: vec![watched_pool],
+        removed: false,
+    };
+    assert_eq!(handle.notify_log_event(&log_a), 1);
+    // Exact duplicate log on Fork A is deduplicated!
+    assert_eq!(handle.notify_log_event(&log_a), 0);
+    assert_eq!(feed.metrics().duplicates_dropped, 1);
+
+    let ev_a = tokio::time::timeout(Duration::from_secs(2), feed.next_event(clock.as_ref()))
+        .await
+        .expect("fork A timeout")
+        .expect("fork A claim event");
+    assert_eq!(ev_a.target_block, Some(1001));
+    assert!(!ev_a.cancel_token.load(Ordering::Acquire));
+
+    // 2. Alternate Fork B at the EXACT SAME height (1000 -> target 1001) with DIFFERENT block_hash
+    //    MUST NOT be mis-deduped against Fork A!
+    let _ = cl_tx.send(json!({
+        "address": format!("{watched_pool:#x}"),
+        "blockNumber": "0x3e8",
+        "blockHash": format!("{hash_fork_b:#x}"),
+        "transactionHash": format!("{tx_b:#x}"),
+        "logIndex": "0x3",
+        "removed": false
+    }));
+    let ev_b = tokio::time::timeout(Duration::from_secs(2), feed.next_event(clock.as_ref()))
+        .await
+        .expect("fork B timeout")
+        .expect("fork B claim event must NOT be mis-deduped against fork A");
+    assert_eq!(ev_b.target_block, Some(1001));
+    assert!(!ev_b.cancel_token.load(Ordering::Acquire));
+
+    // 3. Reorg `removed: true` log arrives over WS for Fork A -> revokes Fork A's active token
+    //    WITHOUT cancelling Fork B's active token!
+    let _ = cl_tx.send(json!({
+        "address": format!("{watched_pool:#x}"),
+        "blockNumber": "0x3e8",
+        "blockHash": format!("{hash_fork_a:#x}"),
+        "transactionHash": format!("{tx_a:#x}"),
+        "logIndex": "0x3",
+        "removed": true
+    }));
+    let revoke_dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < revoke_dl && !ev_a.cancel_token.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        ev_a.cancel_token.load(Ordering::Acquire),
+        "removed:true log MUST cancel Fork A's active claim cancel_token"
+    );
+    assert!(
+        !ev_b.cancel_token.load(Ordering::Acquire),
+        "removed:true log for Fork A MUST NOT cancel Fork B's active claim cancel_token"
+    );
+    assert!(feed.metrics().removed_logs_processed >= 1);
+    assert!(feed.metrics().reorg_revocations >= 1);
+
+    // 4. After Fork A revocation, Fork A's dedup entry was evicted so a fresh re-delivery can re-trigger cleanly.
+    assert_eq!(handle.notify_log_event(&log_a), 1);
+
+    feed.stop_ingress();
+    cl_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn astra_g03_replay_orderflow_sidecar_payload_reconstruction_and_provenance_flag() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mev-streams-g03-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let journal_dir = tmp_dir.join("orderflow-journal");
+    std::fs::create_dir_all(&journal_dir).expect("create temp journal dir");
+
+    let mut writer =
+        OrderflowJournalWriter::open(journal_dir.clone(), "g03-run-1".to_string())
+            .expect("journal writer");
+    let h_mp_raw = B256::repeat_byte(0x11);
+    let h_mp_sim = B256::repeat_byte(0x12);
+    let h_mb = B256::repeat_byte(0x22);
+    let h_sv = B256::repeat_byte(0x33);
+    let h_ms = B256::repeat_byte(0x44);
+
+    for (src, h, ts) in [
+        (OrderflowTxSource::PublicMempool, h_mp_raw, 1_798_800_000_001u64),
+        (OrderflowTxSource::PublicMempool, h_mp_sim, 1_798_800_000_002u64),
+        (OrderflowTxSource::MevBlocker, h_mb, 1_798_800_000_003u64),
+        (OrderflowTxSource::Servo, h_sv, 1_798_800_000_004u64),
+        (OrderflowTxSource::MevShare, h_ms, 1_798_800_000_005u64),
+    ] {
+        writer
+            .record_tx_admitted(26_708_900, src, h.0, ts)
+            .expect("record tx admitted");
+    }
+    writer.flush().expect("flush binary journal");
+
+    let clock = VirtualClock::new(1_798_800_000_000);
+
+    // 1. WITHOUT companion sidecar -> MUST flag `payload_provenance_incomplete == true`!
+    let feed_incomplete = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+        orderflow_journal_path: Some(journal_dir.clone()),
+        timing_mode: ReplayTimingMode::Sequential,
+        ..ReplayOrderflowOptions::default()
+    })
+    .expect("load without sidecar");
+    assert!(feed_incomplete.payload_provenance_incomplete());
+    assert!(feed_incomplete.metrics().payload_provenance_incomplete);
+    assert_eq!(feed_incomplete.metrics().incomplete_payload_provenance_events, 5);
+
+    // 2. With `require_complete_payload_provenance = true` and NO sidecar -> 0 empty placeholders emitted!
+    let mut feed_strict_drop = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+        orderflow_journal_path: Some(journal_dir.clone()),
+        require_complete_payload_provenance: true,
+        timing_mode: ReplayTimingMode::Sequential,
+        ..ReplayOrderflowOptions::default()
+    })
+    .expect("load strict without sidecar");
+    assert!(feed_strict_drop.payload_provenance_incomplete());
+    assert_eq!(feed_strict_drop.metrics().dropped_incomplete_payload_events, 5);
+    assert!(feed_strict_drop.next_event(&clock).await.is_none());
+
+    // 3. Write companion `orderflow-payloads.jsonl` sidecar with REAL payloads for all 4 streams + SimulatedCall!
+    let sidecar_path = journal_dir.join("orderflow-payloads.jsonl");
+    let records = vec![
+        OrderflowPayloadSidecarRecord {
+            source: "public-mempool".into(),
+            tx_hash: format!("{h_mp_raw:#x}"),
+            head_block: Some(26_708_900),
+            target_block: Some(26_708_901),
+            seen_at_ms: Some(1_798_800_000_001),
+            from: Some("0x1111111111111111111111111111111111111111".into()),
+            to: Some("0x2222222222222222222222222222222222222222".into()),
+            raw_tx: Some("0x02f804deadbeef".into()),
+            simulated_call: None,
+            hint_json: None,
+            order_id: None,
+            raw_payload: None,
+            logs_json: None,
+        },
+        OrderflowPayloadSidecarRecord {
+            source: "public-mempool".into(),
+            tx_hash: format!("{h_mp_sim:#x}"),
+            head_block: Some(26_708_900),
+            target_block: Some(26_708_901),
+            seen_at_ms: Some(1_798_800_000_002),
+            from: None,
+            to: None,
+            raw_tx: None,
+            simulated_call: Some(SimulatedCallPayload {
+                tx_hash: h_mp_sim,
+                from: address!("3333333333333333333333333333333333333333"),
+                to: Some(address!("4444444444444444444444444444444444444444")),
+                data: Bytes::from_static(&[0xab, 0xcd, 0xef, 0x01]),
+                value: U256::from(500u64),
+                gas_limit: 150_000,
+                max_fee_per_gas_wei: 25_000_000_000,
+                nonce: 9,
+                target_block: Some(26_708_901),
+            }),
+            hint_json: None,
+            order_id: None,
+            raw_payload: None,
+            logs_json: None,
+        },
+        OrderflowPayloadSidecarRecord {
+            source: "mev-blocker".into(),
+            tx_hash: format!("{h_mb:#x}"),
+            head_block: Some(26_708_900),
+            target_block: Some(26_708_901),
+            seen_at_ms: Some(1_798_800_000_003),
+            from: None,
+            to: None,
+            raw_tx: None,
+            simulated_call: None,
+            hint_json: Some(r#"{"from":"0x5555555555555555555555555555555555555555","gas":"0x30d40"}"#.into()),
+            order_id: None,
+            raw_payload: None,
+            logs_json: None,
+        },
+        OrderflowPayloadSidecarRecord {
+            source: "servo".into(),
+            tx_hash: format!("{h_sv:#x}"),
+            head_block: Some(26_708_900),
+            target_block: Some(26_708_901),
+            seen_at_ms: Some(1_798_800_000_004),
+            from: None,
+            to: None,
+            raw_tx: None,
+            simulated_call: None,
+            hint_json: None,
+            order_id: Some("servo-ord-901".into()),
+            raw_payload: Some(r#"{"orderId":"servo-ord-901","targetBlock":26708901}"#.into()),
+            logs_json: None,
+        },
+        OrderflowPayloadSidecarRecord {
+            source: "mev-share".into(),
+            tx_hash: format!("{h_ms:#x}"),
+            head_block: Some(26_708_900),
+            target_block: Some(26_708_901),
+            seen_at_ms: Some(1_798_800_000_005),
+            from: None,
+            to: None,
+            raw_tx: None,
+            simulated_call: None,
+            hint_json: None,
+            order_id: None,
+            raw_payload: None,
+            logs_json: Some(r#"[{"address":"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640","topics":[],"data":"0x01"}]"#.into()),
+        },
+    ];
+    let mut sidecar_text = String::new();
+    for r in &records {
+        sidecar_text.push_str(&serde_json::to_string(r).expect("serialize sidecar"));
+        sidecar_text.push('\n');
+    }
+    std::fs::write(&sidecar_path, sidecar_text).expect("write sidecar jsonl");
+
+    // Auto-discovers sibling `orderflow-payloads.jsonl`!
+    let mut feed_complete = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+        orderflow_journal_path: Some(journal_dir.clone()),
+        require_complete_payload_provenance: true,
+        timing_mode: ReplayTimingMode::Sequential,
+        ..ReplayOrderflowOptions::default()
+    })
+    .expect("load with sidecar");
+
+    assert!(
+        !feed_complete.payload_provenance_incomplete(),
+        "complete sidecar replay must report payload_provenance_incomplete == false"
+    );
+    assert_eq!(feed_complete.metrics().reconstructed_sidecar_payloads, 5);
+    assert_eq!(feed_complete.metrics().reconstructed_simulated_calls, 1);
+    assert_eq!(feed_complete.reconstructed_simulated_calls().len(), 1);
+    assert_eq!(
+        feed_complete.reconstructed_simulated_calls()[0].tx_hash,
+        h_mp_sim
+    );
+
+    let mut replayed = Vec::new();
+    while let Some(ev) = feed_complete.next_event(&clock).await {
+        replayed.push(ev);
+    }
+    assert_eq!(replayed.len(), 4);
+    assert!(matches!(
+        &replayed[0].payload,
+        OrderflowPayload::PublicMempool { tx_hash, raw_tx, .. }
+            if *tx_hash == h_mp_raw && raw_tx.as_ref() == [0x02, 0xf8, 0x04, 0xde, 0xad, 0xbe, 0xef]
+    ));
+    assert!(matches!(
+        &replayed[1].payload,
+        OrderflowPayload::MevBlocker { tx_hash, hint_json }
+            if *tx_hash == h_mb && hint_json.contains("0x30d40")
+    ));
+    assert!(matches!(
+        &replayed[2].payload,
+        OrderflowPayload::Servo { order_id, raw_payload, .. }
+            if order_id == "servo-ord-901" && raw_payload.contains("servo-ord-901")
+    ));
+    assert!(matches!(
+        &replayed[3].payload,
+        OrderflowPayload::MevShare { hint_hash, logs_json }
+            if *hint_hash == h_ms && logs_json.contains("88e6a0c2")
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -27,25 +27,27 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256, Bytes, I256, U256};
 use mev_contracts::{
     LiveSafetyConfig, QuoteDependencyCheckRequest, QuoteDependencyCheckResult,
-    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, VirtualClock, WaveCandidate,
-    WaveChannelKind, WaveDispositionKind, WaveSink,
+    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RuntimeClock, SubmissionContext, VirtualClock,
+    WaveCandidate, WaveChannelKind, WaveDispositionKind, WaveSink,
 };
 use mev_submitter::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    canonical_coinbase_tipper_codehash, capped_bribe_wei, classify_submission_receipt,
-    compute_submission_fees, derive_signer_address, encode_builder_cancel_json_rpc,
-    encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
-    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
-    encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, fast_sign_flashbots_auth_header_value,
-    parse_chrony_tracking, positive_gross_profit_bid, production_economics_safety_reject,
-    resolve_dynamic_expected_inner_gas, shape_builder_bundle_json_rpc,
-    sign_eip1559_and_flashbots_header, standing_position_safety_reject, BoundedLiveSessionBounds,
+    canonical_coinbase_tipper_codehash, capped_bribe_wei, classify_http_response_ambiguity,
+    classify_submission_receipt, compute_submission_fees, derive_signer_address,
+    encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
+    encode_mev_blocker_send_bundle_json_rpc, encode_mev_blocker_send_raw_tx_json_rpc,
+    encode_mev_share_send_bundle_json_rpc, encode_mev_share_wire_replacement_uuid,
+    encode_servo_send_bundle_json_rpc, encode_servo_wire_replacement_uuid,
+    fast_sign_flashbots_auth_header_value, parse_chrony_tracking, positive_gross_profit_bid,
+    production_economics_safety_reject, resolve_dynamic_expected_inner_gas,
+    shape_builder_bundle_json_rpc, sign_eip1559_and_flashbots_header,
+    standing_position_safety_reject, validate_live_safety, BoundedLiveSessionBounds,
     BoundedLiveSessionMarker, BribeGasBasis, BribePaymentMode, BuilderEndpointConfig,
-    BundleSubmissionMode, CircuitBreakerConfig, ClockSyncStatus, DryRunWaveSink,
-    LiveMultiChannelWaveSink, LiveSafetyRuntimeState, MevBlockerWireMode,
-    PrivateChannelEndpointKind, ProductionEconomicsInput, ProfitMode, ReceiptOutcome,
-    ReceiptStatusKind, SubmissionFeeInput, SubmissionFollowup, COINBASE_TIPPER_RUNTIME_BYTES,
+    BundleSubmissionMode, ChannelRouteConfig, CircuitBreakerConfig, ClockSyncStatus,
+    DryRunWaveSink, HttpResponseAmbiguityKind, LiveBroadcastSafetyInput, LiveMultiChannelWaveSink,
+    LiveSafetyRuntimeState, LiveSafetyViolation, MevBlockerWireMode, PrivateChannelEndpointKind,
+    ProductionEconomicsInput, ProfitMode, ReceiptOutcome, ReceiptStatusKind, SubmissionFeeInput,
+    SubmissionFollowup, COINBASE_TIPPER_RUNTIME_BYTES,
 };
 
 // Public deterministic Anvil/Hardhat test fixture key #0 (non-secret test fixture).
@@ -63,10 +65,18 @@ struct CapturedHttpRequest {
 }
 
 #[derive(Debug, Clone)]
+enum MockHttpBehavior {
+    Normal,
+    DropAfterRequest,
+    TruncatedBody { declared_len: usize },
+}
+
+#[derive(Debug, Clone)]
 struct MockHttpReply {
     status_line: String,
     body: String,
     delay_ms: u64,
+    behavior: MockHttpBehavior,
 }
 
 impl MockHttpReply {
@@ -75,6 +85,43 @@ impl MockHttpReply {
             status_line: "HTTP/1.1 200 OK".to_string(),
             body: body.into(),
             delay_ms: 0,
+            behavior: MockHttpBehavior::Normal,
+        }
+    }
+
+    fn status_json(status_line: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            status_line: status_line.into(),
+            body: body.into(),
+            delay_ms: 0,
+            behavior: MockHttpBehavior::Normal,
+        }
+    }
+
+    fn delayed_ok_json(delay_ms: u64, body: impl Into<String>) -> Self {
+        Self {
+            status_line: "HTTP/1.1 200 OK".to_string(),
+            body: body.into(),
+            delay_ms,
+            behavior: MockHttpBehavior::Normal,
+        }
+    }
+
+    fn drop_after_request() -> Self {
+        Self {
+            status_line: String::new(),
+            body: String::new(),
+            delay_ms: 0,
+            behavior: MockHttpBehavior::DropAfterRequest,
+        }
+    }
+
+    fn truncated_body(partial_body: impl Into<String>, declared_len: usize) -> Self {
+        Self {
+            status_line: "HTTP/1.1 200 OK".to_string(),
+            body: partial_body.into(),
+            delay_ms: 0,
+            behavior: MockHttpBehavior::TruncatedBody { declared_len },
         }
     }
 
@@ -84,6 +131,7 @@ impl MockHttpReply {
             body: r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
                 .to_string(),
             delay_ms,
+            behavior: MockHttpBehavior::Normal,
         }
     }
 }
@@ -134,14 +182,33 @@ impl LocalMockHttpServer {
                             if reply.delay_ms > 0 {
                                 thread::sleep(Duration::from_millis(reply.delay_ms));
                             }
-                            let resp = format!(
-                                "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                reply.status_line,
-                                reply.body.len(),
-                                reply.body
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
+                            match reply.behavior {
+                                MockHttpBehavior::Normal => {
+                                    let resp = format!(
+                                        "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        reply.status_line,
+                                        reply.body.len(),
+                                        reply.body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                                MockHttpBehavior::DropAfterRequest => {
+                                    // Immediately close socket AFTER receiving full HTTP request!
+                                    drop(stream);
+                                }
+                                MockHttpBehavior::TruncatedBody { declared_len } => {
+                                    let resp = format!(
+                                        "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        reply.status_line,
+                                        declared_len,
+                                        reply.body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    drop(stream);
+                                }
+                            }
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -254,30 +321,44 @@ fn make_live_safety_config(owner: Address, broadcast: bool) -> LiveSafetyConfig 
     }
 }
 
+fn make_followup() -> Arc<SubmissionFollowup> {
+    Arc::new(SubmissionFollowup::new(
+        CircuitBreakerConfig::default(),
+        Some(U256::from(150_000_000_000_000_000u128)),
+    ))
+}
+
 fn make_armed_runtime_state(owner: Address, now_ms: u64, target_block: u64) -> LiveSafetyRuntimeState {
-    LiveSafetyRuntimeState {
-        owner_eth_balance_wei: U256::from(150_000_000_000_000_000u128), // 0.15 ETH (within [0.05, 0.2])
-        max_wallet_wei: Some(U256::from(200_000_000_000_000_000u128)),  // 0.2 ETH cap
-        signer_address: Some(owner),
-        onchain_executor_owner: Some(owner),
-        bounded_session: Some(BoundedLiveSessionMarker {
-            session_id: "stage6-live-session-1".to_string(),
-            max_blocks: 100,
-            max_spend_wei: U256::from(50_000_000_000_000_000u128),
-            expires_at_ms: now_ms + 60_000,
-            armed: true,
-        }),
-        bounded_session_bounds: Some(BoundedLiveSessionBounds {
-            first_target_block: target_block,
-            last_target_block: target_block + 50,
-            cumulative_spent_wei: U256::ZERO,
-        }),
-        coinbase_tipper_bytecode: COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
-        expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
-        leaves_standing_position: false,
-        standing_position_residual_wei: U256::ZERO,
-        standing_position_authorized: false,
-    }
+    let cfg = make_live_safety_config(owner, true);
+    LiveSafetyRuntimeState::for_live_broadcast(
+        &cfg,
+        LiveBroadcastSafetyInput {
+            owner_eth_balance_wei: U256::from(150_000_000_000_000_000u128), // 0.15 ETH (within [0.05, 0.2])
+            signer_address: owner,
+            executor_onchain_owner: owner,
+            wallet_cap_wei: U256::from(200_000_000_000_000_000u128), // 0.2 ETH cap
+            session_remaining_spend_wei: U256::from(50_000_000_000_000_000u128),
+            bounded_session: BoundedLiveSessionMarker {
+                session_id: "stage6-live-session-1".to_string(),
+                max_blocks: 100,
+                max_spend_wei: U256::from(50_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 60_000,
+                armed: true,
+            },
+            bounded_session_bounds: BoundedLiveSessionBounds {
+                first_target_block: target_block,
+                last_target_block: target_block + 50,
+                cumulative_spent_wei: U256::ZERO,
+            },
+            tipper_deployed_bytecode: COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            standing_position_clean: true,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+        },
+        now_ms,
+    )
+    .expect("construct fail-closed live broadcast safety state")
 }
 
 fn make_candidate(target_block: u64, now_ms: u64) -> WaveCandidate {
@@ -602,7 +683,9 @@ fn fact_gate_2_live_builder_bundle_multi_endpoint_auth_revoke_and_wave2_e2e() {
         BuilderEndpointConfig::flashbots(fb_server.url()),
         BuilderEndpointConfig::titan(titan_server.url()),
     ])
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(12).expect("sync nonce");
 
     // Wave 1 submission -> fans out to Flashbots (with X-Flashbots-Signature) & Titan (no auth header)
     let cand = make_candidate(target_block, now_ms);
@@ -714,7 +797,9 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     .expect("mev-share sink")
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_allow_localhost_for_tests(true)
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    share_sink.sync_onchain_nonce(12).expect("sync share nonce");
     share_sink.set_victim_tx_hashes(vec![victim_hash.clone()]);
 
     let cand = make_candidate(target_block, now_ms);
@@ -736,7 +821,10 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     .expect("isolated share sink")
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_allow_localhost_for_tests(false)
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    isolated_share_sink.sync_onchain_nonce(12).expect("sync iso nonce");
+    isolated_share_sink.set_victim_tx_hashes(vec![victim_hash.clone()]);
     let disp_iso = isolated_share_sink.submit_wave(&cand, &clock);
     assert_eq!(disp_iso.kind, WaveDispositionKind::RejectedSafetyGuard);
 
@@ -761,7 +849,9 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_allow_localhost_for_tests(true)
     .with_mev_blocker_wire_mode(MevBlockerWireMode::SendRawTransaction)
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    blocker_raw_sink.sync_onchain_nonce(12).expect("sync blocker raw nonce");
     let disp_raw = blocker_raw_sink.submit_wave(&cand, &clock);
     assert_eq!(disp_raw.kind, WaveDispositionKind::Submitted);
     assert!(blocker_srv.requests()[0]
@@ -777,7 +867,9 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_allow_localhost_for_tests(true)
     .with_mev_blocker_wire_mode(MevBlockerWireMode::SendBundle)
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    blocker_bundle_sink.sync_onchain_nonce(12).expect("sync blocker bundle nonce");
     blocker_bundle_sink.set_victim_tx_hashes(vec![victim_hash.clone()]);
     let disp_blk = blocker_bundle_sink.submit_wave(&cand, &clock);
     assert_eq!(disp_blk.kind, WaveDispositionKind::Submitted);
@@ -818,7 +910,9 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_allow_localhost_for_tests(true)
     .with_api_key("servo-test-secret-key-9999")
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    servo_sink.sync_onchain_nonce(12).expect("sync servo nonce");
     servo_sink.set_victim_tx_hashes(vec![victim_hash.clone()]);
 
     // Prove R-26 safety: invoke sync `WaveSink::submit_wave` from INSIDE a Tokio current_thread runtime!
@@ -910,7 +1004,9 @@ fn fact_gate_4_r15_remote_order_unknown_timeout_preservation_and_definite_reject
     .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
     .with_http_timeout_ms(120)
     .expect("set 120ms timeout")
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(12).expect("sync timeout sink nonce");
 
     // Wave 1 pinned to venue-a ONLY -> confirmed active
     let w1 = make_candidate(target_block, now_ms);
@@ -988,7 +1084,9 @@ fn fact_gate_4_r15_remote_order_unknown_timeout_preservation_and_definite_reject
     .expect("reject sink")
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(rej_srv.url())])
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    rej_sink.sync_onchain_nonce(12).expect("sync rej nonce");
 
     let ok1 = rej_sink.submit_wave(&w1, &clock);
     assert_eq!(ok1.kind, WaveDispositionKind::Submitted);
@@ -1051,6 +1149,7 @@ fn fact_gate_5_pluggable_quote_validator_pre_sign_post_sign_and_pre_send() {
     .expect("live validator sink")
     .with_signer_private_key(TEST_PK_ANVIL_0)
     .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(mock_srv.url())])
+    .with_followup(make_followup())
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block))
     .with_quote_validator_fn(move |_req| {
         let n = live_calls_c.fetch_add(1, Ordering::SeqCst);
@@ -1065,6 +1164,7 @@ fn fact_gate_5_pluggable_quote_validator_pre_sign_post_sign_and_pre_send() {
             )
         }
     });
+    live_sink.sync_onchain_nonce(12).expect("sync live validator nonce");
 
     let d_live = live_sink.submit_wave(&cand, &clock);
     assert_eq!(d_live.kind, WaveDispositionKind::RejectedStaleQuote);
@@ -1105,8 +1205,11 @@ fn fact_gate_6_stage65_safety_guards_and_circuit_breaker_fail_closed() {
             .with_signer_private_key(TEST_PK_ANVIL_0)
             .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
             .with_safety_state(state);
+            sink.sync_onchain_nonce(12).expect("sync guard test nonce");
             if let Some(f) = followup {
                 sink = sink.with_followup(f);
+            } else {
+                sink = sink.with_followup(make_followup());
             }
             let disp = sink.submit_wave(cand, &clock);
             assert_eq!(
@@ -1343,4 +1446,701 @@ fn fact_gate_6_stage65_safety_guards_and_circuit_breaker_fail_closed() {
         parse_chrony_tracking("malformed,csv").status,
         ClockSyncStatus::Unavailable
     );
+}
+
+// ============================================================================
+// Astra #2 Closure Tests: P0-12, P0-13, P0-14, P1-03, P1-05
+// ============================================================================
+
+#[test]
+fn astra_p0_12_fail_closed_live_broadcast_state_atomic_budget_and_mandatory_followup() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_010_000u64;
+    let target_block = 26_708_800u64;
+    let clock = VirtualClock::new(now_ms);
+    let cand = make_candidate(target_block, now_ms);
+    let live_cfg = make_live_safety_config(owner, true);
+
+    // 1. Dry-run state MUST NEVER pass live broadcast validation!
+    let dry_state = LiveSafetyRuntimeState::for_dry_run(&live_cfg);
+    let fu = make_followup();
+    assert_eq!(
+        validate_live_safety(&live_cfg, &dry_state, &cand, Some(fu.as_ref()), now_ms),
+        Err(LiveSafetyViolation::DryRunStateForbiddenForBroadcast)
+    );
+
+    // 2. Live broadcast state WITHOUT attached SubmissionFollowup MUST fail closed!
+    let armed = make_armed_runtime_state(owner, now_ms, target_block);
+    assert_eq!(
+        validate_live_safety(&live_cfg, &armed, &cand, None, now_ms),
+        Err(LiveSafetyViolation::MissingFollowupCircuitBreaker)
+    );
+
+    // 3. Missing verified evidence (executor owner / wallet cap / session spend / tipper / standing) fails closed!
+    let mut no_exec_owner = armed.clone();
+    no_exec_owner.onchain_executor_owner = None;
+    assert!(matches!(
+        validate_live_safety(&live_cfg, &no_exec_owner, &cand, Some(fu.as_ref()), now_ms),
+        Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+            field: "onchain_executor_owner",
+            ..
+        })
+    ));
+
+    let mut no_cap = armed.clone();
+    no_cap.max_wallet_wei = None;
+    assert!(matches!(
+        validate_live_safety(&live_cfg, &no_cap, &cand, Some(fu.as_ref()), now_ms),
+        Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+            field: "max_wallet_wei",
+            ..
+        })
+    ));
+
+    let mut unverified_tipper = armed.clone();
+    unverified_tipper.tipper_bytecode_verified_onchain = false;
+    assert!(matches!(
+        validate_live_safety(&live_cfg, &unverified_tipper, &cand, Some(fu.as_ref()), now_ms),
+        Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+            field: "tipper_bytecode_verified_onchain",
+            ..
+        })
+    ));
+
+    let mut unverified_standing = armed.clone();
+    unverified_standing.standing_position_verified_clean = false;
+    assert!(matches!(
+        validate_live_safety(&live_cfg, &unverified_standing, &cand, Some(fu.as_ref()), now_ms),
+        Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+            field: "standing_position_verified_clean",
+            ..
+        })
+    ));
+
+    // 4. LiveMultiChannelWaveSink with default for_dry_run state or missing followup sends 0 HTTP requests!
+    let srv = LocalMockHttpServer::start(|idx, _| match idx {
+        // 0: definite HTTP 400 rejection -> budget MUST be refunded!
+        0 => MockHttpReply::status_json("HTTP/1.1 400 Bad Request", r#"{"error":"bad_bundle"}"#),
+        // 1: post-send HTTP 502 ambiguity -> RemoteOrderUnknown -> budget MUST NOT be refunded!
+        1 => MockHttpReply::status_json("HTTP/1.1 502 Bad Gateway", "upstream error"),
+        // 2: accepted -> budget permanently committed!
+        _ => MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x9999999999999999999999999999999999999999999999999999999999999999"}}"#,
+        ),
+    });
+
+    let dry_default_sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        srv.url(),
+        live_cfg.clone(),
+    )
+    .expect("sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_followup(Arc::clone(&fu));
+    dry_default_sink.sync_onchain_nonce(1).expect("sync");
+    assert_eq!(
+        dry_default_sink.submit_wave(&cand, &clock).kind,
+        WaveDispositionKind::RejectedSafetyGuard
+    );
+    assert!(srv.requests().is_empty());
+
+    // 5. Atomic budget reservation: worst_gas = 300_000 * 20 gwei = 0.006 ETH (6_000_000_000_000_000 wei).
+    //    Give total remaining session spend = 0.013 ETH (enough for 2 committed waves, NOT 3!).
+    let worst_gas = U256::from(cand.gas_limit) * U256::from(cand.max_fee_per_gas_wei);
+    let initial_budget = worst_gas * U256::from(2u64) + U256::from(1_000_000_000_000_000u128);
+    let state_tight = LiveSafetyRuntimeState::for_live_broadcast(
+        &live_cfg,
+        LiveBroadcastSafetyInput {
+            owner_eth_balance_wei: U256::from(150_000_000_000_000_000u128),
+            signer_address: owner,
+            executor_onchain_owner: owner,
+            wallet_cap_wei: U256::from(200_000_000_000_000_000u128),
+            session_remaining_spend_wei: initial_budget,
+            bounded_session: BoundedLiveSessionMarker {
+                session_id: "budget-session".to_string(),
+                max_blocks: 100,
+                max_spend_wei: U256::from(50_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 60_000,
+                armed: true,
+            },
+            bounded_session_bounds: BoundedLiveSessionBounds {
+                first_target_block: target_block,
+                last_target_block: target_block + 50,
+                cumulative_spent_wei: U256::ZERO,
+            },
+            tipper_deployed_bytecode: COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            standing_position_clean: true,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+        },
+        now_ms,
+    )
+    .expect("tight live state");
+
+    // Also attach a spend-cap circuit-breaker on SubmissionFollowup at 2 * worst_gas!
+    let followup_cap = Arc::new(
+        SubmissionFollowup::new(
+            CircuitBreakerConfig::default(),
+            Some(U256::from(150_000_000_000_000_000u128)),
+        )
+        .with_spend_cap(worst_gas * U256::from(2u64)),
+    );
+    let sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        srv.url(),
+        live_cfg,
+    )
+    .expect("budget sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
+    .with_followup(Arc::clone(&followup_cap))
+    .with_safety_state(state_tight);
+    sink.sync_onchain_nonce(10).expect("sync nonce");
+    let budget = sink.spend_budget().expect("atomic spend budget attached");
+
+    // Attempt 0: HTTP 400 definite rejection -> budget REFUNDED back to full `initial_budget`!
+    let mut c0 = cand.clone();
+    c0.nonce = 0;
+    c0.logical_replacement_uuid = "state-stream:bombora:26708800-a".to_string();
+    let d0 = sink.submit_wave(&c0, &clock);
+    assert_eq!(d0.kind, WaveDispositionKind::ChannelError);
+    assert!(!d0.remote_order_unknown);
+    assert_eq!(budget.remaining_wei(), initial_budget);
+    assert_eq!(budget.committed_wei(), U256::ZERO);
+    assert!(!followup_cap.is_tripped());
+
+    // Attempt 1: HTTP 502 post-send unknown -> RemoteOrderUnknown -> budget NOT refunded!
+    let mut c1 = cand.clone();
+    c1.nonce = 0;
+    c1.logical_replacement_uuid = "state-stream:bombora:26708800-b".to_string();
+    let d1 = sink.submit_wave(&c1, &clock);
+    assert_eq!(d1.kind, WaveDispositionKind::RemoteOrderUnknown);
+    assert!(d1.remote_order_unknown);
+    assert_eq!(budget.remaining_wei(), initial_budget - worst_gas);
+    assert_eq!(budget.committed_wei(), worst_gas);
+
+    // Attempt 2: 200 OK accepted -> second worst_gas committed, trips followup spend cap!
+    let mut c2 = cand.clone();
+    c2.nonce = 0;
+    c2.logical_replacement_uuid = "state-stream:bombora:26708800-c".to_string();
+    let d2 = sink.submit_wave(&c2, &clock);
+    assert_eq!(d2.kind, WaveDispositionKind::Submitted);
+    assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
+    assert!(
+        followup_cap.is_tripped(),
+        "SubmissionFollowup circuit-breaker must trip when cumulative spend reaches cap"
+    );
+
+    // Attempt 3: blocked by tripped spend-cap circuit-breaker before any HTTP dispatch!
+    let mut c3 = cand.clone();
+    c3.nonce = 0;
+    c3.logical_replacement_uuid = "state-stream:bombora:26708800-d".to_string();
+    let d3 = sink.submit_wave(&c3, &clock);
+    assert_eq!(d3.kind, WaveDispositionKind::RejectedSafetyGuard);
+    assert_eq!(srv.requests().len(), 3);
+}
+
+#[test]
+fn astra_p0_13_single_authority_nonce_manager_sync_auto_assign_replacement_and_recovery() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_020_000u64;
+    let target_block = 26_708_810u64;
+    let clock = VirtualClock::new(now_ms);
+    let srv = LocalMockHttpServer::start(|idx, _| match idx {
+        2 => MockHttpReply::status_json("HTTP/1.1 400 Bad Request", r#"{"error":"rejected"}"#),
+        _ => MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x1212121212121212121212121212121212121212121212121212121212121212"}}"#,
+        ),
+    });
+
+    let sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        srv.url(),
+        make_live_safety_config(owner, true),
+    )
+    .expect("nonce sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+
+    // 1. Live broadcast BEFORE sync_onchain_nonce MUST fail closed with 0 HTTP requests!
+    assert!(!sink.is_nonce_synced());
+    let mut c_zero = make_candidate(target_block, now_ms);
+    c_zero.nonce = 0; // Evaluator never pre-allocates nonces!
+    let unsynced_disp = sink.submit_wave(&c_zero, &clock);
+    assert_eq!(unsynced_disp.kind, WaveDispositionKind::RejectedSafetyGuard);
+    assert!(
+        unsynced_disp
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("nonce_not_synced")),
+        "expected nonce_not_synced reason, got {:?}",
+        unsynced_disp.reason
+    );
+    assert!(srv.requests().is_empty());
+
+    // 2. Sync on-chain pending nonce = 42 -> candidate with nonce=0 gets 42!
+    sink.sync_onchain_nonce(42).expect("sync nonce 42");
+    assert!(sink.is_nonce_synced());
+    let d1 = sink.submit_wave(&c_zero, &clock);
+    assert_eq!(d1.kind, WaveDispositionKind::Submitted);
+    assert_eq!(
+        sink.active_order(&c_zero.logical_replacement_uuid)
+            .expect("active order")
+            .nonce,
+        42
+    );
+
+    // 3. Wave 2 replacement with SAME logical_replacement_uuid reuses nonce 42!
+    let mut c_w2 = c_zero.clone();
+    c_w2.wave_index = 2;
+    c_w2.revision = 2;
+    let d2 = sink.submit_wave(&c_w2, &clock);
+    assert_eq!(d2.kind, WaveDispositionKind::Submitted);
+    assert_eq!(
+        sink.active_order(&c_zero.logical_replacement_uuid)
+            .expect("active order w2")
+            .nonce,
+        42
+    );
+
+    // 4. Distinct logical UUID gets nonce 43 -> definite rejection recycles 43 cleanly!
+    let mut c_rej = c_zero.clone();
+    c_rej.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:other");
+    let d3 = sink.submit_wave(&c_rej, &clock);
+    assert_eq!(d3.kind, WaveDispositionKind::ChannelError);
+
+    // Next fresh logical UUID reuses recycled 43 (zero nonce gap!)
+    let mut c_reuse = c_zero.clone();
+    c_reuse.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:fresh");
+    let d4 = sink.submit_wave(&c_reuse, &clock);
+    assert_eq!(d4.kind, WaveDispositionKind::Submitted);
+    assert_eq!(
+        sink.active_order(&c_reuse.logical_replacement_uuid)
+            .expect("active reused order")
+            .nonce,
+        43
+    );
+
+    // 5. Confirmation & restart recovery via on_tx_confirmed + sync_onchain_nonce!
+    sink.on_tx_confirmed(42);
+    sink.on_tx_confirmed(43);
+    sink.sync_onchain_nonce(100).expect("sync restart nonce 100");
+    let mut c_restart = c_zero.clone();
+    c_restart.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:restart");
+    assert_eq!(
+        sink.allocate_nonce_for_candidate(&c_restart)
+            .expect("allocate after restart sync"),
+        100
+    );
+
+    // 6. DryRunWaveSink also auto-allocates nonce == 0 via internal NonceManager!
+    let dry_sink = DryRunWaveSink::new(1, TEST_PK_ANVIL_0, make_live_safety_config(owner, false));
+    dry_sink.sync_onchain_nonce(7).expect("dry sync");
+    let d_dry1 = dry_sink.submit_wave(&c_zero, &clock);
+    assert_eq!(d_dry1.kind, WaveDispositionKind::DryRunSignedReady);
+    assert_eq!(dry_sink.active_orders()[0].nonce, 7);
+    let d_dry2 = dry_sink.submit_wave(&c_reuse, &clock);
+    assert_eq!(d_dry2.kind, WaveDispositionKind::DryRunSignedReady);
+    let nonces: Vec<u64> = dry_sink.active_orders().iter().map(|o| o.nonce).collect();
+    assert!(nonces.contains(&7) && nonces.contains(&8));
+}
+
+#[test]
+fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_guards() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_030_000u64;
+    let target_block = 26_708_820u64;
+    let clock = VirtualClock::new(now_ms);
+
+    let builder_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}}"#,
+        )
+    });
+    let share_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"}}"#,
+        )
+    });
+    let blocker_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":"0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"}"#,
+        )
+    });
+    let servo_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"bundleHash":"0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"}}"#,
+        )
+    });
+
+    // Configure ALL 4 channels simultaneously (NOT truncated to `.first()`!)
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![
+            ChannelRouteConfig::builder_bundle(vec![BuilderEndpointConfig::flashbots(
+                builder_srv.url(),
+            )]),
+            ChannelRouteConfig::mev_share(share_srv.url()),
+            ChannelRouteConfig::mev_blocker(
+                blocker_srv.url(),
+                Some("blocker-secret-key-1234".to_string()),
+                MevBlockerWireMode::SendBundle,
+            ),
+            ChannelRouteConfig::servo(
+                servo_srv.url(),
+                Some("servo-secret-key-5678".to_string()),
+            ),
+        ],
+        make_live_safety_config(owner, true),
+    )
+    .expect("multi-channel sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(20).expect("sync multi nonce");
+
+    assert_eq!(
+        sink.enabled_channels(),
+        vec![
+            WaveChannelKind::BuilderBundle,
+            WaveChannelKind::MevShare,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ]
+    );
+
+    let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc, 0xdd]);
+    let victim_raw_hex = format!("0x{}", hex::encode(&victim_raw));
+    let victim_hash = B256::repeat_byte(0xef);
+    let victim_hash_hex = format!("{victim_hash:#x}");
+
+    let mut cand = make_candidate(target_block, now_ms);
+    cand.nonce = 0;
+
+    // 1. Fail-closed checks BEFORE routing when private backrun context is missing!
+    let missing_share_ctx = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: Vec::new(),
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+    };
+    assert_eq!(
+        sink.submit_wave_with_context(&cand, &missing_share_ctx, &clock).kind,
+        WaveDispositionKind::RejectedSafetyGuard
+    );
+
+    let missing_builder_victim_ctx = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::BuilderBundle],
+        requires_victim_context: true,
+    };
+    assert_eq!(
+        sink.submit_wave_with_context(&cand, &missing_builder_victim_ctx, &clock)
+            .kind,
+        WaveDispositionKind::RejectedSafetyGuard
+    );
+
+    // SERVO without API key fails closed!
+    let no_key_servo = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![ChannelRouteConfig::servo(servo_srv.url(), None)],
+        make_live_safety_config(owner, true),
+    )
+    .expect("servo no key")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    no_key_servo.sync_onchain_nonce(1).expect("sync");
+    let servo_ctx = SubmissionContext {
+        victim_raw_txs: vec![victim_raw.clone()],
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::Servo],
+        requires_victim_context: true,
+    };
+    assert_eq!(
+        no_key_servo
+            .submit_wave_with_context(&cand, &servo_ctx, &clock)
+            .kind,
+        WaveDispositionKind::RejectedSafetyGuard
+    );
+    assert!(builder_srv.requests().is_empty());
+    assert!(share_srv.requests().is_empty());
+    assert!(blocker_srv.requests().is_empty());
+    assert!(servo_srv.requests().is_empty());
+
+    // 2. Full 4-channel fan-out with complete immutable SubmissionContext!
+    let full_ctx = SubmissionContext {
+        victim_raw_txs: vec![victim_raw],
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![
+            WaveChannelKind::BuilderBundle,
+            WaveChannelKind::MevShare,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ],
+        requires_victim_context: true,
+    };
+    let disp = sink.submit_wave_with_context(&cand, &full_ctx, &clock);
+    assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+
+    // Verify EVERY single one of the 4 channels received its exact encoded bundle + victim tx/hash!
+    let b_reqs = builder_srv.requests();
+    let ms_reqs = share_srv.requests();
+    let mb_reqs = blocker_srv.requests();
+    let sv_reqs = servo_srv.requests();
+    assert_eq!(b_reqs.len(), 1, "BuilderBundle must receive request");
+    assert_eq!(ms_reqs.len(), 1, "MevShare must receive request");
+    assert_eq!(mb_reqs.len(), 1, "MevBlocker must receive request");
+    assert_eq!(sv_reqs.len(), 1, "Servo must receive request");
+
+    assert!(
+        b_reqs[0].body.contains(&victim_raw_hex),
+        "BuilderBundle must include victim_raw_txs"
+    );
+    assert!(
+        ms_reqs[0].body.contains(&victim_hash_hex)
+            && ms_reqs[0].headers.contains_key("x-flashbots-signature"),
+        "MevShare must include victim_tx_hashes and X-Flashbots-Signature"
+    );
+    assert!(
+        mb_reqs[0].body.contains(&victim_raw_hex),
+        "MevBlocker bundle must include victim_raw_txs"
+    );
+    assert!(
+        sv_reqs[0].body.contains(&victim_raw_hex)
+            && sv_reqs[0].headers.get("x-api-key").map(String::as_str)
+                == Some("servo-secret-key-5678"),
+        "Servo bundle must include victim_raw_txs and X-API-Key"
+    );
+}
+
+#[test]
+fn astra_p1_03_nonblocking_submitter_io_dispatch_and_bounded_backpressure() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_040_000u64;
+    let target_block = 26_708_830u64;
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(now_ms));
+
+    // Slow 220ms mock relay: non-blocking submit MUST return immediately without stalling caller!
+    let slow_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::delayed_ok_json(
+            220,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xe5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"}}"#,
+        )
+    });
+
+    let sink = Arc::new(
+        LiveMultiChannelWaveSink::new(
+            WaveChannelKind::BuilderBundle,
+            slow_srv.url(),
+            make_live_safety_config(owner, true),
+        )
+        .expect("async sink")
+        .with_signer_private_key(TEST_PK_ANVIL_0)
+        .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(slow_srv.url())])
+        .with_async_dispatch_capacity(1)
+        .with_followup(make_followup())
+        .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block)),
+    );
+    sink.sync_onchain_nonce(30).expect("sync async nonce");
+
+    let mut c1 = make_candidate(target_block, now_ms);
+    c1.nonce = 0;
+
+    let t0 = std::time::Instant::now();
+    let pending = sink
+        .submit_wave_nonblocking(c1.clone(), Arc::clone(&clock))
+        .expect("enqueue wave 1 non-blockingly");
+    let enqueue_ms = t0.elapsed().as_millis();
+    assert!(
+        enqueue_ms < 50,
+        "P1-03 VIOLATION: non-blocking submit stalled caller for {enqueue_ms}ms (relay delay is 220ms)"
+    );
+    assert!(!pending.is_ready(), "HTTP response should still be in flight");
+
+    // Bounded capacity = 1: 2nd concurrent non-blocking submit fails fast without stalling!
+    let mut c2 = c1.clone();
+    c2.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:second");
+    let t1 = std::time::Instant::now();
+    let backpressure = sink.submit_wave_nonblocking(c2, Arc::clone(&clock));
+    assert!(t1.elapsed().as_millis() < 20);
+    let err_disp = backpressure
+        .err()
+        .expect("2nd submit must hit bounded backpressure");
+    assert_eq!(err_disp.kind, WaveDispositionKind::ChannelError);
+    assert_eq!(
+        err_disp.reason.as_deref(),
+        Some("submitter_io_queue_full")
+    );
+
+    // Deterministic wait completes once 220ms relay responds!
+    let disp = pending
+        .wait_timeout(Duration::from_secs(3))
+        .expect("wait disposition");
+    assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+    assert_eq!(slow_srv.requests().len(), 1);
+}
+
+#[test]
+fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
+    // 1. Pure response ambiguity helper checks
+    assert_eq!(
+        classify_http_response_ambiguity(200, ReceiptStatusKind::RpcAcknowledged),
+        HttpResponseAmbiguityKind::Accepted
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(200, ReceiptStatusKind::RpcRejected),
+        HttpResponseAmbiguityKind::DefiniteRejection
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(400, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::DefiniteRejection
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(429, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::DefiniteRejection
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(408, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::PostSendUnknown
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(502, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::PostSendUnknown
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(503, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::PostSendUnknown
+    );
+    assert_eq!(
+        classify_http_response_ambiguity(200, ReceiptStatusKind::Unconfirmed),
+        HttpResponseAmbiguityKind::PostSendUnknown
+    );
+
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_000_050_000u64;
+    let target_block = 26_708_840u64;
+    let clock = VirtualClock::new(now_ms);
+
+    // 2. Real TCP E2E across:
+    //    - idx 0: Truncated body read error after headers -> RemoteOrderUnknown!
+    //    - idx 1: Connection reset/EOF right after request received -> RemoteOrderUnknown!
+    //    - idx 2: HTTP 503 Service Unavailable -> RemoteOrderUnknown!
+    //    - idx 3: HTTP 400 Bad Request -> Definite ChannelError (budget refunded, nonce recycled)!
+    let srv = LocalMockHttpServer::start(|idx, _| match idx {
+        0 => MockHttpReply::truncated_body(r#"{"jsonrpc":"2.0","id":1,"res"#, 256),
+        1 => MockHttpReply::drop_after_request(),
+        2 => MockHttpReply::status_json("HTTP/1.1 503 Service Unavailable", "overloaded"),
+        _ => MockHttpReply::status_json("HTTP/1.1 400 Bad Request", r#"{"error":"invalid"}"#),
+    });
+
+    let fu = make_followup();
+    let sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        srv.url(),
+        make_live_safety_config(owner, true),
+    )
+    .expect("p1_05 sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(srv.url())])
+    .with_followup(Arc::clone(&fu))
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(50).expect("sync 50");
+    let budget = sink.spend_budget().expect("budget");
+    let mut base_cand = make_candidate(target_block, now_ms);
+    base_cand.nonce = 0;
+    let worst_gas = U256::from(base_cand.gas_limit) * U256::from(base_cand.max_fee_per_gas_wei);
+
+    // Case A: Partial/truncated body read error -> RemoteOrderUnknown!
+    let mut ca = base_cand.clone();
+    ca.logical_replacement_uuid = "state-stream:bombora:p105-truncated".to_string();
+    let da = sink.submit_wave(&ca, &clock);
+    assert_eq!(da.kind, WaveDispositionKind::RemoteOrderUnknown);
+    assert!(da.remote_order_unknown);
+    assert!(
+        sink.active_order(&ca.logical_replacement_uuid)
+            .is_some_and(|o| o.remote_order_unknown && o.nonce == 50),
+        "truncated body read error MUST preserve active order & nonce 50"
+    );
+    assert_eq!(budget.committed_wei(), worst_gas);
+
+    // Case B: Connection reset after request sent -> RemoteOrderUnknown!
+    let mut cb = base_cand.clone();
+    cb.logical_replacement_uuid = "state-stream:bombora:p105-reset".to_string();
+    let db = sink.submit_wave(&cb, &clock);
+    assert_eq!(db.kind, WaveDispositionKind::RemoteOrderUnknown);
+    assert!(db.remote_order_unknown);
+    assert!(
+        sink.active_order(&cb.logical_replacement_uuid)
+            .is_some_and(|o| o.remote_order_unknown && o.nonce == 51),
+        "post-send connection reset MUST preserve active order & nonce 51"
+    );
+    assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
+
+    // Case C: HTTP 503 ambiguity -> RemoteOrderUnknown!
+    let mut cc = base_cand.clone();
+    cc.logical_replacement_uuid = "state-stream:bombora:p105-503".to_string();
+    let dc = sink.submit_wave(&cc, &clock);
+    assert_eq!(dc.kind, WaveDispositionKind::RemoteOrderUnknown);
+    assert!(dc.remote_order_unknown);
+    assert!(
+        sink.active_order(&cc.logical_replacement_uuid)
+            .is_some_and(|o| o.remote_order_unknown && o.nonce == 52),
+        "HTTP 503 ambiguity MUST preserve active order & nonce 52"
+    );
+    assert_eq!(budget.committed_wei(), worst_gas * U256::from(3u64));
+    assert_eq!(fu.snapshot().total_submitted, 3);
+
+    // Case D: HTTP 400 definite rejection -> ChannelError, budget refunded, nonce 53 recycled!
+    let mut cd = base_cand.clone();
+    cd.logical_replacement_uuid = "state-stream:bombora:p105-400".to_string();
+    let dd = sink.submit_wave(&cd, &clock);
+    assert_eq!(dd.kind, WaveDispositionKind::ChannelError);
+    assert!(!dd.remote_order_unknown);
+    assert!(sink.active_order(&cd.logical_replacement_uuid).is_none());
+    assert_eq!(
+        budget.committed_wei(),
+        worst_gas * U256::from(3u64),
+        "HTTP 400 definite rejection must refund reserved budget"
+    );
+    assert_eq!(
+        sink.allocate_nonce_for_candidate(&WaveCandidate {
+            logical_replacement_uuid: "state-stream:bombora:p105-next".to_string(),
+            ..base_cand.clone()
+        })
+        .expect("allocate after 400"),
+        53,
+        "HTTP 400 definite rejection must recycle nonce 53"
+    );
+
+    // Case E: Definite pre-send connection refused (closed local port) -> ChannelError, NOT RemoteOrderUnknown!
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        l.local_addr().expect("addr").port()
+    };
+    let closed_sink = LiveMultiChannelWaveSink::new(
+        WaveChannelKind::BuilderBundle,
+        format!("http://127.0.0.1:{closed_port}"),
+        make_live_safety_config(owner, true),
+    )
+    .expect("closed sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_builder_endpoints(vec![BuilderEndpointConfig::bombora(format!(
+        "http://127.0.0.1:{closed_port}"
+    ))])
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    closed_sink.sync_onchain_nonce(60).expect("sync 60");
+    let closed_budget = closed_sink.spend_budget().expect("closed budget");
+    let d_closed = closed_sink.submit_wave(&base_cand, &clock);
+    assert_eq!(d_closed.kind, WaveDispositionKind::ChannelError);
+    assert!(
+        !d_closed.remote_order_unknown,
+        "pre-send TCP connect refused must be definite ChannelError, not RemoteOrderUnknown"
+    );
+    assert_eq!(closed_budget.committed_wei(), U256::ZERO);
 }

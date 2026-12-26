@@ -10,10 +10,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use alloy_primitives::{keccak256, Address, B256, U256};
 use mev_contracts::{LiveSafetyConfig, WaveCandidate};
 
 use crate::followup::SubmissionFollowup;
+
+#[inline]
+fn lock_budget<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Canonical 16-byte ownerless stateless `CoinbaseTipper` runtime bytecode
 /// (`PUSH0 PUSH0 PUSH0 PUSH0 CALLVALUE COINBASE GAS CALL PUSH1 0x0e JUMPI PUSH0 PUSH0 REVERT JUMPDEST STOP`).
@@ -76,6 +83,12 @@ pub enum LiveSafetyViolation {
     },
     CircuitBreakerTripped {
         reason: String,
+    },
+    DryRunStateForbiddenForBroadcast,
+    MissingFollowupCircuitBreaker,
+    MissingVerifiedLiveEvidence {
+        field: &'static str,
+        detail: String,
     },
 }
 
@@ -152,6 +165,24 @@ impl std::fmt::Display for LiveSafetyViolation {
             ),
             Self::CircuitBreakerTripped { reason } => {
                 write!(f, "circuit_breaker_tripped: {reason}")
+            }
+            Self::DryRunStateForbiddenForBroadcast => {
+                write!(
+                    f,
+                    "dry-run LiveSafetyRuntimeState is strictly forbidden when broadcast_enabled=true"
+                )
+            }
+            Self::MissingFollowupCircuitBreaker => {
+                write!(
+                    f,
+                    "broadcast_enabled=true requires an attached Arc<SubmissionFollowup> circuit-breaker"
+                )
+            }
+            Self::MissingVerifiedLiveEvidence { field, detail } => {
+                write!(
+                    f,
+                    "missing verified live broadcast safety evidence for `{field}`: {detail}"
+                )
             }
         }
     }
@@ -387,6 +418,147 @@ pub fn standing_position_safety(
     Ok(())
 }
 
+/// Atomic session spend-budget reservation guard (`P0-12`).
+///
+/// Reserves `worst_gas_cost_wei` atomically BEFORE broadcast dispatch:
+/// - On pre-send abort or definite channel rejection (`remote_order_unknown == false`), call
+///   [`SpendReservationGuard::refund_definite_rejection`] to restore the budget.
+/// - On `Submitted` or `RemoteOrderUnknown`, call [`SpendReservationGuard::commit`] — budget is
+///   NEVER refunded on `RemoteOrderUnknown`!
+/// - Dropping an unresolved guard commits fail-closed so budget can never leak back on early return.
+#[derive(Debug, Clone)]
+pub struct SessionSpendBudget {
+    inner: Arc<Mutex<SessionSpendBudgetInner>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionSpendBudgetInner {
+    remaining_wei: U256,
+    reserved_wei: U256,
+    committed_wei: U256,
+}
+
+impl SessionSpendBudget {
+    pub fn new(initial_remaining_wei: U256) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SessionSpendBudgetInner {
+                remaining_wei: initial_remaining_wei,
+                reserved_wei: U256::ZERO,
+                committed_wei: U256::ZERO,
+            })),
+        }
+    }
+
+    pub fn remaining_wei(&self) -> U256 {
+        lock_budget(&self.inner).remaining_wei
+    }
+
+    pub fn reserved_wei(&self) -> U256 {
+        lock_budget(&self.inner).reserved_wei
+    }
+
+    pub fn committed_wei(&self) -> U256 {
+        lock_budget(&self.inner).committed_wei
+    }
+
+    /// Atomically reserves `amount_wei` prior to live broadcast, failing closed if insufficient.
+    pub fn try_reserve(
+        &self,
+        amount_wei: U256,
+    ) -> Result<SpendReservationGuard, LiveSafetyViolation> {
+        let mut g = lock_budget(&self.inner);
+        if amount_wei > g.remaining_wei {
+            let max_spend = g
+                .remaining_wei
+                .saturating_add(g.reserved_wei)
+                .saturating_add(g.committed_wei);
+            let would_be = g
+                .committed_wei
+                .saturating_add(g.reserved_wei)
+                .saturating_add(amount_wei);
+            return Err(LiveSafetyViolation::SessionSpendBudgetExceeded {
+                cumulative_plus_worst_wei: would_be,
+                max_spend_wei: max_spend,
+            });
+        }
+        g.remaining_wei = g.remaining_wei.saturating_sub(amount_wei);
+        g.reserved_wei = g.reserved_wei.saturating_add(amount_wei);
+        Ok(SpendReservationGuard {
+            budget: self.clone(),
+            amount_wei,
+            resolved: false,
+        })
+    }
+
+    fn commit_amount(&self, amount_wei: U256) {
+        let mut g = lock_budget(&self.inner);
+        g.reserved_wei = g.reserved_wei.saturating_sub(amount_wei);
+        g.committed_wei = g.committed_wei.saturating_add(amount_wei);
+    }
+
+    fn refund_amount(&self, amount_wei: U256) {
+        let mut g = lock_budget(&self.inner);
+        g.reserved_wei = g.reserved_wei.saturating_sub(amount_wei);
+        g.remaining_wei = g.remaining_wei.saturating_add(amount_wei);
+    }
+}
+
+/// RAII token for an atomically reserved session spend slice (`P0-12`).
+#[derive(Debug)]
+pub struct SpendReservationGuard {
+    budget: SessionSpendBudget,
+    amount_wei: U256,
+    resolved: bool,
+}
+
+impl SpendReservationGuard {
+    pub fn amount_wei(&self) -> U256 {
+        self.amount_wei
+    }
+
+    /// Permanently commits the reserved spend (used on `Submitted` AND `RemoteOrderUnknown`).
+    pub fn commit(mut self) {
+        if !self.resolved {
+            self.resolved = true;
+            self.budget.commit_amount(self.amount_wei);
+        }
+    }
+
+    /// Refunds the reserved spend ONLY on pre-send abort or definite rejection (`remote_order_unknown == false`).
+    pub fn refund_definite_rejection(mut self) {
+        if !self.resolved {
+            self.resolved = true;
+            self.budget.refund_amount(self.amount_wei);
+        }
+    }
+}
+
+impl Drop for SpendReservationGuard {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.resolved = true;
+            self.budget.commit_amount(self.amount_wei);
+        }
+    }
+}
+
+/// Verified on-chain inputs required to construct a fail-closed live broadcast safety state (`P0-12`).
+#[derive(Debug, Clone)]
+pub struct LiveBroadcastSafetyInput {
+    pub owner_eth_balance_wei: U256,
+    pub signer_address: Address,
+    pub executor_onchain_owner: Address,
+    pub wallet_cap_wei: U256,
+    pub session_remaining_spend_wei: U256,
+    pub bounded_session: BoundedLiveSessionMarker,
+    pub bounded_session_bounds: BoundedLiveSessionBounds,
+    pub tipper_deployed_bytecode: Vec<u8>,
+    pub expected_tipper_codehash: Option<B256>,
+    pub standing_position_clean: bool,
+    pub standing_position_residual_wei: U256,
+    pub standing_position_authorized: bool,
+}
+
 /// Runtime safety snapshot supplied to `LiveMultiChannelWaveSink` / `DryRunWaveSink` so every
 /// `submit_wave` call runs the full Stage 6.5 fail-closed gate stack.
 #[derive(Debug, Clone)]
@@ -402,10 +574,23 @@ pub struct LiveSafetyRuntimeState {
     pub leaves_standing_position: bool,
     pub standing_position_residual_wei: U256,
     pub standing_position_authorized: bool,
+    /// `true` when constructed via [`LiveSafetyRuntimeState::for_dry_run`]; strictly rejected when
+    /// `cfg.broadcast_enabled == true` (`P0-12`).
+    pub dry_run_state_only: bool,
+    /// Explicit remaining session spend budget (wei) required for live broadcast (`P0-12`).
+    pub session_remaining_spend_wei: Option<U256>,
+    /// Explicit proof that `coinbase_tipper_bytecode` was verified on-chain (`P0-12`).
+    pub tipper_bytecode_verified_onchain: bool,
+    /// Explicit proof that standing positions were verified clean on-chain (`P0-12`).
+    pub standing_position_verified_clean: bool,
 }
 
 impl LiveSafetyRuntimeState {
-    /// Builds a minimal dry-run-safe baseline state derived from `cfg`.
+    /// Builds a strictly dry-run-only baseline state derived from `cfg`.
+    ///
+    /// Hard invariant (`P0-12`): `dry_run_state_only == true` causes
+    /// [`validate_live_submission_guards`] / [`validate_live_safety`] to ALWAYS reject if
+    /// `cfg.broadcast_enabled == true`!
     pub fn for_dry_run(cfg: &LiveSafetyConfig) -> Self {
         Self {
             owner_eth_balance_wei: cfg.min_owner_eth_balance_wei,
@@ -419,8 +604,111 @@ impl LiveSafetyRuntimeState {
             leaves_standing_position: false,
             standing_position_residual_wei: U256::ZERO,
             standing_position_authorized: false,
+            dry_run_state_only: true,
+            session_remaining_spend_wei: None,
+            tipper_bytecode_verified_onchain: false,
+            standing_position_verified_clean: false,
         }
     }
+
+    /// Fail-closed live broadcast constructor (`P0-12`): NEVER falls back to `for_dry_run` defaults.
+    ///
+    /// Requires explicit real on-chain `owner_eth_balance_wei`, verified `executor_onchain_owner`
+    /// matching `cfg.owner_address`, explicit `wallet_cap_wei <= 0.2 ETH`, explicit
+    /// `session_remaining_spend_wei`, armed & bounded live session, verified live tipper bytecode,
+    /// and verified clean standing positions!
+    pub fn for_live_broadcast(
+        cfg: &LiveSafetyConfig,
+        input: LiveBroadcastSafetyInput,
+        now_ms: u64,
+    ) -> Result<Self, LiveSafetyViolation> {
+        cfg.validate()
+            .map_err(|e| LiveSafetyViolation::InvalidEnvelope(e.to_string()))?;
+        if cfg.dry_run || !cfg.broadcast_enabled {
+            return Err(LiveSafetyViolation::InvalidEnvelope(
+                "for_live_broadcast requires dry_run=false and broadcast_enabled=true".into(),
+            ));
+        }
+        validate_live_envelope_strict(
+            cfg,
+            input.signer_address,
+            input.executor_onchain_owner,
+            input.owner_eth_balance_wei,
+            input.wallet_cap_wei,
+            U256::ZERO,
+            cfg.max_gas_price_wei,
+        )?;
+        assert_pending_bounded_live_session(cfg, Some(&input.bounded_session), now_ms)?;
+        let bounds = &input.bounded_session_bounds;
+        if bounds.first_target_block == 0
+            || bounds.last_target_block < bounds.first_target_block
+            || (bounds.last_target_block - bounds.first_target_block).saturating_add(1)
+                > input.bounded_session.max_blocks
+        {
+            return Err(LiveSafetyViolation::MissingBoundedLiveSession(
+                "invalid bounded live session block window".into(),
+            ));
+        }
+        if input.session_remaining_spend_wei.is_zero()
+            || input.session_remaining_spend_wei > input.bounded_session.max_spend_wei
+        {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "session_remaining_spend_wei",
+                detail: format!(
+                    "must be in (0, max_spend_wei={}], got {}",
+                    input.bounded_session.max_spend_wei, input.session_remaining_spend_wei
+                ),
+            });
+        }
+        let expected_codehash = input.expected_tipper_codehash.or_else(|| {
+            cfg.require_coinbase_tipper_deployed
+                .then(canonical_coinbase_tipper_codehash)
+        });
+        assert_coinbase_tipper_deployed(cfg, &input.tipper_deployed_bytecode, expected_codehash)?;
+        if cfg.enforce_standing_position_safety && !input.standing_position_authorized {
+            if !input.standing_position_clean {
+                return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                    field: "standing_position_clean",
+                    detail: "standing position clean verification failed or was not proven".into(),
+                });
+            }
+            standing_position_safety(
+                cfg,
+                Address::ZERO,
+                !input.standing_position_clean,
+                input.standing_position_residual_wei,
+            )?;
+        }
+
+        Ok(Self {
+            owner_eth_balance_wei: input.owner_eth_balance_wei,
+            max_wallet_wei: Some(input.wallet_cap_wei),
+            signer_address: Some(input.signer_address),
+            onchain_executor_owner: Some(input.executor_onchain_owner),
+            bounded_session: Some(input.bounded_session),
+            bounded_session_bounds: Some(input.bounded_session_bounds),
+            coinbase_tipper_bytecode: input.tipper_deployed_bytecode,
+            expected_tipper_codehash: expected_codehash,
+            leaves_standing_position: !input.standing_position_clean,
+            standing_position_residual_wei: input.standing_position_residual_wei,
+            standing_position_authorized: input.standing_position_authorized,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(input.session_remaining_spend_wei),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: input.standing_position_clean,
+        })
+    }
+}
+
+/// Alias for [`validate_live_submission_guards`] (`P0-12`).
+pub fn validate_live_safety(
+    cfg: &LiveSafetyConfig,
+    runtime: &LiveSafetyRuntimeState,
+    candidate: &WaveCandidate,
+    followup: Option<&SubmissionFollowup>,
+    now_ms: u64,
+) -> Result<(), LiveSafetyViolation> {
+    validate_live_submission_guards(cfg, runtime, candidate, followup, now_ms)
 }
 
 /// Complete Stage 6.5 fail-closed pre-submission guard evaluated prior to every live broadcast.
@@ -431,6 +719,11 @@ pub fn validate_live_submission_guards(
     followup: Option<&SubmissionFollowup>,
     now_ms: u64,
 ) -> Result<(), LiveSafetyViolation> {
+    // 0. P0-12 CRITICAL INVARIANT: Dry-run runtime state can NEVER pass live broadcast validation!
+    if cfg.broadcast_enabled && runtime.dry_run_state_only {
+        return Err(LiveSafetyViolation::DryRunStateForbiddenForBroadcast);
+    }
+
     // 1. Live envelope + owner balance floor + gas/value ceilings (catches dry_run && broadcast_enabled).
     validate_live_envelope(
         cfg,
@@ -439,37 +732,49 @@ pub fn validate_live_submission_guards(
         U256::from(candidate.max_fee_per_gas_wei),
     )?;
 
-    // 2. Optional strict signer/owner/wallet-cap checks (mandatory when broadcast_enabled && configured).
+    // 2. Mandatory strict signer/owner/wallet-cap checks when broadcast_enabled == true (fail-closed on None!).
     if cfg.broadcast_enabled {
-        if let Some(signer) = runtime.signer_address {
-            if signer != cfg.owner_address {
-                return Err(LiveSafetyViolation::SignerOwnerMismatch {
-                    signer,
-                    expected_owner: cfg.owner_address,
-                });
-            }
-            if let Some(onchain_owner) = runtime.onchain_executor_owner {
-                if onchain_owner != signer {
-                    return Err(LiveSafetyViolation::SignerOwnerMismatch {
-                        signer,
-                        expected_owner: onchain_owner,
-                    });
-                }
-            }
+        let Some(signer) = runtime.signer_address else {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "signer_address",
+                detail: "signer_address must be explicitly verified before broadcast".into(),
+            });
+        };
+        if signer != cfg.owner_address {
+            return Err(LiveSafetyViolation::SignerOwnerMismatch {
+                signer,
+                expected_owner: cfg.owner_address,
+            });
         }
-        if let Some(cap) = runtime.max_wallet_wei {
-            if cap.is_zero() || cap > AUTHORIZED_MAX_WALLET_WEI {
-                return Err(LiveSafetyViolation::InvalidEnvelope(format!(
-                    "max_wallet_wei {cap} outside (0, {AUTHORIZED_MAX_WALLET_WEI}]"
-                )));
-            }
-            if runtime.owner_eth_balance_wei > cap {
-                return Err(LiveSafetyViolation::WalletBalanceExceedsCap {
-                    owner: cfg.owner_address,
-                    balance_wei: runtime.owner_eth_balance_wei,
-                    max_wallet_wei: cap,
-                });
-            }
+        let Some(onchain_owner) = runtime.onchain_executor_owner else {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "onchain_executor_owner",
+                detail: "executor on-chain owner() must be verified before broadcast".into(),
+            });
+        };
+        if onchain_owner != cfg.owner_address || onchain_owner != signer {
+            return Err(LiveSafetyViolation::SignerOwnerMismatch {
+                signer,
+                expected_owner: onchain_owner,
+            });
+        }
+        let Some(cap) = runtime.max_wallet_wei else {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "max_wallet_wei",
+                detail: "explicit wallet cap <= 0.2 ETH is required before broadcast".into(),
+            });
+        };
+        if cap.is_zero() || cap > AUTHORIZED_MAX_WALLET_WEI {
+            return Err(LiveSafetyViolation::InvalidEnvelope(format!(
+                "max_wallet_wei {cap} outside (0, {AUTHORIZED_MAX_WALLET_WEI}]"
+            )));
+        }
+        if runtime.owner_eth_balance_wei > cap {
+            return Err(LiveSafetyViolation::WalletBalanceExceedsCap {
+                owner: cfg.owner_address,
+                balance_wei: runtime.owner_eth_balance_wei,
+                max_wallet_wei: cap,
+            });
         }
     }
 
@@ -493,9 +798,29 @@ pub fn validate_live_submission_guards(
         )));
     }
 
-    // 4. Bounded live session authorization + window + cumulative spend budget.
+    // 4. Bounded live session authorization + mandatory window + spend budget (fail-closed!).
     let worst_gas_cost = U256::from(candidate.gas_limit)
         .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
+    if cfg.broadcast_enabled {
+        if cfg.require_pending_bounded_live_session && runtime.bounded_session_bounds.is_none() {
+            return Err(LiveSafetyViolation::MissingBoundedLiveSession(
+                "broadcast_enabled=true requires explicit bounded_session_bounds".into(),
+            ));
+        }
+        let Some(rem_spend) = runtime.session_remaining_spend_wei else {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "session_remaining_spend_wei",
+                detail: "explicit session remaining spend budget is required before broadcast"
+                    .into(),
+            });
+        };
+        if rem_spend.is_zero() || worst_gas_cost > rem_spend {
+            return Err(LiveSafetyViolation::SessionSpendBudgetExceeded {
+                cumulative_plus_worst_wei: worst_gas_cost,
+                max_spend_wei: rem_spend,
+            });
+        }
+    }
     assert_bounded_live_session_window(
         cfg,
         runtime.bounded_session.as_ref(),
@@ -505,8 +830,15 @@ pub fn validate_live_submission_guards(
         now_ms,
     )?;
 
-    // 5. Coinbase tipper bytecode deployment check (when required and broadcasting live).
-    if cfg.broadcast_enabled {
+    // 5. Verified on-chain coinbase tipper bytecode deployment check (when required and broadcasting live).
+    if cfg.broadcast_enabled && cfg.require_coinbase_tipper_deployed {
+        if !runtime.tipper_bytecode_verified_onchain {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "tipper_bytecode_verified_onchain",
+                detail: "coinbase tipper bytecode must be verified on-chain (not hardcoded default)"
+                    .into(),
+            });
+        }
         assert_coinbase_tipper_deployed(
             cfg,
             &runtime.coinbase_tipper_bytecode,
@@ -514,8 +846,18 @@ pub fn validate_live_submission_guards(
         )?;
     }
 
-    // 6. Standing position safety check.
+    // 6. Verified standing position safety check.
     if !runtime.standing_position_authorized {
+        if cfg.broadcast_enabled
+            && cfg.enforce_standing_position_safety
+            && !runtime.standing_position_verified_clean
+        {
+            return Err(LiveSafetyViolation::MissingVerifiedLiveEvidence {
+                field: "standing_position_verified_clean",
+                detail: "standing positions must be explicitly verified clean before broadcast"
+                    .into(),
+            });
+        }
         standing_position_safety(
             cfg,
             candidate.profit_token,
@@ -524,8 +866,13 @@ pub fn validate_live_submission_guards(
         )?;
     }
 
-    // 7. Realized-PnL / consecutive-loss / balance-drop circuit-breaker kill-switch.
-    if let Some(f) = followup {
+    // 7. Mandatory attached SubmissionFollowup circuit-breaker kill-switch when broadcasting live (`P0-12`).
+    if cfg.broadcast_enabled {
+        let Some(f) = followup else {
+            return Err(LiveSafetyViolation::MissingFollowupCircuitBreaker);
+        };
+        f.check_circuit_breaker()?;
+    } else if let Some(f) = followup {
         f.check_circuit_breaker()?;
     }
 

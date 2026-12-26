@@ -18,21 +18,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use mev_contracts::{
     BoxFuture, CanonicalStateDiff, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock, StreamFrameSnapshot,
-    StreamVenueSnapshot, REBASED_WALL_1X_MAX_GAP_MS,
+    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock, SimulatedCallPayload,
+    StreamFrameSnapshot, StreamVenueSnapshot, REBASED_WALL_1X_MAX_GAP_MS,
 };
 use mev_core::state_stream_journal::disk_writer::discover_journal_segments;
 use mev_core::telemetry::orderflow_journal::{
     decode_orderflow_buffer_with_stats, read_orderflow_journal_dir, OrderflowJournalRecord,
     OrderflowTxSource,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
+use crate::block_feed::header_parse::{
+    parse_address_opt, parse_b256, parse_u128_quantity, parse_u64_quantity,
+};
 use crate::ws_stream::normalize_stream_label;
 
 const LINE_READER_BUF_BYTES: usize = 256 * 1024;
@@ -50,6 +54,16 @@ pub struct ReplayOrderflowOptions {
     pub state_stream_frames_path: Option<PathBuf>,
     /// Path to an `orderflow-journal/` directory or single `segment-*.bin` file.
     pub orderflow_journal_path: Option<PathBuf>,
+    /// Optional explicit path to companion lossless payload JSONL sidecar
+    /// (`orderflow-payloads.jsonl` or `orderflow-journal/payloads.jsonl`) (`G-03`).
+    /// When `None`, auto-discovers sibling `payloads.jsonl` / `orderflow-payloads.jsonl` next to
+    /// `orderflow_journal_path` if present.
+    pub orderflow_payloads_path: Option<PathBuf>,
+    /// When `true`, drops non-StateStream journal records lacking sidecar payload provenance
+    /// instead of emitting empty placeholder payloads (`G-03`). Even when `false`,
+    /// `metrics().payload_provenance_incomplete` is ALWAYS set to `true` if any record lacked
+    /// verified payload provenance.
+    pub require_complete_payload_provenance: bool,
     pub timing_mode: ReplayTimingMode,
     /// Maximum inter-event sleep clamp in `Wall1x` mode (default `12_000` ms).
     pub max_gap_ms: u64,
@@ -78,6 +92,8 @@ impl Default for ReplayOrderflowOptions {
         Self {
             state_stream_frames_path: None,
             orderflow_journal_path: None,
+            orderflow_payloads_path: None,
+            require_complete_payload_provenance: false,
             timing_mode: ReplayTimingMode::Sequential,
             max_gap_ms: REBASED_WALL_1X_MAX_GAP_MS,
             rebased_clock: None,
@@ -102,7 +118,56 @@ pub struct ReplayOrderflowMetrics {
     pub emitted_events: u64,
     pub coalesced_drops: u64,
     pub preempted_frames: u64,
+    /// `true` whenever one or more non-StateStream journal events lacked verified sidecar victim
+    /// payload provenance (`G-03`) — NEVER silently hides empty placeholder payloads!
+    pub payload_provenance_incomplete: bool,
+    pub reconstructed_sidecar_payloads: u64,
+    pub reconstructed_simulated_calls: u64,
+    pub incomplete_payload_provenance_events: u64,
+    pub dropped_incomplete_payload_events: u64,
     pub finished: bool,
+}
+
+/// Companion lossless orderflow payload sidecar record (`orderflow-payloads.jsonl` /
+/// `orderflow-journal/payloads.jsonl`) (`G-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderflowPayloadSidecarRecord {
+    pub source: String,
+    #[serde(alias = "tx_hash", alias = "hash", alias = "hintHash", alias = "hint_hash")]
+    pub tx_hash: String,
+    #[serde(default, alias = "head_block")]
+    pub head_block: Option<u64>,
+    #[serde(default, alias = "target_block")]
+    pub target_block: Option<u64>,
+    #[serde(default, alias = "seen_at_ms")]
+    pub seen_at_ms: Option<u64>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default, alias = "raw_tx", alias = "rawTxHex", alias = "raw_tx_hex")]
+    pub raw_tx: Option<String>,
+    #[serde(default, alias = "simulated_call", alias = "callInput", alias = "call_input")]
+    pub simulated_call: Option<SimulatedCallPayload>,
+    #[serde(default, alias = "hint_json")]
+    pub hint_json: Option<String>,
+    #[serde(default, alias = "order_id")]
+    pub order_id: Option<String>,
+    #[serde(default, alias = "raw_payload")]
+    pub raw_payload: Option<String>,
+    #[serde(default, alias = "logs_json", alias = "mevShareHint", alias = "mev_share_hint")]
+    pub logs_json: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct OrderflowJournalLoadResult {
+    events: Vec<OrderflowEvent>,
+    segments_read: usize,
+    simulated_calls: Vec<SimulatedCallPayload>,
+    reconstructed_sidecar_payloads: u64,
+    incomplete_payload_provenance_events: u64,
+    dropped_incomplete_payload_events: u64,
 }
 
 #[derive(Default)]
@@ -217,6 +282,11 @@ pub struct ReplayOrderflowFeed {
     loaded_ss_frames: u64,
     loaded_journal_events: u64,
     segments_read: usize,
+    payload_provenance_incomplete: bool,
+    reconstructed_sidecar_payloads: u64,
+    reconstructed_simulated_calls: Vec<SimulatedCallPayload>,
+    incomplete_payload_provenance_events: u64,
+    dropped_incomplete_payload_events: u64,
     emitted_seq_overlap: AtomicU64,
     last_emitted_event: bool,
     stopped: Arc<AtomicBool>,
@@ -236,6 +306,10 @@ impl ReplayOrderflowFeed {
         let mut loaded_ss_frames = 0u64;
         let mut loaded_journal_events = 0u64;
         let mut segments_read = 0usize;
+        let mut reconstructed_simulated_calls = Vec::new();
+        let mut reconstructed_sidecar_payloads = 0u64;
+        let mut incomplete_payload_provenance_events = 0u64;
+        let mut dropped_incomplete_payload_events = 0u64;
 
         if let Some(ref ss_path) = options.state_stream_frames_path {
             let (frames, segs) = load_state_stream_frames_bounded(ss_path, &options)?;
@@ -252,10 +326,32 @@ impl ReplayOrderflowFeed {
                 .max_events
                 .map(|m| m.saturating_sub(combined.len()));
             if remaining_cap != Some(0) {
-                let (oj_events, segs) =
+                let loaded =
                     load_orderflow_journal_events(oj_path, &options, remaining_cap)?;
-                segments_read += segs;
-                for ev in oj_events {
+                segments_read += loaded.segments_read;
+                reconstructed_simulated_calls.extend(loaded.simulated_calls);
+                reconstructed_sidecar_payloads += loaded.reconstructed_sidecar_payloads;
+                incomplete_payload_provenance_events += loaded.incomplete_payload_provenance_events;
+                dropped_incomplete_payload_events += loaded.dropped_incomplete_payload_events;
+                for ev in loaded.events {
+                    ord += 1;
+                    loaded_journal_events += 1;
+                    combined.push((ev.received_at_ms, ord, ev));
+                }
+            }
+        } else if let Some(ref sidecar_path) = options.orderflow_payloads_path {
+            let remaining_cap = options
+                .max_events
+                .map(|m| m.saturating_sub(combined.len()));
+            if remaining_cap != Some(0) {
+                let loaded =
+                    load_standalone_sidecar_events(sidecar_path, &options, remaining_cap)?;
+                segments_read += loaded.segments_read;
+                reconstructed_simulated_calls.extend(loaded.simulated_calls);
+                reconstructed_sidecar_payloads += loaded.reconstructed_sidecar_payloads;
+                incomplete_payload_provenance_events += loaded.incomplete_payload_provenance_events;
+                dropped_incomplete_payload_events += loaded.dropped_incomplete_payload_events;
+                for ev in loaded.events {
                     ord += 1;
                     loaded_journal_events += 1;
                     combined.push((ev.received_at_ms, ord, ev));
@@ -269,13 +365,19 @@ impl ReplayOrderflowFeed {
         }
 
         let events: Vec<OrderflowEvent> = combined.into_iter().map(|(_, _, e)| e).collect();
-        Ok(Self::build_from_loaded(
+        let mut feed = Self::build_from_loaded(
             events,
             options,
             loaded_ss_frames,
             loaded_journal_events,
             segments_read,
-        ))
+        );
+        feed.payload_provenance_incomplete = incomplete_payload_provenance_events > 0;
+        feed.reconstructed_sidecar_payloads = reconstructed_sidecar_payloads;
+        feed.reconstructed_simulated_calls = reconstructed_simulated_calls;
+        feed.incomplete_payload_provenance_events = incomplete_payload_provenance_events;
+        feed.dropped_incomplete_payload_events = dropped_incomplete_payload_events;
+        Ok(feed)
     }
 
     /// Constructs a [`ReplayOrderflowFeed`] directly from pre-built events (e.g. deterministic tests).
@@ -333,6 +435,11 @@ impl ReplayOrderflowFeed {
             loaded_ss_frames,
             loaded_journal_events,
             segments_read,
+            payload_provenance_incomplete: false,
+            reconstructed_sidecar_payloads: 0,
+            reconstructed_simulated_calls: Vec::new(),
+            incomplete_payload_provenance_events: 0,
+            dropped_incomplete_payload_events: 0,
             emitted_seq_overlap: AtomicU64::new(0),
             last_emitted_event: false,
             stopped,
@@ -357,6 +464,18 @@ impl ReplayOrderflowFeed {
         self.events.len()
     }
 
+    /// Returns `true` if any replayed non-StateStream journal record lacked full sidecar payload
+    /// provenance (`G-03`).
+    pub fn payload_provenance_incomplete(&self) -> bool {
+        self.payload_provenance_incomplete
+    }
+
+    /// Returns unsigned RPC [`SimulatedCallPayload`]s reconstructed from the companion payload
+    /// sidecar without polluting `OrderflowPayload::PublicMempool { raw_tx }` (`G-03` / `P0-07`).
+    pub fn reconstructed_simulated_calls(&self) -> &[SimulatedCallPayload] {
+        &self.reconstructed_simulated_calls
+    }
+
     pub fn metrics(&self) -> ReplayOrderflowMetrics {
         let emitted = if self.timing_mode == ReplayTimingMode::Wall1x && self.wall1x_latest_wins_preemption {
             self.wall1x_shared.emitted.load(Ordering::Relaxed)
@@ -370,6 +489,11 @@ impl ReplayOrderflowFeed {
             emitted_events: emitted,
             coalesced_drops: self.wall1x_shared.coalesced_drops.load(Ordering::Relaxed),
             preempted_frames: self.wall1x_shared.preempted_frames.load(Ordering::Relaxed),
+            payload_provenance_incomplete: self.payload_provenance_incomplete,
+            reconstructed_sidecar_payloads: self.reconstructed_sidecar_payloads,
+            reconstructed_simulated_calls: self.reconstructed_simulated_calls.len() as u64,
+            incomplete_payload_provenance_events: self.incomplete_payload_provenance_events,
+            dropped_incomplete_payload_events: self.dropped_incomplete_payload_events,
             finished: self.finished,
         }
     }
@@ -760,11 +884,459 @@ fn load_state_stream_frames_bounded(
     Ok((out, segments_read))
 }
 
+fn parse_sidecar_source(raw: &str) -> Option<OrderflowTxSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "public-mempool" | "public_mempool" | "mempool" => Some(OrderflowTxSource::PublicMempool),
+        "mev-blocker" | "mev_blocker" => Some(OrderflowTxSource::MevBlocker),
+        "servo" => Some(OrderflowTxSource::Servo),
+        "mev-share" | "mev_share" => Some(OrderflowTxSource::MevShare),
+        _ => None,
+    }
+}
+
+fn decode_hex_bytes_nonempty(raw: &str) -> Option<Bytes> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if body.is_empty() || !body.len().is_multiple_of(2) {
+        return None;
+    }
+    hex::decode(body).ok().map(Bytes::from)
+}
+
+fn is_meaningful_json_payload(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed != "{}" && trimmed != "[]" && trimmed != "null"
+}
+
+fn parse_sidecar_simulated_call(
+    val: &Value,
+    default_hash: B256,
+    default_target_block: Option<u64>,
+) -> Option<SimulatedCallPayload> {
+    if let Ok(parsed) = serde_json::from_value::<SimulatedCallPayload>(val.clone()) {
+        if !parsed.from.is_zero() && parsed.gas_limit > 0 {
+            return Some(parsed);
+        }
+    }
+    let obj = val.as_object()?;
+    let tx_hash = obj
+        .get("txHash")
+        .or_else(|| obj.get("tx_hash"))
+        .or_else(|| obj.get("hash"))
+        .and_then(Value::as_str)
+        .and_then(|s| parse_b256(s).ok())
+        .unwrap_or(default_hash);
+    let from = obj
+        .get("from")
+        .and_then(Value::as_str)
+        .and_then(parse_address_opt)
+        .filter(|a| !a.is_zero())?;
+    let to = obj
+        .get("to")
+        .and_then(Value::as_str)
+        .and_then(parse_address_opt);
+    let data = match obj.get("data").or_else(|| obj.get("input")) {
+        None | Some(Value::Null) => Bytes::new(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            let body = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))?;
+            if body.is_empty() {
+                Bytes::new()
+            } else if body.len().is_multiple_of(2) {
+                Bytes::from(hex::decode(body).ok()?)
+            } else {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    };
+    let value = match obj.get("value") {
+        None | Some(Value::Null) => U256::ZERO,
+        Some(Value::Number(n)) => U256::from(n.as_u64()?),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                if h.is_empty() {
+                    U256::ZERO
+                } else {
+                    U256::from_str_radix(h, 16).ok()?
+                }
+            } else {
+                U256::from_str_radix(t, 10).ok()?
+            }
+        }
+        Some(_) => return None,
+    };
+    let gas_limit = obj
+        .get("gasLimit")
+        .or_else(|| obj.get("gas_limit"))
+        .or_else(|| obj.get("gas"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => parse_u64_quantity(s).ok(),
+            _ => None,
+        })
+        .filter(|&g| g > 0)?;
+    let max_fee_per_gas_wei = obj
+        .get("maxFeePerGasWei")
+        .or_else(|| obj.get("max_fee_per_gas_wei"))
+        .or_else(|| obj.get("maxFeePerGas"))
+        .or_else(|| obj.get("gasPrice"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64().map(u128::from),
+            Value::String(s) => parse_u128_quantity(s).ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let nonce = obj
+        .get("nonce")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => parse_u64_quantity(s).ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let target_block = obj
+        .get("targetBlock")
+        .or_else(|| obj.get("target_block"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => parse_u64_quantity(s).ok(),
+            _ => None,
+        })
+        .or(default_target_block);
+    Some(SimulatedCallPayload {
+        tx_hash,
+        from,
+        to,
+        data,
+        value,
+        gas_limit,
+        max_fee_per_gas_wei,
+        nonce,
+        target_block,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSidecarPayload {
+    source: OrderflowTxSource,
+    tx_hash: B256,
+    target_block: Option<u64>,
+    seen_at_ms: u64,
+    from: Address,
+    to: Option<Address>,
+    raw_tx: Option<Bytes>,
+    simulated_call: Option<SimulatedCallPayload>,
+    hint_json: Option<String>,
+    order_id: Option<String>,
+    raw_payload: Option<String>,
+    logs_json: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct SidecarPayloadIndex {
+    by_source_and_hash: HashMap<(OrderflowTxSource, B256), ParsedSidecarPayload>,
+    by_hash: HashMap<B256, ParsedSidecarPayload>,
+    ordered: Vec<ParsedSidecarPayload>,
+}
+
+impl SidecarPayloadIndex {
+    fn get(&self, source: OrderflowTxSource, tx_hash: B256) -> Option<&ParsedSidecarPayload> {
+        self.by_source_and_hash
+            .get(&(source, tx_hash))
+            .or_else(|| self.by_hash.get(&tx_hash).filter(|p| p.source == source))
+    }
+}
+
+fn discover_sidecar_path(
+    journal_path: &Path,
+    explicit: Option<&PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = explicit {
+        if !p.exists() {
+            return Err(format!(
+                "orderflow payloads sidecar path does not exist: {}",
+                p.display()
+            ));
+        }
+        return Ok(Some(p.clone()));
+    }
+    let mut candidates = Vec::new();
+    if journal_path.is_dir() {
+        candidates.push(journal_path.join("payloads.jsonl"));
+        candidates.push(journal_path.join("orderflow-payloads.jsonl"));
+        if let Some(parent) = journal_path.parent() {
+            candidates.push(parent.join("orderflow-payloads.jsonl"));
+        }
+    } else if let Some(parent) = journal_path.parent() {
+        candidates.push(parent.join("payloads.jsonl"));
+        candidates.push(parent.join("orderflow-payloads.jsonl"));
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("orderflow-payloads.jsonl"));
+        }
+    }
+    Ok(candidates.into_iter().find(|p| p.is_file()))
+}
+
+fn load_sidecar_payload_index(path: &Path) -> Result<SidecarPayloadIndex, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("open orderflow payload sidecar {} failed: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(LINE_READER_BUF_BYTES, file);
+    let mut line = String::new();
+    let mut index = SidecarPayloadIndex::default();
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read orderflow payload sidecar {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(source) = obj
+            .get("source")
+            .or_else(|| obj.get("stream"))
+            .or_else(|| obj.get("streamName"))
+            .and_then(Value::as_str)
+            .and_then(parse_sidecar_source)
+        else {
+            continue;
+        };
+        let Some(tx_hash) = obj
+            .get("txHash")
+            .or_else(|| obj.get("tx_hash"))
+            .or_else(|| obj.get("hash"))
+            .or_else(|| obj.get("hintHash"))
+            .or_else(|| obj.get("hint_hash"))
+            .and_then(Value::as_str)
+            .and_then(|s| parse_b256(s).ok())
+        else {
+            continue;
+        };
+        let head_block = obj
+            .get("headBlock")
+            .or_else(|| obj.get("head_block"))
+            .and_then(|v| v.as_u64());
+        let target_block = obj
+            .get("targetBlock")
+            .or_else(|| obj.get("target_block"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| head_block.map(|hb| hb.saturating_add(1)));
+        let seen_at_ms = obj
+            .get("seenAtMs")
+            .or_else(|| obj.get("seen_at_ms"))
+            .or_else(|| obj.get("receivedAtMs"))
+            .or_else(|| obj.get("received_at_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let from = obj
+            .get("from")
+            .and_then(Value::as_str)
+            .and_then(parse_address_opt)
+            .unwrap_or(Address::ZERO);
+        let to = obj
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(parse_address_opt);
+        let raw_tx = obj
+            .get("rawTx")
+            .or_else(|| obj.get("raw_tx"))
+            .or_else(|| obj.get("rawTxHex"))
+            .or_else(|| obj.get("raw_tx_hex"))
+            .and_then(Value::as_str)
+            .and_then(decode_hex_bytes_nonempty);
+        let simulated_call = obj
+            .get("simulatedCall")
+            .or_else(|| obj.get("simulated_call"))
+            .or_else(|| obj.get("callInput"))
+            .or_else(|| obj.get("call_input"))
+            .and_then(|v| parse_sidecar_simulated_call(v, tx_hash, target_block));
+        let hint_json = obj
+            .get("hintJson")
+            .or_else(|| obj.get("hint_json"))
+            .or_else(|| obj.get("hint"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                other if !other.is_null() => serde_json::to_string(other).ok(),
+                _ => None,
+            })
+            .filter(|s| is_meaningful_json_payload(s));
+        let order_id = obj
+            .get("orderId")
+            .or_else(|| obj.get("order_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_payload = obj
+            .get("rawPayload")
+            .or_else(|| obj.get("raw_payload"))
+            .or_else(|| obj.get("payload"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                other if !other.is_null() => serde_json::to_string(other).ok(),
+                _ => None,
+            })
+            .filter(|s| is_meaningful_json_payload(s));
+        let logs_json = obj
+            .get("logsJson")
+            .or_else(|| obj.get("logs_json"))
+            .or_else(|| obj.get("mevShareHint"))
+            .or_else(|| obj.get("mev_share_hint"))
+            .or_else(|| obj.get("logs"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                other if !other.is_null() => serde_json::to_string(other).ok(),
+                _ => None,
+            })
+            .filter(|s| is_meaningful_json_payload(s));
+
+        let parsed = ParsedSidecarPayload {
+            source,
+            tx_hash,
+            target_block,
+            seen_at_ms,
+            from,
+            to,
+            raw_tx,
+            simulated_call,
+            hint_json,
+            order_id,
+            raw_payload,
+            logs_json,
+        };
+        index
+            .by_source_and_hash
+            .insert((source, tx_hash), parsed.clone());
+        index.by_hash.insert(tx_hash, parsed.clone());
+        index.ordered.push(parsed);
+    }
+
+    Ok(index)
+}
+
+enum ReconstructedJournalPayload {
+    CompleteEvent(OrderflowStreamKind, OrderflowPayload),
+    CompleteSimulatedCall(SimulatedCallPayload),
+    IncompletePlaceholder(OrderflowStreamKind, OrderflowPayload),
+}
+
+fn reconstruct_journal_payload(
+    source: OrderflowTxSource,
+    tx_hash: B256,
+    target_block: u64,
+    sidecar: Option<&ParsedSidecarPayload>,
+) -> ReconstructedJournalPayload {
+    match source {
+        OrderflowTxSource::PublicMempool => {
+            if let Some(sc) = sidecar {
+                if let Some(ref raw_tx) = sc.raw_tx {
+                    return ReconstructedJournalPayload::CompleteEvent(
+                        OrderflowStreamKind::PublicMempool,
+                        OrderflowPayload::PublicMempool {
+                            tx_hash,
+                            from: sc.from,
+                            to: sc.to,
+                            raw_tx: raw_tx.clone(),
+                        },
+                    );
+                }
+                if let Some(ref sim) = sc.simulated_call {
+                    return ReconstructedJournalPayload::CompleteSimulatedCall(sim.clone());
+                }
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(
+                OrderflowStreamKind::PublicMempool,
+                OrderflowPayload::PublicMempool {
+                    tx_hash,
+                    from: Address::ZERO,
+                    to: None,
+                    raw_tx: Bytes::new(),
+                },
+            )
+        }
+        OrderflowTxSource::MevBlocker => {
+            if let Some(hint_json) = sidecar.and_then(|sc| sc.hint_json.clone()) {
+                return ReconstructedJournalPayload::CompleteEvent(
+                    OrderflowStreamKind::MevBlocker,
+                    OrderflowPayload::MevBlocker { tx_hash, hint_json },
+                );
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(
+                OrderflowStreamKind::MevBlocker,
+                OrderflowPayload::MevBlocker {
+                    tx_hash,
+                    hint_json: "{}".to_string(),
+                },
+            )
+        }
+        OrderflowTxSource::Servo => {
+            if let Some(sc) = sidecar {
+                if let Some(ref raw_payload) = sc.raw_payload {
+                    let order_id = sc
+                        .order_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{tx_hash:#x}"));
+                    return ReconstructedJournalPayload::CompleteEvent(
+                        OrderflowStreamKind::Servo,
+                        OrderflowPayload::Servo {
+                            order_id,
+                            target_block: sc.target_block.unwrap_or(target_block),
+                            raw_payload: raw_payload.clone(),
+                        },
+                    );
+                }
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(
+                OrderflowStreamKind::Servo,
+                OrderflowPayload::Servo {
+                    order_id: format!("{tx_hash:#x}"),
+                    target_block,
+                    raw_payload: "{}".to_string(),
+                },
+            )
+        }
+        OrderflowTxSource::MevShare => {
+            if let Some(logs_json) = sidecar.and_then(|sc| sc.logs_json.clone()) {
+                return ReconstructedJournalPayload::CompleteEvent(
+                    OrderflowStreamKind::MevShare,
+                    OrderflowPayload::MevShare {
+                        hint_hash: tx_hash,
+                        logs_json,
+                    },
+                );
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(
+                OrderflowStreamKind::MevShare,
+                OrderflowPayload::MevShare {
+                    hint_hash: tx_hash,
+                    logs_json: "[]".to_string(),
+                },
+            )
+        }
+    }
+}
+
 fn load_orderflow_journal_events(
     path: &Path,
     options: &ReplayOrderflowOptions,
     max_events: Option<usize>,
-) -> Result<(Vec<OrderflowEvent>, usize), String> {
+) -> Result<OrderflowJournalLoadResult, String> {
     let (records, segs) = if path.is_dir() {
         let stats = read_orderflow_journal_dir(path)?;
         let seg_count = std::fs::read_dir(path)
@@ -786,12 +1358,20 @@ fn load_orderflow_journal_events(
         (stats.records, 1)
     };
 
+    let sidecar_index = match discover_sidecar_path(path, options.orderflow_payloads_path.as_ref())? {
+        Some(sc_path) => Some(load_sidecar_payload_index(&sc_path)?),
+        None => None,
+    };
+
     let filter_stream = options.stream_filter.as_deref().map(normalize_stream_label);
-    let mut out = Vec::new();
+    let mut res = OrderflowJournalLoadResult {
+        segments_read: segs,
+        ..OrderflowJournalLoadResult::default()
+    };
     let mut seq = 0u64;
 
     for rec in records {
-        if max_events.is_some_and(|m| out.len() >= m) {
+        if max_events.is_some_and(|m| res.events.len() >= m) {
             break;
         }
         let OrderflowJournalRecord::TxAdmitted {
@@ -816,54 +1396,105 @@ fn load_orderflow_journal_events(
             continue;
         }
 
-        seq += 1;
         let tx_hash = B256::from(hash);
-        let (stream_kind, payload) = match source {
-            OrderflowTxSource::PublicMempool => (
-                OrderflowStreamKind::PublicMempool,
-                OrderflowPayload::PublicMempool {
-                    tx_hash,
-                    from: Address::ZERO,
-                    to: None,
-                    raw_tx: Bytes::new(),
-                },
-            ),
-            OrderflowTxSource::MevBlocker => (
-                OrderflowStreamKind::MevBlocker,
-                OrderflowPayload::MevBlocker {
-                    tx_hash,
-                    hint_json: "{}".to_string(),
-                },
-            ),
-            OrderflowTxSource::Servo => (
-                OrderflowStreamKind::Servo,
-                OrderflowPayload::Servo {
-                    order_id: format!("{tx_hash:#x}"),
-                    target_block,
-                    raw_payload: "{}".to_string(),
-                },
-            ),
-            OrderflowTxSource::MevShare => (
-                OrderflowStreamKind::MevShare,
-                OrderflowPayload::MevShare {
-                    hint_hash: tx_hash,
-                    logs_json: "[]".to_string(),
-                },
-            ),
-        };
-
-        out.push(OrderflowEvent {
-            stream_kind,
-            stream_name,
-            tier: stream_kind.hot_pool_tier(),
-            connection_epoch: 1,
-            seq,
-            target_block: Some(target_block),
-            received_at_ms: seen_at_ms,
-            payload,
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        });
+        let sidecar = sidecar_index.as_ref().and_then(|idx| idx.get(source, tx_hash));
+        match reconstruct_journal_payload(source, tx_hash, target_block, sidecar) {
+            ReconstructedJournalPayload::CompleteEvent(stream_kind, payload) => {
+                seq += 1;
+                res.reconstructed_sidecar_payloads += 1;
+                res.events.push(OrderflowEvent {
+                    stream_kind,
+                    stream_name,
+                    tier: stream_kind.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: Some(target_block),
+                    received_at_ms: seen_at_ms,
+                    payload,
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                });
+            }
+            ReconstructedJournalPayload::CompleteSimulatedCall(sim) => {
+                res.reconstructed_sidecar_payloads += 1;
+                res.simulated_calls.push(sim);
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(stream_kind, payload) => {
+                res.incomplete_payload_provenance_events += 1;
+                if options.require_complete_payload_provenance {
+                    res.dropped_incomplete_payload_events += 1;
+                    continue;
+                }
+                seq += 1;
+                res.events.push(OrderflowEvent {
+                    stream_kind,
+                    stream_name,
+                    tier: stream_kind.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: Some(target_block),
+                    received_at_ms: seen_at_ms,
+                    payload,
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                });
+            }
+        }
     }
 
-    Ok((out, segs))
+    Ok(res)
+}
+
+fn load_standalone_sidecar_events(
+    path: &Path,
+    options: &ReplayOrderflowOptions,
+    max_events: Option<usize>,
+) -> Result<OrderflowJournalLoadResult, String> {
+    let index = load_sidecar_payload_index(path)?;
+    let filter_stream = options.stream_filter.as_deref().map(normalize_stream_label);
+    let mut res = OrderflowJournalLoadResult {
+        segments_read: 1,
+        ..OrderflowJournalLoadResult::default()
+    };
+    let mut seq = 0u64;
+
+    for sc in &index.ordered {
+        if max_events.is_some_and(|m| res.events.len() >= m) {
+            break;
+        }
+        let target_block = sc.target_block.unwrap_or(0);
+        if options.from_block.is_some_and(|min_b| target_block < min_b)
+            || options.to_block.is_some_and(|max_b| target_block > max_b)
+        {
+            continue;
+        }
+        let stream_name = sc.source.as_str().to_string();
+        if filter_stream.as_ref().is_some_and(|f| f != &stream_name) {
+            continue;
+        }
+        match reconstruct_journal_payload(sc.source, sc.tx_hash, target_block, Some(sc)) {
+            ReconstructedJournalPayload::CompleteEvent(stream_kind, payload) => {
+                seq += 1;
+                res.reconstructed_sidecar_payloads += 1;
+                res.events.push(OrderflowEvent {
+                    stream_kind,
+                    stream_name,
+                    tier: stream_kind.hot_pool_tier(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: (target_block > 0).then_some(target_block),
+                    received_at_ms: sc.seen_at_ms,
+                    payload,
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                });
+            }
+            ReconstructedJournalPayload::CompleteSimulatedCall(sim) => {
+                res.reconstructed_sidecar_payloads += 1;
+                res.simulated_calls.push(sim);
+            }
+            ReconstructedJournalPayload::IncompletePlaceholder(_, _) => {
+                res.incomplete_payload_provenance_events += 1;
+                res.dropped_incomplete_payload_events += 1;
+            }
+        }
+    }
+    Ok(res)
 }

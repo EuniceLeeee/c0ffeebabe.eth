@@ -76,6 +76,10 @@ pub enum CircuitBreakerTripReason {
         observed_wei: U256,
         floor_wei: U256,
     },
+    SpendCapExceeded {
+        cumulative_spend_wei: U256,
+        max_spend_wei: U256,
+    },
     ManualKillSwitch {
         reason: String,
     },
@@ -112,6 +116,13 @@ impl std::fmt::Display for CircuitBreakerTripReason {
             } => write!(
                 f,
                 "owner_balance={observed_wei} below floor={floor_wei}"
+            ),
+            Self::SpendCapExceeded {
+                cumulative_spend_wei,
+                max_spend_wei,
+            } => write!(
+                f,
+                "cumulative_spend_wei={cumulative_spend_wei} exceeded spend_cap_wei={max_spend_wei}"
             ),
             Self::ManualKillSwitch { reason } => write!(f, "manual_kill_switch: {reason}"),
         }
@@ -176,6 +187,8 @@ pub struct FollowupSnapshot {
     pub consecutive_losses: u32,
     pub consecutive_reverts: u32,
     pub cumulative_realized_net_pnl_wei: I256,
+    pub cumulative_committed_spend_wei: U256,
+    pub max_spend_cap_wei: Option<U256>,
     pub baseline_balance_wei: Option<U256>,
     pub latest_balance_wei: Option<U256>,
     pub tripped_reason: Option<CircuitBreakerTripReason>,
@@ -195,6 +208,8 @@ struct FollowupInner {
     consecutive_losses: u32,
     consecutive_reverts: u32,
     cumulative_realized_net_pnl_wei: I256,
+    cumulative_committed_spend_wei: U256,
+    max_spend_cap_wei: Option<U256>,
     baseline_balance_wei: Option<U256>,
     latest_balance_wei: Option<U256>,
     tripped_reason: Option<CircuitBreakerTripReason>,
@@ -225,12 +240,38 @@ impl SubmissionFollowup {
                 consecutive_losses: 0,
                 consecutive_reverts: 0,
                 cumulative_realized_net_pnl_wei: I256::ZERO,
+                cumulative_committed_spend_wei: U256::ZERO,
+                max_spend_cap_wei: None,
                 baseline_balance_wei,
                 latest_balance_wei: baseline_balance_wei,
                 tripped_reason: None,
                 tripped_at_ms: None,
             }),
         }
+    }
+
+    /// Configures an explicit cumulative spend cap (wei) enforced by the circuit-breaker (`P0-12`).
+    pub fn with_spend_cap(self, max_spend_cap_wei: U256) -> Self {
+        self.set_spend_cap(max_spend_cap_wei);
+        self
+    }
+
+    /// Updates the cumulative spend cap (wei) enforced by the circuit-breaker (`P0-12`).
+    pub fn set_spend_cap(&self, max_spend_cap_wei: U256) {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.max_spend_cap_wei = Some(max_spend_cap_wei);
+    }
+
+    /// Records committed spend (on `Submitted` or `RemoteOrderUnknown`) and trips the
+    /// circuit-breaker if the configured spend cap is reached or exceeded (`P0-12`).
+    pub fn record_committed_spend(&self, spent_wei: U256, now_ms: u64) {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.cumulative_committed_spend_wei = g.cumulative_committed_spend_wei.saturating_add(spent_wei);
+        Self::evaluate_breakers_locked(&mut g, now_ms);
+    }
+
+    pub fn cumulative_committed_spend_wei(&self) -> U256 {
+        lock_unpoisoned(&self.inner).cumulative_committed_spend_wei
     }
 
     /// Registers a newly dispatched transaction for receipt/inclusion follow-up.
@@ -421,6 +462,8 @@ impl SubmissionFollowup {
             consecutive_losses: g.consecutive_losses,
             consecutive_reverts: g.consecutive_reverts,
             cumulative_realized_net_pnl_wei: g.cumulative_realized_net_pnl_wei,
+            cumulative_committed_spend_wei: g.cumulative_committed_spend_wei,
+            max_spend_cap_wei: g.max_spend_cap_wei,
             baseline_balance_wei: g.baseline_balance_wei,
             latest_balance_wei: g.latest_balance_wei,
             tripped_reason: g.tripped_reason.clone(),
@@ -462,6 +505,16 @@ impl SubmissionFollowup {
                 g.tripped_reason = Some(CircuitBreakerTripReason::CumulativeLossExceeded {
                     cumulative_net_pnl_wei: g.cumulative_realized_net_pnl_wei,
                     max_loss_wei: g.cfg.max_cumulative_loss_wei,
+                });
+                g.tripped_at_ms = Some(now_ms);
+                return;
+            }
+        }
+        if let Some(cap) = g.max_spend_cap_wei {
+            if !cap.is_zero() && g.cumulative_committed_spend_wei >= cap {
+                g.tripped_reason = Some(CircuitBreakerTripReason::SpendCapExceeded {
+                    cumulative_spend_wei: g.cumulative_committed_spend_wei,
+                    max_spend_wei: cap,
                 });
                 g.tripped_at_ms = Some(now_ms);
                 return;

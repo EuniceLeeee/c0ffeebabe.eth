@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256};
 use mev_contracts::{WaveCandidate, WaveChannelKind};
@@ -33,11 +33,22 @@ pub struct ActiveSubmittedOrder {
     pub shared_state_versions: BTreeMap<String, u64>,
 }
 
-/// Deterministic nonce & replacement-slot coordinator (`#![forbid(unsafe_code)]`).
+/// Single authoritative per-signer nonce allocator & order state machine (`P0-13`).
+pub type NonceManager = SubmitterOrderState;
+
+/// Deterministic nonce & replacement-slot coordinator (`#![forbid(unsafe_code)]`, `P0-13`).
 #[derive(Debug, Default)]
 pub struct SubmitterOrderState {
+    /// Signers whose on-chain pending nonce has been explicitly synced via `sync_onchain_nonce`.
+    synced_signers: BTreeSet<Address>,
     /// On-chain confirmed/pending baseline nonce per signer address.
     next_nonce_by_signer: BTreeMap<Address, u64>,
+    /// Confirmed nonce floor per signer (`confirmed_nonce + 1` or synced pending floor).
+    confirmed_floor_by_signer: BTreeMap<Address, u64>,
+    /// Currently in-flight allocated nonces per signer awaiting confirmation or definite drop.
+    in_flight_nonces_by_signer: BTreeMap<Address, BTreeSet<u64>>,
+    /// Definitively dropped nonces eligible for safe gap-filling reuse (`>= confirmed_floor`).
+    dropped_reusable_nonces_by_signer: BTreeMap<Address, BTreeSet<u64>>,
     /// Pinned nonce per `(signer, target_block, logical_replacement_uuid)` so Wave 2 replacement
     /// reuses the EXACT same nonce and can NEVER double-execute on-chain.
     pinned_nonces: BTreeMap<(Address, u64, String), u64>,
@@ -56,42 +67,216 @@ impl SubmitterOrderState {
         Self::default()
     }
 
-    /// Synchronizes the known on-chain pending nonce for `signer` (never moves backwards unless forced).
+    /// Returns `true` iff `sync_onchain_nonce` (or `set_onchain_nonce`) has been called for `signer`.
+    pub fn is_nonce_synced(&self, signer: Address) -> bool {
+        self.synced_signers.contains(&signer)
+    }
+
+    /// Returns the currently tracked next nonce baseline for `signer`, if synced/initialized.
+    pub fn next_nonce(&self, signer: Address) -> Option<u64> {
+        self.next_nonce_by_signer.get(&signer).copied()
+    }
+
+    /// Returns currently tracked in-flight nonces for `signer`.
+    pub fn in_flight_nonces(&self, signer: Address) -> Vec<u64> {
+        self.in_flight_nonces_by_signer
+            .get(&signer)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Synchronizes the known on-chain pending nonce for `signer` (`P0-13`).
+    ///
+    /// Marks `signer` synced, prunes in-flight/reusable/pinned nonces strictly below
+    /// `onchain_pending_nonce`, and supports clean restart / pending-tx recovery when no
+    /// higher local nonces remain in-flight.
     pub fn sync_onchain_nonce(&mut self, signer: Address, onchain_pending_nonce: u64) {
-        let entry = self.next_nonce_by_signer.entry(signer).or_insert(0);
-        if onchain_pending_nonce > *entry {
+        self.synced_signers.insert(signer);
+        let floor = self.confirmed_floor_by_signer.entry(signer).or_insert(0);
+        if onchain_pending_nonce > *floor {
+            *floor = onchain_pending_nonce;
+        }
+        if let Some(in_flight) = self.in_flight_nonces_by_signer.get_mut(&signer) {
+            in_flight.retain(|&n| n >= onchain_pending_nonce);
+        }
+        if let Some(reusable) = self.dropped_reusable_nonces_by_signer.get_mut(&signer) {
+            reusable.retain(|&n| n >= onchain_pending_nonce);
+        }
+        self.pinned_nonces
+            .retain(|(s, _, _), n| *s != signer || *n >= onchain_pending_nonce);
+
+        let has_higher_in_flight = self
+            .in_flight_nonces_by_signer
+            .get(&signer)
+            .is_some_and(|s| !s.is_empty());
+        let entry = self.next_nonce_by_signer.entry(signer).or_insert(onchain_pending_nonce);
+        if !has_higher_in_flight || onchain_pending_nonce > *entry {
             *entry = onchain_pending_nonce;
         }
     }
 
     /// Forces an exact on-chain nonce baseline (e.g. after reorg/startup reset).
     pub fn set_onchain_nonce(&mut self, signer: Address, nonce: u64) {
+        self.synced_signers.insert(signer);
+        self.confirmed_floor_by_signer.insert(signer, nonce);
         self.next_nonce_by_signer.insert(signer, nonce);
+        self.in_flight_nonces_by_signer.remove(&signer);
+        self.dropped_reusable_nonces_by_signer.remove(&signer);
+        self.pinned_nonces.retain(|(s, _, _), _| *s != signer);
     }
 
-    /// Allocates or reuses the exact nonce for `(signer, candidate.target_block, candidate.logical_replacement_uuid)`.
-    ///
-    /// - If a nonce is already pinned for this `(signer, target_block, logical_replacement_uuid)` (e.g. Wave 2
-    ///   replacement), returns the SAME nonce so both waves compete on the same nonce and cannot double-execute.
-    /// - Otherwise uses `candidate.nonce` if non-zero and `>= baseline`, or allocates monotonically from baseline.
-    pub fn allocate_nonce(&mut self, signer: Address, candidate: &WaveCandidate) -> u64 {
+    /// Authoritative nonce allocation supporting `candidate.nonce == 0` auto-assignment,
+    /// replacement-slot nonce reuse, and fail-closed unsynced rejection in live broadcast mode (`P0-13`).
+    pub fn try_allocate_nonce(
+        &mut self,
+        signer: Address,
+        candidate: &WaveCandidate,
+        require_synced: bool,
+    ) -> Result<u64, String> {
+        if require_synced && !self.synced_signers.contains(&signer) {
+            return Err(format!(
+                "nonce_not_synced: sync_onchain_nonce must be called for {signer:#x} before live broadcast"
+            ));
+        }
+
         let key = (
             signer,
             candidate.target_block,
             candidate.logical_replacement_uuid.clone(),
         );
         if let Some(&pinned) = self.pinned_nonces.get(&key) {
-            return pinned;
+            self.in_flight_nonces_by_signer
+                .entry(signer)
+                .or_default()
+                .insert(pinned);
+            return Ok(pinned);
         }
-        let next = self.next_nonce_by_signer.entry(signer).or_insert(0);
-        let chosen = if candidate.nonce >= *next {
-            candidate.nonce
-        } else {
+
+        // Reuse the lowest definitively dropped nonce (gap fill) when auto-allocating (`nonce == 0`)
+        // or when the candidate nonce is at or below the dropped hole.
+        let floor = self
+            .confirmed_floor_by_signer
+            .get(&signer)
+            .copied()
+            .unwrap_or(0);
+        if let Some(reusable) = self.dropped_reusable_nonces_by_signer.get_mut(&signer) {
+            reusable.retain(|&n| n >= floor);
+            if let Some(&hole) = reusable.iter().next() {
+                if candidate.nonce == 0 || candidate.nonce <= hole {
+                    reusable.remove(&hole);
+                    self.in_flight_nonces_by_signer
+                        .entry(signer)
+                        .or_default()
+                        .insert(hole);
+                    self.pinned_nonces.insert(key, hole);
+                    return Ok(hole);
+                }
+            }
+        }
+
+        let next = self.next_nonce_by_signer.entry(signer).or_insert(floor);
+        if *next < floor {
+            *next = floor;
+        }
+        let chosen = if candidate.nonce == 0 || candidate.nonce < *next {
             *next
+        } else {
+            candidate.nonce
         };
         *next = chosen.saturating_add(1);
+        self.in_flight_nonces_by_signer
+            .entry(signer)
+            .or_default()
+            .insert(chosen);
         self.pinned_nonces.insert(key, chosen);
-        chosen
+        Ok(chosen)
+    }
+
+    /// Allocates or reuses the exact nonce for `(signer, candidate.target_block, candidate.logical_replacement_uuid)`.
+    ///
+    /// Delegates to [`Self::try_allocate_nonce`] with `require_synced = false` for dry-run / legacy callers.
+    pub fn allocate_nonce(&mut self, signer: Address, candidate: &WaveCandidate) -> u64 {
+        self.try_allocate_nonce(signer, candidate, false)
+            .unwrap_or(candidate.nonce)
+    }
+
+    /// Records on-chain confirmation of `nonce` for `signer`, advancing confirmed/next nonce floors
+    /// and pruning superseded pinned slots (`P0-13`).
+    pub fn on_tx_confirmed(&mut self, signer: Address, nonce: u64) {
+        let next_floor = nonce.saturating_add(1);
+        if let Some(in_flight) = self.in_flight_nonces_by_signer.get_mut(&signer) {
+            in_flight.retain(|&n| n >= next_floor);
+        }
+        if let Some(reusable) = self.dropped_reusable_nonces_by_signer.get_mut(&signer) {
+            reusable.retain(|&n| n >= next_floor);
+        }
+        let floor = self.confirmed_floor_by_signer.entry(signer).or_insert(0);
+        if next_floor > *floor {
+            *floor = next_floor;
+        }
+        let next = self.next_nonce_by_signer.entry(signer).or_insert(0);
+        if next_floor > *next {
+            *next = next_floor;
+        }
+        self.pinned_nonces
+            .retain(|(s, _, _), n| *s != signer || *n >= next_floor);
+    }
+
+    /// Records definite pre-send abort or confirmed rejection of `nonce` for `signer` (`P0-13`).
+    ///
+    /// Preserves R-15 safety: if any active order with `nonce` is marked `remote_order_unknown`,
+    /// the nonce is NOT recycled! Otherwise cleanly rolls back the top nonce or queues it for
+    /// gap-filling reuse so rejected candidates never permanently leak nonces.
+    pub fn on_tx_dropped(&mut self, signer: Address, nonce: u64) {
+        // R-15: NEVER release a nonce held by an active confirmed or uncertain remote order!
+        let still_held_active = self
+            .active_submitted
+            .values()
+            .any(|o| o.nonce == nonce);
+        if still_held_active {
+            return;
+        }
+
+        if let Some(in_flight) = self.in_flight_nonces_by_signer.get_mut(&signer) {
+            in_flight.remove(&nonce);
+        }
+        self.pinned_nonces
+            .retain(|(s, _, _), n| !(*s == signer && *n == nonce));
+
+        let floor = self
+            .confirmed_floor_by_signer
+            .get(&signer)
+            .copied()
+            .unwrap_or(0);
+        if nonce < floor {
+            return;
+        }
+
+        let has_higher_in_flight = self
+            .in_flight_nonces_by_signer
+            .get(&signer)
+            .is_some_and(|s| s.iter().any(|&n| n >= nonce));
+
+        let next = self.next_nonce_by_signer.entry(signer).or_insert(floor);
+        if !has_higher_in_flight && *next == nonce.saturating_add(1) {
+            *next = nonce;
+            // Collapse any contiguous dropped nonces sitting directly below `*next`.
+            if let Some(reusable) = self.dropped_reusable_nonces_by_signer.get_mut(&signer) {
+                while *next > floor {
+                    let prev = *next - 1;
+                    if reusable.remove(&prev) {
+                        *next = prev;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.dropped_reusable_nonces_by_signer
+                .entry(signer)
+                .or_default()
+                .insert(nonce);
+        }
     }
 
     /// Returns the effective `cancel_gen` for `logical_replacement_uuid`, incorporating any higher

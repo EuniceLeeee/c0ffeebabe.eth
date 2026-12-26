@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
     BoxFuture, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
@@ -29,7 +29,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::connect_async_tls_with_config;
 
-use crate::block_feed::header_parse::{parse_address_opt, parse_u64_quantity};
+use crate::block_feed::header_parse::{parse_address_opt, parse_b256, parse_u64_quantity};
 use crate::ws_stream::{
     build_tls_connector, ensure_rustls_crypto_provider, wait_or_shutdown,
     DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_RECONNECT_BASE_MS, DEFAULT_RECONNECT_MAX_MS,
@@ -83,6 +83,28 @@ impl Default for ClaimFeedConfig {
     }
 }
 
+/// Canonical Ethereum log identity used for fork-safe Claim deduplication & reorg revocation (`P1-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClaimLogIdentity {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub tx_hash: B256,
+    pub log_index: u64,
+}
+
+/// Structured Ethereum log trigger event (including `block_hash`, `tx_hash`, `log_index`, and
+/// `removed: true` reorg revocation flag) feeding [`ClaimOrderflowFeed`] (`P1-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimLogTriggerEvent {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub tx_hash: B256,
+    pub log_index: u64,
+    pub target_block: u64,
+    pub addresses: Vec<Address>,
+    pub removed: bool,
+}
+
 /// Telemetry counters for [`ClaimOrderflowFeed`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimFeedMetrics {
@@ -94,6 +116,8 @@ pub struct ClaimFeedMetrics {
     pub claims_queued: u64,
     pub duplicates_dropped: u64,
     pub stale_cancelled: u64,
+    pub removed_logs_processed: u64,
+    pub reorg_revocations: u64,
     pub emitted: u64,
 }
 
@@ -142,14 +166,30 @@ impl ClaimIndex {
     }
 }
 
+struct QueuedClaimEvent {
+    event: OrderflowEvent,
+    block_hash: B256,
+    log_id: Option<ClaimLogIdentity>,
+}
+
+struct ActiveClaimToken {
+    block_hash: B256,
+    log_id: Option<ClaimLogIdentity>,
+    token: Arc<AtomicBool>,
+}
+
 struct ClaimShared {
     clock: Arc<dyn RuntimeClock>,
     index: ClaimIndex,
     emit_all_on_empty_touches: bool,
     high_watermark: usize,
-    queue: Mutex<VecDeque<OrderflowEvent>>,
-    emitted_by_block: Mutex<HashMap<u64, HashSet<String>>>,
-    active_tokens_by_block: Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
+    queue: Mutex<VecDeque<QueuedClaimEvent>>,
+    /// Log-level deduplication keyed by `(block_number, block_hash, tx_hash, log_index)` (`P1-06`).
+    seen_logs: Mutex<HashSet<ClaimLogIdentity>>,
+    /// Per-`(target_block, block_hash)` emitted claim IDs so alternate forks at the same height
+    /// are NEVER mis-deduped against a reorged fork (`P1-06`).
+    emitted_by_block_and_hash: Mutex<HashMap<(u64, B256), HashSet<String>>>,
+    active_tokens_by_block: Mutex<HashMap<u64, Vec<ActiveClaimToken>>>,
     event_notify: Arc<Notify>,
     stopped: Arc<AtomicBool>,
     ws_connected: AtomicBool,
@@ -159,6 +199,8 @@ struct ClaimShared {
     claims_queued: AtomicU64,
     duplicates_dropped: AtomicU64,
     stale_cancelled: AtomicU64,
+    removed_logs_processed: AtomicU64,
+    reorg_revocations: AtomicU64,
     emitted: AtomicU64,
 }
 
@@ -167,12 +209,12 @@ impl ClaimShared {
         {
             let mut q = lock_ok(&self.queue);
             let mut kept = VecDeque::with_capacity(q.len());
-            while let Some(ev) = q.pop_front() {
-                if ev.target_block.is_some_and(|tb| tb < min_target_block) {
-                    ev.cancel_token.store(true, Ordering::Release);
+            while let Some(item) = q.pop_front() {
+                if item.event.target_block.is_some_and(|tb| tb < min_target_block) {
+                    item.event.cancel_token.store(true, Ordering::Release);
                     self.stale_cancelled.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    kept.push_back(ev);
+                    kept.push_back(item);
                 }
             }
             *q = kept;
@@ -186,8 +228,8 @@ impl ClaimShared {
                 .collect();
             for k in old_keys {
                 if let Some(list) = tokens.remove(&k) {
-                    for tok in list {
-                        if !tok.swap(true, Ordering::AcqRel) {
+                    for entry in list {
+                        if !entry.token.swap(true, Ordering::AcqRel) {
                             self.stale_cancelled.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -195,14 +237,112 @@ impl ClaimShared {
             }
         }
         {
-            let mut seen = lock_ok(&self.emitted_by_block);
-            seen.retain(|&tb, _| tb >= min_target_block);
+            let mut seen = lock_ok(&self.emitted_by_block_and_hash);
+            seen.retain(|&(tb, _), _| tb >= min_target_block);
+        }
+        {
+            let min_log_block = min_target_block.saturating_sub(1);
+            let mut seen_logs = lock_ok(&self.seen_logs);
+            seen_logs.retain(|id| id.block_number >= min_log_block);
         }
     }
 
-    fn trigger_for_target_block(
+    /// Explicitly handles `removed: true` logs or block-hash reorg revocation (`P1-06`):
+    /// evicts prior dedup state and cancels queued/active claim triggers associated with
+    /// `block_hash` / `log_id` WITHOUT affecting an alternate fork at the same height!
+    fn revoke_by_log_or_block_hash(
+        &self,
+        block_hash: B256,
+        log_id: Option<ClaimLogIdentity>,
+        target_block_opt: Option<u64>,
+    ) -> usize {
+        self.removed_logs_processed.fetch_add(1, Ordering::Relaxed);
+        let mut revoked_tokens = 0usize;
+
+        let matches_target = |item_hash: B256, item_log: Option<ClaimLogIdentity>| -> bool {
+            if !block_hash.is_zero() {
+                item_hash == block_hash
+            } else if let (Some(expected), Some(actual)) = (log_id, item_log) {
+                expected == actual
+            } else {
+                false
+            }
+        };
+
+        // 1. Evict & cancel queued (not yet popped) claim events from the removed fork/log.
+        {
+            let mut q = lock_ok(&self.queue);
+            let mut kept = VecDeque::with_capacity(q.len());
+            while let Some(item) = q.pop_front() {
+                let block_matches = target_block_opt
+                    .is_none_or(|tb| item.event.target_block == Some(tb));
+                if block_matches && matches_target(item.block_hash, item.log_id) {
+                    if !item.event.cancel_token.swap(true, Ordering::AcqRel) {
+                        self.stale_cancelled.fetch_add(1, Ordering::Relaxed);
+                        revoked_tokens += 1;
+                    }
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *q = kept;
+        }
+
+        // 2. Cancel already-emitted in-flight claim tokens from the removed fork/log.
+        {
+            let mut tokens = lock_ok(&self.active_tokens_by_block);
+            for (&tb, list) in tokens.iter_mut() {
+                if target_block_opt.is_some_and(|expected_tb| tb != expected_tb) {
+                    continue;
+                }
+                list.retain(|entry| {
+                    if matches_target(entry.block_hash, entry.log_id) {
+                        if !entry.token.swap(true, Ordering::AcqRel) {
+                            self.stale_cancelled.fetch_add(1, Ordering::Relaxed);
+                            revoked_tokens += 1;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            tokens.retain(|_, list| !list.is_empty());
+        }
+
+        // 3. Evict dedup records for the removed block_hash / log_id so re-orged forks never collide!
+        {
+            let mut seen_logs = lock_ok(&self.seen_logs);
+            if let Some(id) = log_id {
+                seen_logs.remove(&id);
+            }
+            if !block_hash.is_zero() {
+                seen_logs.retain(|id| id.block_hash != block_hash);
+            }
+        }
+        {
+            let mut emitted = lock_ok(&self.emitted_by_block_and_hash);
+            if !block_hash.is_zero() {
+                emitted.retain(|&(tb, bh), _| {
+                    !(bh == block_hash && target_block_opt.is_none_or(|t| t == tb))
+                });
+            } else if let Some(tb) = target_block_opt {
+                emitted.remove(&(tb, B256::ZERO));
+            }
+        }
+
+        if revoked_tokens > 0 {
+            self.reorg_revocations
+                .fetch_add(revoked_tokens as u64, Ordering::Relaxed);
+        }
+        revoked_tokens
+    }
+
+    fn trigger_for_target_block_with_identity(
         &self,
         target_block: u64,
+        block_hash: B256,
+        log_id: Option<ClaimLogIdentity>,
         touched_addresses: &[Address],
         now_ms: u64,
     ) -> usize {
@@ -210,6 +350,16 @@ impl ClaimShared {
             return 0;
         }
         self.triggers_received.fetch_add(1, Ordering::Relaxed);
+
+        // Log-level dedup including `block_hash`, `block_number`, `tx_hash`, `log_index` (`P1-06`).
+        if let Some(id) = log_id {
+            let mut seen_logs = lock_ok(&self.seen_logs);
+            if !seen_logs.insert(id) {
+                self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+        }
+
         self.cancel_blocks_below(target_block);
 
         let mut matched_indices = BTreeSet::new();
@@ -235,9 +385,11 @@ impl ClaimShared {
         let mut added = 0usize;
         for idx in matched_indices {
             let (claim_id, target_contract) = &self.index.claims[idx];
+            // Key claim emission dedup by `(target_block, block_hash, claim_id)` so an alternate
+            // fork at the same height (`block_hash_b != block_hash_a`) is NEVER mis-deduped (`P1-06`).
             let is_new = {
-                let mut seen = lock_ok(&self.emitted_by_block);
-                seen.entry(target_block)
+                let mut seen = lock_ok(&self.emitted_by_block_and_hash);
+                seen.entry((target_block, block_hash))
                     .or_default()
                     .insert(claim_id.clone())
             };
@@ -266,17 +418,25 @@ impl ClaimShared {
             lock_ok(&self.active_tokens_by_block)
                 .entry(target_block)
                 .or_default()
-                .push(cancel_token);
+                .push(ActiveClaimToken {
+                    block_hash,
+                    log_id,
+                    token: cancel_token,
+                });
             {
                 let mut q = lock_ok(&self.queue);
                 while q.len() >= self.high_watermark {
                     if let Some(stale) = q.pop_front() {
-                        stale.cancel_token.store(true, Ordering::Release);
+                        stale.event.cancel_token.store(true, Ordering::Release);
                     } else {
                         break;
                     }
                 }
-                q.push_back(ev);
+                q.push_back(QueuedClaimEvent {
+                    event: ev,
+                    block_hash,
+                    log_id,
+                });
             }
             self.claims_queued.fetch_add(1, Ordering::Relaxed);
             added += 1;
@@ -287,22 +447,65 @@ impl ClaimShared {
         added
     }
 
+    fn trigger_for_target_block(
+        &self,
+        target_block: u64,
+        touched_addresses: &[Address],
+        now_ms: u64,
+    ) -> usize {
+        self.trigger_for_target_block_with_identity(
+            target_block,
+            B256::ZERO,
+            None,
+            touched_addresses,
+            now_ms,
+        )
+    }
+
+    fn trigger_log_event(&self, event: &ClaimLogTriggerEvent, now_ms: u64) -> usize {
+        let log_id = (!event.block_hash.is_zero() || !event.tx_hash.is_zero()).then_some(
+            ClaimLogIdentity {
+                block_number: event.block_number,
+                block_hash: event.block_hash,
+                tx_hash: event.tx_hash,
+                log_index: event.log_index,
+            },
+        );
+        if event.removed {
+            let target_opt = (event.target_block > 0).then_some(event.target_block);
+            self.revoke_by_log_or_block_hash(event.block_hash, log_id, target_opt);
+            return 0;
+        }
+        let target_block = if event.target_block > 0 {
+            event.target_block
+        } else {
+            event.block_number.saturating_add(1)
+        };
+        self.trigger_for_target_block_with_identity(
+            target_block,
+            event.block_hash,
+            log_id,
+            &event.addresses,
+            now_ms,
+        )
+    }
+
     fn try_pop(&self) -> Option<OrderflowEvent> {
         let mut q = lock_ok(&self.queue);
-        let ev = q.pop_front()?;
+        let item = q.pop_front()?;
         self.emitted.fetch_add(1, Ordering::Relaxed);
-        Some(ev)
+        Some(item.event)
     }
 
     fn clear_and_cancel(&self) {
         let mut q = lock_ok(&self.queue);
-        while let Some(ev) = q.pop_front() {
-            ev.cancel_token.store(true, Ordering::Release);
+        while let Some(item) = q.pop_front() {
+            item.event.cancel_token.store(true, Ordering::Release);
         }
         let mut tokens = lock_ok(&self.active_tokens_by_block);
         for list in tokens.values() {
-            for tok in list {
-                tok.store(true, Ordering::Release);
+            for entry in list {
+                entry.token.store(true, Ordering::Release);
             }
         }
         tokens.clear();
@@ -318,6 +521,8 @@ impl ClaimShared {
             claims_queued: self.claims_queued.load(Ordering::Relaxed),
             duplicates_dropped: self.duplicates_dropped.load(Ordering::Relaxed),
             stale_cancelled: self.stale_cancelled.load(Ordering::Relaxed),
+            removed_logs_processed: self.removed_logs_processed.load(Ordering::Relaxed),
+            reorg_revocations: self.reorg_revocations.load(Ordering::Relaxed),
             emitted: self.emitted.load(Ordering::Relaxed),
         }
     }
@@ -351,6 +556,22 @@ impl ClaimTriggerHandle {
         self.shared
             .trigger_for_target_block(target_block, touched_addresses, now_ms)
     }
+
+    /// Processes a fork-aware Ethereum log event (with `block_hash`, `tx_hash`, `log_index`, and
+    /// `removed: true` reorg revocation) (`P1-06`).
+    pub fn notify_log_event(&self, event: &ClaimLogTriggerEvent) -> usize {
+        let now_ms = self.shared.clock.now_unix_ms();
+        self.shared.trigger_log_event(event, now_ms)
+    }
+
+    /// Explicitly revokes/cancels all queued & active claim triggers originating from `block_hash`
+    /// and evicts its deduplication entries (`P1-06`).
+    pub fn revoke_block_hash(&self, block_hash: B256) -> usize {
+        if block_hash.is_zero() {
+            return 0;
+        }
+        self.shared.revoke_by_log_or_block_hash(block_hash, None, None)
+    }
 }
 
 /// Head / `ClaimTouchBindings`-driven Claim `OrderflowFeed` preserving payload `target_block`.
@@ -375,7 +596,8 @@ impl ClaimOrderflowFeed {
             emit_all_on_empty_touches: config.emit_all_on_empty_touches,
             high_watermark,
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
-            emitted_by_block: Mutex::new(HashMap::new()),
+            seen_logs: Mutex::new(HashSet::new()),
+            emitted_by_block_and_hash: Mutex::new(HashMap::new()),
             active_tokens_by_block: Mutex::new(HashMap::new()),
             event_notify: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -386,6 +608,8 @@ impl ClaimOrderflowFeed {
             claims_queued: AtomicU64::new(0),
             duplicates_dropped: AtomicU64::new(0),
             stale_cancelled: AtomicU64::new(0),
+            removed_logs_processed: AtomicU64::new(0),
+            reorg_revocations: AtomicU64::new(0),
             emitted: AtomicU64::new(0),
         });
         Self {
@@ -723,18 +947,53 @@ fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) 
         return;
     };
 
+    let block_number = res_obj
+        .get("blockNumber")
+        .or_else(|| res_obj.get("block_number"))
+        .and_then(value_to_pos_u64)
+        .unwrap_or(0);
     // Preserve explicit `targetBlock` / `target_block`, or derive `blockNumber + 1` from an eth_subscribe log!
     let target_block = res_obj
         .get("targetBlock")
         .or_else(|| res_obj.get("target_block"))
         .and_then(value_to_pos_u64)
-        .or_else(|| {
-            res_obj
-                .get("blockNumber")
-                .or_else(|| res_obj.get("block_number"))
-                .and_then(value_to_pos_u64)
-                .map(|b| b.saturating_add(1))
+        .or_else(|| (block_number > 0).then(|| block_number.saturating_add(1)));
+
+    let block_hash = res_obj
+        .get("blockHash")
+        .or_else(|| res_obj.get("block_hash"))
+        .and_then(Value::as_str)
+        .and_then(|s| parse_b256(s).ok())
+        .unwrap_or(B256::ZERO);
+    let tx_hash = res_obj
+        .get("transactionHash")
+        .or_else(|| res_obj.get("transaction_hash"))
+        .or_else(|| res_obj.get("txHash"))
+        .or_else(|| res_obj.get("tx_hash"))
+        .and_then(Value::as_str)
+        .and_then(|s| parse_b256(s).ok())
+        .unwrap_or(B256::ZERO);
+    let log_index = res_obj
+        .get("logIndex")
+        .or_else(|| res_obj.get("log_index"))
+        .and_then(value_to_u64_any)
+        .unwrap_or(0);
+    let removed = res_obj
+        .get("removed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if removed {
+        let log_id = (!block_hash.is_zero() || !tx_hash.is_zero()).then_some(ClaimLogIdentity {
+            block_number,
+            block_hash,
+            tx_hash,
+            log_index,
         });
+        let _ = shared.revoke_by_log_or_block_hash(block_hash, log_id, target_block);
+        return;
+    }
+
     let Some(tb) = target_block else {
         return;
     };
@@ -757,7 +1016,28 @@ fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) 
         }
     }
     let now_ms = shared.clock.now_unix_ms();
-    let _ = shared.trigger_for_target_block(tb, &addrs, now_ms);
+    let event = ClaimLogTriggerEvent {
+        block_number: if block_number > 0 {
+            block_number
+        } else {
+            tb.saturating_sub(1)
+        },
+        block_hash,
+        tx_hash,
+        log_index,
+        target_block: tb,
+        addresses: addrs,
+        removed: false,
+    };
+    let _ = shared.trigger_log_event(&event, now_ms);
+}
+
+fn value_to_u64_any(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => parse_u64_quantity(s).ok(),
+        _ => None,
+    }
 }
 
 fn value_to_pos_u64(v: &Value) -> Option<u64> {

@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
     BoxFuture, HotPoolAdmissionConfig, HotPoolTier, OrderflowEvent, OrderflowFeed,
-    OrderflowPayload, OrderflowStreamKind, RuntimeClock,
+    OrderflowPayload, OrderflowStreamKind, PublicMempoolTxPayload, RuntimeClock,
+    SimulatedCallPayload,
 };
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -28,7 +29,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::connect_async_tls_with_config;
 
-use crate::block_feed::header_parse::{is_loopback_url, parse_address_opt, parse_b256};
+use crate::block_feed::header_parse::{
+    is_loopback_url, parse_address_opt, parse_b256, parse_u128_quantity, parse_u64_quantity,
+};
 use crate::ws_stream::{
     build_http_rustls_client, build_tls_connector, ensure_rustls_crypto_provider,
     wait_or_shutdown, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_RECONNECT_BASE_MS,
@@ -107,11 +110,15 @@ pub struct PublicMempoolFeedMetrics {
     pub filtered_dropped: u64,
     pub admitted: u64,
     pub emitted: u64,
+    pub simulated_calls_captured: u64,
+    pub invalid_payloads_dropped: u64,
     pub dropped_high_watermark: u64,
     pub dropped_semaphore_saturated: u64,
     pub dropped_high_priority_active: u64,
     pub current_queue_len: usize,
 }
+
+type SimulatedCallSink = Arc<dyn Fn(SimulatedCallPayload) + Send + Sync>;
 
 struct MempoolSharedState {
     clock: Arc<dyn RuntimeClock>,
@@ -122,6 +129,8 @@ struct MempoolSharedState {
     watched_to: Option<HashSet<Address>>,
     high_priority_active: Option<Arc<AtomicUsize>>,
     queue: Mutex<VecDeque<OrderflowEvent>>,
+    simulated_calls: Mutex<VecDeque<SimulatedCallPayload>>,
+    simulated_call_sink: Mutex<Option<SimulatedCallSink>>,
     seen_ring: Mutex<(VecDeque<B256>, HashSet<B256>)>,
     event_notify: Arc<Notify>,
     stopped: Arc<AtomicBool>,
@@ -137,6 +146,8 @@ struct MempoolSharedState {
     filtered_dropped: AtomicU64,
     admitted: AtomicU64,
     emitted: AtomicU64,
+    simulated_calls_captured: AtomicU64,
+    invalid_payloads_dropped: AtomicU64,
     dropped_high_watermark: AtomicU64,
     dropped_semaphore_saturated: AtomicU64,
     dropped_high_priority_active: AtomicU64,
@@ -166,18 +177,21 @@ impl MempoolSharedState {
                 .is_some_and(|c| c.load(Ordering::Acquire) > 0)
     }
 
-    fn try_admit_tx(
-        &self,
-        tx_hash: B256,
-        from: Address,
-        to: Option<Address>,
-        raw_tx: Bytes,
-        received_at_ms: u64,
-    ) -> bool {
+    fn try_admit_payload(&self, payload: PublicMempoolTxPayload, received_at_ms: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
         self.raw_received.fetch_add(1, Ordering::Relaxed);
+
+        let tx_hash = payload.tx_hash();
+        let to = payload.to_address();
+
+        // P0-07 fail-closed: NEVER admit an empty raw_tx into OrderflowPayload::PublicMempool!
+        if matches!(&payload, PublicMempoolTxPayload::RawTx { raw_tx, .. } if raw_tx.is_empty()) {
+            self.invalid_payloads_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
 
         // Deduplicate by tx_hash in bounded FIFO set.
         {
@@ -210,41 +224,88 @@ impl MempoolSharedState {
             return false;
         }
 
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
-        let ev = OrderflowEvent {
-            stream_kind: OrderflowStreamKind::PublicMempool,
-            stream_name: "public-mempool".into(),
-            tier: HotPoolTier::BestEffortMempool,
-            connection_epoch: epoch,
-            seq,
-            target_block: None,
-            received_at_ms,
-            payload: OrderflowPayload::PublicMempool {
+        match payload {
+            PublicMempoolTxPayload::RawTx {
+                tx_hash,
+                from,
+                to,
+                raw_tx,
+            } => {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
+                let ev = OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::PublicMempool,
+                    stream_name: "public-mempool".into(),
+                    tier: HotPoolTier::BestEffortMempool,
+                    connection_epoch: epoch,
+                    seq,
+                    target_block: None,
+                    received_at_ms,
+                    payload: OrderflowPayload::PublicMempool {
+                        tx_hash,
+                        from,
+                        to,
+                        raw_tx,
+                    },
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                };
+
+                {
+                    let mut q = lock_ok(&self.queue);
+                    // High-watermark drop of oldest stale pending txs so mempool bursts stay bounded!
+                    while q.len() >= self.high_watermark {
+                        if let Some(stale) = q.pop_front() {
+                            stale.cancel_token.store(true, Ordering::Release);
+                            self.dropped_high_watermark.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            break;
+                        }
+                    }
+                    q.push_back(ev);
+                }
+                self.admitted.fetch_add(1, Ordering::Relaxed);
+                self.event_notify.notify_one();
+                true
+            }
+            PublicMempoolTxPayload::SimulatedCall(call) => {
+                // P0-07: Unsigned RPC tx objects are strictly separated from RawTx and NEVER
+                // shoved into `OrderflowPayload::PublicMempool { raw_tx }`.
+                {
+                    let mut calls = lock_ok(&self.simulated_calls);
+                    while calls.len() >= self.high_watermark {
+                        let _ = calls.pop_front();
+                        self.dropped_high_watermark.fetch_add(1, Ordering::Relaxed);
+                    }
+                    calls.push_back(call.clone());
+                }
+                let sink_opt = lock_ok(&self.simulated_call_sink).clone();
+                if let Some(sink) = sink_opt {
+                    sink(call);
+                }
+                self.simulated_calls_captured
+                    .fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+
+    fn try_admit_tx(
+        &self,
+        tx_hash: B256,
+        from: Address,
+        to: Option<Address>,
+        raw_tx: Bytes,
+        received_at_ms: u64,
+    ) -> bool {
+        self.try_admit_payload(
+            PublicMempoolTxPayload::RawTx {
                 tx_hash,
                 from,
                 to,
                 raw_tx,
             },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        };
-
-        {
-            let mut q = lock_ok(&self.queue);
-            // High-watermark drop of oldest stale pending txs so mempool bursts stay bounded!
-            while q.len() >= self.high_watermark {
-                if let Some(stale) = q.pop_front() {
-                    stale.cancel_token.store(true, Ordering::Release);
-                    self.dropped_high_watermark.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    break;
-                }
-            }
-            q.push_back(ev);
-        }
-        self.admitted.fetch_add(1, Ordering::Relaxed);
-        self.event_notify.notify_one();
-        true
+            received_at_ms,
+        )
     }
 
     fn try_pop(&self) -> Option<OrderflowEvent> {
@@ -274,6 +335,8 @@ impl MempoolSharedState {
             filtered_dropped: self.filtered_dropped.load(Ordering::Relaxed),
             admitted: self.admitted.load(Ordering::Relaxed),
             emitted: self.emitted.load(Ordering::Relaxed),
+            simulated_calls_captured: self.simulated_calls_captured.load(Ordering::Relaxed),
+            invalid_payloads_dropped: self.invalid_payloads_dropped.load(Ordering::Relaxed),
             dropped_high_watermark: self.dropped_high_watermark.load(Ordering::Relaxed),
             dropped_semaphore_saturated: self.dropped_semaphore_saturated.load(Ordering::Relaxed),
             dropped_high_priority_active: self
@@ -322,6 +385,8 @@ impl PublicMempoolOrderflowFeed {
             watched_to: config.watched_to_addresses.clone(),
             high_priority_active: config.high_priority_active.clone(),
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
+            simulated_calls: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
+            simulated_call_sink: Mutex::new(None),
             seen_ring: Mutex::new((VecDeque::new(), HashSet::new())),
             event_notify: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -337,6 +402,8 @@ impl PublicMempoolOrderflowFeed {
             filtered_dropped: AtomicU64::new(0),
             admitted: AtomicU64::new(0),
             emitted: AtomicU64::new(0),
+            simulated_calls_captured: AtomicU64::new(0),
+            invalid_payloads_dropped: AtomicU64::new(0),
             dropped_high_watermark: AtomicU64::new(0),
             dropped_semaphore_saturated: AtomicU64::new(0),
             dropped_high_priority_active: AtomicU64::new(0),
@@ -379,7 +446,8 @@ impl PublicMempoolOrderflowFeed {
         self.shared.metrics()
     }
 
-    /// Directly pushes a parsed pending transaction through R-29 admission (useful for local/stress tests).
+    /// Directly pushes a signed pending transaction through R-29 admission (useful for local/stress tests).
+    /// Fails closed (returns `false`) if `raw_tx` is empty (`P0-07`).
     pub fn ingest_pending_tx(
         &self,
         tx_hash: B256,
@@ -390,6 +458,49 @@ impl PublicMempoolOrderflowFeed {
     ) -> bool {
         self.shared
             .try_admit_tx(tx_hash, from, to, raw_tx, received_at_ms)
+    }
+
+    /// Directly pushes a strictly discriminated [`PublicMempoolTxPayload`] (`RawTx` or `SimulatedCall`) (`P0-07`).
+    pub fn ingest_pending_payload(
+        &self,
+        payload: PublicMempoolTxPayload,
+        received_at_ms: u64,
+    ) -> bool {
+        self.shared.try_admit_payload(payload, received_at_ms)
+    }
+
+    /// Parses a raw RPC pending transaction JSON object using [`parse_pending_tx_payload`] and admits it (`P0-07`).
+    /// Returns the parsed discriminated payload on valid `RawTx` or `SimulatedCall`, or `None` if rejected.
+    pub fn ingest_rpc_tx_object(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+        received_at_ms: u64,
+    ) -> Option<PublicMempoolTxPayload> {
+        let Some(payload) = parse_pending_tx_payload(obj) else {
+            self.shared
+                .invalid_payloads_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let admitted = self
+            .shared
+            .try_admit_payload(payload.clone(), received_at_ms);
+        admitted.then_some(payload)
+    }
+
+    /// Registers an optional observer callback invoked whenever an unsigned RPC tx object is
+    /// classified as [`SimulatedCallPayload`] (`P0-07`).
+    pub fn with_simulated_call_sink<F>(self, sink: F) -> Self
+    where
+        F: Fn(SimulatedCallPayload) + Send + Sync + 'static,
+    {
+        *lock_ok(&self.shared.simulated_call_sink) = Some(Arc::new(sink));
+        self
+    }
+
+    /// Drains all buffered unsigned RPC [`SimulatedCallPayload`]s captured by this feed (`P0-07`).
+    pub fn drain_simulated_calls(&self) -> Vec<SimulatedCallPayload> {
+        lock_ok(&self.shared.simulated_calls).drain(..).collect()
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -721,8 +832,12 @@ fn handle_mempool_message(
     let now_ms = shared.clock.now_unix_ms();
 
     if let Some(tx_obj) = result.as_object() {
-        if let Some((tx_hash, from, to, raw_tx)) = parse_pending_tx_object(tx_obj) {
-            shared.try_admit_tx(tx_hash, from, to, raw_tx, now_ms);
+        if let Some(payload) = parse_pending_tx_payload(tx_obj) {
+            shared.try_admit_payload(payload, now_ms);
+        } else {
+            shared
+                .invalid_payloads_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
         return;
     }
@@ -766,55 +881,162 @@ fn handle_mempool_message(
                     return;
                 };
                 if let Some(tx_obj) = val.get("result").and_then(Value::as_object) {
-                    if let Some((h, from, to, raw_tx)) = parse_pending_tx_object(tx_obj) {
+                    if let Some(payload) = parse_pending_tx_payload(tx_obj) {
                         let ts = shared_c.clock.now_unix_ms();
-                        shared_c.try_admit_tx(h, from, to, raw_tx, ts);
+                        shared_c.try_admit_payload(payload, ts);
+                    } else {
+                        shared_c
+                            .invalid_payloads_dropped
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
         } else {
-            shared.try_admit_tx(tx_hash, Address::ZERO, None, Bytes::new(), now_ms);
+            // P0-07 fail-closed: hash-only notification without loopback EL RPC cannot yield
+            // either signed RLP `RawTx` or a valid `SimulatedCall`; drop instead of emitting empty `raw_tx`!
+            shared
+                .invalid_payloads_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn parse_pending_tx_object(
+/// Strictly classifies an Ethereum RPC pending transaction object (`P0-07`):
+///
+/// 1. Emits [`PublicMempoolTxPayload::RawTx`] ONLY when real non-empty signed RLP bytes exist
+///    in `"raw"` or `"rawTx"` — NEVER shoving plain RPC `"input"` / `"data"` calldata into `raw_tx`!
+/// 2. When `"raw"`/`"rawTx"` is absent or empty, emits [`PublicMempoolTxPayload::SimulatedCall`]
+///    if valid RPC call fields (`from`, `gas`/`gasLimit`, optional `to`/`input`/`value`/`nonce`) exist.
+/// 3. Rejects (`None`) malformed or hollow objects where neither is valid.
+pub fn parse_pending_tx_payload(
     obj: &serde_json::Map<String, Value>,
-) -> Option<(B256, Address, Option<Address>, Bytes)> {
+) -> Option<PublicMempoolTxPayload> {
     let tx_hash = obj
         .get("hash")
         .and_then(Value::as_str)
         .and_then(|s| parse_b256(s).ok())?;
-    let from = obj
+    let from_opt = obj
         .get("from")
         .and_then(Value::as_str)
-        .and_then(parse_address_opt)
-        .unwrap_or(Address::ZERO);
+        .and_then(parse_address_opt);
     let to = obj
         .get("to")
         .and_then(Value::as_str)
         .and_then(parse_address_opt);
-    let raw_hex = obj
-        .get("raw")
-        .or_else(|| obj.get("rawTx"))
-        .or_else(|| obj.get("input"))
-        .or_else(|| obj.get("data"))
-        .and_then(Value::as_str)
-        .unwrap_or("0x");
-    let raw_tx = decode_hex_bytes(raw_hex);
-    Some((tx_hash, from, to, raw_tx))
+
+    // 1. Check ONLY real signed RLP bytes (`raw` / `rawTx`), NEVER `input` / `data`!
+    if let Some(raw_val) = obj.get("raw").or_else(|| obj.get("rawTx")) {
+        if let Some(raw_str) = raw_val.as_str() {
+            if let Some(raw_tx) = decode_hex_bytes_strict(raw_str) {
+                if !raw_tx.is_empty() {
+                    return Some(PublicMempoolTxPayload::RawTx {
+                        tx_hash,
+                        from: from_opt.unwrap_or(Address::ZERO),
+                        to,
+                        raw_tx,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to explicit `SimulatedCall` ONLY when a valid unsigned RPC tx object is present.
+    let from = from_opt.filter(|a| !a.is_zero())?;
+    let data = match obj.get("input").or_else(|| obj.get("data")) {
+        None | Some(Value::Null) => Bytes::new(),
+        Some(Value::String(s)) => decode_hex_bytes_strict(s)?,
+        Some(_) => return None,
+    };
+    let value = match obj.get("value") {
+        None | Some(Value::Null) => U256::ZERO,
+        Some(v) => parse_u256_value(v)?,
+    };
+    let gas_limit = obj
+        .get("gas")
+        .or_else(|| obj.get("gasLimit"))
+        .and_then(parse_u64_value)
+        .filter(|&g| g > 0)?;
+    let max_fee_per_gas_wei = match obj.get("maxFeePerGas").or_else(|| obj.get("gasPrice")) {
+        None | Some(Value::Null) => 0u128,
+        Some(v) => parse_u128_value(v)?,
+    };
+    let nonce = match obj.get("nonce") {
+        None | Some(Value::Null) => 0u64,
+        Some(v) => parse_u64_value(v)?,
+    };
+    let target_block = obj
+        .get("targetBlock")
+        .or_else(|| obj.get("target_block"))
+        .and_then(parse_u64_value)
+        .filter(|&b| b > 0);
+
+    // Reject hollow objects that have neither recipient, calldata, nor value.
+    if to.is_none() && data.is_empty() && value.is_zero() {
+        return None;
+    }
+
+    Some(PublicMempoolTxPayload::SimulatedCall(SimulatedCallPayload {
+        tx_hash,
+        from,
+        to,
+        data,
+        value,
+        gas_limit,
+        max_fee_per_gas_wei,
+        nonce,
+        target_block,
+    }))
 }
 
-fn decode_hex_bytes(raw: &str) -> Bytes {
-    let body = raw
-        .trim()
+fn decode_hex_bytes_strict(raw: &str) -> Option<Bytes> {
+    let trimmed = raw.trim();
+    let body = trimmed
         .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or(raw.trim());
-    if body.is_empty() || !body.len().is_multiple_of(2) {
-        return Bytes::new();
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if body.is_empty() {
+        return Some(Bytes::new());
     }
-    hex::decode(body).map(Bytes::from).unwrap_or_default()
+    if !body.len().is_multiple_of(2) {
+        return None;
+    }
+    hex::decode(body).ok().map(Bytes::from)
+}
+
+fn parse_u64_value(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => parse_u64_quantity(s).ok(),
+        _ => None,
+    }
+}
+
+fn parse_u128_value(v: &Value) -> Option<u128> {
+    match v {
+        Value::Number(n) => n.as_u64().map(u128::from),
+        Value::String(s) => parse_u128_quantity(s).ok(),
+        _ => None,
+    }
+}
+
+fn parse_u256_value(v: &Value) -> Option<U256> {
+    match v {
+        Value::Number(n) => n.as_u64().map(U256::from),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(hex_body) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                if hex_body.is_empty() {
+                    return Some(U256::ZERO);
+                }
+                U256::from_str_radix(hex_body, 16).ok()
+            } else {
+                U256::from_str_radix(trimmed, 10).ok()
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_sub_ack(raw: &str) -> Option<String> {
