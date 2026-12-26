@@ -545,6 +545,9 @@ pub fn verify_declarative_claim_proof(
     if quoted_surplus.sign() != Sign::Plus {
         return Err("claim proof gate: claim proof requires positive quoted surplus".to_string());
     }
+    if rounding_raw_units.sign() == Sign::Minus {
+        return Err("claim proof gate: rounding_raw_units cannot be negative".to_string());
+    }
     if &request.id != res_id {
         return Err("claim proof gate: claim proof request/result id mismatch".to_string());
     }
@@ -568,10 +571,7 @@ pub fn verify_declarative_claim_proof(
     let actor_low = fast_lower_address(executor)?;
     let out_low = fast_lower_address(token_out)?;
     let effects = res_effects.ok_or_else(|| "claim proof gate: missing effects".to_string())?;
-    let token_deltas = effects
-        .token_deltas
-        .as_ref()
-        .ok_or_else(|| "claim proof gate: claim proof missing observed tokenDeltas".to_string())?;
+    let token_deltas = effects.require_token_deltas()?;
 
     let mut other_set = IndexSet::new();
     for tok in other_tokens {
@@ -591,19 +591,18 @@ pub fn verify_declarative_claim_proof(
     };
 
     if out_low != ZERO_ADDRESS {
-        let out_rows: Vec<&BigInt> = token_deltas
-            .iter()
-            .filter_map(|row| {
-                let rt = fast_lower_address(&row.token).ok()?;
-                let ra = fast_lower_address(&row.account).ok()?;
-                if rt == out_low && ra == actor_low {
-                    Some(&row.delta)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if out_rows.len() != 1 || !matches_with_rounding(out_rows[0], quoted_surplus) {
+        let mut out_rows = Vec::new();
+        for row in token_deltas {
+            let rt = fast_lower_address(&row.token)?;
+            let ra = fast_lower_address(&row.account)?;
+            if rt == out_low && ra == actor_low {
+                out_rows.push(&row.delta);
+            }
+        }
+        if out_rows.len() != 1
+            || out_rows[0].sign() != Sign::Plus
+            || !matches_with_rounding(out_rows[0], quoted_surplus)
+        {
             return Err("claim proof gate: claim proof output delta mismatch".to_string());
         }
     }
@@ -627,38 +626,50 @@ pub fn verify_declarative_claim_proof(
             ));
         }
     }
-    if let Some(ref native_deltas) = effects.native_deltas {
-        if out_low == ZERO_ADDRESS {
-            let nat_rows: Vec<&BigInt> = native_deltas
-                .iter()
-                .filter_map(|row| {
-                    if fast_lower_address(&row.account).ok()? == actor_low {
-                        Some(&row.delta)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if nat_rows.len() != 1 || !matches_with_rounding(nat_rows[0], quoted_surplus) {
-                return Err("claim proof gate: native claim proof output delta mismatch".to_string());
+    if out_low == ZERO_ADDRESS {
+        // P0-19: Native ETH claims MUST explicitly observe and prove an actual matching
+        // positive native ETH delta for the executor — NEVER pass when `native_deltas` is None!
+        if !sim_req.observe.contains(&EffectObservationKind::NativeDelta) {
+            return Err(
+                "claim proof gate: native ETH claim proof request must observe native-delta"
+                    .to_string(),
+            );
+        }
+        let native_deltas = effects.require_native_deltas()?;
+        let mut nat_rows = Vec::new();
+        for row in native_deltas {
+            let ra = fast_lower_address(&row.account)?;
+            if ra == actor_low {
+                nat_rows.push(&row.delta);
+            } else if row.delta != BigInt::from(0u8) {
+                return Err(
+                    "claim proof gate: claim proof forbids unexpected native ETH side effect"
+                        .to_string(),
+                );
             }
-        } else {
-            for row in native_deltas {
-                let ra = fast_lower_address(&row.account)?;
-                let d = &row.delta;
-                if ra == actor_low {
-                    if *d > BigInt::from(0u8) {
-                        return Err(
-                            "claim proof gate: claim proof forbids positive native ETH side effect"
-                                .to_string(),
-                        );
-                    }
-                } else if *d != BigInt::from(0u8) {
+        }
+        if nat_rows.len() != 1
+            || nat_rows[0].sign() != Sign::Plus
+            || !matches_with_rounding(nat_rows[0], quoted_surplus)
+        {
+            return Err("claim proof gate: native claim proof output delta mismatch".to_string());
+        }
+    } else if let Some(ref native_deltas) = effects.native_deltas {
+        for row in native_deltas {
+            let ra = fast_lower_address(&row.account)?;
+            let d = &row.delta;
+            if ra == actor_low {
+                if *d > BigInt::from(0u8) {
                     return Err(
-                        "claim proof gate: claim proof forbids unexpected native ETH side effect"
+                        "claim proof gate: claim proof forbids positive native ETH side effect"
                             .to_string(),
                     );
                 }
+            } else if *d != BigInt::from(0u8) {
+                return Err(
+                    "claim proof gate: claim proof forbids unexpected native ETH side effect"
+                        .to_string(),
+                );
             }
         }
     }

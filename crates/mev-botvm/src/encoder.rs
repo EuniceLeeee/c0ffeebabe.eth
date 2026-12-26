@@ -120,38 +120,38 @@ pub fn uint24_to_bytes(n: usize) -> Result<[u8; 3], String> {
     ])
 }
 
-fn bigint_to_fixed_be<const N: usize>(n: &BigInt) -> [u8; N] {
-    let (_, raw) = n.to_bytes_be();
-    let mut out = [0u8; N];
-    if raw.len() >= N {
-        out.copy_from_slice(&raw[raw.len() - N..]);
-    } else {
-        out[N - raw.len()..].copy_from_slice(&raw);
+fn bigint_to_fixed_be<const N: usize>(n: &BigInt) -> Result<[u8; N], String> {
+    if n.sign() == Sign::Minus {
+        return Err(format!("uint{} negative: {n}", N * 8));
     }
-    out
+    let (_, raw) = n.to_bytes_be();
+    if raw.len() > N {
+        return Err(format!("uint{} overflow: {n}", N * 8));
+    }
+    let mut out = [0u8; N];
+    out[N - raw.len()..].copy_from_slice(&raw);
+    Ok(out)
 }
 
 pub fn uint96_to_bytes(n: &BigInt) -> Result<[u8; 12], String> {
-    let max_u96 = (BigInt::from(1u8) << 96u32) - BigInt::from(1u8);
-    if n.sign() == Sign::Minus || n > &max_u96 {
-        return Err("uint96 overflow".to_string());
-    }
-    Ok(bigint_to_fixed_be::<12>(n))
+    bigint_to_fixed_be::<12>(n).map_err(|_| "uint96 overflow".to_string())
 }
 
 pub fn uint128_to_bytes(n: &BigInt) -> Result<[u8; 16], String> {
-    let max_u128 = (BigInt::from(1u8) << 128u32) - BigInt::from(1u8);
-    if n.sign() == Sign::Minus || n > &max_u128 {
-        return Err("uint128 overflow".to_string());
-    }
-    Ok(bigint_to_fixed_be::<16>(n))
+    bigint_to_fixed_be::<16>(n).map_err(|_| "uint128 overflow".to_string())
 }
 
 pub fn uint256_to_bytes(n: &BigInt) -> Result<[u8; 32], String> {
-    if n.sign() == Sign::Minus {
-        return Err(format!("uint256 negative: {n}"));
-    }
-    Ok(bigint_to_fixed_be::<32>(n))
+    bigint_to_fixed_be::<32>(n)
+}
+
+/// Strictly checks `0 <= n < 2^256 - 1` and returns `n + 1` without wrapping/truncating (`P0-12`).
+pub fn checked_uint256_add_one(n: &BigInt) -> Result<BigInt, String> {
+    let _ = uint256_to_bytes(n)?;
+    let next = n + BigInt::from(1u8);
+    let _ = uint256_to_bytes(&next)
+        .map_err(|_| format!("uint256 overflow on (amount + 1): {n}"))?;
+    Ok(next)
 }
 
 pub fn address_to_bytes(addr: &str) -> Result<[u8; 20], String> {

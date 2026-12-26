@@ -2,7 +2,7 @@
 //!
 //! - Compiles `SelectorNativeFamilyBundle` + `LoadedSelectorProgram` into `CompiledDeclarativeValues`
 //!   and `BoundRuntimeMath` (`runtimeMath` + `math`).
-//! - Builds BotVM `RuntimeAmountProgram` bytes & `execSubscript(bytes)` calldata for probe/quote/execution.
+//! - Builds declarative [`DeclarativeRuntimeAmountProgram`] bytes & `execSubscript(bytes)` calldata for probe/quote/execution.
 //! - Executes real EVM calls & BotVM `execSubscript` single-leg quotes on `revm` with
 //!   `RevmWitnessInspector` slot/account witnessing, classifying every outcome via
 //!   `mev_revm::exec_facts::ExecFact` and stamping time strictly via `mev_contracts::RuntimeClock`.
@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 
 use crate::declarative_execution::{
-    BoundRuntimeMath, DeclarativeExecutionOptions, RuntimeAmountProgram, RuntimeMathModel,
-    RuntimeMathModelOp, RuntimeMathOp, RuntimeMathOperand, ZERO_ADDRESS,
+    BoundRuntimeMath, DeclarativeExecutionOptions, DeclarativeRuntimeAmountProgram,
+    RuntimeMathModel, RuntimeMathModelOp, RuntimeMathOp, RuntimeMathOperand, ZERO_ADDRESS,
     build_declarative_execution_program, exec_subscript_calldata, fast_balance_of_calldata,
     hex_to_bytes_strict, runtime_program_script,
 };
@@ -241,12 +241,12 @@ impl CompiledSelectorProgramRuntime {
         })
     }
 
-    /// Build the BotVM `RuntimeAmountProgram` for this program given a bound environment.
+    /// Build the declarative [`DeclarativeRuntimeAmountProgram`] for this program given a bound environment.
     pub fn build_execution_program(
         &self,
         input: &IndexMap<String, DeclVal>,
         extra_options: Option<&DeclarativeExecutionOptions>,
-    ) -> Result<RuntimeAmountProgram, String> {
+    ) -> Result<DeclarativeRuntimeAmountProgram, String> {
         let exec = self
             .execution_def
             .as_ref()
@@ -679,6 +679,7 @@ where
         .map_err(|e| format!("zero address: {e}"))?;
 
     // Seed executor balance with `amount_in` of `token_in`.
+    // P1-01: NEVER mask ERC-20 `balanceOf` REVM read errors as 0 or prior balance!
     let pre_out: U256 = if token_out == zero_addr {
         overlay
             .basic(executor)
@@ -686,7 +687,8 @@ where
             .map(|info| info.balance)
             .unwrap_or(U256::ZERO)
     } else {
-        read_erc20_balance_revm(db, block, token_out, executor, clock).unwrap_or(U256::ZERO)
+        read_erc20_balance_revm(db, block, token_out, executor, clock)
+            .map_err(|e| format!("IndeterminateBalanceRead(pre_out): {e}"))?
     };
 
     let pre_in: U256 = if token_in == zero_addr {
@@ -702,7 +704,7 @@ where
         discover_erc20_balance_slot(db, block, token_in, executor, clock)
     {
         let cur_bal = read_erc20_balance_revm(db, block, token_in, executor, clock)
-            .unwrap_or(U256::ZERO);
+            .map_err(|e| format!("IndeterminateBalanceRead(pre_in): {e}"))?;
         let seeded = cur_bal.saturating_add(amount_in);
         overlay
             .insert_account_storage(slot_addr, slot_key, seeded)
@@ -765,6 +767,8 @@ where
             let gas_used = exec_res.tx_gas_used();
             match exec_res {
                 ExecutionResult::Success { .. } => {
+                    // P1-01: Propagate explicit `IndeterminateBalanceRead` on post-swap
+                    // `balanceOf` read failure instead of silently substituting `pre_out`/`pre_in`.
                     let post_out = if token_out == zero_addr {
                         overlay
                             .basic(executor)
@@ -773,7 +777,7 @@ where
                             .unwrap_or(U256::ZERO)
                     } else {
                         read_erc20_balance_revm(&overlay, block, token_out, executor, clock)
-                            .unwrap_or(pre_out)
+                            .map_err(|e| format!("IndeterminateBalanceRead(post_out): {e}"))?
                     };
                     let post_in = if token_in == zero_addr {
                         overlay
@@ -783,7 +787,7 @@ where
                             .unwrap_or(U256::ZERO)
                     } else {
                         read_erc20_balance_revm(&overlay, block, token_in, executor, clock)
-                            .unwrap_or(pre_in)
+                            .map_err(|e| format!("IndeterminateBalanceRead(post_in): {e}"))?
                     };
                     let delta = post_out.saturating_sub(pre_out);
                     let spent = pre_in.saturating_sub(post_in);

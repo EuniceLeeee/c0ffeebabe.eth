@@ -13,8 +13,10 @@ use crate::encoder::hex_to_bytes;
 use crate::runtime_amount_program::checksum_address;
 use crate::types::{BribePaymentMode, ResolvedParam, ResolvedPlan, ResolvedPlanNode};
 use crate::v4_dynamic_compiler::LegInputMode;
+use alloy_primitives::Address;
 use indexmap::IndexMap;
-use num_bigint::BigInt;
+use mev_contracts::BlockSnapshot;
+use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,6 +91,94 @@ fn can_pay_bribe_via_coinbase(mode: BribePaymentMode, profit_token: &str) -> boo
 
 fn resources_disjoint(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
     a.is_disjoint(b)
+}
+
+/// Builds `CLAIM_EXIT` screening edges directly from the unified canonical [`BlockSnapshot`]
+/// (`StaticTopology` + `QuoteOverlay::quotes`), guaranteeing Claim exit path selection reads
+/// the exact same per-block quote map, topology, standing-position exclusions, and disabled /
+/// removed edge sets as swap-cycle enumeration (`D9` + Claim Unity).
+pub fn exit_edges_from_block_snapshot(
+    snapshot: &BlockSnapshot,
+    extra_disabled_edge_ids: Option<&BTreeSet<String>>,
+) -> Vec<ExitScreenEdge> {
+    let topo = &snapshot.static_topology;
+    let overlay = &snapshot.quote_overlay;
+    let mut edges = Vec::new();
+    for rec in &topo.edges {
+        if rec.is_standby
+            || rec.leaves_standing_position
+            || topo.standby_edge_ids.contains(&rec.edge_id)
+            || overlay.disabled_edge_ids.contains(&rec.edge_id)
+            || overlay.removed_edge_ids.contains(&rec.edge_id)
+            || extra_disabled_edge_ids.is_some_and(|d| d.contains(&rec.edge_id))
+            || rec.token_in == rec.token_out
+        {
+            continue;
+        }
+        let Some(quote) = overlay.quotes.get(&rec.edge_id) else {
+            continue;
+        };
+        if quote.amount_in_raw.is_zero() || quote.amount_out_raw.is_zero() {
+            continue;
+        }
+        let amount_in =
+            BigInt::from_bytes_be(Sign::Plus, &quote.amount_in_raw.to_be_bytes::<32>());
+        let amount_out =
+            BigInt::from_bytes_be(Sign::Plus, &quote.amount_out_raw.to_be_bytes::<32>());
+        let mut resources = BTreeSet::new();
+        let inst_low = rec.instance_key.to_ascii_lowercase();
+        if !inst_low.is_empty() {
+            resources.insert(inst_low.clone());
+        }
+        if !rec.state_resource_key.is_empty() {
+            resources.insert(rec.state_resource_key.to_ascii_lowercase());
+        }
+        if !rec.pool_address.is_zero() {
+            resources.insert(format!("{:#x}", rec.pool_address));
+        }
+        for r in &rec.conflict_resources {
+            if !r.is_empty() {
+                resources.insert(r.to_ascii_lowercase());
+            }
+        }
+        edges.push(ExitScreenEdge {
+            edge_id: rec.edge_id.clone(),
+            token_in: format!("{:#x}", rec.token_in),
+            token_out: format!("{:#x}", rec.token_out),
+            amount_in,
+            amount_out,
+            instance_key: inst_low,
+            resources,
+            leaves_standing_position: rec.leaves_standing_position,
+        });
+    }
+    edges
+}
+
+/// Values `raw_amount` of `token` in WETH wei using the unified [`BlockSnapshot`]'s
+/// `quote_overlay.token_to_weth_ratios` (`D9` + Claim Unity).
+pub fn value_token_in_weth_from_block_snapshot(
+    snapshot: &BlockSnapshot,
+    token: &str,
+    raw_amount: &BigInt,
+) -> Option<BigInt> {
+    let zero = BigInt::from(0u8);
+    if raw_amount <= &zero {
+        return None;
+    }
+    let (addr, _): (Address, String) = checksum_address(token).ok()?;
+    if format!("{addr:#x}").eq_ignore_ascii_case(WETH_LOWER) {
+        return Some(raw_amount.clone());
+    }
+    let rate = snapshot
+        .quote_overlay
+        .token_to_weth_ratios
+        .get(&addr)
+        .filter(|r| r.is_valid())?;
+    let num = BigInt::from(rate.num.clone());
+    let den = BigInt::from(rate.den.clone());
+    let valued = (raw_amount * num) / den;
+    (valued > zero).then_some(valued)
 }
 
 /// Chooses candidate `CLAIM_EXIT` exit paths (`T -> S` where `S ∈ settlement_tokens`)

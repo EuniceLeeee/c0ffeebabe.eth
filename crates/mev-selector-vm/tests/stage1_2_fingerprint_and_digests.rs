@@ -14,10 +14,11 @@ use mev_selector_vm::domains::{
     parse_selector_native_funding_definition, validate_declarative_credit_domain,
     verify_declarative_claim_proof, verify_eip712_typed_data,
 };
+use mev_selector_vm::execution::{DeclarativeRuntimeAmountProgram, RuntimeAmountProgram};
 use mev_selector_vm::identity::L1FamilyFingerprint;
 use mev_selector_vm::request_program::{
-    AdapterRequestResult, CanonicalSource, ObservedEffects, RequestResultCompletion, TokenDelta,
-    TrustedTransportProvenance,
+    AdapterRequestResult, CanonicalSource, NativeDelta, ObservedEffects, RequestResultCompletion,
+    TokenDelta, TrustedTransportProvenance,
 };
 use num_bigint::BigInt;
 use secp256k1::{Message, Secp256k1, SecretKey};
@@ -532,4 +533,173 @@ fn stage1_2_l1_family_fingerprint_and_177_family_digests_exact_match() {
          onDiskSealedFiles={checked_selector_native_files}",
         computed_l1.fingerprint
     );
+}
+
+// ===========================================================================
+// E2E #10 (Part A): P0-19 Native ETH Claim Proof Mandatory + D9 Disambiguation
+// ===========================================================================
+#[test]
+fn stage1_2_e2e10_p0_19_native_eth_claim_proof_mandatory_and_d9_alias() {
+    let executor = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
+    let other_account = "0x1111111111111111111111111111111111111111";
+    let zero_addr = "0x0000000000000000000000000000000000000000";
+    let src = CanonicalSource {
+        number: 26708683,
+        hash: format!("0x{}", "ab".repeat(32)),
+        generation: 1,
+    };
+
+    let req = build_declarative_claim_proof_request(&ClaimProofRequestInput {
+        id: "native-claim-proof-0".to_string(),
+        target: "0xce2a8df6401db2f847fdc7b830a80d3ded3f76d6".to_string(),
+        token_out: zero_addr.to_string(),
+        other_tokens: vec![],
+        calldata: "0xbc25cf77000000000000000000000000c02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .to_string(),
+        execution_mode: "impersonated-call-frame".to_string(),
+        executor_target: None,
+    })
+    .expect("build native claim proof request");
+
+    let make_res = |native_deltas: Option<Vec<NativeDelta>>| AdapterRequestResult::Ok {
+        id: "native-claim-proof-0".to_string(),
+        source: src.clone(),
+        provenance: TrustedTransportProvenance {
+            kind: "revm".to_string(),
+            fingerprint: "fp".to_string(),
+        },
+        completion: RequestResultCompletion::Returned,
+        data: "0x".to_string(),
+        effects: Some(ObservedEffects {
+            token_deltas: Some(vec![]),
+            native_deltas,
+            total_supply_deltas: None,
+            logs: None,
+            trace_ref: None,
+        }),
+    };
+
+    // 1) Exact P0-19 counterexample: ZERO_ADDRESS, quoted_surplus=100, token_deltas=Some([]), native_deltas=None -> MUST return Err!
+    let res_none = make_res(None);
+    assert!(
+        verify_declarative_claim_proof(
+            &req,
+            &res_none,
+            &src,
+            zero_addr,
+            &[],
+            executor,
+            &BigInt::from(100u64),
+            &BigInt::from(0u8),
+            false,
+        )
+        .is_err(),
+        "P0-19: native ETH claim with native_deltas=None MUST return Err"
+    );
+
+    // 2) Empty native_deltas (missing executor entry) -> MUST return Err!
+    let res_empty = make_res(Some(vec![]));
+    assert!(
+        verify_declarative_claim_proof(
+            &req,
+            &res_empty,
+            &src,
+            zero_addr,
+            &[],
+            executor,
+            &BigInt::from(100u64),
+            &BigInt::from(0u8),
+            false,
+        )
+        .is_err(),
+        "P0-19: native ETH claim missing executor delta MUST return Err"
+    );
+
+    // 3) Below threshold (99 < 100 with rounding=0) -> MUST return Err!
+    let res_below = make_res(Some(vec![NativeDelta {
+        account: executor.to_string(),
+        delta: BigInt::from(99u64),
+    }]));
+    assert!(
+        verify_declarative_claim_proof(
+            &req,
+            &res_below,
+            &src,
+            zero_addr,
+            &[],
+            executor,
+            &BigInt::from(100u64),
+            &BigInt::from(0u8),
+            false,
+        )
+        .is_err(),
+        "P0-19: native ETH claim below required surplus MUST return Err"
+    );
+
+    // 4) Zero native ETH delta (even when quoted_surplus=1 and rounding=1) -> MUST return Err!
+    let res_zero = make_res(Some(vec![NativeDelta {
+        account: executor.to_string(),
+        delta: BigInt::from(0u64),
+    }]));
+    assert!(
+        verify_declarative_claim_proof(
+            &req,
+            &res_zero,
+            &src,
+            zero_addr,
+            &[],
+            executor,
+            &BigInt::from(1u64),
+            &BigInt::from(1u8),
+            false,
+        )
+        .is_err(),
+        "P0-19: zero native ETH delta MUST NOT pass positive native claim proof"
+    );
+
+    // 5) Positive delta on wrong account (non-executor) -> MUST return Err!
+    let res_wrong_acct = make_res(Some(vec![NativeDelta {
+        account: other_account.to_string(),
+        delta: BigInt::from(100u64),
+    }]));
+    assert!(
+        verify_declarative_claim_proof(
+            &req,
+            &res_wrong_acct,
+            &src,
+            zero_addr,
+            &[],
+            executor,
+            &BigInt::from(100u64),
+            &BigInt::from(0u8),
+            false,
+        )
+        .is_err(),
+        "P0-19: native ETH delta on non-executor MUST return Err"
+    );
+
+    // 6) Valid positive native ETH delta for executor matching quoted_surplus -> MUST return Ok(())!
+    let res_ok = make_res(Some(vec![NativeDelta {
+        account: executor.to_string(),
+        delta: BigInt::from(100u64),
+    }]));
+    verify_declarative_claim_proof(
+        &req,
+        &res_ok,
+        &src,
+        zero_addr,
+        &[],
+        executor,
+        &BigInt::from(100u64),
+        &BigInt::from(0u8),
+        false,
+    )
+    .expect("valid positive native ETH claim proof must pass");
+
+    // 7) D9 disambiguation check: DeclarativeRuntimeAmountProgram & alias RuntimeAmountProgram
+    let mut p1 = DeclarativeRuntimeAmountProgram::new();
+    p1.constant(0, &BigInt::from(7u8)).expect("constant");
+    let mut p2 = RuntimeAmountProgram::new();
+    p2.constant(0, &BigInt::from(7u8)).expect("constant");
+    assert_eq!(p1.bytes().expect("p1"), p2.bytes().expect("p2"));
 }
