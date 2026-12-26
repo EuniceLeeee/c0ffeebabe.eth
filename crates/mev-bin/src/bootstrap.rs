@@ -235,23 +235,6 @@ pub(crate) fn resolve_selector_native_root(
 /// `SelectorFamilyCatalog` + `TouchIndex` (`directPools`, `passiveStateKeys`, `claimTouched`).
 pub struct SealedStage0ReadyProvider;
 
-fn parse_release_files_array(rel_doc: &Value) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    if let Some(files_arr) = rel_doc.get("files").and_then(Value::as_array) {
-        pairs.reserve(files_arr.len());
-        for entry in files_arr {
-            if let Some(pair) = entry.as_array() {
-                if pair.len() == 2 {
-                    if let (Some(name), Some(hash)) = (pair[0].as_str(), pair[1].as_str()) {
-                        pairs.push((name.to_string(), hash.to_string()));
-                    }
-                }
-            }
-        }
-    }
-    pairs
-}
-
 impl ReadyTopologyProvider for SealedStage0ReadyProvider {
     fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String> {
         let pkg_root = resolve_package_root(cfg);
@@ -289,20 +272,12 @@ impl ReadyTopologyProvider for SealedStage0ReadyProvider {
                 cfg.clock.as_ref(),
             )?;
 
-            // Read release.json (already cryptographically verified by `verify_sealed_release_sha256`)
-            // and verify the ACTUAL files loaded from `--venues-root` against `release.json`'s
-            // recorded selector-native file SHA-256 digests (P0-15)!
+            // Read release.json (already cryptographically verified by `load_ready_runtime` ->
+            // `verify_sealed_release_sha256` + `verify_selector_dir_matches_manifest` — P0-15).
             let rel_doc: Value = serde_json::from_slice(
                 &fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?,
             )
             .map_err(|e| format!("parse release.json: {e}"))?;
-            let release_files = parse_release_files_array(&rel_doc);
-            if !release_files.is_empty() {
-                mev_core::accept::verify_venues_root_against_release_files(
-                    &selector_native_root,
-                    &release_files,
-                )?;
-            }
 
             if let Some(ref expected) = cfg.sql_live_input_sha256 {
                 let norm = expected
@@ -794,8 +769,8 @@ impl SelectorVmProvider for WorkspaceSelectorVmProvider {
         let folding_policy = catalog.build_call_folding_policy();
 
         // Fail-closed verification of `--venues-root` file digests AND `l1FamilyFingerprint`
-        // via `verify_venues_root_against_release_files` + `L1FamilyFingerprint` whenever a
-        // sealed `release.json` is present (P0-15).
+        // via canonical `mev_core::ready::verify_selector_dir_matches_manifest` +
+        // `L1FamilyFingerprint` whenever a sealed `release.json` is present (P0-15).
         let mut verified_l1_fp = ready.identity.l1_family_fingerprint.clone();
         if let Some(ref root) = ready.package_root {
             let release_path = root.join("release.json");
@@ -805,17 +780,18 @@ impl SelectorVmProvider for WorkspaceSelectorVmProvider {
                     root.display()
                 ));
             }
-            let rel_doc: Value = serde_json::from_slice(
-                &fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?,
-            )
-            .map_err(|e| format!("parse release.json: {e}"))?;
-            let pairs = parse_release_files_array(&rel_doc);
-            if !pairs.is_empty() {
-                mev_core::accept::verify_venues_root_against_release_files(
+            let release_bytes =
+                fs::read(&release_path).map_err(|e| format!("read release.json: {e}"))?;
+            let manifest: mev_core::ready::ReleaseManifest =
+                serde_json::from_slice(&release_bytes)
+                    .map_err(|e| format!("parse release.json manifest: {e}"))?;
+            if !manifest.files.is_empty() {
+                let _ = mev_core::ready::verify_selector_dir_matches_manifest(
                     &selector_native_root,
-                    &pairs,
+                    &manifest,
                 )?;
-                let fp = L1FamilyFingerprint::from_release_files(&pairs, catalog_family_count)?;
+                let fp =
+                    L1FamilyFingerprint::from_release_files(&manifest.files, catalog_family_count)?;
                 if !fp
                     .fingerprint
                     .eq_ignore_ascii_case(&ready.identity.l1_family_fingerprint)

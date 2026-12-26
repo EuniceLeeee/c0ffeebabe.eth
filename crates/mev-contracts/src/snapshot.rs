@@ -12,8 +12,10 @@ use arc_swap::ArcSwap;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-/// Number of copy-on-write shards in [`ShardedQuoteMap`] (power of two for fast masking).
-pub const QUOTE_SHARD_COUNT: usize = 256;
+/// Number of copy-on-write shards in [`ShardedQuoteMap`] (power of two for fast masking;
+/// `4096` shards yields ~23 entries/shard on 95.6k active quotes for `< 2 ms` release and
+/// `< 10 ms` debug block cutovers per `#534/#535`).
+pub const QUOTE_SHARD_COUNT: usize = 4096;
 
 #[inline]
 fn default_conversion_true() -> bool {
@@ -163,19 +165,19 @@ pub struct EdgeQuoteEntry {
     pub amount_out_raw: U256,
 }
 
-/// Copy-on-write 256-shard active quote map providing O(dirty) per-block delta updates (`P0-01`).
+/// Copy-on-write 4096-shard active quote map providing O(dirty) per-block delta updates (`P0-01`).
 ///
 /// Untouched shards are structurally shared via `Arc::clone` across consecutive `QuoteOverlay`
 /// snapshots (`Arc::ptr_eq`), allowing a logically complete 95k-edge quote table to publish in
 /// sub-millisecond time while supporting fast equality checks and O(1)-shard lookups.
 #[derive(Clone)]
 pub struct ShardedQuoteMap {
-    shards: [Arc<BTreeMap<String, EdgeQuoteEntry>>; QUOTE_SHARD_COUNT],
+    shards: Box<[Arc<BTreeMap<String, EdgeQuoteEntry>>]>,
     len: usize,
 }
 
 impl ShardedQuoteMap {
-    /// Deterministic 64-bit FNV-1a shard index in `0..QUOTE_SHARD_COUNT`.
+    /// Deterministic 64-bit XOR-folded FNV-1a shard index in `0..QUOTE_SHARD_COUNT`.
     #[inline]
     pub fn shard_index(edge_id: &str) -> usize {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -183,14 +185,14 @@ impl ShardedQuoteMap {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        (hash as usize) & (QUOTE_SHARD_COUNT - 1)
+        ((hash ^ (hash >> 32)) as usize) & (QUOTE_SHARD_COUNT - 1)
     }
 
     /// Creates an empty sharded quote map (allocates a single shared empty shard).
     pub fn new() -> Self {
         let empty = Arc::new(BTreeMap::new());
         Self {
-            shards: std::array::from_fn(|_| Arc::clone(&empty)),
+            shards: vec![empty; QUOTE_SHARD_COUNT].into_boxed_slice(),
             len: 0,
         }
     }
@@ -200,8 +202,8 @@ impl ShardedQuoteMap {
         if map.is_empty() {
             return Self::new();
         }
-        let mut buckets: [Option<BTreeMap<String, EdgeQuoteEntry>>; QUOTE_SHARD_COUNT] =
-            std::array::from_fn(|_| None);
+        let mut buckets: Vec<Option<BTreeMap<String, EdgeQuoteEntry>>> =
+            (0..QUOTE_SHARD_COUNT).map(|_| None).collect();
         for (k, &v) in map {
             let idx = Self::shard_index(k);
             buckets[idx]
@@ -209,12 +211,15 @@ impl ShardedQuoteMap {
                 .insert(k.clone(), v);
         }
         let empty = Arc::new(BTreeMap::new());
-        let shards = std::array::from_fn(|i| match buckets[i].take() {
-            Some(m) => Arc::new(m),
-            None => Arc::clone(&empty),
-        });
+        let shards: Vec<Arc<BTreeMap<String, EdgeQuoteEntry>>> = buckets
+            .into_iter()
+            .map(|slot| match slot {
+                Some(m) => Arc::new(m),
+                None => Arc::clone(&empty),
+            })
+            .collect();
         Self {
-            shards,
+            shards: shards.into_boxed_slice(),
             len: map.len(),
         }
     }
@@ -396,8 +401,8 @@ impl fmt::Debug for ShardedQuoteMap {
 
 impl FromIterator<(String, EdgeQuoteEntry)> for ShardedQuoteMap {
     fn from_iter<T: IntoIterator<Item = (String, EdgeQuoteEntry)>>(iter: T) -> Self {
-        let mut buckets: [Option<BTreeMap<String, EdgeQuoteEntry>>; QUOTE_SHARD_COUNT] =
-            std::array::from_fn(|_| None);
+        let mut buckets: Vec<Option<BTreeMap<String, EdgeQuoteEntry>>> =
+            (0..QUOTE_SHARD_COUNT).map(|_| None).collect();
         let mut len = 0usize;
         for (k, v) in iter {
             let idx = Self::shard_index(&k);
@@ -413,11 +418,17 @@ impl FromIterator<(String, EdgeQuoteEntry)> for ShardedQuoteMap {
             return Self::new();
         }
         let empty = Arc::new(BTreeMap::new());
-        let shards = std::array::from_fn(|i| match buckets[i].take() {
-            Some(m) => Arc::new(m),
-            None => Arc::clone(&empty),
-        });
-        Self { shards, len }
+        let shards: Vec<Arc<BTreeMap<String, EdgeQuoteEntry>>> = buckets
+            .into_iter()
+            .map(|slot| match slot {
+                Some(m) => Arc::new(m),
+                None => Arc::clone(&empty),
+            })
+            .collect();
+        Self {
+            shards: shards.into_boxed_slice(),
+            len,
+        }
     }
 }
 

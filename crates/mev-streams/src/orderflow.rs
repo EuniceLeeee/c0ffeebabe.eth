@@ -61,12 +61,13 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
         &'a mut self,
         _clock: &'a dyn RuntimeClock,
     ) -> BoxFuture<'a, Option<OrderflowEvent>> {
-        let ev = if self.stopped.load(Ordering::Acquire) {
-            None
-        } else {
-            self.queue.pop_front()
-        };
-        Box::pin(async move { ev })
+        Box::pin(async move {
+            if self.stopped.load(Ordering::Acquire) {
+                None
+            } else {
+                self.queue.pop_front()
+            }
+        })
     }
 
     fn stop_ingress(&self) {

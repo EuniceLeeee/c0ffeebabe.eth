@@ -1451,25 +1451,22 @@ fn verify_manifest_source_bundle_sha256(manifest: &ReleaseManifest) -> Result<()
     Ok(())
 }
 
-/// Strict `P0-15` identity verifier binding the actual loaded selector directory (`venues_root`)
-/// against `manifest.files` SHA-256 digests without any silent fallback.
+/// Canonical fail-closed `P0-15` selector directory SHA-256 bijection verifier against a
+/// `release.json` `files` list (`[(rel_path, sha256)]`).
 ///
 /// Accepts either `.../venues/selector-native` or its parent `.../venues` directory.
 /// Fails closed on:
-/// - missing selector directory or zero selector-native entries in `manifest.files`
-/// - malformed SHA-256 digest, path traversal, or duplicate selector file entries in `manifest.files`
-/// - tampered `manifest.source_bundle_sha256` when `runtime/` entries are present
-/// - any file listed in `manifest.files` under `selector-native/` missing from disk
-/// - any extra untracked file present on disk under `selector-native/` not listed in `manifest.files`
+/// - missing selector directory or zero selector-native entries in `release_files`
+/// - malformed SHA-256 digest, path traversal, or duplicate selector file entries
+/// - any selector file listed in `release_files` missing from disk
+/// - any extra untracked file present on disk under `selector-native/` not listed in `release_files`
 /// - any symlink escaping `selector-native/` or SHA-256 mismatch on any file
 ///
-/// Returns the deterministic 64-hex SHA-256 digest of the verified `(rel_path, sha256)` table.
-pub fn verify_selector_dir_matches_manifest(
+/// Returns `(verified_selector_file_count, canonical_table_sha256)`.
+pub fn verify_selector_dir_against_release_files(
     venues_root: &Path,
-    manifest: &ReleaseManifest,
-) -> Result<String, String> {
-    verify_manifest_source_bundle_sha256(manifest)?;
-
+    release_files: &[(String, String)],
+) -> Result<(usize, String), String> {
     let effective_root = if venues_root.join("selector-native").is_dir() {
         venues_root.join("selector-native")
     } else {
@@ -1489,23 +1486,32 @@ pub fn verify_selector_dir_matches_manifest(
     })?;
 
     let mut expected_by_rel: BTreeMap<String, String> = BTreeMap::new();
-    for (manifest_path, expected_sha) in &manifest.files {
-        let Some(rel) = extract_selector_native_rel_path(manifest_path) else {
+    for (manifest_path, expected_sha) in release_files {
+        let norm_manifest = manifest_path.replace('\\', "/");
+        let Some(rel) = extract_selector_native_rel_path(&norm_manifest) else {
             continue;
         };
-        if rel.starts_with('/') || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        if rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
             return Err(format!(
                 "invalid selector-native relative path in release.json: '{manifest_path}'"
             ));
         }
-        if !is_hex_digest64(expected_sha, true) {
+        let sha_clean = expected_sha
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| expected_sha.trim().strip_prefix("0X"))
+            .unwrap_or(expected_sha.trim());
+        if !is_hex_digest64(sha_clean, true) {
             return Err(format!(
                 "malformed sha256 for selector file '{manifest_path}' in release.json"
             ));
         }
         if expected_by_rel
-            .insert(rel.to_string(), expected_sha.to_ascii_lowercase())
+            .insert(rel.to_string(), sha_clean.to_ascii_lowercase())
             .is_some()
         {
             return Err(format!(
@@ -1527,7 +1533,7 @@ pub fn verify_selector_dir_matches_manifest(
     for rel in expected_by_rel.keys() {
         if !disk_files.contains_key(rel) {
             return Err(format!(
-                "selector directory '{}' missing manifest file '{rel}'",
+                "selector directory '{}' missing sealed selector file (missing manifest file '{rel}')",
                 canonical_root.display()
             ));
         }
@@ -1535,12 +1541,13 @@ pub fn verify_selector_dir_matches_manifest(
     for rel in disk_files.keys() {
         if !expected_by_rel.contains_key(rel) {
             return Err(format!(
-                "selector directory '{}' contains untracked file '{rel}' absent from release.json",
+                "selector directory '{}' contains unexpected/unsealed file (untracked file '{rel}') absent from release.json",
                 canonical_root.display()
             ));
         }
     }
 
+    let verified_count = expected_by_rel.len();
     let checks: Vec<(String, String, PathBuf)> = expected_by_rel
         .into_iter()
         .map(|(rel, exp_sha)| {
@@ -1587,7 +1594,20 @@ pub fn verify_selector_dir_matches_manifest(
     );
     let serialized = serde_json::to_string(&json_arr)
         .map_err(|e| format!("failed to serialize verified selector digest table: {e}"))?;
-    Ok(sha256_hex(serialized.as_bytes()))
+    Ok((verified_count, sha256_hex(serialized.as_bytes())))
+}
+
+/// Strict `P0-15` identity verifier binding the actual loaded selector directory (`venues_root`)
+/// against `manifest.files` SHA-256 digests and `manifest.source_bundle_sha256`.
+///
+/// Returns the deterministic 64-hex SHA-256 digest of the verified `(rel_path, sha256)` table.
+pub fn verify_selector_dir_matches_manifest(
+    venues_root: &Path,
+    manifest: &ReleaseManifest,
+) -> Result<String, String> {
+    verify_manifest_source_bundle_sha256(manifest)?;
+    let (_count, digest) = verify_selector_dir_against_release_files(venues_root, &manifest.files)?;
+    Ok(digest)
 }
 
 /// Loads and cryptographically verifies an entire sealed Ready package directory

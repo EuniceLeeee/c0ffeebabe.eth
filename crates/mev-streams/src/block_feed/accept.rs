@@ -379,22 +379,23 @@ impl BlockFeed for AcceptBlockFeed {
     }
 
     fn next_event<'a>(&'a mut self, clock: &'a dyn RuntimeClock) -> BoxFuture<'a, Option<BlockEvent>> {
-        let ev = if let Some(header) = self.anchor.take() {
-            let epoch = self.execution_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            Some(BlockEvent::NewHead {
-                header,
-                source: BlockFeedSource::AcceptAnchor,
-                execution_epoch: epoch,
-                received_at_ms: clock.now_unix_ms(),
-            })
-        } else if !self.finished {
-            self.finished = true;
-            Some(BlockEvent::EndOfStream {
-                reason: "accept_anchor_completed".to_string(),
-            })
-        } else {
-            None
-        };
-        Box::pin(async move { ev })
+        Box::pin(async move {
+            if let Some(header) = self.anchor.take() {
+                let epoch = self.execution_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                Some(BlockEvent::NewHead {
+                    header,
+                    source: BlockFeedSource::AcceptAnchor,
+                    execution_epoch: epoch,
+                    received_at_ms: clock.now_unix_ms(),
+                })
+            } else if !self.finished {
+                self.finished = true;
+                Some(BlockEvent::EndOfStream {
+                    reason: "accept_anchor_completed".to_string(),
+                })
+            } else {
+                None
+            }
+        })
     }
 }
