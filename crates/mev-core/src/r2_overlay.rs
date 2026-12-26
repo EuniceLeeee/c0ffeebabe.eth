@@ -51,6 +51,7 @@ use mev_revm::exec_facts::{
     WitnessCacheEpochToken,
 };
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+use mev_revm::revm_types::{WireBundleId, WireMdbxAccountOverride, WireTargetEnv};
 
 pub use edge_expansion::{
     compute_effective_disabled_edges_r13, expand_frame_edges, is_excluded_expansion_address,
@@ -334,6 +335,12 @@ impl R2OverlayCoordinator {
     #[inline]
     pub fn load_registered_probes(&self) -> Arc<HashMap<String, RegisteredProbeEntry>> {
         Arc::clone(&self.committed_bundle.load().registered_probes)
+    }
+
+    /// Lock-free count of currently registered R2 probes in the atomic bundle (`P0-10`).
+    #[inline]
+    pub fn registered_probe_count(&self) -> usize {
+        self.committed_bundle.load().registered_probes.len()
     }
 
     /// Registers an in-flight frame's cancel flag so `on_new_head` preempts it in `< 0.5 ms` (R-21).
@@ -730,6 +737,61 @@ impl R2OverlayCoordinator {
     ) -> ClosureBoundRefreshOutcome {
         self.self_healer
             .refresh_unified_enum_table_bounds(table, self.current_self_heal_epoch())
+    }
+
+    /// Stage 2B.4 + `B2`: Dispatches detached single-leg self-heal verification strictly on
+    /// `BULK_POOL` (`revm_core.run_single_leg_reprobe_bulk`) for suspected R3a-reverting edge IDs,
+    /// reading registered probes completely lock-free from the caller's validated
+    /// [`CommittedBlockBundle`] (ZERO locks held across REVM calls — R-18 / R-03 / R-22 / R-25).
+    ///
+    /// Confirmed-reverting legs are immediately disabled for the current block, entered into
+    /// bounded cross-block `force_refresh_keys` (cap `2,048`) for `H+1` L0 refresh, and trigger a
+    /// read-lock `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool` update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_detached_self_heal_for_table(
+        &self,
+        bundle: &CommittedBlockBundle,
+        revm_core: &RevmCoreInner,
+        unified_table: &UnifiedEnumTable,
+        chain_id: u64,
+        target_env: WireTargetEnv,
+        owner_address: Address,
+        suspected_edge_ids: &BTreeSet<String>,
+        base_r2_overrides: &[WireMdbxAccountOverride],
+        required_code_bundle_ids: &[WireBundleId],
+        default_recorder_code_bundle_id: Option<WireBundleId>,
+        harness_addresses: &[Address],
+        drift_threshold_bps: u64,
+    ) -> Result<DetachedSelfHealReport, String> {
+        let sh_epoch = self.current_self_heal_epoch();
+        if suspected_edge_ids.is_empty() {
+            return Ok(DetachedSelfHealReport {
+                scheduled_edge_ids: Vec::new(),
+                missing_probe_edge_ids: Vec::new(),
+                disabled_edge_ids: self.self_healer.current_disabled_edges(sh_epoch),
+                passive_refreshed_quotes: self.self_healer.current_passive_refreshed_quotes(sh_epoch),
+                force_refresh_snapshot: self.self_healer.force_refresh_snapshot(),
+                needs_closure_bound_refresh: false,
+                closure_bounds_refreshed: false,
+            });
+        }
+        let input = DetachedSelfHealVerifyInput {
+            chain_id,
+            parent_hash: bundle.snapshot.block_hash,
+            target_env,
+            owner_address,
+            expected_self_heal_epoch: sh_epoch,
+            suspected_edge_ids,
+            single_leg_probes: bundle.registered_probes.as_ref(),
+            base_quotes: unified_table.base_quotes(),
+            base_r2_overrides,
+            required_code_bundle_ids,
+            default_recorder_code_bundle_id,
+            harness_addresses,
+            drift_threshold_bps: drift_threshold_bps.max(1),
+        };
+        self.self_healer
+            .verify_suspected_edges_detached_for_unified_table(revm_core, &input, unified_table)
     }
 
     /// Stage 2B.4 R-22 read-lock `FrozenClosureTable` bound-refresh hook.
