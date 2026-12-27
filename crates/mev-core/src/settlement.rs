@@ -34,9 +34,8 @@ use mev_contracts::{
 };
 use mev_revm::revm_core::RevmCoreInner;
 use mev_revm::revm_types::{
-    WireBundleId, WireMdbxAccountOverride, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
-    WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv, WireVictimCallInput,
-    WireVictimTxSimReq,
+    WireBundleId, WireEthBalanceSnapshot, WireMdbxAccountOverride, WireMdbxR3aCycleBody,
+    WireMdbxR3aCycleInput, WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
 };
 use num_bigint::{BigInt, BigUint, Sign};
 
@@ -418,6 +417,10 @@ pub struct PackedBundleVerificationResult {
     pub evm_error: Option<String>,
 }
 
+struct FinalTxVerificationWithEth {
+    verification: PackedBundleVerificationResult,
+    eth_balances: Option<WireEthBalanceSnapshot>,
+}
 /// Whether the winning settled wave is a single cycle or a `0x16 TRY_SUBSCRIPT` packed bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveSettlementWinnerKind {
@@ -783,6 +786,31 @@ impl SettlementAndPacker {
         exact_max_fee_per_gas_wei: u128,
         clock: &dyn RuntimeClock,
     ) -> Result<PackedBundleVerificationResult, String> {
+        self.verify_final_tx_on_revm_with_eth(
+            revm_core,
+            ctx,
+            calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            exact_gas_limit,
+            exact_max_fee_per_gas_wei,
+            clock,
+        )
+        .map(|res| res.verification)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_final_tx_on_revm_with_eth(
+        &self,
+        revm_core: &RevmCoreInner,
+        ctx: &SettlementExecutionContext,
+        calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        exact_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        clock: &dyn RuntimeClock,
+    ) -> Result<FinalTxVerificationWithEth, String> {
         if ctx.is_cancelled_or_expired(clock) {
             return Err("cancelled_or_deadline_expired".to_string());
         }
@@ -792,27 +820,33 @@ impl SettlementAndPacker {
             &ctx.forbidden_r2_harness_addresses,
         )?;
         if exact_gas_limit == 0 {
-            return Ok(PackedBundleVerificationResult {
-                ok: false,
-                stale_tip: false,
-                gross_profit_wei: U256::ZERO,
-                pre_balance: U256::ZERO,
-                post_balance: U256::ZERO,
-                gas_used: 0,
-                pre_refund_inner_gas_used: None,
-                evm_error: Some("final_tx_zero_gas_limit".to_string()),
+            return Ok(FinalTxVerificationWithEth {
+                verification: PackedBundleVerificationResult {
+                    ok: false,
+                    stale_tip: false,
+                    gross_profit_wei: U256::ZERO,
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::ZERO,
+                    gas_used: 0,
+                    pre_refund_inner_gas_used: None,
+                    evm_error: Some("final_tx_zero_gas_limit".to_string()),
+                },
+                eth_balances: None,
             });
         }
         let Ok(tx_gas_price_u64) = u64::try_from(exact_max_fee_per_gas_wei) else {
-            return Ok(PackedBundleVerificationResult {
-                ok: false,
-                stale_tip: false,
-                gross_profit_wei: U256::ZERO,
-                pre_balance: U256::ZERO,
-                post_balance: U256::ZERO,
-                gas_used: 0,
-                pre_refund_inner_gas_used: None,
-                evm_error: Some("final_tx_max_fee_per_gas_overflow_u64".to_string()),
+            return Ok(FinalTxVerificationWithEth {
+                verification: PackedBundleVerificationResult {
+                    ok: false,
+                    stale_tip: false,
+                    gross_profit_wei: U256::ZERO,
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::ZERO,
+                    gas_used: 0,
+                    pre_refund_inner_gas_used: None,
+                    evm_error: Some("final_tx_max_fee_per_gas_overflow_u64".to_string()),
+                },
+                eth_balances: None,
             });
         };
         let calldata = decode_hex_calldata(calldata_hex)?;
@@ -858,43 +892,50 @@ impl SettlementAndPacker {
             two_stage: None,
         };
 
-        let resp = revm_core
-            .run_r3a_sizing_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
+        let fused = revm_core
+            .run_final_tx_verify_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
             .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
+        let resp = fused.r3a;
 
         if resp.cancelled {
             return Err("cancelled_or_deadline_expired".to_string());
         }
 
         if !resp.ok || resp.stale_tip {
-            return Ok(PackedBundleVerificationResult {
-                ok: false,
-                stale_tip: resp.stale_tip,
-                gross_profit_wei: U256::ZERO,
-                pre_balance: U256::ZERO,
-                post_balance: U256::ZERO,
-                gas_used: 0,
-                pre_refund_inner_gas_used: None,
-                evm_error: resp.fallback_reason.or_else(|| {
-                    Some(if resp.stale_tip {
-                        "stale_tip".to_string()
-                    } else {
-                        "revm_infra_error:settlement_verify_not_ok".to_string()
-                    })
-                }),
+            return Ok(FinalTxVerificationWithEth {
+                verification: PackedBundleVerificationResult {
+                    ok: false,
+                    stale_tip: resp.stale_tip,
+                    gross_profit_wei: U256::ZERO,
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::ZERO,
+                    gas_used: 0,
+                    pre_refund_inner_gas_used: None,
+                    evm_error: resp.fallback_reason.or_else(|| {
+                        Some(if resp.stale_tip {
+                            "stale_tip".to_string()
+                        } else {
+                            "revm_infra_error:settlement_verify_not_ok".to_string()
+                        })
+                    }),
+                },
+                eth_balances: None,
             });
         }
 
         let Some(trial) = resp.cycles.first().and_then(|c| c.trials.first()) else {
-            return Ok(PackedBundleVerificationResult {
-                ok: false,
-                stale_tip: false,
-                gross_profit_wei: U256::ZERO,
-                pre_balance: U256::ZERO,
-                post_balance: U256::ZERO,
-                gas_used: 0,
-                pre_refund_inner_gas_used: None,
-                evm_error: Some("missing_verification_trial".to_string()),
+            return Ok(FinalTxVerificationWithEth {
+                verification: PackedBundleVerificationResult {
+                    ok: false,
+                    stale_tip: false,
+                    gross_profit_wei: U256::ZERO,
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::ZERO,
+                    gas_used: 0,
+                    pre_refund_inner_gas_used: None,
+                    evm_error: Some("missing_verification_trial".to_string()),
+                },
+                eth_balances: None,
             });
         };
 
@@ -903,18 +944,21 @@ impl SettlementAndPacker {
         }
 
         let Some(exec) = trial.exec.as_ref() else {
-            return Ok(PackedBundleVerificationResult {
-                ok: false,
-                stale_tip: false,
-                gross_profit_wei: U256::ZERO,
-                pre_balance: U256::ZERO,
-                post_balance: U256::ZERO,
-                gas_used: 0,
-                pre_refund_inner_gas_used: None,
-                evm_error: trial
-                    .evm_error
-                    .clone()
-                    .or_else(|| Some("verification_no_exec_fields".to_string())),
+            return Ok(FinalTxVerificationWithEth {
+                verification: PackedBundleVerificationResult {
+                    ok: false,
+                    stale_tip: false,
+                    gross_profit_wei: U256::ZERO,
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::ZERO,
+                    gas_used: 0,
+                    pre_refund_inner_gas_used: None,
+                    evm_error: trial
+                        .evm_error
+                        .clone()
+                        .or_else(|| Some("verification_no_exec_fields".to_string())),
+                },
+                eth_balances: None,
             });
         };
 
@@ -925,152 +969,61 @@ impl SettlementAndPacker {
         } else {
             exec.gross_profit_abs
         };
-        Ok(PackedBundleVerificationResult {
-            ok,
-            stale_tip: false,
-            gross_profit_wei,
-            pre_balance: exec.pre_balance,
-            post_balance: exec.post_balance,
-            gas_used: exec.gas_used,
-            pre_refund_inner_gas_used: exec.pre_refund_inner_gas_used,
-            evm_error: if ok {
-                None
-            } else if !gas_within_limit {
-                Some(format!(
-                    "final_tx_gas_used_exceeds_limit:gas_used={}>gas_limit={exact_gas_limit}",
-                    exec.gas_used
-                ))
-            } else {
-                trial
-                    .evm_error
-                    .clone()
-                    .or_else(|| exec.error.clone())
-                    .or_else(|| Some("packed_bundle_reverted".to_string()))
+        Ok(FinalTxVerificationWithEth {
+            verification: PackedBundleVerificationResult {
+                ok,
+                stale_tip: false,
+                gross_profit_wei,
+                pre_balance: exec.pre_balance,
+                post_balance: exec.post_balance,
+                gas_used: exec.gas_used,
+                pre_refund_inner_gas_used: exec.pre_refund_inner_gas_used,
+                evm_error: if ok {
+                    None
+                } else if !gas_within_limit {
+                    Some(format!(
+                        "final_tx_gas_used_exceeds_limit:gas_used={}>gas_limit={exact_gas_limit}",
+                        exec.gas_used
+                    ))
+                } else {
+                    trial
+                        .evm_error
+                        .clone()
+                        .or_else(|| exec.error.clone())
+                        .or_else(|| Some("packed_bundle_reverted".to_string()))
+                },
             },
+            eth_balances: if ok { fused.eth_balances } else { None },
         })
     }
 
-    fn is_revm_infra_err_msg(msg: &str) -> bool {
-        let lower = msg.to_ascii_lowercase();
-        lower.starts_with("revm_infra_error:")
-            || lower.contains("revm_infra_error:")
-            || lower.contains("threaddisciplineviolation")
-            || lower.contains("thread_discipline")
-            || lower.contains("mdbxthreadpolicy")
-            || lower.contains("strictpoolonly")
-            || lower.contains("mdbxunavailable")
-            || lower.contains("mdbx_read_txn_error")
-            || lower.contains("mdbx_infra_error")
-            || lower.contains("libmdbx")
-    }
-
-    fn resolve_pre_eth_balance_for_verify(
-        revm_core: &RevmCoreInner,
-        ctx: &SettlementExecutionContext,
-        addr: Address,
-    ) -> Result<U256, String> {
-        if let Some(bal) = ctx
-            .base_r3a_overrides
-            .iter()
-            .rev()
-            .find(|ov| ov.address == addr && ov.balance.is_some())
-            .and_then(|ov| ov.balance)
-        {
-            return Ok(bal);
-        }
-        let bal_opt = revm_core
-            .read_owner_eth_balance_inproc(ctx.head_hash, addr)
-            .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
-        Ok(bal_opt.unwrap_or(U256::ZERO))
-    }
-
-    /// Measures exact post-execution net ETH/WETH wealth delta across our controlled balance sheet
-    /// (`owner` ETH + `executor` ETH + `executor` residual WETH) strictly from REVM state after
-    /// running the final swept calldata (`0x17`/`0x12`/`0x10`/`LegacyTipper`), with ZERO fallback
-    /// to pre-sweep `expected_gross_weth` (`P0-11`).
-    #[allow(clippy::too_many_arguments)]
-    fn measure_swept_final_net_profit_wei(
-        revm_core: &RevmCoreInner,
-        ctx: &SettlementExecutionContext,
-        final_calldata_hex: &str,
+    /// Computes exact post-execution net ETH/WETH wealth delta across our controlled balance sheet
+    /// (`owner` ETH + `executor` ETH + `executor` residual WETH) strictly from the single fused
+    /// final REVM execution (`P0-11`, Item #5), with ZERO duplicate REVM call and ZERO fallback
+    /// to pre-sweep `expected_gross_weth`.
+    #[inline]
+    fn compute_swept_final_net_profit_wei(
+        eth: WireEthBalanceSnapshot,
         exec_weth_delta: U256,
-        exact_gas_limit: u64,
-        exact_max_fee_per_gas_wei: u128,
-        clock: &dyn RuntimeClock,
-    ) -> Result<Result<U256, String>, String> {
-        if ctx.is_cancelled_or_expired(clock) {
-            return Err("cancelled_or_deadline_expired".to_string());
-        }
-        let pre_owner_eth =
-            Self::resolve_pre_eth_balance_for_verify(revm_core, ctx, ctx.owner_address)?;
-        let pre_exec_eth =
-            Self::resolve_pre_eth_balance_for_verify(revm_core, ctx, ctx.executor_address)?;
-        let calldata = decode_hex_calldata(final_calldata_hex)?;
-        let sim_req = WireVictimTxSimReq {
-            chain_id: ctx.chain_id,
-            parent_hash: ctx.head_hash,
-            target_env: ctx.target_env.clone(),
-            blob_base_fee: ctx.blob_base_fee,
-            raw_tx: Bytes::new(),
-            call_input: Some(WireVictimCallInput {
-                from: ctx.owner_address,
-                to: Some(ctx.executor_address),
-                data: calldata,
-                value: U256::ZERO,
-                gas_limit: exact_gas_limit,
-                gas_price: Some(exact_max_fee_per_gas_wei),
-                nonce: None,
-            }),
-            base_overrides: ctx.base_r3a_overrides.clone(),
-            enforce_hot_pool_tier: None,
-        };
-        let sim = match revm_core.simulate_victim_tx_inproc(&sim_req) {
-            Ok(out) => out,
-            Err(err) => {
-                if Self::is_revm_infra_err_msg(&err) {
-                    return Err(format!("revm_infra_error:settlement_verify:{err}"));
-                }
-                return Ok(Err(format!("final_tx_post_state_sim_failed:{err}")));
-            }
-        };
-        if !sim.ok || !sim.status || sim.reverted {
-            return Ok(Err(sim
-                .revert_reason
-                .unwrap_or_else(|| "final_tx_post_state_sim_reverted".to_string())));
-        }
-        let post_owner_eth = sim
-            .state_diff
-            .accounts
-            .get(&ctx.owner_address)
-            .and_then(|a| a.balance)
-            .unwrap_or(pre_owner_eth);
-        let post_exec_eth = sim
-            .state_diff
-            .accounts
-            .get(&ctx.executor_address)
-            .and_then(|a| a.balance)
-            .unwrap_or(pre_exec_eth);
-
+    ) -> Result<U256, String> {
         // Exact conservation across our controlled balance sheet AFTER both coinbase bribe AND
-        // exact tx gas (`sim.gas_used * exact_max_fee_per_gas_wei` already deducted from `owner`):
+        // exact tx gas (`gas_used * exact_max_fee_per_gas_wei` already deducted from `owner`):
         // net = (post_owner_eth - pre_owner_eth) + (post_exec_eth - pre_exec_eth) + exec_weth_delta.
         let owner_eth_net_delta_bi =
-            u256_to_bigint(post_owner_eth) - u256_to_bigint(pre_owner_eth);
-        let exec_eth_delta_bi = u256_to_bigint(post_exec_eth) - u256_to_bigint(pre_exec_eth);
+            u256_to_bigint(eth.post_owner_eth) - u256_to_bigint(eth.pre_owner_eth);
+        let exec_eth_delta_bi = u256_to_bigint(eth.post_exec_eth) - u256_to_bigint(eth.pre_exec_eth);
         let exec_weth_delta_bi = u256_to_bigint(exec_weth_delta);
         let measured_net_bi = owner_eth_net_delta_bi + exec_eth_delta_bi + exec_weth_delta_bi;
         match bigint_to_u256_checked(&measured_net_bi) {
-            Some(net_wei) => Ok(Ok(net_wei)),
-            None => Ok(Err(
-                "final_tx_measured_net_profit_negative_after_gas".to_string(),
-            )),
+            Some(net_wei) => Ok(net_wei),
+            None => Err("final_tx_measured_net_profit_negative_after_gas".to_string()),
         }
     }
 
     /// Verifies post-execution final tx REVM result & measured net profit strictly from actual
-    /// post-execution asset deltas measured by the final REVM execution (NEVER falling back to
-    /// pre-sweep `expected_gross_weth`!), against exact final tx `gas_limit`,
-    /// `max_fee_per_gas_wei`, and `min_net_profit_wei` (`P0-11`, `P1-08`).
+    /// post-execution asset deltas measured by the single fused final REVM execution (NEVER falling
+    /// back to pre-sweep `expected_gross_weth`!), against exact final tx `gas_limit`,
+    /// `max_fee_per_gas_wei`, and `min_net_profit_wei` (`P0-11`, `P1-08`, Item #5).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn verify_final_tx_and_net_profit(
         &self,
@@ -1092,7 +1045,7 @@ impl SettlementAndPacker {
                 "final_tx_revm_verification_required_but_revm_unavailable".to_string(),
             ));
         };
-        let v = self.verify_final_tx_on_revm(
+        let verified = self.verify_final_tx_on_revm_with_eth(
             revm,
             ctx,
             final_calldata_hex,
@@ -1102,6 +1055,7 @@ impl SettlementAndPacker {
             exact_max_fee_per_gas_wei,
             clock,
         )?;
+        let v = verified.verification;
         if !v.ok {
             return Ok(Err(v
                 .evm_error
@@ -1127,18 +1081,15 @@ impl SettlementAndPacker {
                 | WethSweepEncodingMode::V3Fast0x12
                 | WethSweepEncodingMode::V2Native0x10
                 | WethSweepEncodingMode::LegacyTipper,
-            ) => match Self::measure_swept_final_net_profit_wei(
-                revm,
-                ctx,
-                final_calldata_hex,
-                v.gross_profit_wei,
-                exact_gas_limit,
-                exact_max_fee_per_gas_wei,
-                clock,
-            )? {
-                Ok(net) => net,
-                Err(reason) => return Ok(Err(reason)),
-            },
+            ) => {
+                let Some(eth) = verified.eth_balances else {
+                    return Ok(Err("final_tx_missing_eth_balance_snapshot".to_string()));
+                };
+                match Self::compute_swept_final_net_profit_wei(eth, v.gross_profit_wei) {
+                    Ok(net) => net,
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
             Some(WethSweepEncodingMode::PriorityFee0x08) | None => {
                 let actual_final_gross_weth = if is_weth {
                     v.gross_profit_wei
@@ -2551,5 +2502,626 @@ mod tests {
             )
             .expect("P1-01: cancelled settle_and_pack_wave returns Ok(cancelled=true), never Err");
         assert!(settle_cancel.cancelled && settle_cancel.winner.is_none());
+    }
+
+    #[test]
+    fn u3_item5_fused_final_tx_verify_zero_wei_parity_vs_legacy_two_call() {
+        use mev_revm::revm_types::{WireVictimCallInput, WireVictimTxSimReq};
+
+        // Explicit legacy two-call reference implementation (Call #1 `run_r3a_sizing_inproc_with_cancel`
+        // + 2x `read_owner_eth_balance_inproc` + Call #2 `simulate_victim_tx_inproc`) used strictly
+        // as an oracle to prove 0-wei / 0-gas mathematical identity of fused Item #5.
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn legacy_two_call_verify_and_net(
+            packer: &SettlementAndPacker,
+            revm: &RevmCoreInner,
+            ctx: &SettlementExecutionContext,
+            final_calldata_hex: &str,
+            profit_token: Address,
+            pre_balance_slot: Option<U256>,
+            sweep_mode: Option<WethSweepEncodingMode>,
+            exact_gas_limit: u64,
+            exact_max_fee_per_gas_wei: u128,
+            clock: &dyn RuntimeClock,
+        ) -> Result<(PackedBundleVerificationResult, U256), String> {
+            let calldata = decode_hex_calldata(final_calldata_hex)?;
+            let tx_gas_price_u64 = u64::try_from(exact_max_fee_per_gas_wei)
+                .map_err(|_| "final_tx_max_fee_per_gas_overflow_u64".to_string())?;
+            let req = WireMdbxR3aReq {
+                chain_id: ctx.chain_id,
+                parent_hash: ctx.head_hash,
+                target_env: ctx.target_env.clone(),
+                blob_base_fee: ctx.blob_base_fee,
+                required_code_bundle_ids: ctx.required_code_bundle_ids.clone(),
+                state_overrides: ctx.base_r3a_overrides.clone(),
+                cycles: vec![WireMdbxR3aCycleInput {
+                    id: Some("legacy_verify".to_string()),
+                    profit_token,
+                    executor: ctx.executor_address,
+                    owner: ctx.owner_address,
+                    pre_balance_slot,
+                    gas_limit: exact_gas_limit,
+                    gas_price: Some(tx_gas_price_u64),
+                    value: U256::ZERO,
+                    max_amount_in: None,
+                    state_overrides: Vec::new(),
+                    conflict_resources: Vec::new(),
+                    body: WireMdbxR3aCycleBody::ExplicitCalls(vec![WireR3aExplicitCall {
+                        amount: Some(WireR3aAmount::Text("final_tx".to_string())),
+                        data: calldata.clone(),
+                        value: Some(U256::ZERO),
+                        gas_limit: Some(exact_gas_limit),
+                        gas_price: Some(tx_gas_price_u64),
+                    }]),
+                }],
+                max_threads: Some(1),
+                deadline_ms_from_now: None,
+                two_stage: None,
+            };
+            let resp = revm.run_r3a_sizing_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())?;
+            if !resp.ok {
+                return Err(resp.fallback_reason.unwrap_or_else(|| "not_ok".to_string()));
+            }
+            let trial = &resp.cycles[0].trials[0];
+            let exec = trial
+                .exec
+                .as_ref()
+                .ok_or_else(|| trial.evm_error.clone().unwrap_or_else(|| "no_exec".to_string()))?;
+            let gas_ok = exec.gas_used > 0 && exec.gas_used <= exact_gas_limit;
+            let ok = trial.ok && exec.status_ok && !exec.gross_profit_negative && gas_ok;
+            let v = PackedBundleVerificationResult {
+                ok,
+                stale_tip: false,
+                gross_profit_wei: if exec.gross_profit_negative {
+                    U256::ZERO
+                } else {
+                    exec.gross_profit_abs
+                },
+                pre_balance: exec.pre_balance,
+                post_balance: exec.post_balance,
+                gas_used: exec.gas_used,
+                pre_refund_inner_gas_used: exec.pre_refund_inner_gas_used,
+                evm_error: if ok {
+                    None
+                } else {
+                    exec.error.clone().or_else(|| trial.evm_error.clone())
+                },
+            };
+            if !v.ok {
+                return Err(v.evm_error.unwrap_or_else(|| "reverted".to_string()));
+            }
+            let resolve_pre = |addr: Address| -> Result<U256, String> {
+                if let Some(bal) = ctx
+                    .base_r3a_overrides
+                    .iter()
+                    .rev()
+                    .find(|ov| ov.address == addr && ov.balance.is_some())
+                    .and_then(|ov| ov.balance)
+                {
+                    return Ok(bal);
+                }
+                Ok(revm
+                    .read_owner_eth_balance_inproc(ctx.head_hash, addr)?
+                    .unwrap_or(U256::ZERO))
+            };
+            let is_weth = format!("{profit_token:#x}")
+                .eq_ignore_ascii_case(coinbase_bribe::WETH_ADDRESS_LOWER);
+            let measured_net = match sweep_mode {
+                Some(
+                    WethSweepEncodingMode::V5Dynamic0x17
+                    | WethSweepEncodingMode::V3Fast0x12
+                    | WethSweepEncodingMode::V2Native0x10
+                    | WethSweepEncodingMode::LegacyTipper,
+                ) => {
+                    let pre_owner = resolve_pre(ctx.owner_address)?;
+                    let pre_exec = resolve_pre(ctx.executor_address)?;
+                    let sim = revm.simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                        chain_id: ctx.chain_id,
+                        parent_hash: ctx.head_hash,
+                        target_env: ctx.target_env.clone(),
+                        blob_base_fee: ctx.blob_base_fee,
+                        raw_tx: Bytes::new(),
+                        call_input: Some(WireVictimCallInput {
+                            from: ctx.owner_address,
+                            to: Some(ctx.executor_address),
+                            data: calldata,
+                            value: U256::ZERO,
+                            gas_limit: exact_gas_limit,
+                            gas_price: Some(exact_max_fee_per_gas_wei),
+                            nonce: None,
+                        }),
+                        base_overrides: ctx.base_r3a_overrides.clone(),
+                        enforce_hot_pool_tier: None,
+                    })?;
+                    if !sim.ok || !sim.status || sim.reverted {
+                        return Err(sim.revert_reason.unwrap_or_else(|| "sim_reverted".to_string()));
+                    }
+                    let post_owner = sim
+                        .state_diff
+                        .accounts
+                        .get(&ctx.owner_address)
+                        .and_then(|a| a.balance)
+                        .unwrap_or(pre_owner);
+                    let post_exec = sim
+                        .state_diff
+                        .accounts
+                        .get(&ctx.executor_address)
+                        .and_then(|a| a.balance)
+                        .unwrap_or(pre_exec);
+                    let net_bi = (u256_to_bigint(post_owner) - u256_to_bigint(pre_owner))
+                        + (u256_to_bigint(post_exec) - u256_to_bigint(pre_exec))
+                        + u256_to_bigint(v.gross_profit_wei);
+                    bigint_to_u256_checked(&net_bi)
+                        .ok_or_else(|| "final_tx_measured_net_profit_negative_after_gas".to_string())?
+                }
+                Some(WethSweepEncodingMode::PriorityFee0x08) | None => {
+                    let gas_cost = U256::from(v.gas_used) * U256::from(exact_max_fee_per_gas_wei);
+                    let gross_weth = if is_weth {
+                        v.gross_profit_wei
+                    } else {
+                        let mark = packer
+                            .resolve_token_mark(ctx, profit_token)
+                            .ok_or_else(|| "missing_mark".to_string())?;
+                        value_token_amount_in_weth_exact(v.gross_profit_wei, &mark)
+                            .ok_or_else(|| "mark_overflow".to_string())?
+                    };
+                    gross_weth.checked_sub(gas_cost).ok_or_else(|| {
+                        "final_tx_measured_net_profit_negative_after_gas".to_string()
+                    })?
+                }
+            };
+            if measured_net < packer.config.min_net_profit_wei {
+                return Err(format!(
+                    "final_tx_measured_net_below_min:{measured_net}<{}",
+                    packer.config.min_net_profit_wei
+                ));
+            }
+            let _ = clock;
+            Ok((v, measured_net))
+        }
+
+        // Helper: build bytecode that pays `coinbase_bribe` to COINBASE, pays `owner_payout` to
+        // CALLER, and calls `token_addr` (minting residual token profit).
+        fn build_sweeping_executor_code(
+            coinbase_bribe: U256,
+            owner_payout: U256,
+            token_addr: Address,
+            min_gasleft: Option<u32>,
+        ) -> Vec<u8> {
+            let mut code = Vec::new();
+            if let Some(min_g) = min_gasleft {
+                // GAS; PUSH4 min_g; LT; PUSH2 ok_pc; JUMPI; PUSH0; PUSH0; REVERT; JUMPDEST
+                code.push(0x5a); // GAS
+                code.push(0x63); // PUSH4
+                code.extend_from_slice(&min_g.to_be_bytes());
+                code.push(0x10); // LT (min_g < gasleft)
+                let ok_pc = (code.len() + 7) as u16;
+                code.push(0x61); // PUSH2
+                code.extend_from_slice(&ok_pc.to_be_bytes());
+                code.push(0x57); // JUMPI
+                code.extend_from_slice(&[0x5f, 0x5f, 0xfd, 0x5b]); // PUSH0 PUSH0 REVERT JUMPDEST
+            }
+            // Send `coinbase_bribe` to COINBASE: CALL(gas, COINBASE, bribe, 0, 0, 0, 0); POP
+            if !coinbase_bribe.is_zero() {
+                code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f]); // retLen, retOff, argsLen, argsOff
+                code.push(0x7f); // PUSH32 value
+                code.extend_from_slice(&coinbase_bribe.to_be_bytes::<32>());
+                code.push(0x41); // COINBASE
+                code.extend_from_slice(&[0x5a, 0xf1, 0x50]); // GAS, CALL, POP
+            }
+            // Send `owner_payout` to CALLER: CALL(gas, CALLER, owner_payout, 0, 0, 0, 0); POP
+            if !owner_payout.is_zero() {
+                code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f]);
+                code.push(0x7f);
+                code.extend_from_slice(&owner_payout.to_be_bytes::<32>());
+                code.push(0x33); // CALLER
+                code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+            }
+            // Call `token_addr` to mint residual token profit and STOP
+            append_executor_calling_token_code(&mut code, token_addr);
+            code
+        }
+
+        // Helper: build ERC20-like token contract whose `balanceOf(address)` (`0x70a08231`) returns
+        // SLOAD(slot_idx), and any other call stores `post_val` into `slot_idx`.
+        fn build_balanceof_token_code(slot_idx: u8, post_val: U256) -> Vec<u8> {
+            // 00: PUSH0; CALLDATALOAD; PUSH1 224; SHR; PUSH4 0x70a08231; EQ; PUSH1 bal_pc; JUMPI
+            //     PUSH32 post_val; PUSH1 slot_idx; SSTORE; STOP
+            // bal_pc: JUMPDEST; PUSH1 slot_idx; SLOAD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+            let mut code = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14];
+            let bal_pc = (code.len() + 3 + 33 + 2 + 2) as u8;
+            code.extend_from_slice(&[0x60, bal_pc, 0x57]);
+            code.push(0x7f);
+            code.extend_from_slice(&post_val.to_be_bytes::<32>());
+            code.extend_from_slice(&[0x60, slot_idx, 0x55, 0x00]);
+            assert_eq!(code.len(), bal_pc as usize);
+            code.extend_from_slice(&[0x5b, 0x60, slot_idx, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+            code
+        }
+
+        fn seed_custom_revm(
+            owner_eth: U256,
+            exec_eth: U256,
+            exec_code: Vec<u8>,
+            token_addr: Address,
+            token_code: Vec<u8>,
+            extra_storage: Vec<((Address, U256), U256)>,
+        ) -> RevmCoreInner {
+            let revm = RevmCoreInner::new_memory_only_inproc(hot_pool_threads())
+                .expect("init memory revm");
+            let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+            let exec_ch = exec_bc.hash_slow();
+            let tok_bc = decode_compact_bytecode(&encode_compact_bytecode(&token_code)).unwrap();
+            let tok_ch = tok_bc.hash_slow();
+            let owner_acct = RethAccount {
+                balance: owner_eth,
+                nonce: 1,
+                code_hash: KECCAK256_EMPTY,
+            }
+            .to_account_info();
+            let exec_acct = RethAccount {
+                balance: exec_eth,
+                nonce: 1,
+                code_hash: exec_ch,
+            }
+            .to_account_info();
+            let tok_acct = RethAccount {
+                balance: U256::ZERO,
+                nonce: 1,
+                code_hash: tok_ch,
+            }
+            .to_account_info();
+            revm.state_db().seed_verified_block_state(
+                100,
+                TEST_PARENT_HASH,
+                [
+                    (TEST_OWNER, Some(owner_acct)),
+                    (TEST_EXECUTOR, Some(exec_acct)),
+                    (token_addr, Some(tok_acct)),
+                ],
+                extra_storage,
+                [(exec_ch, exec_bc), (tok_ch, tok_bc)],
+                &[],
+            );
+            revm
+        }
+
+        let clock = VirtualClock::new(1_798_200_500_010);
+        let raw_cd = coinbase_bribe::build_raw_execute_calldata_hex(&[0x17, 0x01, 0x02]);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let base_fee = 10_000_000_000u128; // 10 gwei
+
+        // Case 1: WETH `V5Dynamic0x17` sweep paying coinbase bribe + owner ETH payout + residual WETH,
+        //         WITH an `L0Overlay` balance override on `executor`!
+        {
+            let bribe = U256::from(30_000_000_000_000_000u128); // 0.03 ETH to coinbase
+            let owner_payout = U256::from(15_000_000_000_000_000u128); // 0.015 ETH to owner
+            let residual_weth = U256::from(60_000_000_000_000_000u128); // 0.06 WETH minted
+            let exec_code = build_sweeping_executor_code(bribe, owner_payout, TEST_WETH, None);
+            let tok_code = build_balanceof_token_code(1, residual_weth);
+            // Base executor ETH = 0.05 ETH, overridden via L0 to 0.10 ETH (must honor L0 override!).
+            let revm = seed_custom_revm(
+                one_eth * U256::from(5u64),
+                U256::from(50_000_000_000_000_000u128),
+                exec_code,
+                TEST_WETH,
+                tok_code,
+                vec![],
+            );
+            let mut ctx = mk_test_ctx(base_fee, one_eth * U256::from(5u64));
+            ctx.base_r3a_overrides.push(WireMdbxAccountOverride {
+                address: TEST_EXECUTOR,
+                balance: Some(U256::from(100_000_000_000_000_000u128)),
+                nonce: None,
+                inline_code: None,
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+            });
+            let packer = SettlementAndPacker::new(SettlementConfig {
+                min_net_profit_wei: U256::from(1u64),
+                verify_final_sweep_on_revm: true,
+                ..SettlementConfig::default()
+            });
+            let fused = packer
+                .verify_final_tx_and_net_profit(
+                    Some(&revm),
+                    &ctx,
+                    &raw_cd,
+                    TEST_WETH,
+                    Some(U256::from(1u64)),
+                    Some(WethSweepEncodingMode::V5Dynamic0x17),
+                    250_000,
+                    base_fee,
+                    &clock,
+                )
+                .unwrap()
+                .expect("case 1 fused must accept");
+            let legacy = legacy_two_call_verify_and_net(
+                &packer,
+                &revm,
+                &ctx,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                250_000,
+                base_fee,
+                &clock,
+            )
+            .expect("case 1 legacy must accept");
+            assert_eq!(fused.0.as_ref().unwrap(), &legacy.0, "case 1 verification mismatch");
+            assert_eq!(fused.1.unwrap(), legacy.1, "case 1 measured_net must be 0-wei identical");
+            // Sanity check exact conservation: net = residual_weth - bribe - gas_used * base_fee
+            // (owner_payout transfers from exec to owner -> cancels out in combined balance sheet!)
+            let expected_exact = residual_weth - bribe - U256::from(legacy.0.gas_used) * U256::from(base_fee);
+            assert_eq!(fused.1.unwrap(), expected_exact);
+        }
+
+        // Case 2: Non-WETH / `pre_balance_slot = None` (`balanceOf` fallback triggering `db.commit(res_and_state.state)`!)
+        //         Verify BOTH swept mode (capturing post ETH BEFORE `db.commit`) AND PriorityFee0x08 mode!
+        {
+            let non_weth_tok = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+            let pre_tok = U256::from(1_000_000_000_000_000u128);
+            let post_tok = U256::from(80_000_000_000_000_000u128);
+            let bribe = U256::from(10_000_000_000_000_000u128);
+            let exec_code = build_sweeping_executor_code(bribe, U256::ZERO, non_weth_tok, None);
+            let tok_code = build_balanceof_token_code(7, post_tok);
+            let revm = seed_custom_revm(
+                one_eth * U256::from(5u64),
+                U256::from(50_000_000_000_000_000u128),
+                exec_code,
+                non_weth_tok,
+                tok_code,
+                vec![((non_weth_tok, U256::from(7u64)), pre_tok)],
+            );
+            let ctx = mk_test_ctx(base_fee, one_eth * U256::from(5u64));
+            let mut marks = BTreeMap::new();
+            marks.insert(non_weth_tok, TokenMarkRate::one());
+            let packer = SettlementAndPacker::new(SettlementConfig {
+                min_net_profit_wei: U256::from(1u64),
+                verify_final_sweep_on_revm: true,
+                ..SettlementConfig::default()
+            })
+            .with_token_marks(marks);
+
+            for mode in [
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                Some(WethSweepEncodingMode::PriorityFee0x08),
+            ] {
+                let fused = packer
+                    .verify_final_tx_and_net_profit(
+                        Some(&revm),
+                        &ctx,
+                        &raw_cd,
+                        non_weth_tok,
+                        None, // forces `db.commit(res_and_state.state)` + `balanceOf` staticcall!
+                        mode,
+                        300_000,
+                        base_fee,
+                        &clock,
+                    )
+                    .unwrap()
+                    .expect("case 2 fused must accept");
+                let legacy = legacy_two_call_verify_and_net(
+                    &packer,
+                    &revm,
+                    &ctx,
+                    &raw_cd,
+                    non_weth_tok,
+                    None,
+                    mode,
+                    300_000,
+                    base_fee,
+                    &clock,
+                )
+                .expect("case 2 legacy must accept");
+                assert_eq!(fused.0.as_ref().unwrap(), &legacy.0, "case 2 ({mode:?}) verification mismatch");
+                assert_eq!(fused.1.unwrap(), legacy.1, "case 2 ({mode:?}) measured_net 0-wei mismatch");
+                assert_eq!(fused.0.as_ref().unwrap().gross_profit_wei, post_tok - pre_tok);
+            }
+        }
+
+        // Case 3: Gas-headroom escalation (`gasleft() >= 250_000`) -> exact 0-wei & exact gas_limit parity!
+        {
+            let bribe = U256::from(5_000_000_000_000_000u128);
+            let minted = U256::from(50_000_000_000_000_000u128);
+            let exec_code = build_sweeping_executor_code(bribe, U256::ZERO, TEST_WETH, Some(250_000));
+            let tok_code = build_balanceof_token_code(1, minted);
+            let revm = seed_custom_revm(
+                one_eth * U256::from(5u64),
+                U256::from(20_000_000_000_000_000u128),
+                exec_code,
+                TEST_WETH,
+                tok_code,
+                vec![],
+            );
+            let ctx = mk_test_ctx(base_fee, one_eth * U256::from(5u64));
+            let wallet_bi = u256_to_bigint(one_eth * U256::from(5u64));
+            let packer = SettlementAndPacker::new(SettlementConfig {
+                min_net_profit_wei: U256::from(1u64),
+                verify_final_sweep_on_revm: true,
+                ..SettlementConfig::default()
+            });
+            let (fused_v_opt, fused_net_opt, escalated_gl) = packer
+                .verify_final_tx_with_gas_limit_headroom(
+                    Some(&revm),
+                    &ctx,
+                    &raw_cd,
+                    TEST_WETH,
+                    Some(U256::from(1u64)),
+                    Some(WethSweepEncodingMode::V5Dynamic0x17),
+                    188_500, // reverts on gasleft() < 250_000 -> escalates!
+                    base_fee,
+                    0,
+                    Some(&wallet_bi),
+                    &clock,
+                )
+                .unwrap()
+                .expect("case 3 headroom escalation must succeed");
+            assert!(escalated_gl > 250_000);
+            let legacy = legacy_two_call_verify_and_net(
+                &packer,
+                &revm,
+                &ctx,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                escalated_gl,
+                base_fee,
+                &clock,
+            )
+            .expect("case 3 legacy at escalated_gl must succeed");
+            assert_eq!(fused_v_opt.unwrap(), legacy.0);
+            assert_eq!(fused_net_opt.unwrap(), legacy.1);
+        }
+
+        // Case 4: Self-destructing executor (`SELFDESTRUCT` to dead address vs `SELFDESTRUCT` to `CALLER`):
+        //         Tests exact `is_selfdestructed() -> U256::ZERO` accounting!
+        {
+            // 4a: Executor sends its 0.05 ETH balance to 0xdead via SELFDESTRUCT -> net is negative -> REJECT!
+            //     Bytecode: PUSH20 0xdead; SELFDESTRUCT (`0x73 <20B> 0xff`)
+            let dead = Address::repeat_byte(0xde);
+            let mut sd_dead_code = vec![0x73];
+            sd_dead_code.extend_from_slice(dead.as_slice());
+            sd_dead_code.push(0xff);
+            let tok_code = build_balanceof_token_code(1, U256::ZERO);
+            let revm_dead = seed_custom_revm(
+                one_eth * U256::from(5u64),
+                U256::from(50_000_000_000_000_000u128),
+                sd_dead_code,
+                TEST_WETH,
+                tok_code.clone(),
+                vec![],
+            );
+            let ctx = mk_test_ctx(base_fee, one_eth * U256::from(5u64));
+            let packer = SettlementAndPacker::new(SettlementConfig {
+                min_net_profit_wei: U256::from(1u64),
+                verify_final_sweep_on_revm: true,
+                ..SettlementConfig::default()
+            });
+            let fused_dead = packer
+                .verify_final_tx_and_net_profit(
+                    Some(&revm_dead),
+                    &ctx,
+                    &raw_cd,
+                    TEST_WETH,
+                    Some(U256::from(1u64)),
+                    Some(WethSweepEncodingMode::V5Dynamic0x17),
+                    150_000,
+                    base_fee,
+                    &clock,
+                )
+                .unwrap();
+            let legacy_dead = legacy_two_call_verify_and_net(
+                &packer,
+                &revm_dead,
+                &ctx,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                150_000,
+                base_fee,
+                &clock,
+            );
+            assert!(fused_dead.is_err() && legacy_dead.is_err());
+            assert_eq!(fused_dead.unwrap_err(), legacy_dead.unwrap_err());
+
+            // 4b: Executor mints 0.05 WETH then `CALLER; SELFDESTRUCT` (transfers its 0.02 ETH to owner).
+            //     In Prague (EIP-6780), existing contract SELFDESTRUCT transfers ETH to beneficiary
+            //     and zeroes executor balance without destroying code; both fused and legacy MUST match 0 wei!
+            let mut sd_owner_code = build_executor_calling_token_code(TEST_WETH);
+            assert_eq!(sd_owner_code.pop(), Some(0x00)); // replace STOP with CALLER; SELFDESTRUCT
+            sd_owner_code.extend_from_slice(&[0x33, 0xff]);
+            let minted = U256::from(50_000_000_000_000_000u128);
+            let revm_sd_owner = seed_custom_revm(
+                one_eth * U256::from(5u64),
+                U256::from(20_000_000_000_000_000u128),
+                sd_owner_code,
+                TEST_WETH,
+                build_balanceof_token_code(1, minted),
+                vec![],
+            );
+            let fused_sd = packer
+                .verify_final_tx_and_net_profit(
+                    Some(&revm_sd_owner),
+                    &ctx,
+                    &raw_cd,
+                    TEST_WETH,
+                    Some(U256::from(1u64)),
+                    Some(WethSweepEncodingMode::V5Dynamic0x17),
+                    200_000,
+                    base_fee,
+                    &clock,
+                )
+                .unwrap()
+                .expect("case 4b fused must accept");
+            let legacy_sd = legacy_two_call_verify_and_net(
+                &packer,
+                &revm_sd_owner,
+                &ctx,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                200_000,
+                base_fee,
+                &clock,
+            )
+            .expect("case 4b legacy must accept");
+            assert_eq!(fused_sd.0.unwrap(), legacy_sd.0);
+            assert_eq!(fused_sd.1.unwrap(), legacy_sd.1);
+        }
+
+        // Case 5: Owner ETH balance strictly below `gas_limit * max_fee` -> BOTH fused & legacy MUST reject!
+        {
+            let minted = U256::from(50_000_000_000_000_000u128);
+            let revm_poor = seed_custom_revm(
+                U256::from(1_000u64), // way below 200_000 * 10 gwei = 2e15 wei!
+                U256::ZERO,
+                build_executor_calling_token_code(TEST_WETH),
+                TEST_WETH,
+                build_balanceof_token_code(1, minted),
+                vec![],
+            );
+            let ctx_poor = mk_test_ctx(base_fee, U256::from(1_000u64));
+            let packer = SettlementAndPacker::new(SettlementConfig {
+                min_net_profit_wei: U256::from(1u64),
+                verify_final_sweep_on_revm: true,
+                ..SettlementConfig::default()
+            });
+            let fused_poor = packer
+                .verify_final_tx_and_net_profit(
+                    Some(&revm_poor),
+                    &ctx_poor,
+                    &raw_cd,
+                    TEST_WETH,
+                    Some(U256::from(1u64)),
+                    Some(WethSweepEncodingMode::V5Dynamic0x17),
+                    200_000,
+                    base_fee,
+                    &clock,
+                )
+                .unwrap();
+            let legacy_poor = legacy_two_call_verify_and_net(
+                &packer,
+                &revm_poor,
+                &ctx_poor,
+                &raw_cd,
+                TEST_WETH,
+                Some(U256::from(1u64)),
+                Some(WethSweepEncodingMode::V5Dynamic0x17),
+                200_000,
+                base_fee,
+                &clock,
+            );
+            assert!(
+                fused_poor.is_err() && legacy_poor.is_err(),
+                "balance-below-gas MUST fail closed identically in fused and legacy"
+            );
+            assert_eq!(fused_poor.unwrap_err(), legacy_poor.unwrap_err());
+        }
     }
 }
