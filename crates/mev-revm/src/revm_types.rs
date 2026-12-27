@@ -723,6 +723,10 @@ pub struct WireMdbxR3aCycleInput {
     /// In-memory-only conflict resource keys for lossless conflict-aware R3a fine selection.
     /// Intentionally NOT serialized in binary MSG 15 (preserves 100% wire compatibility).
     pub conflict_resources: Vec<String>,
+    /// Optional per-cycle override controlling whether Stage 1 coarse sizing scans the full
+    /// coarse grid without early-stopping after a revert/non-positive dip (`P0-01` exact C10
+    /// 4-chunk parity under flat batching). When `None`, defaults to `req.cycles.len() <= 2`.
+    pub run_full_coarse_grid: Option<bool>,
     pub body: WireMdbxR3aCycleBody,
 }
 

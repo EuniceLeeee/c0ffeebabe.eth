@@ -229,13 +229,15 @@ pub fn split_r2_and_r3a_overrides(
     r2_only: &[HotInternalAccountOverrideWire],
 ) -> SplitProbeOverrides {
     let mut base_r2_overrides = Vec::with_capacity(shared.len() + r2_only.len());
+    let mut r2_index: HashMap<Address, usize> = HashMap::with_capacity(shared.len() + r2_only.len());
     let mut base_r3a_overrides = Vec::with_capacity(shared.len());
+    let mut r3a_index: HashMap<Address, usize> = HashMap::with_capacity(shared.len());
 
     for ov in shared {
         let Some(w) = parse_internal_override(ov) else {
             continue;
         };
-        merge_wire_override_into(&mut base_r2_overrides, w.clone());
+        merge_wire_override_indexed(&mut base_r2_overrides, &mut r2_index, w.clone());
         if ov.is_r2_probe_only
             || (harness_addresses.contains(&w.address)
                 && w.address != owner
@@ -256,13 +258,13 @@ pub fn split_r2_and_r3a_overrides(
             || clean.state_clear
             || !clean.state_diff.is_empty()
         {
-            merge_wire_override_into(&mut base_r3a_overrides, clean);
+            merge_wire_override_indexed(&mut base_r3a_overrides, &mut r3a_index, clean);
         }
     }
 
     for ov in r2_only {
         if let Some(w) = parse_internal_override(ov) {
-            merge_wire_override_into(&mut base_r2_overrides, w);
+            merge_wire_override_indexed(&mut base_r2_overrides, &mut r2_index, w);
         }
     }
 
@@ -302,8 +304,13 @@ fn parse_internal_override(ov: &HotInternalAccountOverrideWire) -> Option<WireMd
     })
 }
 
-fn merge_wire_override_into(dst: &mut Vec<WireMdbxAccountOverride>, ov: WireMdbxAccountOverride) {
-    if let Some(ex) = dst.iter_mut().find(|x| x.address == ov.address) {
+fn merge_wire_override_indexed(
+    dst: &mut Vec<WireMdbxAccountOverride>,
+    index: &mut HashMap<Address, usize>,
+    ov: WireMdbxAccountOverride,
+) {
+    if let Some(&pos) = index.get(&ov.address) {
+        let ex = &mut dst[pos];
         if ov.balance.is_some() {
             ex.balance = ov.balance;
         }
@@ -319,14 +326,37 @@ fn merge_wire_override_into(dst: &mut Vec<WireMdbxAccountOverride>, ov: WireMdbx
             ex.inline_code = None;
         }
         ex.state_clear |= ov.state_clear;
-        for (k, v) in ov.state_diff {
-            if let Some(s) = ex.state_diff.iter_mut().find(|(sk, _)| *sk == k) {
-                s.1 = v;
+        if !ov.state_diff.is_empty() {
+            if ex.state_diff.is_empty() {
+                ex.state_diff = ov.state_diff;
+            } else if ex.state_diff.len().saturating_mul(ov.state_diff.len()) <= 64 {
+                for (k, v) in ov.state_diff {
+                    if let Some(s) = ex.state_diff.iter_mut().find(|(sk, _)| *sk == k) {
+                        s.1 = v;
+                    } else {
+                        ex.state_diff.push((k, v));
+                    }
+                }
             } else {
-                ex.state_diff.push((k, v));
+                let mut slot_idx: HashMap<U256, usize> =
+                    HashMap::with_capacity(ex.state_diff.len() + ov.state_diff.len());
+                for (i, &(sk, _)) in ex.state_diff.iter().enumerate() {
+                    slot_idx.entry(sk).or_insert(i);
+                }
+                for (k, v) in ov.state_diff {
+                    if let Some(&si) = slot_idx.get(&k) {
+                        ex.state_diff[si].1 = v;
+                    } else {
+                        let si = ex.state_diff.len();
+                        ex.state_diff.push((k, v));
+                        slot_idx.insert(k, si);
+                    }
+                }
             }
         }
     } else {
+        let pos = dst.len();
+        index.insert(ov.address, pos);
         dst.push(ov);
     }
 }
@@ -1239,12 +1269,88 @@ impl ScopedSimRejectStore {
     }
 }
 
-/// Stateful R2 probe executor owning `NativeWitnessQuoteCache` (per stream) and `R2SimRejectCache`.
+/// Lazily builds per-frame account & venue digest tables AT MOST ONCE per frame and ONLY when an
+/// edge actually requires `compute_edge_dep_digest` (unwitnessed quote or `R2SimRejectCache`).
+struct BuiltDepDigestTables {
+    venue_digest_map: BTreeMap<String, B256>,
+    all_acct_digests: Vec<(Address, B256)>,
+    acct_digest_map: HashMap<Address, B256>,
+}
+
+struct LazyDepDigestCtx<'a> {
+    snapshot: &'a StreamFrameSnapshot,
+    ownership: &'a FrameEdgeOwnership,
+    exec_state_diff: &'a CanonicalStateDiff,
+    fee_recipient: FeeRecipientSpec,
+    fallback_digest: B256,
+    tables: Option<BuiltDepDigestTables>,
+}
+
+impl<'a> LazyDepDigestCtx<'a> {
+    fn new(
+        snapshot: &'a StreamFrameSnapshot,
+        ownership: &'a FrameEdgeOwnership,
+        exec_state_diff: &'a CanonicalStateDiff,
+        fee_recipient: FeeRecipientSpec,
+        fallback_digest: B256,
+    ) -> Self {
+        Self {
+            snapshot,
+            ownership,
+            exec_state_diff,
+            fee_recipient,
+            fallback_digest,
+            tables: None,
+        }
+    }
+
+    fn compute_for_edge(&mut self, edge_id: &str, reg: &RegisteredProbeEntry) -> B256 {
+        let tables = self.tables.get_or_insert_with(|| {
+            let venue_digest_map: BTreeMap<String, B256> = self
+                .snapshot
+                .venues
+                .iter()
+                .map(|v| {
+                    (
+                        v.venue_key.clone(),
+                        parse_b256_strict(&v.input_digest)
+                            .unwrap_or_else(|| keccak256(v.input_digest.as_bytes())),
+                    )
+                })
+                .collect();
+            let all_acct_digests: Vec<(Address, B256)> = self
+                .exec_state_diff
+                .accounts
+                .iter()
+                .map(|(&a, ac)| (a, ac.compute_direct_digest(a)))
+                .collect();
+            let acct_digest_map: HashMap<Address, B256> = all_acct_digests.iter().copied().collect();
+            BuiltDepDigestTables {
+                venue_digest_map,
+                all_acct_digests,
+                acct_digest_map,
+            }
+        });
+        compute_edge_dep_digest(
+            edge_id,
+            reg,
+            self.fee_recipient,
+            self.ownership,
+            &tables.venue_digest_map,
+            &tables.all_acct_digests,
+            &tables.acct_digest_map,
+            self.fallback_digest,
+        )
+    }
+}
+
+/// Stateful R2 probe executor owning strictly per-stream [`NativeWitnessQuoteCache`] (`P0-01`
+/// `fee_recipient`-bound) and `R2SimRejectCache`.
 pub struct R2ProbeExecutor {
     revm_core: Arc<RevmCoreInner>,
     /// Per-stream `Arc<Mutex<NativeWitnessQuoteCache>>` so concurrent streams (`bombora` vs
-    /// `titan-eu`) acquire the outer map lock ONLY for an O(1) lookup/clone and NEVER hold a
-    /// cross-stream lock across witness lookups or commits!
+    /// `titan-eu`) acquire the outer map lock ONLY for an O(1) lookup/clone, NEVER share
+    /// witnesses across streams (`P0-01` / `P0-03`), and NEVER contend across streams!
     witness_caches: Mutex<HashMap<String, Arc<Mutex<NativeWitnessQuoteCache>>>>,
     sim_reject_cache: Mutex<ScopedSimRejectStore>,
 }
@@ -1483,26 +1589,52 @@ impl R2ProbeExecutor {
         is_context_current: impl Fn() -> bool + Sync,
         clock: &dyn RuntimeClock,
     ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        self.execute_frame_r2_probes_with_parsed_diff_and_cancel(
+            req,
+            req.exec_state_diff,
+            hot_pool_tier,
+            permit_already_held,
+            overlay_store,
+            Some(cancel_flag),
+            is_context_current,
+            clock,
+        )
+    }
+
+    /// Executes one frame's R2 probes using a pre-parsed [`CanonicalStateDiff`] (e.g. retrieved
+    /// in ~10 ns from `GuardedOverlayStore::cached_state_diff`, ZERO hex parsing inside `r2_ms`!)
+    /// and an optional cooperative `cancel_flag`:
+    /// - Hoists `is_witness_epoch_valid` ONCE per frame (removing ~280 `overlay_store` `RwLock::read`
+    ///   acquisitions/frame);
+    /// - Skips `0.000%`-hit `compute_edge_dep_digest` before witness lookup (computing `dep_digest`
+    ///   lazily ONLY on unwitnessed quotes or `R2SimRejectCache` recording);
+    /// - Keeps `P0-01` `fee_recipient` witness binding & per-stream isolation 100% intact!
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_frame_r2_probes_with_parsed_diff_and_cancel<P: Borrow<RegisteredProbeEntry>>(
+        &self,
+        req: &R2ProbeBatchRequest<'_, P>,
+        parsed_state_diff: &CanonicalStateDiff,
+        hot_pool_tier: HotPoolTier,
+        permit_already_held: bool,
+        overlay_store: &NativePropAmmOverlayStore,
+        cancel_flag: Option<&AtomicBool>,
+        is_context_current: impl Fn() -> bool + Sync,
+        clock: &dyn RuntimeClock,
+    ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        let is_cancelled = || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
         let stream_lower = normalize_key_lower(&req.snapshot.stream_name);
-        let venue_digest_map: BTreeMap<String, B256> = req
-            .snapshot
-            .venues
-            .iter()
-            .map(|v| {
-                (
-                    v.venue_key.clone(),
-                    parse_b256_strict(&v.input_digest)
-                        .unwrap_or_else(|| keccak256(v.input_digest.as_bytes())),
-                )
-            })
-            .collect();
-        let all_acct_digests: Vec<(Address, B256)> = req
-            .exec_state_diff
-            .accounts
-            .iter()
-            .map(|(&a, ac)| (a, ac.compute_direct_digest(a)))
-            .collect();
-        let acct_digest_map: HashMap<Address, B256> = all_acct_digests.iter().copied().collect();
+        let frame_diff_digest = if req.state_diff_digest != B256::ZERO {
+            req.state_diff_digest
+        } else {
+            parsed_state_diff.compute_full_digest()
+        };
+        let mut lazy_dep_ctx = LazyDepDigestCtx::new(
+            req.snapshot,
+            req.ownership,
+            parsed_state_diff,
+            req.fee_recipient,
+            req.state_diff_digest,
+        );
 
         let mut fresh_positive_quotes = Vec::new();
         let mut failed_edge_ids = BTreeSet::new();
@@ -1513,12 +1645,16 @@ impl R2ProbeExecutor {
         let mut cache_hits = 0u32;
         let mut witness_hits = 0u32;
         let mut unwitnessed_edges = 0u32;
-        let mut dirty_batch: Vec<(String, B256, &RegisteredProbeEntry)> = Vec::new();
+        let mut dirty_batch: Vec<(String, &RegisteredProbeEntry)> = Vec::new();
 
         let stream_wcache = self.stream_witness_cache(&stream_lower, &req.snapshot.stream_name);
         {
             let mut wcache = lock_unpoisoned(&stream_wcache);
             wcache.sync_scope(overlay_store, req.block_scope_digest);
+            // Hoist `is_witness_epoch_valid` and `has_any_non_storage_override` ONCE per frame
+            // instead of scanning per-edge (~280x/frame -> 1x/frame)!
+            let epoch_valid = wcache.is_epoch_valid(overlay_store);
+            let diff_has_non_storage_override = parsed_state_diff.has_any_non_storage_override();
 
             for eid in req.target_edge_ids {
                 let Some(reg_entry) = req.probes.get(eid) else {
@@ -1537,23 +1673,19 @@ impl R2ProbeExecutor {
                     continue;
                 };
                 let reg: &RegisteredProbeEntry = reg_entry.borrow();
-                let dep_digest = compute_edge_dep_digest(
-                    eid,
-                    reg,
-                    req.fee_recipient,
-                    req.ownership,
-                    &venue_digest_map,
-                    &all_acct_digests,
-                    &acct_digest_map,
-                    req.state_diff_digest,
-                );
-                if let Some(hit) = wcache.lookup(
-                    overlay_store,
-                    eid,
-                    dep_digest,
-                    req.exec_state_diff,
-                    req.fee_recipient,
-                ) {
+                let hit_opt = if epoch_valid {
+                    wcache.lookup_prevalidated_with_non_storage_flag_lazy(
+                        eid,
+                        frame_diff_digest,
+                        parsed_state_diff,
+                        diff_has_non_storage_override,
+                        req.fee_recipient,
+                        || lazy_dep_ctx.compute_for_edge(eid, reg),
+                    )
+                } else {
+                    None
+                };
+                if let Some(hit) = hit_opt {
                     cache_hits = cache_hits.saturating_add(1);
                     if hit.is_witness_hit {
                         witness_hits = witness_hits.saturating_add(1);
@@ -1600,7 +1732,7 @@ impl R2ProbeExecutor {
                         }
                     }
                 } else {
-                    dirty_batch.push((eid.clone(), dep_digest, reg));
+                    dirty_batch.push((eid.clone(), reg));
                 }
             }
         }
@@ -1610,7 +1742,7 @@ impl R2ProbeExecutor {
         let mut worker_thread_name = String::new();
 
         if !dirty_batch.is_empty() {
-            if cancel_flag.load(Ordering::Acquire) || !is_context_current() {
+            if is_cancelled() || !is_context_current() {
                 let (class, outcome_label, stall_code) =
                     classify_r2_probe_error("cancelled_before_r2", is_context_current(), true);
                 return Err(R2ProbeBatchError {
@@ -1627,15 +1759,15 @@ impl R2ProbeExecutor {
                 target_env: req.target_env.clone(),
                 blob_base_fee: None,
                 required_code_bundle_ids: req.required_code_bundle_ids.to_vec(),
-                shared_state_overrides: merge_r2_overrides_with_state_diff(
-                    req.base_r2_overrides,
-                    req.exec_state_diff,
-                ),
+                // C11: Pass `base_r2_overrides` directly and let `revm_core` merge
+                // `parsed_state_diff` directly onto `L0Overlay` (ZERO intermediate
+                // `Vec<WireMdbxAccountOverride>` allocation/copy!).
+                shared_state_overrides: req.base_r2_overrides.to_vec(),
                 default_recorder_code_bundle_id: req.default_recorder_code_bundle_id.clone(),
                 harness_addresses: req.harness_addresses.to_vec(),
                 edges: dirty_batch
                     .iter()
-                    .map(|(eid, _, reg)| {
+                    .map(|(eid, reg)| {
                         reg.to_dirty_wire(eid, req.owner_address, req.target_env.base_fee_per_gas)
                     })
                     .collect(),
@@ -1662,7 +1794,11 @@ impl R2ProbeExecutor {
                         .name()
                         .unwrap_or("unnamed")
                         .to_string();
-                    let resp = revm.run_dirty_edges_inproc(&wire_req, true);
+                    let resp = revm.run_dirty_edges_inproc_with_state_diff_and_cancel(
+                        &wire_req,
+                        Some(parsed_state_diff),
+                        cancel_flag,
+                    );
                     (thread_name, resp)
                 })
             } else {
@@ -1672,7 +1808,11 @@ impl R2ProbeExecutor {
                             .name()
                             .unwrap_or("unnamed")
                             .to_string();
-                        let resp = revm.run_dirty_edges_inproc(&wire_req, true);
+                        let resp = revm.run_dirty_edges_inproc_with_state_diff_and_cancel(
+                            &wire_req,
+                            Some(parsed_state_diff),
+                            cancel_flag,
+                        );
                         (thread_name, resp)
                     })
                     .map_err(|rej| R2ProbeBatchError {
@@ -1685,8 +1825,9 @@ impl R2ProbeExecutor {
 
             worker_thread_name = hot_res.0;
             executed_on_hot_pool = worker_thread_name.starts_with("mev-hot-");
-            let resp = match hot_res.1 {
-                Ok(r) if r.ok => r,
+            let (resp, batch_cancelled) = match hot_res.1 {
+                Ok(r) if r.ok => (r, false),
+                Ok(r) if r.cancelled => (r, true),
                 Ok(r) => {
                     let raw_msg = r
                         .fallback_reason
@@ -1699,11 +1840,8 @@ impl R2ProbeExecutor {
                     } else {
                         format!("revm_infra_error:r2_probe:{raw_msg}")
                     };
-                    let (class, outcome_label, stall_code) = classify_r2_probe_error(
-                        &msg,
-                        is_context_current(),
-                        cancel_flag.load(Ordering::Acquire),
-                    );
+                    let (class, outcome_label, stall_code) =
+                        classify_r2_probe_error(&msg, is_context_current(), is_cancelled());
                     return Err(R2ProbeBatchError {
                         class,
                         outcome_label,
@@ -1712,16 +1850,15 @@ impl R2ProbeExecutor {
                     });
                 }
                 Err(raw_msg) => {
-                    let msg = if raw_msg.contains("stale_tip:") || raw_msg.starts_with("revm_infra_error:") {
+                    let msg = if raw_msg.contains("stale_tip:")
+                        || raw_msg.starts_with("revm_infra_error:")
+                    {
                         raw_msg
                     } else {
                         format!("revm_infra_error:r2_probe:{raw_msg}")
                     };
-                    let (class, outcome_label, stall_code) = classify_r2_probe_error(
-                        &msg,
-                        is_context_current(),
-                        cancel_flag.load(Ordering::Acquire),
-                    );
+                    let (class, outcome_label, stall_code) =
+                        classify_r2_probe_error(&msg, is_context_current(), is_cancelled());
                     return Err(R2ProbeBatchError {
                         class,
                         outcome_label,
@@ -1733,16 +1870,13 @@ impl R2ProbeExecutor {
 
             // P0-02: Never silently swallow MDBX / thread-policy infra errors returned inside
             // individual wire results into ordinary failed edges.
-            for ((eid, _, _), det) in dirty_batch.iter().zip(resp.results.iter()) {
+            for ((eid, _), det) in dirty_batch.iter().zip(resp.results.iter()) {
                 if !det.wire.ok {
                     if let Some(ref err_msg) = det.wire.error {
-                        if is_r2_fatal_infra_message(err_msg) {
+                        if err_msg != "cancelled" && is_r2_fatal_infra_message(err_msg) {
                             let msg = format!("revm_infra_error:r2_probe:{eid}:{err_msg}");
-                            let (class, outcome_label, stall_code) = classify_r2_probe_error(
-                                &msg,
-                                is_context_current(),
-                                cancel_flag.load(Ordering::Acquire),
-                            );
+                            let (class, outcome_label, stall_code) =
+                                classify_r2_probe_error(&msg, is_context_current(), is_cancelled());
                             return Err(R2ProbeBatchError {
                                 class,
                                 outcome_label,
@@ -1754,19 +1888,30 @@ impl R2ProbeExecutor {
                 }
             }
 
+            // C11: Even when cancelled mid-batch (`batch_cancelled == true`), commit ALL already-
+            // completed probe outcomes & witnesses into `NativeWitnessQuoteCache` so the incoming
+            // newer frame immediately benefits, while STRICTLY skipping unstarted cancelled slots
+            // so they NEVER pollute `wcache`, `R2SimRejectCache`, or `failed_edge_ids`!
             let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
             {
                 let mut wcache = lock_unpoisoned(&stream_wcache);
                 wcache.sync_scope(overlay_store, req.block_scope_digest);
 
-                for ((eid, dep_digest, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
+                for ((eid, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
+                    if batch_cancelled
+                        && !det.wire.ok
+                        && det.wire.error.as_deref() == Some("cancelled")
+                    {
+                        continue;
+                    }
                     if let Some(triple) = process_dirty_outcome(
                         eid,
-                        *dep_digest,
+                        frame_diff_digest,
                         reg,
                         det,
-                        req.exec_state_diff,
+                        parsed_state_diff,
                         req.fee_recipient,
+                        &mut lazy_dep_ctx,
                         &mut wcache,
                         &mut fresh_positive_quotes,
                         &mut failed_edge_ids,
@@ -1796,6 +1941,17 @@ impl R2ProbeExecutor {
                     );
                 }
             }
+
+            if batch_cancelled {
+                let (class, outcome_label, stall_code) =
+                    classify_r2_probe_error("cancelled_in_r2", is_context_current(), true);
+                return Err(R2ProbeBatchError {
+                    class,
+                    outcome_label,
+                    stall_code,
+                    message: "cancelled_in_r2".into(),
+                });
+            }
         }
 
         Ok(R2ProbeBatchOutput {
@@ -1818,11 +1974,12 @@ impl R2ProbeExecutor {
 #[allow(clippy::too_many_arguments)]
 fn process_dirty_outcome(
     eid: &str,
-    dep_digest: B256,
+    frame_diff_digest: B256,
     reg: &RegisteredProbeEntry,
     det: &DirtyEdgeDetailedOutcome,
     exec_state_diff: &CanonicalStateDiff,
     fee_recipient: FeeRecipientSpec,
+    lazy_dep_ctx: &mut LazyDepDigestCtx<'_>,
     wcache: &mut NativeWitnessQuoteCache,
     fresh_quotes: &mut Vec<EdgeQuote>,
     failed_edges: &mut BTreeSet<String>,
@@ -1900,9 +2057,16 @@ fn process_dirty_outcome(
                     ..
                 } => {
                     fresh_quotes.push(EdgeQuote::new(eid.to_string(), *amount_in, *amount_out));
+                    // Compute per-edge `dep_digest` lazily ONLY when witness is absent (rare
+                    // unwitnessed quote); witnessed entries store `frame_diff_digest` directly!
+                    let cache_digest = if witness.is_some() {
+                        frame_diff_digest
+                    } else {
+                        lazy_dep_ctx.compute_for_edge(eid, reg)
+                    };
                     wcache.commit_quoted_with_touched(
                         eid.to_string(),
-                        dep_digest,
+                        cache_digest,
                         *amount_in,
                         *amount_out,
                         witness,
@@ -1945,8 +2109,14 @@ fn process_dirty_outcome(
                         || (wire.status_ok && fact.is_negative_cache_eligible()))
                         && !is_halt
                     {
-                        let _ = wcache.commit_failure_from_fact(eid, dep_digest, &fact, witness);
+                        let _ = wcache.commit_failure_from_fact(
+                            eid,
+                            frame_diff_digest,
+                            &fact,
+                            witness,
+                        );
                         if fact.is_negative_cache_eligible() {
+                            let dep_digest = lazy_dep_ctx.compute_for_edge(eid, reg);
                             rej_out = Some((eid.to_string(), dep_digest, fact.clone()));
                         }
                     }
@@ -2033,7 +2203,14 @@ pub fn merge_r2_overrides_with_state_diff(
     base_r2_overrides: &[WireMdbxAccountOverride],
     exec_state_diff: &CanonicalStateDiff,
 ) -> Vec<WireMdbxAccountOverride> {
-    let mut out = base_r2_overrides.to_vec();
+    let cap = base_r2_overrides.len() + exec_state_diff.accounts.len();
+    let mut out = Vec::with_capacity(cap);
+    let mut addr_index: HashMap<Address, usize> = HashMap::with_capacity(cap);
+    for base in base_r2_overrides {
+        let pos = out.len();
+        addr_index.entry(base.address).or_insert(pos);
+        out.push(base.clone());
+    }
     for (&addr, acct) in &exec_state_diff.accounts {
         let ov = WireMdbxAccountOverride {
             address: addr,
@@ -2048,7 +2225,7 @@ pub fn merge_r2_overrides_with_state_diff(
                 .map(|(k, v)| (U256::from_be_bytes(k.0), U256::from_be_bytes(v.0)))
                 .collect(),
         };
-        merge_wire_override_into(&mut out, ov);
+        merge_wire_override_indexed(&mut out, &mut addr_index, ov);
     }
     out
 }
@@ -2850,5 +3027,119 @@ mod tests {
         assert!(exec
             .rejected_pool_instance_keys_for_scope(h2, 8, d1)
             .is_empty());
+    }
+
+    #[test]
+    fn c11_indexed_override_merge_and_p0_01_fee_recipient_witness_binding() {
+        // 1. Indexed override merge preserves order, overwrites duplicate slots, and scales O(N).
+        let addr_a = address!("1111111111111111111111111111111111111111");
+        let addr_b = address!("2222222222222222222222222222222222222222");
+        let base_slots: Vec<(U256, U256)> = (0u64..20)
+            .map(|i| (U256::from(i), U256::from(100 + i)))
+            .collect();
+        let base = vec![WireMdbxAccountOverride {
+            address: addr_a,
+            balance: Some(U256::from(10u64)),
+            nonce: None,
+            inline_code: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: base_slots,
+        }];
+        let mut diff = CanonicalStateDiff::default();
+        let mut acct_a = StateDiffAccountOverride::default();
+        for i in 10u64..30 {
+            acct_a.slots.insert(
+                B256::from(U256::from(i).to_be_bytes::<32>()),
+                B256::from(U256::from(900 + i).to_be_bytes::<32>()),
+            );
+        }
+        let mut acct_b = StateDiffAccountOverride::default();
+        acct_b.slots.insert(B256::ZERO, B256::repeat_byte(0x77));
+        diff.accounts.insert(addr_a, acct_a);
+        diff.accounts.insert(addr_b, acct_b);
+
+        let merged = merge_r2_overrides_with_state_diff(&base, &diff);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].address, addr_a);
+        assert_eq!(merged[1].address, addr_b);
+        assert_eq!(merged[0].balance, Some(U256::from(10u64)));
+        assert_eq!(merged[0].state_diff.len(), 30);
+        // Slots 0..10 retained original values, slots 10..20 overwritten, 20..30 appended.
+        assert_eq!(merged[0].state_diff[0], (U256::from(0u64), U256::from(100u64)));
+        assert_eq!(merged[0].state_diff[15], (U256::from(15u64), U256::from(915u64)));
+        assert_eq!(merged[0].state_diff[25], (U256::from(25u64), U256::from(925u64)));
+
+        // 2. P0-01 STRICT GUARDRAIL: Unified `NativeWitnessQuoteCache` MUST remain strictly bound
+        //    to `fee_recipient` AND hoist epoch checks cleanly without weakening P0-01!
+        let store = NativePropAmmOverlayStore::new();
+        let mut wcache = NativeWitnessQuoteCache::new("titan-eu");
+        let scope = B256::repeat_byte(0xab);
+        wcache.sync_scope(&store, scope);
+        let fee_titan = FeeRecipientSpec::Address(
+            parse_address_strict(DEFAULT_TITAN_FEE_RECIPIENT).expect("titan fee"),
+        );
+        let fee_bombora = FeeRecipientSpec::Address(
+            parse_address_strict(DEFAULT_BOMBORA_FEE_RECIPIENT).expect("bombora fee"),
+        );
+        let slot0 = B256::ZERO;
+        let witness = build_slot_read_witness(&[(addr_b, slot0)], &diff, fee_titan, &[addr_b])
+            .expect("witness");
+        let d1 = diff.compute_full_digest();
+        wcache.commit_quoted_with_touched(
+            "e-prop".into(),
+            d1,
+            U256::from(100u64),
+            U256::from(200u64),
+            Some(witness),
+            vec![addr_b],
+        );
+
+        let epoch_valid = wcache.is_epoch_valid(&store);
+        assert!(epoch_valid);
+        // Matching fee_recipient + unchanged witnessed slot (even with unrelated account mutated!) -> witness hit!
+        let mut diff_unrelated = diff.clone();
+        let mut unrelated = StateDiffAccountOverride::default();
+        unrelated.slots.insert(B256::repeat_byte(0x05), B256::repeat_byte(0x99));
+        diff_unrelated.accounts.insert(
+            address!("3333333333333333333333333333333333333333"),
+            unrelated,
+        );
+        let d2 = diff_unrelated.compute_full_digest();
+        let diff_unrelated_non_storage = diff_unrelated.has_any_non_storage_override();
+        let hit = wcache
+            .lookup_prevalidated_with_non_storage_flag_lazy(
+                "e-prop",
+                d2,
+                &diff_unrelated,
+                diff_unrelated_non_storage,
+                fee_titan,
+                || panic!("dep_digest MUST NOT be computed on witnessed cache hit!"),
+            )
+            .expect("matching fee_recipient witness must hit");
+        assert!(hit.is_witness_hit);
+        assert_eq!(hit.touched_accounts, vec![addr_b]);
+
+        // Different fee_recipient MUST MISS (`P0-01` strictly preserved!).
+        assert!(
+            wcache
+                .lookup_prevalidated_with_non_storage_flag_lazy(
+                    "e-prop",
+                    d2,
+                    &diff_unrelated,
+                    diff_unrelated_non_storage,
+                    fee_bombora,
+                    || B256::ZERO,
+                )
+                .is_none(),
+            "P0-01 VIOLATION: witness MUST NOT match under a different fee_recipient!"
+        );
+
+        // Clearing overlay epoch invalidates hoisted `is_epoch_valid` check!
+        let _ = store.clear_overlay(Some("titan-eu"));
+        assert!(!wcache.is_epoch_valid(&store));
+        assert!(wcache
+            .lookup(&store, "e-prop", d1, &diff, fee_titan)
+            .is_none());
     }
 }

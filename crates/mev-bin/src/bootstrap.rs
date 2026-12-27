@@ -3166,6 +3166,7 @@ pub fn production_l0_pricing_config() -> L0PricingConfig {
         max_reorg_history_blocks: 32,
         overlay_publish_mode: OverlayPublishMode::IncrementalDelta,
         offload_to_bulk_pool: true,
+        use_hot_pool_for_cutover: true,
     }
 }
 
@@ -4007,6 +4008,69 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
             disable_for_run: false,
         })
     }
+
+    fn probe_edge_batch(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock: &dyn RuntimeClock,
+    ) -> Vec<Result<EdgeProbeResult, String>> {
+        if !self.has_mdbx || reqs.is_empty() {
+            return reqs.iter().map(|r| self.probe_edge(r, clock)).collect();
+        }
+        let mut results: Vec<Option<Result<EdgeProbeResult, String>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let mut by_block: BTreeMap<(u64, B256), Vec<usize>> = BTreeMap::new();
+        for (i, req) in reqs.iter().enumerate() {
+            if let Some(block_rows) = self.delta_rows_by_block.get(&req.block_number) {
+                if let Some(row) = block_rows.get(&req.edge_id) {
+                    results[i] = Some(Ok(edge_probe_result_from_effective_row(req, row)));
+                    continue;
+                }
+            }
+            by_block
+                .entry((req.block_number, req.block_hash))
+                .or_default()
+                .push(i);
+        }
+
+        if !by_block.is_empty() {
+            let block_ctx = self
+                .active_block_ctx
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let tip_following = self.cold_start_tip_following.load(Ordering::Relaxed);
+            for ((block_number, block_hash), indices) in by_block {
+                let mut backend = LiveMdbxStateBackend::new(
+                    Arc::clone(self.revm_core.state_db()),
+                    block_number,
+                    block_hash,
+                )
+                .with_pool_state_cache(Arc::clone(&self.pool_state_cache));
+                if tip_following {
+                    backend = backend.with_cold_start_tip_following();
+                }
+                let quoter = MdbxSingleLegQuoter {
+                    backend,
+                    block_ctx: block_ctx.clone(),
+                    executor: self.executor,
+                    gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
+                    build_calldata: |r| self.build_calldata_for_req(r),
+                };
+                let group_reqs: Vec<EdgeProbeRequest> =
+                    indices.iter().map(|&idx| reqs[idx].clone()).collect();
+                let group_outcomes = quoter.probe_edge_batch(&group_reqs, clock);
+                for (idx, out) in indices.into_iter().zip(group_outcomes) {
+                    results[idx] = Some(out);
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err("missing_l0_batch_probe_outcome".to_string())))
+            .collect()
+    }
 }
 
 /// Extension hook for quoters that track active block execution headers.
@@ -4576,11 +4640,20 @@ pub struct PropAmmR2ProbeTableManager {
     target_edge_ids: Vec<String>,
     static_target_set: HashSet<String>,
     /// Pre-indexed at startup in ascending `edge_meta` order: `token_out -> [edge_meta idx]`
-    /// for all non-standby `WETH -> token_out` edges (eliminates 178k-edge scans on cutover!).
+    /// for strictly static base-chain public AMM `WETH -> token_out` edges (excludes standby AND
+    /// PropAMM / State-Stream pools so active PropAMMs like `0x4367985a...` NEVER hijack `hop 0`
+    /// funding prefixes and blind `USDT -> X` edges!).
     weth_out_edges_by_token: HashMap<Address, Vec<usize>>,
+    /// Fallback non-standby PropAMM / State-Stream `WETH -> token_out` edges, consulted ONLY
+    /// when a rare token has ZERO enabled non-removed static public `WETH -> token_out` edges.
+    fallback_weth_out_edges_by_token: HashMap<Address, Vec<usize>>,
     /// Pre-indexed at startup in ascending `edge_meta` order: `token_out -> [edge_meta idx]`
-    /// for non-standby `mid -> token_out` edges where `mid` has a direct WETH entry edge.
+    /// for strictly static base-chain public AMM `mid -> token_out` edges where `mid` has a direct
+    /// WETH entry edge.
     two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>>,
+    /// Fallback non-standby PropAMM / State-Stream `mid -> token_out` edges, consulted ONLY when
+    /// a rare token has ZERO enabled non-removed static public 2-hop prefix paths.
+    fallback_two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>>,
     dynamic_observed_order: VecDeque<String>,
     dynamic_observed_set: HashSet<String>,
     dynamic_disabled_exempt: HashSet<String>,
@@ -4635,28 +4708,88 @@ impl PropAmmR2ProbeTableManager {
             }
         }
 
+        // Identify PropAMM / State-Stream pools at startup so `hop 0` / `hop 1` funding prefixes
+        // strictly prefer static base-chain public AMMs (fixing `USDT hop 0` PropAMM blindness on
+        // active State-Stream pools such as `0x4367985a63063fc970b009c6e599e9225181f551`!):
+        // - Never taint singleton pool managers (UniV4 `PoolManager` / Balancer `Vault` where
+        //   `meta.pool_id.is_some()`), only individual scoped hook/oracle edges in `static_target_set`;
+        // - For dedicated single-pool contracts (`pool_id.is_none()`), any pool appearing in
+        //   `static_target_set`, `standby_edges_by_pool`, or `verified_call_targets` is classified
+        //   as a PropAMM / State-Stream pool across all its directions.
+        let singleton_manager_pools: HashSet<Address> = ready_rt
+            .topology
+            .edge_meta
+            .iter()
+            .filter(|m| m.pool_id.is_some())
+            .map(|m| m.pool_address)
+            .collect();
+        let mut prop_amm_pool_addresses: HashSet<Address> = HashSet::new();
+        for &pool in ready_rt.topology.standby_edges_by_pool.keys() {
+            if !singleton_manager_pools.contains(&pool) {
+                prop_amm_pool_addresses.insert(pool);
+            }
+        }
+        for &addr in ready_rt.topology.verified_call_targets.keys() {
+            if !singleton_manager_pools.contains(&addr) {
+                prop_amm_pool_addresses.insert(addr);
+            }
+        }
+        for eid in &target_edge_ids {
+            if let Some(&idx) = topo.edge_index_by_id.get(eid) {
+                let meta = &ready_rt.topology.edge_meta[idx];
+                if meta.pool_id.is_none() && !singleton_manager_pools.contains(&meta.pool_address) {
+                    prop_amm_pool_addresses.insert(meta.pool_address);
+                }
+            }
+        }
+        let is_prop_amm_funding_edge = |meta: &ReadyEdgeMeta| -> bool {
+            meta.is_standby
+                || static_target_set.contains(&meta.edge_id)
+                || (meta.pool_id.is_none() && prop_amm_pool_addresses.contains(&meta.pool_address))
+        };
+
         // Pre-index 1-hop (`WETH -> token`) and 2-hop (`mid -> token`) candidate edges ONCE at
-        // startup in exact ascending `edge_meta` index order (`U3-1` Item #6).
+        // startup in exact ascending `edge_meta` index order (`U3-1` Item #6), strictly preferring
+        // static base-chain public AMM pools while preserving a PropAMM fallback ONLY for rare
+        // tokens lacking any static public prefix!
         let mut weth_out_edges_by_token: HashMap<Address, Vec<usize>> = HashMap::new();
+        let mut fallback_weth_out_edges_by_token: HashMap<Address, Vec<usize>> = HashMap::new();
         for (idx, meta) in ready_rt.topology.edge_meta.iter().enumerate() {
             if meta.token_in == WETH_ADDRESS && meta.token_out != WETH_ADDRESS && !meta.is_standby {
-                weth_out_edges_by_token
-                    .entry(meta.token_out)
-                    .or_default()
-                    .push(idx);
+                if is_prop_amm_funding_edge(meta) {
+                    fallback_weth_out_edges_by_token
+                        .entry(meta.token_out)
+                        .or_default()
+                        .push(idx);
+                } else {
+                    weth_out_edges_by_token
+                        .entry(meta.token_out)
+                        .or_default()
+                        .push(idx);
+                }
             }
         }
         let mut two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>> = HashMap::new();
+        let mut fallback_two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>> =
+            HashMap::new();
         for (idx, meta) in ready_rt.topology.edge_meta.iter().enumerate() {
             if meta.token_in != WETH_ADDRESS
                 && meta.token_out != WETH_ADDRESS
                 && !meta.is_standby
-                && weth_out_edges_by_token.contains_key(&meta.token_in)
+                && (weth_out_edges_by_token.contains_key(&meta.token_in)
+                    || fallback_weth_out_edges_by_token.contains_key(&meta.token_in))
             {
-                two_hop_candidates_by_token_out
-                    .entry(meta.token_out)
-                    .or_default()
-                    .push(idx);
+                if is_prop_amm_funding_edge(meta) {
+                    fallback_two_hop_candidates_by_token_out
+                        .entry(meta.token_out)
+                        .or_default()
+                        .push(idx);
+                } else {
+                    two_hop_candidates_by_token_out
+                        .entry(meta.token_out)
+                        .or_default()
+                        .push(idx);
+                }
             }
         }
 
@@ -4670,7 +4803,9 @@ impl PropAmmR2ProbeTableManager {
             target_edge_ids,
             static_target_set,
             weth_out_edges_by_token,
+            fallback_weth_out_edges_by_token,
             two_hop_candidates_by_token_out,
+            fallback_two_hop_candidates_by_token_out,
             dynamic_observed_order: VecDeque::new(),
             dynamic_observed_set: HashSet::new(),
             dynamic_disabled_exempt: HashSet::new(),
@@ -4693,9 +4828,41 @@ impl PropAmmR2ProbeTableManager {
         self
     }
 
-    /// Resolves the best 1-hop (`WETH -> token`) prefix edge using the startup-built
-    /// `weth_out_edges_by_token` index (100% mathematically identical to scanning all 178k
-    /// `edge_meta` entries, preserving exact ascending-index tie-breaking).
+    fn best_1hop_from_indices<'a>(
+        &'a self,
+        indices: &[usize],
+        snapshot: &BlockSnapshot,
+    ) -> Option<(&'a ReadyEdgeMeta, U256, bool)> {
+        let disabled = &snapshot.quote_overlay.disabled_edge_ids;
+        let removed = &snapshot.quote_overlay.removed_edge_ids;
+        let mut best: Option<(&'a ReadyEdgeMeta, U256, bool)> = None;
+        for &idx in indices {
+            let meta = &self.ready_rt.topology.edge_meta[idx];
+            if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
+                continue;
+            }
+            let (has_quote, out_amt) = match snapshot.quote_overlay.quotes.get(&meta.edge_id) {
+                Some(q) if !q.amount_out_raw.is_zero() => (true, q.amount_out_raw),
+                _ => (false, U256::ZERO),
+            };
+            match best {
+                None => best = Some((meta, out_amt, has_quote)),
+                Some((_, prev_out, prev_has_quote)) => {
+                    let better = (has_quote && !prev_has_quote)
+                        || (has_quote && prev_has_quote && out_amt > prev_out);
+                    if better {
+                        best = Some((meta, out_amt, has_quote));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Resolves the best 1-hop (`WETH -> token`) prefix edge strictly preferring quoted static
+    /// base-chain public AMM pools (`weth_out_edges_by_token`), falling back to quoted non-standby
+    /// PropAMM pools (`fallback_weth_out_edges_by_token`) whenever a token has ZERO actively-quoted
+    /// static public edges (preserving unquoted static public pool over unquoted PropAMM).
     fn resolve_1hop_weth_prefix<'a>(
         &'a self,
         token: Address,
@@ -4705,38 +4872,67 @@ impl PropAmmR2ProbeTableManager {
         if let Some(&cached) = one_hop_cache.get(&token) {
             return cached;
         }
-        let disabled = &snapshot.quote_overlay.disabled_edge_ids;
-        let removed = &snapshot.quote_overlay.removed_edge_ids;
-        let mut best: Option<(&'a ReadyEdgeMeta, U256, bool)> = None;
-        if let Some(indices) = self.weth_out_edges_by_token.get(&token) {
-            for &idx in indices {
-                let meta = &self.ready_rt.topology.edge_meta[idx];
-                if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
-                    continue;
-                }
-                let (has_quote, out_amt) = match snapshot.quote_overlay.quotes.get(&meta.edge_id) {
-                    Some(q) if !q.amount_out_raw.is_zero() => (true, q.amount_out_raw),
-                    _ => (false, U256::ZERO),
-                };
-                match best {
-                    None => best = Some((meta, out_amt, has_quote)),
-                    Some((_, prev_out, prev_has_quote)) => {
-                        let better = (has_quote && !prev_has_quote)
-                            || (has_quote && prev_has_quote && out_amt > prev_out);
-                        if better {
-                            best = Some((meta, out_amt, has_quote));
-                        }
-                    }
+        let primary = self
+            .weth_out_edges_by_token
+            .get(&token)
+            .and_then(|indices| self.best_1hop_from_indices(indices, snapshot));
+        let best = match primary {
+            Some(found @ (_, _, true)) => Some(found),
+            unquoted_or_none => {
+                let fallback = self
+                    .fallback_weth_out_edges_by_token
+                    .get(&token)
+                    .and_then(|indices| self.best_1hop_from_indices(indices, snapshot));
+                match (unquoted_or_none, fallback) {
+                    (_, Some(fb @ (_, _, true))) => Some(fb),
+                    (Some(prim), _) => Some(prim),
+                    (None, fb) => fb,
                 }
             }
-        }
+        };
         one_hop_cache.insert(token, best);
         best
     }
 
-    /// Resolves the best 2-hop (`WETH -> mid -> token`) prefix pair for tokens lacking a direct
-    /// 1-hop `WETH -> token` prefix, using `two_hop_candidates_by_token_out` + memoized 1-hop
-    /// lookup (100% mathematically identical to scanning all 178k `edge_meta` entries).
+    #[allow(clippy::type_complexity)]
+    fn best_2hop_from_indices<'a>(
+        &'a self,
+        indices: &[usize],
+        snapshot: &BlockSnapshot,
+        one_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, U256, bool)>>,
+    ) -> Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)> {
+        let disabled = &snapshot.quote_overlay.disabled_edge_ids;
+        let removed = &snapshot.quote_overlay.removed_edge_ids;
+        let mut best: Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta, U256)> = None;
+        for &idx in indices {
+            let meta = &self.ready_rt.topology.edge_meta[idx];
+            if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
+                continue;
+            }
+            let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) else {
+                continue;
+            };
+            if q2.amount_out_raw.is_zero() {
+                continue;
+            }
+            if let Some((first_meta, _, true)) =
+                self.resolve_1hop_weth_prefix(meta.token_in, snapshot, one_hop_cache)
+            {
+                let replace = match best {
+                    None => true,
+                    Some((_, _, prev_out)) => q2.amount_out_raw > prev_out,
+                };
+                if replace {
+                    best = Some((first_meta, meta, q2.amount_out_raw));
+                }
+            }
+        }
+        best.map(|(m1, m2, _)| (m1, m2))
+    }
+
+    /// Resolves the best 2-hop (`WETH -> mid -> token`) prefix pair strictly preferring static
+    /// base-chain public AMM pools (`two_hop_candidates_by_token_out`), falling back to PropAMM
+    /// pools (`fallback_two_hop_candidates_by_token_out`) ONLY when zero static public paths exist.
     #[allow(clippy::type_complexity)]
     fn resolve_2hop_weth_prefix<'a>(
         &'a self,
@@ -4748,35 +4944,17 @@ impl PropAmmR2ProbeTableManager {
         if let Some(&cached) = two_hop_cache.get(&token) {
             return cached;
         }
-        let disabled = &snapshot.quote_overlay.disabled_edge_ids;
-        let removed = &snapshot.quote_overlay.removed_edge_ids;
-        let mut best: Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta, U256)> = None;
-        if let Some(indices) = self.two_hop_candidates_by_token_out.get(&token) {
-            for &idx in indices {
-                let meta = &self.ready_rt.topology.edge_meta[idx];
-                if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
-                    continue;
-                }
-                let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) else {
-                    continue;
-                };
-                if q2.amount_out_raw.is_zero() {
-                    continue;
-                }
-                if let Some((first_meta, _, true)) =
-                    self.resolve_1hop_weth_prefix(meta.token_in, snapshot, one_hop_cache)
-                {
-                    let replace = match best {
-                        None => true,
-                        Some((_, _, prev_out)) => q2.amount_out_raw > prev_out,
-                    };
-                    if replace {
-                        best = Some((first_meta, meta, q2.amount_out_raw));
-                    }
-                }
-            }
-        }
-        let resolved = best.map(|(m1, m2, _)| (m1, m2));
+        let primary = self
+            .two_hop_candidates_by_token_out
+            .get(&token)
+            .and_then(|indices| self.best_2hop_from_indices(indices, snapshot, one_hop_cache));
+        let resolved = match primary {
+            Some(found) => Some(found),
+            None => self
+                .fallback_two_hop_candidates_by_token_out
+                .get(&token)
+                .and_then(|indices| self.best_2hop_from_indices(indices, snapshot, one_hop_cache)),
+        };
         two_hop_cache.insert(token, resolved);
         resolved
     }
@@ -12229,5 +12407,316 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c11_usdt_hop0_prefers_static_public_amm_over_propamm_and_falls_back_for_rare_tokens() {
+        let venues_dir = selector_native_venues_dir();
+        if !venues_dir.is_dir() {
+            return;
+        }
+        let weth = WETH_ADDRESS;
+        let usdt: Address = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            .parse()
+            .expect("usdt");
+        let rare_tok: Address = "0x9999999999999999999999999999999999999999"
+            .parse()
+            .expect("rare_tok");
+        let dai: Address = "0x6b175474e89094c44da98b954eedeac495271d0f"
+            .parse()
+            .expect("dai");
+        // Live Titan-EU PropAMM pool that previously hijacked `resolve_1hop_weth_prefix(USDT)`!
+        let titan_propamm_pool: Address = "0x4367985a63063fc970b009c6e599e9225181f551"
+            .parse()
+            .expect("titan_propamm_pool");
+        let univ3_weth_usdt_pool: Address = "0x11b815efb8f581194ae79006d24e0d814b7697f6"
+            .parse()
+            .expect("univ3_weth_usdt_pool");
+        let rare_propamm_pool: Address = "0x5555555555555555555555555555555555555555"
+            .parse()
+            .expect("rare_propamm_pool");
+        let usdt_dai_propamm_pool: Address = "0x6666666666666666666666666666666666666666"
+            .parse()
+            .expect("usdt_dai_propamm_pool");
+
+        let prop_weth_usdt_eid = "edge:propamm:0x4367985a:weth-usdt".to_string();
+        let univ3_weth_usdt_eid = "edge:univ3:0x11b815ef:weth-usdt".to_string();
+        let rare_prop_weth_eid = "edge:propamm:rare:weth-rare".to_string();
+        let target_usdt_dai_eid = "edge:propamm:target:usdt-dai".to_string();
+
+        let mk_pair = |eid: &str,
+                       sel: &str,
+                       pool: Address,
+                       tin: Address,
+                       tout: Address,
+                       is_standby: bool| {
+            let ik = format!("{sel}:{pool:#x}:{tin:#x}:{tout:#x}");
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: tin,
+                token_out: tout,
+                instance_key: ik.clone(),
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: sel.to_string(),
+                adapter_id: format!("selector-native-{sel}"),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: tin,
+                token_out: tout,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: ik,
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{tout:#x}")),
+                    ("descriptor.token1".to_string(), format!("{tin:#x}")),
+                ],
+            };
+            (stat, meta)
+        };
+
+        let mut base_rt = (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+        let mut static_edges = base_rt.topology.static_topology.edges.clone();
+        // Put the PropAMM `0x4367985a...` BEFORE UniV3 in edge_meta order with `is_standby = false`
+        // AND give it a higher quote to prove static public AMM preference holds strictly!
+        for (stat, meta) in [
+            mk_pair(
+                &prop_weth_usdt_eid,
+                "0x9908fc8b",
+                titan_propamm_pool,
+                weth,
+                usdt,
+                false,
+            ),
+            mk_pair(
+                &univ3_weth_usdt_eid,
+                "0x9908fc8b",
+                univ3_weth_usdt_pool,
+                weth,
+                usdt,
+                false,
+            ),
+            mk_pair(
+                &rare_prop_weth_eid,
+                "0x9908fc8b",
+                rare_propamm_pool,
+                weth,
+                rare_tok,
+                false,
+            ),
+            mk_pair(
+                &target_usdt_dai_eid,
+                "0x9908fc8b",
+                usdt_dai_propamm_pool,
+                usdt,
+                dai,
+                true,
+            ),
+        ] {
+            static_edges.push(stat);
+            base_rt.topology.edge_meta.push(meta);
+        }
+        // Mark `0x4367985a...` and `rare_propamm_pool` as active PropAMM targets (`verified_call_targets`,
+        // `is_standby = false`), and `target_usdt_dai_eid` as a standby `USDT -> DAI` PropAMM edge.
+        base_rt
+            .topology
+            .verified_call_targets
+            .insert(titan_propamm_pool, vec![prop_weth_usdt_eid.clone()]);
+        base_rt
+            .topology
+            .verified_call_targets
+            .insert(rare_propamm_pool, vec![rare_prop_weth_eid.clone()]);
+        base_rt
+            .topology
+            .standby_edge_keys
+            .insert(target_usdt_dai_eid.clone());
+        base_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "c11-usdt-hop0-fix-fp",
+            B256::repeat_byte(0x77),
+            static_edges,
+        );
+        let ready_rt = Arc::new(base_rt);
+
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        let ref_in = U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI);
+        let quotes = BTreeMap::from([
+            // PropAMM `0x4367985a` has a HIGHER quote (`32_100_000`) than static UniV3 (`31_900_000`)!
+            (
+                prop_weth_usdt_eid.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: ref_in,
+                    amount_out_raw: U256::from(32_100_000u64),
+                },
+            ),
+            (
+                univ3_weth_usdt_eid.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: ref_in,
+                    amount_out_raw: U256::from(31_900_000u64),
+                },
+            ),
+            (
+                rare_prop_weth_eid.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: ref_in,
+                    amount_out_raw: U256::from(7_500_000u64),
+                },
+            ),
+        ]);
+        let snap = BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_720_632,
+            block_hash: B256::repeat_byte(0x32),
+            parent_hash: B256::repeat_byte(0x31),
+            timestamp_sec: 1_798_340_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&ready_rt.topology.static_topology),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_720_632,
+                block_hash: B256::repeat_byte(0x32),
+                quotes: ShardedQuoteMap::from_btree_map(&quotes),
+                ..QuoteOverlay::default()
+            }),
+        };
+
+        let mut mgr = PropAmmR2ProbeTableManager::new(
+            Arc::clone(&ready_rt),
+            Arc::clone(&leg_session),
+            exec,
+            owner,
+            ref_in,
+        );
+
+        // 1. `resolve_1hop_weth_prefix(USDT)` MUST pick the static public UniV3 pool, NOT PropAMM
+        //    `0x4367985a...` even though `0x4367985a...` had a higher quote and `is_standby == false`!
+        {
+            let mut cache1 = HashMap::new();
+            let (usdt_prefix, usdt_out, has_quote) = mgr
+                .resolve_1hop_weth_prefix(usdt, &snap, &mut cache1)
+                .expect("USDT must resolve to static public UniV3 prefix");
+            assert!(has_quote);
+            assert_eq!(
+                usdt_prefix.edge_id, univ3_weth_usdt_eid,
+                "USDT hop 0 MUST select static public UniV3 pool, NOT PropAMM 0x4367985a!"
+            );
+            assert_eq!(usdt_out, U256::from(31_900_000u64));
+
+            // 2. Rare token with ONLY a PropAMM `WETH -> RARE` edge MUST still fall back cleanly!
+            let (rare_prefix, rare_out, rare_has_quote) = mgr
+                .resolve_1hop_weth_prefix(rare_tok, &snap, &mut cache1)
+                .expect("rare token with ONLY a PropAMM edge must fall back cleanly");
+            assert!(rare_has_quote);
+            assert_eq!(rare_prefix.edge_id, rare_prop_weth_eid);
+            assert_eq!(rare_out, U256::from(7_500_000u64));
+        }
+
+        // 3. Compiled `USDT -> DAI` PropAMM probe MUST bind its hop-0 prefix to the static UniV3 pool!
+        let (specs, _) = mgr.build_initial_specs(&snap);
+        assert!(
+            specs.iter().any(|s| s.edge_id == target_usdt_dai_eid),
+            "USDT -> DAI PropAMM probe must compile"
+        );
+        assert_eq!(
+            mgr.prefix_edge_by_probe_edge
+                .get(&target_usdt_dai_eid)
+                .map(String::as_str),
+            Some(univ3_weth_usdt_eid.as_str()),
+            "USDT -> DAI PropAMM probe hop 0 must bind to static UniV3 pool!"
+        );
+
+        // 4. If all static public `WETH -> USDT` edges are disabled, fallback to PropAMM still works!
+        let snap_static_disabled = BlockSnapshot {
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_720_632,
+                block_hash: B256::repeat_byte(0x32),
+                quotes: ShardedQuoteMap::from_btree_map(&quotes),
+                disabled_edge_ids: BTreeSet::from([univ3_weth_usdt_eid.clone()]),
+                ..QuoteOverlay::default()
+            }),
+            ..snap.clone()
+        };
+        let mut cache2 = HashMap::new();
+        let (usdt_fb, usdt_fb_out, usdt_fb_has_q) = mgr
+            .resolve_1hop_weth_prefix(usdt, &snap_static_disabled, &mut cache2)
+            .expect("USDT must fall back to PropAMM only if ZERO static public pools remain");
+        assert!(usdt_fb_has_q);
+        assert_eq!(usdt_fb.edge_id, prop_weth_usdt_eid);
+        assert_eq!(usdt_fb_out, U256::from(32_100_000u64));
+
+        // 5. If static public `WETH -> USDT` pool is enabled but UNQUOTED (`has_quote == false`),
+        //    and fallback pool HAS a positive quote (`has_quote == true`), MUST take quoted fallback!
+        let mut quotes_no_public = quotes.clone();
+        quotes_no_public.remove(&univ3_weth_usdt_eid);
+        let snap_public_unquoted = BlockSnapshot {
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_720_632,
+                block_hash: B256::repeat_byte(0x32),
+                quotes: ShardedQuoteMap::from_btree_map(&quotes_no_public),
+                ..QuoteOverlay::default()
+            }),
+            ..snap.clone()
+        };
+        let mut cache3 = HashMap::new();
+        let (usdt_unq_fb, usdt_unq_fb_out, usdt_unq_has_q) = mgr
+            .resolve_1hop_weth_prefix(usdt, &snap_public_unquoted, &mut cache3)
+            .expect("unquoted public pool must fall back to quoted fallback pool");
+        assert!(usdt_unq_has_q);
+        assert_eq!(usdt_unq_fb.edge_id, prop_weth_usdt_eid);
+        assert_eq!(usdt_unq_fb_out, U256::from(32_100_000u64));
+
+        // 6. If BOTH static public pool AND fallback pool are unquoted, prefer the static public pool!
+        let mut quotes_neither = quotes_no_public;
+        quotes_neither.remove(&prop_weth_usdt_eid);
+        let snap_both_unquoted = BlockSnapshot {
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_720_632,
+                block_hash: B256::repeat_byte(0x32),
+                quotes: ShardedQuoteMap::from_btree_map(&quotes_neither),
+                ..QuoteOverlay::default()
+            }),
+            ..snap
+        };
+        let mut cache4 = HashMap::new();
+        let (usdt_both_unq, usdt_both_unq_out, usdt_both_has_q) = mgr
+            .resolve_1hop_weth_prefix(usdt, &snap_both_unquoted, &mut cache4)
+            .expect("when both public and fallback are unquoted, keep static public pool");
+        assert!(!usdt_both_has_q);
+        assert_eq!(usdt_both_unq.edge_id, univ3_weth_usdt_eid);
+        assert_eq!(usdt_both_unq_out, U256::ZERO);
     }
 }

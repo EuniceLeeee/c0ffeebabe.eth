@@ -19,7 +19,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -29,13 +29,18 @@ use mev_contracts::{
     QuoteDependencyCheckResult, RuntimeClock, StreamFrameSnapshot, StreamKeepaliveEvent,
 };
 use mev_revm::exec_facts::{
-    parse_address_strict, parse_b256_strict, KeepaliveApplyResult, KeepaliveRejectReason,
-    NativePropAmmOverlayStore, OverlayFreshnessQuery, PropAmmKeepaliveEvent, PropAmmPublishInput,
-    PropAmmPublishedOverlay, PublishOverlayOutcome, WitnessCacheEpochToken,
+    parse_address_strict, parse_b256_strict, CanonicalStateDiff, KeepaliveApplyResult,
+    KeepaliveRejectReason, NativePropAmmOverlayStore, OverlayFreshnessQuery, PropAmmKeepaliveEvent,
+    PropAmmPublishInput, PropAmmPublishedOverlay, PublishOverlayOutcome, StateDiffAccountOverride,
+    WitnessCacheEpochToken,
 };
 
 /// Sentinel shared-state version for dependency contracts untouched at quote-capture time (R-07).
 pub const UNTOUCHED_SHARED_STATE_VERSION_SENTINEL: u64 = 0;
+
+/// Bounded per-stream ring capacity for pre-parsed `Arc<CanonicalStateDiff>` snapshots cached
+/// during `apply_snapshot` (eliminates redundant hex-parsing inside `r2_ms` / `evaluator.rs`).
+const CACHED_STATE_DIFF_RING_CAP: usize = 4;
 
 #[inline]
 fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -220,6 +225,9 @@ pub struct QuoteVersionTracker {
     active_venues: Vec<(String, ActiveVenueVersion)>,
     shared_high_water: HashMap<Address, u64>,
     active_shared: Vec<(Address, ActiveSharedContractVersion)>,
+    /// Bounded recent `(connection_epoch, seq, Arc<CanonicalStateDiff>)` ring parsed ONCE during
+    /// `apply_snapshot` so hot R2/evaluator readers retrieve the exact parsed diff in ~10 ns.
+    cached_state_diffs: VecDeque<(u64, u64, Arc<CanonicalStateDiff>)>,
 }
 
 impl QuoteVersionTracker {
@@ -315,6 +323,7 @@ impl QuoteVersionTracker {
         self.last_applied_seq = None;
         self.active_venues.clear();
         self.active_shared.clear();
+        self.cached_state_diffs.clear();
         self.target_block = None;
         self.target_slot = None;
     }
@@ -329,6 +338,7 @@ impl QuoteVersionTracker {
         self.last_applied_seq = None;
         self.active_venues.clear();
         self.active_shared.clear();
+        self.cached_state_diffs.clear();
         self.target_block = None;
         self.target_slot = None;
     }
@@ -352,6 +362,7 @@ impl QuoteVersionTracker {
         self.execution_epoch = Some(new_execution_epoch);
         self.active_venues.clear();
         self.active_shared.clear();
+        self.cached_state_diffs.clear();
         self.target_block = None;
         self.target_slot = None;
     }
@@ -418,38 +429,65 @@ impl QuoteVersionTracker {
         self.active_venues = next_active_map.into_iter().collect();
 
         let mut next_shared_map: BTreeMap<Address, ActiveSharedContractVersion> = BTreeMap::new();
+        let mut parsed_accounts: BTreeMap<Address, StateDiffAccountOverride> = BTreeMap::new();
         for (addr_str, raw_slots) in &snapshot.merged_state_diff {
             let Some(addr) = parse_address_strict(addr_str) else {
                 continue;
             };
-            let mut typed_slots = BTreeMap::new();
+            let mut acct = StateDiffAccountOverride::default();
             for (sk, sv) in raw_slots {
                 if let (Some(k), Some(v)) = (parse_b256_strict(sk), parse_b256_strict(sv)) {
-                    typed_slots.insert(k, v);
+                    acct.slots.insert(k, v);
                 }
             }
-            if typed_slots.is_empty() {
-                continue;
+            if !acct.slots.is_empty() {
+                let slots_digest = compute_contract_slots_digest_b256(&acct.slots);
+                let version = match self.find_shared(addr) {
+                    Some(prev) if prev.slots_digest == slots_digest => prev.version,
+                    _ => {
+                        let hw = self.shared_high_water.entry(addr).or_insert(0);
+                        *hw = hw.saturating_add(1);
+                        *hw
+                    }
+                };
+                next_shared_map.insert(
+                    addr,
+                    ActiveSharedContractVersion {
+                        version,
+                        slots_digest,
+                    },
+                );
             }
-            let slots_digest = compute_contract_slots_digest_b256(&typed_slots);
-            let version = match self.find_shared(addr) {
-                Some(prev) if prev.slots_digest == slots_digest => prev.version,
-                _ => {
-                    let hw = self.shared_high_water.entry(addr).or_insert(0);
-                    *hw = hw.saturating_add(1);
-                    *hw
-                }
-            };
-            next_shared_map.insert(
-                addr,
-                ActiveSharedContractVersion {
-                    version,
-                    slots_digest,
-                },
-            );
+            parsed_accounts.insert(addr, acct);
         }
         self.active_shared = next_shared_map.into_iter().collect();
+        while self.cached_state_diffs.len() >= CACHED_STATE_DIFF_RING_CAP {
+            self.cached_state_diffs.pop_front();
+        }
+        self.cached_state_diffs.push_back((
+            snapshot.connection_epoch,
+            snapshot.seq,
+            Arc::new(CanonicalStateDiff {
+                accounts: parsed_accounts,
+            }),
+        ));
         Ok(())
+    }
+
+    /// Returns the pre-parsed `Arc<CanonicalStateDiff>` cached during [`Self::apply_snapshot`]
+    /// for `(connection_epoch, seq)` in O(1) (~10 ns, zero hex parsing).
+    #[inline]
+    pub fn cached_state_diff(
+        &self,
+        connection_epoch: u64,
+        seq: u64,
+    ) -> Option<Arc<CanonicalStateDiff>> {
+        for (ep, s, diff) in self.cached_state_diffs.iter().rev() {
+            if *ep == connection_epoch && *s == seq {
+                return Some(Arc::clone(diff));
+            }
+        }
+        None
     }
 
     /// Applies a same-content keepalive: renews TTL (`expires_at_ms`) **WITHOUT** incrementing
@@ -856,6 +894,8 @@ impl GuardedOverlayStore {
     ///
     /// Rejects cleanly if the stream was never connected, is currently disconnected, carries a
     /// mismatched `connection_epoch`, or carries a stale/duplicate `seq`.
+    /// Also caches the pre-parsed `Arc<CanonicalStateDiff>` keyed by `(connection_epoch, seq)`
+    /// for ~10 ns retrieval via [`Self::cached_state_diff`] (ZERO hex re-parsing inside `r2_ms`!).
     pub fn apply_snapshot(
         &self,
         snapshot: &StreamFrameSnapshot,
@@ -866,6 +906,22 @@ impl GuardedOverlayStore {
             return Err(QuoteSnapshotRejectReason::StreamDisconnected);
         };
         tracker.apply_snapshot(snapshot)
+    }
+
+    /// Retrieves the pre-parsed `Arc<CanonicalStateDiff>` cached during [`Self::apply_snapshot`]
+    /// for `(stream_name, connection_epoch, seq)` in ~10 ns (ZERO hex parsing inside `r2_ms`!).
+    #[inline]
+    pub fn cached_state_diff(
+        &self,
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+    ) -> Option<Arc<CanonicalStateDiff>> {
+        let key = normalize_stream_key(stream_name);
+        let st = read_unpoisoned(&self.state);
+        st.trackers
+            .get(&key)
+            .and_then(|t| t.cached_state_diff(connection_epoch, seq))
     }
 
     pub fn withdraw_venue(&self, stream_name: &str, venue_key: &str) -> bool {
@@ -1067,5 +1123,99 @@ fn f64_ms_to_u64(v: f64) -> u64 {
         v as u64
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::r2_overlay::probe_exec::parse_canonical_hex_diff;
+    use alloy_primitives::address;
+
+    fn mk_snapshot(
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+        merged_state_diff: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> StreamFrameSnapshot {
+        StreamFrameSnapshot {
+            stream_name: stream_name.to_string(),
+            ws_url: "wss://example.invalid".to_string(),
+            connection_epoch,
+            seq,
+            target_block: Some(26_708_684),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_200_000_000.0,
+            earliest_expires_at_ms: 1_798_200_030_000.0,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff,
+            state_diff_digest: format!("{:#x}", B256::ZERO),
+            slot_count: 1,
+            venue_input_digests: None,
+        }
+    }
+
+    #[test]
+    fn c11_cached_state_diff_matches_parse_canonical_hex_diff_and_clears_on_lifecycle() {
+        let store = GuardedOverlayStore::new();
+        store.on_stream_connect("titan-eu", 7);
+
+        let oracle_a = address!("da7afeed00000000000000000000000000000001");
+        let empty_acct = address!("000000000000000000000000000000000000beef");
+        let slot1 = B256::repeat_byte(0x01);
+        let val1 = B256::repeat_byte(0xaa);
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            format!("{oracle_a:#x}"),
+            BTreeMap::from([(format!("{slot1:#x}"), format!("{val1:#x}"))]),
+        );
+        // Empty-slot address should also match `parse_canonical_hex_diff` 1:1 while NOT bumping active_shared.
+        raw.insert(format!("{empty_acct:#x}"), BTreeMap::new());
+
+        let snap = mk_snapshot("Titan-EU", 7, 42, raw.clone());
+        store.apply_snapshot(&snap).expect("apply snapshot");
+
+        let expected = parse_canonical_hex_diff(&raw);
+        let cached1 = store
+            .cached_state_diff("titan-eu", 7, 42)
+            .expect("cached_state_diff must hit for matching (stream, epoch, seq)");
+        let cached2 = store
+            .cached_state_diff("  TITAN-EU ", 7, 42)
+            .expect("case/whitespace-insensitive stream lookup");
+        assert!(Arc::ptr_eq(&cached1, &cached2), "must return same Arc without cloning diff");
+        assert_eq!(*cached1, expected);
+
+        // Wrong epoch, seq, or stream MUST miss.
+        assert!(store.cached_state_diff("titan-eu", 6, 42).is_none());
+        assert!(store.cached_state_diff("titan-eu", 7, 43).is_none());
+        assert!(store.cached_state_diff("bombora", 7, 42).is_none());
+
+        // Empty-slot address must NOT have entered active_shared.
+        assert_eq!(
+            store.with_tracker("titan-eu", |t| t.shared_state_version(empty_acct)),
+            Some(None)
+        );
+        assert_eq!(
+            store.with_tracker("titan-eu", |t| t.shared_state_version(oracle_a)),
+            Some(Some(1))
+        );
+
+        // NewHead clears cached state diffs.
+        let _ = store.clear_for_new_head(2);
+        assert!(store.cached_state_diff("titan-eu", 7, 42).is_none());
+
+        // Re-apply on seq 43, then disconnect clears cached state diffs.
+        let snap2 = mk_snapshot("titan-eu", 7, 43, raw);
+        store.apply_snapshot(&snap2).expect("apply seq 43");
+        assert!(store.cached_state_diff("titan-eu", 7, 43).is_some());
+        let _ = store.on_stream_disconnect("titan-eu", 8);
+        assert!(store.cached_state_diff("titan-eu", 7, 43).is_none());
     }
 }

@@ -23,8 +23,11 @@ use mev_contracts::{
     RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, ShardedQuoteMap, StaticTopology,
     TokenMarkRate,
 };
-use mev_revm::{exec_facts::ExecFact, is_hot_in_flight, shared_bulk_pool, yield_if_hot_in_flight};
-use mev_selector_vm::runtime::RevmBlockContext;
+use mev_revm::{
+    bulk_pool_threads, exec_facts::ExecFact, hot_pool_threads, is_hot_in_flight,
+    shared_bulk_pool, shared_hot_pool, yield_if_hot_in_flight,
+};
+use mev_selector_vm::runtime::{RevmBlockContext, SingleLegQuoteOutcome};
 use num_bigint::BigInt;
 use rayon::prelude::*;
 
@@ -33,7 +36,9 @@ use super::effective_mid::{
     EffectiveMidRow, EffectiveMidStatus, RawTokenRate, compare_rates, is_partial_fill_quote_u256,
     u256_to_bigint,
 };
-use super::state_backend::{LiveMdbxStateBackend, PinnedRevmExecutor, PinnedStateProvider};
+use super::state_backend::{
+    BatchSingleLegQuoteInput, LiveMdbxStateBackend, PinnedRevmExecutor, PinnedStateProvider,
+};
 use super::{IncrementalPricingOutcome, build_next_block_snapshot};
 use crate::touch::{BlockTouchMatchResult, BlockTouchSet};
 
@@ -350,6 +355,17 @@ pub trait L0EdgeQuoter: Send + Sync {
         req: &EdgeProbeRequest,
         clock: &dyn RuntimeClock,
     ) -> Result<EdgeProbeResult, String>;
+
+    /// Worker-local batch probing hook invoked per chunk during cutover / cold-start L0 pricing so
+    /// MDBX-backed quoters reuse ONE verified `MdbxBatchTx` + `StateDbView` per worker chunk
+    /// (dropping RO txns at chunk end per R-03; default delegates 1:1 to [`Self::probe_edge`]).
+    fn probe_edge_batch(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock: &dyn RuntimeClock,
+    ) -> Vec<Result<EdgeProbeResult, String>> {
+        reqs.iter().map(|req| self.probe_edge(req, clock)).collect()
+    }
 }
 
 impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
@@ -359,6 +375,14 @@ impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
         clock: &dyn RuntimeClock,
     ) -> Result<EdgeProbeResult, String> {
         (**self).probe_edge(req, clock)
+    }
+
+    fn probe_edge_batch(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock: &dyn RuntimeClock,
+    ) -> Vec<Result<EdgeProbeResult, String>> {
+        (**self).probe_edge_batch(reqs, clock)
     }
 }
 
@@ -426,6 +450,32 @@ where
     }
 }
 
+fn map_single_leg_outcome_to_probe_result(
+    edge_id: &str,
+    outcome: SingleLegQuoteOutcome,
+) -> Result<EdgeProbeResult, String> {
+    if matches!(outcome.exec_fact, ExecFact::InfraError { .. }) {
+        return Err(format!(
+            "indeterminate quote infra error on {edge_id}: {:?}",
+            outcome.exec_fact
+        ));
+    }
+    let evm_revert_observed = matches!(outcome.exec_fact, ExecFact::VerifiedRevert { .. });
+    if !evm_revert_observed && outcome.amount_out.is_some() && outcome.amount_spent.is_none() {
+        return Err(format!(
+            "indeterminate quote on {edge_id}: missing amount_spent balance evidence"
+        ));
+    }
+    Ok(EdgeProbeResult {
+        amount_in_raw: outcome.amount_in,
+        amount_out_raw: outcome.amount_out,
+        amount_spent_raw: outcome.amount_spent,
+        evm_revert_observed,
+        unsupported: false,
+        disable_for_run: false,
+    })
+}
+
 /// Real pinned Reth MDBX single-leg BotVM `execSubscript` edge quoter enforcing R-29 & R-03.
 pub struct MdbxSingleLegQuoter<F>
 where
@@ -463,27 +513,69 @@ where
                 &fixed_clock,
             )
             .map_err(|e| e.to_string())?;
-        if matches!(outcome.exec_fact, ExecFact::InfraError { .. }) {
-            return Err(format!(
-                "indeterminate quote infra error on {}: {:?}",
-                req.edge_id, outcome.exec_fact
-            ));
+        map_single_leg_outcome_to_probe_result(&req.edge_id, outcome)
+    }
+
+    fn probe_edge_batch(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock: &dyn RuntimeClock,
+    ) -> Vec<Result<EdgeProbeResult, String>> {
+        if reqs.is_empty() {
+            return Vec::new();
         }
-        let evm_revert_observed = matches!(outcome.exec_fact, ExecFact::VerifiedRevert { .. });
-        if !evm_revert_observed && outcome.amount_out.is_some() && outcome.amount_spent.is_none() {
-            return Err(format!(
-                "indeterminate quote on {}: missing amount_spent balance evidence",
-                req.edge_id
-            ));
+        let clock_ms = clock.now_unix_ms();
+        let fixed_clock = mev_contracts::VirtualClock::new(clock_ms);
+        let mut results: Vec<Option<Result<EdgeProbeResult, String>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        let mut compiled_indices: Vec<usize> = Vec::with_capacity(reqs.len());
+        let mut calldatas: Vec<Vec<u8>> = Vec::with_capacity(reqs.len());
+
+        for (i, req) in reqs.iter().enumerate() {
+            match (self.build_calldata)(req) {
+                Ok(cd) => {
+                    compiled_indices.push(i);
+                    calldatas.push(cd);
+                }
+                Err(e) => {
+                    results[i] = Some(Err(e));
+                }
+            }
         }
-        Ok(EdgeProbeResult {
-            amount_in_raw: outcome.amount_in,
-            amount_out_raw: outcome.amount_out,
-            amount_spent_raw: outcome.amount_spent,
-            evm_revert_observed,
-            unsupported: false,
-            disable_for_run: false,
-        })
+
+        if !compiled_indices.is_empty() {
+            let batch_inputs: Vec<BatchSingleLegQuoteInput<'_>> = compiled_indices
+                .iter()
+                .zip(calldatas.iter())
+                .map(|(&idx, cd)| {
+                    let r = &reqs[idx];
+                    BatchSingleLegQuoteInput {
+                        token_in: r.token_in,
+                        token_out: r.token_out,
+                        amount_in: r.amount_in_raw,
+                        subscript_calldata: cd.as_slice(),
+                    }
+                })
+                .collect();
+            let batch_outcomes = self.backend.quote_single_leg_botvm_batch(
+                &self.block_ctx,
+                self.executor,
+                &batch_inputs,
+                self.gas_limit,
+                &fixed_clock,
+            );
+            for (idx, outcome_res) in compiled_indices.into_iter().zip(batch_outcomes) {
+                let mapped = outcome_res
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| map_single_leg_outcome_to_probe_result(&reqs[idx].edge_id, out));
+                results[idx] = Some(mapped);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err("missing_batch_quote_outcome".to_string())))
+            .collect()
     }
 }
 
@@ -580,6 +672,12 @@ pub struct L0PricingConfig {
     pub max_reorg_history_blocks: usize,
     pub overlay_publish_mode: OverlayPublishMode,
     pub offload_to_bulk_pool: bool,
+    /// When `true` and `!is_hot_in_flight()` (e.g. during block cutover while hot streams wait
+    /// on commit, or cold-start before live traffic), execute L0 probe chunks on `shared_hot_pool()`
+    /// (all 4 `mev-hot-*` threads, allowed by `MdbxThreadPolicy::StrictPoolOnly`!). Automatically
+    /// falls back to `shared_bulk_pool()` whenever `is_hot_in_flight()` is `true` so live hot
+    /// frames are NEVER starved!
+    pub use_hot_pool_for_cutover: bool,
 }
 
 impl Default for L0PricingConfig {
@@ -590,6 +688,7 @@ impl Default for L0PricingConfig {
             max_reorg_history_blocks: 32,
             overlay_publish_mode: OverlayPublishMode::IncrementalDelta,
             offload_to_bulk_pool: true,
+            use_hot_pool_for_cutover: true,
         }
     }
 }
@@ -1559,29 +1658,7 @@ impl L0PricingEngine {
             }
             total_probed_edges += probe_requests.len();
 
-            let probe_outcomes: Vec<(EdgeProbeRequest, Result<EdgeProbeResult, String>)> =
-                if self.config.offload_to_bulk_pool {
-                    shared_bulk_pool().install(|| {
-                        probe_requests
-                            .into_par_iter()
-                            .map(|req| {
-                                if is_hot_in_flight() {
-                                    yield_if_hot_in_flight();
-                                }
-                                let res = quoter.probe_edge(&req, clock);
-                                (req, res)
-                            })
-                            .collect()
-                    })
-                } else {
-                    probe_requests
-                        .into_iter()
-                        .map(|req| {
-                            let res = quoter.probe_edge(&req, clock);
-                            (req, res)
-                        })
-                        .collect()
-                };
+            let probe_outcomes = self.execute_probe_requests(probe_requests, quoter, clock);
 
             let mut round_admitted = 0usize;
 
@@ -2033,29 +2110,7 @@ impl L0PricingEngine {
             }
             total_probed_edges += probe_requests.len();
 
-            let probe_outcomes: Vec<(EdgeProbeRequest, Result<EdgeProbeResult, String>)> =
-                if self.config.offload_to_bulk_pool {
-                    shared_bulk_pool().install(|| {
-                        probe_requests
-                            .into_par_iter()
-                            .map(|req| {
-                                if is_hot_in_flight() {
-                                    yield_if_hot_in_flight();
-                                }
-                                let res = quoter.probe_edge(&req, clock);
-                                (req, res)
-                            })
-                            .collect()
-                    })
-                } else {
-                    probe_requests
-                        .into_iter()
-                        .map(|req| {
-                            let res = quoter.probe_edge(&req, clock);
-                            (req, res)
-                        })
-                        .collect()
-                };
+            let probe_outcomes = self.execute_probe_requests(probe_requests, quoter, clock);
 
             let mut round_admitted = 0usize;
             for (req, outcome) in probe_outcomes {
@@ -3447,29 +3502,7 @@ impl L0PricingEngine {
             }
 
             // Execute probes off Tokio I/O threads on `BULK_POOL` (R-26 / R-29), yielding to `HOT_POOL` (R-03).
-            let probe_outcomes: Vec<(EdgeProbeRequest, Result<EdgeProbeResult, String>)> =
-                if self.config.offload_to_bulk_pool {
-                    shared_bulk_pool().install(|| {
-                        probe_requests
-                            .into_par_iter()
-                            .map(|req| {
-                                if is_hot_in_flight() {
-                                    yield_if_hot_in_flight();
-                                }
-                                let res = quoter.probe_edge(&req, clock);
-                                (req, res)
-                            })
-                            .collect()
-                    })
-                } else {
-                    probe_requests
-                        .into_iter()
-                        .map(|req| {
-                            let res = quoter.probe_edge(&req, clock);
-                            (req, res)
-                        })
-                        .collect()
-                };
+            let probe_outcomes = self.execute_probe_requests(probe_requests, quoter, clock);
 
             for (req, outcome) in probe_outcomes {
                 repriced_edge_count += 1;
@@ -3818,6 +3851,54 @@ impl L0PricingEngine {
         };
 
         Ok((outcome, next_snapshot))
+    }
+
+    /// Executes a batch of L0 edge probe requests in exact deterministic order:
+    /// - When `offload_to_bulk_pool == true` and `use_hot_pool_for_cutover && !is_hot_in_flight()`,
+    ///   uses all `shared_hot_pool()` (`mev-hot-*`, 4 threads) workers so cutover never sits idle
+    ///   on 2 threads while hot streams wait for cutover to commit!
+    /// - When `is_hot_in_flight() == true` (or `!use_hot_pool_for_cutover`), uses `shared_bulk_pool()`
+    ///   and yields between bounded chunks so active live hot frames are NEVER starved!
+    /// - Partitions requests into bounded worker chunks (`<= 16` edges) passed to
+    ///   [`L0EdgeQuoter::probe_edge_batch`] so MDBX-backed quoters reuse ONE short-lived
+    ///   `MdbxBatchTx` per chunk (R-03 + R-29).
+    fn execute_probe_requests<Q: L0EdgeQuoter + ?Sized>(
+        &self,
+        probe_requests: Vec<EdgeProbeRequest>,
+        quoter: &Q,
+        clock: &dyn RuntimeClock,
+    ) -> Vec<(EdgeProbeRequest, Result<EdgeProbeResult, String>)> {
+        if probe_requests.is_empty() {
+            return Vec::new();
+        }
+        if !self.config.offload_to_bulk_pool {
+            let outcomes = quoter.probe_edge_batch(&probe_requests, clock);
+            return probe_requests.into_iter().zip(outcomes).collect();
+        }
+        let use_hot_pool = self.config.use_hot_pool_for_cutover && !is_hot_in_flight();
+        let n_threads = if use_hot_pool {
+            hot_pool_threads().max(1)
+        } else {
+            bulk_pool_threads().max(1)
+        };
+        let chunk_size = (probe_requests.len() / (n_threads * 4)).clamp(1, 16);
+        let run_chunks = || {
+            let outcomes: Vec<Result<EdgeProbeResult, String>> = probe_requests
+                .par_chunks(chunk_size)
+                .flat_map(|chunk| {
+                    if is_hot_in_flight() {
+                        yield_if_hot_in_flight();
+                    }
+                    quoter.probe_edge_batch(chunk, clock)
+                })
+                .collect();
+            probe_requests.into_iter().zip(outcomes).collect()
+        };
+        if use_hot_pool {
+            shared_hot_pool().install(run_chunks)
+        } else {
+            shared_bulk_pool().install(run_chunks)
+        }
     }
 
     /// Executes an incremental L0 pricing update for canonical block `input.header`.
@@ -4335,5 +4416,168 @@ mod tests {
         assert!(!super::super::state_backend::is_transient_mdbx_seqlock_error(
             "VerifiedRevert { reason: \"INSUFFICIENT_OUTPUT_AMOUNT\" }"
         ));
+    }
+
+    #[test]
+    fn c11_cutover_l0_uses_hot_pool_when_idle_and_falls_back_to_bulk_when_hot_in_flight() {
+        use std::sync::Mutex;
+        use mev_revm::{HotPoolTier, try_acquire_hot_pool_permit};
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+
+        struct ThreadCaptureQuoter {
+            threads: Mutex<Vec<String>>,
+            batch_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl L0EdgeQuoter for ThreadCaptureQuoter {
+            fn probe_edge(
+                &self,
+                req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_string();
+                self.threads.lock().unwrap().push(name);
+                Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(req.amount_in_raw),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                })
+            }
+
+            fn probe_edge_batch(
+                &self,
+                reqs: &[EdgeProbeRequest],
+                clock: &dyn RuntimeClock,
+            ) -> Vec<Result<EdgeProbeResult, String>> {
+                self.batch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                reqs.iter().map(|r| self.probe_edge(r, clock)).collect()
+            }
+        }
+
+        let weth = CANONICAL_MAINNET_WETH_ADDR;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .unwrap();
+        let pool_a = Address::repeat_byte(0x41);
+        let topo = StaticTopology::build(
+            1,
+            "c11-cutover-pool-test",
+            B256::repeat_byte(0x10),
+            vec![StaticEdgeRecord {
+                edge_id: "e-weth-usdc".into(),
+                pool_address: pool_a,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: "pool-a".into(),
+                state_resource_key: format!("{pool_a:#x}"),
+                conflict_resources: vec![format!("{pool_a:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }],
+        );
+        let mk_hdr = |num: u64, hb: u8, pb: u8| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(hb),
+            parent_hash: B256::repeat_byte(pb),
+            timestamp_sec: 1_798_200_000 + num * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: B256::repeat_byte(0x10),
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_200_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: true,
+                use_hot_pool_for_cutover: true,
+                ..L0PricingConfig::default()
+            },
+            "c11-cutover-pool-cont".into(),
+            B256::repeat_byte(0xaa),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let clock = VirtualClock::new(1_798_200_100_000);
+
+        // 1. With `!is_hot_in_flight()`, cutover MUST run on `mev-hot-*` (4-core pool)!
+        let q1 = ThreadCaptureQuoter {
+            threads: Mutex::new(Vec::new()),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut touch = BlockTouchSet::default();
+        touch.direct_public_legs.insert("e-weth-usdc".into());
+        let _ = engine
+            .apply_block_update_checked(
+                &BlockPricingInput {
+                    header: mk_hdr(101, 0x11, 0x10),
+                    next_base_fee_wei: 10_000_000_000,
+                    touch_set: touch.clone(),
+                    force_refresh_keys: Vec::new(),
+                    disabled_edge_ids: BTreeSet::new(),
+                    amount_in_overrides: BTreeMap::new(),
+                },
+                &q1,
+                &clock,
+            )
+            .expect("cutover on idle hot pool");
+        assert!(q1.batch_calls.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        let t1 = q1.threads.lock().unwrap().clone();
+        assert!(
+            !t1.is_empty() && t1.iter().all(|n| n.starts_with("mev-hot-")),
+            "idle cutover MUST run on mev-hot-* threads, got {t1:?}"
+        );
+
+        // 2. While `HOT_IN_FLIGHT > 0`, cutover MUST fall back to `mev-bulk-*` (NEVER starve hot frames)!
+        let _hp_guard =
+            try_acquire_hot_pool_permit(HotPoolTier::HighPriority).expect("acquire HighPriority");
+        assert!(is_hot_in_flight());
+        let q2 = ThreadCaptureQuoter {
+            threads: Mutex::new(Vec::new()),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let _ = engine
+            .apply_block_update_checked(
+                &BlockPricingInput {
+                    header: mk_hdr(102, 0x12, 0x11),
+                    next_base_fee_wei: 10_000_000_000,
+                    touch_set: touch,
+                    force_refresh_keys: Vec::new(),
+                    disabled_edge_ids: BTreeSet::new(),
+                    amount_in_overrides: BTreeMap::new(),
+                },
+                &q2,
+                &clock,
+            )
+            .expect("cutover fallback to bulk pool");
+        let t2 = q2.threads.lock().unwrap().clone();
+        assert!(
+            !t2.is_empty() && t2.iter().all(|n| n.starts_with("mev-bulk-")),
+            "when HOT_IN_FLIGHT > 0, cutover MUST fall back to mev-bulk-* threads, got {t2:?}"
+        );
     }
 }

@@ -41,7 +41,7 @@ pub(crate) fn u256_to_biguint(v: U256) -> BigUint {
 /// Extracts normalized (no trailing zeros) little-endian `u32` limbs from a `U256` directly on
 /// the stack, bit-exact identical to `u256_to_biguint(v).to_u32_digits()` for every non-zero `v`.
 #[inline]
-fn u256_to_le_u32_limbs(v: U256) -> ([u32; 8], usize) {
+pub(crate) fn u256_to_le_u32_limbs(v: U256) -> ([u32; 8], usize) {
     let limbs = v.as_limbs();
     let buf = [
         limbs[0] as u32,
@@ -311,8 +311,6 @@ pub struct AdmittedOverlayEdge {
     pub role_mask: u8,
     pub amount_in: U256,
     pub amount_out: U256,
-    pub rate_num: BigUint,
-    pub rate_den: BigUint,
     pub val_num: BigUint,
     pub val_den: BigUint,
     pub val_float: f64,
@@ -1878,8 +1876,6 @@ impl UnifiedEnumTable {
                         role_mask,
                         amount_in: q.amount_in,
                         amount_out: q.amount_out,
-                        rate_num: u256_to_biguint(q.amount_out),
-                        rate_den: u256_to_biguint(q.amount_in),
                         val_num,
                         val_den,
                         val_float,

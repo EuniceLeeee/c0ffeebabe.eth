@@ -30,7 +30,7 @@ use mev_revm::revm_types::{
     WireMdbxAccountOverride, WireMdbxR2CallInput, WireTargetEnv,
 };
 use mev_revm::state_db::{
-    L0Overlay, RethAccount, decode_compact_bytecode, encode_compact_bytecode,
+    L0Overlay, RethAccount, StateDbView, decode_compact_bytecode, encode_compact_bytecode,
 };
 use mev_revm::{
     MdbxThreadPolicy, OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture,
@@ -1087,6 +1087,22 @@ pub fn is_transient_mdbx_seqlock_error(msg: &str) -> bool {
         || lower.contains("no steady mdbx meta page")
 }
 
+/// Borrowed single-leg BotVM quote parameters for [`LiveMdbxStateBackend::quote_single_leg_botvm_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSingleLegQuoteInput<'a> {
+    pub token_in: Address,
+    pub token_out: Address,
+    pub amount_in: U256,
+    pub subscript_calldata: &'a [u8],
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ViewQuoteAttempt {
+    Done(SingleLegQuoteOutcome),
+    SeqlockRetry(PricingStateError),
+    Fatal(PricingStateError),
+}
+
 /// Live pinned Reth MDBX state backend strictly enforcing R-29 fixed-thread-slot discipline:
 /// MDBX RO transactions are permitted ONLY inside `mev-hot-*` (`HOT_POOL`) and `mev-bulk-*`
 /// (`BULK_POOL`) worker threads; Tokio/Journal/SQLite threads are rejected fail-closed!
@@ -1177,9 +1193,80 @@ impl LiveMdbxStateBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn quote_one_on_view(
+        &self,
+        view: &StateDbView<'_>,
+        block: &RevmBlockContext,
+        executor: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+        calldata: &[u8],
+        gas_limit: Option<u64>,
+        clock: &(dyn RuntimeClock + Sync),
+    ) -> ViewQuoteAttempt {
+        // Look up or discover immutable `(token_in, executor)` balance slot without
+        // ever caching a negative result (protects against transient seqlock races).
+        let known_slot = if token_in == Address::ZERO {
+            None
+        } else if let Some(cached) = self
+            .pool_state_cache
+            .as_ref()
+            .and_then(|c| c.get_balance_slot(token_in, executor))
+        {
+            Some(cached)
+        } else if let Some(discovered) =
+            discover_erc20_balance_slot(view, block, token_in, executor, clock)
+        {
+            if let Some(ref cache) = self.pool_state_cache {
+                cache.insert_balance_slot(token_in, executor, discovered);
+            }
+            Some(discovered)
+        } else {
+            // Distinguish transient seqlock collision from genuine non-standard token:
+            // if reading `balanceOf` itself fails with ConcurrentMutation, retry cleanly!
+            if let Err(bal_err) = read_erc20_balance_revm(view, block, token_in, executor, clock) {
+                if is_transient_mdbx_seqlock_error(&bal_err) {
+                    return ViewQuoteAttempt::SeqlockRetry(PricingStateError::RevmExecution(
+                        bal_err,
+                    ));
+                }
+            }
+            None
+        };
+
+        match quote_single_leg_botvm_revm_with_slot(
+            view, block, executor, token_in, token_out, amount_in, calldata, gas_limit, clock,
+            known_slot,
+        ) {
+            Ok(outcome) => {
+                let is_seqlock_infra = matches!(
+                    &outcome.exec_fact,
+                    ExecFact::InfraError { message, .. }
+                        if is_transient_mdbx_seqlock_error(message)
+                );
+                if is_seqlock_infra {
+                    return ViewQuoteAttempt::SeqlockRetry(PricingStateError::Mdbx(
+                        "seqlock collision during BotVM single-leg quote".to_string(),
+                    ));
+                }
+                ViewQuoteAttempt::Done(outcome)
+            }
+            Err(err_msg) => {
+                if is_transient_mdbx_seqlock_error(&err_msg) {
+                    ViewQuoteAttempt::SeqlockRetry(PricingStateError::RevmExecution(err_msg))
+                } else {
+                    ViewQuoteAttempt::Fatal(PricingStateError::RevmExecution(err_msg))
+                }
+            }
+        }
+    }
+
     /// Executes a single-leg BotVM `execSubscript` quote directly against pinned `StateDbView`
-    /// strictly inside `shared_bulk_pool()` (R-29 + R-03), cleanly retrying transient lock-free
-    /// `ReadOnlyMmap` seqlock collisions during live concurrent Reth block commits.
+    /// with a scoped per-quote `MdbxBatchTx` strictly inside an allowed `mev-bulk-*` / `mev-hot-*`
+    /// pool thread (R-29 + R-03), cleanly retrying transient lock-free `ReadOnlyMmap` seqlock
+    /// collisions during live concurrent Reth block commits.
     #[allow(clippy::too_many_arguments)]
     pub fn quote_single_leg_botvm(
         &self,
@@ -1199,96 +1286,87 @@ impl LiveMdbxStateBackend {
             let mut last_err: Option<PricingStateError> = None;
             for attempt in 0..MAX_SEQLOCK_QUOTE_ATTEMPTS {
                 let l0 = L0Overlay::new();
-                let view_res = if be.cold_start_tip_following {
-                    be.state_db
-                        .view_latest_persisted_mdbx_tip(&l0)
+                let outcome = if be.cold_start_tip_following {
+                    let (tip_hash, mode, batch_tx) = match be
+                        .state_db
+                        .open_verified_batch_tx_for_latest_tip()
                         .map_err(PricingStateError::from)
-                } else {
-                    be.state_db
-                        .view(be.pinned_block_hash, &l0)
-                        .map_err(PricingStateError::from)
-                };
-                let view = match view_res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
-                            && is_transient_mdbx_seqlock_error(&e.to_string())
-                        {
-                            last_err = Some(e);
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                15 * (attempt as u64 + 1),
-                            ));
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                };
-
-                // Look up or discover immutable `(token_in, executor)` balance slot without
-                // ever caching a negative result (protects against transient seqlock races).
-                let known_slot = if token_in == Address::ZERO {
-                    None
-                } else if let Some(cached) = be
-                    .pool_state_cache
-                    .as_ref()
-                    .and_then(|c| c.get_balance_slot(token_in, executor))
-                {
-                    Some(cached)
-                } else if let Some(discovered) =
-                    discover_erc20_balance_slot(&view, &block, token_in, executor, clock)
-                {
-                    if let Some(ref cache) = be.pool_state_cache {
-                        cache.insert_balance_slot(token_in, executor, discovered);
-                    }
-                    Some(discovered)
-                } else {
-                    // Distinguish transient seqlock collision from genuine non-standard token:
-                    // if reading `balanceOf` itself fails with ConcurrentMutation, retry cleanly!
-                    if let Err(bal_err) =
-                        read_erc20_balance_revm(&view, &block, token_in, executor, clock)
                     {
-                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
-                            && is_transient_mdbx_seqlock_error(&bal_err)
-                        {
-                            last_err = Some(PricingStateError::RevmExecution(bal_err));
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                15 * (attempt as u64 + 1),
-                            ));
-                            continue;
+                        Ok(triple) => triple,
+                        Err(e) => {
+                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
+                                && is_transient_mdbx_seqlock_error(&e.to_string())
+                            {
+                                last_err = Some(e);
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    15 * (attempt as u64 + 1),
+                                ));
+                                continue;
+                            }
+                            return Err(e);
                         }
-                    }
-                    None
+                    };
+                    let block_cache = be
+                        .state_db
+                        .block_cache_for_verified_mode(tip_hash, &mode);
+                    let view = be.state_db.view_with_verified_mode_tx_and_cache(
+                        tip_hash,
+                        mode,
+                        &l0,
+                        batch_tx.as_ref(),
+                        block_cache,
+                    );
+                    be.quote_one_on_view(
+                        &view, &block, executor, token_in, token_out, amount_in, &calldata,
+                        gas_limit, clock,
+                    )
+                } else {
+                    let (mode, batch_tx) = match be
+                        .state_db
+                        .open_verified_batch_tx_for_parent(be.pinned_block_hash)
+                        .map_err(PricingStateError::from)
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
+                                && is_transient_mdbx_seqlock_error(&e.to_string())
+                            {
+                                last_err = Some(e);
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    15 * (attempt as u64 + 1),
+                                ));
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let block_cache = be
+                        .state_db
+                        .block_cache_for_verified_mode(be.pinned_block_hash, &mode);
+                    let view = be.state_db.view_with_verified_mode_tx_and_cache(
+                        be.pinned_block_hash,
+                        mode,
+                        &l0,
+                        batch_tx.as_ref(),
+                        block_cache,
+                    );
+                    be.quote_one_on_view(
+                        &view, &block, executor, token_in, token_out, amount_in, &calldata,
+                        gas_limit, clock,
+                    )
                 };
 
-                match quote_single_leg_botvm_revm_with_slot(
-                    &view, &block, executor, token_in, token_out, amount_in, &calldata, gas_limit,
-                    clock, known_slot,
-                ) {
-                    Ok(outcome) => {
-                        let is_seqlock_infra = matches!(
-                            &outcome.exec_fact,
-                            ExecFact::InfraError { message, .. }
-                                if is_transient_mdbx_seqlock_error(message)
-                        );
-                        if is_seqlock_infra && attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS {
+                match outcome {
+                    ViewQuoteAttempt::Done(out) => return Ok(out),
+                    ViewQuoteAttempt::Fatal(e) => return Err(e),
+                    ViewQuoteAttempt::SeqlockRetry(e) => {
+                        last_err = Some(e);
+                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS {
                             std::thread::sleep(std::time::Duration::from_millis(
                                 15 * (attempt as u64 + 1),
                             ));
                             continue;
                         }
-                        return Ok(outcome);
-                    }
-                    Err(err_msg) => {
-                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
-                            && is_transient_mdbx_seqlock_error(&err_msg)
-                        {
-                            last_err = Some(PricingStateError::RevmExecution(err_msg));
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                15 * (attempt as u64 + 1),
-                            ));
-                            continue;
-                        }
-                        return Err(PricingStateError::RevmExecution(err_msg));
                     }
                 }
             }
@@ -1298,6 +1376,143 @@ impl LiveMdbxStateBackend {
                 )
             }))
         })
+    }
+
+    /// Executes a worker-local chunk of single-leg BotVM `execSubscript` quotes sharing ONE
+    /// verified `VerifiedReadMode` + ONE `MdbxBatchTx` + ONE `StateDbView` across the chunk and
+    /// dropping the RO txn at chunk end (R-03 + R-29, eliminating 40k–60k per-SLOAD MDBX RO txn
+    /// open/closes per block cutover!).
+    ///
+    /// Any transient `ReadOnlyMmap` seqlock collision transparently falls back to
+    /// [`Self::quote_single_leg_botvm`] (with bounded backoff retries) for that edge and re-opens
+    /// a fresh `MdbxBatchTx` for remaining edges in the chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quote_single_leg_botvm_batch(
+        &self,
+        block_ctx: &RevmBlockContext,
+        executor: Address,
+        items: &[BatchSingleLegQuoteInput<'_>],
+        gas_limit: Option<u64>,
+        clock: &(dyn RuntimeClock + Sync),
+    ) -> Vec<Result<SingleLegQuoteOutcome, PricingStateError>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let block = block_ctx.clone();
+        match self.run_on_bulk_pool(|be| {
+            let mut results = Vec::with_capacity(items.len());
+            if be.cold_start_tip_following {
+                for item in items {
+                    results.push(be.quote_single_leg_botvm(
+                        &block,
+                        executor,
+                        item.token_in,
+                        item.token_out,
+                        item.amount_in,
+                        item.subscript_calldata,
+                        gas_limit,
+                        clock,
+                    ));
+                }
+                return Ok(results);
+            }
+
+            let mut idx = 0usize;
+            while idx < items.len() {
+                let l0 = L0Overlay::new();
+                let open_res = be
+                    .state_db
+                    .open_verified_batch_tx_for_parent(be.pinned_block_hash)
+                    .map_err(PricingStateError::from);
+
+                let (mode, batch_tx) = match open_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if is_transient_mdbx_seqlock_error(&e.to_string()) {
+                            let item = &items[idx];
+                            results.push(be.quote_single_leg_botvm(
+                                &block,
+                                executor,
+                                item.token_in,
+                                item.token_out,
+                                item.amount_in,
+                                item.subscript_calldata,
+                                gas_limit,
+                                clock,
+                            ));
+                            idx += 1;
+                            continue;
+                        }
+                        while idx < items.len() {
+                            results.push(Err(e.clone()));
+                            idx += 1;
+                        }
+                        break;
+                    }
+                };
+
+                let block_cache = be
+                    .state_db
+                    .block_cache_for_verified_mode(be.pinned_block_hash, &mode);
+                let view = be.state_db.view_with_verified_mode_tx_and_cache(
+                    be.pinned_block_hash,
+                    mode,
+                    &l0,
+                    batch_tx.as_ref(),
+                    block_cache,
+                );
+
+                let mut hit_seqlock = false;
+                while idx < items.len() {
+                    let item = &items[idx];
+                    match be.quote_one_on_view(
+                        &view,
+                        &block,
+                        executor,
+                        item.token_in,
+                        item.token_out,
+                        item.amount_in,
+                        item.subscript_calldata,
+                        gas_limit,
+                        clock,
+                    ) {
+                        ViewQuoteAttempt::Done(out) => {
+                            results.push(Ok(out));
+                            idx += 1;
+                        }
+                        ViewQuoteAttempt::Fatal(e) => {
+                            results.push(Err(e));
+                            idx += 1;
+                        }
+                        ViewQuoteAttempt::SeqlockRetry(_) => {
+                            hit_seqlock = true;
+                            break;
+                        }
+                    }
+                }
+                drop(view);
+                drop(batch_tx);
+
+                if hit_seqlock && idx < items.len() {
+                    let item = &items[idx];
+                    results.push(be.quote_single_leg_botvm(
+                        &block,
+                        executor,
+                        item.token_in,
+                        item.token_out,
+                        item.amount_in,
+                        item.subscript_calldata,
+                        gas_limit,
+                        clock,
+                    ));
+                    idx += 1;
+                }
+            }
+            Ok(results)
+        }) {
+            Ok(results) => results,
+            Err(pool_err) => vec![Err(pool_err); items.len()],
+        }
     }
 
     /// Verifies R-29 thread discipline before touching `MdbxEnv`.

@@ -12,10 +12,13 @@
 //! - `P0-C4`: `NativePropAmmOverlayStore` 5 Bucket B protections
 //! - `P0-C7`: Bounded per-block/generation `R2SimRejectCache` & exact rational base-path watermark
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
+use alloy_primitives::map::{
+    AddressHashMap, AddressHashSet, HashMap as FastHashMap, HashSet as FastHashSet,
+};
 use alloy_primitives::{keccak256, Address, B256, U256, U512};
 
 use crate::r2_receipt_decode::{
@@ -1507,6 +1510,19 @@ impl CanonicalStateDiff {
             .is_some_and(StateDiffAccountOverride::has_non_storage_override)
     }
 
+    /// Returns `true` iff ANY account in this diff carries a non-storage override
+    /// (`balance`/`nonce`/`code`/`state_clear`/unknown).
+    ///
+    /// Live WS state diffs typically contain 4–10 accounts (all pure storage diffs), so checking
+    /// this once in O(|diff.accounts|) lets witness matching skip all per-account non-storage
+    /// checks when `false` (`C11`).
+    #[inline]
+    pub fn has_any_non_storage_override(&self) -> bool {
+        self.accounts
+            .values()
+            .any(StateDiffAccountOverride::has_non_storage_override)
+    }
+
     /// Computes the direct digest for a single account if present in this diff.
     pub fn compute_account_direct_digest(&self, addr: Address) -> Option<B256> {
         self.accounts
@@ -1611,6 +1627,19 @@ pub fn compute_r2_dep_digest(input: &R2DepDigestInput<'_>) -> B256 {
     keccak256(buf)
 }
 
+/// Pre-grouped per-address witness slice for O(1) absent-address fast skip (`C11`).
+///
+/// When `all_chain == true` and `address` is absent from `diff.accounts`, every slot in
+/// `start..end` is mathematically guaranteed to equal `WitnessSlotValue::Chain` and
+/// `diff.has_non_storage_override(address)` is guaranteed `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotWitnessAddrGroup {
+    pub address: Address,
+    pub all_chain: bool,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// Slot-read & touched-account witness captured during an R2 REVM probe (`P0-C3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotReadWitness {
@@ -1618,6 +1647,11 @@ pub struct SlotReadWitness {
     pub slots: Vec<(Address, B256)>,
     pub values: Vec<WitnessSlotValue>,
     pub touched_accounts: Vec<Address>,
+    /// Contiguous address-grouped index built once in [`build_slot_read_witness`] so
+    /// [`witness_matches_state_diff`] checks each witnessed contract address ONCE instead of
+    /// once per slot (`C11`, 100% mathematically equivalent, P0-01 strictly preserved).
+    addr_groups: Vec<SlotWitnessAddrGroup>,
+    grouped_slots: Vec<(B256, WitnessSlotValue)>,
 }
 
 impl SlotReadWitness {
@@ -1628,10 +1662,16 @@ impl SlotReadWitness {
             && self.slots.len() == self.values.len()
             && !self.touched_accounts.is_empty()
     }
+
+    /// Returns the pre-grouped per-address witness slices.
+    #[inline]
+    pub fn addr_groups(&self) -> &[SlotWitnessAddrGroup] {
+        &self.addr_groups
+    }
 }
 
-/// Builds a deduplicated [`SlotReadWitness`] from raw REVM slot reads and touched accounts.
-/// Returns `None` if `raw_slots` is empty.
+/// Builds a deduplicated, address-grouped [`SlotReadWitness`] from raw REVM slot reads and
+/// touched accounts. Returns `None` if `raw_slots` is empty.
 pub fn build_slot_read_witness(
     raw_slots: &[(Address, B256)],
     diff: &CanonicalStateDiff,
@@ -1641,19 +1681,55 @@ pub fn build_slot_read_witness(
     if raw_slots.is_empty() {
         return None;
     }
-    let mut seen_slots = HashSet::with_capacity(raw_slots.len());
+    let mut seen_slots: FastHashSet<(Address, B256)> =
+        FastHashSet::with_capacity_and_hasher(raw_slots.len(), Default::default());
     let mut slots = Vec::with_capacity(raw_slots.len());
     let mut values = Vec::with_capacity(raw_slots.len());
+    let mut group_idx_by_addr: AddressHashMap<usize> = AddressHashMap::default();
+    let mut group_buckets: Vec<(Address, Vec<(B256, WitnessSlotValue)>)> = Vec::with_capacity(8);
+
     for &(addr, slot) in raw_slots {
         if seen_slots.insert((addr, slot)) {
+            let val = diff.read_slot(addr, slot);
             slots.push((addr, slot));
-            values.push(diff.read_slot(addr, slot));
+            values.push(val);
+            if let Some(&g_idx) = group_idx_by_addr.get(&addr) {
+                group_buckets[g_idx].1.push((slot, val));
+            } else {
+                let g_idx = group_buckets.len();
+                group_idx_by_addr.insert(addr, g_idx);
+                let mut v = Vec::with_capacity(4);
+                v.push((slot, val));
+                group_buckets.push((addr, v));
+            }
         }
     }
     if slots.is_empty() {
         return None;
     }
-    let mut seen_accts = HashSet::with_capacity(raw_touched_accounts.len());
+
+    let mut addr_groups = Vec::with_capacity(group_buckets.len());
+    let mut grouped_slots = Vec::with_capacity(slots.len());
+    for (address, entries) in group_buckets {
+        let start = grouped_slots.len() as u32;
+        let mut all_chain = true;
+        for (slot, val) in entries {
+            if val != WitnessSlotValue::Chain {
+                all_chain = false;
+            }
+            grouped_slots.push((slot, val));
+        }
+        let end = grouped_slots.len() as u32;
+        addr_groups.push(SlotWitnessAddrGroup {
+            address,
+            all_chain,
+            start,
+            end,
+        });
+    }
+
+    let mut seen_accts: AddressHashSet =
+        AddressHashSet::with_capacity_and_hasher(raw_touched_accounts.len(), Default::default());
     let mut touched_accounts = Vec::with_capacity(raw_touched_accounts.len());
     for &acct in raw_touched_accounts {
         if seen_accts.insert(acct) {
@@ -1665,14 +1741,82 @@ pub fn build_slot_read_witness(
         slots,
         values,
         touched_accounts,
+        addr_groups,
+        grouped_slots,
     })
+}
+
+/// Verifies whether `witness` still matches `diff` under `fee_recipient` (`P0-C3`, `P0-01`),
+/// given a caller-precomputed `diff_has_any_non_storage_override = diff.has_any_non_storage_override()`.
+///
+/// 100% mathematically equivalent to checking every slot and touched account individually:
+/// - Enforces strict 3-state `fee_recipient` equality (`P0-01` — NEVER relaxed!).
+/// - When `!diff_has_any_non_storage_override`, skips per-account non-storage checks safely.
+/// - For each pre-grouped address absent from `diff.accounts`, every slot is mathematically
+///   `WitnessSlotValue::Chain` with zero non-storage overrides, so an `all_chain` group skips
+///   all of its slots in O(1) (1 map lookup per address instead of 1 per slot).
+#[inline]
+pub fn witness_matches_state_diff_prechecked(
+    witness: &SlotReadWitness,
+    diff: &CanonicalStateDiff,
+    diff_has_any_non_storage_override: bool,
+    fee_recipient: FeeRecipientSpec,
+) -> bool {
+    if witness.slots.is_empty() || witness.slots.len() != witness.values.len() {
+        return false;
+    }
+    if witness.fee_recipient != fee_recipient {
+        return false;
+    }
+    if diff.accounts.is_empty() {
+        return witness.addr_groups.iter().all(|g| g.all_chain);
+    }
+    if diff_has_any_non_storage_override {
+        for &acct in &witness.touched_accounts {
+            if diff.has_non_storage_override(acct) {
+                return false;
+            }
+        }
+    }
+    for g in &witness.addr_groups {
+        match diff.accounts.get(&g.address) {
+            None => {
+                if !g.all_chain {
+                    return false;
+                }
+            }
+            Some(acct) => {
+                if diff_has_any_non_storage_override && acct.has_non_storage_override() {
+                    return false;
+                }
+                if acct.slots.is_empty() {
+                    if !g.all_chain {
+                        return false;
+                    }
+                } else {
+                    for &(slot, expected_val) in
+                        &witness.grouped_slots[g.start as usize..g.end as usize]
+                    {
+                        let actual = match acct.slots.get(&slot) {
+                            Some(&v) => WitnessSlotValue::Override(v),
+                            None => WitnessSlotValue::Chain,
+                        };
+                        if actual != expected_val {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Verifies whether `witness` still matches `diff` under `fee_recipient` (`P0-C3`).
 ///
 /// Checks ALL of:
 /// 1. Non-empty `witness.slots` with `slots.len() == values.len()`
-/// 2. Exact 3-state `fee_recipient` equality
+/// 2. Exact 3-state `fee_recipient` equality (`P0-01`)
 /// 3. EVERY address in `witness.touched_accounts` has ZERO non-storage overrides
 ///    (`balance`, `nonce`, `code`, `state_clear`, unknown)
 /// 4. EVERY address present in `witness.slots` ALSO has ZERO non-storage overrides
@@ -1683,26 +1827,14 @@ pub fn witness_matches_state_diff(
     diff: &CanonicalStateDiff,
     fee_recipient: FeeRecipientSpec,
 ) -> bool {
-    if witness.slots.is_empty() || witness.slots.len() != witness.values.len() {
-        return false;
-    }
-    if witness.fee_recipient != fee_recipient {
-        return false;
-    }
-    for &acct in &witness.touched_accounts {
-        if diff.has_non_storage_override(acct) {
-            return false;
-        }
-    }
-    for (&(addr, slot), &expected_val) in witness.slots.iter().zip(witness.values.iter()) {
-        if diff.has_non_storage_override(addr) {
-            return false;
-        }
-        if diff.read_slot(addr, slot) != expected_val {
-            return false;
-        }
-    }
-    true
+    let diff_has_any_non_storage_override =
+        !diff.accounts.is_empty() && diff.has_any_non_storage_override();
+    witness_matches_state_diff_prechecked(
+        witness,
+        diff,
+        diff_has_any_non_storage_override,
+        fee_recipient,
+    )
 }
 
 // ============================================================================
@@ -2169,7 +2301,7 @@ pub struct NativeWitnessQuoteCache {
     stream_name: String,
     epoch_token: Option<WitnessCacheEpochToken>,
     scope_digest: Option<B256>,
-    entries: HashMap<String, WitnessCacheEntry>,
+    entries: FastHashMap<String, WitnessCacheEntry>,
     invalidations: u64,
 }
 
@@ -2179,7 +2311,7 @@ impl NativeWitnessQuoteCache {
             stream_name: normalize_stream_key(stream_name),
             epoch_token: None,
             scope_digest: None,
-            entries: HashMap::new(),
+            entries: FastHashMap::default(),
             invalidations: 0,
         }
     }
@@ -2298,20 +2430,29 @@ impl NativeWitnessQuoteCache {
         true
     }
 
-    /// Looks up a cached quote or verified revert, automatically enforcing epoch validity
-    /// against `store` and full `witness_matches_state_diff` (`P0-C3`/`P0-C4`).
-    pub fn lookup(
+    /// Returns `true` iff this cache's active epoch token is still valid against `store`.
+    /// Callers scanning hundreds of edges on a frame can hoist this check ONCE outside the loop
+    /// and then invoke [`Self::lookup_prevalidated`] per edge (`C11`).
+    #[inline]
+    pub fn is_epoch_valid(&self, store: &NativePropAmmOverlayStore) -> bool {
+        self.epoch_token
+            .is_some_and(|token| store.is_witness_epoch_valid(&self.stream_name, token))
+    }
+
+    /// Fast lookup for callers that have ALREADY validated `sync_scope` / [`Self::is_epoch_valid`]
+    /// for the current frame and precomputed `diff_has_any_non_storage_override` (`C11`).
+    ///
+    /// Strictly enforces `P0-01` `fee_recipient` binding and full address-grouped
+    /// [`witness_matches_state_diff_prechecked`]. When `dep_digest` is `None`, unwitnessed
+    /// `Quoted` entries fail closed (`None`) while witnessed entries still verify in O(|groups|).
+    pub fn lookup_prevalidated_with_non_storage_flag(
         &self,
-        store: &NativePropAmmOverlayStore,
         edge_id: &str,
-        dep_digest: B256,
+        dep_digest: Option<B256>,
         diff: &CanonicalStateDiff,
+        diff_has_any_non_storage_override: bool,
         fee_recipient: FeeRecipientSpec,
     ) -> Option<WitnessCacheHit> {
-        let token = self.epoch_token?;
-        if !store.is_witness_epoch_valid(&self.stream_name, token) {
-            return None;
-        }
         let entry = self.entries.get(edge_id)?;
         match &entry.status {
             WitnessCachedEdgeStatus::VerifiedRevert { .. } => {
@@ -2319,10 +2460,15 @@ impl NativeWitnessQuoteCache {
                 if !w.is_complete_for_negative_cache() {
                     return None;
                 }
-                if witness_matches_state_diff(w, diff, fee_recipient) {
+                if witness_matches_state_diff_prechecked(
+                    w,
+                    diff,
+                    diff_has_any_non_storage_override,
+                    fee_recipient,
+                ) {
                     Some(WitnessCacheHit {
                         status: entry.status.clone(),
-                        is_witness_hit: entry.dep_digest != dep_digest,
+                        is_witness_hit: dep_digest != Some(entry.dep_digest),
                         touched_accounts: entry.touched_accounts.clone(),
                     })
                 } else {
@@ -2331,16 +2477,21 @@ impl NativeWitnessQuoteCache {
             }
             WitnessCachedEdgeStatus::Quoted { .. } => {
                 if let Some(ref w) = entry.witness {
-                    if witness_matches_state_diff(w, diff, fee_recipient) {
+                    if witness_matches_state_diff_prechecked(
+                        w,
+                        diff,
+                        diff_has_any_non_storage_override,
+                        fee_recipient,
+                    ) {
                         return Some(WitnessCacheHit {
                             status: entry.status.clone(),
-                            is_witness_hit: entry.dep_digest != dep_digest,
+                            is_witness_hit: dep_digest != Some(entry.dep_digest),
                             touched_accounts: entry.touched_accounts.clone(),
                         });
                     }
                     return None;
                 }
-                if entry.dep_digest == dep_digest {
+                if dep_digest == Some(entry.dep_digest) {
                     Some(WitnessCacheHit {
                         status: entry.status.clone(),
                         is_witness_hit: false,
@@ -2351,6 +2502,98 @@ impl NativeWitnessQuoteCache {
                 }
             }
         }
+    }
+
+    /// Lazy-`dep_digest` variant of [`Self::lookup_prevalidated_with_non_storage_flag`] (`C11`):
+    /// - For witnessed `Quoted` and `VerifiedRevert` entries (committed with `frame_diff_digest`),
+    ///   NEVER invokes `compute_dep_digest`, verifies via `witness_matches_state_diff_prechecked`
+    ///   (strictly enforcing `P0-01` `fee_recipient` binding), and marks `is_witness_hit` iff
+    ///   `entry.dep_digest != frame_diff_digest`.
+    /// - For rare unwitnessed `Quoted` entries (committed with exact per-edge `dep_digest`),
+    ///   invokes `compute_dep_digest()` lazily and requires exact equality (`is_witness_hit = false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_prevalidated_with_non_storage_flag_lazy<F>(
+        &self,
+        edge_id: &str,
+        frame_diff_digest: B256,
+        diff: &CanonicalStateDiff,
+        diff_has_any_non_storage_override: bool,
+        fee_recipient: FeeRecipientSpec,
+        compute_dep_digest: F,
+    ) -> Option<WitnessCacheHit>
+    where
+        F: FnOnce() -> B256,
+    {
+        let entry = self.entries.get(edge_id)?;
+        match &entry.status {
+            WitnessCachedEdgeStatus::VerifiedRevert { .. } => self
+                .lookup_prevalidated_with_non_storage_flag(
+                    edge_id,
+                    Some(frame_diff_digest),
+                    diff,
+                    diff_has_any_non_storage_override,
+                    fee_recipient,
+                ),
+            WitnessCachedEdgeStatus::Quoted { .. } => {
+                if entry.witness.is_some() {
+                    self.lookup_prevalidated_with_non_storage_flag(
+                        edge_id,
+                        Some(frame_diff_digest),
+                        diff,
+                        diff_has_any_non_storage_override,
+                        fee_recipient,
+                    )
+                } else {
+                    let expected = compute_dep_digest();
+                    if expected == entry.dep_digest {
+                        Some(WitnessCacheHit {
+                            status: entry.status.clone(),
+                            is_witness_hit: false,
+                            touched_accounts: entry.touched_accounts.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convenience wrapper over [`Self::lookup_prevalidated_with_non_storage_flag`] computing
+    /// `diff_has_any_non_storage_override` once.
+    #[inline]
+    pub fn lookup_prevalidated(
+        &self,
+        edge_id: &str,
+        dep_digest: Option<B256>,
+        diff: &CanonicalStateDiff,
+        fee_recipient: FeeRecipientSpec,
+    ) -> Option<WitnessCacheHit> {
+        let diff_has_any_non_storage_override =
+            !diff.accounts.is_empty() && diff.has_any_non_storage_override();
+        self.lookup_prevalidated_with_non_storage_flag(
+            edge_id,
+            dep_digest,
+            diff,
+            diff_has_any_non_storage_override,
+            fee_recipient,
+        )
+    }
+
+    /// Looks up a cached quote or verified revert, automatically enforcing epoch validity
+    /// against `store` and full `witness_matches_state_diff` (`P0-C3`/`P0-C4`/`P0-01`).
+    pub fn lookup(
+        &self,
+        store: &NativePropAmmOverlayStore,
+        edge_id: &str,
+        dep_digest: B256,
+        diff: &CanonicalStateDiff,
+        fee_recipient: FeeRecipientSpec,
+    ) -> Option<WitnessCacheHit> {
+        if !self.is_epoch_valid(store) {
+            return None;
+        }
+        self.lookup_prevalidated(edge_id, Some(dep_digest), diff, fee_recipient)
     }
 
     pub fn len(&self) -> usize {
@@ -4088,5 +4331,211 @@ mod tests {
                 FeeRecipientSpec::DefaultCoinbase
             )
             .is_none());
+    }
+
+    #[test]
+    fn c11_address_grouped_slot_witness_exact_parity_and_p0_01_strict_fee_recipient() {
+        fn brute_force_matches(
+            w: &SlotReadWitness,
+            diff: &CanonicalStateDiff,
+            fee_recipient: FeeRecipientSpec,
+        ) -> bool {
+            if w.slots.is_empty() || w.slots.len() != w.values.len() {
+                return false;
+            }
+            if w.fee_recipient != fee_recipient {
+                return false;
+            }
+            for &acct in &w.touched_accounts {
+                if diff.has_non_storage_override(acct) {
+                    return false;
+                }
+            }
+            for (&(addr, slot), &expected) in w.slots.iter().zip(w.values.iter()) {
+                if diff.has_non_storage_override(addr) {
+                    return false;
+                }
+                if diff.read_slot(addr, slot) != expected {
+                    return false;
+                }
+            }
+            true
+        }
+
+        let base_a = addr(0x10);
+        let base_b = addr(0x20);
+        let oracle = addr(0x30);
+        let touched_only = addr(0x40);
+        let fee_a = FeeRecipientSpec::Address(addr(0xa1));
+        let fee_b = FeeRecipientSpec::Address(addr(0xb2));
+
+        // Build base diff where `oracle` has 2 overridden slots and `base_a`/`base_b` are pure Chain.
+        let mut init_diff = CanonicalStateDiff::default();
+        let oracle_ov = init_diff.accounts.entry(oracle).or_default();
+        oracle_ov.slots.insert(b256(1), b256(0xaa));
+        oracle_ov.slots.insert(b256(2), b256(0xbb));
+
+        // Interleave addresses + duplicates to verify grouping preserves exact deduplicated semantics.
+        let raw_slots = vec![
+            (base_a, b256(10)),
+            (oracle, b256(1)),
+            (base_a, b256(11)),
+            (base_b, b256(20)),
+            (oracle, b256(2)),
+            (oracle, b256(3)), // Chain slot on same addr as Override slots -> all_chain == false
+            (base_a, b256(10)), // duplicate
+        ];
+        let witness =
+            build_slot_read_witness(&raw_slots, &init_diff, fee_a, &[base_a, oracle, touched_only])
+                .expect("non-empty witness");
+
+        assert_eq!(witness.slots.len(), 6);
+        assert_eq!(witness.addr_groups().len(), 3);
+        let grp_a = witness
+            .addr_groups()
+            .iter()
+            .find(|g| g.address == base_a)
+            .unwrap();
+        let grp_b = witness
+            .addr_groups()
+            .iter()
+            .find(|g| g.address == base_b)
+            .unwrap();
+        let grp_o = witness
+            .addr_groups()
+            .iter()
+            .find(|g| g.address == oracle)
+            .unwrap();
+        assert!(grp_a.all_chain);
+        assert!(grp_b.all_chain);
+        assert!(!grp_o.all_chain);
+
+        // Exhaustively compare grouped matcher vs brute-force across diverse candidate diffs + fee recipients:
+        let mut diffs: Vec<CanonicalStateDiff> = Vec::new();
+        // 0. Identical diff
+        diffs.push(init_diff.clone());
+        // 1. Empty diff (oracle Override slots now missing -> MUST fail!)
+        diffs.push(CanonicalStateDiff::default());
+        // 2. Unrelated address mutated -> MUST still match!
+        {
+            let mut d = init_diff.clone();
+            d.accounts
+                .entry(addr(0x99))
+                .or_default()
+                .slots
+                .insert(b256(77), b256(88));
+            diffs.push(d);
+        }
+        // 3. `base_a` added to diff with unrelated slot -> MUST still match!
+        {
+            let mut d = init_diff.clone();
+            d.accounts
+                .entry(base_a)
+                .or_default()
+                .slots
+                .insert(b256(99), b256(1));
+            diffs.push(d);
+        }
+        // 4. `base_a` added to diff mutating witnessed Chain slot 11 -> MUST fail!
+        {
+            let mut d = init_diff.clone();
+            d.accounts
+                .entry(base_a)
+                .or_default()
+                .slots
+                .insert(b256(11), b256(1));
+            diffs.push(d);
+        }
+        // 5. `oracle` mutating witnessed Chain slot 3 -> MUST fail!
+        {
+            let mut d = init_diff.clone();
+            d.accounts
+                .entry(oracle)
+                .or_default()
+                .slots
+                .insert(b256(3), b256(1));
+            diffs.push(d);
+        }
+        // 6. `oracle` changing slot 2 value -> MUST fail!
+        {
+            let mut d = init_diff.clone();
+            d.accounts
+                .entry(oracle)
+                .or_default()
+                .slots
+                .insert(b256(2), b256(0xcc));
+            diffs.push(d);
+        }
+        // 7. `base_b` (present in slots, OMITTED from touched_accounts!) gets balance/state_clear override -> MUST fail!
+        {
+            let mut d = init_diff.clone();
+            d.accounts.entry(base_b).or_default().balance = Some(U256::from(1u64));
+            diffs.push(d);
+        }
+        {
+            let mut d = init_diff.clone();
+            d.accounts.entry(base_b).or_default().state_clear = true;
+            diffs.push(d);
+        }
+        // 8. `touched_only` (present in touched_accounts, OMITTED from slots!) gets nonce override -> MUST fail!
+        {
+            let mut d = init_diff.clone();
+            d.accounts.entry(touched_only).or_default().nonce = Some(9);
+            diffs.push(d);
+        }
+        // 9. Unrelated address gets balance override (so `diff_has_any_non_storage_override == true`),
+        //    but witnessed/touched addrs are untouched -> MUST still match!
+        {
+            let mut d = init_diff.clone();
+            d.accounts.entry(addr(0x77)).or_default().balance = Some(U256::from(5u64));
+            diffs.push(d);
+        }
+        // 10. `base_a` present in diff with empty slots + no non-storage overrides -> MUST still match!
+        {
+            let mut d = init_diff.clone();
+            d.accounts.entry(base_a).or_default();
+            diffs.push(d);
+        }
+
+        for (i, d) in diffs.iter().enumerate() {
+            for &fee in &[
+                fee_a,
+                fee_b,
+                FeeRecipientSpec::DefaultCoinbase,
+                FeeRecipientSpec::Disabled,
+            ] {
+                let got = witness_matches_state_diff(&witness, d, fee);
+                let expected = brute_force_matches(&witness, d, fee);
+                assert_eq!(
+                    got, expected,
+                    "grouped witness mismatch on diff #{i}, fee={fee:?}"
+                );
+                if fee != fee_a {
+                    assert!(
+                        !got,
+                        "P0-01 VIOLATION: witness MUST NOT match mismatched fee_recipient {fee:?}"
+                    );
+                }
+            }
+        }
+
+        // Pure all-chain witness against completely empty diff MUST match for exact fee_recipient only.
+        let chain_only = build_slot_read_witness(
+            &[(base_a, b256(1)), (base_b, b256(2))],
+            &CanonicalStateDiff::default(),
+            fee_a,
+            &[base_a, base_b],
+        )
+        .unwrap();
+        assert!(witness_matches_state_diff(
+            &chain_only,
+            &CanonicalStateDiff::default(),
+            fee_a
+        ));
+        assert!(!witness_matches_state_diff(
+            &chain_only,
+            &CanonicalStateDiff::default(),
+            fee_b
+        ));
     }
 }

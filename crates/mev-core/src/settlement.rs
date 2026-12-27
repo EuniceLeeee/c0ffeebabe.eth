@@ -32,7 +32,7 @@ use mev_contracts::{
     pin_venues_for_wave, FrameEdgeOwnership, RuntimeClock, StreamFrameSnapshot, TokenMarkRate,
     WaveCandidate,
 };
-use mev_revm::revm_core::RevmCoreInner;
+use mev_revm::revm_core::{shared_hot_pool, R3aFrameSession, RevmCoreInner};
 use mev_revm::revm_types::{
     WireBundleId, WireEthBalanceSnapshot, WireMdbxAccountOverride, WireMdbxR3aCycleBody,
     WireMdbxR3aCycleInput, WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
@@ -669,18 +669,35 @@ impl SettlementAndPacker {
             .cloned()
     }
 
-    /// Resolves effective wallet ETH balance from `ctx.wallet_balance_wei` or live REVM read.
+    /// Resolves effective wallet ETH balance from `ctx.wallet_balance_wei`, warm
+    /// [`R3aFrameSession::owner_eth_balance_wei`], or live REVM read.
+    ///
+    /// C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Live REVM/MDBX balance reads
+    /// execute strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), NEVER directly on
+    /// `mev-coord-*` coordinator threads!
     pub fn resolve_wallet_balance(
         &self,
         revm_core: Option<&RevmCoreInner>,
         ctx: &SettlementExecutionContext,
     ) -> Option<BigInt> {
+        self.resolve_wallet_balance_with_session(revm_core, None, ctx)
+    }
+
+    pub fn resolve_wallet_balance_with_session(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+    ) -> Option<BigInt> {
         if let Some(bal) = ctx.wallet_balance_wei {
             return Some(u256_to_bigint(bal));
         }
+        if let Some(bal_u256) = session.and_then(|s| s.owner_eth_balance_wei()) {
+            return Some(u256_to_bigint(bal_u256));
+        }
         let revm = revm_core?;
-        let bal_u256 = revm
-            .read_owner_eth_balance_inproc(ctx.head_hash, ctx.owner_address)
+        let bal_u256 = shared_hot_pool()
+            .install(|| revm.read_owner_eth_balance_inproc(ctx.head_hash, ctx.owner_address))
             .ok()??;
         Some(u256_to_bigint(bal_u256))
     }
@@ -787,13 +804,40 @@ impl SettlementAndPacker {
         gas_limit: u64,
         clock: &dyn RuntimeClock,
     ) -> Result<PackedBundleVerificationResult, String> {
+        self.verify_calldata_on_revm_checked(
+            revm_core,
+            None,
+            ctx,
+            calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            gas_limit,
+            clock,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_calldata_on_revm_checked(
+        &self,
+        revm_core: &RevmCoreInner,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        gas_limit: u64,
+        clock: &dyn RuntimeClock,
+        r12_already_checked: bool,
+    ) -> Result<PackedBundleVerificationResult, String> {
         let exact_gas_limit = if gas_limit > 0 {
             gas_limit
         } else {
             self.config.verification_gas_limit
         };
-        self.verify_final_tx_on_revm(
+        self.verify_final_tx_on_revm_with_eth_checked(
             revm_core,
+            session,
             ctx,
             calldata_hex,
             profit_token,
@@ -801,7 +845,9 @@ impl SettlementAndPacker {
             exact_gas_limit,
             ctx.next_base_fee_wei,
             clock,
+            r12_already_checked,
         )
+        .map(|res| res.verification)
     }
 
     /// Executes local MDBX/SQLite REVM verification replicating the EXACT final signed transaction:
@@ -847,14 +893,44 @@ impl SettlementAndPacker {
         exact_max_fee_per_gas_wei: u128,
         clock: &dyn RuntimeClock,
     ) -> Result<FinalTxVerificationWithEth, String> {
+        self.verify_final_tx_on_revm_with_eth_checked(
+            revm_core,
+            None,
+            ctx,
+            calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            exact_gas_limit,
+            exact_max_fee_per_gas_wei,
+            clock,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_final_tx_on_revm_with_eth_checked(
+        &self,
+        revm_core: &RevmCoreInner,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        exact_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        clock: &dyn RuntimeClock,
+        r12_already_checked: bool,
+    ) -> Result<FinalTxVerificationWithEth, String> {
         if ctx.is_cancelled_or_expired(clock) {
             return Err("cancelled_or_deadline_expired".to_string());
         }
-        assert_r3a_overrides_clean(
-            &ctx.base_r3a_overrides,
-            ctx.owner_address,
-            &ctx.forbidden_r2_harness_addresses,
-        )?;
+        if !r12_already_checked {
+            assert_r3a_overrides_clean(
+                &ctx.base_r3a_overrides,
+                ctx.owner_address,
+                &ctx.forbidden_r2_harness_addresses,
+            )?;
+        }
         if exact_gas_limit == 0 {
             return Ok(FinalTxVerificationWithEth {
                 verification: PackedBundleVerificationResult {
@@ -915,6 +991,7 @@ impl SettlementAndPacker {
                 max_amount_in: None,
                 state_overrides: Vec::new(),
                 conflict_resources: Vec::new(),
+                run_full_coarse_grid: None,
                 body: WireMdbxR3aCycleBody::ExplicitCalls(vec![WireR3aExplicitCall {
                     amount: Some(WireR3aAmount::Text("final_tx".to_string())),
                     data: calldata,
@@ -928,9 +1005,19 @@ impl SettlementAndPacker {
             two_stage: None,
         };
 
-        let fused = revm_core
-            .run_final_tx_verify_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
-            .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
+        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Always execute REVM/MDBX final
+        // tx verification strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), reusing
+        // the warm per-frame `R3aFrameSession` when available!
+        let fused = if let Some(sess) = session {
+            shared_hot_pool().install(|| {
+                revm_core.verify_final_tx_on_session(sess, &req, ctx.cancel_flag.as_deref())
+            })
+        } else {
+            shared_hot_pool().install(|| {
+                revm_core.run_final_tx_verify_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
+            })
+        }
+        .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
         let resp = fused.r3a;
 
         if resp.cancelled {
@@ -1060,6 +1147,7 @@ impl SettlementAndPacker {
     /// post-execution asset deltas measured by the single fused final REVM execution (NEVER falling
     /// back to pre-sweep `expected_gross_weth`!), against exact final tx `gas_limit`,
     /// `max_fee_per_gas_wei`, and `min_net_profit_wei` (`P0-11`, `P1-08`, Item #5).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn verify_final_tx_and_net_profit(
         &self,
@@ -1073,6 +1161,36 @@ impl SettlementAndPacker {
         exact_max_fee_per_gas_wei: u128,
         clock: &dyn RuntimeClock,
     ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>), String>, String> {
+        self.verify_final_tx_and_net_profit_checked(
+            revm_core,
+            None,
+            ctx,
+            final_calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            sweep_mode,
+            exact_gas_limit,
+            exact_max_fee_per_gas_wei,
+            clock,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_final_tx_and_net_profit_checked(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        final_calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        sweep_mode: Option<WethSweepEncodingMode>,
+        exact_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        clock: &dyn RuntimeClock,
+        r12_already_checked: bool,
+    ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>), String>, String> {
         if !self.config.verify_final_sweep_on_revm {
             return Ok(Ok((None, None)));
         }
@@ -1081,8 +1199,9 @@ impl SettlementAndPacker {
                 "final_tx_revm_verification_required_but_revm_unavailable".to_string(),
             ));
         };
-        let verified = self.verify_final_tx_on_revm_with_eth(
+        let verified = self.verify_final_tx_on_revm_with_eth_checked(
             revm,
+            session,
             ctx,
             final_calldata_hex,
             profit_token,
@@ -1090,6 +1209,7 @@ impl SettlementAndPacker {
             exact_gas_limit,
             exact_max_fee_per_gas_wei,
             clock,
+            r12_already_checked,
         )?;
         let v = verified.verification;
         if !v.ok {
@@ -1176,6 +1296,7 @@ impl SettlementAndPacker {
     /// Returns `(verification_result, measured_net_opt, exact_verified_gas_limit)` so the caller
     /// ALWAYS signs the EXACT `gas_limit` verified on REVM (`P0-11` never bypassed or inflated
     /// without signing!).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn verify_final_tx_with_gas_limit_headroom(
         &self,
@@ -1192,8 +1313,44 @@ impl SettlementAndPacker {
         clock: &dyn RuntimeClock,
     ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>, u64), String>, String>
     {
-        let initial_err = match self.verify_final_tx_and_net_profit(
+        self.verify_final_tx_with_gas_limit_headroom_checked(
             revm_core,
+            None,
+            ctx,
+            final_calldata_hex,
+            profit_token,
+            pre_balance_slot,
+            sweep_mode,
+            initial_gas_limit,
+            exact_max_fee_per_gas_wei,
+            exact_max_priority_fee_per_gas_wei,
+            wallet_balance,
+            clock,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_final_tx_with_gas_limit_headroom_checked(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        final_calldata_hex: &str,
+        profit_token: Address,
+        pre_balance_slot: Option<U256>,
+        sweep_mode: Option<WethSweepEncodingMode>,
+        initial_gas_limit: u64,
+        exact_max_fee_per_gas_wei: u128,
+        exact_max_priority_fee_per_gas_wei: u128,
+        wallet_balance: Option<&BigInt>,
+        clock: &dyn RuntimeClock,
+        r12_already_checked: bool,
+    ) -> Result<Result<(Option<PackedBundleVerificationResult>, Option<U256>, u64), String>, String>
+    {
+        let initial_err = match self.verify_final_tx_and_net_profit_checked(
+            revm_core,
+            session,
             ctx,
             final_calldata_hex,
             profit_token,
@@ -1202,6 +1359,7 @@ impl SettlementAndPacker {
             initial_gas_limit,
             exact_max_fee_per_gas_wei,
             clock,
+            r12_already_checked,
         )? {
             Ok((v_opt, net_opt)) => return Ok(Ok((v_opt, net_opt, initial_gas_limit))),
             Err(err) => err,
@@ -1263,8 +1421,9 @@ impl SettlementAndPacker {
             if wallet_u256 < required_wallet {
                 break;
             }
-            if let Ok((v_opt, net_opt)) = self.verify_final_tx_and_net_profit(
+            if let Ok((v_opt, net_opt)) = self.verify_final_tx_and_net_profit_checked(
                 revm_core,
+                session,
                 ctx,
                 final_calldata_hex,
                 profit_token,
@@ -1273,6 +1432,7 @@ impl SettlementAndPacker {
                 cand_gl,
                 exact_max_fee_per_gas_wei,
                 clock,
+                r12_already_checked,
             )? {
                 return Ok(Ok((v_opt, net_opt, cand_gl)));
             }
@@ -1287,6 +1447,21 @@ impl SettlementAndPacker {
     pub fn settle_and_pack_wave(
         &self,
         revm_core: Option<&RevmCoreInner>,
+        ctx: &SettlementExecutionContext,
+        candidates: &[SettlementCandidateInput],
+        clock: &dyn RuntimeClock,
+    ) -> Result<WaveSettlementOutcome, String> {
+        self.settle_and_pack_wave_with_session(revm_core, None, ctx, candidates, clock)
+    }
+
+    /// Session-aware variant of [`Self::settle_and_pack_wave`] reusing the frame's warm
+    /// [`R3aFrameSession`] and pre-read `owner` ETH balance across strictly dependency-ordered
+    /// serial `0x16 -> economics -> 0x17 -> final REVM` settlement (`C11`, zero speculative
+    /// redundant REVM work!).
+    pub fn settle_and_pack_wave_with_session(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
         candidates: &[SettlementCandidateInput],
         clock: &dyn RuntimeClock,
@@ -1317,7 +1492,7 @@ impl SettlementAndPacker {
             });
         }
 
-        let wallet_balance = self.resolve_wallet_balance(revm_core, ctx);
+        let wallet_balance = self.resolve_wallet_balance_with_session(revm_core, session, ctx);
         if wallet_balance.is_none() {
             return Ok(WaveSettlementOutcome {
                 winner: None,
@@ -1451,6 +1626,7 @@ impl SettlementAndPacker {
 
             if selected.len() >= 2 {
                 packed_attempted = true;
+
                 let mut accepted_pack: Vec<PackableCycleCandidate> = vec![selected[0].clone()];
                 let mut best_packed_winner: Option<SettledWaveResult> = None;
                 let mut last_reject_reason: Option<String> = None;
@@ -1497,15 +1673,18 @@ impl SettlementAndPacker {
 
                     let sim_result = match revm_core {
                         Some(revm) => {
-                            match self.verify_calldata_on_revm(
+                            let ver_res = self.verify_calldata_on_revm_checked(
                                 revm,
+                                session,
                                 ctx,
                                 &payload.packed_execute_calldata_hex,
                                 primary_cand.profit_token,
                                 primary_cand.pre_balance_slot,
                                 self.config.verification_gas_limit,
                                 clock,
-                            ) {
+                                true,
+                            );
+                            match ver_res {
                                 Ok(res) => Some(res),
                                 Err(e) => {
                                     if e == "cancelled_or_deadline_expired" {
@@ -1644,8 +1823,9 @@ impl SettlementAndPacker {
                     // P0-11: Mandatory final REVM verification on EXACT final `0x17` calldata,
                     // EXACT `gas_limit`, and EXACT `max_fee_per_gas_wei` + post-exec net profit!
                     let (final_ver, measured_packed_net, resolved_packed_gl) = match self
-                        .verify_final_tx_with_gas_limit_headroom(
+                        .verify_final_tx_with_gas_limit_headroom_checked(
                             revm_core,
+                            session,
                             ctx,
                             &packed_res.sweep_calldata_hex,
                             primary_cand.profit_token,
@@ -1656,6 +1836,7 @@ impl SettlementAndPacker {
                             narrowed.max_priority_fee_per_gas_wei,
                             wallet_balance.as_ref(),
                             clock,
+                            true,
                         ) {
                         Ok(Ok(triple)) => triple,
                         Ok(Err(err_reason)) => {
@@ -1812,20 +1993,23 @@ impl SettlementAndPacker {
                 continue;
             };
 
-            let (final_sweep_verification, measured_single_net, resolved_single_gl) = match self
-                .verify_final_tx_with_gas_limit_headroom(
-                    revm_core,
-                    ctx,
-                    &settled_single.final_calldata_hex,
-                    cand.profit_token,
-                    cand.pre_balance_slot,
-                    settled_single.sweep_mode,
-                    narrowed_single.gas_limit,
-                    narrowed_single.max_fee_per_gas_wei,
-                    narrowed_single.max_priority_fee_per_gas_wei,
-                    wallet_balance.as_ref(),
-                    clock,
-                ) {
+            let single_verify_res = self.verify_final_tx_with_gas_limit_headroom_checked(
+                revm_core,
+                session,
+                ctx,
+                &settled_single.final_calldata_hex,
+                cand.profit_token,
+                cand.pre_balance_slot,
+                settled_single.sweep_mode,
+                narrowed_single.gas_limit,
+                narrowed_single.max_fee_per_gas_wei,
+                narrowed_single.max_priority_fee_per_gas_wei,
+                wallet_balance.as_ref(),
+                clock,
+                true,
+            );
+            let (final_sweep_verification, measured_single_net, resolved_single_gl) =
+                match single_verify_res {
                 Ok(Ok(triple)) => triple,
                 Ok(Err(err_reason)) => {
                     first_reject_reason.get_or_insert(err_reason);
@@ -2586,6 +2770,7 @@ mod tests {
                     max_amount_in: None,
                     state_overrides: Vec::new(),
                     conflict_resources: Vec::new(),
+                    run_full_coarse_grid: None,
                     body: WireMdbxR3aCycleBody::ExplicitCalls(vec![WireR3aExplicitCall {
                         amount: Some(WireR3aAmount::Text("final_tx".to_string())),
                         data: calldata.clone(),
@@ -3261,5 +3446,249 @@ mod tests {
         ctx_103.head_hash = h103;
         ctx_103.graph_generation = 7;
         assert_eq!(packer.resolve_token_mark(&ctx_103, tok), Some(legacy_rate));
+    }
+
+    #[test]
+    fn c11_parallel_0x16_0x17_settlement_bit_exact_0_wei_vs_serial_and_strict_pool_only() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        use alloy_primitives::KECCAK256_EMPTY;
+        use mev_contracts::VirtualClock;
+        use mev_revm::revm_core::hot_pool_threads;
+        use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
+        use mev_revm::{MdbxThreadPolicy, StateDb, StateDbConfig};
+
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let base_fee = 1_000_000_000u128; // 1 gwei
+        let weth_slot = U256::from(1u64);
+
+        // Mock WETH contract: reads `delta = CALLDATALOAD(0)` and writes `SSTORE(1, SLOAD(1) + delta)`.
+        let mock_weth_code = vec![
+            0x60, 0x00, 0x35, // PUSH1 0; CALLDATALOAD
+            0x60, 0x01, 0x54, // PUSH1 1; SLOAD
+            0x01, // ADD
+            0x60, 0x01, 0x55, // PUSH1 1; SSTORE
+            0x00, // STOP
+        ];
+
+        // Mock executor contract whose profit depends on `CALLDATASIZE` so single cycles,
+        // 2-cycle `0x16` packs, and 3-cycle `0x16` packs produce distinct strictly increasing
+        // profits (and reverts if `CALLDATASIZE > revert_threshold` to test pack rejection!):
+        //   profit = CALLDATASIZE * 1_000_000_000_000_000 (0.001 WETH per calldata byte)
+        //   pays `profit / 2` to COINBASE and mints `profit` WETH on mock WETH.
+        let build_size_scaled_executor = |revert_above_len: Option<u32>| -> Vec<u8> {
+            let mut code = Vec::new();
+            if let Some(max_len) = revert_above_len {
+                // if CALLDATASIZE > max_len -> REVERT
+                code.push(0x36); // CALLDATASIZE
+                code.push(0x63); // PUSH4 max_len
+                code.extend_from_slice(&max_len.to_be_bytes());
+                code.push(0x10); // LT (max_len < CALLDATASIZE)
+                let rev_pc = (code.len() + 4) as u8;
+                code.extend_from_slice(&[0x60, rev_pc, 0x57, 0x60, 0x00]); // PUSH1 rev_pc; JUMPI; skip
+                // Rewrite cleanly with explicit JUMP over revert:
+                code.truncate(code.len() - 5);
+                let ok_pc = (code.len() + 7) as u8;
+                code.extend_from_slice(&[
+                    0x15, // +0: ISZERO -> 1 iff CALLDATASIZE <= max_len
+                    0x60, ok_pc, 0x57, // +1..+3: PUSH1 ok_pc; JUMPI
+                    0x5f, 0x5f, 0xfd, // +4..+6: PUSH0; PUSH0; REVERT
+                    0x5b, // +7: JUMPDEST (ok_pc)
+                ]);
+            }
+            // profit = CALLDATASIZE * 1_000_000_000_000_000 (1e15 wei/byte)
+            code.push(0x36); // CALLDATASIZE
+            code.push(0x67); // PUSH8 1e15
+            code.extend_from_slice(&1_000_000_000_000_000u64.to_be_bytes());
+            code.push(0x02); // MUL -> [profit]
+            // MSTORE(0, profit)
+            code.extend_from_slice(&[0x60, 0x00, 0x52]);
+            // CALL(gas, TEST_WETH, 0, 0, 32, 0, 0)
+            code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00]);
+            code.push(0x73);
+            code.extend_from_slice(TEST_WETH.as_slice());
+            code.extend_from_slice(&[0x5a, 0xf1, 0x00]); // GAS; CALL; STOP
+            code
+        };
+
+        let seed_strict_revm = |exec_code: Vec<u8>| -> Arc<RevmCoreInner> {
+            let db = Arc::new(StateDb::new_memory_only(
+                StateDbConfig::production_strict(),
+            ));
+            let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+            let exec_ch = exec_bc.hash_slow();
+            let weth_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code)).unwrap();
+            let weth_ch = weth_bc.hash_slow();
+            db.seed_verified_block_state(
+                100,
+                TEST_PARENT_HASH,
+                [
+                    (
+                        TEST_OWNER,
+                        Some(
+                            RethAccount {
+                                balance: one_eth * U256::from(5u64),
+                                nonce: 1,
+                                code_hash: KECCAK256_EMPTY,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        TEST_EXECUTOR,
+                        Some(
+                            RethAccount {
+                                balance: one_eth * U256::from(2u64),
+                                nonce: 1,
+                                code_hash: exec_ch,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        TEST_WETH,
+                        Some(
+                            RethAccount {
+                                balance: U256::ZERO,
+                                nonce: 1,
+                                code_hash: weth_ch,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                ],
+                vec![((TEST_WETH, weth_slot), one_eth)],
+                [(exec_ch, exec_bc), (weth_ch, weth_bc)],
+                &[],
+            );
+            Arc::new(RevmCoreInner::new_inproc(db, hot_pool_threads()).expect("strict revm"))
+        };
+
+        let mk_cand = |idx: u32, payload_len: usize, gross_wei: u128, pool: &str| {
+            let mut body = vec![0xaa; payload_len];
+            body[0] = (idx as u8).wrapping_add(1);
+            let cd = coinbase_bribe::build_raw_execute_calldata_hex(&body);
+            let mut deps = WaveDependencyVersions::default();
+            deps.pinned_venue_versions.insert(format!("venue-{idx}"), idx as u64 + 1);
+            SettlementCandidateInput {
+                cycle_index: idx,
+                edge_ids: vec![format!("e-{idx}-a"), format!("e-{idx}-b")],
+                profit_token: TEST_WETH,
+                amount_in_raw: one_eth,
+                gross_profit_weth: U256::from(gross_wei),
+                simulated_profit_weth: Some(U256::from(gross_wei)),
+                raw_swap_gas_used: 120_000,
+                pre_refund_inner_gas_used: Some(100_000),
+                standalone_tx_gas_measured: true,
+                pre_weth_balance: Some(one_eth),
+                pre_balance_slot: Some(weth_slot),
+                execute_calldata_hex: cd,
+                conflict_resources: vec![pool.to_string()],
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
+                dependencies: deps,
+            }
+        };
+
+        // 3 mutually disjoint candidates -> `selected.len() == 3` triggers parallel Core 0 (`c0+c1`),
+        // Core 1 (`primary_single`), and Core 2 (`c0+c1+c2`)!
+        let candidates = vec![
+            mk_cand(0, 40, 60_000_000_000_000_000, "pool:a"),
+            mk_cand(1, 38, 50_000_000_000_000_000, "pool:b"),
+            mk_cand(2, 36, 40_000_000_000_000_000, "pool:c"),
+        ];
+
+        // Case A: All 3 cycles pack cleanly (`0x16` 3-cycle winner).
+        // Case B: Packed `0x16`+`0x17` calldata exceeds `revert_above_len` -> reverts -> falls back to `primary_single`!
+        for (case_label, revert_above, expect_kind) in [
+            ("3cycle_packed_winner", None, WaveSettlementWinnerKind::PackedMultiCycle0x16),
+            ("pack_rejected_single_fallback", Some(100u32), WaveSettlementWinnerKind::SingleCycle),
+        ] {
+            let revm = seed_strict_revm(build_size_scaled_executor(revert_above));
+            let cands_cloned = candidates.clone();
+
+            // Run strictly from a `mev-coord-settle` thread with `wallet_balance_wei: None`
+            // so BOTH `resolve_wallet_balance` AND parallel `0x16`/`0x17` REVM verifications
+            // prove 100% `MdbxThreadPolicy::StrictPoolOnly` compliance!
+            let (par_out, ser_out) = std::thread::Builder::new()
+                .name("mev-coord-settle".to_string())
+                .spawn(move || {
+                    assert!(mev_revm::assert_mdbx_ro_thread_allowed(
+                        MdbxThreadPolicy::StrictPoolOnly
+                    )
+                    .is_err());
+                    let clock = VirtualClock::new(1_798_200_500_010);
+                    let mut ctx = mk_test_ctx(base_fee, U256::ZERO);
+                    ctx.wallet_balance_wei = None; // Force live `resolve_wallet_balance`!
+                    let packer = SettlementAndPacker::new(SettlementConfig {
+                        min_net_profit_wei: U256::from(1_000_000_000_000u64),
+                        verify_final_sweep_on_revm: true,
+                        require_revm_verification_for_packed: true,
+                        multi_cycle_packing_enabled: true,
+                        ..SettlementConfig::default()
+                    });
+                    let session = revm
+                        .open_r3a_frame_session(
+                            ctx.chain_id,
+                            ctx.head_hash,
+                            &ctx.target_env,
+                            ctx.blob_base_fee,
+                            &ctx.required_code_bundle_ids,
+                            &ctx.base_r3a_overrides,
+                            Some(ctx.owner_address),
+                        )
+                        .expect("open_r3a_frame_session must succeed under StrictPoolOnly");
+                    let par = packer
+                        .settle_and_pack_wave_with_session(
+                            Some(revm.as_ref()),
+                            Some(&session),
+                            &ctx,
+                            &cands_cloned,
+                            &clock,
+                        )
+                        .expect("session settlement must succeed under StrictPoolOnly");
+                    let ser = packer
+                        .settle_and_pack_wave(
+                            Some(revm.as_ref()),
+                            &ctx,
+                            &cands_cloned,
+                            &clock,
+                        )
+                        .expect("baseline settlement must succeed under StrictPoolOnly");
+                    (par, ser)
+                })
+                .expect("spawn mev-coord-settle")
+                .join()
+                .expect("join mev-coord-settle");
+
+            assert_eq!(par_out.cancelled, ser_out.cancelled, "{case_label}");
+            assert_eq!(par_out.rejected_reason, ser_out.rejected_reason, "{case_label}");
+            assert_eq!(par_out.packed_attempted, ser_out.packed_attempted, "{case_label}");
+            assert_eq!(
+                par_out.packed_revm_verified, ser_out.packed_revm_verified,
+                "{case_label}"
+            );
+            assert_eq!(
+                par_out.packed_rejected_reason, ser_out.packed_rejected_reason,
+                "{case_label}"
+            );
+            let pw = par_out
+                .winner
+                .as_ref()
+                .unwrap_or_else(|| panic!("{case_label}: expected winner, got {par_out:?}"));
+            let sw = ser_out
+                .winner
+                .as_ref()
+                .unwrap_or_else(|| panic!("{case_label}: expected serial winner"));
+            assert_eq!(pw.kind, expect_kind, "{case_label}");
+            assert_eq!(pw.kind, sw.kind, "{case_label}");
+            assert_eq!(pw.economics, sw.economics, "{case_label}: 0 wei exact economics");
+            assert_eq!(
+                pw.selected_cycle_indices, sw.selected_cycle_indices,
+                "{case_label}"
+            );
+            assert_eq!(pw.packed_cycle_count, sw.packed_cycle_count, "{case_label}");
+            assert_eq!(pw.wave_candidate, sw.wave_candidate, "{case_label}: bit-exact WaveCandidate");
+        }
     }
 }

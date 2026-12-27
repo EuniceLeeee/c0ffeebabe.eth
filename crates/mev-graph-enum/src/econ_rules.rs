@@ -350,6 +350,17 @@ pub fn filter_passive_edges_against_active(
     let mut dropped_zero_quote = Vec::new();
     let mut disabled_after_passive = initial_disabled.clone();
 
+    let mut active_instance_keys: HashSet<&str> = HashSet::with_capacity(active_edge_ids.len());
+    let mut active_resources: HashSet<&str> = HashSet::with_capacity(active_edge_ids.len() * 2);
+    for act_id in active_edge_ids {
+        if let Some(rec) = index.get_edge(act_id) {
+            active_instance_keys.insert(rec.instance_key.as_str());
+            for r in &rec.resources {
+                active_resources.insert(r.as_str());
+            }
+        }
+    }
+
     for pq in passive_quotes {
         if !pq.is_positive() {
             dropped_zero_quote.push(pq.edge_id.clone());
@@ -362,9 +373,13 @@ pub fn filter_passive_edges_against_active(
             dropped_disabled.push(pq.edge_id.clone());
             continue;
         }
-        let conflicts = active_edge_ids
-            .iter()
-            .any(|act_id| shares_physical_resource(index, &pq.edge_id, act_id));
+        let conflicts = index.get_edge(&pq.edge_id).is_some_and(|rec| {
+            active_instance_keys.contains(rec.instance_key.as_str())
+                || rec
+                    .resources
+                    .iter()
+                    .any(|r| active_resources.contains(r.as_str()))
+        });
         if conflicts {
             dropped_conflict_active.push(pq.edge_id.clone());
             disabled_after_passive.insert(pq.edge_id.clone());

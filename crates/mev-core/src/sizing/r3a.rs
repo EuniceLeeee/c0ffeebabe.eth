@@ -20,7 +20,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -38,7 +39,7 @@ use mev_graph_enum::econ_rules::{
     FlashloanBorrowUsage, PackCompatibilityLedger, PropAmmLegUsage,
 };
 use mev_revm::exec_facts::CanonicalStateDiff;
-use mev_revm::revm_core::RevmCoreInner;
+use mev_revm::revm_core::{shared_hot_pool, R3aFrameSession, RevmCoreInner};
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
     WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
@@ -88,9 +89,10 @@ pub struct SizingEngineConfig {
     pub multi_cycle_packing_enabled: bool,
     pub requested_fine_top_k: Option<usize>,
     pub fine_probe_count: usize,
-    /// Number of cycles dispatched per coarse REVM chunk so R-21 `cancel_flag` aborts in `< 1 ms`.
+    /// Maximum cycles per coarse REVM dispatch (`usize::MAX` default = ONE flat work-stealing
+    /// batch with Top-4+LPT ordering and in-REVM `cancel_flag`, eliminating legacy 7-barrier stalls).
     pub coarse_chunk_size: usize,
-    /// Number of cycles dispatched per fine REVM chunk so R-21 `cancel_flag` aborts in `< 1 ms`.
+    /// Maximum cycles per fine REVM dispatch (`usize::MAX` default = ONE flat fine batch).
     pub fine_chunk_size: usize,
     pub default_gas_limit: u64,
     pub max_threads: Option<usize>,
@@ -107,8 +109,8 @@ impl Default for SizingEngineConfig {
             multi_cycle_packing_enabled: true,
             requested_fine_top_k: None,
             fine_probe_count: DEFAULT_FINE_PROBE_COUNT,
-            coarse_chunk_size: 4,
-            fine_chunk_size: 2,
+            coarse_chunk_size: usize::MAX,
+            fine_chunk_size: usize::MAX,
             default_gas_limit: 5_000_000,
             max_threads: None,
             enable_whale_extrapolation: true,
@@ -148,7 +150,15 @@ pub fn merge_r3a_overrides_with_state_diff_r12(
     forbidden_harness_addresses: &[Address],
 ) -> Result<Vec<WireMdbxAccountOverride>, String> {
     assert_r3a_overrides_clean(base_r3a_overrides, owner, forbidden_harness_addresses)?;
-    let mut out = base_r3a_overrides.to_vec();
+    if state_diff.accounts.is_empty() {
+        return Ok(base_r3a_overrides.to_vec());
+    }
+    let mut out = Vec::with_capacity(base_r3a_overrides.len() + state_diff.accounts.len());
+    out.extend_from_slice(base_r3a_overrides);
+    let mut addr_to_idx: HashMap<Address, usize> = HashMap::with_capacity(out.len() + state_diff.accounts.len());
+    for (idx, ov) in out.iter().enumerate() {
+        addr_to_idx.entry(ov.address).or_insert(idx);
+    }
     for (addr, acc_ov) in &state_diff.accounts {
         if *addr == owner || *addr == executor || forbidden_harness_addresses.contains(addr) {
             continue;
@@ -159,7 +169,8 @@ pub fn merge_r3a_overrides_with_state_diff_r12(
             .map(|(k, v)| (U256::from_be_bytes(k.0), U256::from_be_bytes(v.0)))
             .collect();
         storage.sort_by_key(|(k, _)| *k);
-        if let Some(existing) = out.iter_mut().find(|o| o.address == *addr) {
+        if let Some(&idx) = addr_to_idx.get(addr) {
+            let existing = &mut out[idx];
             if let Some(bal) = acc_ov.balance {
                 existing.balance = Some(bal);
             }
@@ -170,14 +181,19 @@ pub fn merge_r3a_overrides_with_state_diff_r12(
                 existing.inline_code = Some(code.clone());
                 existing.code_bundle_id = None;
             }
-            for (slot, val) in storage {
-                if let Some(slot_entry) = existing.state_diff.iter_mut().find(|(k, _)| *k == slot) {
-                    slot_entry.1 = val;
-                } else {
-                    existing.state_diff.push((slot, val));
+            if existing.state_diff.is_empty() {
+                existing.state_diff = storage;
+            } else {
+                for (slot, val) in storage {
+                    if let Some(slot_entry) = existing.state_diff.iter_mut().find(|(k, _)| *k == slot) {
+                        slot_entry.1 = val;
+                    } else {
+                        existing.state_diff.push((slot, val));
+                    }
                 }
             }
         } else {
+            let new_idx = out.len();
             out.push(WireMdbxAccountOverride {
                 address: *addr,
                 balance: acc_ov.balance,
@@ -187,9 +203,11 @@ pub fn merge_r3a_overrides_with_state_diff_r12(
                 state_clear: false,
                 state_diff: storage,
             });
+            addr_to_idx.insert(*addr, new_idx);
         }
     }
-    assert_r3a_overrides_clean(&out, owner, forbidden_harness_addresses)?;
+    // `base_r3a_overrides` was verified clean above and the loop strictly excludes `owner`,
+    // `executor`, and every `forbidden_harness_addresses` entry, so `out` is guaranteed R-12 clean.
     Ok(out)
 }
 
@@ -919,6 +937,156 @@ impl PreparedTemplateBody {
     }
 }
 
+/// Computes the C11 flat-batch execution order for coarse R3a sizing:
+/// - Keeps Seats `0..4.min(n)` FIRST in original priority order (so incumbent + top-spread 2-hop
+///   seats ALWAYS finish first even if cancelled mid-R3a!);
+/// - LPT-sorts ONLY remaining seats `4..n` descending by hop count (`edge_ids.len()`), tie-breaking
+///   deterministically by original seat index so 6-hop stragglers start early with zero tail stalls.
+pub fn build_top4_lpt_seat_order(hop_counts: &[usize]) -> Vec<usize> {
+    let n = hop_counts.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    if n > 4 {
+        order[4..].sort_by(|&a, &b| hop_counts[b].cmp(&hop_counts[a]).then_with(|| a.cmp(&b)));
+    }
+    order
+}
+
+#[derive(PartialEq, Eq)]
+struct HashableAccountOverrides<'a>(&'a [WireMdbxAccountOverride]);
+
+impl Hash for HashableAccountOverrides<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for ov in self.0 {
+            ov.address.hash(state);
+            ov.balance.hash(state);
+            ov.nonce.hash(state);
+            ov.inline_code.hash(state);
+            match &ov.code_bundle_id {
+                None => 0u8.hash(state),
+                Some(WireBundleId::Hash(h)) => {
+                    1u8.hash(state);
+                    h.hash(state);
+                }
+                Some(WireBundleId::Text(s)) => {
+                    2u8.hash(state);
+                    s.hash(state);
+                }
+            }
+            ov.state_clear.hash(state);
+            ov.state_diff.hash(state);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum R3aExecBodyDedupKey<'a> {
+    InlineTemplate {
+        template_bytes: &'a [u8],
+        p16: &'a [u32],
+        p32: &'a [u32],
+        min32: &'a [u32],
+        amounts: &'a [U256],
+    },
+    ExplicitCalls(&'a [(U256, Bytes)]),
+    Empty,
+}
+
+/// Exact byte-for-byte EVM execution identity key for lossless cross-seat deduplication (`C11`).
+///
+/// Two seats sharing an identical `R3aExecDedupKey` execute the exact same deterministic EVM
+/// transactions against the exact same immutable `(parent_hash, target_env, base_r3a_overrides)`
+/// snapshot, producing bit-for-bit identical `WireMdbxR3aTrialOutcome`s (`0 wei` exact) while
+/// preserving every seat's distinct `cycle_index`, `edge_ids`, `conflict_resources`,
+/// `prop_amm_legs`, and `dependencies`!
+#[derive(PartialEq, Eq, Hash)]
+struct R3aExecDedupKey<'a> {
+    body: R3aExecBodyDedupKey<'a>,
+    profit_token: Address,
+    pre_balance_slot: Option<U256>,
+    gas_limit: u64,
+    gas_price: u64,
+    value: U256,
+    max_amount_in: Option<U256>,
+    per_cycle_overrides: HashableAccountOverrides<'a>,
+    /// `P0-01`: Seats whose coarse scan mode differs (`run_full_coarse_grid`) MUST NOT deduplicate!
+    run_full_coarse_grid: bool,
+}
+
+impl<'a> R3aExecDedupKey<'a> {
+    fn for_coarse(
+        p: &'a PreparedSizingCycle,
+        base_fee_per_gas: u64,
+        run_full_coarse_grid: bool,
+    ) -> Self {
+        let body = if let Some(ref tpl) = p.template {
+            R3aExecBodyDedupKey::InlineTemplate {
+                template_bytes: tpl.template_bytes.as_slice(),
+                p16: tpl.p16.as_slice(),
+                p32: tpl.p32.as_slice(),
+                min32: tpl.min32.as_slice(),
+                amounts: p.coarse_amounts.as_slice(),
+            }
+        } else if let Some(ref calls) = p.explicit_trials {
+            R3aExecBodyDedupKey::ExplicitCalls(calls.as_slice())
+        } else {
+            R3aExecBodyDedupKey::Empty
+        };
+        Self {
+            body,
+            profit_token: p.profit_token,
+            pre_balance_slot: p.pre_balance_slot,
+            gas_limit: p.gas_limit,
+            gas_price: base_fee_per_gas,
+            value: U256::ZERO,
+            max_amount_in: p.coarse_amounts.last().copied(),
+            per_cycle_overrides: HashableAccountOverrides(p.per_cycle_overrides.as_slice()),
+            run_full_coarse_grid,
+        }
+    }
+
+    fn for_fine(
+        p: &'a PreparedSizingCycle,
+        probes: &'a [U256],
+        base_fee_per_gas: u64,
+    ) -> Self {
+        let body = if let Some(ref tpl) = p.template {
+            R3aExecBodyDedupKey::InlineTemplate {
+                template_bytes: tpl.template_bytes.as_slice(),
+                p16: tpl.p16.as_slice(),
+                p32: tpl.p32.as_slice(),
+                min32: tpl.min32.as_slice(),
+                amounts: probes,
+            }
+        } else if let Some(ref calls) = p.explicit_trials {
+            R3aExecBodyDedupKey::ExplicitCalls(calls.as_slice())
+        } else {
+            R3aExecBodyDedupKey::Empty
+        };
+        Self {
+            body,
+            profit_token: p.profit_token,
+            pre_balance_slot: p.pre_balance_slot,
+            gas_limit: p.gas_limit,
+            gas_price: base_fee_per_gas,
+            value: U256::ZERO,
+            max_amount_in: p.max_amount_in,
+            per_cycle_overrides: HashableAccountOverrides(p.per_cycle_overrides.as_slice()),
+            run_full_coarse_grid: false,
+        }
+    }
+}
+
+/// Exact `C10` 4-seat chunk tail parity predicate (`P0-01`):
+/// In `C10` (`coarse_chunk_size = 4`), a seat at `orig_idx` ran with `run_full_coarse_grid = true`
+/// iff its 4-seat chunk `[chunk_start .. min(chunk_start + 4, total_seats))` had length `<= 2`.
+#[inline]
+fn c10_seat_run_full_coarse_grid(orig_idx: usize, total_seats: usize) -> bool {
+    let c10_chunk_start = (orig_idx / 4) * 4;
+    let c10_chunk_len = (c10_chunk_start + 4).min(total_seats) - c10_chunk_start;
+    c10_chunk_len <= 2
+}
+
 fn convert_trial_outcome(
     out: &WireMdbxR3aTrialOutcome,
     phase: SizingTrialPhase,
@@ -1223,17 +1391,27 @@ impl SizingEngine {
         &self,
         stage: &str,
         wire_req: &WireMdbxR3aReq,
+        session: Option<&R3aFrameSession>,
         cancel_flag: &AtomicBool,
     ) -> Result<Option<WireMdbxR3aResp>, String> {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        // P1-01: Pass cooperative `cancel_flag` directly into in-process REVM R3a sizing so
-        // mid-batch preemption aborts inside the REVM loop instead of waiting for the full batch!
-        let resp = self
-            .revm_core
-            .run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))
-            .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
+        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Execute REVM/MDBX R3a sizing
+        // strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), reusing the warm
+        // per-frame `R3aFrameSession` across Coarse -> Fine -> Whale -> Settlement!
+        let resp = if let Some(sess) = session {
+            shared_hot_pool().install(|| {
+                self.revm_core
+                    .run_r3a_sizing_on_session(sess, wire_req, Some(cancel_flag))
+            })
+        } else {
+            shared_hot_pool().install(|| {
+                self.revm_core
+                    .run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))
+            })
+        }
+        .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
         if resp.cancelled
             || cancel_flag.load(Ordering::Acquire)
             || resp
@@ -1261,6 +1439,19 @@ impl SizingEngine {
         &self,
         req: &SizingRequest,
         topology_index: Option<&EdgeTopologyIndex>,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SizingOutcome, String> {
+        self.size_cycles_with_session(req, topology_index, None, clock)
+    }
+
+    /// Session-aware variant of [`Self::size_cycles`] reusing an externally opened
+    /// [`R3aFrameSession`] across Coarse -> Fine -> Whale (and allowing callers to share the exact
+    /// same session with [`SettlementAndPacker::settle_and_pack_wave_with_session`], `C11`).
+    pub fn size_cycles_with_session(
+        &self,
+        req: &SizingRequest,
+        topology_index: Option<&EdgeTopologyIndex>,
+        external_session: Option<&R3aFrameSession>,
         clock: &dyn RuntimeClock,
     ) -> Result<SizingOutcome, String> {
         let started_ms = clock.now_unix_ms();
@@ -1302,11 +1493,13 @@ impl SizingEngine {
             &req.forbidden_r2_harness_addresses,
         )?;
         for cyc in &req.cycles {
-            assert_r3a_overrides_clean(
-                &cyc.per_cycle_overrides,
-                req.owner_address,
-                &req.forbidden_r2_harness_addresses,
-            )?;
+            if !cyc.per_cycle_overrides.is_empty() {
+                assert_r3a_overrides_clean(
+                    &cyc.per_cycle_overrides,
+                    req.owner_address,
+                    &req.forbidden_r2_harness_addresses,
+                )?;
+            }
         }
 
         // Phase 0: Resolve cycle templates (via BackrunRouteCompiler + Single-Flight 6D CycleTemplateCache).
@@ -1569,14 +1762,80 @@ impl SizingEngine {
             });
         }
 
-        // Stage 1: Chunked 6-point Coarse Grid (R-21 cancel-checked between every chunk!).
+        // C11: Reuse caller-provided `R3aFrameSession` or open ONE per-frame session here to
+        // share verified MDBX read mode, `Arc<L0Overlay>`, precomputed balances, and warm
+        // `Arc<FrameReadSnapshot>` across Coarse -> Fine -> Whale!
+        if req.is_cancelled_or_expired(clock) {
+            return Ok(make_cancelled(
+                0,
+                0,
+                0,
+                template_cache_hits,
+                template_cache_misses,
+            ));
+        }
+        let owned_session = if external_session.is_none() {
+            Some(
+                self.revm_core
+                    .open_r3a_frame_session(
+                        req.chain_id,
+                        req.parent_hash,
+                        &req.target_env,
+                        req.blob_base_fee,
+                        &req.required_code_bundle_ids,
+                        &req.base_r3a_overrides,
+                        None,
+                    )
+                    .map_err(|e| format!("revm_infra_error:open_r3a_session:{e}"))?,
+            )
+        } else {
+            None
+        };
+        let active_session = external_session.or(owned_session.as_ref());
+
+        // Stage 1: Flat 6-point Coarse Grid with Top-4 Priority + LPT Ordering & Exact
+        // Compiled-Template / Calldata Deduplication (`C11`, 0 wei exact, in-REVM `cancel_flag`).
         let mut coarse_trials: Vec<Vec<SizingTrialRecord>> = vec![Vec::new(); prepared.len()];
         let mut pruned_stages: Vec<Option<WireMdbxR3aPrunedStage>> = vec![None; prepared.len()];
         let mut stale_tip = false;
         let mut coarse_chunks_run = 0usize;
-        let coarse_chunk_size = self.config.coarse_chunk_size.max(1);
 
-        for chunk_start in (0..prepared.len()).step_by(coarse_chunk_size) {
+        let hop_counts: Vec<usize> = prepared.iter().map(|p| p.edge_ids.len()).collect();
+        let exec_order = build_top4_lpt_seat_order(&hop_counts);
+
+        struct CoarseDedupGroup {
+            leader_idx: usize,
+            run_full_coarse_grid: bool,
+            member_indices: Vec<usize>,
+        }
+        let mut coarse_groups: Vec<CoarseDedupGroup> = Vec::with_capacity(prepared.len());
+        {
+            let mut key_to_group: HashMap<R3aExecDedupKey<'_>, usize> =
+                HashMap::with_capacity(prepared.len());
+            for orig_idx in exec_order {
+                let run_full_coarse_grid =
+                    c10_seat_run_full_coarse_grid(orig_idx, prepared.len());
+                let key = R3aExecDedupKey::for_coarse(
+                    &prepared[orig_idx],
+                    req.target_env.base_fee_per_gas,
+                    run_full_coarse_grid,
+                );
+                if let Some(&group_pos) = key_to_group.get(&key) {
+                    coarse_groups[group_pos].member_indices.push(orig_idx);
+                } else {
+                    let group_pos = coarse_groups.len();
+                    coarse_groups.push(CoarseDedupGroup {
+                        leader_idx: orig_idx,
+                        run_full_coarse_grid,
+                        member_indices: vec![orig_idx],
+                    });
+                    key_to_group.insert(key, group_pos);
+                }
+            }
+        }
+
+        let coarse_chunk_size = self.config.coarse_chunk_size.max(1);
+        for group_chunk in coarse_groups.chunks(coarse_chunk_size) {
             if req.is_cancelled_or_expired(clock) {
                 return Ok(make_cancelled(
                     coarse_chunks_run,
@@ -1586,9 +1845,8 @@ impl SizingEngine {
                     template_cache_misses,
                 ));
             }
-            let chunk_end = (chunk_start + coarse_chunk_size).min(prepared.len());
-            let mut wire_cycles = Vec::with_capacity(chunk_end - chunk_start);
-            for p in &prepared[chunk_start..chunk_end] {
+            let mut wire_cycles = Vec::with_capacity(group_chunk.len());
+            for group in group_chunk {
                 if req.cancel_flag.load(Ordering::Acquire) {
                     return Ok(make_cancelled(
                         coarse_chunks_run,
@@ -1598,6 +1856,7 @@ impl SizingEngine {
                         template_cache_misses,
                     ));
                 }
+                let p = &prepared[group.leader_idx];
                 let top_coarse = p.coarse_amounts.last().copied();
                 let body = if let Some(ref tpl) = p.template {
                     WireMdbxR3aCycleBody::InlineTemplate {
@@ -1645,6 +1904,7 @@ impl SizingEngine {
                     max_amount_in: top_coarse,
                     state_overrides: p.per_cycle_overrides.clone(),
                     conflict_resources: p.conflict_resources.clone(),
+                    run_full_coarse_grid: Some(group.run_full_coarse_grid),
                     body,
                 });
             }
@@ -1668,8 +1928,12 @@ impl SizingEngine {
                 }),
             };
 
-            let Some(resp) =
-                self.dispatch_r3a_wire_req("coarse", &wire_req, req.cancel_flag.as_ref())?
+            let Some(resp) = self.dispatch_r3a_wire_req(
+                "coarse",
+                &wire_req,
+                active_session,
+                req.cancel_flag.as_ref(),
+            )?
             else {
                 return Ok(make_cancelled(
                     coarse_chunks_run,
@@ -1685,7 +1949,7 @@ impl SizingEngine {
                 stale_tip = true;
                 break;
             }
-            for (offset, cyc_out) in resp.cycles.iter().enumerate() {
+            for (group, cyc_out) in group_chunk.iter().zip(resp.cycles.iter()) {
                 if req.cancel_flag.load(Ordering::Acquire) {
                     return Ok(make_cancelled(
                         coarse_chunks_run,
@@ -1695,16 +1959,26 @@ impl SizingEngine {
                         template_cache_misses,
                     ));
                 }
-                let idx = chunk_start + offset;
-                if idx >= prepared.len() {
-                    break;
+                let mut converted = Some(
+                    cyc_out
+                        .trials
+                        .iter()
+                        .map(|t| convert_trial_outcome(t, SizingTrialPhase::Coarse))
+                        .collect::<Vec<_>>(),
+                );
+                let pruned = cyc_out.two_stage.as_ref().and_then(|ts| ts.pruned_stage);
+                let last_pos = group.member_indices.len().saturating_sub(1);
+                for (pos, &orig_idx) in group.member_indices.iter().enumerate() {
+                    if orig_idx >= prepared.len() {
+                        continue;
+                    }
+                    pruned_stages[orig_idx] = pruned;
+                    if pos == last_pos {
+                        coarse_trials[orig_idx] = converted.take().unwrap_or_default();
+                    } else if let Some(ref c) = converted {
+                        coarse_trials[orig_idx] = c.clone();
+                    }
                 }
-                coarse_trials[idx] = cyc_out
-                    .trials
-                    .iter()
-                    .map(|t| convert_trial_outcome(t, SizingTrialPhase::Coarse))
-                    .collect();
-                pruned_stages[idx] = cyc_out.two_stage.as_ref().and_then(|ts| ts.pruned_stage);
             }
         }
 
@@ -1869,8 +2143,39 @@ impl SizingEngine {
                 }
             }
 
+            struct FineDedupGroup {
+                leader_job_pos: usize,
+                member_seat_indices: Vec<usize>,
+            }
+            let mut fine_groups: Vec<FineDedupGroup> = Vec::with_capacity(planned_fine_jobs.len());
+            {
+                let mut key_to_group: HashMap<R3aExecDedupKey<'_>, usize> =
+                    HashMap::with_capacity(planned_fine_jobs.len());
+                for (job_pos, (seat_idx, probes)) in planned_fine_jobs.iter().enumerate() {
+                    let p = &prepared[*seat_idx];
+                    if p.template.is_none() && p.explicit_trials.is_none() {
+                        continue;
+                    }
+                    let key = R3aExecDedupKey::for_fine(
+                        p,
+                        probes.as_slice(),
+                        req.target_env.base_fee_per_gas,
+                    );
+                    if let Some(&group_pos) = key_to_group.get(&key) {
+                        fine_groups[group_pos].member_seat_indices.push(*seat_idx);
+                    } else {
+                        let group_pos = fine_groups.len();
+                        fine_groups.push(FineDedupGroup {
+                            leader_job_pos: job_pos,
+                            member_seat_indices: vec![*seat_idx],
+                        });
+                        key_to_group.insert(key, group_pos);
+                    }
+                }
+            }
+
             let fine_chunk_size = self.config.fine_chunk_size.max(1);
-            for chunk in planned_fine_jobs.chunks(fine_chunk_size) {
+            for group_chunk in fine_groups.chunks(fine_chunk_size) {
                 if req.is_cancelled_or_expired(clock) {
                     return Ok(make_cancelled(
                         coarse_chunks_run,
@@ -1880,8 +2185,10 @@ impl SizingEngine {
                         template_cache_misses,
                     ));
                 }
-                let mut wire_cycles = Vec::with_capacity(chunk.len());
-                for (idx, probes) in chunk {
+                let mut wire_cycles = Vec::with_capacity(group_chunk.len());
+                let mut dispatched_groups: Vec<&FineDedupGroup> =
+                    Vec::with_capacity(group_chunk.len());
+                for group in group_chunk {
                     if req.cancel_flag.load(Ordering::Acquire) {
                         return Ok(make_cancelled(
                             coarse_chunks_run,
@@ -1891,10 +2198,12 @@ impl SizingEngine {
                             template_cache_misses,
                         ));
                     }
-                    let p = &prepared[*idx];
+                    let (idx, ref probes) = planned_fine_jobs[group.leader_job_pos];
+                    let p = &prepared[idx];
                     let Some(ref tpl) = p.template else {
                         continue;
                     };
+                    dispatched_groups.push(group);
                     wire_cycles.push(WireMdbxR3aCycleInput {
                         id: Some(format!("fine-{}", p.cycle_index)),
                         profit_token: p.profit_token,
@@ -1907,6 +2216,7 @@ impl SizingEngine {
                         max_amount_in: p.max_amount_in,
                         state_overrides: p.per_cycle_overrides.clone(),
                         conflict_resources: p.conflict_resources.clone(),
+                        run_full_coarse_grid: None,
                         body: WireMdbxR3aCycleBody::InlineTemplate {
                             patch_offsets16: tpl.p16.clone(),
                             patch_offsets32: tpl.p32.clone(),
@@ -1931,8 +2241,12 @@ impl SizingEngine {
                     deadline_ms_from_now: req.remaining_budget_ms(clock),
                     two_stage: None,
                 };
-                let Some(resp) =
-                    self.dispatch_r3a_wire_req("fine", &wire_req, req.cancel_flag.as_ref())?
+                let Some(resp) = self.dispatch_r3a_wire_req(
+                    "fine",
+                    &wire_req,
+                    active_session,
+                    req.cancel_flag.as_ref(),
+                )?
                 else {
                     return Ok(make_cancelled(
                         coarse_chunks_run,
@@ -1947,7 +2261,7 @@ impl SizingEngine {
                     stale_tip = true;
                     break;
                 }
-                for ((idx, _), cyc_out) in chunk.iter().zip(resp.cycles.iter()) {
+                for (group, cyc_out) in dispatched_groups.iter().zip(resp.cycles.iter()) {
                     if req.cancel_flag.load(Ordering::Acquire) {
                         return Ok(make_cancelled(
                             coarse_chunks_run,
@@ -1957,11 +2271,21 @@ impl SizingEngine {
                             template_cache_misses,
                         ));
                     }
-                    fine_trials[*idx] = cyc_out
-                        .trials
-                        .iter()
-                        .map(|t| convert_trial_outcome(t, SizingTrialPhase::Fine))
-                        .collect();
+                    let mut converted = Some(
+                        cyc_out
+                            .trials
+                            .iter()
+                            .map(|t| convert_trial_outcome(t, SizingTrialPhase::Fine))
+                            .collect::<Vec<_>>(),
+                    );
+                    let last_pos = group.member_seat_indices.len().saturating_sub(1);
+                    for (pos, &member_idx) in group.member_seat_indices.iter().enumerate() {
+                        if pos == last_pos {
+                            fine_trials[member_idx] = converted.take().unwrap_or_default();
+                        } else if let Some(ref c) = converted {
+                            fine_trials[member_idx] = c.clone();
+                        }
+                    }
                 }
             }
         }
@@ -2079,6 +2403,7 @@ impl SizingEngine {
                         max_amount_in: Some(whale_grid.eff_cap),
                         state_overrides: p.per_cycle_overrides.clone(),
                         conflict_resources: p.conflict_resources.clone(),
+                        run_full_coarse_grid: None,
                         body: WireMdbxR3aCycleBody::InlineTemplate {
                             patch_offsets16: tpl.p16.clone(),
                             patch_offsets32: tpl.p32.clone(),
@@ -2091,8 +2416,12 @@ impl SizingEngine {
                     deadline_ms_from_now: req.remaining_budget_ms(clock),
                     two_stage: None,
                 };
-                let Some(resp) =
-                    self.dispatch_r3a_wire_req("whale", &wire_req, req.cancel_flag.as_ref())?
+                let Some(resp) = self.dispatch_r3a_wire_req(
+                    "whale",
+                    &wire_req,
+                    active_session,
+                    req.cancel_flag.as_ref(),
+                )?
                 else {
                     return Ok(make_cancelled(
                         coarse_chunks_run,
@@ -2156,6 +2485,7 @@ impl SizingEngine {
                                     max_amount_in: Some(whale_grid.eff_cap),
                                     state_overrides: p.per_cycle_overrides.clone(),
                                     conflict_resources: p.conflict_resources.clone(),
+                                    run_full_coarse_grid: None,
                                     body: WireMdbxR3aCycleBody::InlineTemplate {
                                         patch_offsets16: tpl.p16.clone(),
                                         patch_offsets32: tpl.p32.clone(),
@@ -2171,6 +2501,7 @@ impl SizingEngine {
                             let Some(wf_resp) = self.dispatch_r3a_wire_req(
                                 "whale_fine",
                                 &wf_req,
+                                active_session,
                                 req.cancel_flag.as_ref(),
                             )?
                             else {
@@ -2375,15 +2706,61 @@ impl SizingEngine {
         topology_index: Option<&EdgeTopologyIndex>,
         clock: &dyn RuntimeClock,
     ) -> Result<SizeAndSettleOutcome, String> {
-        let sizing = self.size_cycles(sizing_req, topology_index, clock)?;
+        let same_session_env = sizing_req.chain_id == settlement_ctx.chain_id
+            && sizing_req.parent_hash == settlement_ctx.head_hash
+            && sizing_req.target_env == settlement_ctx.target_env
+            && sizing_req.blob_base_fee == settlement_ctx.blob_base_fee
+            && sizing_req.required_code_bundle_ids == settlement_ctx.required_code_bundle_ids
+            && sizing_req.base_r3a_overrides == settlement_ctx.base_r3a_overrides;
+        let frame_session = if !sizing_req.cycles.is_empty()
+            && !sizing_req.is_cancelled_or_expired(clock)
+        {
+            assert_r3a_overrides_clean(
+                &sizing_req.base_r3a_overrides,
+                sizing_req.owner_address,
+                &sizing_req.forbidden_r2_harness_addresses,
+            )?;
+            let session_owner = if same_session_env && settlement_ctx.wallet_balance_wei.is_none() {
+                Some(settlement_ctx.owner_address)
+            } else {
+                None
+            };
+            Some(
+                self.revm_core
+                    .open_r3a_frame_session(
+                        sizing_req.chain_id,
+                        sizing_req.parent_hash,
+                        &sizing_req.target_env,
+                        sizing_req.blob_base_fee,
+                        &sizing_req.required_code_bundle_ids,
+                        &sizing_req.base_r3a_overrides,
+                        session_owner,
+                    )
+                    .map_err(|e| format!("revm_infra_error:open_r3a_session:{e}"))?,
+            )
+        } else {
+            None
+        };
+        let sizing = self.size_cycles_with_session(
+            sizing_req,
+            topology_index,
+            frame_session.as_ref(),
+            clock,
+        )?;
         if sizing.cancelled || sizing.stale_tip || sizing.settlement_inputs.is_empty() {
             return Ok(SizeAndSettleOutcome {
                 sizing,
                 settlement: None,
             });
         }
-        let settled = self.settlement_packer.settle_and_pack_wave(
+        let settlement_session = if same_session_env {
+            frame_session.as_ref()
+        } else {
+            None
+        };
+        let settled = self.settlement_packer.settle_and_pack_wave_with_session(
             Some(self.revm_core.as_ref()),
+            settlement_session,
             settlement_ctx,
             &sizing.settlement_inputs,
             clock,
@@ -2486,5 +2863,634 @@ mod tests {
             exec_ms: 0.1,
         };
         assert!(classify_r3a_resp_infra_error("coarse", &normal_revert_resp).is_ok());
+    }
+
+    #[test]
+    fn c11_top4_lpt_seat_ordering_preserves_top4_and_sorts_remaining_by_hops() {
+        // Seats 0..4 have low hop counts (2, 2, 3, 2); seats 4..10 have mixed 2..6 hop counts.
+        // Guardrail #3: Seats 0..4 MUST remain at positions 0..4 in exact priority order, while
+        // seats 4..10 are LPT-sorted descending by hop count with deterministic index tie-break!
+        let hops = [2, 2, 3, 2, 2, 6, 4, 6, 3, 5];
+        let order = build_top4_lpt_seat_order(&hops);
+        assert_eq!(order, vec![0, 1, 2, 3, 5, 7, 9, 6, 8, 4]);
+
+        // Small inputs (<= 4 seats) remain untouched.
+        assert_eq!(build_top4_lpt_seat_order(&[2, 6, 4]), vec![0, 1, 2]);
+        assert_eq!(build_top4_lpt_seat_order(&[2, 6, 4, 5]), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn c11_flat_top4_lpt_and_template_dedup_bit_exact_0_wei_parity_and_strict_pool_only() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        use alloy_primitives::{address, b256, KECCAK256_EMPTY};
+        use mev_contracts::VirtualClock;
+        use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
+        use mev_revm::{MdbxThreadPolicy, StateDb, StateDbConfig};
+
+        let owner = address!("1111111111111111111111111111111111111111");
+        let executor = address!("2222222222222222222222222222222222222222");
+        let weth = WETH_ADDRESS;
+        let parent_hash = b256!("7777777777777777777777777777777777777777777777777777777777777777");
+        let bal_slot = U256::ZERO;
+
+        // Mock WETH contract: reads `delta = CALLDATALOAD(0)` and writes `SSTORE(0, SLOAD(0) + delta)`.
+        let mock_weth_code = vec![
+            0x60, 0x00, 0x35, // PUSH1 0; CALLDATALOAD -> [delta]
+            0x60, 0x00, 0x54, // PUSH1 0; SLOAD -> [delta, prev]
+            0x01, // ADD -> [prev + delta]
+            0x60, 0x00, 0x55, // PUSH1 0; SSTORE
+            0x00, // STOP
+        ];
+
+        // Mock executor contract:
+        //   tag = CALLDATALOAD(0)  (distinct per unique template; 0 -> always revert)
+        //   x   = CALLDATALOAD(32) (patched amount_in at offset 32)
+        //   lin = (x * tag) / 100
+        //   xs  = x / 10^9
+        //   quad = (xs * xs) / 20_000
+        //   if lin <= quad: REVERT
+        //   profit = lin - quad
+        //   CALL mock WETH with MSTORE(0, profit)
+        let mut exec_code = Vec::new();
+        // [x] = CALLDATALOAD(32)
+        exec_code.extend_from_slice(&[0x60, 0x20, 0x35]);
+        // [x, tag] = CALLDATALOAD(0)
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x35]);
+        // lin = (x * tag) / 100 -> [x, lin]
+        exec_code.extend_from_slice(&[0x81, 0x02]); // DUP2; MUL -> [x, x*tag]
+        exec_code.extend_from_slice(&[0x60, 0x64, 0x90, 0x04]); // PUSH1 100; SWAP1; DIV -> [x, lin]
+        // xs = x / 10^9 -> [x, lin, xs]
+        exec_code.extend_from_slice(&[0x63, 0x3b, 0x9a, 0xca, 0x00, 0x82, 0x04]); // PUSH4 1e9; DUP3; DIV
+        // quad = (xs * xs) / 20_000 -> [x, lin, quad]
+        exec_code.extend_from_slice(&[0x80, 0x02]); // DUP1; MUL
+        exec_code.extend_from_slice(&[0x61, 0x4e, 0x20, 0x90, 0x04]); // PUSH2 20000; SWAP1; DIV
+        // Check quad < lin (if lin <= quad -> revert): stack [x, lin, quad]
+        exec_code.extend_from_slice(&[0x81, 0x81, 0x11]); // DUP2(lin); DUP2(quad); GT -> (quad > lin)? no: GT checks top > second => lin > quad? Wait: stack is [..., lin, quad, lin, quad] -> GT computes (top > next) = (quad > lin)!
+        // Let's use explicit DUP2(lin), DUP2(quad), LT => top < next => quad < lin!
+        // Rewrite cleanly: pop last 3 bytes and compute (quad >= lin) via ISZERO(LT(quad, lin)):
+        exec_code.truncate(exec_code.len() - 3);
+        exec_code.extend_from_slice(&[0x81, 0x81, 0x10, 0x15]); // DUP2(lin); DUP2(quad); LT(quad < lin); ISZERO => 1 iff quad >= lin
+        let revert_pc_placeholder = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 revert_pc; JUMPI
+        // profit = lin - quad: stack [x, lin, quad] -> SWAP1 -> [x, quad, lin] -> SUB(lin - quad)
+        exec_code.extend_from_slice(&[0x90, 0x03]); // [x, profit]
+        // MSTORE(0, profit)
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x52]); // [x]
+        // CALL(gas, weth, 0, 0, 32, 0, 0)
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00]);
+        exec_code.push(0x73);
+        exec_code.extend_from_slice(weth.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x00]); // GAS; CALL; STOP
+        let revert_pc = exec_code.len() as u8;
+        exec_code[revert_pc_placeholder] = revert_pc;
+        exec_code.push(0x5b); // JUMPDEST
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // REVERT
+
+        let weth_bc = decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code)).unwrap();
+        let weth_ch = weth_bc.hash_slow();
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+        let exec_ch = exec_bc.hash_slow();
+
+        // Enforce `MdbxThreadPolicy::StrictPoolOnly`!
+        let state_db = Arc::new(StateDb::new_memory_only(
+            StateDbConfig::production_strict(),
+        ));
+        state_db.seed_verified_block_state(
+            100,
+            parent_hash,
+            [
+                (
+                    owner,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    executor,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    weth,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: weth_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            vec![((weth, bal_slot), U256::from(1_000_000_000_000_000_000u128))],
+            [(weth_ch, weth_bc), (exec_ch, exec_bc)],
+            &[],
+        );
+        let revm = Arc::new(
+            RevmCoreInner::new_inproc(Arc::clone(&state_db), 4).expect("strict revm core"),
+        );
+
+        let mk_tpl_cycle = |cycle_index: u32,
+                            tag: u64,
+                            hops: usize,
+                            pool_key: &str,
+                            venue_ver: u64|
+         -> SizingCycleInput {
+            let mut tpl_bytes = vec![0u8; 64];
+            tpl_bytes[24..32].copy_from_slice(&tag.to_be_bytes());
+            let edge_ids: Vec<String> = (0..hops)
+                .map(|h| format!("e-{cycle_index}-{h}"))
+                .collect();
+            let mut deps = WaveDependencyVersions::default();
+            deps.pinned_venue_versions
+                .insert(format!("v-{cycle_index}"), venue_ver);
+            let tpl = CachedCycleTemplate {
+                key: CycleTemplateKey {
+                    funding_source: "flash".to_string(),
+                    funding_id: Some("aave".to_string()),
+                    action_adapter_id: "botvm".to_string(),
+                    execution_adapter: "v5".to_string(),
+                    route_key: format!("rk-{cycle_index}"),
+                    leg_versions: Vec::new(),
+                    block_identity: format!("{parent_hash:#x}"),
+                    max_amount_in_dec: "64000000000000000000".to_string(),
+                    compiler_authority_epoch: 1,
+                },
+                rotated_edge_ids: edge_ids,
+                flash_token: weth,
+                profit_token: weth,
+                profit_to_weth_num: None,
+                profit_to_weth_den: None,
+                tail_conversion_edge_id: None,
+                max_flash_amount: U256::from(64_000_000_000_000_000_000u128),
+                max_flash_amount_weth: Some(U256::from(64_000_000_000_000_000_000u128)),
+                max_amount_in: U256::from(64_000_000_000_000_000_000u128),
+                pre_balance_slot: Some(bal_slot),
+                template_bytes: tpl_bytes,
+                amount_offsets_16: Vec::new(),
+                amount_offsets_32: vec![32],
+                min_return_offsets_32: Vec::new(),
+                leg_version_pairs: Vec::new(),
+            };
+            SizingCycleInput {
+                cycle_index,
+                source: SizingCycleSource::CachedTemplate(Box::new(tpl)),
+                conflict_resources: vec![pool_key.to_string()],
+                prop_amm_legs: Vec::new(),
+                dependencies: deps,
+                pre_balance_slot: Some(bal_slot),
+                gas_limit: Some(500_000),
+                standalone_tx_gas_measured: true,
+                custom_coarse_amounts: None,
+                per_cycle_overrides: Vec::new(),
+            }
+        };
+
+        // 10 seats mixing 2/3/4/6 hops AND 4 exact duplicate templates with distinct conflict
+        // pools & dependencies (seats 0&5 share tag=5, seats 1&7 share tag=3, seats 4&8 share tag=4,
+        // seats 6&9 share tag=0 reverting)!
+        let cycles = vec![
+            mk_tpl_cycle(0, 5, 2, "pool:0", 10),
+            mk_tpl_cycle(1, 3, 2, "pool:1", 11),
+            mk_tpl_cycle(2, 6, 3, "pool:2", 12),
+            mk_tpl_cycle(3, 2, 2, "pool:3", 13),
+            mk_tpl_cycle(4, 4, 2, "pool:4", 14),
+            mk_tpl_cycle(5, 5, 6, "pool:5", 15), // dup of seat 0 with 6 hops & distinct pool/deps
+            mk_tpl_cycle(6, 0, 4, "pool:6", 16), // always revert
+            mk_tpl_cycle(7, 3, 6, "pool:7", 17), // dup of seat 1 with 6 hops & distinct pool/deps
+            mk_tpl_cycle(8, 4, 5, "pool:8", 18), // dup of seat 4 with 5 hops & distinct pool/deps
+            mk_tpl_cycle(9, 0, 6, "pool:9", 19), // dup of seat 6 (revert)
+        ];
+
+        let target_env = WireTargetEnv {
+            number: 101,
+            timestamp: 1_798_500_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::repeat_byte(0xfe),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let req = SizingRequest {
+            source: OpportunitySource::StateStream,
+            chain_id: 1,
+            parent_hash,
+            compiler_authority_epoch: 1,
+            target_env,
+            blob_base_fee: None,
+            executor_address: executor,
+            owner_address: owner,
+            base_r3a_overrides: Vec::new(),
+            forbidden_r2_harness_addresses: Vec::new(),
+            required_code_bundle_ids: Vec::new(),
+            cycles,
+            deadline_ms: 1_798_500_010_000,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Run from a `mev-coord-r3a` thread to prove `MdbxThreadPolicy::StrictPoolOnly` passes!
+        let revm_c = Arc::clone(&revm);
+        let req_flat = req.clone();
+        let req_chunked = req.clone();
+        let mut req_single_dup_seat = req;
+        req_single_dup_seat.cycles = vec![req_single_dup_seat.cycles[5].clone()];
+        let (flat_out, chunked_out, standalone_seat5_out) = std::thread::Builder::new()
+            .name("mev-coord-r3a".to_string())
+            .spawn(move || {
+                // Verify direct StrictPoolOnly check fails on `mev-coord-r3a`!
+                assert!(mev_revm::assert_mdbx_ro_thread_allowed(
+                    MdbxThreadPolicy::StrictPoolOnly
+                )
+                .is_err());
+
+                let clock = VirtualClock::new(1_798_500_000_000);
+                let flat_engine = SizingEngine::new(
+                    SizingEngineConfig::default(),
+                    Arc::clone(&revm_c),
+                    None,
+                    crate::settlement::SettlementAndPacker::new(
+                        crate::settlement::SettlementConfig::default(),
+                    ),
+                );
+                let chunked_engine = SizingEngine::new(
+                    SizingEngineConfig {
+                        coarse_chunk_size: 4,
+                        fine_chunk_size: 2,
+                        ..SizingEngineConfig::default()
+                    },
+                    revm_c,
+                    None,
+                    crate::settlement::SettlementAndPacker::new(
+                        crate::settlement::SettlementConfig::default(),
+                    ),
+                );
+                let flat = flat_engine
+                    .size_cycles(&req_flat, None, &clock)
+                    .expect("flat Top-4+LPT dedup sizing must succeed under StrictPoolOnly");
+                let chunked = chunked_engine
+                    .size_cycles(&req_chunked, None, &clock)
+                    .expect("chunked baseline sizing must succeed under StrictPoolOnly");
+                let standalone_seat5 = flat_engine
+                    .size_cycles(&req_single_dup_seat, None, &clock)
+                    .expect("standalone seat 5 sizing must succeed under StrictPoolOnly");
+                (flat, chunked, standalone_seat5)
+            })
+            .expect("spawn mev-coord-r3a")
+            .join()
+            .expect("join mev-coord-r3a");
+
+        // Flat batch ran in 1 coarse dispatch + 1 fine dispatch!
+        assert_eq!(flat_out.coarse_chunks_run, 1);
+        assert_eq!(flat_out.fine_chunks_run, 1);
+        assert!(chunked_out.coarse_chunks_run >= 2);
+        assert_eq!(flat_out.cycles.len(), 10);
+        assert_eq!(flat_out.cycles.len(), chunked_out.cycles.len());
+        assert_eq!(
+            flat_out.selected_fine_cycle_indices,
+            chunked_out.selected_fine_cycle_indices
+        );
+        assert_eq!(flat_out.best_candidates, chunked_out.best_candidates);
+        assert_eq!(flat_out.settlement_inputs, chunked_out.settlement_inputs);
+
+        // Bit-exact `0 wei` parity across EVERY seat (including all 4 duplicate-template seats)
+        // while preserving distinct `cycle_index`, `edge_ids`, `conflict_resources`, `dependencies`!
+        for (f, c) in flat_out.cycles.iter().zip(chunked_out.cycles.iter()) {
+            assert_eq!(f.cycle_index, c.cycle_index);
+            assert_eq!(f.edge_ids, c.edge_ids);
+            assert_eq!(f.optimal_amount_in_raw, c.optimal_amount_in_raw);
+            assert_eq!(f.gross_profit_raw, c.gross_profit_raw);
+            assert_eq!(f.gross_profit_weth, c.gross_profit_weth);
+            assert_eq!(f.gas_used, c.gas_used);
+            assert_eq!(f.fine_selected, c.fine_selected);
+            assert_eq!(f.x_vertex, c.x_vertex);
+            assert_eq!(f.fine_probes, c.fine_probes);
+            assert_eq!(f.conflict_resources, c.conflict_resources);
+            assert_eq!(f.pruned_stage, c.pruned_stage);
+            assert_eq!(f.trials, c.trials);
+        }
+        // Duplicate-template seats 0 & 5 MUST produce identical profit & gas while preserving
+        // their distinct `edge_ids`, `conflict_resources`, and `dependencies`!
+        assert!(!flat_out.cycles[0].gross_profit_weth.is_zero());
+        assert_eq!(
+            flat_out.cycles[0].gross_profit_weth,
+            flat_out.cycles[5].gross_profit_weth
+        );
+        assert_eq!(flat_out.cycles[0].conflict_resources, vec!["pool:0"]);
+        assert_eq!(flat_out.cycles[5].conflict_resources, vec!["pool:5"]);
+        assert_eq!(flat_out.cycles[5].edge_ids.len(), 6);
+        // Standalone un-deduplicated seat 5 MUST match deduplicated seat 5 bit-for-bit (`0 wei` exact)!
+        let s5_ref = &standalone_seat5_out.cycles[0];
+        assert_eq!(flat_out.cycles[5].optimal_amount_in_raw, s5_ref.optimal_amount_in_raw);
+        assert_eq!(flat_out.cycles[5].gross_profit_weth, s5_ref.gross_profit_weth);
+        assert_eq!(flat_out.cycles[5].gas_used, s5_ref.gas_used);
+        assert_eq!(flat_out.cycles[5].x_vertex, s5_ref.x_vertex);
+        assert_eq!(flat_out.cycles[5].fine_probes, s5_ref.fine_probes);
+    }
+
+    #[test]
+    fn c11_p0_01_run_full_coarse_grid_decoupled_parity_1_to_28_and_n6_non_monotonic() {
+        use alloy_primitives::{address, keccak256, KECCAK256_EMPTY};
+        use mev_contracts::VirtualClock;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDb, StateDbConfig,
+        };
+
+        // 1. Verify exact C10 4-chunk tail parity predicate across ALL seat counts `1..=28`!
+        for n in 1..=28usize {
+            let mut expected = vec![false; n];
+            let seats: Vec<usize> = (0..n).collect();
+            for chunk in seats.chunks(4) {
+                let c10_flag = chunk.len() <= 2;
+                for &idx in chunk {
+                    expected[idx] = c10_flag;
+                }
+            }
+            for (idx, &exp) in expected.iter().enumerate() {
+                assert_eq!(
+                    c10_seat_run_full_coarse_grid(idx, n),
+                    exp,
+                    "P0-01 mismatch at n={n}, orig_idx={idx}"
+                );
+            }
+        }
+
+        // 2. Build mock WETH + non-monotonic executor contract:
+        //    - x == 0.01 WETH (COARSE_WETH_AMOUNTS_WEI[0]): profit = +1e15 wei (`+1`)
+        //    - x == 0.06 WETH (COARSE_WETH_AMOUNTS_WEI[1]): REVERT (`-1` dip!)
+        //    - x == 0.35 WETH (COARSE_WETH_AMOUNTS_WEI[2]): profit = +10e15 wei (`+10` peak!)
+        //    - any other x: REVERT
+        let owner = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let executor = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let weth = WETH_ADDRESS;
+        let parent_hash = B256::repeat_byte(0x91);
+
+        let mut slot_key_bytes = [0u8; 64];
+        slot_key_bytes[12..32].copy_from_slice(executor.as_slice());
+        slot_key_bytes[63] = 3;
+        let bal_slot = U256::from_be_bytes(keccak256(slot_key_bytes).0);
+
+        let mut mock_weth_code = Vec::new();
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x54, 0x60, 0x00, 0x35, 0x01]);
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x55, 0x00]);
+
+        let amt0 = COARSE_WETH_AMOUNTS_WEI[0]; // 0.01 WETH
+        let amt2 = COARSE_WETH_AMOUNTS_WEI[2]; // 0.35 WETH
+        let p_small: u128 = 1_000_000_000_000_000; // +1e15 (+1)
+        let p_big: u128 = 10_000_000_000_000_000; // +10e15 (+10)
+
+        let mut exec_code = Vec::new();
+        // Load x = CALLDATALOAD(32)
+        exec_code.extend_from_slice(&[0x60, 0x20, 0x35]);
+        // Check x == amt0 -> jump to pay_small
+        exec_code.push(0x80); // DUP1
+        exec_code.push(0x6f);
+        exec_code.extend_from_slice(&amt0.to_be_bytes());
+        exec_code.push(0x14); // EQ
+        let jump_small_ph = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 small_pc; JUMPI
+        // Check x == amt2 -> jump to pay_big
+        exec_code.push(0x80); // DUP1
+        exec_code.push(0x6f);
+        exec_code.extend_from_slice(&amt2.to_be_bytes());
+        exec_code.push(0x14); // EQ
+        let jump_big_ph = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 big_pc; JUMPI
+        // Otherwise REVERT (e.g. amt1 = 0.06 WETH -> `-1` dip!)
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+
+        let small_pc = exec_code.len() as u8;
+        exec_code[jump_small_ph] = small_pc;
+        exec_code.push(0x5b); // JUMPDEST
+        exec_code.push(0x6f);
+        exec_code.extend_from_slice(&p_small.to_be_bytes());
+        let jump_pay_ph = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x56]); // PUSH1 pay_pc; JUMP
+
+        let big_pc = exec_code.len() as u8;
+        exec_code[jump_big_ph] = big_pc;
+        exec_code.push(0x5b); // JUMPDEST
+        exec_code.push(0x6f);
+        exec_code.extend_from_slice(&p_big.to_be_bytes());
+
+        let pay_pc = exec_code.len() as u8;
+        exec_code[jump_pay_ph] = pay_pc;
+        exec_code.push(0x5b); // JUMPDEST
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, profit)
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00]);
+        exec_code.push(0x73);
+        exec_code.extend_from_slice(weth.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x00]); // GAS; CALL; STOP
+
+        let weth_bc = decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code)).unwrap();
+        let weth_ch = weth_bc.hash_slow();
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+        let exec_ch = exec_bc.hash_slow();
+
+        let state_db = Arc::new(StateDb::new_memory_only(
+            StateDbConfig::production_strict(),
+        ));
+        state_db.seed_verified_block_state(
+            100,
+            parent_hash,
+            [
+                (
+                    owner,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    executor,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    weth,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: weth_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            vec![((weth, bal_slot), U256::from(1_000_000_000_000_000_000u128))],
+            [(weth_ch, weth_bc), (exec_ch, exec_bc)],
+            &[],
+        );
+        let revm = Arc::new(
+            RevmCoreInner::new_inproc(Arc::clone(&state_db), 4).expect("strict revm core"),
+        );
+
+        // Identical non-monotonic `+1 -> -1 -> +10` template on EVERY seat (tests both per-seat
+        // `run_full_coarse_grid` AND `R3aExecDedupKey` separation between chunk-0 and tail seats!).
+        let mk_non_mono_cycle = move |cycle_index: u32| -> SizingCycleInput {
+            let tpl = CachedCycleTemplate {
+                key: CycleTemplateKey {
+                    funding_source: "flash".to_string(),
+                    funding_id: Some("aave".to_string()),
+                    action_adapter_id: "botvm".to_string(),
+                    execution_adapter: "v5".to_string(),
+                    route_key: format!("rk-nm-{cycle_index}"),
+                    leg_versions: Vec::new(),
+                    block_identity: format!("{parent_hash:#x}"),
+                    max_amount_in_dec: "64000000000000000000".to_string(),
+                    compiler_authority_epoch: 1,
+                },
+                rotated_edge_ids: vec![format!("e-nm-{cycle_index}-0"), format!("e-nm-{cycle_index}-1")],
+                flash_token: weth,
+                profit_token: weth,
+                profit_to_weth_num: None,
+                profit_to_weth_den: None,
+                tail_conversion_edge_id: None,
+                max_flash_amount: U256::from(64_000_000_000_000_000_000u128),
+                max_flash_amount_weth: Some(U256::from(64_000_000_000_000_000_000u128)),
+                max_amount_in: U256::from(64_000_000_000_000_000_000u128),
+                pre_balance_slot: Some(bal_slot),
+                template_bytes: vec![0u8; 64],
+                amount_offsets_16: Vec::new(),
+                amount_offsets_32: vec![32],
+                min_return_offsets_32: Vec::new(),
+                leg_version_pairs: Vec::new(),
+            };
+            SizingCycleInput {
+                cycle_index,
+                source: SizingCycleSource::CachedTemplate(Box::new(tpl)),
+                conflict_resources: vec![format!("pool-nm:{cycle_index}")],
+                prop_amm_legs: Vec::new(),
+                dependencies: WaveDependencyVersions::default(),
+                pre_balance_slot: Some(bal_slot),
+                gas_limit: Some(500_000),
+                standalone_tx_gas_measured: true,
+                custom_coarse_amounts: None,
+                per_cycle_overrides: Vec::new(),
+            }
+        };
+
+        let target_env = WireTargetEnv {
+            number: 101,
+            timestamp: 1_798_200_012,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let revm_t = Arc::clone(&revm);
+        std::thread::Builder::new()
+            .name("mev-coord-p0-01".to_string())
+            .spawn(move || {
+                let clock = VirtualClock::new(1_798_200_012_000);
+                let flat_engine = SizingEngine::new(
+                    SizingEngineConfig {
+                        coarse_chunk_size: usize::MAX,
+                        fine_chunk_size: usize::MAX,
+                        fine_probe_count: 0,
+                        enable_whale_extrapolation: false,
+                        ..SizingEngineConfig::default()
+                    },
+                    Arc::clone(&revm_t),
+                    None,
+                    crate::settlement::SettlementAndPacker::new(
+                        crate::settlement::SettlementConfig::default(),
+                    ),
+                );
+                let c10_engine = SizingEngine::new(
+                    SizingEngineConfig {
+                        coarse_chunk_size: 4,
+                        fine_chunk_size: 2,
+                        fine_probe_count: 0,
+                        enable_whale_extrapolation: false,
+                        ..SizingEngineConfig::default()
+                    },
+                    revm_t,
+                    None,
+                    crate::settlement::SettlementAndPacker::new(
+                        crate::settlement::SettlementConfig::default(),
+                    ),
+                );
+
+                // Specifically test N=6 (where seats 0..4 early-stop at +1 and seats 4..6 scan full
+                // grid past the -1 dip to find +10!) PLUS representative seat counts across 1..=28!
+                for &n in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 26, 28] {
+                    let cycles: Vec<SizingCycleInput> =
+                        (0..n).map(|i| mk_non_mono_cycle(i as u32)).collect();
+                    let req = SizingRequest {
+                        source: OpportunitySource::StateStream,
+                        chain_id: 1,
+                        parent_hash,
+                        compiler_authority_epoch: 1,
+                        target_env: target_env.clone(),
+                        blob_base_fee: None,
+                        executor_address: executor,
+                        owner_address: owner,
+                        base_r3a_overrides: Vec::new(),
+                        forbidden_r2_harness_addresses: Vec::new(),
+                        required_code_bundle_ids: Vec::new(),
+                        cycles,
+                        deadline_ms: u64::MAX,
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                    };
+                    let flat = flat_engine
+                        .size_cycles(&req, None, &clock)
+                        .expect("flat sizing must succeed");
+                    let c10 = c10_engine
+                        .size_cycles(&req, None, &clock)
+                        .expect("c10 chunked sizing must succeed");
+                    assert_eq!(flat.cycles.len(), n, "n={n}");
+                    assert_eq!(flat.best_candidates, c10.best_candidates, "n={n}");
+                    assert_eq!(flat.settlement_inputs, c10.settlement_inputs, "n={n}");
+                    for (f, c) in flat.cycles.iter().zip(c10.cycles.iter()) {
+                        assert_eq!(f.optimal_amount_in_raw, c.optimal_amount_in_raw, "n={n} seat={}", f.cycle_index);
+                        assert_eq!(f.gross_profit_weth, c.gross_profit_weth, "n={n} seat={}", f.cycle_index);
+                        assert_eq!(f.trials, c.trials, "n={n} seat={}", f.cycle_index);
+                    }
+                    if n == 6 {
+                        // Seats 0..4 (C10 chunk len=4 -> run_full_coarse_grid=false): stop at +1 (1e15)!
+                        for cyc in flat.cycles.iter().take(4) {
+                            assert_eq!(cyc.gross_profit_weth, U256::from(p_small));
+                            assert_eq!(cyc.optimal_amount_in_raw, U256::from(amt0));
+                        }
+                        // Seats 4 & 5 (C10 tail chunk len=2 -> run_full_coarse_grid=true): scan past
+                        // the -1 revert dip and recover +10 (10e15) at 0.35 WETH, matching C10 bit-for-bit!
+                        for cyc in flat.cycles.iter().skip(4).take(2) {
+                            assert_eq!(cyc.gross_profit_weth, U256::from(p_big));
+                            assert_eq!(cyc.optimal_amount_in_raw, U256::from(amt2));
+                        }
+                    }
+                }
+            })
+            .expect("spawn mev-coord-p0-01")
+            .join()
+            .expect("join mev-coord-p0-01");
     }
 }

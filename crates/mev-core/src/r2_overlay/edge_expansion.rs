@@ -359,16 +359,29 @@ impl StateStreamAddressIndex {
         self.fallback_only_managers.contains(&addr)
     }
 
+    #[inline]
+    fn priced_edges_unchecked(&self, addr: Address) -> &[String] {
+        self.priced_edges_by_addr
+            .get(&addr)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn state_diff_edges_unchecked(&self, addr: Address) -> &[String] {
+        self.state_diff_edges_by_addr
+            .get(&addr)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// Resolves edges for an address appearing in `pricedAddresses` (includes standby PropAMM edges,
     /// strictly excludes `fallbackOnly` singleton managers & WETH/precompiles).
     pub fn edges_for_priced_address(&self, addr: Address) -> &[String] {
         if is_excluded_expansion_address(addr) || self.fallback_only_managers.contains(&addr) {
             return &[];
         }
-        self.priced_edges_by_addr
-            .get(&addr)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.priced_edges_unchecked(addr)
     }
 
     /// Resolves edges for an address appearing ONLY in `stateDiffAddresses` (NEVER includes
@@ -377,10 +390,65 @@ impl StateStreamAddressIndex {
         if is_excluded_expansion_address(addr) || self.fallback_only_managers.contains(&addr) {
             return &[];
         }
-        self.state_diff_edges_by_addr
-            .get(&addr)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.state_diff_edges_unchecked(addr)
+    }
+
+    /// Borrows pre-resolved `&[String]` edge slices for one frame's `priced_addresses` and
+    /// `state_diff_addresses` with a single hex-parse pass and ZERO per-address `Vec<String>` clones.
+    ///
+    /// Any `state_diff_addresses` entry already present in `priced_addresses` resolves to `&[]`
+    /// because all of its priced edges are already emitted by the `priced_addresses` pass.
+    pub fn resolve_frame_edge_slices<'a>(
+        &'a self,
+        snapshot: &StreamFrameSnapshot,
+    ) -> (Vec<&'a [String]>, Vec<&'a [String]>, Vec<Address>) {
+        let priced_len = snapshot.priced_addresses.len();
+        let diff_len = snapshot.state_diff_addresses.len();
+        let mut priced_addrs: HashSet<Address> = HashSet::with_capacity(priced_len);
+        let mut priced_slices: Vec<&'a [String]> = Vec::with_capacity(priced_len);
+        let mut diff_slices: Vec<&'a [String]> = Vec::with_capacity(diff_len);
+        let mut excluded_fallback_set: BTreeSet<Address> = BTreeSet::new();
+
+        for raw in &snapshot.priced_addresses {
+            let Some(addr) = parse_address_strict(raw) else {
+                priced_slices.push(&[]);
+                continue;
+            };
+            if self.fallback_only_managers.contains(&addr) {
+                excluded_fallback_set.insert(addr);
+                priced_slices.push(&[]);
+                continue;
+            }
+            if is_excluded_expansion_address(addr) {
+                priced_slices.push(&[]);
+                continue;
+            }
+            priced_addrs.insert(addr);
+            priced_slices.push(self.priced_edges_unchecked(addr));
+        }
+
+        for raw in &snapshot.state_diff_addresses {
+            let Some(addr) = parse_address_strict(raw) else {
+                diff_slices.push(&[]);
+                continue;
+            };
+            if self.fallback_only_managers.contains(&addr) {
+                excluded_fallback_set.insert(addr);
+                diff_slices.push(&[]);
+                continue;
+            }
+            if is_excluded_expansion_address(addr) || priced_addrs.contains(&addr) {
+                diff_slices.push(&[]);
+                continue;
+            }
+            diff_slices.push(self.state_diff_edges_unchecked(addr));
+        }
+
+        (
+            priced_slices,
+            diff_slices,
+            excluded_fallback_set.into_iter().collect(),
+        )
     }
 
     /// Returns a lowercase-hex map view matching `CommitBlockStateRequest::prop_amm_priced_edges_by_address`.
@@ -451,75 +519,86 @@ pub fn expand_frame_edges<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let mut priced_addrs: HashSet<Address> = HashSet::with_capacity(snapshot.priced_addresses.len());
-    let mut excluded_fallback_set: BTreeSet<Address> = BTreeSet::new();
+    let (priced_slices, diff_slices, excluded_fallback_only_addresses) =
+        index.resolve_frame_edge_slices(snapshot);
+    let priced_len = snapshot.priced_addresses.len();
+    let mut call_idx = 0usize;
 
-    for raw in &snapshot.priced_addresses {
-        if let Some(addr) = parse_address_strict(raw) {
-            if index.is_fallback_only_manager(addr) {
-                excluded_fallback_set.insert(addr);
-                continue;
-            }
-            if !is_excluded_expansion_address(addr) {
-                priced_addrs.insert(addr);
-            }
-        }
-    }
-    for raw in &snapshot.state_diff_addresses {
-        if let Some(addr) = parse_address_strict(raw) {
-            if index.is_fallback_only_manager(addr) {
-                excluded_fallback_set.insert(addr);
-            }
-        }
-    }
-
+    // Resolve per-address slices once upfront (1 lookup per address instead of per-edge) and
+    // feed `EdgeOwnershipTracker::assign_frame_owners`.
     let ownership = tracker.assign_frame_owners(snapshot, |addr_hex| {
-        let Some(addr) = parse_address_strict(addr_hex) else {
-            return Vec::new();
-        };
-        if is_excluded_expansion_address(addr) || index.is_fallback_only_manager(addr) {
-            return Vec::new();
-        }
-        if priced_addrs.contains(&addr) {
-            index.edges_for_priced_address(addr).to_vec()
+        let idx = call_idx;
+        call_idx = call_idx.saturating_add(1);
+        let slice: &[String] = if idx < priced_len
+            && snapshot
+                .priced_addresses
+                .get(idx)
+                .is_some_and(|s| s == addr_hex)
+        {
+            priced_slices[idx]
+        } else if idx >= priced_len
+            && snapshot
+                .state_diff_addresses
+                .get(idx - priced_len)
+                .is_some_and(|s| s == addr_hex)
+        {
+            diff_slices[idx - priced_len]
+        } else if let Some(addr) = parse_address_strict(addr_hex) {
+            index.edges_for_state_diff_address(addr)
         } else {
-            index.edges_for_state_diff_address(addr).to_vec()
+            &[]
+        };
+        if slice.is_empty() {
+            Vec::new()
+        } else {
+            slice.to_vec()
         }
     });
 
     let standby_set = index.standby_edge_ids();
     let priced_edge_ids: Vec<String> = ownership.priced_edge_ids.iter().cloned().collect();
-    let woken_standby_edge_ids: Vec<String> = priced_edge_ids
-        .iter()
-        .filter(|eid| standby_set.contains(*eid))
-        .cloned()
-        .collect();
+    let woken_standby_edge_ids: Vec<String> = if standby_set.is_empty() {
+        Vec::new()
+    } else {
+        priced_edge_ids
+            .iter()
+            .filter(|eid| standby_set.contains(*eid))
+            .cloned()
+            .collect()
+    };
     // Double-defense invariant: standby edges NEVER appear in `diff_only_edge_ids` (R-13).
-    let diff_only_edge_ids: Vec<String> = ownership
-        .diff_only_edge_ids
-        .iter()
-        .filter(|eid| !standby_set.contains(*eid))
-        .cloned()
-        .collect();
+    let diff_only_edge_ids: Vec<String> = if standby_set.is_empty() {
+        ownership.diff_only_edge_ids.clone()
+    } else {
+        let mut out = Vec::with_capacity(ownership.diff_only_edge_ids.len());
+        for eid in &ownership.diff_only_edge_ids {
+            if !standby_set.contains(eid) {
+                out.push(eid.clone());
+            }
+        }
+        out
+    };
 
     let mut withdrawn_or_conflicting_edge_ids = BTreeSet::new();
-    for raw in snapshot
-        .withdrawn_addresses
-        .iter()
-        .chain(snapshot.conflicting_addresses.iter())
-    {
-        let Some(addr) = parse_address_strict(raw) else {
-            continue;
-        };
-        if is_excluded_expansion_address(addr) || index.is_fallback_only_manager(addr) {
-            continue;
-        }
-        for eid in index
-            .edges_for_priced_address(addr)
+    if !snapshot.withdrawn_addresses.is_empty() || !snapshot.conflicting_addresses.is_empty() {
+        for raw in snapshot
+            .withdrawn_addresses
             .iter()
-            .chain(index.edges_for_state_diff_address(addr).iter())
+            .chain(snapshot.conflicting_addresses.iter())
         {
-            withdrawn_or_conflicting_edge_ids.insert(eid.clone());
+            let Some(addr) = parse_address_strict(raw) else {
+                continue;
+            };
+            if is_excluded_expansion_address(addr) || index.is_fallback_only_manager(addr) {
+                continue;
+            }
+            for eid in index
+                .priced_edges_unchecked(addr)
+                .iter()
+                .chain(index.state_diff_edges_unchecked(addr).iter())
+            {
+                withdrawn_or_conflicting_edge_ids.insert(eid.clone());
+            }
         }
     }
 
@@ -553,7 +632,7 @@ where
         woken_standby_edge_ids,
         diff_only_edge_ids,
         withdrawn_or_conflicting_edge_ids,
-        excluded_fallback_only_addresses: excluded_fallback_set.into_iter().collect(),
+        excluded_fallback_only_addresses,
         probe_slice: plan.target_slice,
         registered_probe_edge_ids,
         missing_probe_edge_ids,
@@ -578,10 +657,10 @@ pub fn compute_effective_disabled_edges_r13(
     standby_edge_ids: &BTreeSet<String>,
     self_heal_disabled_edges: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let fresh_ids: HashSet<&str> = fresh_positive_quotes
-        .iter()
-        .map(|q| q.edge_id.as_str())
-        .collect();
+    let mut fresh_ids: HashSet<&str> = HashSet::with_capacity(fresh_positive_quotes.len());
+    for q in fresh_positive_quotes {
+        fresh_ids.insert(q.edge_id.as_str());
+    }
 
     let mut raw_disabled = initial_disabled.clone();
     for eid in expanded
@@ -620,4 +699,121 @@ pub fn compute_effective_disabled_edges_r13(
         }
     }
     effective
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{address, B256};
+    use mev_contracts::StaticEdgeRecord;
+
+    #[test]
+    fn c11_resolve_frame_edge_slices_and_expand_frame_edges_zero_copy_equivalence() {
+        let weth = WETH_ADDRESS;
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_standby = address!("1111111111111111111111111111111111111111");
+        let pool_active = address!("2222222222222222222222222222222222222222");
+        let fallback_mgr = address!("000000000004444c5dc75cb358380d2e3de08a90");
+
+        let topo = StaticTopology::build(
+            1,
+            "c11-edge-exp-test",
+            B256::repeat_byte(0x11),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "e-standby".into(),
+                    pool_address: pool_standby,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{pool_standby:#x}"),
+                    state_resource_key: format!("{pool_standby:#x}"),
+                    conflict_resources: vec![format!("{pool_standby:#x}")],
+                    is_standby: true,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "e-active".into(),
+                    pool_address: pool_active,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{pool_active:#x}"),
+                    state_resource_key: format!("{pool_active:#x}"),
+                    conflict_resources: vec![format!("{pool_active:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "e-mgr".into(),
+                    pool_address: fallback_mgr,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{fallback_mgr:#x}"),
+                    state_resource_key: format!("{fallback_mgr:#x}"),
+                    conflict_resources: vec![format!("{fallback_mgr:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let idx = StateStreamAddressIndex::from_static_topology(
+            topo,
+            BTreeSet::from([fallback_mgr]),
+            None,
+        );
+        let snap = StreamFrameSnapshot {
+            stream_name: "titan-eu".into(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(100),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1.0,
+            earliest_expires_at_ms: 2.0,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: vec![format!("{pool_standby:#x}"), format!("{fallback_mgr:#x}")],
+            // Overlap `pool_standby` in state_diff_addresses: must resolve to empty slice!
+            state_diff_addresses: vec![format!("{pool_standby:#x}"), format!("{pool_active:#x}")],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::ZERO),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+
+        let (priced_slices, diff_slices, excluded) = idx.resolve_frame_edge_slices(&snap);
+        assert_eq!(priced_slices.len(), 2);
+        assert_eq!(priced_slices[0], &["e-standby".to_string()]);
+        assert!(priced_slices[1].is_empty());
+        assert_eq!(diff_slices.len(), 2);
+        assert!(diff_slices[0].is_empty(), "already-priced addr must not duplicate slice");
+        assert_eq!(diff_slices[1], &["e-active".to_string()]);
+        assert_eq!(excluded, vec![fallback_mgr]);
+
+        let mut tracker = EdgeOwnershipTracker::default();
+        let exp = expand_frame_edges(&idx, &mut tracker, &snap, &HashMap::new(), 64, |_| true);
+        assert_eq!(exp.priced_edge_ids, vec!["e-standby".to_string()]);
+        assert_eq!(exp.woken_standby_edge_ids, vec!["e-standby".to_string()]);
+        assert_eq!(exp.diff_only_edge_ids, vec!["e-active".to_string()]);
+        assert_eq!(exp.excluded_fallback_only_addresses, vec![fallback_mgr]);
+    }
 }

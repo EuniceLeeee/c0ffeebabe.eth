@@ -920,14 +920,16 @@ impl UnifiedSeedPlanner {
             quote_float.push(adm.quote_float);
             role_mask.push(adm.role_mask);
             bigint_offsets.push(bigint_words.len() as u32);
-            bigint_words.extend_from_slice(&adm.rate_num.to_u32_digits());
+            let (rn_buf, rn_len) = super::table::u256_to_le_u32_limbs(adm.amount_out);
+            bigint_words.extend_from_slice(&rn_buf[..rn_len]);
             bigint_offsets.push(bigint_words.len() as u32);
-            bigint_words.extend_from_slice(&adm.rate_den.to_u32_digits());
+            let (rd_buf, rd_len) = super::table::u256_to_le_u32_limbs(adm.amount_in);
+            bigint_words.extend_from_slice(&rd_buf[..rd_len]);
             bigint_offsets.push(bigint_words.len() as u32);
             if adm.val_num.bits() > 0 && adm.val_den.bits() > 0 {
-                bigint_words.extend_from_slice(&adm.val_num.to_u32_digits());
+                bigint_words.extend(adm.val_num.iter_u32_digits());
                 bigint_offsets.push(bigint_words.len() as u32);
-                bigint_words.extend_from_slice(&adm.val_den.to_u32_digits());
+                bigint_words.extend(adm.val_den.iter_u32_digits());
             } else {
                 // P0-03: Unvalued raw-quote overlay edge -> empty `val_n/val_d` (`has_val = false`).
                 bigint_offsets.push(bigint_words.len() as u32);
