@@ -4270,6 +4270,7 @@ mod tests {
     #[tokio::test]
     async fn p0_07_invalid_victim_tx_rejects_single_task_and_subsequent_valid_task_succeeds_while_infra_err_propagates(
     ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
         use crate::evaluator::VictimTxR1Simulator;
         use alloy_rlp::{Encodable, Header};
         use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
@@ -4635,6 +4636,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c8_part3_dual_stream_100ms_offset_65ms_live_dispatch_low_queue_ms_zero_cross_cancel_r20_and_clean_drain(
     ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
         use crate::telemetry::{
             verify_run_artifacts_manifest, FrameCompletionRecord, StateStreamEvalOutcome,
             StateStreamLogRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
@@ -5037,6 +5039,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c8_part3_r29_blockscan_nonblocking_head_cancel_and_mev_share_mempool_flood_never_starve_state_stream(
     ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
         use mev_contracts::SystemClock;
 
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -5397,6 +5400,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c8_part3_sigterm_future_drop_drains_hot_pool_before_ordered_shutdown_and_wall1x_drains_cleanly(
     ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
         use crate::telemetry::{
             verify_run_artifacts_manifest, FrameCompletionRecord, StateStreamEvalOutcome,
             StateStreamLogRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,

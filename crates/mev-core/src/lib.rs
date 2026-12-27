@@ -29,3 +29,10 @@ pub use searcher_core::{
     SearcherRunSummary, ZeroCopyOverlayCarryPricer,
 };
 pub use telemetry::{FlightRecorderSqlite, UnifiedTelemetrySink, FLIGHT_RECORDER_SQLITE_SCHEMA};
+
+/// Crate-wide test serializer for unit tests that acquire permits from or inspect the
+/// process-global `mev_revm::shared_hot_pool_dispatcher()` / `HOT_IN_FLIGHT` counter.
+/// Uses `tokio::sync::Mutex` so sync `#[test]` functions call `.blocking_lock()` and async
+/// `#[tokio::test]` functions call `.lock().await` cleanly without `await_holding_lock`.
+#[cfg(test)]
+pub(crate) static HOT_POOL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

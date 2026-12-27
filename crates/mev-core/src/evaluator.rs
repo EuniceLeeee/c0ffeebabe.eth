@@ -7232,9 +7232,6 @@ mod tests {
     const SYNTH_PARENT_HASH: B256 =
         b256!("5555555555555555555555555555555555555555555555555555555555555555");
 
-    /// Serializes tests that touch the process-global `SHARED_HOT_POOL_DISPATCHER` / `HOT_IN_FLIGHT`.
-    static HOT_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     struct RecordingWaveSink {
         submitted: Mutex<Vec<WaveCandidate>>,
     }
@@ -7825,9 +7822,7 @@ mod tests {
     #[test]
     fn test_b3_four_backrun_modes_r1_touch_r2_overlay_and_no_blockscan_fallback(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_220_000_000);
         let tok_a = address!("1111111111111111111111111111111111111111");
         let tok_b = address!("2222222222222222222222222222222222222222");
@@ -8242,9 +8237,7 @@ mod tests {
     #[test]
     fn test_b2_r3a_revert_triggers_single_leg_self_healer_on_bulk_pool_and_force_refresh(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_221_000_000);
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 
@@ -8577,9 +8570,7 @@ mod tests {
     ///   `SettlementAndPacker` -> `WaveSink::submit_wave`!
     #[test]
     fn test_b3_ready_claim_opportunity_provider_drives_claim_to_wave_sink() -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_222_000_000);
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 
@@ -9219,9 +9210,7 @@ mod tests {
     /// (`merge_r3a_overrides_with_state_diff_r12`), enabling live post-victim quote discovery!
     #[test]
     fn test_b3_victim_state_diff_flows_into_registered_r2_probes_and_overlay() -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_224_000_000);
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 
@@ -9646,9 +9635,7 @@ mod tests {
     /// `victim_provenance = HintOnly`, and empty `CanonicalStateDiff`!
     #[test]
     fn test_p0_07_r1_distinguishes_raw_tx_vs_simulated_call_vs_hint_only() -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let pool_target = address!("8200000000000000000000000000000000000001");
         let victim_sk = [0x55u8; 32];
         let (victim_sender, ok_raw_tx) = sign_eip1559_raw_tx(
@@ -9778,9 +9765,7 @@ mod tests {
     /// `raw_disabled_edge_ids` and NEVER promoted into `active_quotes`!
     #[test]
     fn test_p0_08_victim_touched_unprobed_edge_disabled_never_promoted() -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_231_000_000);
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 
@@ -10254,9 +10239,7 @@ mod tests {
     #[test]
     fn test_p0_10_claim_independent_proofs_reject_shortfall_and_missing_reserves(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 
         let claim_token = address!("8500000000000000000000000000000000000001");
@@ -10599,9 +10582,7 @@ mod tests {
     #[test]
     fn test_p0_11_p0_13_p1_02_defaults_and_best_effort_permit_held_across_r1_and_r2(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let cfg = UnifiedEvaluatorConfig::default();
         assert!(
             cfg.verify_final_sweep_on_revm,
@@ -11295,9 +11276,7 @@ mod tests {
     #[test]
     fn test_p0_02_and_p0_07_error_classification_separates_victim_tx_invalid_from_fatal_infra(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
 
         // 1. Static classifier invariants:
         assert!(is_fatal_infra_error("revm_infra_error:r2_probe:mdbx_read_txn_error"));
@@ -11504,9 +11483,7 @@ mod tests {
     #[test]
     fn c62_default_recorder_bundle_fixes_live_r2_probes_and_triggers_cold_compiler()
     -> Result<(), String> {
-        let _guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
         let pool_a = Address::repeat_byte(0x71);
         let pool_missing = Address::repeat_byte(0x72);
@@ -12018,9 +11995,7 @@ mod tests {
     #[test]
     fn c8_fix2a_2b_authenticated_runtime_hop_failed_negative_witness_cache_and_real_telemetry(
     ) -> Result<(), String> {
-        let _hot_test_guard = HOT_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = Arc::new(VirtualClock::new(1_798_340_100_000));
         let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
 

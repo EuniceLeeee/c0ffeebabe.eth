@@ -2457,6 +2457,7 @@ mod tests {
 
     #[test]
     fn p1_02_and_p0_02_best_effort_tier_never_escalates_and_mdbx_classifies_infra() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         // 1. P0-02: MdbxThreadPolicy / mdbx_read_txn_error ALWAYS classify as InfraError
         //    (distinct from stale_tip Preempted!).
         let (cls_mdbx, label_mdbx, _) = classify_r2_probe_error(
