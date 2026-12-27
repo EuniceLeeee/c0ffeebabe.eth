@@ -2944,6 +2944,12 @@ pub struct UnifiedEvaluatorConfig {
     pub base_r3a_overrides: Vec<WireMdbxAccountOverride>,
     pub forbidden_r2_harness_addresses: Vec<Address>,
     pub required_code_bundle_ids: Vec<WireBundleId>,
+    /// Code bundle ID injected at every R2 probe's deterministic `recorder` address (e.g.,
+    /// `Some(WireBundleId::Text("default_recorder"))` in production where `build_shared_revm_core`
+    /// registers `"default_recorder"`). `None` keeps minimal synthetic unit mocks without code
+    /// bundles working; production live/replay/accept MUST set `"default_recorder"` so BotVM v5
+    /// does not revert every R2 probe with `Error(runtime call target)`.
+    pub default_recorder_code_bundle_id: Option<WireBundleId>,
     pub wallet_balance_wei: Option<U256>,
     pub funding_tokens: Vec<Address>,
     pub emit_l08_priced_addresses: bool,
@@ -2981,6 +2987,7 @@ impl Default for UnifiedEvaluatorConfig {
             base_r3a_overrides: Vec::new(),
             forbidden_r2_harness_addresses: Vec::new(),
             required_code_bundle_ids: Vec::new(),
+            default_recorder_code_bundle_id: None,
             wallet_balance_wei: None,
             funding_tokens: vec![WETH_ADDRESS],
             emit_l08_priced_addresses: false,
@@ -3606,6 +3613,23 @@ pub type SeatTemplateCacheKey = (B256, Vec<String>);
 pub type SeatTemplateCacheMap =
     HashMap<SeatTemplateCacheKey, Option<(CachedCycleTemplate, Option<Vec<U256>>)>>;
 
+/// Single-flight off-hot-path cold R2 probe compiler (`ADR-007`, `729c7db1`
+/// `compileColdRoutesToNativeTemplates`).
+///
+/// Invoked asynchronously on `shared_bulk_pool()` whenever State-Stream R2, Victim-Backrun R2,
+/// or Self-Heal R2 encounters `missing_probe_edge_ids` (including non-standby live PropAMM
+/// edges). Implementations MUST deduplicate in-flight compilations per `(block_hash, edge_id)`
+/// and register compiled specs lock-free via `R2OverlayCoordinator::register_probes`
+/// (`MergePreserveExisting`) without ever blocking Tokio or `HOT_POOL`.
+pub trait ColdProbeCompiler: Send + Sync {
+    fn enqueue_missing_probes(
+        &self,
+        snapshot: Arc<BlockSnapshot>,
+        missing_edge_ids: Vec<String>,
+        allow_disabled_overlay_edges: bool,
+    );
+}
+
 /// Single canonical production [`OpportunityEvaluator`] wired identically for ALL 7 modes
 /// (`BlockScan`, `StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`).
 pub struct UnifiedOpportunityEvaluator {
@@ -3621,6 +3645,7 @@ pub struct UnifiedOpportunityEvaluator {
     victim_tx_simulator: Arc<dyn VictimTxR1Simulator>,
     telemetry_sink: Option<Arc<UnifiedTelemetrySink>>,
     r2_quote_provider: Option<Arc<dyn FrameR2QuoteProvider>>,
+    cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>>,
     pre_sizing_seeder: Option<Arc<dyn PreSizingStateSeeder>>,
     claim_provider: Option<Arc<dyn ClaimOpportunityProvider>>,
     enum_table_cache: Mutex<HashMap<EnumTableCacheKey, Arc<UnifiedEnumTable>>>,
@@ -3681,6 +3706,7 @@ impl UnifiedOpportunityEvaluator {
             victim_tx_simulator,
             telemetry_sink: None,
             r2_quote_provider: None,
+            cold_probe_compiler: None,
             pre_sizing_seeder: None,
             claim_provider: None,
             enum_table_cache: Mutex::new(HashMap::new()),
@@ -3718,6 +3744,11 @@ impl UnifiedOpportunityEvaluator {
 
     pub fn with_r2_quote_provider(mut self, provider: Arc<dyn FrameR2QuoteProvider>) -> Self {
         self.r2_quote_provider = Some(provider);
+        self
+    }
+
+    pub fn with_cold_probe_compiler(mut self, compiler: Arc<dyn ColdProbeCompiler>) -> Self {
+        self.cold_probe_compiler = Some(compiler);
         self
     }
 
@@ -3923,6 +3954,18 @@ impl UnifiedOpportunityEvaluator {
             r2_cap_hits: expanded.capped_edge_ids.len(),
             ..FrameR2QuoteBundle::default()
         };
+        // C6.2 / ADR-007: Asynchronously compile missing State-Stream R2 probes on `BULK_POOL`
+        // (including non-standby & base-disabled PropAMM edges woken up by the builder `stateDiff`)
+        // so the very next frame probes them natively on `HOT_POOL`.
+        if !expanded.missing_probe_edge_ids.is_empty() {
+            if let Some(ref compiler) = self.cold_probe_compiler {
+                compiler.enqueue_missing_probes(
+                    Arc::clone(&bundle.snapshot),
+                    expanded.missing_probe_edge_ids.clone(),
+                    true,
+                );
+            }
+        }
         if expanded.registered_probe_edge_ids.is_empty() {
             return Ok(out);
         }
@@ -3970,7 +4013,7 @@ impl UnifiedOpportunityEvaluator {
             probes: &bundle.registered_probes,
             base_r2_overrides: &r2_overrides,
             required_code_bundle_ids: &self.config.required_code_bundle_ids,
-            default_recorder_code_bundle_id: None,
+            default_recorder_code_bundle_id: self.config.default_recorder_code_bundle_id.clone(),
             harness_addresses: &self.config.forbidden_r2_harness_addresses,
             deadline_ms_from_now: Some(remaining_ms),
             is_replay: ctx.entry_mode != EntryMode::Live,
@@ -4208,6 +4251,7 @@ impl UnifiedOpportunityEvaluator {
         // pre-victim `passive_quotes` into `active_quotes`!
         let max_probes = self.config.max_r2_probe_edges.max(1);
         let mut registered_targets: Vec<String> = Vec::new();
+        let mut missing_victim_probes: Vec<String> = Vec::new();
         for eid in &candidate_edges {
             if bundle.registered_probes.contains_key(eid) {
                 if registered_targets.len() < max_probes {
@@ -4218,6 +4262,18 @@ impl UnifiedOpportunityEvaluator {
                 }
             } else {
                 out.raw_disabled_edge_ids.insert(eid.clone());
+                if missing_victim_probes.len() < max_probes {
+                    missing_victim_probes.push(eid.clone());
+                }
+            }
+        }
+        if !missing_victim_probes.is_empty() {
+            if let Some(ref compiler) = self.cold_probe_compiler {
+                compiler.enqueue_missing_probes(
+                    Arc::clone(&bundle.snapshot),
+                    missing_victim_probes,
+                    true,
+                );
             }
         }
 
@@ -4291,7 +4347,10 @@ impl UnifiedOpportunityEvaluator {
                     probes: &bundle.registered_probes,
                     base_r2_overrides: &r2_overrides,
                     required_code_bundle_ids: &self.config.required_code_bundle_ids,
-                    default_recorder_code_bundle_id: None,
+                    default_recorder_code_bundle_id: self
+                        .config
+                        .default_recorder_code_bundle_id
+                        .clone(),
                     harness_addresses: &self.config.forbidden_r2_harness_addresses,
                     deadline_ms_from_now: Some(rem_r2_ms),
                     is_replay: ctx.entry_mode != EntryMode::Live,
@@ -6883,7 +6942,7 @@ impl UnifiedOpportunityEvaluator {
                 has_active_or_venue_provenance,
             )?;
             if !suspected_self_heal_edges.is_empty() {
-                if let Err(err) = ctx.r2_overlay.dispatch_detached_self_heal_for_table(
+                match ctx.r2_overlay.dispatch_detached_self_heal_for_table(
                     &bundle,
                     &self.revm_core,
                     &table,
@@ -6893,12 +6952,25 @@ impl UnifiedOpportunityEvaluator {
                     &suspected_self_heal_edges,
                     &self.config.base_r2_overrides,
                     &self.config.required_code_bundle_ids,
-                    None,
+                    self.config.default_recorder_code_bundle_id.clone(),
                     &self.config.forbidden_r2_harness_addresses,
                     DEFAULT_SELF_HEAL_DRIFT_BPS,
                 ) {
-                    if is_fatal_infra_error(&err) {
-                        return Err(err);
+                    Ok(sh_report) => {
+                        if !sh_report.missing_probe_edge_ids.is_empty() {
+                            if let Some(ref compiler) = self.cold_probe_compiler {
+                                compiler.enqueue_missing_probes(
+                                    Arc::clone(&bundle.snapshot),
+                                    sh_report.missing_probe_edge_ids,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_fatal_infra_error(&err) {
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -6962,11 +7034,20 @@ impl UnifiedOpportunityEvaluator {
                 &suspected_self_heal_edges,
                 &self.config.base_r2_overrides,
                 &self.config.required_code_bundle_ids,
-                None,
+                self.config.default_recorder_code_bundle_id.clone(),
                 &self.config.forbidden_r2_harness_addresses,
                 DEFAULT_SELF_HEAL_DRIFT_BPS,
             ) {
                 Ok(sh_report) => {
+                    if !sh_report.missing_probe_edge_ids.is_empty() {
+                        if let Some(ref compiler) = self.cold_probe_compiler {
+                            compiler.enqueue_missing_probes(
+                                Arc::clone(&bundle.snapshot),
+                                sh_report.missing_probe_edge_ids.clone(),
+                                false,
+                            );
+                        }
+                    }
                     let sh_facts = ctx.r2_overlay.self_healer().healer().snapshot_self_heal_facts();
                     if !sh_report.scheduled_edge_ids.is_empty()
                         || !sh_report.missing_probe_edge_ids.is_empty()
@@ -11383,5 +11464,307 @@ mod tests {
             UnifiedOpportunityEvaluator::frame_venue_and_slot_counts(None),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn c62_default_recorder_bundle_fixes_live_r2_probes_and_triggers_cold_compiler()
+    -> Result<(), String> {
+        let _guard = HOT_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
+        let pool_a = Address::repeat_byte(0x71);
+        let pool_missing = Address::repeat_byte(0x72);
+        let token_b = Address::repeat_byte(0x81);
+        let eid_registered = "c62-edge-registered".to_string();
+        let eid_missing = "c62-edge-missing".to_string();
+
+        let amt_in = U256::from(20_000_000_000_000_000u128);
+        let probed_out = U256::from(22_000_000_000_000_000u128);
+        let tok_b_code = build_test_erc20_code();
+        let pool_a_code = build_slot0_gated_erc20_payout_code(token_b, probed_out);
+        let pool_a_tok_slot = U256::from_be_slice(pool_a.as_slice());
+
+        let revm = seed_memory_revm(
+            SYNTH_PARENT_HASH,
+            26_708_683,
+            &[
+                (BOTVM_EXECUTOR, 1, U256::ZERO, Some(&botvm_code), botvm_slots),
+                (
+                    BOTVM_OWNER,
+                    10,
+                    U256::from(100_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (
+                    WETH_ADDRESS,
+                    1,
+                    U256::from(500_000_000_000_000_000_000u128),
+                    Some(&weth_code),
+                    Vec::new(),
+                ),
+                (
+                    token_b,
+                    1,
+                    U256::ZERO,
+                    Some(&tok_b_code),
+                    vec![(pool_a_tok_slot, U256::from(100_000_000_000_000_000_000u128))],
+                ),
+                (pool_a, 1, U256::ZERO, Some(&pool_a_code), Vec::new()),
+                (pool_missing, 1, U256::ZERO, None, Vec::new()),
+            ],
+        )?;
+
+        // Register code bundles identically to production `bootstrap.rs::build_shared_revm_core`!
+        let batch_owner_code = build_batch_probe_owner_code(BOTVM_EXECUTOR)?;
+        let recorder_code = build_batch_recorder_code(BOTVM_EXECUTOR, BOTVM_OWNER)?;
+        revm.register_code_bundle_inproc(
+            "batch_probe_owner",
+            &format!("0x{}", hex::encode(&batch_owner_code)),
+        )?;
+        revm.register_code_bundle_inproc(
+            "default_recorder",
+            &format!("0x{}", hex::encode(&recorder_code)),
+        )?;
+
+        let mut swap_prog = BotVmRuntimeAmountProgram::new();
+        swap_prog.direct_call(&format!("{pool_a:#x}"), &[0x12, 0x34, 0x56, 0x78])?;
+        let swap_bytes = swap_prog.bytes()?;
+        let compiled_probe = compile_startup_prefix_batch_probe(
+            &eid_registered,
+            pool_a,
+            &format!("c62:{pool_a:#x}"),
+            BOTVM_EXECUTOR,
+            BOTVM_OWNER,
+            amt_in,
+            &[StartupPrefixLegSpec {
+                token_in: WETH_ADDRESS,
+                token_out: token_b,
+                program_bytes: swap_bytes,
+            }],
+            3_000_000,
+            false,
+            Some(0),
+            vec![format!("c62:{pool_a:#x}")],
+        )?;
+
+        let edges = vec![
+            StaticEdgeRecord {
+                edge_id: eid_registered.clone(),
+                pool_address: pool_a,
+                token_in: WETH_ADDRESS,
+                token_out: token_b,
+                instance_key: format!("c62:{pool_a:#x}"),
+                state_resource_key: format!("c62:{pool_a:#x}"),
+                conflict_resources: vec![format!("c62:{pool_a:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+            StaticEdgeRecord {
+                edge_id: eid_missing.clone(),
+                pool_address: pool_missing,
+                token_in: WETH_ADDRESS,
+                token_out: token_b,
+                instance_key: format!("c62:{pool_missing:#x}"),
+                state_resource_key: format!("c62:{pool_missing:#x}"),
+                conflict_resources: vec![format!("c62:{pool_missing:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            },
+        ];
+        let topo = StaticTopology::build(1, "c62-fp", SYNTH_PARENT_HASH, edges);
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_708_683,
+            block_hash: SYNTH_PARENT_HASH,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_217_588,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_708_683,
+                block_hash: SYNTH_PARENT_HASH,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        let audit = r2_overlay.register_probes(&[compiled_probe.spec]);
+        assert_eq!(audit.succeeded_edges, 1);
+
+        let base_r2_overrides = vec![WireMdbxAccountOverride {
+            address: BOTVM_OWNER,
+            balance: Some(U256::from(100_000_000_000_000_000_000u128)),
+            nonce: Some(0),
+            inline_code: None,
+            code_bundle_id: Some(WireBundleId::Text("batch_probe_owner".to_string())),
+            state_clear: false,
+            state_diff: Vec::new(),
+        }];
+
+        let mut merged_state_diff = BTreeMap::new();
+        merged_state_diff.insert(
+            format!("{pool_a:#x}"),
+            BTreeMap::from([(
+                format!("{:#x}", B256::ZERO),
+                format!("{:#x}", B256::from(U256::from(1u64).to_be_bytes::<32>())),
+            )]),
+        );
+        let frame = StreamFrameSnapshot {
+            stream_name: "titan-eu".to_string(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(26_708_684),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_217_589_000.0,
+            earliest_expires_at_ms: 1_798_217_590_500.0,
+            active_venue_count: 2,
+            venues: Vec::new(),
+            priced_addresses: vec![format!("{pool_a:#x}"), format!("{pool_missing:#x}")],
+            state_diff_addresses: vec![format!("{pool_a:#x}")],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff,
+            state_diff_digest: format!("{:#x}", B256::repeat_byte(0x42)),
+            slot_count: 1,
+            venue_input_digests: None,
+        };
+
+        struct RecordingColdCompiler {
+            calls: Mutex<Vec<(Vec<String>, bool)>>,
+        }
+        impl ColdProbeCompiler for RecordingColdCompiler {
+            fn enqueue_missing_probes(
+                &self,
+                _snapshot: Arc<BlockSnapshot>,
+                missing_edge_ids: Vec<String>,
+                allow_disabled_overlay_edges: bool,
+            ) {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((missing_edge_ids, allow_disabled_overlay_edges));
+            }
+        }
+
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+        let cold_rec = Arc::new(RecordingColdCompiler {
+            calls: Mutex::new(Vec::new()),
+        });
+        let clock = VirtualClock::new(1_798_217_589_000);
+        let wave_sink = RecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c62_default_recorder");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &wave_sink,
+            telemetry: &telemetry,
+        };
+        let bundle = r2_overlay.current_committed_bundle();
+        let table = UnifiedEnumTable::from_block_snapshot(&bundle.snapshot, WETH_ADDRESS, false)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Reproduce live P0 #4: with `default_recorder_code_bundle_id: None`, BotVM reverts
+        //    with `Error(runtime call target)` and returns 0 active quotes!
+        let broken_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                base_r2_overrides: base_r2_overrides.clone(),
+                default_recorder_code_bundle_id: None,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&addr_index));
+        let broken_res = broken_eval.default_r2_quotes_for_frame(
+            &bundle,
+            &frame,
+            &table,
+            &ctx,
+            1_798_217_589_280,
+            &cancel,
+        )?;
+        assert!(
+            broken_res.active_quotes.is_empty(),
+            "missing default_recorder bundle must reproduce 0 active quotes"
+        );
+        assert!(
+            broken_res
+                .r2_quote_facts
+                .iter()
+                .any(|f| f.reason.as_deref().unwrap_or("").contains("runtime call target")),
+            "expected BotVM runtime call target revert when default_recorder is None, got {:?}",
+            broken_res.r2_quote_facts
+        );
+
+        // 2. Fixed C6.2: with `default_recorder` bundle + `ColdProbeCompiler`:
+        //    - Registered probe succeeds with exact `probed_out` (> 0 active quotes, 0 reverts)!
+        //    - Unregistered edge triggers `ColdProbeCompiler` with `allow_disabled_overlay_edges = true`!
+        let fixed_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                base_r2_overrides,
+                default_recorder_code_bundle_id: Some(WireBundleId::Text(
+                    "default_recorder".to_string(),
+                )),
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(addr_index)
+        .with_cold_probe_compiler(Arc::clone(&cold_rec) as Arc<dyn ColdProbeCompiler>);
+        let fixed_res = fixed_eval.default_r2_quotes_for_frame(
+            &bundle,
+            &frame,
+            &table,
+            &ctx,
+            1_798_217_589_280,
+            &cancel,
+        )?;
+        assert_eq!(fixed_res.active_quotes.len(), 1);
+        assert_eq!(fixed_res.active_quotes[0].edge_id, eid_registered);
+        assert_eq!(fixed_res.active_quotes[0].amount_out, probed_out);
+        let calls = cold_rec.calls.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, vec![eid_missing]);
+        assert!(
+            calls[0].1,
+            "State-Stream missing probe enqueue must allow disabled overlay edges"
+        );
+        Ok(())
     }
 }

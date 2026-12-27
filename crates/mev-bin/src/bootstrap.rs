@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -39,8 +39,9 @@ use mev_contracts::{
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, compile_ready_edge_runtime_program,
-    PreSizingStateSeeder, ReadyClaimOpportunityProvider, ReadySelectorExecutionLegSession,
-    UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics, UnifiedOpportunityEvaluator,
+    ColdProbeCompiler, PreSizingStateSeeder, ReadyClaimOpportunityProvider,
+    ReadySelectorExecutionLegSession, UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics,
+    UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
 use mev_core::pricing::{
@@ -74,7 +75,9 @@ use mev_core::telemetry::{
 use mev_core::touch::{BlockTouchSet, RawEthLog};
 use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::revm_types::{WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv};
+use mev_revm::revm_types::{
+    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv,
+};
 use mev_revm::shared_bulk_pool;
 use mev_revm::state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
@@ -4434,8 +4437,13 @@ pub fn run_cold_start_forward_propagation_pricing<Q: L0EdgeQuoter + ?Sized>(
     })
 }
 
-/// Maintains the live compiled PropAMM R2 probe table across block cutovers (`P0-05`):
-/// incrementally recompiles affected PropAMM R2 probes, prunes disabled/removed edges, and
+/// Bounded cap on dynamically observed live State-Stream / victim-touched R2 probe edges retained
+/// across block cutovers (`C6.2`, matching `729c7db1` `MAX_DYNAMIC_OBSERVED_PROBE_EDGES = 4_096`).
+pub const MAX_DYNAMIC_OBSERVED_PROBE_EDGES: usize = 4_096;
+
+/// Maintains the live compiled PropAMM R2 probe table across block cutovers (`P0-05`, `C6.2`):
+/// incrementally recompiles affected PropAMM R2 probes, prunes disabled/removed static edges,
+/// retains dynamically observed live overlay/victim probes (`<= 4,096` FIFO) across cutovers, and
 /// supplies the complete updated probe table for atomic `ProbeCommitPolicy::ReplaceAll` commits!
 pub struct PropAmmR2ProbeTableManager {
     ready_rt: Arc<LoadedReadyRuntime>,
@@ -4444,9 +4452,14 @@ pub struct PropAmmR2ProbeTableManager {
     owner_addr: Address,
     reference_weth_input: U256,
     target_edge_ids: Vec<String>,
+    static_target_set: HashSet<String>,
+    dynamic_observed_order: VecDeque<String>,
+    dynamic_observed_set: HashSet<String>,
+    dynamic_disabled_exempt: HashSet<String>,
     edge_slot_map: BTreeMap<String, u32>,
     current_specs_by_edge: BTreeMap<String, PropAmmR2ProbeSpec>,
     prefix_edge_by_probe_edge: HashMap<String, String>,
+    second_prefix_edge_by_probe_edge: HashMap<String, String>,
     current_failed_reasons: BTreeMap<String, String>,
 }
 
@@ -4475,9 +4488,11 @@ impl PropAmmR2ProbeTableManager {
         let topo = &ready_rt.topology.static_topology;
         let mut edge_slot_map = BTreeMap::new();
         let mut target_edge_ids = Vec::with_capacity(target_set.len());
+        let mut static_target_set = HashSet::with_capacity(target_set.len());
         for eid in target_set {
             if let Some(&idx) = topo.edge_index_by_id.get(&eid) {
                 edge_slot_map.insert(eid.clone(), u32::try_from(idx).unwrap_or(u32::MAX));
+                static_target_set.insert(eid.clone());
                 target_edge_ids.push(eid);
             }
         }
@@ -4488,20 +4503,32 @@ impl PropAmmR2ProbeTableManager {
             owner_addr,
             reference_weth_input,
             target_edge_ids,
+            static_target_set,
+            dynamic_observed_order: VecDeque::new(),
+            dynamic_observed_set: HashSet::new(),
+            dynamic_disabled_exempt: HashSet::new(),
             edge_slot_map,
             current_specs_by_edge: BTreeMap::new(),
             prefix_edge_by_probe_edge: HashMap::new(),
+            second_prefix_edge_by_probe_edge: HashMap::new(),
             current_failed_reasons: BTreeMap::new(),
         }
     }
 
-    fn build_weth_prefix_by_token<'a>(
+    /// Builds best 1-hop (`WETH -> token`) and 2-hop (`WETH -> mid -> token`) prefix lookup tables
+    /// prioritizing maximum quoted `amount_out_raw` (aligned with U1 `token_ref_amounts` max valid
+    /// output rule so non-WETH R2 probes always use the deepest liquid funding prefix!).
+    #[allow(clippy::type_complexity)]
+    fn build_weth_prefix_tables<'a>(
         ready_rt: &'a LoadedReadyRuntime,
         snapshot: &BlockSnapshot,
-    ) -> HashMap<Address, &'a ReadyEdgeMeta> {
+    ) -> (
+        HashMap<Address, &'a ReadyEdgeMeta>,
+        HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)>,
+    ) {
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
-        let mut weth_prefix_by_token: HashMap<Address, &'a ReadyEdgeMeta> = HashMap::new();
+        let mut one_hop_best: HashMap<Address, (&'a ReadyEdgeMeta, U256, bool)> = HashMap::new();
         for meta in &ready_rt.topology.edge_meta {
             if meta.token_in == WETH_ADDRESS
                 && meta.token_out != WETH_ADDRESS
@@ -4509,27 +4536,81 @@ impl PropAmmR2ProbeTableManager {
                 && !disabled.contains(&meta.edge_id)
                 && !removed.contains(&meta.edge_id)
             {
-                let prefer = snapshot.quote_overlay.quotes.get(&meta.edge_id).is_some();
-                if prefer || !weth_prefix_by_token.contains_key(&meta.token_out) {
-                    weth_prefix_by_token.insert(meta.token_out, meta);
+                let (has_quote, out_amt) = match snapshot.quote_overlay.quotes.get(&meta.edge_id) {
+                    Some(q) if !q.amount_out_raw.is_zero() => (true, q.amount_out_raw),
+                    _ => (false, U256::ZERO),
+                };
+                match one_hop_best.get(&meta.token_out) {
+                    None => {
+                        one_hop_best.insert(meta.token_out, (meta, out_amt, has_quote));
+                    }
+                    Some(&(_, prev_out, prev_has_quote)) => {
+                        let better = (has_quote && !prev_has_quote)
+                            || (has_quote && prev_has_quote && out_amt > prev_out);
+                        if better {
+                            one_hop_best.insert(meta.token_out, (meta, out_amt, has_quote));
+                        }
+                    }
                 }
             }
         }
-        weth_prefix_by_token
+        let weth_1hop: HashMap<Address, &'a ReadyEdgeMeta> = one_hop_best
+            .iter()
+            .map(|(&tok, &(meta, _, _))| (tok, meta))
+            .collect();
+
+        // 2-hop prefix (`WETH -> mid -> token`) for tokens not directly paired with WETH.
+        let mut two_hop_best: HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta, U256)> =
+            HashMap::new();
+        for meta in &ready_rt.topology.edge_meta {
+            if meta.token_in != WETH_ADDRESS
+                && meta.token_out != WETH_ADDRESS
+                && !weth_1hop.contains_key(&meta.token_out)
+                && !meta.is_standby
+                && !disabled.contains(&meta.edge_id)
+                && !removed.contains(&meta.edge_id)
+            {
+                if let Some(&(first_meta, _, true)) = one_hop_best.get(&meta.token_in) {
+                    if let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) {
+                        if !q2.amount_out_raw.is_zero() {
+                            let replace = match two_hop_best.get(&meta.token_out) {
+                                None => true,
+                                Some(&(_, _, prev_out)) => q2.amount_out_raw > prev_out,
+                            };
+                            if replace {
+                                two_hop_best.insert(
+                                    meta.token_out,
+                                    (first_meta, meta, q2.amount_out_raw),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let weth_2hop: HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)> = two_hop_best
+            .into_iter()
+            .map(|(tok, (m1, m2, _))| (tok, (m1, m2)))
+            .collect();
+
+        (weth_1hop, weth_2hop)
     }
 
-    fn compile_subset(
+    fn compile_subset_with_policy(
         &self,
         subset_edge_ids: &[String],
         snapshot: &BlockSnapshot,
+        allow_disabled_overlay_edges: bool,
     ) -> (
         Vec<PropAmmR2ProbeSpec>,
+        HashMap<String, String>,
         HashMap<String, String>,
         R2ProbeRegistrationAudit,
     ) {
         if subset_edge_ids.is_empty() {
             return (
                 Vec::new(),
+                HashMap::new(),
                 HashMap::new(),
                 R2ProbeRegistrationAudit::default(),
             );
@@ -4539,11 +4620,13 @@ impl PropAmmR2ProbeTableManager {
             snapshot.block_hash,
             snapshot.graph_generation,
         );
-        let weth_prefix_by_token = Self::build_weth_prefix_by_token(&self.ready_rt, snapshot);
+        let (weth_prefix_by_token, weth_2hop_prefix_by_token) =
+            Self::build_weth_prefix_tables(&self.ready_rt, snapshot);
         let executor_hex = format!("{:#x}", self.executor_addr);
         let owner_hex = format!("{:#x}", self.owner_addr);
         let gas_cap = DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
         let prefix_used: RwLock<HashMap<String, String>> = RwLock::new(HashMap::new());
+        let second_prefix_used: RwLock<HashMap<String, String>> = RwLock::new(HashMap::new());
 
         let (specs, compile_audit) = build_prop_amm_r2_probe_specs_with_audit(
             &BuildPropAmmR2ProbeSpecsInput {
@@ -4579,9 +4662,12 @@ impl PropAmmR2ProbeTableManager {
                 let Some(meta) = self.leg_session.edge_meta(eid) else {
                     return Ok(None);
                 };
-                if snapshot.quote_overlay.disabled_edge_ids.contains(eid)
-                    || snapshot.quote_overlay.removed_edge_ids.contains(eid)
-                {
+                if snapshot.quote_overlay.removed_edge_ids.contains(eid) {
+                    return Ok(None);
+                }
+                let exempt_disabled = allow_disabled_overlay_edges
+                    || self.dynamic_disabled_exempt.contains(eid);
+                if !exempt_disabled && snapshot.quote_overlay.disabled_edge_ids.contains(eid) {
                     return Ok(None);
                 }
                 let Some(main_leg) =
@@ -4590,7 +4676,7 @@ impl PropAmmR2ProbeTableManager {
                 else {
                     return Ok(None);
                 };
-                let mut legs = Vec::with_capacity(2);
+                let mut legs = Vec::with_capacity(3);
                 let mut amount_in = self.reference_weth_input;
                 if meta.token_in == WETH_ADDRESS {
                     if let Some(q) = snapshot.quote_overlay.quotes.get(eid) {
@@ -4630,6 +4716,51 @@ impl PropAmmR2ProbeTableManager {
                         token_out: meta.token_out,
                         program_bytes: main_leg.program,
                     });
+                } else if let Some(&(first_meta, second_meta)) =
+                    weth_2hop_prefix_by_token.get(&meta.token_in)
+                {
+                    let Some(first_leg) = self.leg_session.compile_execution_leg(
+                        &first_meta.edge_id,
+                        &executor_hex,
+                        None,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Some(second_leg) = self.leg_session.compile_execution_leg(
+                        &second_meta.edge_id,
+                        &executor_hex,
+                        None,
+                    ) else {
+                        return Ok(None);
+                    };
+                    if let Some(q) = snapshot.quote_overlay.quotes.get(&first_meta.edge_id) {
+                        if !q.amount_in_raw.is_zero() {
+                            amount_in = q.amount_in_raw;
+                        }
+                    }
+                    prefix_used
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(eid.to_string(), first_meta.edge_id.clone());
+                    second_prefix_used
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(eid.to_string(), second_meta.edge_id.clone());
+                    legs.push(StartupPrefixLegSpec {
+                        token_in: first_meta.token_in,
+                        token_out: first_meta.token_out,
+                        program_bytes: first_leg.program,
+                    });
+                    legs.push(StartupPrefixLegSpec {
+                        token_in: second_meta.token_in,
+                        token_out: second_meta.token_out,
+                        program_bytes: second_leg.program,
+                    });
+                    legs.push(StartupPrefixLegSpec {
+                        token_in: meta.token_in,
+                        token_out: meta.token_out,
+                        program_bytes: main_leg.program,
+                    });
                 } else {
                     return Ok(None);
                 }
@@ -4661,7 +4792,89 @@ impl PropAmmR2ProbeTableManager {
         );
 
         let used_map = prefix_used.into_inner().unwrap_or_default();
-        (specs, used_map, compile_audit)
+        let second_used_map = second_prefix_used.into_inner().unwrap_or_default();
+        (specs, used_map, second_used_map, compile_audit)
+    }
+
+    /// Records dynamically observed live State-Stream / victim-touched / self-heal probe edges
+    /// (bounded FIFO `<= MAX_DYNAMIC_OBSERVED_PROBE_EDGES = 4_096`), populating `edge_slot_map`
+    /// and marking overlay-woken edges exempt from base-chain `disabled_edge_ids` pruning.
+    pub fn record_dynamic_observed_edges(
+        &mut self,
+        edge_ids: &[String],
+        allow_disabled_overlay_edges: bool,
+    ) -> Vec<String> {
+        let topo = &self.ready_rt.topology.static_topology;
+        let mut accepted = Vec::new();
+        for eid in edge_ids {
+            let Some(&idx) = topo.edge_index_by_id.get(eid) else {
+                continue;
+            };
+            self.edge_slot_map
+                .entry(eid.clone())
+                .or_insert_with(|| u32::try_from(idx).unwrap_or(u32::MAX));
+            if allow_disabled_overlay_edges {
+                self.dynamic_disabled_exempt.insert(eid.clone());
+            }
+            if !self.static_target_set.contains(eid) && !self.dynamic_observed_set.contains(eid) {
+                while self.dynamic_observed_set.len() >= MAX_DYNAMIC_OBSERVED_PROBE_EDGES {
+                    let Some(evicted) = self.dynamic_observed_order.pop_front() else {
+                        break;
+                    };
+                    self.dynamic_observed_set.remove(&evicted);
+                    self.dynamic_disabled_exempt.remove(&evicted);
+                    if !self.static_target_set.contains(&evicted) {
+                        self.current_specs_by_edge.remove(&evicted);
+                        self.prefix_edge_by_probe_edge.remove(&evicted);
+                        self.second_prefix_edge_by_probe_edge.remove(&evicted);
+                        self.current_failed_reasons.remove(&evicted);
+                    }
+                }
+                self.dynamic_observed_order.push_back(eid.clone());
+                self.dynamic_observed_set.insert(eid.clone());
+            }
+            accepted.push(eid.clone());
+        }
+        accepted
+    }
+
+    /// Compiles and caches dynamically observed missing R2 probe edges against `snapshot` (`C6.2`),
+    /// returning freshly compiled [`PropAmmR2ProbeSpec`] entries ready for lock-free
+    /// `r2_overlay.register_probes(&specs)` (`MergePreserveExisting`).
+    pub fn compile_and_record_dynamic_probes(
+        &mut self,
+        edge_ids: &[String],
+        snapshot: &BlockSnapshot,
+        allow_disabled_overlay_edges: bool,
+    ) -> (Vec<PropAmmR2ProbeSpec>, R2ProbeRegistrationAudit) {
+        let accepted = self.record_dynamic_observed_edges(edge_ids, allow_disabled_overlay_edges);
+        if accepted.is_empty() {
+            return (Vec::new(), R2ProbeRegistrationAudit::default());
+        }
+        let (specs, used_map, second_used_map, audit) =
+            self.compile_subset_with_policy(&accepted, snapshot, allow_disabled_overlay_edges);
+        for spec in &specs {
+            self.current_specs_by_edge
+                .insert(spec.edge_id.clone(), spec.clone());
+            self.current_failed_reasons.remove(&spec.edge_id);
+        }
+        for (eid, p1) in used_map {
+            self.prefix_edge_by_probe_edge.insert(eid, p1);
+        }
+        for (eid, p2) in second_used_map {
+            self.second_prefix_edge_by_probe_edge.insert(eid, p2);
+        }
+        for (eid, reason) in &audit.failed_reasons {
+            self.current_failed_reasons
+                .insert(eid.clone(), reason.clone());
+        }
+        (specs, audit)
+    }
+
+    /// Returns the number of dynamically observed probe edges currently tracked (`<= 4_096`).
+    #[allow(dead_code)]
+    pub fn dynamic_observed_count(&self) -> usize {
+        self.dynamic_observed_set.len()
     }
 
     /// Compiles the full initial PropAMM R2 probe set against `snapshot`.
@@ -4669,22 +4882,33 @@ impl PropAmmR2ProbeTableManager {
         &mut self,
         snapshot: &BlockSnapshot,
     ) -> (Vec<PropAmmR2ProbeSpec>, R2ProbeRegistrationAudit) {
-        let eligible: Vec<String> = self
+        let mut eligible: Vec<String> = self
             .target_edge_ids
             .iter()
             .filter(|eid| {
-                !snapshot.quote_overlay.disabled_edge_ids.contains(*eid)
-                    && !snapshot.quote_overlay.removed_edge_ids.contains(*eid)
+                !snapshot.quote_overlay.removed_edge_ids.contains(*eid)
+                    && (self.dynamic_disabled_exempt.contains(*eid)
+                        || !snapshot.quote_overlay.disabled_edge_ids.contains(*eid))
             })
             .cloned()
             .collect();
-        let (specs, used_map, audit) = self.compile_subset(&eligible, snapshot);
+        for eid in &self.dynamic_observed_order {
+            if !snapshot.quote_overlay.removed_edge_ids.contains(eid)
+                && (self.dynamic_disabled_exempt.contains(eid)
+                    || !snapshot.quote_overlay.disabled_edge_ids.contains(eid))
+            {
+                eligible.push(eid.clone());
+            }
+        }
+        let (specs, used_map, second_used_map, audit) =
+            self.compile_subset_with_policy(&eligible, snapshot, false);
         self.current_specs_by_edge.clear();
         for spec in &specs {
             self.current_specs_by_edge
                 .insert(spec.edge_id.clone(), spec.clone());
         }
         self.prefix_edge_by_probe_edge = used_map;
+        self.second_prefix_edge_by_probe_edge = second_used_map;
         self.current_failed_reasons.clear();
         for (eid, reason) in &audit.failed_reasons {
             self.current_failed_reasons
@@ -4695,7 +4919,7 @@ impl PropAmmR2ProbeTableManager {
 
     /// Incrementally prunes disabled/removed probes and recompiles affected PropAMM R2 probes on
     /// block cutover, returning the complete updated probe table for atomic
-    /// `ProbeCommitPolicy::ReplaceAll` publication (`P0-05`).
+    /// `ProbeCommitPolicy::ReplaceAll` publication (`P0-05`, `C6.2`).
     pub fn refresh_for_snapshot(
         &mut self,
         snapshot: &BlockSnapshot,
@@ -4710,14 +4934,24 @@ impl PropAmmR2ProbeTableManager {
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
 
-        // 1. Prune newly disabled or removed edges from the live probe table immediately.
-        for eid in disabled.iter().chain(removed.iter()) {
+        // 1. Prune removed edges unconditionally, and prune newly disabled static edges (`P0-05`),
+        //    while keeping dynamically observed live overlay/PropAMM edges warm across cutovers!
+        for eid in removed {
             self.current_specs_by_edge.remove(eid);
             self.prefix_edge_by_probe_edge.remove(eid);
+            self.second_prefix_edge_by_probe_edge.remove(eid);
             self.current_failed_reasons.remove(eid);
         }
+        for eid in disabled {
+            if !self.dynamic_disabled_exempt.contains(eid) {
+                self.current_specs_by_edge.remove(eid);
+                self.prefix_edge_by_probe_edge.remove(eid);
+                self.second_prefix_edge_by_probe_edge.remove(eid);
+                self.current_failed_reasons.remove(eid);
+            }
+        }
 
-        // 2. Collect tokens whose `WETH -> token` prefix changed so dependent 2-leg probes recompile.
+        // 2. Collect tokens whose `WETH -> token` prefix changed so dependent multi-leg probes recompile.
         let mut changed_weth_prefix_tokens: HashSet<Address> = HashSet::new();
         for eid in changed.iter().chain(removed.iter()).chain(disabled.iter()) {
             if let Some(meta) = self.leg_session.edge_meta(eid) {
@@ -4727,16 +4961,29 @@ impl PropAmmR2ProbeTableManager {
             }
         }
 
-        // 3. Identify target PropAMM edges that need incremental recompilation.
+        // 3. Identify target static + dynamic PropAMM edges that need incremental recompilation.
         let mut affected: Vec<String> = Vec::new();
-        for eid in &self.target_edge_ids {
-            if disabled.contains(eid) || removed.contains(eid) {
+        for eid in self
+            .target_edge_ids
+            .iter()
+            .chain(self.dynamic_observed_order.iter())
+        {
+            if removed.contains(eid) {
+                continue;
+            }
+            if disabled.contains(eid) && !self.dynamic_disabled_exempt.contains(eid) {
                 continue;
             }
             let prefix_invalidated = self
                 .prefix_edge_by_probe_edge
                 .get(eid)
-                .is_some_and(|p| changed.contains(p) || removed.contains(p) || disabled.contains(p));
+                .is_some_and(|p| changed.contains(p) || removed.contains(p) || disabled.contains(p))
+                || self
+                    .second_prefix_edge_by_probe_edge
+                    .get(eid)
+                    .is_some_and(|p| {
+                        changed.contains(p) || removed.contains(p) || disabled.contains(p)
+                    });
             let token_prefix_changed = self.leg_session.edge_meta(eid).is_some_and(|m| {
                 m.token_in != WETH_ADDRESS && changed_weth_prefix_tokens.contains(&m.token_in)
             });
@@ -4750,7 +4997,8 @@ impl PropAmmR2ProbeTableManager {
         }
 
         if !affected.is_empty() {
-            let (recompiled, used_map, audit) = self.compile_subset(&affected, snapshot);
+            let (recompiled, used_map, second_used_map, audit) =
+                self.compile_subset_with_policy(&affected, snapshot, false);
             let mut recompiled_by_id: HashMap<String, PropAmmR2ProbeSpec> = recompiled
                 .into_iter()
                 .map(|s| (s.edge_id.clone(), s))
@@ -4758,12 +5006,17 @@ impl PropAmmR2ProbeTableManager {
             for eid in &affected {
                 self.current_specs_by_edge.remove(eid);
                 self.prefix_edge_by_probe_edge.remove(eid);
+                self.second_prefix_edge_by_probe_edge.remove(eid);
                 self.current_failed_reasons.remove(eid);
                 if let Some(spec) = recompiled_by_id.remove(eid) {
                     self.current_specs_by_edge.insert(eid.clone(), spec);
                     if let Some(prefix_eid) = used_map.get(eid) {
                         self.prefix_edge_by_probe_edge
                             .insert(eid.clone(), prefix_eid.clone());
+                    }
+                    if let Some(p2) = second_used_map.get(eid) {
+                        self.second_prefix_edge_by_probe_edge
+                            .insert(eid.clone(), p2.clone());
                     }
                 }
             }
@@ -4783,6 +5036,141 @@ impl PropAmmR2ProbeTableManager {
     }
 }
 
+#[derive(Debug, Default)]
+struct ColdProbeDedupState {
+    scope_block_hash: B256,
+    in_flight: HashSet<String>,
+    done: HashSet<String>,
+}
+
+/// Single-flight off-hot-path cold R2 probe compiler (`C6.2`, `ADR-007`) running exclusively on
+/// `shared_bulk_pool()` (`mev-bulk-*` threads) so `HOT_POOL` and Tokio never stall while missing
+/// non-standby State-Stream / victim-touched / self-heal probes are compiled and registered via
+/// lock-free `R2OverlayCoordinator::register_probes` (`MergePreserveExisting`).
+pub struct SingleFlightBulkColdProbeCompiler {
+    probe_manager: Arc<Mutex<PropAmmR2ProbeTableManager>>,
+    r2_overlay: Arc<R2OverlayCoordinator>,
+    dedup: Arc<Mutex<ColdProbeDedupState>>,
+    enqueued_batches: Arc<AtomicU64>,
+    compiled_probes_total: Arc<AtomicU64>,
+    last_worker_thread_name: Arc<Mutex<String>>,
+}
+
+impl SingleFlightBulkColdProbeCompiler {
+    pub fn new(
+        probe_manager: Arc<Mutex<PropAmmR2ProbeTableManager>>,
+        r2_overlay: Arc<R2OverlayCoordinator>,
+    ) -> Self {
+        Self {
+            probe_manager,
+            r2_overlay,
+            dedup: Arc::new(Mutex::new(ColdProbeDedupState::default())),
+            enqueued_batches: Arc::new(AtomicU64::new(0)),
+            compiled_probes_total: Arc::new(AtomicU64::new(0)),
+            last_worker_thread_name: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn enqueued_batches(&self) -> u64 {
+        self.enqueued_batches.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn compiled_probes_total(&self) -> u64 {
+        self.compiled_probes_total.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn last_worker_thread_name(&self) -> String {
+        self.last_worker_thread_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl ColdProbeCompiler for SingleFlightBulkColdProbeCompiler {
+    fn enqueue_missing_probes(
+        &self,
+        snapshot: Arc<BlockSnapshot>,
+        missing_edge_ids: Vec<String>,
+        allow_disabled_overlay_edges: bool,
+    ) {
+        if missing_edge_ids.is_empty() {
+            return;
+        }
+        let block_hash = snapshot.block_hash;
+        let pending: Vec<String> = {
+            let mut guard = self.dedup.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.scope_block_hash != block_hash {
+                guard.scope_block_hash = block_hash;
+                guard.in_flight.clear();
+                guard.done.clear();
+            }
+            let mut batch = Vec::new();
+            for eid in missing_edge_ids {
+                if !eid.is_empty()
+                    && !guard.in_flight.contains(&eid)
+                    && !guard.done.contains(&eid)
+                {
+                    guard.in_flight.insert(eid.clone());
+                    batch.push(eid);
+                }
+            }
+            batch
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        self.enqueued_batches.fetch_add(1, Ordering::AcqRel);
+        let mgr = Arc::clone(&self.probe_manager);
+        let r2 = Arc::clone(&self.r2_overlay);
+        let dedup = Arc::clone(&self.dedup);
+        let compiled_counter = Arc::clone(&self.compiled_probes_total);
+        let last_thread = Arc::clone(&self.last_worker_thread_name);
+
+        shared_bulk_pool().spawn(move || {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            *last_thread.lock().unwrap_or_else(|p| p.into_inner()) = thread_name;
+
+            let is_current_head = r2.current_snapshot().block_hash == block_hash;
+            let specs = {
+                let mut guard = mgr.lock().unwrap_or_else(|p| p.into_inner());
+                if is_current_head {
+                    let (compiled, _audit) = guard.compile_and_record_dynamic_probes(
+                        &pending,
+                        snapshot.as_ref(),
+                        allow_disabled_overlay_edges,
+                    );
+                    compiled
+                } else {
+                    let _ =
+                        guard.record_dynamic_observed_edges(&pending, allow_disabled_overlay_edges);
+                    Vec::new()
+                }
+            };
+
+            if !specs.is_empty() && r2.current_snapshot().block_hash == block_hash {
+                let reg_audit = r2.register_probes(&specs);
+                compiled_counter.fetch_add(reg_audit.succeeded_edges as u64, Ordering::AcqRel);
+            }
+
+            let mut dguard = dedup.lock().unwrap_or_else(|p| p.into_inner());
+            for eid in pending {
+                dguard.in_flight.remove(&eid);
+                if dguard.scope_block_hash == block_hash {
+                    dguard.done.insert(eid);
+                }
+            }
+        });
+    }
+}
+
 /// Real Stage 2 production [`BlockHeadPricer`] wrapping [`L0EngineBlockPricer`] +
 /// [`L0PricingEngine`] with:
 /// - frozen `0.02 WETH` (`20_000_000_000_000_000` wei) reference input;
@@ -4799,7 +5187,7 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     live_mdbx_state_db: Option<Arc<StateDb>>,
     replay_logs_by_block: BTreeMap<u64, Vec<RawEthLog>>,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
-    probe_manager: Option<PropAmmR2ProbeTableManager>,
+    probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
     telemetry: Arc<UnifiedTelemetrySink>,
 }
 
@@ -4949,8 +5337,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             }
         }
 
-        let (prop_amm_r2_probes, pre_commit_failed_probes) = match self.probe_manager.as_mut() {
-            Some(mgr) => mgr.refresh_for_snapshot(next_snapshot, force_full_probe_rebuild),
+        let (prop_amm_r2_probes, pre_commit_failed_probes) = match self.probe_manager.as_ref() {
+            Some(mgr) => mgr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refresh_for_snapshot(next_snapshot, force_full_probe_rebuild),
             None => (Vec::new(), Vec::new()),
         };
 
@@ -5878,7 +6269,7 @@ fn build_production_block_pricer(
     pricing_state_keys: BTreeMap<String, String>,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     pool_state_cache: Arc<PoolStateCache>,
-    probe_manager: Option<PropAmmR2ProbeTableManager>,
+    probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
 ) -> Result<Box<dyn BlockHeadPricer>, String> {
     let has_topology = !boot.ready_report.topology.edges.is_empty();
     let has_continuation = !replay_deltas_by_block.is_empty()
@@ -6144,6 +6535,7 @@ fn build_production_opportunity_evaluator_with_shared(
     shared_revm: &SharedRevmBundle,
     route_compiler: Option<Arc<BackrunRouteCompiler>>,
     leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
+    cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>>,
 ) -> Result<(Arc<UnifiedOpportunityEvaluator>, bool), String> {
     let split_overrides = build_r3a_overrides_r12_clean(
         boot.safety_config.owner_address,
@@ -6199,6 +6591,10 @@ fn build_production_opportunity_evaluator_with_shared(
         base_r2_overrides: split_overrides.base_r2_overrides,
         base_r3a_overrides: split_overrides.base_r3a_overrides,
         required_code_bundle_ids: split_overrides.r3a_required_code_bundle_ids,
+        // C6.2: `build_shared_revm_core` unconditionally registers `"default_recorder"` on
+        // `shared_revm.revm_core`; wire it into all live R2 / victim / self-heal probe batches so
+        // BotVM v5 executes every probe's deterministic recorder target without reverting.
+        default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".to_string())),
         // P0-11: Leave `wallet_balance_wei: None` so `settlement.rs::resolve_wallet_balance`
         // ALWAYS reads real on-chain owner ETH balance via `revm_core.read_owner_eth_balance_inproc`.
         // `boot.safety_config.min_owner_eth_balance_wei` stays strictly the minimum balance floor!
@@ -6223,6 +6619,9 @@ fn build_production_opportunity_evaluator_with_shared(
         boot.selector_report.catalog.clone(),
     )
     .with_telemetry_sink(Arc::clone(&boot.telemetry));
+    if let Some(cold_compiler) = cold_probe_compiler {
+        evaluator = evaluator.with_cold_probe_compiler(cold_compiler);
+    }
 
     if !boot.ready_report.topology.edges.is_empty() {
         let extra_targets = boot
@@ -6343,6 +6742,7 @@ pub fn build_production_opportunity_evaluator(
         &shared_revm,
         route_compiler,
         leg_session,
+        None,
     )?;
     Ok(evaluator)
 }
@@ -6408,7 +6808,7 @@ pub fn build_production_runtime_components(
         _ => (None, None),
     };
 
-    let (probe_manager, registered_probe_audit) = match (
+    let (shared_probe_manager, registered_probe_audit) = match (
         boot.ready_report.loaded_runtime.as_ref(),
         leg_session.as_ref(),
     ) {
@@ -6423,10 +6823,19 @@ pub fn build_production_runtime_components(
                 boot.safety_config.owner_address,
                 l0_cfg.reference_weth_input,
             );
-            (Some(mgr), audit)
+            (Some(Arc::new(Mutex::new(mgr))), audit)
         }
         _ => (None, R2ProbeRegistrationAudit::default()),
     };
+
+    let cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>> = shared_probe_manager
+        .as_ref()
+        .map(|mgr| {
+            Arc::new(SingleFlightBulkColdProbeCompiler::new(
+                Arc::clone(mgr),
+                Arc::clone(&r2_overlay),
+            )) as Arc<dyn ColdProbeCompiler>
+        });
 
     // 5. Real L0 `ProductionBlockPricer` (`0.02 WETH` frozen reference input + atomic R2 probe refresh).
     let block_pricer = build_production_block_pricer(
@@ -6437,10 +6846,10 @@ pub fn build_production_runtime_components(
         pricing_state_keys,
         seed_outcome.replay_deltas_by_block,
         seed_outcome.pool_state_cache,
-        probe_manager,
+        shared_probe_manager,
     )?;
 
-    // 6. Production `WaveSink` + concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider).
+    // 6. Production `WaveSink` + concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider + ColdProbeCompiler).
     let built_sink =
         build_production_wave_sink_with_env(cfg, boot, Arc::clone(&r2_overlay), &ProcessEnv)?;
     let (evaluator, claim_provider_attached) = build_production_opportunity_evaluator_with_shared(
@@ -6449,6 +6858,7 @@ pub fn build_production_runtime_components(
         &shared_revm,
         route_compiler,
         leg_session,
+        cold_probe_compiler,
     )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
@@ -9440,5 +9850,168 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c62_single_flight_cold_probe_compiler_warms_non_standby_disabled_edges_on_bulk_pool_and_respects_cap()
+    {
+        let venues_dir = selector_native_venues_dir();
+        let mut base_rt = (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+        // Convert the PropAMM edge to NON-standby (matching the 246 live Bombora/Titan-EU edges!)
+        // and remove it from initial `standby_edge_keys` / `standby_edges_by_pool` so startup
+        // registration starts with 0 probes!
+        let dyn_edge_id = "edge:propamm:0x9908fc8b:weth-usdc".to_string();
+        base_rt.topology.standby_edge_keys.clear();
+        base_rt.topology.standby_edges_by_pool.clear();
+        base_rt.topology.verified_call_targets.clear();
+        for m in &mut base_rt.topology.edge_meta {
+            m.is_standby = false;
+        }
+        // Also populate 4,200 dummy topology IDs to test the 4,096 FIFO eviction cap cleanly.
+        let mut all_edges = base_rt.topology.static_topology.edges.clone();
+        let mut cap_ids = Vec::with_capacity(4_200);
+        for i in 0..4_200usize {
+            let id = format!("edge:cap-test:{i}");
+            cap_ids.push(id.clone());
+            all_edges.push(StaticEdgeRecord {
+                edge_id: id,
+                pool_address: Address::repeat_byte(0x55),
+                token_in: WETH_ADDRESS,
+                token_out: Address::repeat_byte(0x66),
+                instance_key: format!("cap:{i}"),
+                state_resource_key: format!("cap:{i}"),
+                conflict_resources: vec![format!("cap:{i}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            });
+        }
+        base_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "c62-cap-fp",
+            B256::repeat_byte(0x42),
+            all_edges,
+        );
+        let ready_rt = Arc::new(base_rt);
+
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        // Simulate base-chain L0 cold-start marking the live PropAMM edge in `disabled_edge_ids`
+        // (because PropAMM contracts revert on base state before State-Stream `stateDiff`!).
+        let h100 = B256::repeat_byte(0xaa);
+        let snap100 = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: h100,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_200_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&ready_rt.topology.static_topology),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 100,
+                block_hash: h100,
+                disabled_edge_ids: BTreeSet::from([dyn_edge_id.clone()]),
+                ..QuoteOverlay::default()
+            }),
+        });
+        let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap100)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(store));
+        let (mgr, init_audit) = compile_and_register_prop_amm_r2_probes(
+            &r2,
+            &ready_rt,
+            &leg_session,
+            &snap100,
+            exec,
+            owner,
+            U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI),
+        );
+        assert_eq!(init_audit.succeeded_edges, 0);
+        assert_eq!(r2.registered_probe_count(), 0);
+
+        let shared_mgr = Arc::new(Mutex::new(mgr));
+        let cold_compiler =
+            SingleFlightBulkColdProbeCompiler::new(Arc::clone(&shared_mgr), Arc::clone(&r2));
+
+        // Enqueue the same missing base-disabled non-standby edge TWICE concurrently:
+        // Single-flight dedup must enqueue strictly 1 BULK_POOL batch!
+        cold_compiler.enqueue_missing_probes(Arc::clone(&snap100), vec![dyn_edge_id.clone()], true);
+        cold_compiler.enqueue_missing_probes(Arc::clone(&snap100), vec![dyn_edge_id.clone()], true);
+        assert_eq!(
+            cold_compiler.enqueued_batches(),
+            1,
+            "single-flight dedup must coalesce duplicate in-flight cold probe requests"
+        );
+
+        // Wait up to 3s for BULK_POOL worker to register the probe lock-free via MergePreserveExisting.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while r2.registered_probe_count() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            r2.registered_probe_count(),
+            1,
+            "cold probe compiler must register missing disabled non-standby PropAMM edge on r2_overlay"
+        );
+        assert!(
+            r2.load_registered_probes().contains_key(&dyn_edge_id),
+            "compiled probe must match dyn_edge_id"
+        );
+        assert_eq!(cold_compiler.compiled_probes_total(), 1);
+        assert!(
+            cold_compiler.last_worker_thread_name().starts_with("mev-bulk-"),
+            "cold probe compilation MUST execute strictly on mev-bulk-* threads, got '{}'",
+            cold_compiler.last_worker_thread_name()
+        );
+
+        // Next block cutover (block 101, STILL disabled on base chain!): `refresh_for_snapshot`
+        // MUST retain the dynamically observed overlay PropAMM probe warm across cutover!
+        let h101 = B256::repeat_byte(0xbb);
+        let snap101 = Arc::new(BlockSnapshot {
+            execution_epoch: 2,
+            graph_generation: 2,
+            block_number: 101,
+            block_hash: h101,
+            parent_hash: h100,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 101,
+                block_hash: h101,
+                disabled_edge_ids: BTreeSet::from([dyn_edge_id.clone()]),
+                ..QuoteOverlay::default()
+            }),
+            ..(*snap100).clone()
+        });
+        let (specs101, _) = shared_mgr
+            .lock()
+            .unwrap()
+            .refresh_for_snapshot(&snap101, false);
+        assert!(
+            specs101.iter().any(|s| s.edge_id == dyn_edge_id),
+            "dynamically observed live PropAMM edge must stay warm across block cutover even when base-disabled"
+        );
+
+        // Cap test: recording 4,200 dynamic edges must enforce `MAX_DYNAMIC_OBSERVED_PROBE_EDGES = 4,096`.
+        let mut mgr_guard = shared_mgr.lock().unwrap();
+        let _ = mgr_guard.record_dynamic_observed_edges(&cap_ids, true);
+        assert_eq!(
+            mgr_guard.dynamic_observed_count(),
+            MAX_DYNAMIC_OBSERVED_PROBE_EDGES,
+            "dynamic observed probe set must be strictly capped at 4,096"
+        );
     }
 }
