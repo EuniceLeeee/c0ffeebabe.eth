@@ -8,8 +8,10 @@
 //! - `P0-C2`: `expand_related_edge_ids` preserving fresh positive quotes, passive physical-resource
 //!   exclusion, and `(instanceKey, tokenIn, tokenOut)` dedup BEFORE `maxProbeEdges` cap
 //! - `P0-C5`: Bidirectional transient `extraMarks` derivation (BANNED `val_float = 1.0`,
-//!   `DroppedUnvalued` exclusion), non-WETH `decimals`-accurate WETH conversion,
-//!   `min(in_weth) * min(depth_score)` skipping missing `depth_score`, Curve `extraResourcePools`
+//!   `DroppedUnvalued` exclusion), non-WETH `decimals`-accurate WETH conversion, Curve `extraResourcePools`
+//! - `D1-F` (replaces `R-24`): Capacity & Depth Zero-Influence Invariant — ALL single-sided capacity,
+//!   two-sided capacity, `depth_score`, `capacity * spread`, and `has_capacity` ranking influence are
+//!   permanently removed from BOTH ordinary candidates AND injected incumbent routes
 //! - `P0-B2` / `P0-B7` / `P0-C7`: Unified `pool_set_key` (`instanceKey`), independent 4-hop
 //!   `in_bucket_rank` bucket, post-dedup Seat #1 incumbent lock, `fine_top_k = 28` when
 //!   `multi_cycle_packing_enabled == true`
@@ -58,9 +60,6 @@ pub const PER_SUBSCRIPT_DISPATCH_OVERHEAD: u64 = 8_000;
 
 /// Dynamic WETH `0x17` sweep gas overhead (`coinbase-bribe.ts`).
 pub const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD: u64 = 65_000;
-
-/// Maximum depth multiplier clamp (`victim-evaluator.ts:L2900`).
-pub const MAX_DEPTH_SCORE_MULTIPLIER: u64 = 100_000;
 
 /// Prefix identifying read-only execution resources skipped when `include_execution_resources == false`.
 pub const EXECUTION_RESOURCE_PREFIX: &str = "execution-resource:";
@@ -164,7 +163,8 @@ pub struct EdgeTopologyRecord {
     pub resources: Vec<String>,
     /// Complete conflict resource set including primary pool + Curve `extraResourcePools`.
     pub conflict_resources: Vec<String>,
-    /// Optional liquidity/activity score (`tokenEdge.score`).
+    /// Retired under `D1-F`: ignored completely; NEVER influences filtering, tie-breaking,
+    /// seat admission, or ordering. Retained solely for struct/wire compatibility.
     pub depth_score: Option<f64>,
     /// Whether this edge leaves a standing position (excluded from transient mark derivation).
     pub leaves_standing_position: bool,
@@ -849,7 +849,7 @@ pub fn evaluate_overlay_edge_valuation(
 }
 
 // ============================================================================
-// 3. Decimals-Accurate WETH Conversion, Capacity Scoring & Seat Prep (`P0-B2/B7/C5/C7`)
+// 3. Decimals-Accurate WETH Conversion & Pure-Spread Seat Prep (`D1-F`, `P0-B2/B7/C5/C7`)
 //    (Feeds INTO and consumes FROM existing `closure::select_r3a_seats` — ZERO duplication!)
 // ============================================================================
 
@@ -944,19 +944,12 @@ pub fn value_token_via_path_to_weth(
     biguint_to_u256_checked(&cur)
 }
 
-/// R-24: Authoritative two-sided min-depth cycle capacity valuation (`D3`, `P0-C5`).
+/// Retired under `D1-F` (replaces `R-24`): capacity & depth ranking have been completely removed
+/// from candidate preparation and seat selection.
 ///
-/// Key invariants:
-/// 1. Prefers current-frame active/overlay quote over base quote per leg.
-/// 2. If any leg carries a zero input OR zero output quote, returns `0` immediately.
-/// 3. Values BOTH `in_weth = value(token_in, amount_in)` AND `out_weth = value(token_out, amount_out)`,
-///    taking `leg_weth = min(in_weth, out_weth)` whenever both sides have marks (falling back to
-///    whichever side is marked if only one side has a mark). If a marked leg floor-converts to `0`,
-///    returns `0` immediately — NEVER falls back to the deep side of a dust zombie pool!
-/// 4. Folds `min_positive_depth` ONLY across legs with valid `leg_weth > 0` AND `Some(score)` where
-///    `score.is_finite() && score > 0.0` — **SKIPS** missing (`None`), `NaN`, or `<= 0` scores.
-/// 5. Multiplies `bottleneck_weth * clamp(trunc(min_positive_depth), 1, 100_000)` (or `* 1`
-///    only when NO leg in the cycle had a positive `depth_score`).
+/// Retained solely as a zero-returning compatibility export for crate-root re-export stability;
+/// NEVER called by seat selection and ALWAYS returns `0` regardless of quotes, marks, or
+/// `depth_score`.
 pub fn estimate_cycle_two_sided_capacity_weth(
     edge_ids: &[String],
     index: &EdgeTopologyIndex,
@@ -965,100 +958,15 @@ pub fn estimate_cycle_two_sided_capacity_weth(
     token_marks: &BTreeMap<Address, TokenMarkRate>,
     weth_address: Address,
 ) -> BigUint {
-    let mut bottleneck: Option<U256> = None;
-    let mut min_positive_score: Option<f64> = None;
-
-    for eid in edge_ids {
-        let Some(edge_rec) = index.get_edge(eid) else {
-            continue;
-        };
-        let Some((amt_in, amt_out)) = active_quotes
-            .get(eid)
-            .or_else(|| base_quotes.get(eid))
-            .copied()
-        else {
-            continue;
-        };
-        if amt_in.is_zero() || amt_out.is_zero() {
-            return BigUint::from(0u32);
-        }
-        let in_weth = convert_token_amount_to_weth_wei(
-            edge_rec.token_in,
-            amt_in,
-            token_marks.get(&edge_rec.token_in),
-            weth_address,
-        );
-        let out_weth = convert_token_amount_to_weth_wei(
-            edge_rec.token_out,
-            amt_out,
-            token_marks.get(&edge_rec.token_out),
-            weth_address,
-        );
-        let leg_weth_opt = match (in_weth, out_weth) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(leg_weth) = leg_weth_opt else {
-            continue;
-        };
-        if leg_weth.is_zero() {
-            return BigUint::from(0u32);
-        }
-        bottleneck = Some(match bottleneck {
-            None => leg_weth,
-            Some(cur) => cur.min(leg_weth),
-        });
-        if let Some(score) = edge_rec.depth_score {
-            if score.is_finite() && score > 0.0 {
-                min_positive_score = Some(match min_positive_score {
-                    None => score,
-                    Some(cur) => cur.min(score),
-                });
-            }
-        }
-    }
-
-    let Some(bn) = bottleneck else {
-        return BigUint::from(0u32);
-    };
-    let depth_multiplier = match min_positive_score {
-        Some(s) => {
-            let truncated = s.trunc();
-            if truncated >= MAX_DEPTH_SCORE_MULTIPLIER as f64 {
-                MAX_DEPTH_SCORE_MULTIPLIER
-            } else if truncated <= 1.0 {
-                1u64
-            } else {
-                truncated as u64
-            }
-        }
-        None => 1u64,
-    };
-    u256_to_biguint(bn) * BigUint::from(depth_multiplier)
-}
-
-/// Compatibility alias delegating unconditionally to mandatory R-24 two-sided capacity valuation
-/// ([`estimate_cycle_two_sided_capacity_weth`]) so NO caller can ever accidentally obtain
-/// one-sided valuation (`D3`).
-#[inline]
-pub fn estimate_cycle_capacity_weth(
-    edge_ids: &[String],
-    index: &EdgeTopologyIndex,
-    active_quotes: &HashMap<String, (U256, U256)>,
-    base_quotes: &HashMap<String, (U256, U256)>,
-    token_marks: &BTreeMap<Address, TokenMarkRate>,
-    weth_address: Address,
-) -> BigUint {
-    estimate_cycle_two_sided_capacity_weth(
+    let _ = (
         edge_ids,
         index,
         active_quotes,
         base_quotes,
         token_marks,
         weth_address,
-    )
+    );
+    BigUint::from(0u32)
 }
 
 /// Computes the unified `pool_set_key` matching TS `instanceKey` (`victim-evaluator.ts:L2792-L2795`, `P0-C7`).
@@ -1308,6 +1216,7 @@ pub struct PreparedSeatCandidate {
     pub edge_ids: Vec<String>,
     pub pool_set_key: String,
     pub spread_bps: f64,
+    /// Retired under `D1-F`: always `0`; ignored completely during seat selection.
     pub capacity_weth: BigUint,
     pub pre_filter_reason: Option<SeatFilterReason>,
     pub hops: usize,
@@ -1323,7 +1232,9 @@ pub struct R3aSeatPrepInput<'a> {
     pub index: &'a EdgeTopologyIndex,
     pub active_quotes: &'a HashMap<String, (U256, U256)>,
     pub base_quotes: &'a HashMap<String, (U256, U256)>,
+    /// Retained for source compatibility; ignored for seat ranking under `D1-F`.
     pub token_marks: &'a BTreeMap<Address, TokenMarkRate>,
+    /// Retained for source compatibility; ignored for seat ranking under `D1-F`.
     pub weth_address: Address,
     pub disabled_edge_ids: &'a BTreeSet<String>,
     pub rejected_pool_instance_keys: &'a HashSet<String>,
@@ -1335,12 +1246,13 @@ pub struct R3aSeatPrepInput<'a> {
     pub requested_fine_top_k: Option<usize>,
 }
 
-/// Complete prepared payload feeding directly INTO `closure::select_r3a_seats` (`P0-B2`, `P0-B7`, `P0-C5`, `P0-C7`).
+/// Complete prepared payload feeding directly INTO `closure::select_r3a_seats` (`D1-F`, `P0-B2`, `P0-B7`, `P0-C7`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedR3aSeatSelection {
     pub candidates: Vec<PreparedSeatCandidate>,
     pub max_cycles: usize,
     pub distinct_scan_cap: usize,
+    /// Retired under `D1-F`: always `false`; ignored completely during seat selection.
     pub has_capacity: bool,
     pub fine_top_k: usize,
     pub incumbent_route_keys: Vec<String>,
@@ -1349,15 +1261,19 @@ pub struct PreparedR3aSeatSelection {
     pub post_dedup_distinct_count: usize,
 }
 
-/// Prepares ranked candidates, unified `pool_set_key`s, `min(in_weth) * min(depth_score)` capacities,
-/// `fine_top_k`, and **post-dedup** Seat #1 incumbent synthesis to feed directly INTO
-/// `closure::select_r3a_seats` (ZERO duplication of `select_r3a_seats`!).
+/// Prepares ranked candidates, unified `pool_set_key`s, `fine_top_k`, and **post-dedup** Seat #1
+/// incumbent synthesis to feed directly INTO `closure::select_r3a_seats` (ZERO duplication of
+/// `select_r3a_seats` and ZERO capacity/depth influence under `D1-F`!).
 ///
 /// Key `P0-B7` guarantee: checks whether `incumbent_route_edge_ids` survived same-pool dedup
 /// **AFTER** `pool_set_key` deduplication and pre-filter checks. If the incumbent was absent OR
 /// shadowed by another route sharing the same `pool_set_key`, synthesizes `synthesized_incumbent`
 /// so `closure::select_r3a_seats` pins it directly to Seat #1 (`-1` sentinel)!
 pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSeatSelection {
+    // D1-F: token_marks, weth_address, and EdgeTopologyRecord::depth_score have ZERO influence
+    // on candidate filtering, tie-breaking, seat admission, or ordering.
+    let _ = (input.token_marks, input.weth_address);
+
     let scan_cap = if input.distinct_scan_cap == 0 {
         usize::MAX
     } else {
@@ -1380,14 +1296,6 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
 
     for (idx, cand) in input.ranked_candidates.iter().enumerate() {
         let pool_set_key = compute_pool_set_key(&cand.edge_ids, input.index);
-        let capacity_weth = estimate_cycle_two_sided_capacity_weth(
-            &cand.edge_ids,
-            input.index,
-            input.active_quotes,
-            input.base_quotes,
-            input.token_marks,
-            input.weth_address,
-        );
         let pre_filter_reason = input.pre_filter_reasons.get(idx).copied().flatten().or_else(|| {
             (!input.rejected_pool_instance_keys.is_empty() && cand.edge_ids.iter().any(|eid| {
                 input.index.get_edge(eid).is_some_and(|edge| rejected_static(eid, edge))
@@ -1409,7 +1317,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
             edge_ids: cand.edge_ids.clone(),
             pool_set_key,
             spread_bps: cand.spread_bps,
-            capacity_weth,
+            capacity_weth: BigUint::from(0u32),
             pre_filter_reason,
             hops: cand.hops,
             in_bucket_rank: cand.in_bucket_rank,
@@ -1474,19 +1382,11 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
                 };
                 let inc_vec = inc_edges.to_vec();
                 let inc_pool_set_key = compute_pool_set_key(&inc_vec, input.index);
-                let inc_capacity = estimate_cycle_two_sided_capacity_weth(
-                    &inc_vec,
-                    input.index,
-                    input.active_quotes,
-                    input.base_quotes,
-                    input.token_marks,
-                    input.weth_address,
-                );
                 synthesized_incumbent = Some(PreparedSeatCandidate {
                     edge_ids: inc_vec,
                     pool_set_key: inc_pool_set_key,
                     spread_bps: spot_bps,
-                    capacity_weth: inc_capacity,
+                    capacity_weth: BigUint::from(0u32),
                     pre_filter_reason: None,
                     hops: inc_edges.len(),
                     in_bucket_rank: 1,
@@ -1505,7 +1405,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
         candidates: prepared,
         max_cycles: input.max_cycles,
         distinct_scan_cap: input.distinct_scan_cap,
-        has_capacity: true,
+        has_capacity: false,
         fine_top_k,
         incumbent_route_keys,
         synthesized_incumbent,
@@ -2695,7 +2595,7 @@ mod tests {
             (raw_2500_usdc, U256::from(1_010_000_000_000_000_000u128)),
         );
 
-        let cap = estimate_cycle_capacity_weth(
+        let cap = estimate_cycle_two_sided_capacity_weth(
             &["e_a".to_string(), "e_b".to_string()],
             &index,
             &quotes,
@@ -2703,8 +2603,8 @@ mod tests {
             &marks,
             weth(),
         );
-        // min(2 WETH, 1 WETH) = 1 WETH; min(skipped None, 400) = 400 -> 400 WETH!
-        assert_eq!(cap, BigUint::from(400_000_000_000_000_000_000u128));
+        // D1-F: retired capacity helper unconditionally returns 0 regardless of quotes/depth_score!
+        assert_eq!(cap, BigUint::from(0u32));
 
         // 3. Independent 4-hop in_bucket_rank bucket (NEVER mixes 5-6 hops into 4-hop bucket!)
         let ranked = bucket_and_rank_enumerated_cycles(
@@ -2808,9 +2708,24 @@ mod tests {
             "multi_cycle_packing_enabled=true MUST keep fine_top_k=28!"
         );
         assert_eq!(resolve_r3a_fine_top_k(false, None), 3);
+        assert!(!prep.has_capacity, "D1-F: has_capacity must always be false");
+        assert!(
+            prep.candidates
+                .iter()
+                .all(|c| c.capacity_weth == BigUint::from(0u32)),
+            "D1-F: ordinary candidate capacity_weth must always be 0"
+        );
         assert!(
             prep.synthesized_incumbent.is_some(),
             "incumbent shadowed by same-pool dedup MUST be synthesized post-dedup!"
+        );
+        assert_eq!(
+            prep.synthesized_incumbent
+                .as_ref()
+                .expect("synth")
+                .capacity_weth,
+            BigUint::from(0u32),
+            "D1-F: synthesized incumbent capacity_weth must always be 0"
         );
         assert_eq!(prep.candidates[0].pool_set_key, "pool_a|pool_b");
 
@@ -3143,7 +3058,7 @@ mod tests {
             other => panic!("P0-03: expected Admitted for valid-raw-quote T3 edge, got {other:?}"),
         }
 
-        // Depth score edge cases: skips NaN and 0.0, uses trunc(250.9) = 250, and clamps 999_999 to 100_000
+        // D1-F: retired capacity helper ignores depth_score completely and always returns 0
         let mut all_marks = base_marks;
         all_marks.extend(extra);
         let mut qmap = HashMap::new();
@@ -3164,7 +3079,7 @@ mod tests {
             (U256::from(8_000u64), U256::from(2_000u64)),
         );
 
-        let cap_skip = estimate_cycle_capacity_weth(
+        let cap_zero = estimate_cycle_two_sided_capacity_weth(
             &["w_t1".into(), "t1_t2".into(), "t2_t1".into(), "t1_w".into()],
             &index,
             &qmap,
@@ -3172,21 +3087,9 @@ mod tests {
             &all_marks,
             weth(),
         );
-        // Every leg has in_weth = 1000; valid depth scores are [250.9, 999_999.0] -> min = 250!
-        assert_eq!(cap_skip, BigUint::from(250_000u64));
+        assert_eq!(cap_zero, BigUint::from(0u32));
 
-        // Only clamped score 999_999.0 -> clamped to 100_000!
-        let cap_clamped = estimate_cycle_capacity_weth(
-            &["t2_t1".into()],
-            &index,
-            &qmap,
-            &HashMap::new(),
-            &all_marks,
-            weth(),
-        );
-        assert_eq!(cap_clamped, BigUint::from(100_000_000u64));
-
-        // 8-decimal WBTC and hop-by-hop valuation floor division
+        // 8-decimal WBTC and hop-by-hop valuation floor division (real valuation preserved 100%!)
         let wbtc_rate = token_rate_from_weth_price_with_decimals(
             U256::from(30_000_000_000_000_000_000u128), // 30 WETH per 1 WBTC
             8,

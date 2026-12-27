@@ -25,13 +25,19 @@ use alloy_primitives::{address, Address, U256};
 use flate2::read::GzDecoder;
 use mev_contracts::clock::{RuntimeClock, SystemClock, VirtualClock};
 use mev_contracts::recording_facts::RecordedEnumTableStatus;
-use mev_graph_enum::closure::canonical_cycle_route_key;
-use mev_graph_enum::econ_rules::{biguint_ratio_f64, EdgeQuote, TokenMarkRate};
+use mev_graph_enum::closure::{
+    canonical_cycle_route_key, select_r3a_seats, select_r3a_seats_with_pure_hop_floors,
+    R3aFilterReason, R3aSeatCandidateInput, R3aSeatSelectionConfig,
+};
+use mev_graph_enum::econ_rules::{
+    biguint_ratio_f64, compute_pool_set_key, EdgeQuote, EdgeTopologyIndex, EdgeTopologyRecord,
+    TokenMarkRate,
+};
 use mev_graph_enum::{
-    FrameOverlayInput, UnifiedEdgeSpec, UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery,
-    UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelector, UnifiedTableBuildInput,
-    DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP,
-    DEFAULT_UNIFIED_SCAN_CAP,
+    FrameOverlayInput, UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel, UnifiedEnumMode,
+    UnifiedEnumQuery, UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelector,
+    UnifiedTableBuildInput, DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS,
+    DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 use num_bigint::BigUint;
 use serde_json::Value;
@@ -908,14 +914,28 @@ fn load_delta_file(path: &Path) -> Result<ExtractedDelta, String> {
 // ============================================================================
 
 #[derive(Debug, Clone)]
+struct RecordedStage0EnumCand {
+    edge_ids: Vec<String>,
+    merged_rank: usize,
+    spread_bps: f64,
+    filter_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct Stage0WinningFrame {
     parent_block: u64,
+    target_block: u64,
     seq: u64,
     stream_name: String,
     received_at_ms: u64,
-    /// Core enumerated winning cycle(s) matching `winningWave` (accounts for tail-swap / multi-cycle).
+    /// Full `winningWave.edgeIds` (may contain 2 disjoint cycles for 0x16 packs or a tail swap).
+    winning_wave_edges: Vec<String>,
+    /// Core enumerated winning cycle matching `winningWave`.
     baseline_winning_cycle_edges: Vec<String>,
     baseline_winning_spread_bps: f64,
+    gross_profit_wei: String,
+    expected_net_profit_wei: String,
+    recorded_enum_candidates: Vec<RecordedStage0EnumCand>,
     r2_positive_quotes: Vec<EdgeQuote>,
     r2_failed_or_zero_edges: BTreeSet<String>,
     enum_table_admitted_active: BTreeSet<String>,
@@ -1056,9 +1076,17 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
                     continue;
                 };
                 let parent_block = obj["parentBlock"].as_u64().unwrap_or(0);
+                let target_block = obj["targetBlock"]
+                    .as_u64()
+                    .unwrap_or_else(|| parent_block.saturating_add(1));
                 let seq = obj["seq"].as_u64().unwrap_or(0);
                 let stream_name = obj["streamName"].as_str().unwrap_or("").to_string();
                 let received_at_ms = obj["receivedAtMs"].as_u64().unwrap_or(1_798_000_000_000);
+                let gross_profit_wei = ww["grossProfitWei"].as_str().unwrap_or("0").to_string();
+                let expected_net_profit_wei = ww["expectedNetProfitWei"]
+                    .as_str()
+                    .unwrap_or("0")
+                    .to_string();
                 let winning_wave_edges: Vec<String> = ww["edgeIds"]
                     .as_array()
                     .map(|arr| {
@@ -1105,10 +1133,13 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
                 }
 
                 // Resolve exact baseline winning cycle (exact match or core subset when tail-swap appended)
+                // and preserve the full recorded `enumCandidates` array for U1-G6 analysis.
                 let mut baseline_winning_cycle_edges = winning_wave_edges.clone();
                 let mut baseline_winning_spread_bps = 0.0f64;
                 let mut matched_exact = false;
+                let mut recorded_enum_candidates = Vec::new();
                 if let Some(cands) = rf["enumCandidates"].as_array() {
+                    recorded_enum_candidates.reserve(cands.len());
                     for c in cands {
                         let eids: Vec<String> = c["edgeIds"]
                             .as_array()
@@ -1120,6 +1151,12 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
                             .unwrap_or_default();
                         let ck = canonical_cycle_route_key(&eids);
                         let sp = c["spreadBps"].as_f64().unwrap_or(0.0);
+                        recorded_enum_candidates.push(RecordedStage0EnumCand {
+                            edge_ids: eids.clone(),
+                            merged_rank: c["mergedRank"].as_u64().unwrap_or(0) as usize,
+                            spread_bps: sp,
+                            filter_reason: c["filterReason"].as_str().map(str::to_string),
+                        });
                         if ck == ww_key {
                             baseline_winning_cycle_edges = eids;
                             baseline_winning_spread_bps = sp;
@@ -1136,11 +1173,16 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
 
                 winning_frames.push(Stage0WinningFrame {
                     parent_block,
+                    target_block,
                     seq,
                     stream_name,
                     received_at_ms,
+                    winning_wave_edges,
                     baseline_winning_cycle_edges,
                     baseline_winning_spread_bps,
+                    gross_profit_wei,
+                    expected_net_profit_wei,
+                    recorded_enum_candidates,
                     r2_positive_quotes,
                     r2_failed_or_zero_edges,
                     enum_table_admitted_active,
@@ -2129,11 +2171,11 @@ fn stage4_2_blockscan_unified_kernel_100pct_recall_and_oracle_parity() {
 }
 
 // ============================================================================
-// Stage 4.3 Fact Gate: 28-Seat Selection Recall + R-24 Capacity + Incumbent Preservation
+// Stage 4.3 Fact Gate: 28-Seat Selection Recall (D1-F Pure-Spread) + Live 7/5 vs 12/5 A/B
 // ============================================================================
 
 #[test]
-fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
+fn stage4_3_unified_28_seat_selection_recall_d1_f_pure_spread_and_incumbent() {
     let fix = load_stage0_fixture();
     let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
     for wf in &fix.winning_frames {
@@ -2141,12 +2183,18 @@ fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
     }
 
     let mut recalled_in_search = 0usize;
-    let mut direct_in_28 = 0usize;
-    let mut replaced_pending_r3a_net_profit_check = 0usize;
+    let mut direct_in_28_12_5 = 0usize;
+    let mut direct_in_28_12_5_no_inc = 0usize;
+    let mut direct_in_28_7_5 = 0usize;
+    let mut direct_in_28_7_5_no_inc = 0usize;
+    let mut replaced_12_5 = 0usize;
     let mut missed = 0usize;
     let mut total_checked = 0usize;
     let mut incumbent_pinned_verified = 0usize;
     let mut hop_counts = [0usize; 7];
+    let mut displaced_12_5_details: Vec<String> = Vec::new();
+    let mut displaced_7_5_details: Vec<String> = Vec::new();
+    let mut seq970_986_live_report: Vec<String> = Vec::new();
 
     for (block_num, frames) in &frames_by_block {
         let table = get_or_build_block_table(fix, *block_num);
@@ -2209,7 +2257,7 @@ fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
                 .iter()
                 .any(|c| canonical_cycle_route_key(&c.edge_ids) == target_key);
 
-            let sel = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            let base_req = UnifiedSeatSelectionRequest {
                 cycles: &enum_res.cycles,
                 index: table.topology_index(),
                 active_quotes: &ov.active_quote_map,
@@ -2225,21 +2273,30 @@ fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
                 distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
                 multi_cycle_packing_enabled: true,
                 requested_fine_top_k: Some(DEFAULT_UNIFIED_MAX_SEATS),
-                use_two_sided_capacity: true,
-            });
+                use_two_sided_capacity: false,
+            };
+            let sel_12_5 = UnifiedSeatSelector::select(&base_req);
+            let sel_7_5 = UnifiedSeatSelector::select_with_pure_hop_floors(&base_req, 7, 5);
+            let no_inc_req = UnifiedSeatSelectionRequest {
+                incumbent_route_edge_ids: None,
+                ..base_req
+            };
+            let sel_12_5_no_inc = UnifiedSeatSelector::select(&no_inc_req);
+            let sel_7_5_no_inc =
+                UnifiedSeatSelector::select_with_pure_hop_floors(&no_inc_req, 7, 5);
 
-            assert!(sel.finalized.selected_seats.len() <= DEFAULT_UNIFIED_MAX_SEATS);
-            assert_eq!(sel.finalized.fine_top_k, DEFAULT_UNIFIED_MAX_SEATS);
+            assert!(sel_12_5.finalized.selected_seats.len() <= DEFAULT_UNIFIED_MAX_SEATS);
+            assert_eq!(sel_12_5.finalized.fine_top_k, DEFAULT_UNIFIED_MAX_SEATS);
 
             // Verify incumbent preservation when prior block winner was valid & non-disabled!
             if let Some(ref prev) = prior_winner {
-                if !sel.incumbent_explicitly_invalidated
+                if !sel_12_5.incumbent_explicitly_invalidated
                     && prev
                         .iter()
                         .all(|e| ov.active_quote_map.contains_key(e) || table.base_quote(e).is_some())
                 {
                     assert_eq!(
-                        sel.finalized.incumbent_seat_index,
+                        sel_12_5.finalized.incumbent_seat_index,
                         Some(0),
                         "incumbent must be pinned to Seat #1 when valid"
                     );
@@ -2247,20 +2304,58 @@ fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
                 }
             }
 
-            // Honest 4-category reporting (`D1-I` / `P0-6`): NEVER claim "dominated" by
-            // spread/capacity alone without an R3a net-profit proof!
+            if wf.target_block == 26_708_661
+                && wf.stream_name == "titan-eu"
+                && (wf.seq == 970 || wf.seq == 986)
+            {
+                let h12 = sel_12_5.contains_selected_route(&wf.baseline_winning_cycle_edges);
+                let h12_ni =
+                    sel_12_5_no_inc.contains_selected_route(&wf.baseline_winning_cycle_edges);
+                let h7 = sel_7_5.contains_selected_route(&wf.baseline_winning_cycle_edges);
+                let h7_ni =
+                    sel_7_5_no_inc.contains_selected_route(&wf.baseline_winning_cycle_edges);
+                seq970_986_live_report.push(format!(
+                    "tb={} stream={} seq={} in_search={} 12/5(inc={},no_inc={}) 7/5(inc={},no_inc={})",
+                    wf.target_block, wf.stream_name, wf.seq, in_search, h12, h12_ni, h7, h7_ni
+                ));
+            }
+
             if in_search {
                 recalled_in_search += 1;
-                if sel.contains_selected_route(&wf.baseline_winning_cycle_edges) {
-                    direct_in_28 += 1;
+                if sel_12_5.contains_selected_route(&wf.baseline_winning_cycle_edges) {
+                    direct_in_28_12_5 += 1;
                 } else {
                     assert!(
-                        !sel.finalized.selected_seats.is_empty(),
+                        !sel_12_5.finalized.selected_seats.is_empty(),
                         "Stage 4.3 FAIL: empty seat list on block {} seq {}",
                         wf.parent_block,
                         wf.seq
                     );
-                    replaced_pending_r3a_net_profit_check += 1;
+                    replaced_12_5 += 1;
+                    displaced_12_5_details.push(format!(
+                        "tb={} {} seq={} hops={}",
+                        wf.target_block,
+                        wf.stream_name,
+                        wf.seq,
+                        wf.baseline_winning_cycle_edges.len()
+                    ));
+                }
+                if sel_12_5_no_inc.contains_selected_route(&wf.baseline_winning_cycle_edges) {
+                    direct_in_28_12_5_no_inc += 1;
+                }
+                if sel_7_5.contains_selected_route(&wf.baseline_winning_cycle_edges) {
+                    direct_in_28_7_5 += 1;
+                } else {
+                    displaced_7_5_details.push(format!(
+                        "tb={} {} seq={} hops={}",
+                        wf.target_block,
+                        wf.stream_name,
+                        wf.seq,
+                        wf.baseline_winning_cycle_edges.len()
+                    ));
+                }
+                if sel_7_5_no_inc.contains_selected_route(&wf.baseline_winning_cycle_edges) {
+                    direct_in_28_7_5_no_inc += 1;
                 }
             } else {
                 missed += 1;
@@ -2272,15 +2367,28 @@ fn stage4_3_unified_28_seat_selection_recall_r24_capacity_and_incumbent() {
     assert_eq!(total_checked, 215);
     assert_eq!(missed, 0, "Stage 4.3 FAIL: missed={missed} frames in search recall");
     assert_eq!(recalled_in_search, 215);
-    assert_eq!(direct_in_28 + replaced_pending_r3a_net_profit_check, 215);
+    assert_eq!(direct_in_28_12_5 + replaced_12_5, 215);
     assert!(
-        direct_in_28 >= 200,
-        "expected overwhelming majority of winning routes directly in top 28, got {direct_in_28}/215"
+        direct_in_28_12_5 >= direct_in_28_7_5,
+        "12/5 ({direct_in_28_12_5}/215) must preserve or improve live recall vs 7/5 ({direct_in_28_7_5}/215)"
+    );
+    assert!(
+        direct_in_28_12_5_no_inc >= direct_in_28_7_5_no_inc,
+        "12/5 no-inc ({direct_in_28_12_5_no_inc}/215) must preserve or improve live recall vs 7/5 no-inc ({direct_in_28_7_5_no_inc}/215)"
+    );
+    assert!(
+        direct_in_28_12_5 >= 210,
+        "expected >= 210/215 live direct_in_28 under D1-F 12/5, got {direct_in_28_12_5}/215"
     );
     assert!(incumbent_pinned_verified > 100);
     eprintln!(
-        "[Stage 4.3 PASS (224->112->28)] recalled_in_search={recalled_in_search}/215, direct_in_28={direct_in_28}/215, replaced_pending_r3a_net_profit_check={replaced_pending_r3a_net_profit_check}/215, missed={missed}/215 | incumbent_seat1_verified={incumbent_pinned_verified} | hops[2,3,4,5,6]=[{},{},{},{},{}]",
-        hop_counts[2], hop_counts[3], hop_counts[4], hop_counts[5], hop_counts[6]
+        "[Stage 4.3 PASS (D1-F 224->112->28)] recalled_in_search={recalled_in_search}/215 | LIVE 12/5: direct_in_28={direct_in_28_12_5}/215 (no_inc={direct_in_28_12_5_no_inc}/215, displaced={replaced_12_5}: {displaced_12_5_details:?}) | LIVE 7/5: direct_in_28={direct_in_28_7_5}/215 (no_inc={direct_in_28_7_5_no_inc}/215, displaced={}: {displaced_7_5_details:?}) | seq970/986 live: {seq970_986_live_report:?} | incumbent_seat1_verified={incumbent_pinned_verified} | hops[2,3,4,5,6]=[{},{},{},{},{}]",
+        215 - direct_in_28_7_5,
+        hop_counts[2],
+        hop_counts[3],
+        hop_counts[4],
+        hop_counts[5],
+        hop_counts[6]
     );
 }
 
@@ -2573,5 +2681,797 @@ fn stage4_4_r21_cancel_flag_sub_1ms_and_r22_concurrent_bulk_bound_refresh_on_178
     eprintln!(
         "[Stage 4.4 PASS] R-21 cancel_ov={cancel_ov_ms:.3}ms (<1ms), bs_abort={bs_abort_ms:.3}ms, R-22 178k_bulk_refresh={refresh_ms:.1}ms, post_query={:.2}ms",
         post.elapsed_ms
+    );
+}
+
+// ============================================================================
+// U1-G5 Fact Gate: D1-F Capacity & Depth Perturbation Invariance Contract
+// ============================================================================
+
+#[test]
+fn u1_g5_d1_f_capacity_depth_perturbation_invariance_contract() {
+    // Build a comprehensive 136-cycle candidate set with:
+    // - Exact spread ties across distinct pools & hop counts (2, 3, 4, 5, 6 hops)
+    // - Boundary ties right at seat #28 and scan cap #112
+    // - Duplicate `pool_set_key` candidates
+    // - Static reject-cache pool candidates (untouched vs active-quote override)
+    // - Both enumerated incumbents (2-hop, 3-hop, 4-hop) AND synthesized (absent / dedup-shadowed) incumbents
+    let tok = |idx: u16| -> Address {
+        let mut b = [0u8; 20];
+        b[0] = 0x77;
+        b[18] = (idx >> 8) as u8;
+        b[19] = (idx & 0xff) as u8;
+        Address::from(b)
+    };
+
+    struct CycleSpec {
+        edge_ids: Vec<String>,
+        spread_bps: f64,
+    }
+
+    let mut base_records: Vec<EdgeTopologyRecord> = Vec::new();
+    let mut active_quotes: HashMap<String, (U256, U256)> = HashMap::new();
+    let mut base_quotes: HashMap<String, (U256, U256)> = HashMap::new();
+    let mut cycles: Vec<UnifiedEnumCycle> = Vec::new();
+    let mut specs_meta: Vec<CycleSpec> = Vec::new();
+
+    let mut next_slot = 0u32;
+    let mut add_cycle = |prefix: &str,
+                         hops: usize,
+                         spread_num: u64,
+                         spread_den: u64,
+                         pool_tag: &str,
+                         quote_scale_in: u128,
+                         use_active: bool,
+                         push_to_cycles: bool|
+     -> Vec<String> {
+        let mut eids = Vec::with_capacity(hops);
+        let mut slots = Vec::with_capacity(hops);
+        for h in 0..hops {
+            let eid = format!("{prefix}_h{h}");
+            let tin = if h == 0 {
+                WETH
+            } else {
+                tok((next_slot as u16).wrapping_add(1))
+            };
+            let tout = if h + 1 == hops {
+                WETH
+            } else {
+                tok((next_slot as u16).wrapping_add(2))
+            };
+            let inst = format!("{pool_tag}_p{h}");
+            base_records.push(EdgeTopologyRecord {
+                edge_id: eid.clone(),
+                instance_key: inst.clone(),
+                token_in: tin,
+                token_out: tout,
+                resources: vec![inst.clone()],
+                conflict_resources: vec![inst],
+                depth_score: Some(100.0),
+                leaves_standing_position: false,
+                conversion: true,
+            });
+            let out_amt = if h == 0 {
+                U256::from(quote_scale_in) * U256::from(spread_num) / U256::from(spread_den)
+            } else {
+                U256::from(quote_scale_in)
+            };
+            if use_active {
+                active_quotes.insert(eid.clone(), (U256::from(quote_scale_in), out_amt));
+            } else {
+                base_quotes.insert(eid.clone(), (U256::from(quote_scale_in), out_amt));
+            }
+            eids.push(eid);
+            slots.push(next_slot);
+            next_slot += 1;
+        }
+        let spread_bps = ((spread_num as f64 / spread_den as f64) - 1.0) * 10_000.0;
+        if push_to_cycles {
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: slots,
+                edge_ids: eids.clone(),
+                hops,
+                spread_num: BigUint::from(spread_num),
+                spread_den: BigUint::from(spread_den),
+                spread_bps,
+            });
+            specs_meta.push(CycleSpec {
+                edge_ids: eids.clone(),
+                spread_bps,
+            });
+        }
+        eids
+    };
+
+    // 40 4-hop high-spread cycles (including exact spread ties around seat boundary!)
+    for i in 0..40usize {
+        let num = 10_500u64 - ((i / 2) as u64) * 5; // deliberate pairs of exact ties!
+        let scale = 1_000_000_000_000_000u128 + (i as u128) * 10_000;
+        add_cycle(&format!("c4_{i}"), 4, num, 10_000, &format!("ps4_{i}"), scale, false, true);
+        // Add 6 duplicate pool_set_key routes sharing `ps4_0..ps4_5`
+        if i < 6 {
+            add_cycle(
+                &format!("c4dup_{i}"),
+                4,
+                num - 1,
+                10_000,
+                &format!("ps4_{i}"),
+                scale * 100,
+                false,
+                true,
+            );
+        }
+    }
+    // 30 5-hop & 6-hop cycles (including ties right at boundary #28 and #112)
+    for i in 0..30usize {
+        let hops = if i % 2 == 0 { 5 } else { 6 };
+        let num = 10_420u64 - ((i / 3) as u64) * 4;
+        add_cycle(
+            &format!("c56_{i}"),
+            hops,
+            num,
+            10_000,
+            &format!("ps56_{i}"),
+            500_000_000_000_000u128,
+            false,
+            true,
+        );
+    }
+    // 28 3-hop cycles (spreads below 4-hop so 3-hop floor is exercised)
+    let mut three_hop_eids = Vec::new();
+    for i in 0..28usize {
+        let num = 10_200u64 - ((i / 2) as u64) * 3;
+        let eids = add_cycle(
+            &format!("c3_{i}"),
+            3,
+            num,
+            10_000,
+            &format!("ps3_{i}"),
+            2_000_000_000_000_000u128,
+            false,
+            true,
+        );
+        three_hop_eids.push(eids);
+    }
+    // 28 2-hop cycles (spreads below 3-hop so 2-hop floor is exercised, including boundary ties!)
+    let mut two_hop_eids = Vec::new();
+    for i in 0..28usize {
+        let num = 10_100u64 - ((i / 2) as u64) * 2;
+        let eids = add_cycle(
+            &format!("c2_{i}"),
+            2,
+            num,
+            10_000,
+            &format!("ps2_{i}"),
+            1_000_000_000_000_000u128,
+            i == 2, // make one active-quoted so reject-cache bypass vs static reject is tested
+            true,
+        );
+        two_hop_eids.push(eids);
+    }
+    // 2 extra cycles: one absent incumbent (synthesized), one disabled incumbent (invalidated)
+    let synth_inc_eids = add_cycle(
+        "inc_synth",
+        2,
+        10_050,
+        10_000,
+        "ps_inc_synth",
+        10_000_000_000_000_000u128,
+        true,
+        false,
+    );
+    let disabled_inc_eids = add_cycle(
+        "inc_disabled",
+        2,
+        10_900,
+        10_000,
+        "ps_inc_disabled",
+        10_000_000_000_000_000u128,
+        true,
+        false,
+    );
+
+    // Reject one static pool (`ps4_1_p0`) and disable one edge of `disabled_inc_eids`.
+    let rejected_pools = HashSet::from(["ps4_1_p0".to_string(), "ps2_2_p0".to_string()]);
+    let disabled_edges = BTreeSet::from([disabled_inc_eids[0].clone()]);
+
+    // Build 5 extreme capacity/depth perturbation profiles while keeping ALL real quotes & spreads fixed!
+    #[derive(Clone, Copy)]
+    enum PerturbProfile {
+        Baseline,
+        BlankedNoneAndEmptyMarks,
+        SwappedInvertedWithFlagTrue,
+        Extreme1WeiAndU128MaxAndF64Max,
+        PathologicalNanInfZeroNeg,
+    }
+
+    let build_perturbed_inputs = |profile: PerturbProfile| -> (
+        EdgeTopologyIndex,
+        BTreeMap<Address, TokenMarkRate>,
+        BTreeMap<Address, TokenMarkRate>,
+        bool,
+    ) {
+        let n = base_records.len();
+        let mut recs = base_records.clone();
+        let mut marks = BTreeMap::new();
+        let mut extra = BTreeMap::new();
+        let use_flag = match profile {
+            PerturbProfile::Baseline => {
+                marks.insert(WETH, TokenMarkRate::one());
+                for r in &recs {
+                    marks.entry(r.token_in).or_insert_with(TokenMarkRate::one);
+                    marks.entry(r.token_out).or_insert_with(TokenMarkRate::one);
+                }
+                false
+            }
+            PerturbProfile::BlankedNoneAndEmptyMarks => {
+                for r in &mut recs {
+                    r.depth_score = None;
+                }
+                false
+            }
+            PerturbProfile::SwappedInvertedWithFlagTrue => {
+                for (i, r) in recs.iter_mut().enumerate() {
+                    // Lowest-spread tail gets massive depth, highest-spread head gets 0.001!
+                    r.depth_score = Some(if i < n / 2 { 0.001 } else { 1e12 });
+                }
+                marks.insert(WETH, TokenMarkRate::one());
+                for (i, r) in recs.iter().enumerate() {
+                    let rate = if i < n / 2 {
+                        TokenMarkRate::from_u128(1, 1_000_000_000).expect("tiny")
+                    } else {
+                        TokenMarkRate::from_u128(1_000_000_000, 1).expect("huge")
+                    };
+                    marks.entry(r.token_in).or_insert_with(|| rate.clone());
+                    extra.entry(r.token_out).or_insert(rate);
+                }
+                true
+            }
+            PerturbProfile::Extreme1WeiAndU128MaxAndF64Max => {
+                for (i, r) in recs.iter_mut().enumerate() {
+                    r.depth_score = Some(if i % 3 == 0 {
+                        f64::MAX
+                    } else if i % 3 == 1 {
+                        1e-300
+                    } else {
+                        1.0
+                    });
+                }
+                marks.insert(WETH, TokenMarkRate::one());
+                for (i, r) in recs.iter().enumerate() {
+                    let rate = if i % 2 == 0 {
+                        TokenMarkRate {
+                            num: BigUint::from(1u32),
+                            den: BigUint::from(u128::MAX),
+                        }
+                    } else {
+                        TokenMarkRate {
+                            num: BigUint::from(u128::MAX),
+                            den: BigUint::from(1u32),
+                        }
+                    };
+                    marks.entry(r.token_in).or_insert_with(|| rate.clone());
+                    extra.entry(r.token_out).or_insert(rate);
+                }
+                true
+            }
+            PerturbProfile::PathologicalNanInfZeroNeg => {
+                let vals = [
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    Some(-999_999.0),
+                    Some(0.0),
+                    None,
+                ];
+                for (i, r) in recs.iter_mut().enumerate() {
+                    r.depth_score = vals[i % vals.len()];
+                }
+                true
+            }
+        };
+        (EdgeTopologyIndex::from_records(recs), marks, extra, use_flag)
+    };
+
+    let profiles = [
+        PerturbProfile::Baseline,
+        PerturbProfile::BlankedNoneAndEmptyMarks,
+        PerturbProfile::SwappedInvertedWithFlagTrue,
+        PerturbProfile::Extreme1WeiAndU128MaxAndF64Max,
+        PerturbProfile::PathologicalNanInfZeroNeg,
+    ];
+
+    // Test across ALL seat budgets (small-seat configs + boundary + production 28) AND incumbent modes!
+    let seat_budgets = [1usize, 2, 3, 4, 6, 8, 12, 16, 28];
+    let present_2hop_inc: Vec<String> = two_hop_eids[20].iter().rev().cloned().collect(); // rotated!
+    let present_3hop_inc: Vec<String> = {
+        let mut r = three_hop_eids[18].clone();
+        r.rotate_left(1);
+        r
+    };
+    let present_4hop_inc: Vec<String> = specs_meta[35].edge_ids.clone();
+    let incumbent_modes: Vec<(&str, Option<&[String]>)> = vec![
+        ("none", None),
+        ("present_2hop_rotated", Some(&present_2hop_inc)),
+        ("present_3hop_rotated", Some(&present_3hop_inc)),
+        ("present_4hop", Some(&present_4hop_inc)),
+        ("synthesized_absent", Some(&synth_inc_eids)),
+        ("disabled_invalidated", Some(&disabled_inc_eids)),
+    ];
+
+    let mut total_matrix_checks = 0usize;
+    for &max_seats in &seat_budgets {
+        for &(inc_label, inc_opt) in &incumbent_modes {
+            let (base_idx, base_marks, base_extra, base_flag) =
+                build_perturbed_inputs(PerturbProfile::Baseline);
+            let baseline = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+                cycles: &cycles,
+                index: &base_idx,
+                active_quotes: &active_quotes,
+                base_quotes: &base_quotes,
+                token_marks: &base_marks,
+                extra_marks: &base_extra,
+                weth_address: WETH,
+                disabled_edge_ids: &disabled_edges,
+                rejected_pool_instance_keys: &rejected_pools,
+                touched_instance_keys: &HashSet::new(),
+                incumbent_route_edge_ids: inc_opt,
+                max_cycles: max_seats,
+                distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                multi_cycle_packing_enabled: true,
+                requested_fine_top_k: None,
+                use_two_sided_capacity: base_flag,
+            });
+
+            // Verify real non-capacity invariants stay 100% intact:
+            if inc_label == "disabled_invalidated" {
+                assert!(baseline.incumbent_explicitly_invalidated);
+                assert_eq!(baseline.finalized.incumbent_seat_index, None);
+            } else if inc_opt.is_some() {
+                assert!(!baseline.incumbent_explicitly_invalidated);
+                assert_eq!(
+                    baseline.finalized.incumbent_seat_index,
+                    Some(0),
+                    "valid incumbent ({inc_label}) must pin to Seat #1 for max_seats={max_seats}"
+                );
+            }
+            // Static rejected pool `ps4_1_p0` (untouched) stays RejectCachePool!
+            assert!(
+                baseline
+                    .recorded_facts
+                    .iter()
+                    .any(|f| f.edge_ids[0].starts_with("c4_1_")
+                        && f.filter_reason.as_deref() == Some("reject_cache_pool")),
+                "real static reject-cache filter must stay intact"
+            );
+            // Active-quoted pool `ps2_2_p0` is NOT statically rejected!
+            assert!(
+                !baseline
+                    .recorded_facts
+                    .iter()
+                    .any(|f| f.edge_ids[0].starts_with("c2_2_")
+                        && f.filter_reason.as_deref() == Some("reject_cache_pool")),
+                "active-quoted leg must bypass stale static pool reject cache"
+            );
+
+            for &profile in &profiles[1..] {
+                let (p_idx, p_marks, p_extra, p_flag) = build_perturbed_inputs(profile);
+                let perturbed = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+                    cycles: &cycles,
+                    index: &p_idx,
+                    active_quotes: &active_quotes,
+                    base_quotes: &base_quotes,
+                    token_marks: &p_marks,
+                    extra_marks: &p_extra,
+                    weth_address: WETH,
+                    disabled_edge_ids: &disabled_edges,
+                    rejected_pool_instance_keys: &rejected_pools,
+                    touched_instance_keys: &HashSet::new(),
+                    incumbent_route_edge_ids: inc_opt,
+                    max_cycles: max_seats,
+                    distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                    multi_cycle_packing_enabled: true,
+                    requested_fine_top_k: None,
+                    use_two_sided_capacity: p_flag,
+                });
+
+                // 100% BIT-FOR-BIT IDENTICAL 112 candidate order, seat membership & order,
+                // incumbent index, distinct_pool_count, and filter reasons!
+                assert_eq!(
+                    perturbed.ranked_candidates, baseline.ranked_candidates,
+                    "U1-G5 FAIL: 112 ranked_candidates changed under perturbation (max_seats={max_seats}, inc={inc_label})"
+                );
+                assert_eq!(
+                    perturbed.finalized.selected_seats, baseline.finalized.selected_seats,
+                    "U1-G5 FAIL: selected_seats changed under perturbation (max_seats={max_seats}, inc={inc_label})"
+                );
+                assert_eq!(
+                    perturbed.finalized.enum_candidate_facts,
+                    baseline.finalized.enum_candidate_facts,
+                    "U1-G5 FAIL: filter_reasons/facts changed under perturbation (max_seats={max_seats}, inc={inc_label})"
+                );
+                assert_eq!(perturbed.recorded_facts, baseline.recorded_facts);
+                assert_eq!(perturbed.distinct_pool_count, baseline.distinct_pool_count);
+                assert_eq!(
+                    perturbed.finalized.incumbent_seat_index,
+                    baseline.finalized.incumbent_seat_index
+                );
+                total_matrix_checks += 1;
+            }
+        }
+    }
+
+    // Direct `closure::select_r3a_seats` perturbation check: extreme `capacity_weth` (`0`, `1 wei`,
+    // `u128::MAX`) swapped/inverted across ordinary candidates AND synthesized incumbent, plus
+    // `has_capacity = false` vs `true` -> 100% IDENTICAL across all budgets!
+    let direct_base: Vec<R3aSeatCandidateInput> = specs_meta
+        .iter()
+        .enumerate()
+        .map(|(i, s)| R3aSeatCandidateInput {
+            edge_ids: s.edge_ids.clone(),
+            pool_set_key: format!("direct_ps_{i}"),
+            spread_bps: s.spread_bps,
+            capacity_weth: BigUint::from(0u32),
+            pre_filter_reason: None,
+        })
+        .collect();
+    let direct_extreme: Vec<R3aSeatCandidateInput> = direct_base
+        .iter()
+        .enumerate()
+        .map(|(i, c)| R3aSeatCandidateInput {
+            capacity_weth: if i < 28 {
+                BigUint::from(1u32)
+            } else {
+                BigUint::from(u128::MAX)
+            },
+            ..c.clone()
+        })
+        .collect();
+    for &max_seats in &seat_budgets {
+        let out_zero = select_r3a_seats(
+            &direct_base,
+            &R3aSeatSelectionConfig {
+                max_cycles: max_seats,
+                distinct_scan_cap: 112,
+                has_capacity: false,
+                incumbent_route_keys: vec![canonical_cycle_route_key(&synth_inc_eids)],
+                synthesized_incumbent: Some(R3aSeatCandidateInput {
+                    edge_ids: synth_inc_eids.clone(),
+                    pool_set_key: "direct_synth".into(),
+                    spread_bps: 50.0,
+                    capacity_weth: BigUint::from(0u32),
+                    pre_filter_reason: None,
+                }),
+            },
+        );
+        let out_max = select_r3a_seats(
+            &direct_extreme,
+            &R3aSeatSelectionConfig {
+                max_cycles: max_seats,
+                distinct_scan_cap: 112,
+                has_capacity: true,
+                incumbent_route_keys: vec![canonical_cycle_route_key(&synth_inc_eids)],
+                synthesized_incumbent: Some(R3aSeatCandidateInput {
+                    edge_ids: synth_inc_eids.clone(),
+                    pool_set_key: "direct_synth".into(),
+                    spread_bps: 50.0,
+                    capacity_weth: BigUint::from(u128::MAX),
+                    pre_filter_reason: None,
+                }),
+            },
+        );
+        assert_eq!(
+            out_zero, out_max,
+            "U1-G5 FAIL: direct select_r3a_seats changed under capacity_weth/has_capacity perturbation (max_seats={max_seats})"
+        );
+        total_matrix_checks += 1;
+    }
+
+    eprintln!(
+        "[U1-G5 PASS] D1-F Capacity & Depth Perturbation Invariance Contract verified 100% bit-for-bit identical across {total_matrix_checks} (profile x budget x incumbent) checks!"
+    );
+}
+
+// ============================================================================
+// U1-G6 Fact Gate: Real `26708661 / titan-eu / seq=970, 986` Counterexample &
+// Honest 215-Frame Pure-Hop Floor A/B (`7/5` vs `12/5`, ZERO Capacity/Depth!)
+// ============================================================================
+
+#[test]
+fn u1_g6_26708661_titan_eu_seq970_986_counterexample_and_215_frame_pure_hop_ab() {
+    let fix = load_stage0_fixture();
+    let topo_index = EdgeTopologyIndex::from_records(
+        fix.edges
+            .iter()
+            .map(|e| EdgeTopologyRecord {
+                edge_id: e.edge_id.clone(),
+                instance_key: e.instance_key.clone(),
+                token_in: e.token_in,
+                token_out: e.token_out,
+                resources: e.resources.clone(),
+                conflict_resources: e.conflict_resources.clone(),
+                depth_score: None,
+                leaves_standing_position: e.leaves_standing_position,
+                conversion: e.conversion,
+            })
+            .collect(),
+    );
+
+    // 1. Inspect the EXACT real Stage 0 recorded counterexample frames:
+    //    `parentBlock=26708660 / targetBlock=26708661 / titan-eu / seq=970` and `seq=986`!
+    let mut counterexamples: Vec<&Stage0WinningFrame> = fix
+        .winning_frames
+        .iter()
+        .filter(|wf| {
+            wf.target_block == 26_708_661
+                && wf.stream_name == "titan-eu"
+                && (wf.seq == 970 || wf.seq == 986)
+        })
+        .collect();
+    counterexamples.sort_by_key(|wf| wf.seq);
+    assert_eq!(
+        counterexamples.len(),
+        2,
+        "U1-G6 FAIL: expected exact Stage 0 recorded frames 26708661/titan-eu seq=970 & seq=986"
+    );
+
+    let to_seat_inputs = |wf: &Stage0WinningFrame, cap_override: BigUint| -> Vec<R3aSeatCandidateInput> {
+        wf.recorded_enum_candidates
+            .iter()
+            .map(|c| {
+                let pre_reason = match c.filter_reason.as_deref() {
+                    Some("reject_cache_pool") => Some(R3aFilterReason::RejectCachePool),
+                    Some("reject_cache_overlay_watermark") => {
+                        Some(R3aFilterReason::RejectCacheOverlayWatermark)
+                    }
+                    Some("reject_cache_route") => Some(R3aFilterReason::RejectCacheRoute),
+                    _ => None,
+                };
+                R3aSeatCandidateInput {
+                    edge_ids: c.edge_ids.clone(),
+                    pool_set_key: compute_pool_set_key(&c.edge_ids, &topo_index),
+                    spread_bps: c.spread_bps,
+                    capacity_weth: cap_override.clone(),
+                    pre_filter_reason: pre_reason,
+                }
+            })
+            .collect()
+    };
+
+    for wf in &counterexamples {
+        let win_key = canonical_cycle_route_key(&wf.baseline_winning_cycle_edges);
+        assert_eq!(wf.parent_block, 26_708_660);
+        assert_eq!(wf.baseline_winning_cycle_edges.len(), 2);
+        assert_eq!(wf.gross_profit_wei, "52417574987962");
+        assert_eq!(wf.expected_net_profit_wei, "1000000000000");
+        assert!(
+            (wf.baseline_winning_spread_bps - 3.568_476).abs() < 1e-4,
+            "expected counterexample spread ~3.568476 bps, got {}",
+            wf.baseline_winning_spread_bps
+        );
+
+        let inputs = to_seat_inputs(wf, BigUint::from(0u32));
+        // Confirm exact Astra counterexample facts: mergedRank=107, valid distinct 2-hop rank=12!
+        let mut seen_ps = HashSet::new();
+        let mut valid_2hop_rank = 0usize;
+        let mut winner_valid_2hop_rank = None;
+        let mut winner_merged_rank = None;
+        for (rec, inp) in wf.recorded_enum_candidates.iter().zip(inputs.iter()) {
+            if seen_ps.insert(inp.pool_set_key.clone())
+                && inp.pre_filter_reason.is_none()
+                && inp.edge_ids.len() <= 2
+            {
+                valid_2hop_rank += 1;
+                if canonical_cycle_route_key(&inp.edge_ids) == win_key {
+                    winner_valid_2hop_rank = Some(valid_2hop_rank);
+                    winner_merged_rank = Some(rec.merged_rank);
+                }
+            }
+        }
+        assert_eq!(
+            winner_merged_rank,
+            Some(107),
+            "seq={} winner must be mergedRank=107",
+            wf.seq
+        );
+        assert_eq!(
+            winner_valid_2hop_rank,
+            Some(12),
+            "seq={} winner must be valid 2-hop rank=12 (11 higher-spread 2-hop candidates ahead!)",
+            wf.seq
+        );
+
+        let cfg = R3aSeatSelectionConfig {
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            has_capacity: false,
+            incumbent_route_keys: Vec::new(),
+            synthesized_incumbent: None,
+        };
+        let out_7_5 = select_r3a_seats_with_pure_hop_floors(&inputs, &cfg, 7, 5);
+        let out_12_5 = select_r3a_seats(&inputs, &cfg);
+
+        let seated_7_5 = out_7_5
+            .selected_indices
+            .iter()
+            .any(|&i| i >= 0 && canonical_cycle_route_key(&inputs[i as usize].edge_ids) == win_key);
+        let seated_12_5 = out_12_5
+            .selected_indices
+            .iter()
+            .any(|&i| i >= 0 && canonical_cycle_route_key(&inputs[i as usize].edge_ids) == win_key);
+        assert!(
+            !seated_7_5,
+            "honest check: 7/5 pure-spread floor MUST displace 26708661/titan-eu seq={} (valid 2hop#12)",
+            wf.seq
+        );
+        assert!(
+            seated_12_5,
+            "U1-G6 FAIL: 12/5 pure-spread floor MUST capture 26708661/titan-eu seq={} cleanly!",
+            wf.seq
+        );
+
+        // Verify D1-F perturbation invariance directly on this REAL counterexample frame!
+        let inputs_extreme = to_seat_inputs(wf, BigUint::from(u128::MAX));
+        let mut cfg_cap_on = cfg.clone();
+        cfg_cap_on.has_capacity = true;
+        assert_eq!(
+            select_r3a_seats(&inputs_extreme, &cfg_cap_on),
+            out_12_5,
+            "D1-F invariance must hold on real 26708661 seq={} frame",
+            wf.seq
+        );
+    }
+
+    // 2. Honest A/B evaluation across ALL 215 Stage 0 recorded winning frames (and ALL constituent
+    //    cycles including multi-cycle 0x16 packs) comparing pure-spread `7/5` vs `12/5` (ZERO capacity/depth!)
+    let mut frames_sorted: Vec<&Stage0WinningFrame> = fix.winning_frames.iter().collect();
+    frames_sorted.sort_by_key(|wf| (wf.parent_block, wf.stream_name.as_str(), wf.seq));
+
+    let eval_floor_ab = |two_f: usize, three_f: usize| -> (usize, usize, usize, usize, usize, usize, Vec<String>) {
+        let mut core_hits_no_inc = 0usize;
+        let mut core_hits_with_inc = 0usize;
+        let mut all_const_frames_no_inc = 0usize;
+        let mut all_const_cycles_no_inc = 0usize;
+        let mut total_const_cycles = 0usize;
+        let mut three_plus_hop_hits = 0usize;
+        let mut displaced_with_inc = Vec::new();
+        let mut prior_by_bs: HashMap<(u64, String), Vec<String>> = HashMap::new();
+
+        for wf in &frames_sorted {
+            let inputs = to_seat_inputs(wf, BigUint::from(0u32));
+            let core_key = canonical_cycle_route_key(&wf.baseline_winning_cycle_edges);
+            let ww_set: HashSet<&str> = wf.winning_wave_edges.iter().map(String::as_str).collect();
+
+            // Find all distinct constituent cycles of `winningWave` present in `inputs`
+            let mut seen_ps = HashSet::new();
+            let mut const_keys: Vec<(String, usize)> = Vec::new();
+            for inp in &inputs {
+                if seen_ps.insert(inp.pool_set_key.clone())
+                    && inp.pre_filter_reason.is_none()
+                    && !inp.edge_ids.is_empty()
+                    && inp.edge_ids.iter().all(|e| ww_set.contains(e.as_str()))
+                {
+                    const_keys.push((canonical_cycle_route_key(&inp.edge_ids), inp.edge_ids.len()));
+                }
+            }
+            total_const_cycles += const_keys.len();
+
+            // (a) No incumbent
+            let out_no_inc = select_r3a_seats_with_pure_hop_floors(
+                &inputs,
+                &R3aSeatSelectionConfig {
+                    max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+                    distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                    has_capacity: false,
+                    incumbent_route_keys: Vec::new(),
+                    synthesized_incumbent: None,
+                },
+                two_f,
+                three_f,
+            );
+            let sel_keys_no_inc: HashSet<String> = out_no_inc
+                .selected_indices
+                .iter()
+                .filter(|&&i| i >= 0)
+                .map(|&i| canonical_cycle_route_key(&inputs[i as usize].edge_ids))
+                .collect();
+            if sel_keys_no_inc.contains(&core_key) {
+                core_hits_no_inc += 1;
+            }
+            let mut frame_all_const = true;
+            for (ck, hops) in &const_keys {
+                if sel_keys_no_inc.contains(ck) {
+                    all_const_cycles_no_inc += 1;
+                    if *hops >= 3 {
+                        three_plus_hop_hits += 1;
+                    }
+                } else {
+                    frame_all_const = false;
+                }
+            }
+            if frame_all_const {
+                all_const_frames_no_inc += 1;
+            }
+
+            // (b) Sequential same-(parentBlock, streamName) incumbent
+            let bs_key = (wf.parent_block, wf.stream_name.clone());
+            let (inc_keys, synth) = if let Some(prev) = prior_by_bs.get(&bs_key) {
+                (
+                    vec![canonical_cycle_route_key(prev)],
+                    Some(R3aSeatCandidateInput {
+                        edge_ids: prev.clone(),
+                        pool_set_key: compute_pool_set_key(prev, &topo_index),
+                        spread_bps: 1.0,
+                        capacity_weth: BigUint::from(0u32),
+                        pre_filter_reason: None,
+                    }),
+                )
+            } else {
+                (Vec::new(), None)
+            };
+            let out_with_inc = select_r3a_seats_with_pure_hop_floors(
+                &inputs,
+                &R3aSeatSelectionConfig {
+                    max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+                    distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                    has_capacity: false,
+                    incumbent_route_keys: inc_keys,
+                    synthesized_incumbent: synth.clone(),
+                },
+                two_f,
+                three_f,
+            );
+            let mut sel_keys_inc: HashSet<String> = out_with_inc
+                .selected_indices
+                .iter()
+                .filter_map(|&i| {
+                    if i == -1 {
+                        synth.as_ref().map(|s| canonical_cycle_route_key(&s.edge_ids))
+                    } else if i >= 0 {
+                        Some(canonical_cycle_route_key(&inputs[i as usize].edge_ids))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if sel_keys_inc.remove(&core_key) {
+                core_hits_with_inc += 1;
+            } else {
+                displaced_with_inc.push(format!(
+                    "tb={}/{}/seq={}",
+                    wf.target_block, wf.stream_name, wf.seq
+                ));
+            }
+            prior_by_bs.insert(bs_key, wf.baseline_winning_cycle_edges.clone());
+        }
+
+        (
+            core_hits_no_inc,
+            core_hits_with_inc,
+            all_const_frames_no_inc,
+            all_const_cycles_no_inc,
+            total_const_cycles,
+            three_plus_hop_hits,
+            displaced_with_inc,
+        )
+    };
+
+    let (c7_ni, c7_inc, f7_all, cyc7_all, tot_cyc, h3_7, disp7) = eval_floor_ab(7, 5);
+    let (c12_ni, c12_inc, f12_all, cyc12_all, tot_cyc2, h3_12, disp12) = eval_floor_ab(12, 5);
+    assert_eq!(tot_cyc, tot_cyc2);
+
+    // 12/5 strictly recovers 26708661/titan-eu seq=970,986 AND achieves 215/215 (225/225 cycles)
+    // with ZERO regression on 3+ hop winners!
+    assert_eq!(c7_ni, 203, "honest 7/5 recorded recall (no_inc) = 203/215");
+    assert_eq!(c7_inc, 213, "honest 7/5 recorded recall (with_inc) = 213/215 (misses seq=970,986)");
+    assert_eq!(c12_ni, 215, "12/5 recorded recall (no_inc) MUST be 215/215");
+    assert_eq!(c12_inc, 215, "12/5 recorded recall (with_inc) MUST be 215/215");
+    assert_eq!(f12_all, 215, "12/5 ALL-constituent frame recall MUST be 215/215");
+    assert_eq!(cyc12_all, tot_cyc, "12/5 ALL-constituent cycle recall MUST be 100%");
+    assert_eq!(h3_12, h3_7, "12/5 MUST have 0 regression on 3+ hop winners");
+    assert!(disp12.is_empty());
+
+    eprintln!(
+        "[U1-G6 PASS] Real 26708661/titan-eu seq=970,986 (spread=3.568476 bps, merged#107, valid 2hop#12, gross=52417574987962 wei): 7/5=DISPLACED vs 12/5=DIRECT_SEATED | Recorded 215-frame A/B (ZERO capacity/depth): 7/5 -> no_inc={c7_ni}/215, with_inc={c7_inc}/215 (displaced={disp7:?}), all_const={f7_all}/215 ({cyc7_all}/{tot_cyc} cycles, 3+hop={h3_7}) | 12/5 -> no_inc={c12_ni}/215, with_inc={c12_inc}/215 (displaced=[]), all_const={f12_all}/215 ({cyc12_all}/{tot_cyc} cycles, 3+hop={h3_12})"
     );
 }
