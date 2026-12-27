@@ -2174,7 +2174,7 @@ impl SearcherCore {
                         let now_ms = self.clock.now_unix_ms();
                         let wall_ms = now_ms.saturating_sub(completed.started_at_ms) as f64;
                         let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
-                            phase: "publication-observer".to_string(),
+                            phase: "cutover-superseded".to_string(),
                             status: "superseded_discarded".to_string(),
                             source_block: completed.header.number,
                             wall_ms,
@@ -7755,6 +7755,7 @@ mod tests {
             drop(_of_tx);
         });
 
+        let telemetry = Arc::new(MockTelemetry::default());
         let mut core = SearcherCore {
             entry_mode: EntryMode::Live,
             safety_config: mk_safety_config(),
@@ -7779,7 +7780,7 @@ mod tests {
             wave_sink: Arc::new(MockWaveSink {
                 tag: AtomicUsize::new(0),
             }),
-            telemetry: Arc::new(MockTelemetry::default()),
+            telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
         };
 
         let summary = core
@@ -7809,6 +7810,24 @@ mod tests {
         assert_eq!(summary.reorgs_processed, 1);
         assert_eq!(r2_overlay.current_snapshot().block_number, 2_002);
         assert_eq!(r2_overlay.current_snapshot().block_hash, h2002_reorg_hash);
+
+        // C10.1 (`abc-live.ts:70` contract): `publication-observer` MUST ONLY emit
+        // `status == "returned"`; superseded cutovers MUST emit `phase == "cutover-superseded"`.
+        let timings = telemetry
+            .timings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert!(
+            timings.iter().all(|t| t.phase != "publication-observer" || t.status == "returned"),
+            "C10.1 VIOLATION: publication-observer emitted non-returned status (breaks abc-live.ts:70): {timings:?}"
+        );
+        assert!(
+            timings.iter().any(|t| t.phase == "cutover-superseded"
+                && t.status == "superseded_discarded"
+                && t.source_block == 2_001),
+            "expected cutover-superseded timing for superseded block 2001, got {timings:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
