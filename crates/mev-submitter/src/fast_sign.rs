@@ -39,6 +39,63 @@ fn zeroize_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Pre-parsed, Drop-zeroizing secp256k1 signer holding the parsed [`SecretKey`], derived
+/// Ethereum [`Address`], EIP-55 checksum address string, and a pre-initialized
+/// `Secp256k1<SignOnly>` context so hot-path signing avoids per-tx hex decoding and public-key
+/// derivation.
+pub struct CachedSigner {
+    secret_key: SecretKey,
+    address: Address,
+    address_eip55: String,
+    secp: Secp256k1<SignOnly>,
+}
+
+impl std::fmt::Debug for CachedSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSigner")
+            .field("address", &self.address_eip55)
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for CachedSigner {
+    fn drop(&mut self) {
+        self.secret_key.non_secure_erase();
+    }
+}
+
+impl CachedSigner {
+    /// Parses a 32-byte private key hex string (with or without `0x` prefix), zeroizes the
+    /// temporary raw key buffer, derives the Ethereum address and EIP-55 checksum string once,
+    /// and initializes a signing-only `Secp256k1<SignOnly>` context.
+    pub fn from_private_key_hex(private_key_hex: &str) -> Result<Self> {
+        let secret_key = parse_secret_key_zeroizing(private_key_hex)?;
+        let secp = Secp256k1::signing_only();
+        let pk = PublicKey::from_secret_key(&secp, &secret_key);
+        let uncompressed = pk.serialize_uncompressed();
+        let digest = keccak256(&uncompressed[1..]);
+        let address = Address::from_slice(&digest[12..]);
+        let address_eip55 = address.to_checksum(None);
+        Ok(Self {
+            secret_key,
+            address,
+            address_eip55,
+            secp,
+        })
+    }
+
+    #[inline]
+    pub fn address(&self) -> Address {
+        self.address
+    }
+
+    #[inline]
+    pub fn address_eip55(&self) -> &str {
+        &self.address_eip55
+    }
+}
+
 /// Derives the Ethereum address for a 32-byte secp256k1 private key hex string,
 /// zeroizing intermediate key bytes without `unsafe`.
 pub fn derive_signer_address(private_key_hex: &str) -> Result<Address> {
@@ -59,6 +116,28 @@ pub fn fast_sign_flashbots_auth_header_value(
     let addr = derive_signer_address(private_key_hex)?;
     let sig = fast_sign_flashbots_header_impl(private_key_hex.to_string(), body_utf8.to_string())?;
     Ok(format!("{}:{sig}", addr.to_checksum(None)))
+}
+
+/// Computes the full `X-Flashbots-Signature` header value `<EIP55Address>:<0x65-byte-sig>`
+/// using a pre-parsed [`CachedSigner`], producing output 100% byte-for-byte identical to
+/// [`fast_sign_flashbots_auth_header_value`] with zero per-call key parsing or address derivation.
+pub fn fast_sign_flashbots_auth_header_cached(
+    signer: &CachedSigner,
+    body_utf8: &str,
+) -> Result<String> {
+    let sig65 = sign_flashbots_sig_bytes_core(&signer.secp, &signer.secret_key, body_utf8)?;
+    let mut hex_buf = [0u8; 130];
+    hex::encode_to_slice(sig65, &mut hex_buf)
+        .map_err(|e| err_msg(format!("fast_sign: hex encode failed: {e}")))?;
+    let mut out = String::with_capacity(signer.address_eip55.len() + 1 + 2 + 130);
+    out.push_str(&signer.address_eip55);
+    out.push(':');
+    out.push_str("0x");
+    // hex::encode_to_slice writes strictly lowercase ASCII hex digits.
+    let hex_str = std::str::from_utf8(&hex_buf)
+        .map_err(|e| err_msg(format!("fast_sign: utf8 hex encode failed: {e}")))?;
+    out.push_str(hex_str);
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +164,26 @@ pub struct FastSignEip1559Input {
 pub struct FastSignEip1559Output {
     pub signed_tx_hex: String,
     pub tx_hash_hex: String,
+}
+
+/// Native binary output produced by [`fast_sign_eip1559_tx_typed`], avoiding hex encode/decode
+/// round-trips on the hot submission path while matching [`FastSignEip1559Output`] byte-for-byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastSignEip1559TypedOutput {
+    pub raw_tx: Vec<u8>,
+    pub tx_hash: B256,
+    pub y_parity: u8,
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+}
+
+impl FastSignEip1559TypedOutput {
+    pub fn to_hex_output(&self) -> FastSignEip1559Output {
+        FastSignEip1559Output {
+            signed_tx_hex: format!("0x{}", hex::encode(&self.raw_tx)),
+            tx_hash_hex: format!("{:#x}", self.tx_hash),
+        }
+    }
 }
 
 fn parse_u256_dec_or_hex(raw: &str, field: &str) -> Result<U256> {
@@ -275,32 +374,31 @@ fn encode_eip1559_common_fields(
     encode_access_list(access_list, payload);
 }
 
-pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSignEip1559Output> {
-    let chain_id = parse_u256_dec_or_hex(&input.chain_id, "chainId")?;
-    let nonce = parse_u256_dec_or_hex(&input.nonce, "nonce")?;
-    let max_priority_fee_per_gas =
-        parse_u256_dec_or_hex(&input.max_priority_fee_per_gas, "maxPriorityFeePerGas")?;
-    let max_fee_per_gas = parse_u256_dec_or_hex(&input.max_fee_per_gas, "maxFeePerGas")?;
-    let gas_limit = parse_u256_dec_or_hex(&input.gas_limit, "gasLimit")?;
-    let to = parse_optional_to(&input.to)?;
-    let value = parse_u256_dec_or_hex(&input.value, "value")?;
-    let data = parse_hex_bytes(&input.data_hex, "dataHex")?;
-    let access_list = parse_access_list(input.access_list.as_deref())?;
-
-    let mut sk = parse_secret_key_zeroizing(&input.private_key_hex)?;
-
+fn sign_eip1559_core(
+    secp: &Secp256k1<SignOnly>,
+    sk: &SecretKey,
+    chain_id: &U256,
+    nonce: &U256,
+    max_priority_fee_per_gas: &U256,
+    max_fee_per_gas: &U256,
+    gas_limit: &U256,
+    to: Option<Address>,
+    value: &U256,
+    data: &[u8],
+    access_list: &[(Address, Vec<B256>)],
+) -> Result<FastSignEip1559TypedOutput> {
     // Build EIP-1559 unsigned fields payload once and reuse for signed payload.
     let mut fields = Vec::with_capacity(128 + data.len());
     encode_eip1559_common_fields(
-        &chain_id,
-        &nonce,
-        &max_priority_fee_per_gas,
-        &max_fee_per_gas,
-        &gas_limit,
+        chain_id,
+        nonce,
+        max_priority_fee_per_gas,
+        max_fee_per_gas,
+        gas_limit,
         to,
-        &value,
-        &data,
-        &access_list,
+        value,
+        data,
+        access_list,
         &mut fields,
     );
 
@@ -314,8 +412,7 @@ pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSign
     unsigned_tx.extend_from_slice(&fields);
 
     let sighash = keccak256(&unsigned_tx);
-    let sig = secp_signing_ctx().sign_ecdsa_recoverable(Message::from_digest(sighash.0), &sk);
-    sk.non_secure_erase();
+    let sig = secp.sign_ecdsa_recoverable(Message::from_digest(sighash.0), sk);
 
     let (recid, compact) = sig.serialize_compact();
     let y_parity_i32: i32 = recid.into();
@@ -351,24 +448,83 @@ pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSign
     signed_tx.extend_from_slice(&fields);
 
     let tx_hash = keccak256(&signed_tx);
-    Ok(FastSignEip1559Output {
-        signed_tx_hex: format!("0x{}", hex::encode(&signed_tx)),
-        tx_hash_hex: format!("{tx_hash:#x}"),
+    Ok(FastSignEip1559TypedOutput {
+        raw_tx: signed_tx,
+        tx_hash,
+        y_parity,
+        r: r_bytes,
+        s: s_bytes,
     })
 }
 
-/// Compute Flashbots `X-Flashbots-Signature` 65-byte hex signature matching
-/// `await wallet.signMessage(ethers.id(body))` byte-for-byte.
-///
-/// NOTE: `ethers.id(body)` is the 66-char UTF-8 string `"0x" + 64 lowercase hex chars`.
-/// In ethers v6, `wallet.signMessage(string)` hashes the UTF-8 bytes of that 66-char string
-/// with EIP-191 prefix `"\x19Ethereum Signed Message:\n66"`.
-pub fn fast_sign_flashbots_header_impl(
-    private_key_hex: String,
-    body_utf8: String,
-) -> Result<String> {
-    let mut sk = parse_secret_key_zeroizing(&private_key_hex)?;
+/// Signs an EIP-1559 transaction using native typed inputs and a pre-parsed [`CachedSigner`],
+/// producing RLP, `tx_hash`, and `(r, s, v)` 100% byte-for-byte identical to
+/// [`fast_sign_eip1559_tx_impl`] without per-tx string formatting or hex parsing.
+pub fn fast_sign_eip1559_tx_typed(
+    signer: &CachedSigner,
+    chain_id: u64,
+    nonce: u64,
+    max_priority_fee_per_gas: U256,
+    max_fee_per_gas: U256,
+    gas_limit: u64,
+    to: Option<Address>,
+    value: U256,
+    data: &[u8],
+    access_list: &[(Address, Vec<B256>)],
+) -> Result<FastSignEip1559TypedOutput> {
+    let chain_id_u256 = U256::from(chain_id);
+    let nonce_u256 = U256::from(nonce);
+    let gas_limit_u256 = U256::from(gas_limit);
+    sign_eip1559_core(
+        &signer.secp,
+        &signer.secret_key,
+        &chain_id_u256,
+        &nonce_u256,
+        &max_priority_fee_per_gas,
+        &max_fee_per_gas,
+        &gas_limit_u256,
+        to,
+        &value,
+        data,
+        access_list,
+    )
+}
 
+pub fn fast_sign_eip1559_tx_impl(input: FastSignEip1559Input) -> Result<FastSignEip1559Output> {
+    let chain_id = parse_u256_dec_or_hex(&input.chain_id, "chainId")?;
+    let nonce = parse_u256_dec_or_hex(&input.nonce, "nonce")?;
+    let max_priority_fee_per_gas =
+        parse_u256_dec_or_hex(&input.max_priority_fee_per_gas, "maxPriorityFeePerGas")?;
+    let max_fee_per_gas = parse_u256_dec_or_hex(&input.max_fee_per_gas, "maxFeePerGas")?;
+    let gas_limit = parse_u256_dec_or_hex(&input.gas_limit, "gasLimit")?;
+    let to = parse_optional_to(&input.to)?;
+    let value = parse_u256_dec_or_hex(&input.value, "value")?;
+    let data = parse_hex_bytes(&input.data_hex, "dataHex")?;
+    let access_list = parse_access_list(input.access_list.as_deref())?;
+
+    let mut sk = parse_secret_key_zeroizing(&input.private_key_hex)?;
+    let res = sign_eip1559_core(
+        secp_signing_ctx(),
+        &sk,
+        &chain_id,
+        &nonce,
+        &max_priority_fee_per_gas,
+        &max_fee_per_gas,
+        &gas_limit,
+        to,
+        &value,
+        &data,
+        &access_list,
+    );
+    sk.non_secure_erase();
+    Ok(res?.to_hex_output())
+}
+
+fn sign_flashbots_sig_bytes_core(
+    secp: &Secp256k1<SignOnly>,
+    sk: &SecretKey,
+    body_utf8: &str,
+) -> Result<[u8; 65]> {
     let body_hash = keccak256(body_utf8.as_bytes());
     let mut body_hash_hex = [0u8; 66];
     body_hash_hex[0] = b'0';
@@ -381,8 +537,7 @@ pub fn fast_sign_flashbots_header_impl(
     prefixed[28..].copy_from_slice(&body_hash_hex);
     let digest = keccak256(prefixed);
 
-    let sig = secp_signing_ctx().sign_ecdsa_recoverable(Message::from_digest(digest.0), &sk);
-    sk.non_secure_erase();
+    let sig = secp.sign_ecdsa_recoverable(Message::from_digest(digest.0), sk);
 
     let (recid, compact) = sig.serialize_compact();
     let recid_i32: i32 = recid.into();
@@ -399,7 +554,23 @@ pub fn fast_sign_flashbots_header_impl(
     let mut out65 = [0u8; 65];
     out65[0..64].copy_from_slice(&compact);
     out65[64] = 27u8 + (recid_i32 as u8);
-    Ok(format!("0x{}", hex::encode(out65)))
+    Ok(out65)
+}
+
+/// Compute Flashbots `X-Flashbots-Signature` 65-byte hex signature matching
+/// `await wallet.signMessage(ethers.id(body))` byte-for-byte.
+///
+/// NOTE: `ethers.id(body)` is the 66-char UTF-8 string `"0x" + 64 lowercase hex chars`.
+/// In ethers v6, `wallet.signMessage(string)` hashes the UTF-8 bytes of that 66-char string
+/// with EIP-191 prefix `"\x19Ethereum Signed Message:\n66"`.
+pub fn fast_sign_flashbots_header_impl(
+    private_key_hex: String,
+    body_utf8: String,
+) -> Result<String> {
+    let mut sk = parse_secret_key_zeroizing(&private_key_hex)?;
+    let out65 = sign_flashbots_sig_bytes_core(secp_signing_ctx(), &sk, &body_utf8);
+    sk.non_secure_erase();
+    Ok(format!("0x{}", hex::encode(out65?)))
 }
 
 #[cfg(test)]
@@ -543,5 +714,141 @@ mod tests {
     fn rejects_invalid_private_key() {
         assert!(fast_sign_flashbots_header_impl("0x1234".into(), "hi".into()).is_err());
         assert!(fast_sign_flashbots_header_impl(format!("0x{}", "00".repeat(32)), "hi".into()).is_err());
+        assert!(CachedSigner::from_private_key_hex("0x1234").is_err());
+        assert!(CachedSigner::from_private_key_hex(&format!("0x{}", "00".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn cached_signer_typed_eip1559_matches_string_api_and_ethers_v6_golden_byte_for_byte() {
+        let signer = CachedSigner::from_private_key_hex(TEST_PK).unwrap();
+        let expected_addr = derive_signer_address(TEST_PK).unwrap();
+        assert_eq!(signer.address(), expected_addr);
+        assert_eq!(signer.address_eip55(), expected_addr.to_checksum(None));
+        // Debug representation must never leak raw private key hex.
+        let dbg = format!("{signer:?}");
+        assert!(dbg.contains(signer.address_eip55()));
+        assert!(!dbg.contains("0123456789abcdef"));
+
+        let to_addr = Address::from_str("0x4aF9495C4aC24c5CD3b0C90611550a1996415BCe").unwrap();
+        let typed = fast_sign_eip1559_tx_typed(
+            &signer,
+            1,
+            7,
+            U256::from(1_500_000_000u64),
+            U256::from(30_000_000_000u64),
+            250_000,
+            Some(to_addr),
+            U256::ZERO,
+            &[0xde, 0xad, 0xbe, 0xef],
+            &[],
+        )
+        .unwrap();
+        let hex_out = typed.to_hex_output();
+        assert_eq!(
+            hex_out.signed_tx_hex,
+            "0x02f87001078459682f008506fc23ac008303d090944af9495c4ac24c5cd3b0c90611550a1996415bce8084deadbeefc080a0d0781dc6b997f403f85a5eb7895484aae3054e60e164552670f71616aeff1b32a010ddb3618892174a036855d0301beaaddee40bb221ae26b7b8b93ae311013401"
+        );
+        assert_eq!(
+            hex_out.tx_hash_hex,
+            "0xf0d416d9296ba10f5f83e99cb76a1cfb249be51b07619d1bdb3ce13b17d5f1fa"
+        );
+        assert_eq!(typed.y_parity, 0);
+        assert_eq!(
+            hex::encode(typed.r),
+            "d0781dc6b997f403f85a5eb7895484aae3054e60e164552670f71616aeff1b32"
+        );
+        assert_eq!(
+            hex::encode(typed.s),
+            "10ddb3618892174a036855d0301beaaddee40bb221ae26b7b8b93ae311013401"
+        );
+
+        // Contract creation (`to = None`), non-zero value, and non-empty access list.
+        let al_addr = Address::repeat_byte(0xab);
+        let al_slot = B256::repeat_byte(0xcd);
+        let typed_al = fast_sign_eip1559_tx_typed(
+            &signer,
+            1,
+            42,
+            U256::from(2_000_000_000u64),
+            U256::from(45_000_000_000u64),
+            500_000,
+            None,
+            U256::from(123_456_789u64),
+            &[0x60, 0x00, 0x60, 0x00],
+            &[(al_addr, vec![al_slot])],
+        )
+        .unwrap();
+        let str_al = fast_sign_eip1559_tx_impl(FastSignEip1559Input {
+            private_key_hex: TEST_PK.into(),
+            chain_id: "1".into(),
+            nonce: "42".into(),
+            max_priority_fee_per_gas: "2000000000".into(),
+            max_fee_per_gas: "45000000000".into(),
+            gas_limit: "500000".into(),
+            to: "".into(),
+            value: "123456789".into(),
+            data_hex: "0x60006000".into(),
+            access_list: Some(vec![AccessListItemInput {
+                address: format!("{al_addr:#x}"),
+                storage_keys: vec![format!("{al_slot:#x}")],
+            }]),
+        })
+        .unwrap();
+        assert_eq!(typed_al.to_hex_output(), str_al);
+
+        // Sweep 600 nonces confirming 100% byte-for-byte parity (including stripped leading-zero r/s).
+        for nonce in 0u64..600 {
+            let typed_n = fast_sign_eip1559_tx_typed(
+                &signer,
+                1,
+                nonce,
+                U256::from(1_000_000_000u64),
+                U256::from(2_000_000_000u64),
+                21_000,
+                Some(to_addr),
+                U256::from(1u64),
+                &[],
+                &[],
+            )
+            .unwrap();
+            let str_n = fast_sign_eip1559_tx_impl(FastSignEip1559Input {
+                private_key_hex: TEST_PK.into(),
+                chain_id: "1".into(),
+                nonce: nonce.to_string(),
+                max_priority_fee_per_gas: "1000000000".into(),
+                max_fee_per_gas: "2000000000".into(),
+                gas_limit: "21000".into(),
+                to: "0x4aF9495C4aC24c5CD3b0C90611550a1996415BCe".into(),
+                value: "1".into(),
+                data_hex: "0x".into(),
+                access_list: None,
+            })
+            .unwrap();
+            assert_eq!(typed_n.to_hex_output(), str_n);
+            assert!(typed_n.y_parity <= 1);
+            let s_u256 = U256::from_be_bytes(typed_n.s);
+            assert!(!s_u256.is_zero() && s_u256 <= SECP256K1_HALF_ORDER);
+        }
+    }
+
+    #[test]
+    fn cached_signer_flashbots_header_matches_string_api_and_ethers_v6_golden_byte_for_byte() {
+        let signer = CachedSigner::from_private_key_hex(TEST_PK).unwrap();
+        let bodies = [
+            r#"{"jsonrpc":"2.0","method":"eth_sendBundle"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_cancelBundle","params":[{"replacementUuid":"abc"}]}"#,
+            "",
+            r#"{"unicode":"αβγ-🚀"}"#,
+        ];
+        for body in bodies {
+            let cached = fast_sign_flashbots_auth_header_cached(&signer, body).unwrap();
+            let legacy = fast_sign_flashbots_auth_header_value(TEST_PK, body).unwrap();
+            assert_eq!(cached, legacy, "body={body}");
+        }
+        // Check exact ethers v6 golden signature suffix on body[0].
+        let golden = fast_sign_flashbots_auth_header_cached(&signer, bodies[0]).unwrap();
+        assert!(golden.ends_with(
+            ":0xe3ab3c912f663c0286dda850afcdfa9d6c4710b33739c230a40e09a010323fc01347baa9f1ac95fa591406e9dfefe35f40d36b07db57e1d79a53a743d2dbdf541c"
+        ));
     }
 }

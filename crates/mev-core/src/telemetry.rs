@@ -45,7 +45,8 @@ use crate::flight_recorder::{
 };
 use crate::state_stream_journal::core::{self as journal_core, CoreNode};
 use crate::state_stream_journal::disk_writer::{
-    snapshot_to_core_node, CoreObj, DiskWriterMetrics, JournalActor, JournalDiskWriterConfig,
+    snapshot_to_core_node_with_timestamps, CoreObj, DiskWriterMetrics, JournalActor,
+    JournalDiskWriterConfig,
 };
 
 pub use artifacts::{
@@ -840,9 +841,36 @@ impl UnifiedTelemetrySink {
         parent_block_hash: &str,
         emit_l08_priced_addresses: bool,
     ) -> Result<(), String> {
+        self.record_state_stream_frame_ingress_with_timestamps(
+            trace_id,
+            snap,
+            snap.received_at_ms.max(0.0) as u64,
+            snap.earliest_expires_at_ms.max(0.0) as u64,
+            raw_ws_url,
+            parent_block,
+            parent_block_hash,
+            emit_l08_priced_addresses,
+        )
+    }
+
+    /// Zero-clone variant of [`Self::record_state_stream_frame_ingress`] taking explicit
+    /// `(received_at_ms, earliest_expires_at_ms)` overrides so hot-path evaluation never
+    /// deep-clones [`StreamFrameSnapshot`], producing byte-identical JSONL / orderflow / SQLite
+    /// output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_state_stream_frame_ingress_with_timestamps(
+        &self,
+        trace_id: i64,
+        snap: &StreamFrameSnapshot,
+        received_at_ms: u64,
+        earliest_expires_at_ms: u64,
+        raw_ws_url: &str,
+        parent_block: u64,
+        parent_block_hash: &str,
+        emit_l08_priced_addresses: bool,
+    ) -> Result<(), String> {
         let safe_ws_url = redact_ws_url(raw_ws_url);
         let target_block = snap.target_block.unwrap_or(parent_block + 1);
-        let received_at_ms = snap.received_at_ms.max(0.0) as u64;
 
         // 1. State-stream JSONL `frame` record
         {
@@ -859,7 +887,15 @@ impl UnifiedTelemetrySink {
                     .u("targetBlock", target_block)
                     .u("parentBlock", parent_block)
                     .s("parentBlockHash", parent_block_hash)
-                    .n("frame", snapshot_to_core_node(snap, &safe_ws_url))
+                    .n(
+                        "frame",
+                        snapshot_to_core_node_with_timestamps(
+                            snap,
+                            &safe_ws_url,
+                            received_at_ms,
+                            earliest_expires_at_ms,
+                        ),
+                    )
                     .build();
                 if !journal.send_frame(
                     &snap.stream_name,
@@ -2652,5 +2688,48 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn u3_item8_zero_clone_ingress_timestamps_match_cloned_snapshot_byte_for_byte() {
+        use crate::state_stream_journal::disk_writer::{
+            snapshot_to_core_node, snapshot_to_core_node_with_timestamps,
+        };
+        use std::collections::BTreeMap;
+
+        let base = StreamFrameSnapshot {
+            stream_name: "bombora".to_string(),
+            ws_url: "wss://stream.example/ws?token=secret".to_string(),
+            connection_epoch: 3,
+            seq: 42,
+            target_block: Some(26_708_685),
+            target_slot: Some(11_000_042),
+            fee_recipient: Some("0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33".to_string()),
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_200_000_123.0,
+            earliest_expires_at_ms: 1_798_200_005_123.0,
+            active_venue_count: 0,
+            venues: Vec::new(),
+            priced_addresses: vec!["0x1111111111111111111111111111111111111111".to_string()],
+            state_diff_addresses: vec!["0x1111111111111111111111111111111111111111".to_string()],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: "0x".to_string() + &"ab".repeat(32),
+            slot_count: 1,
+            venue_input_digests: Some(vec![("v1".to_string(), "0x".to_string() + &"cd".repeat(32))]),
+        };
+
+        let override_rec: u64 = 1_798_200_000_999;
+        let override_exp: u64 = 1_798_200_001_199;
+        let mut cloned = base.clone();
+        cloned.received_at_ms = override_rec as f64;
+        cloned.earliest_expires_at_ms = override_exp as f64;
+
+        let safe_url = redact_ws_url(&base.ws_url);
+        let node_legacy = snapshot_to_core_node(&cloned, &safe_url);
+        let node_zero_clone =
+            snapshot_to_core_node_with_timestamps(&base, &safe_url, override_rec, override_exp);
+        assert_eq!(node_zero_clone, node_legacy);
     }
 }

@@ -428,12 +428,22 @@ impl GzipJsonRpcClient {
         gzip_cfg: GzipRpcConfig,
         meter: Option<std::sync::Arc<AlchemyRpcMeter>>,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+        let url = url.into();
+        let loopback = is_loopback_rpc_url(&url);
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(std::time::Duration::from_secs(90));
+        if loopback {
+            // Loopback Reth HTTP (`127.0.0.1` / `localhost`): disable gzip decompression overhead
+            // and keep persistent HTTP/1.1 keep-alive connections warm across block cutovers.
+            builder = builder.no_gzip().http1_only();
+        }
+        let client = builder
             .build()
             .map_err(|e| format!("build reqwest client: {e}"))?;
         Ok(Self {
-            url: url.into(),
+            url,
             client,
             gzip_cfg,
             meter,
@@ -464,6 +474,9 @@ impl GzipJsonRpcClient {
             .client
             .post(&self.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if is_loopback_rpc_url(&self.url) {
+            req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
         if prepared.compressed {
             req = req.header(reqwest::header::CONTENT_ENCODING, "gzip");
         }
