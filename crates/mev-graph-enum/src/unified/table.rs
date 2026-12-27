@@ -1,9 +1,9 @@
 //! Stage 3 Unified Enumeration Table (`UnifiedEnumTable`):
-//! - Immutable base graph backed zero-copy by `Arc<StaticTopology>` + flat pre-sorted `CsrAdj`
-//!   outgoing/incoming adjacency arrays + lossless `FrozenClosureTable` behind lock-free `ArcSwap`;
-//! - Zero-copy per-frame overlay layering (`FrameOverlayLayer`) with `out_bloom / in_bloom / edge_bloom`
-//!   (`OverlayBloom256`) + `TokenAdjOverride` (with incremental per-token projection cache) layering
-//!   Active R2 quotes + Passive Self-Heal quotes over the immutable base CSR;
+//! - Startup-once immutable `Arc<CompiledStaticGraph>` sharing zero-copy `Arc<StaticTopology>`,
+//!   edge/token/pool interning, 2-Pool-Core mask, and static adjacency across block cutovers and
+//!   same-height reorgs while every block performs a full, pure rebuild of `FrozenClosureTable`;
+//! - Zero-copy per-frame overlay layering (`FrameOverlayLayer`) layering Active R2 quotes +
+//!   Passive Self-Heal quotes directly into `closure.rs`;
 //! - Strict R-13 `effective_disabled` blocking (`withdrawn`, `suppressed_ever_priced_diff`,
 //!   `standby_only`, `self_heal_disabled`) without poisoning healthy base public pools (`POOL_U1`);
 //! - Exact `0 wei` `(amount_in, amount_out)` preservation on every admitted edge;
@@ -12,8 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::Hasher;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use alloy_primitives::{Address, U256};
 use arc_swap::ArcSwap;
@@ -30,11 +29,9 @@ use crate::econ_rules::{
     EdgeTopologyIndex, EdgeTopologyRecord, EdgeValuationStatus, TokenMarkRate,
 };
 use crate::joint_dfs::{
-    fast_positive_ratio_float, CompactJointSlices, CsrStep, FxHashMap, FxHashSet, FxHasher,
-    JointDfsSessionHandle, JointSessionState, OverlayBloom256, TokenAdjOverride,
+    fast_positive_ratio_float, parse_extra_resources, FxHashMap, FxHashSet, JointDfsSessionHandle,
+    JointEdge, JointSessionState, WordRange, SLOT_ORDER_STEP,
 };
-
-const MAX_UNIFIED_OVERLAY_CACHE_ENTRIES: usize = 1024;
 
 #[inline]
 pub(crate) fn u256_to_biguint(v: U256) -> BigUint {
@@ -107,158 +104,72 @@ pub struct AdmittedOverlayEdge {
     pub improved: bool,
 }
 
-type BloomAndAdjOverrides = (
-    OverlayBloom256,
-    OverlayBloom256,
-    OverlayBloom256,
-    FxHashMap<u32, Arc<TokenAdjOverride>>,
-    FxHashMap<u32, Arc<TokenAdjOverride>>,
-);
-
-#[derive(Clone, PartialEq, Eq)]
-struct OverlayTokSigEntry {
-    slot: u32,
-    active: bool,
-    val_bits: u64,
-    quote_bits: u64,
+/// Per-block dynamic inputs paired with a startup-once `Arc<CompiledStaticGraph>` to construct
+/// a fresh per-block [`UnifiedEnumTable`] via [`UnifiedEnumTable::build_with_compiled_static`].
+#[derive(Debug, Clone)]
+pub struct UnifiedTableDynamicInput {
+    pub base_quotes: HashMap<String, (U256, U256)>,
+    pub token_marks: BTreeMap<Address, TokenMarkRate>,
+    pub base_disabled_edge_ids: BTreeSet<String>,
+    /// Extra per-block standby edge IDs (unioned with `compiled.static_standby_edge_ids()`).
+    /// Healthy base public pools MUST NEVER be placed here (R-13).
+    pub standby_edge_ids: BTreeSet<String>,
+    /// Public quote edge IDs eligible for transient bidirectional `extraMarks` derivation.
+    /// When `None`, reuses `compiled.static_public_quote_edge_ids()` zero-copy via `Arc::clone`.
+    pub public_quote_edge_ids: Option<BTreeSet<String>>,
+    /// `0` = lossless all-edges (default for unified engine).
+    pub hop_tokens_per_step: usize,
+    pub allow_protocol_repeats: bool,
+    pub initial_hub_tokens: Vec<Address>,
 }
 
-struct CachedUnifiedTokOverride {
-    sig_hash: u64,
-    entries: Vec<OverlayTokSigEntry>,
-    adj: Arc<TokenAdjOverride>,
-}
-
-#[derive(Default)]
-struct UnifiedOverlayCache {
-    base_revision: u64,
-    entries: FxHashMap<(bool, u32), CachedUnifiedTokOverride>,
-}
-
-/// Zero-copy incremental overlay layer for a single frame (Active R2 + Passive Self-Heal)
-/// over an immutable base CSR in [`UnifiedEnumTable`].
-pub struct FrameOverlayLayer {
-    pub base_revision: u64,
-    pub effective_disabled: BTreeSet<String>,
-    pub(crate) base_disabled_and_standby: Arc<BTreeSet<String>>,
-    pub disabled_slots: Vec<u32>,
-    pub extra_marks: BTreeMap<Address, TokenMarkRate>,
-    pub admitted_edges: Vec<AdmittedOverlayEdge>,
-    pub admitted_by_edge_id: HashMap<String, usize>,
-    pub active_quote_map: HashMap<String, (U256, U256)>,
-    pub touched_instance_keys: HashSet<String>,
-    pub enum_table_facts: Vec<RecordedEnumTableEdgeFact>,
-    pub has_passive: bool,
-    pub(crate) edge_bloom: OverlayBloom256,
-    pub(crate) out_bloom: OverlayBloom256,
-    pub(crate) in_bloom: OverlayBloom256,
-    pub(crate) outgoing_overrides: FxHashMap<u32, Arc<TokenAdjOverride>>,
-    pub(crate) incoming_overrides: FxHashMap<u32, Arc<TokenAdjOverride>>,
-}
-
-impl FrameOverlayLayer {
-    /// Returns the admitted overlay edge record for `edge_id`, if admitted.
-    #[inline]
-    pub fn admitted_edge(&self, edge_id: &str) -> Option<&AdmittedOverlayEdge> {
-        let &idx = self.admitted_by_edge_id.get(edge_id)?;
-        self.admitted_edges.get(idx)
-    }
-
-    /// Returns true if `edge_id` is blocked by `effective_disabled` or immutable
-    /// `base_disabled_and_standby` and NOT positively admitted.
-    #[inline]
-    pub fn is_blocked(&self, edge_id: &str) -> bool {
-        if self.admitted_by_edge_id.contains_key(edge_id) {
-            return false;
-        }
-        self.effective_disabled.contains(edge_id)
-            || self.base_disabled_and_standby.contains(edge_id)
-    }
-
-    /// Returns true if token `tok_id` has a zero-copy outgoing `TokenAdjOverride` (bloom-gated).
-    #[inline]
-    pub fn has_outgoing_override(&self, tok_id: u32) -> bool {
-        self.out_bloom.may_contain(tok_id as usize)
-            && self.outgoing_overrides.contains_key(&tok_id)
-    }
-
-    /// Returns true if token `tok_id` has a zero-copy incoming `TokenAdjOverride` (bloom-gated).
-    #[inline]
-    pub fn has_incoming_override(&self, tok_id: u32) -> bool {
-        self.in_bloom.may_contain(tok_id as usize) && self.incoming_overrides.contains_key(&tok_id)
-    }
-
-    /// Returns number of dirty tokens with outgoing `TokenAdjOverride` layers.
-    #[inline]
-    pub fn outgoing_override_count(&self) -> usize {
-        self.outgoing_overrides.len()
-    }
-
-    /// Returns number of dirty tokens with incoming `TokenAdjOverride` layers.
-    #[inline]
-    pub fn incoming_override_count(&self) -> usize {
-        self.incoming_overrides.len()
-    }
-
-    /// Bloom probe for touched slot IDs (1 CPU cycle).
-    #[inline]
-    pub fn edge_bloom_may_contain(&self, slot: u32) -> bool {
-        self.edge_bloom.may_contain(slot as usize)
-    }
-}
-
-/// Unified lossless enumeration table shared by BlockScan, State-Stream, and Backrun.
+/// Startup-once immutable compiled static graph derived solely from `StaticTopology` /
+/// [`UnifiedEdgeSpec`]s and `weth_address` (`Stage U3-1` Item #2).
 ///
-/// Holds:
-/// - Zero-copy `Option<Arc<StaticTopology>>` (R-28);
-/// - Immutable flat pre-sorted `CsrAdj` outgoing/incoming arrays inside `JointDfsSessionHandle`;
-/// - SINGLE authoritative lock-free `Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>` shared
-///   directly with `JointSessionState` (`P0-06`) — zero dual-cache split, updated atomically in
-///   ~100 ns on `BULK_POOL` under `session.read()` (R-22);
-/// - Optional 2-Pool-Core mask applied ONLY when `!query.allow_repeated_pools` (`P0-04`);
-/// - Incremental `TokenAdjOverride` projection cache for zero-copy per-frame overlay layering.
-pub struct UnifiedEnumTable {
-    base_revision: u64,
+/// Cross-block and reorg invariant: holds zero per-block quotes, token marks, or closure state.
+/// Shared zero-copy via `Arc<CompiledStaticGraph>` across block cutovers and same-height reorgs,
+/// while every block still performs a full, pure rebuild of its per-block `FrozenClosureTable`.
+pub struct CompiledStaticGraph {
     static_topology: Option<Arc<StaticTopology>>,
+    weth_address: Address,
     topology_index: EdgeTopologyIndex,
     edge_id_to_slot: HashMap<String, u32>,
     slot_to_edge_id: Vec<String>,
     edge_specs: Vec<UnifiedEdgeSpec>,
     token_addrs: Vec<Address>,
+    token_names: Arc<Vec<String>>,
     token_addr_to_id: HashMap<Address, u32>,
+    pool_key_to_id: HashMap<String, u32>,
     pools_len: usize,
-    base_quotes: HashMap<String, (U256, U256)>,
-    base_marks: BTreeMap<Address, TokenMarkRate>,
-    base_disabled_edge_ids: BTreeSet<String>,
-    standby_edge_ids: BTreeSet<String>,
-    /// Precomputed immutable union `base_disabled_edge_ids ∪ standby_edge_ids` (all already have
-    /// `has_value == false` in `JointSessionState::edges()`) so hot `build_frame_overlay()` NEVER
-    /// clones tens of thousands of `String`s per State-Stream frame!
-    base_disabled_and_standby: Arc<BTreeSet<String>>,
-    public_quote_edge_ids: BTreeSet<String>,
-    weth_address: Address,
-    session: Arc<JointDfsSessionHandle>,
-    /// Exact same `Arc<ArcSwap<...>>` owned by `JointSessionState` (`P0-06` — ONE authority!).
-    effective_state: Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>,
-    overlay_cache: RwLock<UnifiedOverlayCache>,
+    from_vec: Vec<u32>,
+    to_vec: Vec<u32>,
+    pool_vec: Vec<u32>,
+    is_protocol_vec: Vec<u8>,
+    extra_offsets: Vec<u32>,
+    extra_pools: Vec<u32>,
+    extra_resources: Arc<Vec<Vec<u32>>>,
+    extra_non_empty_slots: usize,
+    slot_active: Arc<Vec<bool>>,
+    slot_order: Arc<Vec<u64>>,
+    two_pool_core: Arc<Vec<bool>>,
+    all_out: Arc<Vec<Vec<u32>>>,
+    all_in: Arc<Vec<Vec<u32>>>,
+    token_in_protocol_count: Arc<Vec<u32>>,
+    static_standby_edge_ids: Arc<BTreeSet<String>>,
+    /// Lazily built on first request (`from_block_snapshot` / `public_quote_edge_ids: None`) so
+    /// cold `UnifiedEnumTable::build` callers providing custom `public_quote_edge_ids` pay zero
+    /// time/memory for an unused 178k-entry `BTreeSet<String>`.
+    static_public_quote_edge_ids: OnceLock<Arc<BTreeSet<String>>>,
 }
 
-impl UnifiedEnumTable {
-    /// Builds a [`UnifiedEnumTable`] directly from an immutable [`BlockSnapshot`], reusing
-    /// `Arc<StaticTopology>` zero-copy (`Arc::ptr_eq` preserved per R-28!).
-    pub fn from_block_snapshot(
-        snapshot: &BlockSnapshot,
+impl CompiledStaticGraph {
+    /// Compiles startup-once immutable static topology structures from an `Arc<StaticTopology>`.
+    pub fn from_static_topology(
+        static_topology: Arc<StaticTopology>,
         weth_address: Address,
-        allow_protocol_repeats: bool,
-    ) -> Result<Self, String> {
-        let topo = Arc::clone(&snapshot.static_topology);
-        let overlay = &snapshot.quote_overlay;
-
-        let mut edges = Vec::with_capacity(topo.edges.len());
-        let mut standby_edge_ids = topo.standby_edge_ids.clone();
-        let mut public_quote_edge_ids = BTreeSet::new();
-
-        for rec in &topo.edges {
+    ) -> Result<Arc<Self>, String> {
+        let mut edges = Vec::with_capacity(static_topology.edges.len());
+        for rec in &static_topology.edges {
             let mut resources = vec![rec.state_resource_key.clone()];
             if !resources.contains(&rec.instance_key) {
                 resources.push(rec.instance_key.clone());
@@ -274,11 +185,6 @@ impl UnifiedEnumTable {
             let mut conflict_resources = rec.conflict_resources.clone();
             if !conflict_resources.contains(&rec.instance_key) {
                 conflict_resources.push(rec.instance_key.clone());
-            }
-            if rec.is_standby {
-                standby_edge_ids.insert(rec.edge_id.clone());
-            } else {
-                public_quote_edge_ids.insert(rec.edge_id.clone());
             }
             edges.push(UnifiedEdgeSpec {
                 edge_id: rec.edge_id.clone(),
@@ -296,39 +202,26 @@ impl UnifiedEnumTable {
                 depth_score: None,
             });
         }
-
-        let mut base_quotes = HashMap::with_capacity(overlay.quotes.len());
-        for (eid, entry) in &overlay.quotes {
-            base_quotes.insert(eid.clone(), (entry.amount_in_raw, entry.amount_out_raw));
-        }
-
-        let mut token_marks = BTreeMap::new();
-        token_marks.insert(weth_address, TokenMarkRate::one());
-        for (&tok, mark) in &overlay.token_to_weth_ratios {
-            if mark.is_valid() {
-                token_marks.insert(tok, mark.clone());
-            }
-        }
-
-        Self::build(UnifiedTableBuildInput {
-            static_topology: Some(topo),
-            edges,
-            base_quotes,
-            token_marks,
-            base_disabled_edge_ids: overlay.disabled_edge_ids.clone(),
-            standby_edge_ids,
-            public_quote_edge_ids,
-            weth_address,
-            hop_tokens_per_step: 0,
-            allow_protocol_repeats,
-            initial_hub_tokens: vec![weth_address],
-        })
+        let extra_standby = static_topology.standby_edge_ids.clone();
+        Self::build_internal(Some(static_topology), edges, weth_address, extra_standby)
     }
 
-    /// Builds a [`UnifiedEnumTable`] from explicit edge specs, exact `0 wei` base quotes,
-    /// token marks, and disabled/standby sets.
-    pub fn build(input: UnifiedTableBuildInput) -> Result<Self, String> {
-        let edge_count = input.edges.len();
+    /// Compiles startup-once immutable static topology structures from explicit [`UnifiedEdgeSpec`]s.
+    pub fn build(
+        static_topology: Option<Arc<StaticTopology>>,
+        edges: Vec<UnifiedEdgeSpec>,
+        weth_address: Address,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_internal(static_topology, edges, weth_address, BTreeSet::new())
+    }
+
+    fn build_internal(
+        static_topology: Option<Arc<StaticTopology>>,
+        edges: Vec<UnifiedEdgeSpec>,
+        weth_address: Address,
+        mut static_standby_edge_ids: BTreeSet<String>,
+    ) -> Result<Arc<Self>, String> {
+        let edge_count = edges.len();
         let mut topology_index = EdgeTopologyIndex::new();
         let mut edge_id_to_slot: HashMap<String, u32> = HashMap::with_capacity(edge_count);
         let mut slot_to_edge_id: Vec<String> = Vec::with_capacity(edge_count);
@@ -361,9 +254,9 @@ impl UnifiedEnumTable {
             id
         };
 
-        // Ensure WETH is always interned.
+        // Ensure WETH is always interned at token ID 0.
         let _ = intern_token(
-            input.weth_address,
+            weth_address,
             &mut token_addrs,
             &mut token_names,
             &mut token_addr_to_id,
@@ -377,24 +270,13 @@ impl UnifiedEnumTable {
         let mut extra_pools: Vec<u32> = Vec::new();
         let mut any_extra = false;
 
-        let mut standby_edge_ids = input.standby_edge_ids;
-        let mut base_marks = input.token_marks;
-        base_marks
-            .entry(input.weth_address)
-            .or_insert_with(TokenMarkRate::one);
-        // Native ETH (`Address::ZERO`, e.g. Uniswap V4 native ETH legs) is 1:1 with WETH,
-        // matching `econ_rules::convert_token_amount_to_weth_wei`.
-        base_marks
-            .entry(Address::ZERO)
-            .or_insert_with(TokenMarkRate::one);
-
         // Pass 1: Intern topology, slots, tokens, and physical/conflict pool IDs.
-        for (slot_usize, spec) in input.edges.iter().enumerate() {
+        for (slot_usize, spec) in edges.iter().enumerate() {
             let slot = slot_usize as u32;
             edge_id_to_slot.insert(spec.edge_id.clone(), slot);
             slot_to_edge_id.push(spec.edge_id.clone());
             if spec.is_standby {
-                standby_edge_ids.insert(spec.edge_id.clone());
+                static_standby_edge_ids.insert(spec.edge_id.clone());
             }
 
             topology_index.insert(EdgeTopologyRecord {
@@ -441,32 +323,455 @@ impl UnifiedEnumTable {
         }
         extra_offsets.push(extra_pools.len() as u32);
 
+        let tokens_len = token_addrs.len();
+        let pools_len = pool_key_to_id.len().max(1);
+        let (extra_resources, extra_non_empty_slots) = parse_extra_resources(
+            edge_count,
+            &pool_vec,
+            any_extra.then_some(extra_offsets.as_slice()),
+            any_extra.then_some(extra_pools.as_slice()),
+            pools_len,
+        )?;
+
         // Pass 1.5 (`P0-04`): Compute lossless fixed-point 2-Pool-Core mask separately WITHOUT
         // dropping edges from `JointSessionState`! The full topology stays live for queries with
-        // `allow_repeated_pools == true`, while `!allow_repeated_pools` applies `core_alive` inside
-        // `FrozenClosureTable` so 1-pool dead-end leaves never pollute hub upper bounds.
-        let core_alive = compute_lossless_two_pool_core(
+        // `allow_repeated_pools == true`, while `!allow_repeated_pools` applies `two_pool_core`
+        // inside `FrozenClosureTable` so 1-pool dead-end leaves never pollute hub upper bounds.
+        let two_pool_core = compute_lossless_two_pool_core(
             &from_vec,
             &to_vec,
             &pool_vec,
             &extra_offsets,
             &extra_pools,
-            &input.edges,
-            token_addrs.len(),
+            &edges,
+            tokens_len,
         );
 
-        // Pass 2 (`P0-03`): Decouple executable raw quotes (`amt_in > 0 && amt_out > 0` => `has_value = 1`)
-        // from WETH `token_marks`! NEVER drop a valid executable edge because a token lacks a WETH mark!
-        let mut has_value_vec: Vec<u8> = Vec::with_capacity(edge_count);
-        let mut val_float_vec: Vec<f64> = Vec::with_capacity(edge_count);
-        let mut quote_float_vec: Vec<f64> = Vec::with_capacity(edge_count);
-        let mut bigint_words: Vec<u32> = Vec::with_capacity(edge_count * 4);
-        let mut bigint_offsets: Vec<u32> = Vec::with_capacity(edge_count * 4 + 1);
-        let mut token_live_pools: Vec<FxHashSet<u32>> =
-            vec![FxHashSet::default(); token_addrs.len()];
+        let mut all_out: Vec<Vec<u32>> = vec![Vec::new(); tokens_len];
+        let mut all_in: Vec<Vec<u32>> = vec![Vec::new(); tokens_len];
+        let mut token_in_protocol_count: Vec<u32> = vec![0u32; tokens_len];
+        for slot_usize in 0..edge_count {
+            let f = from_vec[slot_usize] as usize;
+            let t = to_vec[slot_usize] as usize;
+            all_out[f].push(slot_usize as u32);
+            all_in[t].push(slot_usize as u32);
+            if is_protocol_vec[slot_usize] != 0 {
+                token_in_protocol_count[t] += 1;
+            }
+        }
 
-        for (slot_usize, spec) in input.edges.iter().enumerate() {
-            let is_disabled = input.base_disabled_edge_ids.contains(&spec.edge_id)
+        let slot_active = vec![true; edge_count];
+        let mut slot_order = Vec::with_capacity(edge_count);
+        for i in 0..edge_count {
+            slot_order.push(((i as u64) + 1) * SLOT_ORDER_STEP);
+        }
+
+        Ok(Arc::new(Self {
+            static_topology,
+            weth_address,
+            topology_index,
+            edge_id_to_slot,
+            slot_to_edge_id,
+            edge_specs: edges,
+            token_addrs,
+            token_names: Arc::new(token_names),
+            token_addr_to_id,
+            pool_key_to_id,
+            pools_len,
+            from_vec,
+            to_vec,
+            pool_vec,
+            is_protocol_vec,
+            extra_offsets,
+            extra_pools,
+            extra_resources: Arc::new(extra_resources),
+            extra_non_empty_slots,
+            slot_active: Arc::new(slot_active),
+            slot_order: Arc::new(slot_order),
+            two_pool_core: Arc::new(two_pool_core),
+            all_out: Arc::new(all_out),
+            all_in: Arc::new(all_in),
+            token_in_protocol_count: Arc::new(token_in_protocol_count),
+            static_standby_edge_ids: Arc::new(static_standby_edge_ids),
+            static_public_quote_edge_ids: OnceLock::new(),
+        }))
+    }
+
+    #[inline]
+    pub fn static_topology(&self) -> Option<&Arc<StaticTopology>> {
+        self.static_topology.as_ref()
+    }
+
+    #[inline]
+    pub fn weth_address(&self) -> Address {
+        self.weth_address
+    }
+
+    #[inline]
+    pub fn topology_index(&self) -> &EdgeTopologyIndex {
+        &self.topology_index
+    }
+
+    #[inline]
+    pub fn edge_slot(&self, edge_id: &str) -> Option<u32> {
+        self.edge_id_to_slot.get(edge_id).copied()
+    }
+
+    #[inline]
+    pub fn slot_edge_id(&self, slot: u32) -> Option<&str> {
+        self.slot_to_edge_id.get(slot as usize).map(String::as_str)
+    }
+
+    #[inline]
+    pub fn edge_spec(&self, slot: u32) -> Option<&UnifiedEdgeSpec> {
+        self.edge_specs.get(slot as usize)
+    }
+
+    #[inline]
+    pub fn edge_specs(&self) -> &[UnifiedEdgeSpec] {
+        &self.edge_specs
+    }
+
+    #[inline]
+    pub fn token_id(&self, addr: &Address) -> Option<u32> {
+        self.token_addr_to_id.get(addr).copied()
+    }
+
+    #[inline]
+    pub fn token_addr(&self, id: u32) -> Option<Address> {
+        self.token_addrs.get(id as usize).copied()
+    }
+
+    #[inline]
+    pub fn token_addrs(&self) -> &[Address] {
+        &self.token_addrs
+    }
+
+    #[inline]
+    pub fn token_names(&self) -> &[String] {
+        &self.token_names
+    }
+
+    #[inline]
+    pub fn pool_id(&self, instance_key: &str) -> Option<u32> {
+        self.pool_key_to_id.get(instance_key).copied()
+    }
+
+    #[inline]
+    pub fn edge_count(&self) -> usize {
+        self.edge_specs.len()
+    }
+
+    #[inline]
+    pub fn token_count(&self) -> usize {
+        self.token_addrs.len()
+    }
+
+    #[inline]
+    pub fn pool_count(&self) -> usize {
+        self.pools_len
+    }
+
+    #[inline]
+    pub fn from_vec(&self) -> &[u32] {
+        &self.from_vec
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> &[u32] {
+        &self.to_vec
+    }
+
+    #[inline]
+    pub fn pool_vec(&self) -> &[u32] {
+        &self.pool_vec
+    }
+
+    #[inline]
+    pub fn is_protocol_vec(&self) -> &[u8] {
+        &self.is_protocol_vec
+    }
+
+    #[inline]
+    pub fn extra_offsets(&self) -> &[u32] {
+        &self.extra_offsets
+    }
+
+    #[inline]
+    pub fn extra_pools(&self) -> &[u32] {
+        &self.extra_pools
+    }
+
+    #[inline]
+    pub fn two_pool_core(&self) -> &[bool] {
+        &self.two_pool_core
+    }
+
+    #[inline]
+    pub fn all_out(&self) -> &[Vec<u32>] {
+        &self.all_out
+    }
+
+    #[inline]
+    pub fn all_in(&self) -> &[Vec<u32>] {
+        &self.all_in
+    }
+
+    #[inline]
+    pub fn static_standby_edge_ids(&self) -> &BTreeSet<String> {
+        &self.static_standby_edge_ids
+    }
+
+    #[inline]
+    pub fn static_public_quote_edge_ids(&self) -> &BTreeSet<String> {
+        self.static_public_quote_edge_ids_arc()
+    }
+
+    #[inline]
+    fn static_public_quote_edge_ids_arc(&self) -> &Arc<BTreeSet<String>> {
+        self.static_public_quote_edge_ids.get_or_init(|| {
+            let mut set = BTreeSet::new();
+            for spec in &self.edge_specs {
+                if !spec.is_standby {
+                    set.insert(spec.edge_id.clone());
+                }
+            }
+            Arc::new(set)
+        })
+    }
+}
+
+/// 1-slot cache enabling automatic zero-copy `Arc<CompiledStaticGraph>` reuse across consecutive
+/// `UnifiedEnumTable::from_block_snapshot()` calls on the same `Arc<StaticTopology>` (including
+/// same-height reorgs), while immediately releasing any superseded topology on graph refresh.
+static LAST_SNAPSHOT_COMPILED_STATIC: OnceLock<Mutex<Option<Arc<CompiledStaticGraph>>>> =
+    OnceLock::new();
+
+fn get_or_compile_static_for_topology(
+    static_topology: &Arc<StaticTopology>,
+    weth_address: Address,
+) -> Result<Arc<CompiledStaticGraph>, String> {
+    let cell = LAST_SNAPSHOT_COMPILED_STATIC.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.weth_address == weth_address
+                && cached
+                    .static_topology
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, static_topology))
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+    }
+    let compiled =
+        CompiledStaticGraph::from_static_topology(Arc::clone(static_topology), weth_address)?;
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Arc::clone(&compiled));
+    Ok(compiled)
+}
+
+/// Zero-copy incremental overlay layer for a single frame (Active R2 + Passive Self-Heal)
+/// over an immutable base [`UnifiedEnumTable`].
+pub struct FrameOverlayLayer {
+    pub base_revision: u64,
+    pub effective_disabled: BTreeSet<String>,
+    pub(crate) base_disabled_edge_ids: Arc<BTreeSet<String>>,
+    pub(crate) standby_edge_ids: Arc<BTreeSet<String>>,
+    pub disabled_slots: Vec<u32>,
+    pub extra_marks: BTreeMap<Address, TokenMarkRate>,
+    pub admitted_edges: Vec<AdmittedOverlayEdge>,
+    pub admitted_by_edge_id: HashMap<String, usize>,
+    pub active_quote_map: HashMap<String, (U256, U256)>,
+    pub touched_instance_keys: HashSet<String>,
+    pub enum_table_facts: Vec<RecordedEnumTableEdgeFact>,
+    pub has_passive: bool,
+}
+
+impl FrameOverlayLayer {
+    /// Returns the admitted overlay edge record for `edge_id`, if admitted.
+    #[inline]
+    pub fn admitted_edge(&self, edge_id: &str) -> Option<&AdmittedOverlayEdge> {
+        let &idx = self.admitted_by_edge_id.get(edge_id)?;
+        self.admitted_edges.get(idx)
+    }
+
+    /// Returns true if `edge_id` is blocked by `effective_disabled` or immutable
+    /// `base_disabled_edge_ids ∪ standby_edge_ids` and NOT positively admitted.
+    #[inline]
+    pub fn is_blocked(&self, edge_id: &str) -> bool {
+        if self.admitted_by_edge_id.contains_key(edge_id) {
+            return false;
+        }
+        self.effective_disabled.contains(edge_id)
+            || self.base_disabled_edge_ids.contains(edge_id)
+            || self.standby_edge_ids.contains(edge_id)
+    }
+}
+
+/// Unified lossless enumeration table shared by BlockScan, State-Stream, and Backrun.
+///
+/// Holds:
+/// - Startup-once immutable `Arc<CompiledStaticGraph>` (R-28 + `Stage U3-1` Item #2);
+/// - Per-block `JointDfsSessionHandle` backed by shared immutable static adjacency/core slices;
+/// - SINGLE authoritative lock-free `Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>` shared
+///   directly with `JointSessionState` (`P0-06`) — zero dual-cache split, updated atomically in
+///   ~100 ns on `BULK_POOL` under `session.read()` (R-22);
+/// - Optional 2-Pool-Core mask applied ONLY when `!query.allow_repeated_pools` (`P0-04`).
+pub struct UnifiedEnumTable {
+    base_revision: u64,
+    compiled: Arc<CompiledStaticGraph>,
+    base_quotes: HashMap<String, (U256, U256)>,
+    base_marks: BTreeMap<Address, TokenMarkRate>,
+    base_disabled_edge_ids: Arc<BTreeSet<String>>,
+    standby_edge_ids: Arc<BTreeSet<String>>,
+    public_quote_edge_ids: Arc<BTreeSet<String>>,
+    session: Arc<JointDfsSessionHandle>,
+    /// Exact same `Arc<ArcSwap<...>>` owned by `JointSessionState` (`P0-06` — ONE authority!).
+    effective_state: Arc<ArcSwap<Option<Arc<EffectiveClosureState>>>>,
+}
+
+impl UnifiedEnumTable {
+    /// Builds a [`UnifiedEnumTable`] directly from an immutable [`BlockSnapshot`], reusing
+    /// both `Arc<StaticTopology>` (R-28) and the startup-once `Arc<CompiledStaticGraph>` zero-copy
+    /// while performing a full, pure rebuild of per-block `FrozenClosureTable`.
+    pub fn from_block_snapshot(
+        snapshot: &BlockSnapshot,
+        weth_address: Address,
+        allow_protocol_repeats: bool,
+    ) -> Result<Self, String> {
+        let compiled =
+            get_or_compile_static_for_topology(&snapshot.static_topology, weth_address)?;
+        Self::from_block_snapshot_with_compiled_static(compiled, snapshot, allow_protocol_repeats)
+    }
+
+    /// Builds a [`UnifiedEnumTable`] from a caller-owned startup-once `Arc<CompiledStaticGraph>`
+    /// and a per-block [`BlockSnapshot`], performing a full, pure rebuild of `FrozenClosureTable`.
+    pub fn from_block_snapshot_with_compiled_static(
+        compiled: Arc<CompiledStaticGraph>,
+        snapshot: &BlockSnapshot,
+        allow_protocol_repeats: bool,
+    ) -> Result<Self, String> {
+        if let Some(topo) = compiled.static_topology() {
+            if !Arc::ptr_eq(topo, &snapshot.static_topology)
+                && topo.runtime_input_edge_sha256 != snapshot.static_topology.runtime_input_edge_sha256
+            {
+                return Err(
+                    "CompiledStaticGraph static_topology does not match BlockSnapshot".to_string(),
+                );
+            }
+        } else if compiled.edge_count() != snapshot.static_topology.edges.len() {
+            return Err(format!(
+                "CompiledStaticGraph edge_count {} does not match BlockSnapshot {}",
+                compiled.edge_count(),
+                snapshot.static_topology.edges.len()
+            ));
+        }
+
+        let overlay = &snapshot.quote_overlay;
+        let weth_address = compiled.weth_address;
+
+        let mut base_quotes = HashMap::with_capacity(overlay.quotes.len());
+        for (eid, entry) in &overlay.quotes {
+            base_quotes.insert(eid.clone(), (entry.amount_in_raw, entry.amount_out_raw));
+        }
+
+        let mut token_marks = BTreeMap::new();
+        token_marks.insert(weth_address, TokenMarkRate::one());
+        for (&tok, mark) in &overlay.token_to_weth_ratios {
+            if mark.is_valid() {
+                token_marks.insert(tok, mark.clone());
+            }
+        }
+
+        Self::build_with_compiled_static(
+            compiled,
+            UnifiedTableDynamicInput {
+                base_quotes,
+                token_marks,
+                base_disabled_edge_ids: overlay.disabled_edge_ids.clone(),
+                standby_edge_ids: BTreeSet::new(),
+                public_quote_edge_ids: None,
+                hop_tokens_per_step: 0,
+                allow_protocol_repeats,
+                initial_hub_tokens: vec![weth_address],
+            },
+        )
+    }
+
+    /// Builds a [`UnifiedEnumTable`] from explicit edge specs, exact `0 wei` base quotes,
+    /// token marks, and disabled/standby sets (backward-compatible entry point delegating to
+    /// [`CompiledStaticGraph::build`] + [`UnifiedEnumTable::build_with_compiled_static`]).
+    pub fn build(input: UnifiedTableBuildInput) -> Result<Self, String> {
+        let compiled =
+            CompiledStaticGraph::build(input.static_topology, input.edges, input.weth_address)?;
+        Self::build_with_compiled_static(
+            compiled,
+            UnifiedTableDynamicInput {
+                base_quotes: input.base_quotes,
+                token_marks: input.token_marks,
+                base_disabled_edge_ids: input.base_disabled_edge_ids,
+                standby_edge_ids: input.standby_edge_ids,
+                public_quote_edge_ids: Some(input.public_quote_edge_ids),
+                hop_tokens_per_step: input.hop_tokens_per_step,
+                allow_protocol_repeats: input.allow_protocol_repeats,
+                initial_hub_tokens: input.initial_hub_tokens,
+            },
+        )
+    }
+
+    /// Builds a fresh per-block [`UnifiedEnumTable`] reusing startup-once immutable
+    /// `Arc<CompiledStaticGraph>` with ZERO incremental patching: every block / reorg runs a full,
+    /// pure rebuild of its per-block `FrozenClosureTable`.
+    pub fn build_with_compiled_static(
+        compiled: Arc<CompiledStaticGraph>,
+        input: UnifiedTableDynamicInput,
+    ) -> Result<Self, String> {
+        let edge_count = compiled.edge_specs.len();
+        let tokens_len = compiled.token_addrs.len();
+        let weth_address = compiled.weth_address;
+
+        let standby_edge_ids: Arc<BTreeSet<String>> = if input.standby_edge_ids.is_empty() {
+            Arc::clone(&compiled.static_standby_edge_ids)
+        } else if compiled.static_standby_edge_ids.is_empty() {
+            Arc::new(input.standby_edge_ids)
+        } else {
+            let mut merged = input.standby_edge_ids;
+            merged.extend(compiled.static_standby_edge_ids.iter().cloned());
+            Arc::new(merged)
+        };
+        let base_disabled_edge_ids = Arc::new(input.base_disabled_edge_ids);
+        let public_quote_edge_ids = match input.public_quote_edge_ids {
+            Some(custom) => Arc::new(custom),
+            None => Arc::clone(compiled.static_public_quote_edge_ids_arc()),
+        };
+
+        let mut base_marks = input.token_marks;
+        base_marks
+            .entry(weth_address)
+            .or_insert_with(TokenMarkRate::one);
+        // Native ETH (`Address::ZERO`, e.g. Uniswap V4 native ETH legs) is 1:1 with WETH,
+        // matching `econ_rules::convert_token_amount_to_weth_wei`.
+        base_marks
+            .entry(Address::ZERO)
+            .or_insert_with(TokenMarkRate::one);
+
+        // Pass 2 (`P0-03`): Decouple executable raw quotes (`amt_in > 0 && amt_out > 0` => `has_value = true`)
+        // from WETH `token_marks`! NEVER drop a valid executable edge because a token lacks a WETH mark!
+        let mut new_edges: Vec<JointEdge> = Vec::with_capacity(edge_count);
+        let mut bigint_words: Vec<u32> = Vec::with_capacity(edge_count * 4);
+        let mut live_words: usize = 0;
+        let mut token_live_pools: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); tokens_len];
+        let core_alive = &compiled.two_pool_core;
+
+        for (slot_usize, spec) in compiled.edge_specs.iter().enumerate() {
+            let from = compiled.from_vec[slot_usize];
+            let to = compiled.to_vec[slot_usize];
+            let pool = compiled.pool_vec[slot_usize];
+            let is_protocol = compiled.is_protocol_vec[slot_usize] != 0;
+
+            let is_disabled = base_disabled_edge_ids.contains(&spec.edge_id)
                 || standby_edge_ids.contains(&spec.edge_id)
                 || !spec.conversion;
 
@@ -476,12 +781,18 @@ impl UnifiedEnumTable {
                     if !amt_in.is_zero() && !amt_out.is_zero() {
                         let rn = u256_to_biguint(amt_out);
                         let rd = u256_to_biguint(amt_in);
-                        let qf = fast_positive_ratio_float(&rn, &rd);
+                        let qf_raw = fast_positive_ratio_float(&rn, &rd);
+                        let qf = if qf_raw.is_finite() && qf_raw > 0.0 {
+                            qf_raw
+                        } else {
+                            f64::NAN
+                        };
 
-                        bigint_offsets.push(bigint_words.len() as u32);
+                        let o0 = bigint_words.len() as u32;
                         bigint_words.extend_from_slice(&rn.to_u32_digits());
-                        bigint_offsets.push(bigint_words.len() as u32);
+                        let o1 = bigint_words.len() as u32;
                         bigint_words.extend_from_slice(&rd.to_u32_digits());
+                        let o2 = bigint_words.len() as u32;
 
                         let val_opt = match (
                             base_marks.get(&spec.token_in),
@@ -496,36 +807,53 @@ impl UnifiedEnumTable {
                             _ => None,
                         };
 
-                        if let Some((vn, vd, vf)) = val_opt {
-                            bigint_offsets.push(bigint_words.len() as u32);
+                        let (o3, o4, vf_raw) = if let Some((vn, vd, vf)) = val_opt {
                             bigint_words.extend_from_slice(&vn.to_u32_digits());
-                            bigint_offsets.push(bigint_words.len() as u32);
+                            let o3 = bigint_words.len() as u32;
                             bigint_words.extend_from_slice(&vd.to_u32_digits());
-                            val_float_vec.push(if vf.is_finite() && vf > 0.0 {
-                                vf
-                            } else {
-                                f64::NAN
-                            });
+                            let o4 = bigint_words.len() as u32;
+                            (
+                                o3,
+                                o4,
+                                if vf.is_finite() && vf > 0.0 {
+                                    vf
+                                } else {
+                                    f64::NAN
+                                },
+                            )
                         } else {
                             // Executable quote without WETH mark: keep empty `val_n/val_d` (`has_val = false`)!
-                            let pos = bigint_words.len() as u32;
-                            bigint_offsets.push(pos);
-                            bigint_offsets.push(pos);
-                            val_float_vec.push(f64::NAN);
-                        }
+                            (o2, o2, f64::NAN)
+                        };
 
-                        has_value_vec.push(1);
-                        quote_float_vec.push(if qf.is_finite() && qf > 0.0 {
-                            qf
-                        } else {
-                            f64::NAN
+                        let rate_n = WordRange { start: o0, end: o1 };
+                        let rate_d = WordRange { start: o1, end: o2 };
+                        let val_n = WordRange { start: o2, end: o3 };
+                        let val_d = WordRange { start: o3, end: o4 };
+                        let has_val =
+                            val_n.is_nonzero(&bigint_words) && val_d.is_nonzero(&bigint_words);
+                        let vf = if has_val { vf_raw } else { 1.0 };
+
+                        live_words += (o4 - o0) as usize;
+                        new_edges.push(JointEdge {
+                            from,
+                            to,
+                            pool,
+                            has_value: true,
+                            has_val,
+                            is_protocol,
+                            rate_n,
+                            rate_d,
+                            val_n,
+                            val_d,
+                            val_float: vf,
+                            val_exact_only: has_val && (!vf.is_finite() || vf <= 0.0),
+                            quote_float: qf,
+                            quote_exact_only: !qf.is_finite() || qf <= 0.0,
                         });
                         if core_alive[slot_usize] {
-                            let f_id = from_vec[slot_usize] as usize;
-                            let t_id = to_vec[slot_usize] as usize;
-                            let p_id = pool_vec[slot_usize];
-                            token_live_pools[f_id].insert(p_id);
-                            token_live_pools[t_id].insert(p_id);
+                            token_live_pools[from as usize].insert(pool);
+                            token_live_pools[to as usize].insert(pool);
                         }
                         admitted_base = true;
                     }
@@ -534,53 +862,33 @@ impl UnifiedEnumTable {
 
             if !admitted_base {
                 let pos = bigint_words.len() as u32;
-                bigint_offsets.push(pos);
-                bigint_offsets.push(pos);
-                bigint_offsets.push(pos);
-                bigint_offsets.push(pos);
-                has_value_vec.push(0);
-                val_float_vec.push(1.0);
-                quote_float_vec.push(0.0);
+                let empty = WordRange {
+                    start: pos,
+                    end: pos,
+                };
+                new_edges.push(JointEdge {
+                    from,
+                    to,
+                    pool,
+                    has_value: false,
+                    has_val: false,
+                    is_protocol,
+                    rate_n: empty,
+                    rate_d: empty,
+                    val_n: empty,
+                    val_d: empty,
+                    val_float: 1.0,
+                    val_exact_only: false,
+                    quote_float: 0.0,
+                    quote_exact_only: true,
+                });
             }
         }
-        bigint_offsets.push(bigint_words.len() as u32);
-
-        let pools_len = pool_key_to_id.len().max(1);
-        let mut session = JointSessionState::new();
-        session.reset_slots_slices(CompactJointSlices {
-            from: &from_vec,
-            to: &to_vec,
-            pool: &pool_vec,
-            has_value: &has_value_vec,
-            val_float: &val_float_vec,
-            quote_float: &quote_float_vec,
-            bigint_words: &bigint_words,
-            bigint_offsets: &bigint_offsets,
-            token_names,
-            pools_len: pools_len as u32,
-            signal_buys: &[],
-            signal_sells: &[],
-            funding_tokens: &[],
-            funding_empty: true,
-            min_spread_bps: 0.0,
-            max_hops: 6.0,
-            allow_repeated_pools: false,
-            allow_repeated_tokens: false,
-            prefix_pruning_enabled: true,
-            max_prefix_drawdown_bps: 500.0,
-            hop_tokens_per_step: input.hop_tokens_per_step as f64,
-            deadline_at_ms: f64::INFINITY,
-            threads: 1,
-            memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-            extra_resource_offsets: any_extra.then_some(&extra_offsets),
-            extra_resource_pools: any_extra.then_some(&extra_pools),
-            is_protocol: Some(&is_protocol_vec),
-        })?;
 
         // Seed WETH = 1.0 and all known finite positive `token_marks` for telescoping BFS scales (`P0-03`).
-        let mut token_seed_scales = vec![0.0_f64; token_addrs.len()];
-        for (tid, addr) in token_addrs.iter().enumerate() {
-            if *addr == input.weth_address || *addr == Address::ZERO {
+        let mut token_seed_scales = vec![0.0_f64; tokens_len];
+        for (tid, addr) in compiled.token_addrs.iter().enumerate() {
+            if *addr == weth_address || *addr == Address::ZERO {
                 token_seed_scales[tid] = 1.0;
             } else if let Some(mark) = base_marks.get(addr) {
                 if mark.is_valid() {
@@ -591,9 +899,25 @@ impl UnifiedEnumTable {
                 }
             }
         }
-        session.set_token_seed_scales(token_seed_scales);
-        // Register optional 2-Pool-Core mask separately (`P0-04`): applied ONLY when `!allow_repeated_pools`.
-        session.set_two_pool_core_alive(core_alive);
+
+        let mut session = JointSessionState::new();
+        session.init_from_compiled_static(
+            new_edges,
+            bigint_words,
+            live_words,
+            token_seed_scales,
+            Arc::clone(&compiled.token_names),
+            Arc::clone(&compiled.all_out),
+            Arc::clone(&compiled.all_in),
+            Arc::clone(&compiled.token_in_protocol_count),
+            Arc::clone(&compiled.extra_resources),
+            compiled.extra_non_empty_slots,
+            Arc::clone(&compiled.slot_active),
+            Arc::clone(&compiled.slot_order),
+            Arc::clone(&compiled.two_pool_core),
+            compiled.pools_len,
+            input.hop_tokens_per_step,
+        )?;
 
         // Seed caller hubs FIRST, then automatically fill up to 48 top core liquidity hubs
         // (matching `FrozenClosureTable`'s `PRECOMPUTED_UB2_MAX_HUBS`!) so dense `ub2`/`ub3`
@@ -601,7 +925,7 @@ impl UnifiedEnumTable {
         let mut hub_ids: Vec<u32> = Vec::with_capacity(48);
         let mut hub_seen: FxHashSet<u32> = FxHashSet::default();
         for addr in &input.initial_hub_tokens {
-            if let Some(&tid) = token_addr_to_id.get(addr) {
+            if let Some(&tid) = compiled.token_addr_to_id.get(addr) {
                 if hub_seen.insert(tid) {
                     hub_ids.push(tid);
                 }
@@ -627,6 +951,7 @@ impl UnifiedEnumTable {
             }
         }
 
+        // IRONCLAD: Every block / reorg performs a full, pure rebuild of `FrozenClosureTable`!
         let closure = Arc::new(FrozenClosureTable::build(
             &session,
             &hub_ids,
@@ -644,40 +969,29 @@ impl UnifiedEnumTable {
         session.store_effective_state(initial_eff);
         let effective_state = session.effective_state_handle();
 
-        let mut base_disabled_and_standby = input.base_disabled_edge_ids.clone();
-        base_disabled_and_standby.extend(standby_edge_ids.iter().cloned());
-        let base_disabled_and_standby = Arc::new(base_disabled_and_standby);
-
         Ok(Self {
             base_revision,
-            static_topology: input.static_topology,
-            topology_index,
-            edge_id_to_slot,
-            slot_to_edge_id,
-            edge_specs: input.edges,
-            token_addrs,
-            token_addr_to_id,
-            pools_len,
+            compiled,
             base_quotes: input.base_quotes,
             base_marks,
-            base_disabled_edge_ids: input.base_disabled_edge_ids,
+            base_disabled_edge_ids,
             standby_edge_ids,
-            base_disabled_and_standby,
-            public_quote_edge_ids: input.public_quote_edge_ids,
-            weth_address: input.weth_address,
+            public_quote_edge_ids,
             session: Arc::new(RwLock::new(session)),
             effective_state,
-            overlay_cache: RwLock::new(UnifiedOverlayCache {
-                base_revision,
-                entries: FxHashMap::default(),
-            }),
         })
+    }
+
+    /// Returns the startup-once immutable [`CompiledStaticGraph`] backing this table.
+    #[inline]
+    pub fn compiled_static(&self) -> &Arc<CompiledStaticGraph> {
+        &self.compiled
     }
 
     /// Returns true if `edge_id` is in the block-level immutable `base_disabled_edge_ids ∪ standby_edge_ids`.
     #[inline]
     pub fn is_base_disabled_or_standby(&self, edge_id: &str) -> bool {
-        self.base_disabled_and_standby.contains(edge_id)
+        self.base_disabled_edge_ids.contains(edge_id) || self.standby_edge_ids.contains(edge_id)
     }
 
     #[inline]
@@ -687,37 +1001,40 @@ impl UnifiedEnumTable {
 
     #[inline]
     pub fn static_topology(&self) -> Option<&Arc<StaticTopology>> {
-        self.static_topology.as_ref()
+        self.compiled.static_topology.as_ref()
     }
 
     #[inline]
     pub fn topology_index(&self) -> &EdgeTopologyIndex {
-        &self.topology_index
+        &self.compiled.topology_index
     }
 
     #[inline]
     pub fn edge_slot(&self, edge_id: &str) -> Option<u32> {
-        self.edge_id_to_slot.get(edge_id).copied()
+        self.compiled.edge_id_to_slot.get(edge_id).copied()
     }
 
     #[inline]
     pub fn slot_edge_id(&self, slot: u32) -> Option<&str> {
-        self.slot_to_edge_id.get(slot as usize).map(String::as_str)
+        self.compiled
+            .slot_to_edge_id
+            .get(slot as usize)
+            .map(String::as_str)
     }
 
     #[inline]
     pub fn edge_spec(&self, slot: u32) -> Option<&UnifiedEdgeSpec> {
-        self.edge_specs.get(slot as usize)
+        self.compiled.edge_specs.get(slot as usize)
     }
 
     #[inline]
     pub fn token_id(&self, addr: &Address) -> Option<u32> {
-        self.token_addr_to_id.get(addr).copied()
+        self.compiled.token_addr_to_id.get(addr).copied()
     }
 
     #[inline]
     pub fn token_addr(&self, id: u32) -> Option<Address> {
-        self.token_addrs.get(id as usize).copied()
+        self.compiled.token_addrs.get(id as usize).copied()
     }
 
     #[inline]
@@ -761,22 +1078,22 @@ impl UnifiedEnumTable {
 
     #[inline]
     pub fn weth_address(&self) -> Address {
-        self.weth_address
+        self.compiled.weth_address
     }
 
     #[inline]
     pub fn edge_count(&self) -> usize {
-        self.edge_specs.len()
+        self.compiled.edge_specs.len()
     }
 
     #[inline]
     pub fn token_count(&self) -> usize {
-        self.token_addrs.len()
+        self.compiled.token_addrs.len()
     }
 
     #[inline]
     pub fn pool_count(&self) -> usize {
-        self.pools_len
+        self.compiled.pools_len
     }
 
     #[inline]
@@ -832,7 +1149,7 @@ impl UnifiedEnumTable {
             }
             let hub_tokens: Vec<u32> = prev
                 .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
-                .unwrap_or_else(|| self.token_id(&self.weth_address).into_iter().collect());
+                .unwrap_or_else(|| self.token_id(&self.compiled.weth_address).into_iter().collect());
             let (prev_gen, prev_dis, prev_patched) = match prev {
                 Some(e) => (
                     e.generation,
@@ -921,8 +1238,6 @@ impl UnifiedEnumTable {
     /// 2. Resolves active/passive conflicts so fresh R2 overlays are NEVER overwritten by stale base
     ///    or passive quotes.
     /// 3. Preserves exact `0 wei` `(amount_in, amount_out)` on every admitted edge.
-    /// 4. Builds `out_bloom / in_bloom / edge_bloom` + per-token `Arc<TokenAdjOverride>` over the
-    ///    immutable base `CsrAdj` (zero cloning of untouched tokens!).
     pub fn build_frame_overlay(
         &self,
         input: &FrameOverlayInput,
@@ -953,7 +1268,7 @@ impl UnifiedEnumTable {
         }
 
         let mut effective_disabled = expand_disabled_edges_preserving_fresh_quotes(
-            &self.topology_index,
+            &self.compiled.topology_index,
             &explicit_hard_disabled,
             &active_positive_quotes,
             input.include_execution_resources,
@@ -976,12 +1291,12 @@ impl UnifiedEnumTable {
             }
         }
         // R-13: Base disabled and dormant standby edges ALREADY have `has_value == false` in
-        // `JointSessionState::edges()` and are referenced O(1) via `self.base_disabled_and_standby`.
-        // Only project passive quotes that touch `base_disabled_and_standby` into dynamic
+        // `JointSessionState::edges()` and are referenced O(1) via `base_disabled_edge_ids` /
+        // `standby_edge_ids`. Only project passive quotes touching them into dynamic
         // `effective_disabled` so `filter_passive_edges_against_active` drops them identically as
         // `DroppedDisabled` without cloning tens of thousands of base-disabled `String`s per frame!
         for q in &input.passive_quotes {
-            if self.base_disabled_and_standby.contains(&q.edge_id)
+            if self.is_base_disabled_or_standby(&q.edge_id)
                 && (!active_edge_set.contains(&q.edge_id)
                     || explicit_hard_disabled.contains(&q.edge_id))
             {
@@ -991,7 +1306,7 @@ impl UnifiedEnumTable {
 
         // Step 2: Passive conflict filtering against active R2 edges (`filter_passive_edges_against_active`).
         let pfilter = filter_passive_edges_against_active(
-            &self.topology_index,
+            &self.compiled.topology_index,
             &active_edge_set,
             &input.passive_quotes,
             &effective_disabled,
@@ -1003,7 +1318,7 @@ impl UnifiedEnumTable {
         let mut unmarked_incident_tokens: Vec<u32> = Vec::new();
         let mut seen_unmarked: HashSet<Address> = HashSet::new();
         for q in active_positive_quotes.iter().chain(pfilter.admitted.iter()) {
-            if let Some(rec) = self.topology_index.get_edge(&q.edge_id) {
+            if let Some(rec) = self.compiled.topology_index.get_edge(&q.edge_id) {
                 for tok in [rec.token_in, rec.token_out] {
                     if !self.base_marks.contains_key(&tok) && seen_unmarked.insert(tok) {
                         if let Some(tid) = self.token_id(&tok) {
@@ -1016,16 +1331,15 @@ impl UnifiedEnumTable {
         let extra_marks = if unmarked_incident_tokens.is_empty() {
             BTreeMap::new()
         } else {
-            let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
             let mut incident_base_quotes: Vec<EdgeQuote> = Vec::new();
             let mut seen_slots: HashSet<u32> = HashSet::new();
             for tid in unmarked_incident_tokens {
                 let t = tid as usize;
-                if let Some(outs) = guard.all_out().get(t) {
+                if let Some(outs) = self.compiled.all_out.get(t) {
                     for &slot in outs {
                         if seen_slots.insert(slot) {
                             if let Some(eid) = self.slot_edge_id(slot) {
-                                if self.base_disabled_and_standby.contains(eid)
+                                if self.is_base_disabled_or_standby(eid)
                                     && !active_edge_set.contains(eid)
                                 {
                                     continue;
@@ -1037,11 +1351,11 @@ impl UnifiedEnumTable {
                         }
                     }
                 }
-                if let Some(ins) = guard.all_in().get(t) {
+                if let Some(ins) = self.compiled.all_in.get(t) {
                     for &slot in ins {
                         if seen_slots.insert(slot) {
                             if let Some(eid) = self.slot_edge_id(slot) {
-                                if self.base_disabled_and_standby.contains(eid)
+                                if self.is_base_disabled_or_standby(eid)
                                     && !active_edge_set.contains(eid)
                                 {
                                     continue;
@@ -1054,9 +1368,8 @@ impl UnifiedEnumTable {
                     }
                 }
             }
-            drop(guard);
             derive_bidirectional_extra_marks(
-                &self.topology_index,
+                &self.compiled.topology_index,
                 &self.base_marks,
                 &active_positive_quotes,
                 &incident_base_quotes,
@@ -1089,12 +1402,12 @@ impl UnifiedEnumTable {
                 if role_mask == 1 && q.is_positive() && !effective_disabled.contains(&q.edge_id) {
                     active_quote_map.insert(q.edge_id.clone(), (q.amount_in, q.amount_out));
                 }
-                if let Some(rec) = self.topology_index.get_edge(&q.edge_id) {
+                if let Some(rec) = self.compiled.topology_index.get_edge(&q.edge_id) {
                     touched_instance_keys.insert(rec.instance_key.clone());
                 }
                 let slot_opt = self.edge_slot(&q.edge_id);
                 let val_status = evaluate_overlay_edge_valuation(
-                    &self.topology_index,
+                    &self.compiled.topology_index,
                     q,
                     slot_opt.is_some(),
                     &effective_disabled,
@@ -1204,16 +1517,11 @@ impl UnifiedEnumTable {
         disabled_slots.sort_unstable();
         disabled_slots.dedup();
 
-        // Step 5: Zero-copy incremental `out_bloom / in_bloom + TokenAdjOverride` layering
-        // over the immutable base `CsrAdj` (only tokens touched by admitted or newly disabled
-        // overlay edges receive a `TokenAdjOverride`!).
-        let (edge_bloom, out_bloom, in_bloom, outgoing_overrides, incoming_overrides) =
-            self.build_bloom_and_adj_overrides(&admitted_edges, &disabled_slots);
-
         Ok(FrameOverlayLayer {
             base_revision: self.base_revision,
             effective_disabled,
-            base_disabled_and_standby: Arc::clone(&self.base_disabled_and_standby),
+            base_disabled_edge_ids: Arc::clone(&self.base_disabled_edge_ids),
+            standby_edge_ids: Arc::clone(&self.standby_edge_ids),
             disabled_slots,
             extra_marks,
             admitted_edges,
@@ -1222,287 +1530,55 @@ impl UnifiedEnumTable {
             touched_instance_keys,
             enum_table_facts,
             has_passive: !pfilter.admitted.is_empty(),
-            edge_bloom,
-            out_bloom,
-            in_bloom,
-            outgoing_overrides,
-            incoming_overrides,
         })
     }
 
-    fn build_bloom_and_adj_overrides(
-        &self,
-        admitted_edges: &[AdmittedOverlayEdge],
-        disabled_slots: &[u32],
-    ) -> BloomAndAdjOverrides {
-        let mut edge_bloom = OverlayBloom256::default();
-        let mut out_bloom = OverlayBloom256::default();
-        let mut in_bloom = OverlayBloom256::default();
-
-        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let base_edges = guard.edges();
-        let slot_active = guard.slot_active();
-
-        // Map slot -> Option<(val_float, val_exact, quote_float)> (`None` = disabled)
-        let mut touched_slots: FxHashMap<u32, Option<(f64, u8, f64)>> =
-            FxHashMap::with_capacity_and_hasher(
-                admitted_edges.len() + disabled_slots.len(),
-                Default::default(),
-            );
-        let mut dirty_out_tokens: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        let mut dirty_in_tokens: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-
-        for &slot in disabled_slots {
-            let idx = slot as usize;
-            if idx >= base_edges.len() || !slot_active[idx] {
-                continue;
-            }
-            // Only dirty adjacency if the base edge actually had a value in base CSR.
-            if !base_edges[idx].has_value {
-                continue;
-            }
-            if touched_slots.insert(slot, None).is_none() {
-                edge_bloom.insert(idx);
-                let e = &base_edges[idx];
-                dirty_out_tokens.entry(e.from).or_default().push(slot);
-                dirty_in_tokens.entry(e.to).or_default().push(slot);
-            }
-        }
-        for adm in admitted_edges {
-            let idx = adm.slot as usize;
-            if idx >= base_edges.len() || !slot_active[idx] {
-                continue;
-            }
-            let val_exact = u8::from(!adm.val_float.is_finite() || adm.val_float <= 0.0);
-            let is_new = touched_slots
-                .insert(adm.slot, Some((adm.val_float, val_exact, adm.quote_float)))
-                .is_none();
-            if is_new {
-                edge_bloom.insert(idx);
-                let e = &base_edges[idx];
-                dirty_out_tokens.entry(e.from).or_default().push(adm.slot);
-                dirty_in_tokens.entry(e.to).or_default().push(adm.slot);
-            }
-        }
-
-        let mut outgoing_overrides: FxHashMap<u32, Arc<TokenAdjOverride>> =
-            FxHashMap::with_capacity_and_hasher(dirty_out_tokens.len(), Default::default());
-        let mut incoming_overrides: FxHashMap<u32, Arc<TokenAdjOverride>> =
-            FxHashMap::with_capacity_and_hasher(dirty_in_tokens.len(), Default::default());
-        let mut new_cache_entries: Vec<((bool, u32), CachedUnifiedTokOverride)> = Vec::new();
-
-        let build_sig = |slots: &mut Vec<u32>| -> (u64, Vec<OverlayTokSigEntry>) {
-            slots.sort_unstable();
-            slots.dedup();
-            let mut hasher = FxHasher::default();
-            let mut entries = Vec::with_capacity(slots.len());
-            for &s in slots.iter() {
-                let (active, val_bits, quote_bits) = match touched_slots.get(&s).copied().flatten()
-                {
-                    Some((vf, _, qf)) => (true, vf.to_bits(), qf.to_bits()),
-                    None => (false, 0u64, 0u64),
-                };
-                hasher.write_u32(s);
-                hasher.write_u8(u8::from(active));
-                hasher.write_u64(val_bits);
-                hasher.write_u64(quote_bits);
-                entries.push(OverlayTokSigEntry {
-                    slot: s,
-                    active,
-                    val_bits,
-                    quote_bits,
-                });
-            }
-            (hasher.finish(), entries)
-        };
-
-        let build_dir_override = |tok: u32, rev: bool| -> Arc<TokenAdjOverride> {
-            let all_ids = if rev {
-                &guard.all_in()[tok as usize]
-            } else {
-                &guard.all_out()[tok as usize]
-            };
-            let mut items: Vec<(CsrStep, f64, u8, f64)> = Vec::with_capacity(all_ids.len());
-            for &eid in all_ids {
-                let idx = eid as usize;
-                if idx >= base_edges.len() || !slot_active[idx] {
-                    continue;
-                }
-                let e = &base_edges[idx];
-                let (active, vf, vex, qf) = match touched_slots.get(&eid).copied() {
-                    Some(Some((v, ve, q))) => (true, v, ve, q),
-                    Some(None) => (false, 0.0, 0, 0.0),
-                    None => (e.has_value, e.val_float, u8::from(e.val_exact_only), e.quote_float),
-                };
-                if !active {
-                    continue;
-                }
-                items.push((
-                    CsrStep {
-                        next_tok: if rev { e.from } else { e.to },
-                        pool: e.pool,
-                        id: eid,
-                    },
-                    vf,
-                    vex,
-                    qf,
-                ));
-            }
-            // Pre-sort descending by rate/value (exact-only first, deterministic tie-break on id).
-            items.sort_unstable_by(|a, b| {
-                let qa = if a.3.is_finite() && a.3 > 0.0 {
-                    a.3
-                } else {
-                    f64::INFINITY
-                };
-                let qb = if b.3.is_finite() && b.3 > 0.0 {
-                    b.3
-                } else {
-                    f64::INFINITY
-                };
-                qb.total_cmp(&qa).then_with(|| a.0.id.cmp(&b.0.id))
-            });
-            let mut steps = Vec::with_capacity(items.len());
-            let mut val_float = Vec::with_capacity(items.len());
-            let mut val_exact = Vec::with_capacity(items.len());
-            for (st, vf, vex, _) in items {
-                steps.push(st);
-                val_float.push(vf);
-                val_exact.push(vex);
-            }
-            Arc::new(TokenAdjOverride {
-                steps,
-                val_float,
-                val_exact,
-            })
-        };
-
-        {
-            let cache_read = self.overlay_cache.read().ok();
-            let rev_ok = cache_read
-                .as_ref()
-                .is_some_and(|c| c.base_revision == self.base_revision);
-
-            for (tok, mut slots) in dirty_out_tokens {
-                let (sig_hash, entries) = build_sig(&mut slots);
-                let hit = if rev_ok {
-                    cache_read
-                        .as_ref()
-                        .and_then(|c| c.entries.get(&(false, tok)))
-                        .filter(|e| e.sig_hash == sig_hash && e.entries == entries)
-                        .map(|e| Arc::clone(&e.adj))
-                } else {
-                    None
-                };
-                let adj = match hit {
-                    Some(cached) => cached,
-                    None => {
-                        let built = build_dir_override(tok, false);
-                        new_cache_entries.push((
-                            (false, tok),
-                            CachedUnifiedTokOverride {
-                                sig_hash,
-                                entries,
-                                adj: Arc::clone(&built),
-                            },
-                        ));
-                        built
-                    }
-                };
-                outgoing_overrides.insert(tok, adj);
-                out_bloom.insert(tok as usize);
-            }
-
-            for (tok, mut slots) in dirty_in_tokens {
-                let (sig_hash, entries) = build_sig(&mut slots);
-                let hit = if rev_ok {
-                    cache_read
-                        .as_ref()
-                        .and_then(|c| c.entries.get(&(true, tok)))
-                        .filter(|e| e.sig_hash == sig_hash && e.entries == entries)
-                        .map(|e| Arc::clone(&e.adj))
-                } else {
-                    None
-                };
-                let adj = match hit {
-                    Some(cached) => cached,
-                    None => {
-                        let built = build_dir_override(tok, true);
-                        new_cache_entries.push((
-                            (true, tok),
-                            CachedUnifiedTokOverride {
-                                sig_hash,
-                                entries,
-                                adj: Arc::clone(&built),
-                            },
-                        ));
-                        built
-                    }
-                };
-                incoming_overrides.insert(tok, adj);
-                in_bloom.insert(tok as usize);
-            }
-        }
-
-        if !new_cache_entries.is_empty() {
-            if let Ok(mut cache_write) = self.overlay_cache.write() {
-                if cache_write.base_revision != self.base_revision {
-                    cache_write.base_revision = self.base_revision;
-                    cache_write.entries.clear();
-                }
-                if cache_write.entries.len() + new_cache_entries.len()
-                    > MAX_UNIFIED_OVERLAY_CACHE_ENTRIES
-                {
-                    cache_write.entries.clear();
-                }
-                for (k, v) in new_cache_entries {
-                    cache_write.entries.insert(k, v);
-                }
-            }
-        }
-
-        (
-            edge_bloom,
-            out_bloom,
-            in_bloom,
-            outgoing_overrides,
-            incoming_overrides,
-        )
-    }
-
-    /// Reads the effective outgoing/incoming edge slot IDs for `tok_id` under `overlay`
-    /// using the 1-cycle `out_bloom / in_bloom` + `TokenAdjOverride` path with zero copy
-    /// of untouched base CSR rows.
+    /// Reads the effective outgoing/incoming edge slot IDs for `tok_id` under an optional
+    /// [`FrameOverlayLayer`] directly from static adjacency + `admitted_edges` / `disabled_slots`.
     pub fn effective_adj_edge_ids(
         &self,
         reverse: bool,
         tok_id: u32,
         overlay: Option<&FrameOverlayLayer>,
     ) -> Vec<u32> {
+        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let base_edges = guard.edges();
+        let slot_active = guard.slot_active();
+        let all_ids = if reverse {
+            guard.all_in().get(tok_id as usize)
+        } else {
+            guard.all_out().get(tok_id as usize)
+        };
+        let Some(all_ids) = all_ids else {
+            return Vec::new();
+        };
+
+        let mut admitted_slots: FxHashSet<u32> = FxHashSet::default();
+        let mut disabled_slots: FxHashSet<u32> = FxHashSet::default();
         if let Some(ov) = overlay {
-            let (bloom, map) = if reverse {
-                (&ov.in_bloom, &ov.incoming_overrides)
-            } else {
-                (&ov.out_bloom, &ov.outgoing_overrides)
-            };
-            if bloom.may_contain(tok_id as usize) {
-                if let Some(overridden) = map.get(&tok_id) {
-                    return overridden.steps.iter().map(|s| s.id).collect();
-                }
+            for adm in &ov.admitted_edges {
+                admitted_slots.insert(adm.slot);
+            }
+            for &s in &ov.disabled_slots {
+                disabled_slots.insert(s);
             }
         }
-        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let csr = if reverse {
-            guard.incoming_csr()
-        } else {
-            guard.outgoing_csr()
-        };
-        let tok = tok_id as usize;
-        if tok + 1 >= csr.offsets.len() {
-            return Vec::new();
+
+        let mut out = Vec::with_capacity(all_ids.len());
+        for &slot in all_ids {
+            let idx = slot as usize;
+            if idx >= base_edges.len() || !slot_active[idx] {
+                continue;
+            }
+            if admitted_slots.contains(&slot) {
+                out.push(slot);
+            } else if disabled_slots.contains(&slot) {
+                continue;
+            } else if base_edges[idx].has_value {
+                out.push(slot);
+            }
         }
-        let range = csr.range(tok);
-        csr.steps[range].iter().map(|s| s.id).collect()
+        out
     }
 
     /// Computes exact spread in basis points from rational `(num, den)`.

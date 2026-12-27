@@ -14,13 +14,14 @@ pub mod unified;
 
 pub use unified::{
     estimate_cycle_two_sided_capacity_weth, AdmittedOverlayEdge, ColdBlockScanPairCursor,
-    FrameOverlayInput, FrameOverlayLayer, OrderedSignalPairSeed, OverlayAnchorSeedPlan,
-    PrefixBounds, PrefixCheckOutcome, SeedDecisionOutcome, SeedDecisionSummary, SpanSignalPairSeed,
-    UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery,
-    UnifiedEnumResult, UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelectionResult,
-    UnifiedSeatSelector, UnifiedSeedPlan, UnifiedSeedPlanner, UnifiedTableBuildInput,
-    UnifiedWorkerState, DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS,
-    DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
+    CompiledStaticGraph, FrameOverlayInput, FrameOverlayLayer, OrderedSignalPairSeed,
+    OverlayAnchorSeedPlan, PrefixBounds, PrefixCheckOutcome, SeedDecisionOutcome,
+    SeedDecisionSummary, SpanSignalPairSeed, UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel,
+    UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumResult, UnifiedEnumTable,
+    UnifiedSeatSelectionRequest, UnifiedSeatSelectionResult, UnifiedSeatSelector, UnifiedSeedPlan,
+    UnifiedSeedPlanner, UnifiedTableBuildInput, UnifiedTableDynamicInput, UnifiedWorkerState,
+    DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP,
+    DEFAULT_UNIFIED_SCAN_CAP,
 };
 
 use std::mem::size_of;

@@ -19,8 +19,22 @@ use crate::joint_dfs::{
     FxHashSet, JointSessionState, RouteKey, WordRange,
 };
 use mev_revm::revm_core::{
-    shared_bulk_pool, shared_hot_pool, yield_if_hot_in_flight, HotInFlightGuard, HOT_POOL_THREADS,
+    hot_pool_threads, shared_bulk_pool, shared_hot_pool, yield_if_hot_in_flight, HotInFlightGuard,
 };
+
+/// Executes `f` strictly on `shared_hot_pool()` (`mev-hot-*`), bypassing redundant
+/// `ThreadPool::install` overhead whenever the caller is already on a `mev-hot-*` worker thread.
+#[inline]
+fn run_on_hot_pool<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    if std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with("mev-hot-"))
+    {
+        f()
+    } else {
+        shared_hot_pool().install(f)
+    }
+}
 use crate::{
     above_spread, deadline_expired_with_clock, integer_bytes, route_key_bytes, EnumerationStats,
 };
@@ -814,14 +828,14 @@ impl FrozenClosureTable {
 
     /// Build the lossless factored CSR index + Johnson-reweighted exact admissible `ub1`/`ub2`
     /// oracle over 100% of active base edges in `< 10 ms` strictly inside `shared_hot_pool()`
-    /// (`mev-hot-*`, 4 threads). Imposes ZERO edge caps, ZERO bucket caps, and ZERO hub caps (A12).
+    /// (`mev-hot-*`). Imposes ZERO edge caps, ZERO bucket caps, and ZERO hub caps (A12).
     pub(crate) fn build(
         session: &JointSessionState,
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
         max_base_hops: u8,
     ) -> std::result::Result<Self, String> {
-        shared_hot_pool().install(|| {
+        run_on_hot_pool(|| {
             #[cfg(test)]
             {
                 let name = std::thread::current().name().unwrap_or("").to_string();
@@ -833,7 +847,6 @@ impl FrozenClosureTable {
                 hub_tokens,
                 allow_protocol_repeats,
                 max_base_hops,
-                shared_hot_pool(),
                 None,
                 None,
                 true,
@@ -851,7 +864,7 @@ impl FrozenClosureTable {
         patched_quotes: &FxHashMap<u32, (BigUint, BigUint)>,
         apply_two_pool_core: bool,
     ) -> std::result::Result<Self, String> {
-        shared_hot_pool().install(|| {
+        run_on_hot_pool(|| {
             #[cfg(test)]
             {
                 let name = std::thread::current().name().unwrap_or("").to_string();
@@ -863,7 +876,6 @@ impl FrozenClosureTable {
                 hub_tokens,
                 allow_protocol_repeats,
                 max_base_hops,
-                shared_hot_pool(),
                 (!disabled_slots.is_empty()).then_some(disabled_slots),
                 (!patched_quotes.is_empty()).then_some(patched_quotes),
                 apply_two_pool_core,
@@ -888,7 +900,6 @@ impl FrozenClosureTable {
                 hub_tokens,
                 allow_protocol_repeats,
                 max_base_hops,
-                pool,
                 (!disabled_slots.is_empty()).then_some(disabled_slots),
                 (!patched_quotes.is_empty()).then_some(patched_quotes),
                 true,
@@ -901,7 +912,6 @@ impl FrozenClosureTable {
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
         max_base_hops: u8,
-        pool: &rayon::ThreadPool,
         disabled_slots: Option<&FxHashSet<u32>>,
         patched_quotes: Option<&FxHashMap<u32, (BigUint, BigUint)>>,
         apply_two_pool_core: bool,
@@ -1008,10 +1018,9 @@ impl FrozenClosureTable {
             pairs: Vec<(u32, u32, u32, f64, bool)>, // (to, chunk_edge_start, len, raw_ub1_f64, has_proto)
         }
 
-        let chunks: Vec<ChunkBuild> = pool.install(|| {
-            src_ranges
-                .par_iter()
-                .map(|&(r_start, r_end)| {
+        let chunks: Vec<ChunkBuild> = src_ranges
+            .par_iter()
+            .map(|&(r_start, r_end)| {
                     yield_if_hot_in_flight();
                     let src_chunk = &non_empty_srcs[r_start..r_end];
                     let mut c_srcs: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(src_chunk.len());
@@ -1154,8 +1163,7 @@ impl FrozenClosureTable {
                         pairs: c_pairs,
                     }
                 })
-                .collect()
-        });
+                .collect();
 
         // Pass 2a: Flatten chunks into compact CSR (`pair_edges`, `out_offsets`, `out_pairs`,
         // `in_offsets`, `in_pairs`), assign dense `live_out_id` ONLY to tokens with >= 1 outgoing
@@ -1439,7 +1447,7 @@ impl FrozenClosureTable {
         let mut dense_in_idx: Vec<u32> = vec![u32::MAX; dense_in_hubs.len() * tokens_len];
         let mut dense_in_ub1: Vec<f32> = vec![0.0_f32; dense_in_hubs.len() * tokens_len];
 
-        let pair_map: FxHashMap<u64, PairSpan> = pool.install(|| {
+        let pair_map: FxHashMap<u64, PairSpan> = {
             pair_edges.par_chunks_mut(1024).for_each(|chunk| {
                 yield_if_hot_in_flight();
                 for pe in chunk {
@@ -1660,7 +1668,7 @@ impl FrozenClosureTable {
                 },
             );
             pair_map
-        });
+        };
 
         // Pass 3: Precompute exact admissible 12-byte Top-2-witness 2-hop upper bounds + sorted
         // descending `(tok, best)` tables for all active `hub_tokens` (up to `PRECOMPUTED_UB2_MAX_HUBS`),
@@ -1733,10 +1741,9 @@ impl FrozenClosureTable {
 
         let use_dense_all = live_out_count <= 32_768;
 
-        let precomputed_entries: Vec<(u32, PrecomputedUb2)> = pool.install(|| {
-            target_rank
-                .par_iter()
-                .map(|&(deg, target)| {
+        let precomputed_entries: Vec<(u32, PrecomputedUb2)> = target_rank
+            .par_iter()
+            .map(|&(deg, target)| {
                     yield_if_hot_in_flight();
                     let t_s = in_offsets[target as usize] as usize;
                     let t_e = in_offsets[target as usize + 1] as usize;
@@ -1859,8 +1866,7 @@ impl FrozenClosureTable {
                         (target, PrecomputedUb2::Sparse { entries, max_ub2 })
                     }
                 })
-                .collect()
-        });
+                .collect();
 
         let mut precomputed_ub2: FxHashMap<u32, PrecomputedUb2> =
             FxHashMap::with_capacity_and_hasher(precomputed_entries.len() + 4, Default::default());
@@ -2833,6 +2839,178 @@ impl<'a> FrameUb2<'a> {
 type DeepSuccessor = (u32, f64, f64);
 type DeepRow = std::sync::OnceLock<Box<[DeepSuccessor]>>;
 
+#[cfg(test)]
+impl FrozenClosureTable {
+    pub(crate) fn is_bit_identical(&self, other: &Self) -> bool {
+        let span_eq = |a: PairSpan, b: PairSpan| -> bool {
+            a.start == b.start
+                && a.len == b.len
+                && a.ub1_f64.to_bits() == b.ub1_f64.to_bits()
+                && a.has_proto == b.has_proto
+        };
+        let ub2_entry_eq = |a: Ub2Entry, b: Ub2Entry| -> bool {
+            a.best.to_bits() == b.best.to_bits()
+                && a.second.to_bits() == b.second.to_bits()
+                && a.best_mid == b.best_mid
+        };
+
+        if self.base_revision != other.base_revision
+            || self.tokens_len != other.tokens_len
+            || self.hub_tokens != other.hub_tokens
+            || self.hub_set != other.hub_set
+            || self.allow_protocol_repeats != other.allow_protocol_repeats
+            || self.graph_has_protocol != other.graph_has_protocol
+            || self.max_base_hops != other.max_base_hops
+            || self.two_pool_core_filtered != other.two_pool_core_filtered
+            || self.max_global_edge_ub1.to_bits() != other.max_global_edge_ub1.to_bits()
+            || self.disabled_slots != other.disabled_slots
+            || self.patched_quotes != other.patched_quotes
+            || self.live_out_id != other.live_out_id
+            || self.token_has_out_proto != other.token_has_out_proto
+            || self.proto_out_tokens != other.proto_out_tokens
+            || self.out_offsets != other.out_offsets
+            || self.live_out_ends != other.live_out_ends
+            || self.in_offsets != other.in_offsets
+            || self.total_pair_count != other.total_pair_count
+            || self.dense_out_slot != other.dense_out_slot
+            || self.dense_out_idx != other.dense_out_idx
+            || self.dense_in_slot != other.dense_in_slot
+            || self.dense_in_idx != other.dense_in_idx
+            || self.token_scale.len() != other.token_scale.len()
+            || self.pair_edges.len() != other.pair_edges.len()
+            || self.out_pairs.len() != other.out_pairs.len()
+            || self.max_any_out_ub1.len() != other.max_any_out_ub1.len()
+            || self.in_pairs.len() != other.in_pairs.len()
+            || self.max_in_ub1.len() != other.max_in_ub1.len()
+            || self.dense_in_ub1.len() != other.dense_in_ub1.len()
+            || self.pair_map.len() != other.pair_map.len()
+            || self.precomputed_ub2.len() != other.precomputed_ub2.len()
+        {
+            return false;
+        }
+        if !self
+            .token_scale
+            .iter()
+            .zip(&other.token_scale)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return false;
+        }
+        if !self.pair_edges.iter().zip(&other.pair_edges).all(|(a, b)| {
+            a.edge_idx == b.edge_idx
+                && a.pool == b.pool
+                && a.ratio_f64.to_bits() == b.ratio_f64.to_bits()
+                && a.exact_only == b.exact_only
+                && a.is_protocol == b.is_protocol
+                && a.has_extra_resources == b.has_extra_resources
+        }) {
+            return false;
+        }
+        if !self
+            .out_pairs
+            .iter()
+            .zip(&other.out_pairs)
+            .all(|(a, b)| a.to == b.to && span_eq(a.span, b.span))
+        {
+            return false;
+        }
+        if !self
+            .max_any_out_ub1
+            .iter()
+            .zip(&other.max_any_out_ub1)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return false;
+        }
+        if !self
+            .in_pairs
+            .iter()
+            .zip(&other.in_pairs)
+            .all(|(a, b)| a.from == b.from && span_eq(a.span, b.span))
+        {
+            return false;
+        }
+        if !self
+            .max_in_ub1
+            .iter()
+            .zip(&other.max_in_ub1)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return false;
+        }
+        if !self
+            .dense_in_ub1
+            .iter()
+            .zip(&other.dense_in_ub1)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return false;
+        }
+        for (k, &sa) in &self.pair_map {
+            let Some(&sb) = other.pair_map.get(k) else {
+                return false;
+            };
+            if !span_eq(sa, sb) {
+                return false;
+            }
+        }
+        for (k, pa) in &self.precomputed_ub2 {
+            let Some(pb) = other.precomputed_ub2.get(k) else {
+                return false;
+            };
+            match (pa, pb) {
+                (
+                    PrecomputedUb2::Dense {
+                        entries: ea,
+                        ub3_from_dense_out: ua,
+                        max_ub2: ma,
+                    },
+                    PrecomputedUb2::Dense {
+                        entries: eb,
+                        ub3_from_dense_out: ub,
+                        max_ub2: mb,
+                    },
+                ) => {
+                    if ma.to_bits() != mb.to_bits()
+                        || ea.len() != eb.len()
+                        || ua.len() != ub.len()
+                        || !ea.iter().zip(eb).all(|(&x, &y)| ub2_entry_eq(x, y))
+                        || !ua.iter().zip(ub).all(|(&(a0, a1), &(b0, b1))| {
+                            a0.to_bits() == b0.to_bits() && a1.to_bits() == b1.to_bits()
+                        })
+                    {
+                        return false;
+                    }
+                }
+                (
+                    PrecomputedUb2::Sparse {
+                        entries: ea,
+                        max_ub2: ma,
+                    },
+                    PrecomputedUb2::Sparse {
+                        entries: eb,
+                        max_ub2: mb,
+                    },
+                ) => {
+                    if ma.to_bits() != mb.to_bits() || ea.len() != eb.len() {
+                        return false;
+                    }
+                    for (tk, &xa) in ea {
+                        let Some(&xb) = eb.get(tk) else {
+                            return false;
+                        };
+                        if !ub2_entry_eq(xa, xb) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 /// Optional exact higher-hop reverse bounds (`ub3`, `ub4`) built ONLY when `max_hops >= 5`.
 struct DeepTargetBounds {
     // Share only the graph's dense rows between workers. Sparse rows use
@@ -2840,6 +3018,97 @@ struct DeepTargetBounds {
     successors: Vec<[DeepRow; 4]>,
     ub3: Vec<f64>,
     ub4: Option<Vec<f64>>,
+}
+
+const DEEP_BOUNDS_F64_TL_CAP: usize = 8;
+const DEEP_BOUNDS_F64_SHARED_CAP: usize = 32;
+
+thread_local! {
+    static DEEP_BOUNDS_F64_POOL: RefCell<Vec<Vec<f64>>> = const { RefCell::new(Vec::new()) };
+}
+
+static DEEP_BOUNDS_F64_SHARED_POOL: OnceLock<std::sync::Mutex<Vec<Vec<f64>>>> = OnceLock::new();
+
+#[inline]
+fn acquire_deep_bounds_f64_buf(n: usize) -> Vec<f64> {
+    let mut buf = DEEP_BOUNDS_F64_POOL
+        .with(|cell| cell.borrow_mut().pop())
+        .or_else(|| {
+            let shared =
+                DEEP_BOUNDS_F64_SHARED_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            shared.lock().ok().and_then(|mut g| g.pop())
+        })
+        .unwrap_or_else(|| Vec::with_capacity(n));
+    buf.clear();
+    buf.resize(n, 0.0_f64);
+    buf
+}
+
+#[inline]
+fn release_deep_bounds_f64_buf(mut buf: Vec<f64>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    buf.clear();
+    let spilled = DEEP_BOUNDS_F64_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if pool.len() < DEEP_BOUNDS_F64_TL_CAP {
+            pool.push(buf);
+            None
+        } else {
+            Some(buf)
+        }
+    });
+    if let Some(buf) = spilled {
+        let shared = DEEP_BOUNDS_F64_SHARED_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(mut g) = shared.lock() {
+            if g.len() < DEEP_BOUNDS_F64_SHARED_CAP {
+                g.push(buf);
+            }
+        }
+    }
+}
+
+struct DeepF64BufGuard(Option<Vec<f64>>);
+
+impl DeepF64BufGuard {
+    #[inline]
+    fn new(n: usize) -> Self {
+        Self(Some(acquire_deep_bounds_f64_buf(n)))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f64] {
+        self.0.as_deref_mut().unwrap_or(&mut [])
+    }
+
+    #[inline]
+    fn into_inner(mut self) -> Vec<f64> {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for DeepF64BufGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            release_deep_bounds_f64_buf(buf);
+        }
+    }
+}
+
+impl Drop for DeepTargetBounds {
+    fn drop(&mut self) {
+        let ub3 = std::mem::take(&mut self.ub3);
+        release_deep_bounds_f64_buf(ub3);
+        if let Some(ub4) = self.ub4.take() {
+            release_deep_bounds_f64_buf(ub4);
+        }
+    }
 }
 
 impl DeepTargetBounds {
@@ -2968,54 +3237,24 @@ impl DeepTargetBounds {
             }
         }
 
-        let mut ub3 = vec![0.0_f64; n];
-        for (&m, &r_tail) in &ub2_map {
-            if check_abort(&mut ticks) {
-                return None;
-            }
-            if r_tail <= 0.0 {
-                continue;
-            }
-            for in_a_m in table.in_pairs_of(m) {
+        let mut ub3_guard = DeepF64BufGuard::new(n);
+        {
+            let ub3 = ub3_guard.as_mut_slice();
+            for (&m, &r_tail) in &ub2_map {
                 if check_abort(&mut ticks) {
                     return None;
                 }
-                let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
-                let a = in_a_m.from as usize;
-                if prod > ub3[a] {
-                    ub3[a] = prod;
-                }
-            }
-            if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
-                for &g_idx in in_gs {
-                    let g = &pair_groups[g_idx];
-                    let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
-                    let a = g.from as usize;
-                    if a < n && prod > ub3[a] {
-                        ub3[a] = prod;
-                    }
-                }
-            }
-        }
-
-        let ub4 = if need_ub4 {
-            let mut out4 = vec![0.0_f64; n];
-            for (m_usize, &r_tail) in ub3.iter().enumerate() {
                 if r_tail <= 0.0 {
                     continue;
                 }
-                if check_abort(&mut ticks) {
-                    return None;
-                }
-                let m = m_usize as u32;
                 for in_a_m in table.in_pairs_of(m) {
                     if check_abort(&mut ticks) {
                         return None;
                     }
                     let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
                     let a = in_a_m.from as usize;
-                    if prod > out4[a] {
-                        out4[a] = prod;
+                    if prod > ub3[a] {
+                        ub3[a] = prod;
                     }
                 }
                 if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
@@ -3023,16 +3262,54 @@ impl DeepTargetBounds {
                         let g = &pair_groups[g_idx];
                         let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
                         let a = g.from as usize;
-                        if a < n && prod > out4[a] {
-                            out4[a] = prod;
+                        if a < n && prod > ub3[a] {
+                            ub3[a] = prod;
                         }
                     }
                 }
             }
-            Some(out4)
+        }
+
+        let ub4 = if need_ub4 {
+            let mut out4_guard = DeepF64BufGuard::new(n);
+            {
+                let ub3_slice = ub3_guard.as_slice();
+                let out4 = out4_guard.as_mut_slice();
+                for (m_usize, &r_tail) in ub3_slice.iter().enumerate() {
+                    if r_tail <= 0.0 {
+                        continue;
+                    }
+                    if check_abort(&mut ticks) {
+                        return None;
+                    }
+                    let m = m_usize as u32;
+                    for in_a_m in table.in_pairs_of(m) {
+                        if check_abort(&mut ticks) {
+                            return None;
+                        }
+                        let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                        let a = in_a_m.from as usize;
+                        if prod > out4[a] {
+                            out4[a] = prod;
+                        }
+                    }
+                    if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
+                        for &g_idx in in_gs {
+                            let g = &pair_groups[g_idx];
+                            let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
+                            let a = g.from as usize;
+                            if a < n && prod > out4[a] {
+                                out4[a] = prod;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(out4_guard.into_inner())
         } else {
             None
         };
+        let ub3 = ub3_guard.into_inner();
 
         let successors = (0..table.dense_out_idx.len() / n.max(1))
             .map(|_| std::array::from_fn(|_| DeepRow::new()))
@@ -5376,8 +5653,8 @@ where
     // P0-05: Execute ALL hot closure compute (both `eff_threads == 1` and `eff_threads > 1`,
     // including ub2 prep, 2..6 hop B&B, bucket compaction, and exact BigUint materialization)
     // strictly inside `shared_hot_pool()` (`mev-hot-*`) so single-thread closure calls NEVER
-    // execute on a caller/N-API thread outside the unified 4-thread hot budget!
-    let (stats, emitted) = shared_hot_pool().install(|| {
+    // execute on a caller/N-API thread outside the unified hot budget!
+    let (stats, emitted) = run_on_hot_pool(|| {
         #[cfg(test)]
         {
             let name = std::thread::current().name().unwrap_or("").to_string();
@@ -5779,7 +6056,7 @@ fn enumerate_with_frozen_closure_slices_compute(
         overlay.allow_protocol_repeats && (table.graph_has_protocol || any_overlay_proto);
 
     let root_groups_len = root_group_indices.len();
-    let eff_threads = (overlay.threads as usize).clamp(1, HOT_POOL_THREADS);
+    let eff_threads = (overlay.threads as usize).clamp(1, hot_pool_threads());
 
     // Pre-build exact frame-specific Top-2-witness `ub2` once per unique canonical ROOT source
     // token `u = g.from` (used by BOTH Hop3 and Hop4!). Phase 4 `DeepTargetBounds` (`ub3`/`ub4`)
@@ -5797,29 +6074,27 @@ fn enumerate_with_frozen_closure_slices_compute(
         }
         let built_ub2: Vec<(u32, FrameUb2<'_>)> =
             if eff_threads > 1 && unique_root_srcs.len() >= 8 {
-                shared_hot_pool().install(|| {
-                    unique_root_srcs
-                        .par_iter()
-                        .filter_map(|&u| {
-                            let u2 = FrameUb2::build(
-                                table,
-                                u,
-                                &pair_groups,
-                                &improved_ov_groups,
-                                &in_ov_groups_by_token,
-                                &ov_max_in_ub1,
-                                overlay.cancel_flag,
-                                overlay.deadline_at_ms,
-                                &deadline_hit_flag,
-                                clock,
-                                &mem_used,
-                                mem_limit,
-                                &memory_limit_hit_flag,
-                            )?;
-                            Some((u, u2))
-                        })
-                        .collect()
-                })
+                unique_root_srcs
+                    .par_iter()
+                    .filter_map(|&u| {
+                        let u2 = FrameUb2::build(
+                            table,
+                            u,
+                            &pair_groups,
+                            &improved_ov_groups,
+                            &in_ov_groups_by_token,
+                            &ov_max_in_ub1,
+                            overlay.cancel_flag,
+                            overlay.deadline_at_ms,
+                            &deadline_hit_flag,
+                            clock,
+                            &mem_used,
+                            mem_limit,
+                            &memory_limit_hit_flag,
+                        )?;
+                        Some((u, u2))
+                    })
+                    .collect()
             } else {
                 unique_root_srcs
                     .iter()
@@ -6073,16 +6348,14 @@ fn enumerate_with_frozen_closure_slices_compute(
         if max_hops >= 4 && max_results_cap.is_some() && hop3_groups.len() > 4 {
             h3_seed_n = 4;
             if eff_threads > 1 {
-                let seed_locals: Vec<LocalClosureCollector<'_>> = shared_hot_pool().install(|| {
-                    hop3_groups[..h3_seed_n]
-                        .par_iter()
-                        .map(|&(g_idx, _)| {
-                            let mut local = LocalClosureCollector::new(&ctx);
-                            local.run_3hop_group(g_idx);
-                            local
-                        })
-                        .collect()
-                });
+                let seed_locals: Vec<LocalClosureCollector<'_>> = hop3_groups[..h3_seed_n]
+                    .par_iter()
+                    .map(|&(g_idx, _)| {
+                        let mut local = LocalClosureCollector::new(&ctx);
+                        local.run_3hop_group(g_idx);
+                        local
+                    })
+                    .collect();
                 for local in seed_locals {
                     merge_collector(
                         local,
@@ -6207,19 +6480,18 @@ fn enumerate_with_frozen_closure_slices_compute(
         // into ONE parallel Rayon wave (zero double barrier, L1-hot `m1_cands` per core!).
         if h4_stage1_split > 0 && h4_stage1_split <= 4 {
             if eff_threads > 1 && h4_stage1_split >= 2 {
-                let seed_locals: Vec<LocalClosureCollector<'_>> = shared_hot_pool().install(|| {
-                    h4_ordered_roots[..h4_stage1_split]
-                        .par_iter()
-                        .map(|&g_idx| {
-                            let mut local = LocalClosureCollector::new(&ctx);
-                            let floor_now = local.break_floor_for_hops(4);
-                            if let Some(prep) = prepare_4hop_group(&ctx, g_idx, floor_now) {
-                                local.expand_4hop_prepared(&prep);
-                            }
-                            local
-                        })
-                        .collect()
-                });
+                let seed_locals: Vec<LocalClosureCollector<'_>> = h4_ordered_roots
+                    [..h4_stage1_split]
+                    .par_iter()
+                    .map(|&g_idx| {
+                        let mut local = LocalClosureCollector::new(&ctx);
+                        let floor_now = local.break_floor_for_hops(4);
+                        if let Some(prep) = prepare_4hop_group(&ctx, g_idx, floor_now) {
+                            local.expand_4hop_prepared(&prep);
+                        }
+                        local
+                    })
+                    .collect();
                 for local in seed_locals {
                     merge_collector(
                         local,
@@ -6254,12 +6526,10 @@ fn enumerate_with_frozen_closure_slices_compute(
             }
         } else {
             h4_stage1_prep = if eff_threads > 1 && h4_stage1_split >= 4 {
-                shared_hot_pool().install(|| {
-                    h4_ordered_roots[..h4_stage1_split]
-                        .par_iter()
-                        .filter_map(|&g_idx| prepare_4hop_group(&ctx, g_idx, init_floor4))
-                        .collect()
-                })
+                h4_ordered_roots[..h4_stage1_split]
+                    .par_iter()
+                    .filter_map(|&g_idx| prepare_4hop_group(&ctx, g_idx, init_floor4))
+                    .collect()
             } else {
                 h4_ordered_roots[..h4_stage1_split]
                     .iter()
@@ -6273,17 +6543,14 @@ fn enumerate_with_frozen_closure_slices_compute(
             h4_seed_n = h4_stage1_prep.len().min(4);
             if h4_seed_n > 0 {
                 if eff_threads > 1 && h4_seed_n >= 2 {
-                    let seed_locals: Vec<LocalClosureCollector<'_>> =
-                        shared_hot_pool().install(|| {
-                            h4_stage1_prep[..h4_seed_n]
-                                .par_iter()
-                                .map(|prep| {
-                                    let mut local = LocalClosureCollector::new(&ctx);
-                                    local.expand_4hop_prepared(prep);
-                                    local
-                                })
-                                .collect()
-                        });
+                    let seed_locals: Vec<LocalClosureCollector<'_>> = h4_stage1_prep[..h4_seed_n]
+                        .par_iter()
+                        .map(|prep| {
+                            let mut local = LocalClosureCollector::new(&ctx);
+                            local.expand_4hop_prepared(prep);
+                            local
+                        })
+                        .collect();
                     for local in seed_locals {
                         merge_collector(
                             local,
@@ -6344,23 +6611,20 @@ fn enumerate_with_frozen_closure_slices_compute(
             let rem_end = rem_all.partition_point(|&(_, ub)| !should_prune(ub, floor3));
             if rem_end > 0 {
                 if eff_threads > 1 && rem_end >= 2 {
-                    let rem_locals: Vec<LocalClosureCollector<'_>> =
-                        shared_hot_pool().install(|| {
-                            rem_all[..rem_end]
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, &(g_idx, ub)| {
-                                        if !local.local_deadline_hit
-                                            && !should_prune(ub, local.break_floor_for_hops(3))
-                                        {
-                                            local.run_3hop_group(g_idx);
-                                        }
-                                        local
-                                    },
-                                )
-                                .collect()
-                        });
+                    let rem_locals: Vec<LocalClosureCollector<'_>> = rem_all[..rem_end]
+                        .par_iter()
+                        .fold(
+                            || LocalClosureCollector::new(&ctx),
+                            |mut local, &(g_idx, ub)| {
+                                if !local.local_deadline_hit
+                                    && !should_prune(ub, local.break_floor_for_hops(3))
+                                {
+                                    local.run_3hop_group(g_idx);
+                                }
+                                local
+                            },
+                        )
+                        .collect();
                     for local in rem_locals {
                         merge_collector(
                             local,
@@ -6395,16 +6659,14 @@ fn enumerate_with_frozen_closure_slices_compute(
             }
         } else if eff_threads > 1 && hop3_groups.len() >= 6 {
             let seed_n = hop3_groups.len().min(4);
-            let seed_locals: Vec<LocalClosureCollector<'_>> = shared_hot_pool().install(|| {
-                hop3_groups[..seed_n]
-                    .par_iter()
-                    .map(|&(g_idx, _)| {
-                        let mut local = LocalClosureCollector::new(&ctx);
-                        local.run_3hop_group(g_idx);
-                        local
-                    })
-                    .collect()
-            });
+            let seed_locals: Vec<LocalClosureCollector<'_>> = hop3_groups[..seed_n]
+                .par_iter()
+                .map(|&(g_idx, _)| {
+                    let mut local = LocalClosureCollector::new(&ctx);
+                    local.run_3hop_group(g_idx);
+                    local
+                })
+                .collect();
             for local in seed_locals {
                 merge_collector(
                     local,
@@ -6428,23 +6690,20 @@ fn enumerate_with_frozen_closure_slices_compute(
                 let rem = &hop3_groups[seed_n..];
                 let rem_end = rem.partition_point(|&(_, ub)| !should_prune(ub, floor3));
                 if rem_end > 0 {
-                    let rem_locals: Vec<LocalClosureCollector<'_>> =
-                        shared_hot_pool().install(|| {
-                            rem[..rem_end]
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, &(g_idx, ub)| {
-                                        if !local.local_deadline_hit
-                                            && !should_prune(ub, local.break_floor_for_hops(3))
-                                        {
-                                            local.run_3hop_group(g_idx);
-                                        }
-                                        local
-                                    },
-                                )
-                                .collect()
-                        });
+                    let rem_locals: Vec<LocalClosureCollector<'_>> = rem[..rem_end]
+                        .par_iter()
+                        .fold(
+                            || LocalClosureCollector::new(&ctx),
+                            |mut local, &(g_idx, ub)| {
+                                if !local.local_deadline_hit
+                                    && !should_prune(ub, local.break_floor_for_hops(3))
+                                {
+                                    local.run_3hop_group(g_idx);
+                                }
+                                local
+                            },
+                        )
+                        .collect();
                     for local in rem_locals {
                         merge_collector(
                             local,
@@ -6507,11 +6766,9 @@ fn enumerate_with_frozen_closure_slices_compute(
             let mut rem_prep: Vec<Prepared4HopGroup> = if h4_stage1_split < h4_ordered_roots.len() {
                 let tail = &h4_ordered_roots[h4_stage1_split..];
                 if eff_threads > 1 && tail.len() >= 4 {
-                    shared_hot_pool().install(|| {
-                        tail.par_iter()
-                            .filter_map(|&g_idx| prepare_4hop_group(&ctx, g_idx, floor4))
-                            .collect()
-                    })
+                    tail.par_iter()
+                        .filter_map(|&g_idx| prepare_4hop_group(&ctx, g_idx, floor4))
+                        .collect()
                 } else {
                     tail.iter()
                         .filter_map(|&g_idx| prepare_4hop_group(&ctx, g_idx, floor4))
@@ -6533,26 +6790,20 @@ fn enumerate_with_frozen_closure_slices_compute(
             let rem_end = rem_prep.partition_point(|p| !should_prune(p.exact_ub4, floor4));
             if rem_end > 0 {
                 if eff_threads > 1 && rem_end >= 2 {
-                    let rem_locals: Vec<LocalClosureCollector<'_>> =
-                        shared_hot_pool().install(|| {
-                            rem_prep[..rem_end]
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, prep| {
-                                        if !local.local_deadline_hit
-                                            && !should_prune(
-                                                prep.exact_ub4,
-                                                local.break_floor_for_hops(4),
-                                            )
-                                        {
-                                            local.expand_4hop_prepared(prep);
-                                        }
-                                        local
-                                    },
-                                )
-                                .collect()
-                        });
+                    let rem_locals: Vec<LocalClosureCollector<'_>> = rem_prep[..rem_end]
+                        .par_iter()
+                        .fold(
+                            || LocalClosureCollector::new(&ctx),
+                            |mut local, prep| {
+                                if !local.local_deadline_hit
+                                    && !should_prune(prep.exact_ub4, local.break_floor_for_hops(4))
+                                {
+                                    local.expand_4hop_prepared(prep);
+                                }
+                                local
+                            },
+                        )
+                        .collect();
                     for local in rem_locals {
                         merge_collector(
                             local,
@@ -6659,30 +6910,28 @@ fn enumerate_with_frozen_closure_slices_compute(
             }
             let built_deep: Vec<(u32, DeepTargetBounds)> =
                 if eff_threads > 1 && target_chunk.len() >= 8 {
-                    shared_hot_pool().install(|| {
-                        target_chunk
-                            .par_iter()
-                            .filter_map(|&u| {
-                                let u2 = ub2_by_target.get(&u)?;
-                                let d = DeepTargetBounds::build(
-                                    table,
-                                    u2,
-                                    &pair_groups,
-                                    &group_by_pair,
-                                    &in_ov_groups_by_token,
-                                    max_hops >= 6,
-                                    overlay.cancel_flag,
-                                    overlay.deadline_at_ms,
-                                    &deadline_hit_flag,
-                                    clock,
-                                    &mem_used,
-                                    mem_limit,
-                                    &memory_limit_hit_flag,
-                                )?;
-                                Some((u, d))
-                            })
-                            .collect()
-                    })
+                    target_chunk
+                        .par_iter()
+                        .filter_map(|&u| {
+                            let u2 = ub2_by_target.get(&u)?;
+                            let d = DeepTargetBounds::build(
+                                table,
+                                u2,
+                                &pair_groups,
+                                &group_by_pair,
+                                &in_ov_groups_by_token,
+                                max_hops >= 6,
+                                overlay.cancel_flag,
+                                overlay.deadline_at_ms,
+                                &deadline_hit_flag,
+                                clock,
+                                &mem_used,
+                                mem_limit,
+                                &memory_limit_hit_flag,
+                            )?;
+                            Some((u, d))
+                        })
+                        .collect()
                 } else {
                     target_chunk
                         .iter()
@@ -6803,29 +7052,24 @@ fn enumerate_with_frozen_closure_slices_compute(
                     let end = (cursor + batch_size).min(deep_tasks.len());
                     let slice = &deep_tasks[cursor..end];
                     if eff_threads > 1 && slice.len() >= 2 {
-                        let locals: Vec<LocalClosureCollector<'_>> = shared_hot_pool().install(|| {
-                            slice
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, &(task_ub, g_idx, h)| {
-                                        if !local.local_deadline_hit
-                                            && !should_prune(
-                                                task_ub,
-                                                local.break_floor_for_hops(h),
-                                            )
+                        let locals: Vec<LocalClosureCollector<'_>> = slice
+                            .par_iter()
+                            .fold(
+                                || LocalClosureCollector::new(&ctx),
+                                |mut local, &(task_ub, g_idx, h)| {
+                                    if !local.local_deadline_hit
+                                        && !should_prune(task_ub, local.break_floor_for_hops(h))
+                                    {
+                                        if let Some(deep_u) =
+                                            batch_deep.get(&pair_groups[g_idx].from)
                                         {
-                                            if let Some(deep_u) =
-                                                batch_deep.get(&pair_groups[g_idx].from)
-                                            {
-                                                local.run_deep_hops_group(g_idx, h, deep_u);
-                                            }
+                                            local.run_deep_hops_group(g_idx, h, deep_u);
                                         }
-                                        local
-                                    },
-                                )
-                                .collect()
-                        });
+                                    }
+                                    local
+                                },
+                            )
+                            .collect();
                         for local in locals {
                             merge_collector(
                                 local,
@@ -7433,6 +7677,22 @@ where
     F: FnMut(&[usize], &BigUint, &BigUint) -> std::result::Result<(), String>,
 {
     let _hot_guard = HotInFlightGuard::enter();
+    let (stats, emitted) = run_on_hot_pool(|| {
+        enumerate_ordered_pair_seeds_on_frozen_closure_compute(session, table, seeds, params)
+    })?;
+    for (path, n, d) in &emitted {
+        emit(path, n, d)?;
+    }
+    Ok(stats)
+}
+
+#[allow(clippy::type_complexity)]
+fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
+    session: &JointSessionState,
+    table: &FrozenClosureTable,
+    seeds: BlockScanSeedInput<'_>,
+    params: OrderedPairSearchParams<'_>,
+) -> std::result::Result<(EnumerationStats, Vec<(Vec<usize>, BigUint, BigUint)>), String> {
     let max_hops = params.max_hops.clamp(2, 6);
     let mut stats = EnumerationStats::new_joint_fields(
         params.prefix_pruning_enabled,
@@ -7452,7 +7712,7 @@ where
     if deadline_expired_with_clock(params.deadline_at_ms, params.clock) {
         stats.deadline_hit = true;
         stats.phase = "interrupted".into();
-        return Ok(stats);
+        return Ok((stats, Vec::new()));
     }
 
     let tokens_len = table.tokens_len;
@@ -7474,7 +7734,7 @@ where
     let min_ratio_f64 = (10_000.0 + params.min_spread_bps) / 10_000.0;
     let max_results_cap = params.max_results.filter(|&k| k > 0);
     let effective_allow_protocol_repeats = params.allow_protocol_repeats && table.graph_has_protocol;
-    let eff_threads = params.threads.clamp(1, HOT_POOL_THREADS);
+    let eff_threads = params.threads.clamp(1, hot_pool_threads());
 
     // Empty overlay maps — BlockScan reads base & self-heal patched edges directly from the SINGLE
     // authoritative `FrozenClosureTable` (`P0-06`) with zero overlay overhead!
@@ -7675,30 +7935,28 @@ where
                 let short_cap = max_hops.min(4);
                 let run_short_slice = |slice: &[crate::unified::seeds::OrderedSignalPairSeed]| {
                     if eff_threads > 1 && slice.len() >= 4 {
-                        shared_hot_pool().install(|| {
-                            slice
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, p| {
-                                        if !local.local_deadline_hit {
-                                            let p01 = mul_ub_admissible(p.r_b, p.r_s);
-                                            local.expand_ordered_pair_short_hops(
-                                                p.buy_slot,
-                                                p.sell_slot,
-                                                p.u,
-                                                p.m,
-                                                p.v,
-                                                p01,
-                                                p.b_exact_only || p.s_exact_only,
-                                                short_cap,
-                                            );
-                                        }
-                                        local
-                                    },
-                                )
-                                .collect::<Vec<_>>()
-                        })
+                        slice
+                            .par_iter()
+                            .fold(
+                                || LocalClosureCollector::new(&ctx),
+                                |mut local, p| {
+                                    if !local.local_deadline_hit {
+                                        let p01 = mul_ub_admissible(p.r_b, p.r_s);
+                                        local.expand_ordered_pair_short_hops(
+                                            p.buy_slot,
+                                            p.sell_slot,
+                                            p.u,
+                                            p.m,
+                                            p.v,
+                                            p01,
+                                            p.b_exact_only || p.s_exact_only,
+                                            short_cap,
+                                        );
+                                    }
+                                    local
+                                },
+                            )
+                            .collect::<Vec<_>>()
                     } else {
                         let mut local = LocalClosureCollector::new(&ctx);
                         for p in slice {
@@ -7836,34 +8094,32 @@ where
                             }
                             let locals: Vec<LocalClosureCollector<'_>> =
                                 if eff_threads > 1 && chunk_tasks.len() >= 4 {
-                                    shared_hot_pool().install(|| {
-                                        chunk_tasks
-                                            .par_iter()
-                                            .fold(
-                                                || LocalClosureCollector::new(&ctx),
-                                                |mut local, &(pi, deep_h)| {
-                                                    if !local.local_deadline_hit {
-                                                        let p = &pairs[pi];
-                                                        if let Some(deep_u) = batch_deep.get(&p.u) {
-                                                            let p01 = mul_ub_admissible(p.r_b, p.r_s);
-                                                            local.expand_ordered_pair_deep_hop(
-                                                                p.buy_slot,
-                                                                p.sell_slot,
-                                                                p.u,
-                                                                p.m,
-                                                                p.v,
-                                                                p01,
-                                                                p.b_exact_only || p.s_exact_only,
-                                                                deep_h,
-                                                                deep_u,
-                                                            );
-                                                        }
+                                    chunk_tasks
+                                        .par_iter()
+                                        .fold(
+                                            || LocalClosureCollector::new(&ctx),
+                                            |mut local, &(pi, deep_h)| {
+                                                if !local.local_deadline_hit {
+                                                    let p = &pairs[pi];
+                                                    if let Some(deep_u) = batch_deep.get(&p.u) {
+                                                        let p01 = mul_ub_admissible(p.r_b, p.r_s);
+                                                        local.expand_ordered_pair_deep_hop(
+                                                            p.buy_slot,
+                                                            p.sell_slot,
+                                                            p.u,
+                                                            p.m,
+                                                            p.v,
+                                                            p01,
+                                                            p.b_exact_only || p.s_exact_only,
+                                                            deep_h,
+                                                            deep_u,
+                                                        );
                                                     }
-                                                    local
-                                                },
-                                            )
-                                            .collect()
-                                    })
+                                                }
+                                                local
+                                            },
+                                        )
+                                        .collect()
                                 } else {
                                     let mut local = LocalClosureCollector::new(&ctx);
                                     for &(pi, deep_h) in &chunk_tasks {
@@ -8019,20 +8275,18 @@ where
                 let ctx = build_ctx!(&ub2_by_target);
                 let short_locals: Vec<LocalClosureCollector<'_>> =
                     if eff_threads > 1 && batch.len() >= 4 {
-                        shared_hot_pool().install(|| {
-                            batch
-                                .par_iter()
-                                .fold(
-                                    || LocalClosureCollector::new(&ctx),
-                                    |mut local, seed| {
-                                        if !local.local_deadline_hit {
-                                            local.expand_span_pair_short_hops(seed, short_cap);
-                                        }
-                                        local
-                                    },
-                                )
-                                .collect()
-                        })
+                        batch
+                            .par_iter()
+                            .fold(
+                                || LocalClosureCollector::new(&ctx),
+                                |mut local, seed| {
+                                    if !local.local_deadline_hit {
+                                        local.expand_span_pair_short_hops(seed, short_cap);
+                                    }
+                                    local
+                                },
+                            )
+                            .collect()
                     } else {
                         let mut local = LocalClosureCollector::new(&ctx);
                         for seed in &batch {
@@ -8167,25 +8421,23 @@ where
                         }
                         let deep_locals: Vec<LocalClosureCollector<'_>> =
                             if eff_threads > 1 && tasks.len() >= 4 {
-                                shared_hot_pool().install(|| {
-                                    tasks
-                                        .par_iter()
-                                        .fold(
-                                            || LocalClosureCollector::new(&ctx),
-                                            |mut local, &(si, deep_h)| {
-                                                if !local.local_deadline_hit {
-                                                    let s = &deep_seed_candidates[si];
-                                                    if let Some(deep_u) = batch_deep.get(&s.u) {
-                                                        local.expand_span_pair_deep_hop(
-                                                            s, deep_h, deep_u,
-                                                        );
-                                                    }
+                                tasks
+                                    .par_iter()
+                                    .fold(
+                                        || LocalClosureCollector::new(&ctx),
+                                        |mut local, &(si, deep_h)| {
+                                            if !local.local_deadline_hit {
+                                                let s = &deep_seed_candidates[si];
+                                                if let Some(deep_u) = batch_deep.get(&s.u) {
+                                                    local.expand_span_pair_deep_hop(
+                                                        s, deep_h, deep_u,
+                                                    );
                                                 }
-                                                local
-                                            },
-                                        )
-                                        .collect()
-                                })
+                                            }
+                                            local
+                                        },
+                                    )
+                                    .collect()
                             } else {
                                 let mut local = LocalClosureCollector::new(&ctx);
                                 for &(si, deep_h) in &tasks {
@@ -8260,10 +8512,6 @@ where
         merged_uncapped
     };
 
-    for (path, n, d) in &emitted {
-        emit(path, n, d)?;
-    }
-
     stats.expanded = total_expanded as f64;
     stats.joins = total_joins as f64;
     stats.signal_matched = total_joins as f64;
@@ -8283,7 +8531,7 @@ where
     } else {
         "complete".into()
     };
-    Ok(stats)
+    Ok((stats, emitted))
 }
 
 /// Prepared exact admissible 4-hop root group produced by parallel Pass A.
@@ -8743,20 +8991,20 @@ where
     }
 
     // Parallelize any remaining exact `(num, den)` materialization for large emit batches!
+    // Both callers (`enumerate_with_frozen_closure_slices_compute` and
+    // `enumerate_ordered_pair_seeds_on_frozen_closure_compute`) already execute on `shared_hot_pool()`.
     if eff_threads > 1 && emit_plan.len() >= 64 {
-        let materialized: Vec<Option<(BigUint, BigUint)>> = shared_hot_pool().install(|| {
-            emit_plan
-                .par_iter()
-                .map(|&(b_idx, r)| {
-                    let entry = &sorted_buckets[b_idx][r];
-                    if entry.exact.is_some() {
-                        None
-                    } else {
-                        Some(ctx.compute_exact_cycle_ratio_usize(&entry.path))
-                    }
-                })
-                .collect()
-        });
+        let materialized: Vec<Option<(BigUint, BigUint)>> = emit_plan
+            .par_iter()
+            .map(|&(b_idx, r)| {
+                let entry = &sorted_buckets[b_idx][r];
+                if entry.exact.is_some() {
+                    None
+                } else {
+                    Some(ctx.compute_exact_cycle_ratio_usize(&entry.path))
+                }
+            })
+            .collect();
         for (&(b_idx, r), mat) in emit_plan.iter().zip(materialized.iter()) {
             let entry = &sorted_buckets[b_idx][r];
             if let Some((n, d)) = mat.as_ref().or(entry.exact.as_ref()) {
@@ -11443,5 +11691,270 @@ mod tests {
             |_, _, _| Ok(()),
         );
         assert_eq!(res.unwrap_err(), "cancelled");
+    }
+
+    #[test]
+    fn u3_1_deep_target_bounds_reused_tl_buffers_bit_identical_bounds_and_5_6_hop_cycles() {
+        // 10-token graph with multiple profitable 5-hop and 6-hop cycles (both base and overlay).
+        let tokens = ["T0", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9"];
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut pool_id = 1u32;
+
+        // 5-hop cycle: 0 -> 1 -> 2 -> 3 -> 4 -> 0
+        for &(u, v, n) in &[
+            (0u32, 1u32, 1_010u32),
+            (1, 2, 1_015),
+            (2, 3, 1_020),
+            (3, 4, 1_012),
+            (4, 0, 1_018),
+        ] {
+            edges.push((u, v, pool_id, n, 1_000, Some((n, 1_000))));
+            pool_id += 1;
+        }
+        // Second 5-hop variant via alternate pool on 2 -> 3 and 4 -> 0
+        edges.push((2, 3, pool_id, 1_025, 1_000, Some((1_025, 1_000))));
+        pool_id += 1;
+        edges.push((4, 0, pool_id, 1_008, 1_000, Some((1_008, 1_000))));
+        pool_id += 1;
+
+        // 6-hop cycle: 0 -> 5 -> 6 -> 7 -> 8 -> 9 -> 0
+        for &(u, v, n) in &[
+            (0u32, 5u32, 1_005u32),
+            (5, 6, 1_012),
+            (6, 7, 1_014),
+            (7, 8, 1_016),
+            (8, 9, 1_018),
+            (9, 0, 1_022),
+        ] {
+            edges.push((u, v, pool_id, n, 1_000, Some((n, 1_000))));
+            pool_id += 1;
+        }
+        // Cross links so ub3 and ub4 have rich non-trivial values across all 10 tokens
+        for &(u, v, n) in &[
+            (1u32, 6u32, 1_004u32),
+            (6, 3, 1_009),
+            (5, 2, 1_007),
+            (7, 4, 1_011),
+            (8, 4, 1_013),
+            (9, 1, 1_003),
+        ] {
+            edges.push((u, v, pool_id, n, 1_000, Some((n, 1_000))));
+            pool_id += 1;
+        }
+
+        let session = init_session(&edges, &tokens, pool_id + 1, None);
+        session
+            .build_frozen_closure_with_hops(&[0, 1, 5], true, 5)
+            .unwrap();
+        let table = session.frozen_closure().unwrap();
+        let n = table.tokens_len;
+
+        let empty_groups: Vec<OverlayPairGroup> = Vec::new();
+        let empty_group_by_pair: FxHashMap<u64, usize> = FxHashMap::default();
+        let empty_in_ov: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        let empty_ov_max: FxHashMap<u32, f64> = FxHashMap::default();
+        let deadline_hit = AtomicBool::new(false);
+        let mem_limit_hit = AtomicBool::new(false);
+        let mem_used = AtomicUsize::new(0);
+
+        // Drain pools cleanly and compute cold reference `DeepTargetBounds` for targets 0, 1, 5.
+        DEEP_BOUNDS_F64_POOL.with(|c| c.borrow_mut().clear());
+        if let Some(shared) = DEEP_BOUNDS_F64_SHARED_POOL.get() {
+            if let Ok(mut g) = shared.lock() {
+                g.clear();
+            }
+        }
+        let mut ref_bounds: Vec<(u32, Vec<u64>, Vec<u64>)> = Vec::new();
+        for &target in &[0u32, 1u32, 5u32] {
+            let ub2 = FrameUb2::build(
+                &table,
+                target,
+                &empty_groups,
+                &[],
+                &empty_in_ov,
+                &empty_ov_max,
+                None,
+                f64::INFINITY,
+                &deadline_hit,
+                None,
+                &mem_used,
+                64 * 1024 * 1024,
+                &mem_limit_hit,
+            )
+            .expect("ub2");
+            let d = DeepTargetBounds::build(
+                &table,
+                &ub2,
+                &empty_groups,
+                &empty_group_by_pair,
+                &empty_in_ov,
+                true,
+                None,
+                f64::INFINITY,
+                &deadline_hit,
+                None,
+                &mem_used,
+                64 * 1024 * 1024,
+                &mem_limit_hit,
+            )
+            .expect("cold deep bounds");
+            let ub3_bits: Vec<u64> = d.ub3.iter().map(|v| v.to_bits()).collect();
+            let ub4_bits: Vec<u64> = d
+                .ub4
+                .as_ref()
+                .expect("ub4 present")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert!(ub3_bits.iter().any(|&b| b != 0), "expected non-zero ub3 for target {target}");
+            assert!(ub4_bits.iter().any(|&b| b != 0), "expected non-zero ub4 for target {target}");
+            ref_bounds.push((target, ub3_bits, ub4_bits));
+        }
+
+        // Poison the thread-local pool with dirty buffers of smaller, exact, and larger lengths
+        // containing NaN, INFINITY, f64::MAX, -0.0, and arbitrary positive floats!
+        let mut big_dirty = vec![f64::NAN; n + 17];
+        big_dirty[0] = f64::INFINITY;
+        big_dirty[1] = -0.0_f64;
+        big_dirty[2] = 987_654.321_f64;
+        let poisoned_cap = big_dirty.capacity();
+        DEEP_BOUNDS_F64_POOL.with(|c| {
+            let mut pool = c.borrow_mut();
+            pool.clear();
+            pool.push(vec![f64::MAX; n.saturating_sub(3)]);
+            pool.push(vec![-0.0_f64; n]);
+            pool.push(big_dirty);
+        });
+
+        // Rebuild across multiple rounds so buffers cycle through `Drop` -> `DEEP_BOUNDS_F64_POOL` -> reuse!
+        let mut saw_reused_poisoned_cap = false;
+        for _round in 0..3 {
+            for (target, ref_ub3, ref_ub4) in &ref_bounds {
+                let ub2 = FrameUb2::build(
+                    &table,
+                    *target,
+                    &empty_groups,
+                    &[],
+                    &empty_in_ov,
+                    &empty_ov_max,
+                    None,
+                    f64::INFINITY,
+                    &deadline_hit,
+                    None,
+                    &mem_used,
+                    64 * 1024 * 1024,
+                    &mem_limit_hit,
+                )
+                .expect("ub2");
+                let d = DeepTargetBounds::build(
+                    &table,
+                    &ub2,
+                    &empty_groups,
+                    &empty_group_by_pair,
+                    &empty_in_ov,
+                    true,
+                    None,
+                    f64::INFINITY,
+                    &deadline_hit,
+                    None,
+                    &mem_used,
+                    64 * 1024 * 1024,
+                    &mem_limit_hit,
+                )
+                .expect("reused deep bounds");
+                if d.ub3.capacity() >= poisoned_cap
+                    || d.ub4
+                        .as_ref()
+                        .is_some_and(|u4| u4.capacity() >= poisoned_cap)
+                {
+                    saw_reused_poisoned_cap = true;
+                }
+                let got_ub3: Vec<u64> = d.ub3.iter().map(|v| v.to_bits()).collect();
+                let got_ub4: Vec<u64> = d
+                    .ub4
+                    .as_ref()
+                    .expect("ub4 present")
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    &got_ub3, ref_ub3,
+                    "reused TL buffer ub3 must be 100% bit-identical for target {target}"
+                );
+                assert_eq!(
+                    &got_ub4, ref_ub4,
+                    "reused TL buffer ub4 must be 100% bit-identical for target {target}"
+                );
+            }
+        }
+        assert!(
+            saw_reused_poisoned_cap,
+            "expected DeepTargetBounds::build to genuinely reuse pooled Vec<f64> capacity"
+        );
+
+        // End-to-end 5-hop & 6-hop cycle parity across cold vs warm/reused pools (1 thread & hot_pool_threads)!
+        let run_overlay_threads = |threads: u32| -> Vec<(Vec<usize>, BigUint, BigUint)> {
+            let indices = [0u32, 7u32];
+            let has_value = [1u8, 1u8];
+            let vf = [1.05f64, 1.05f64];
+            let role_mask = [1u8, 1u8];
+            let (words, offsets) = pack_u32_words(&[
+                (1_050, 1_000, Some((1_050, 1_000))),
+                (1_050, 1_000, Some((1_050, 1_000))),
+            ]);
+            let mut out = Vec::new();
+            session
+                .enumerate_with_frozen_closure_slices(
+                    CompactJointOverlaySlices {
+                        indices: &indices,
+                        has_value: &has_value,
+                        val_float: &vf,
+                        quote_float: &vf,
+                        bigint_words: &words,
+                        bigint_offsets: &offsets,
+                        signal_buys: &[],
+                        signal_sells: &[],
+                        funding_tokens: &[0],
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 6.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: false,
+                        max_prefix_drawdown_bps: 100.0,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        max_results: Some(224),
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&role_mask),
+                        required_role_mask: 1,
+                        cancel_flag: None,
+                    },
+                    |path, n, d| {
+                        out.push((path.to_vec(), n.clone(), d.clone()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            out
+        };
+        DEEP_BOUNDS_F64_POOL.with(|c| c.borrow_mut().clear());
+        let cold_cycles = run_overlay_threads(1);
+        assert!(
+            cold_cycles.iter().any(|(p, _, _)| p.len() == 5),
+            "must discover 5-hop cycles"
+        );
+        assert!(
+            cold_cycles.iter().any(|(p, _, _)| p.len() == 6),
+            "must discover 6-hop cycles"
+        );
+
+        let warm_1t = run_overlay_threads(1);
+        let warm_mt = run_overlay_threads(hot_pool_threads() as u32);
+        assert_eq!(warm_1t, cold_cycles, "warm 1-thread 5–6 hop cycles must be bit-identical");
+        assert_eq!(warm_mt, cold_cycles, "warm multi-thread 5–6 hop cycles must be bit-identical");
     }
 }

@@ -34,10 +34,11 @@ use mev_graph_enum::econ_rules::{
     TokenMarkRate,
 };
 use mev_graph_enum::{
-    FrameOverlayInput, UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel, UnifiedEnumMode,
-    UnifiedEnumQuery, UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelector,
-    UnifiedTableBuildInput, DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS,
-    DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
+    CompiledStaticGraph, FrameOverlayInput, UnifiedEdgeSpec, UnifiedEnumCycle, UnifiedEnumKernel,
+    UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable, UnifiedSeatSelectionRequest,
+    UnifiedSeatSelector, UnifiedTableBuildInput, UnifiedTableDynamicInput,
+    DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP,
+    DEFAULT_UNIFIED_SCAN_CAP,
 };
 use num_bigint::BigUint;
 use serde_json::Value;
@@ -948,7 +949,7 @@ struct BlockPriceState {
 }
 
 struct Stage0Fixture {
-    edges: Vec<UnifiedEdgeSpec>,
+    compiled_static: Arc<CompiledStaticGraph>,
     funding_addrs: Vec<Address>,
     winning_frames: Vec<Stage0WinningFrame>,
     /// Exact block-level effective-mid base quotes + marks for every winning block + sample BlockScan blocks.
@@ -1279,9 +1280,12 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
             }
         }
 
+        let edge_count = edges.len();
+        let compiled_static =
+            CompiledStaticGraph::build(None, edges, WETH).expect("compile static 178k graph");
         eprintln!(
             "[Stage0Fixture] loaded {} edges, {} funding tokens, {} winning frames, {} exact block price states (marks={}) in {:.2}s",
-            edges.len(),
+            edge_count,
             funding_addrs.len(),
             winning_frames.len(),
             block_states.len(),
@@ -1289,7 +1293,7 @@ fn load_stage0_fixture() -> &'static Stage0Fixture {
             t0.elapsed().as_secs_f64()
         );
         Stage0Fixture {
-            edges,
+            compiled_static,
             funding_addrs,
             winning_frames,
             block_states,
@@ -1323,19 +1327,19 @@ fn build_table_for_block(
         .get(&block_num)
         .unwrap_or_else(|| panic!("missing block price state for block {block_num}"));
     let public_ids: BTreeSet<String> = state.quotes.keys().cloned().collect();
-    UnifiedEnumTable::build(UnifiedTableBuildInput {
-        static_topology: None,
-        edges: fix.edges.clone(),
-        base_quotes: state.quotes.clone(),
-        token_marks: state.marks.clone(),
-        base_disabled_edge_ids: state.disabled.clone(),
-        standby_edge_ids,
-        public_quote_edge_ids: public_ids,
-        weth_address: WETH,
-        hop_tokens_per_step: 0,
-        allow_protocol_repeats: true,
-        initial_hub_tokens: vec![WETH],
-    })
+    UnifiedEnumTable::build_with_compiled_static(
+        Arc::clone(&fix.compiled_static),
+        UnifiedTableDynamicInput {
+            base_quotes: state.quotes.clone(),
+            token_marks: state.marks.clone(),
+            base_disabled_edge_ids: state.disabled.clone(),
+            standby_edge_ids,
+            public_quote_edge_ids: Some(public_ids),
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: true,
+            initial_hub_tokens: vec![WETH],
+        },
+    )
     .expect("build UnifiedEnumTable for block")
 }
 
@@ -1355,7 +1359,8 @@ fn stage3_unified_enum_table_soundness_zero_false_drop_all_215_winning_frames() 
 
     // Identify real POOL_U1 healthy base edges so we assert 0 poisoning across ALL 215 frames (R-13).
     let pool_u1_edges: Vec<String> = fix
-        .edges
+        .compiled_static
+        .edge_specs()
         .iter()
         .filter(|e| e.pool_address == POOL_U1)
         .map(|e| e.edge_id.clone())
@@ -1577,12 +1582,11 @@ fn stage3_unified_enum_table_soundness_zero_false_drop_all_215_winning_frames() 
                     f.edge_id == withdrawn_id
                         && f.status == RecordedEnumTableStatus::DroppedDisabled
                 }));
-                // Zero-copy bloom + TokenAdjOverride verified for touched edge's endpoints!
+                // Verify real admitted_edges / disabled_slots overlay state for touched edges!
                 let slot = test_tbl.edge_slot(&fresh_r2_id).expect("slot");
-                assert!(ov_dirty.edge_bloom_may_contain(slot));
-                let spec = test_tbl.edge_spec(slot).expect("spec");
-                let from_id = test_tbl.token_id(&spec.token_in).expect("from_id");
-                assert!(ov_dirty.has_outgoing_override(from_id));
+                let withdrawn_slot = test_tbl.edge_slot(&withdrawn_id).expect("withdrawn_slot");
+                assert!(ov_dirty.admitted_edges.iter().any(|e| e.slot == slot));
+                assert!(ov_dirty.disabled_slots.contains(&withdrawn_slot));
                 total_conflict_checks += 1;
 
                 // Verify healthy POOL_U1 remains unblocked even when standby + dirty edges exist!
@@ -2432,19 +2436,19 @@ fn stage4_4_r21_cancel_flag_sub_1ms_and_r22_concurrent_bulk_bound_refresh_on_178
 
     let public_ids: BTreeSet<String> = poisoned_state_quotes.keys().cloned().collect();
     let table = Arc::new(
-        UnifiedEnumTable::build(UnifiedTableBuildInput {
-            static_topology: None,
-            edges: fix.edges.clone(),
-            base_quotes: poisoned_state_quotes,
-            token_marks: fix.block_states[&sample_block].marks.clone(),
-            base_disabled_edge_ids: fix.block_states[&sample_block].disabled.clone(),
-            standby_edge_ids: BTreeSet::new(),
-            public_quote_edge_ids: public_ids,
-            weth_address: WETH,
-            hop_tokens_per_step: 0,
-            allow_protocol_repeats: true,
-            initial_hub_tokens: vec![WETH],
-        })
+        UnifiedEnumTable::build_with_compiled_static(
+            Arc::clone(&fix.compiled_static),
+            UnifiedTableDynamicInput {
+                base_quotes: poisoned_state_quotes,
+                token_marks: fix.block_states[&sample_block].marks.clone(),
+                base_disabled_edge_ids: fix.block_states[&sample_block].disabled.clone(),
+                standby_edge_ids: BTreeSet::new(),
+                public_quote_edge_ids: Some(public_ids),
+                hop_tokens_per_step: 0,
+                allow_protocol_repeats: true,
+                initial_hub_tokens: vec![WETH],
+            },
+        )
         .expect("build poisoned 178k table"),
     );
     let funding_ids = Arc::new(table.funding_token_ids(&fix.funding_addrs));
@@ -3181,7 +3185,8 @@ fn u1_g5_d1_f_capacity_depth_perturbation_invariance_contract() {
 fn u1_g6_26708661_titan_eu_seq970_986_counterexample_and_215_frame_pure_hop_ab() {
     let fix = load_stage0_fixture();
     let topo_index = EdgeTopologyIndex::from_records(
-        fix.edges
+        fix.compiled_static
+            .edge_specs()
             .iter()
             .map(|e| EdgeTopologyRecord {
                 edge_id: e.edge_id.clone(),
@@ -3473,5 +3478,174 @@ fn u1_g6_26708661_titan_eu_seq970_986_counterexample_and_215_frame_pure_hop_ab()
 
     eprintln!(
         "[U1-G6 PASS] Real 26708661/titan-eu seq=970,986 (spread=3.568476 bps, merged#107, valid 2hop#12, gross=52417574987962 wei): 7/5=DISPLACED vs 12/5=DIRECT_SEATED | Recorded 215-frame A/B (ZERO capacity/depth): 7/5 -> no_inc={c7_ni}/215, with_inc={c7_inc}/215 (displaced={disp7:?}), all_const={f7_all}/215 ({cyc7_all}/{tot_cyc} cycles, 3+hop={h3_7}) | 12/5 -> no_inc={c12_ni}/215, with_inc={c12_inc}/215 (displaced=[]), all_const={f12_all}/215 ({cyc12_all}/{tot_cyc} cycles, 3+hop={h3_12})"
+    );
+}
+
+#[test]
+fn u3_1_178k_compiled_static_parity_and_overlay_latency() {
+    let fix = load_stage0_fixture();
+    let sample_wf = &fix.winning_frames[0];
+    let sample_block = sample_wf.parent_block;
+    let state = &fix.block_states[&sample_block];
+    let public_ids: BTreeSet<String> = state.quotes.keys().cloned().collect();
+
+    // 1. Measure real 178k-edge cold `UnifiedEnumTable::build` vs warm `build_with_compiled_static`
+    //    under exclusive HOT_POOL turn so timing is uncontended, and assert 100% bit-exact parity!
+    let (cold_ms, warm_ms, cold_tbl, warm_tbl) = {
+        let _gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t_cold = Instant::now();
+        let cold_tbl = UnifiedEnumTable::build(UnifiedTableBuildInput {
+            static_topology: None,
+            edges: fix.compiled_static.edge_specs().to_vec(),
+            base_quotes: state.quotes.clone(),
+            token_marks: state.marks.clone(),
+            base_disabled_edge_ids: state.disabled.clone(),
+            standby_edge_ids: BTreeSet::new(),
+            public_quote_edge_ids: public_ids.clone(),
+            weth_address: WETH,
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: true,
+            initial_hub_tokens: vec![WETH],
+        })
+        .expect("cold 178k build");
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm = Instant::now();
+        let warm_tbl = UnifiedEnumTable::build_with_compiled_static(
+            Arc::clone(&fix.compiled_static),
+            UnifiedTableDynamicInput {
+                base_quotes: state.quotes.clone(),
+                token_marks: state.marks.clone(),
+                base_disabled_edge_ids: state.disabled.clone(),
+                standby_edge_ids: BTreeSet::new(),
+                public_quote_edge_ids: Some(public_ids),
+                hop_tokens_per_step: 0,
+                allow_protocol_repeats: true,
+                initial_hub_tokens: vec![WETH],
+            },
+        )
+        .expect("warm 178k build_with_compiled_static");
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        (cold_ms, warm_ms, cold_tbl, warm_tbl)
+    };
+
+    // Deterministic lossless 2..=4 hop parity (unbounded deadline -> zero wall-clock jitter)
+    let ov_in = FrameOverlayInput {
+        active_quotes: sample_wf.r2_positive_quotes.clone(),
+        raw_disabled_edge_ids: sample_wf.r2_failed_or_zero_edges.clone(),
+        ..Default::default()
+    };
+    let cold_ov = cold_tbl.build_frame_overlay(&ov_in).expect("cold ov");
+    let warm_ov = warm_tbl.build_frame_overlay(&ov_in).expect("warm ov");
+    assert_eq!(cold_ov.admitted_edges, warm_ov.admitted_edges);
+    assert_eq!(cold_ov.disabled_slots, warm_ov.disabled_slots);
+
+    let funding_ids = warm_tbl.funding_token_ids(&fix.funding_addrs);
+    assert_eq!(funding_ids, cold_tbl.funding_token_ids(&fix.funding_addrs));
+    let (cold_res, warm_res) = {
+        let _gate = HOT_POOL_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let run_q = |tbl: &UnifiedEnumTable, ov: &mev_graph_enum::FrameOverlayLayer| {
+            UnifiedEnumKernel::enumerate(
+                tbl,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::OverlayAnchored {
+                        overlay: ov,
+                        require_overlay_edge: true,
+                        required_role_mask: 1,
+                    },
+                    funding_tokens: &funding_ids,
+                    funding_empty: false,
+                    min_spread_bps: 1.0,
+                    max_hops: 4,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP),
+                    threads: 4,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: f64::INFINITY,
+                    cancel_flag: None,
+                    clock: None,
+                },
+            )
+            .expect("enum")
+        };
+        (run_q(&cold_tbl, &cold_ov), run_q(&warm_tbl, &warm_ov))
+    };
+    assert_eq!(warm_res.cycles.len(), cold_res.cycles.len());
+    for (wc, cc) in warm_res.cycles.iter().zip(&cold_res.cycles) {
+        assert_eq!(wc.edge_slots, cc.edge_slots);
+        assert_eq!(wc.edge_ids, cc.edge_ids);
+        assert_eq!(wc.spread_num, cc.spread_num);
+        assert_eq!(wc.spread_den, cc.spread_den);
+        assert_eq!(wc.spread_bps.to_bits(), cc.spread_bps.to_bits());
+    }
+    let empty_rej: HashSet<String> = HashSet::new();
+    let sel_for = |tbl: &UnifiedEnumTable,
+                   ov: &mev_graph_enum::FrameOverlayLayer,
+                   cycles: &[UnifiedEnumCycle]| {
+        UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles,
+            index: tbl.topology_index(),
+            active_quotes: &ov.active_quote_map,
+            base_quotes: tbl.base_quotes(),
+            token_marks: tbl.base_marks(),
+            extra_marks: &ov.extra_marks,
+            weth_address: WETH,
+            disabled_edge_ids: &ov.effective_disabled,
+            rejected_pool_instance_keys: &empty_rej,
+            touched_instance_keys: &ov.touched_instance_keys,
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        })
+    };
+    let cold_sel = sel_for(&cold_tbl, &cold_ov, &cold_res.cycles);
+    let warm_sel = sel_for(&warm_tbl, &warm_ov, &warm_res.cycles);
+    assert_eq!(warm_sel.ranked_candidates.len(), cold_sel.ranked_candidates.len());
+    assert_eq!(
+        warm_sel.finalized.selected_seats.len(),
+        cold_sel.finalized.selected_seats.len()
+    );
+    for (ws, cs) in warm_sel
+        .finalized
+        .selected_seats
+        .iter()
+        .zip(&cold_sel.finalized.selected_seats)
+    {
+        assert_eq!(ws.edge_ids, cs.edge_ids);
+        assert_eq!(ws.spread_bps.to_bits(), cs.spread_bps.to_bits());
+    }
+    drop(cold_tbl);
+    drop(warm_tbl);
+
+    // 2. Measure `build_frame_overlay` latency across all 215 real 178k-edge Stage0 frames (Item #1)!
+    let mut ov_ms: Vec<f64> = Vec::with_capacity(fix.winning_frames.len());
+    for wf in &fix.winning_frames {
+        let tbl = get_or_build_block_table(fix, wf.parent_block);
+        let t_ov = Instant::now();
+        let _ov = tbl
+            .build_frame_overlay(&FrameOverlayInput {
+                active_quotes: wf.r2_positive_quotes.clone(),
+                raw_disabled_edge_ids: wf.r2_failed_or_zero_edges.clone(),
+                ..Default::default()
+            })
+            .expect("frame overlay");
+        ov_ms.push(t_ov.elapsed().as_secs_f64() * 1000.0);
+    }
+    ov_ms.sort_by(|a, b| a.total_cmp(b));
+    let ov_p50 = ov_ms[ov_ms.len() / 2];
+    let ov_p90 = ov_ms[(ov_ms.len() * 90) / 100];
+    let ov_max = ov_ms.last().copied().unwrap_or(0.0);
+    eprintln!(
+        "[U3-1 178k PASS] block_cutover cold={cold_ms:.1}ms -> compiled_static={warm_ms:.1}ms ({:.1}x speedup, bit-exact cycles={} seats={}) | build_frame_overlay(215 frames) P50={ov_p50:.3}ms P90={ov_p90:.3}ms Max={ov_max:.3}ms",
+        cold_ms / warm_ms.max(0.001),
+        warm_res.cycles.len(),
+        warm_sel.finalized.selected_seats.len(),
     );
 }

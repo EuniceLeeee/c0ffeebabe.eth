@@ -2,9 +2,9 @@
 //!
 //! Unifies `closure.rs` and `joint_dfs.rs` into ONE high-speed lossless engine shared by
 //! BlockScan, State-Stream, and Backrun:
-//! - [`UnifiedEnumTable`]: zero-copy `Arc<StaticTopology>` + flat pre-sorted `CsrAdj` + lock-free
-//!   `ArcSwap<FrozenClosureTable>` + `out_bloom / in_bloom + TokenAdjOverride` incremental overlay
-//!   layering + R-13 clean `effective_disabled` + R-22 `BULK_POOL` read-lock atomic bound refresh;
+//! - [`UnifiedEnumTable`]: startup-once immutable `Arc<CompiledStaticGraph>` (`Arc<StaticTopology>`)
+//!   + lock-free `ArcSwap<FrozenClosureTable>` + direct zero-copy `FrameOverlayLayer`
+//!   + R-13 clean `effective_disabled` + R-22 `BULK_POOL` read-lock atomic bound refresh;
 //! - [`UnifiedEnumKernel`]: unified 2–6 hop lossless B&B for BOTH `OverlayAnchored` (State-Stream /
 //!   Backrun) and `BlockScan` modes, absorbing `PrefixBounds` dual-bound prefix pruning, direct
 //!   final-hop closure pruning (`final_hop_unclosed_pruned`), per-thread reusable
@@ -34,8 +34,8 @@ pub use selector::{
     DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 pub use table::{
-    AdmittedOverlayEdge, FrameOverlayInput, FrameOverlayLayer, UnifiedEdgeSpec, UnifiedEnumTable,
-    UnifiedTableBuildInput,
+    AdmittedOverlayEdge, CompiledStaticGraph, FrameOverlayInput, FrameOverlayLayer,
+    UnifiedEdgeSpec, UnifiedEnumTable, UnifiedTableBuildInput, UnifiedTableDynamicInput,
 };
 pub use workspace::{PrefixBounds, PrefixCheckOutcome, UnifiedWorkerState};
 
@@ -366,12 +366,13 @@ mod tests {
             .expect("clean passive admitted");
         assert_eq!(clean_p.amount_out, U256::from(1_030_000u64));
 
-        // 4. Zero-copy bloom + TokenAdjOverride verified: USDC outgoing overridden, DAI untouched!
+        // 4. Real admitted_edges / disabled_slots overlay state verified for USDC outgoing!
         let usdc_id = table.token_id(&USDC).expect("usdc id");
-        assert!(ov.has_outgoing_override(usdc_id));
-        let eff_usdc_out = table.effective_adj_edge_ids(false, usdc_id, Some(&ov));
         let prop_slot = table.edge_slot("prop-active").expect("prop slot");
         let withdrawn_slot = table.edge_slot("edge-withdrawn").expect("w slot");
+        assert!(ov.admitted_edges.iter().any(|e| e.slot == prop_slot));
+        assert!(ov.disabled_slots.contains(&withdrawn_slot));
+        let eff_usdc_out = table.effective_adj_edge_ids(false, usdc_id, Some(&ov));
         assert!(eff_usdc_out.contains(&prop_slot));
         assert!(!eff_usdc_out.contains(&withdrawn_slot));
 
@@ -3812,6 +3813,649 @@ mod tests {
                 assert!(ok_cursor.mem_used_bytes() <= enough_limit);
             }
             _ => panic!("expected Batch(8) when combined out+heap budget is sufficient"),
+        }
+    }
+
+    #[test]
+    fn u3_1_compiled_static_graph_two_blocks_and_same_height_reorg_bit_identical() {
+        // Build a rich 2..=6 hop graph with >256 distinct cycles, ERC-4626 protocol repeats,
+        // standby edges, and extra conflict resources so raw cap = 224, scan cap = 112, and
+        // selected seats = 28 are ALL exercised to exact saturation!
+        let t6 = addr(0x66);
+        let t7 = addr(0x77);
+        let t8 = addr(0x88);
+        let t9 = addr(0x99);
+
+        let mut static_records: Vec<StaticEdgeRecord> = Vec::new();
+        let mut specs: Vec<UnifiedEdgeSpec> = Vec::new();
+        let mut push_edge = |edge_id: String,
+                             pool_byte: u8,
+                             instance_key: String,
+                             token_in: Address,
+                             token_out: Address,
+                             is_protocol: bool,
+                             is_standby: bool,
+                             extra_conflict: Option<String>| {
+            let pool_address = addr(pool_byte);
+            let mut conflict_resources = vec![instance_key.clone()];
+            if let Some(ex) = extra_conflict {
+                conflict_resources.push(ex);
+            }
+            let mut resources = vec![instance_key.clone()];
+            let pool_hex = format!("{pool_address:#x}");
+            if !resources.contains(&pool_hex) {
+                resources.push(pool_hex);
+            }
+            static_records.push(StaticEdgeRecord {
+                edge_id: edge_id.clone(),
+                pool_address,
+                instance_key: instance_key.clone(),
+                token_in,
+                token_out,
+                state_resource_key: instance_key.clone(),
+                conflict_resources: conflict_resources.clone(),
+                is_standby,
+                is_protocol,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            });
+            specs.push(UnifiedEdgeSpec {
+                edge_id,
+                pool_address,
+                instance_key: instance_key.clone(),
+                token_in,
+                token_out,
+                state_resource_key: instance_key,
+                resources,
+                conflict_resources,
+                is_protocol,
+                is_standby,
+                conversion: true,
+                leaves_standing_position: false,
+                depth_score: None,
+            });
+        };
+
+        // 16 parallel pools WETH -> USDC + 16 parallel pools USDC -> WETH => 256 2-hop pool-sets
+        for i in 0..16u8 {
+            push_edge(
+                format!("wu-{i}"),
+                0x10 + i,
+                format!("pool-wu-{i}"),
+                WETH,
+                USDC,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("uw-{i}"),
+                0x20 + i,
+                format!("pool-uw-{i}"),
+                USDC,
+                WETH,
+                false,
+                false,
+                None,
+            );
+        }
+        // 6 parallel 3-hop pools WETH -> USDT -> DAI -> WETH (216 distinct 3-hop cycles)
+        for i in 0..6u8 {
+            push_edge(
+                format!("wt-{i}"),
+                0x30 + i,
+                format!("pool-wt-{i}"),
+                WETH,
+                USDT,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("td-{i}"),
+                0x38 + i,
+                format!("pool-td-{i}"),
+                USDT,
+                DAI,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("dw-{i}"),
+                0x40 + i,
+                format!("pool-dw-{i}"),
+                DAI,
+                WETH,
+                false,
+                false,
+                None,
+            );
+        }
+        // 4-hop ERC-4626 protocol repeats: WETH -> USDE -> SUSDE (proto) -> USDE (proto) -> WETH
+        for i in 0..4u8 {
+            push_edge(
+                format!("we-{i}"),
+                0x50 + i,
+                format!("pool-we-{i}"),
+                WETH,
+                USDE,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("es-{i}"),
+                0x54 + i,
+                format!("pool-es-{i}"),
+                USDE,
+                SUSDE,
+                true,
+                false,
+                None,
+            );
+            push_edge(
+                format!("se-{i}"),
+                0x58 + i,
+                format!("pool-se-{i}"),
+                SUSDE,
+                USDE,
+                true,
+                false,
+                None,
+            );
+            push_edge(
+                format!("ew-{i}"),
+                0x5c + i,
+                format!("pool-ew-{i}"),
+                USDE,
+                WETH,
+                false,
+                false,
+                None,
+            );
+        }
+        // 5-hop & 6-hop chains with extra conflict resource on one leg
+        for i in 0..3u8 {
+            push_edge(
+                format!("w6-{i}"),
+                0x70 + i,
+                format!("pool-w6-{i}"),
+                WETH,
+                t6,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("u6-{i}"),
+                0x74 + i,
+                format!("pool-u6-{i}"),
+                USDC,
+                t6,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("67-{i}"),
+                0x78 + i,
+                format!("pool-67-{i}"),
+                t6,
+                t7,
+                false,
+                false,
+                Some(format!("shared-vault-{i}")),
+            );
+            push_edge(
+                format!("78-{i}"),
+                0x7c + i,
+                format!("pool-78-{i}"),
+                t7,
+                t8,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("89-{i}"),
+                0x80 + i,
+                format!("pool-89-{i}"),
+                t8,
+                t9,
+                false,
+                false,
+                None,
+            );
+            push_edge(
+                format!("9w-{i}"),
+                0x84 + i,
+                format!("pool-9w-{i}"),
+                t9,
+                WETH,
+                false,
+                false,
+                None,
+            );
+        }
+        // Dormant standby edge
+        push_edge(
+            "standby-uw".into(),
+            0xee,
+            "pool-standby-uw".into(),
+            USDC,
+            WETH,
+            false,
+            true,
+            None,
+        );
+
+        let static_topo = StaticTopology::build(
+            1,
+            "u3-1-test",
+            B256::repeat_byte(0x42),
+            static_records,
+        );
+        // Compile startup-once immutable `Arc<CompiledStaticGraph>` reused across ALL blocks + reorg!
+        let compiled_from_specs =
+            CompiledStaticGraph::build(None, specs.clone(), WETH).expect("compile static specs");
+        let compiled_from_topo =
+            CompiledStaticGraph::from_static_topology(Arc::clone(&static_topo), WETH)
+                .expect("compile static topo");
+
+        struct BlockCase {
+            label: &'static str,
+            block_num: u64,
+            block_hash: B256,
+            seed: u64,
+            disabled_id: &'static str,
+            overlay_edge: &'static str,
+            overlay_out: u64,
+        }
+
+        let cases = [
+            BlockCase {
+                label: "block_100",
+                block_num: 100,
+                block_hash: B256::repeat_byte(0x10),
+                seed: 1,
+                disabled_id: "wu-0",
+                overlay_edge: "wu-1",
+                overlay_out: 1_055_000,
+            },
+            BlockCase {
+                label: "block_101_canonical",
+                block_num: 101,
+                block_hash: B256::repeat_byte(0x20),
+                seed: 7,
+                disabled_id: "wu-3",
+                overlay_edge: "wu-2",
+                overlay_out: 1_072_000,
+            },
+            BlockCase {
+                label: "block_101_same_height_reorg",
+                block_num: 101,
+                block_hash: B256::repeat_byte(0x2f),
+                seed: 19,
+                disabled_id: "wu-5",
+                overlay_edge: "wu-4",
+                overlay_out: 1_088_000,
+            },
+        ];
+
+        let mut canonical_101_closure = None;
+        let mut canonical_101_cycles: Vec<Vec<String>> = Vec::new();
+        let mut prev_snapshot_compiled: Option<Arc<CompiledStaticGraph>> = None;
+
+        for case in &cases {
+            let mut base_quotes: HashMap<String, (U256, U256)> = HashMap::new();
+            let mut qo = QuoteOverlay {
+                block_number: case.block_num,
+                block_hash: case.block_hash,
+                ..QuoteOverlay::default()
+            };
+            for (idx, sp) in specs.iter().enumerate() {
+                // Distinct deterministic per-block profitable rates across all hop buckets
+                let bump = 10_000 + (((idx as u64).wrapping_mul(37) + case.seed * 53) % 4_500);
+                let amt_in = U256::from(1_000_000u64);
+                let amt_out = U256::from(1_000_000u64 + bump);
+                base_quotes.insert(sp.edge_id.clone(), (amt_in, amt_out));
+                qo.quotes.insert(
+                    sp.edge_id.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: amt_in,
+                        amount_out_raw: amt_out,
+                    },
+                );
+            }
+            let mut disabled = BTreeSet::new();
+            disabled.insert(case.disabled_id.to_string());
+            qo.disabled_edge_ids = disabled.clone();
+
+            let mut marks = BTreeMap::new();
+            marks.insert(WETH, TokenMarkRate::one());
+            for (k, tok) in [USDC, USDT, DAI, USDE, SUSDE, t6, t7, t8, t9]
+                .into_iter()
+                .enumerate()
+            {
+                let mark = TokenMarkRate {
+                    num: BigUint::from(1_000u64 + case.seed * 3 + k as u64),
+                    den: BigUint::from(1_000u64),
+                };
+                marks.insert(tok, mark.clone());
+                qo.token_to_weth_ratios.insert(tok, mark);
+            }
+            let public_ids: BTreeSet<String> = specs
+                .iter()
+                .filter(|s| !s.is_standby)
+                .map(|s| s.edge_id.clone())
+                .collect();
+
+            // 1. Warm table via `build_with_compiled_static` vs Cold `UnifiedEnumTable::build`
+            let warm_tbl = UnifiedEnumTable::build_with_compiled_static(
+                Arc::clone(&compiled_from_specs),
+                UnifiedTableDynamicInput {
+                    base_quotes: base_quotes.clone(),
+                    token_marks: marks.clone(),
+                    base_disabled_edge_ids: disabled.clone(),
+                    standby_edge_ids: BTreeSet::new(),
+                    public_quote_edge_ids: Some(public_ids.clone()),
+                    hop_tokens_per_step: 0,
+                    allow_protocol_repeats: true,
+                    initial_hub_tokens: vec![WETH],
+                },
+            )
+            .expect("warm build_with_compiled_static");
+
+            let cold_tbl = UnifiedEnumTable::build(UnifiedTableBuildInput {
+                static_topology: None,
+                edges: specs.clone(),
+                base_quotes: base_quotes.clone(),
+                token_marks: marks.clone(),
+                base_disabled_edge_ids: disabled.clone(),
+                standby_edge_ids: BTreeSet::new(),
+                public_quote_edge_ids: public_ids.clone(),
+                weth_address: WETH,
+                hop_tokens_per_step: 0,
+                allow_protocol_repeats: true,
+                initial_hub_tokens: vec![WETH],
+            })
+            .expect("cold UnifiedEnumTable::build");
+
+            // 2. Also check `from_block_snapshot_with_compiled_static` and automatic cache in `from_block_snapshot`
+            let snap = BlockSnapshot {
+                execution_epoch: 1,
+                graph_generation: 1,
+                block_number: case.block_num,
+                block_hash: case.block_hash,
+                parent_hash: B256::repeat_byte(0x01),
+                timestamp_sec: 1_798_000_000 + case.block_num * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_500_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&static_topo),
+                quote_overlay: Arc::new(qo),
+            };
+            let snap_explicit_tbl = UnifiedEnumTable::from_block_snapshot_with_compiled_static(
+                Arc::clone(&compiled_from_topo),
+                &snap,
+                true,
+            )
+            .expect("from_block_snapshot_with_compiled_static");
+            let snap_auto_tbl =
+                UnifiedEnumTable::from_block_snapshot(&snap, WETH, true).expect("auto snapshot");
+            if let Some(ref prev_c) = prev_snapshot_compiled {
+                assert!(
+                    Arc::ptr_eq(prev_c, snap_auto_tbl.compiled_static()),
+                    "{}: from_block_snapshot must reuse CompiledStaticGraph zero-copy via Arc::ptr_eq",
+                    case.label
+                );
+            }
+            prev_snapshot_compiled = Some(Arc::clone(snap_auto_tbl.compiled_static()));
+
+            // 3. Assert 100% bit-identical FrozenClosureTable across warm, cold, and snapshot builds!
+            let warm_closure = warm_tbl.load_closure().expect("warm closure");
+            let cold_closure = cold_tbl.load_closure().expect("cold closure");
+            let snap_closure = snap_explicit_tbl.load_closure().expect("snap closure");
+            let auto_closure = snap_auto_tbl.load_closure().expect("auto closure");
+            assert!(
+                warm_closure.is_bit_identical(&cold_closure),
+                "{}: build_with_compiled_static FrozenClosureTable must be 100% bit-identical to cold build",
+                case.label
+            );
+            assert!(
+                snap_closure.is_bit_identical(&cold_closure),
+                "{}: from_block_snapshot_with_compiled_static FrozenClosureTable must be bit-identical",
+                case.label
+            );
+            assert!(
+                auto_closure.is_bit_identical(&cold_closure),
+                "{}: from_block_snapshot FrozenClosureTable must be bit-identical",
+                case.label
+            );
+
+            // 4. OverlayAnchored enumeration (224 raw cycles -> 112 ranked -> 28 seats)
+            let ov_input = FrameOverlayInput {
+                active_quotes: vec![
+                    EdgeQuote::new(
+                        case.overlay_edge,
+                        U256::from(1_000_000u64),
+                        U256::from(case.overlay_out),
+                    ),
+                    EdgeQuote::new(
+                        "wt-0",
+                        U256::from(1_000_000u64),
+                        U256::from(1_060_000u64 + case.seed * 100),
+                    ),
+                    EdgeQuote::new(
+                        "we-0",
+                        U256::from(1_000_000u64),
+                        U256::from(1_065_000u64 + case.seed * 100),
+                    ),
+                    EdgeQuote::new(
+                        "w6-0",
+                        U256::from(1_000_000u64),
+                        U256::from(1_070_000u64 + case.seed * 100),
+                    ),
+                ],
+                passive_quotes: Vec::new(),
+                withdrawn_edge_ids: BTreeSet::new(),
+                suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                self_heal_disabled_edge_ids: BTreeSet::new(),
+                raw_disabled_edge_ids: BTreeSet::new(),
+                include_execution_resources: false,
+            };
+            let warm_ov = warm_tbl.build_frame_overlay(&ov_input).expect("warm ov");
+            let cold_ov = cold_tbl.build_frame_overlay(&ov_input).expect("cold ov");
+            let weth_id = warm_tbl.token_id(&WETH).expect("weth id");
+            let clock = VirtualClock::new(1_700_000_000_000);
+
+            let run_enum = |tbl: &UnifiedEnumTable, ov: &FrameOverlayLayer| {
+                UnifiedEnumKernel::enumerate(
+                    tbl,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::OverlayAnchored {
+                            overlay: ov,
+                            require_overlay_edge: true,
+                            required_role_mask: 1,
+                        },
+                        funding_tokens: &[weth_id],
+                        funding_empty: false,
+                        min_spread_bps: 1.0,
+                        max_hops: DEFAULT_UNIFIED_MAX_HOPS,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP),
+                        threads: 2,
+                        memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: 1_700_000_060_000.0,
+                        cancel_flag: None,
+                        clock: Some(&clock),
+                    },
+                )
+                .expect("overlay enum")
+            };
+
+            let warm_res = run_enum(&warm_tbl, &warm_ov);
+            let cold_res = run_enum(&cold_tbl, &cold_ov);
+            assert_eq!(
+                warm_res.cycles.len(),
+                DEFAULT_UNIFIED_RAW_SEARCH_CAP,
+                "{}: test fixture must saturate full 224 raw cycles",
+                case.label
+            );
+            assert_eq!(warm_res.cycles.len(), cold_res.cycles.len());
+            for (wc, cc) in warm_res.cycles.iter().zip(&cold_res.cycles) {
+                assert_eq!(wc.edge_slots, cc.edge_slots);
+                assert_eq!(wc.edge_ids, cc.edge_ids);
+                assert_eq!(wc.hops, cc.hops);
+                assert_eq!(wc.spread_num, cc.spread_num);
+                assert_eq!(wc.spread_den, cc.spread_den);
+                assert_eq!(wc.spread_bps.to_bits(), cc.spread_bps.to_bits());
+            }
+
+            // 5. Seat selection parity: exact 112 ranked candidates & exact 28 selected seats!
+            let empty_rej: HashSet<String> = HashSet::new();
+            let select_for = |tbl: &UnifiedEnumTable,
+                              ov: &FrameOverlayLayer,
+                              cycles: &[UnifiedEnumCycle]| {
+                UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+                    cycles,
+                    index: tbl.topology_index(),
+                    active_quotes: &ov.active_quote_map,
+                    base_quotes: tbl.base_quotes(),
+                    token_marks: tbl.base_marks(),
+                    extra_marks: &ov.extra_marks,
+                    weth_address: WETH,
+                    disabled_edge_ids: &ov.effective_disabled,
+                    rejected_pool_instance_keys: &empty_rej,
+                    touched_instance_keys: &ov.touched_instance_keys,
+                    incumbent_route_edge_ids: None,
+                    max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+                    distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+                    multi_cycle_packing_enabled: true,
+                    requested_fine_top_k: None,
+                    use_two_sided_capacity: false,
+                })
+            };
+            let warm_sel = select_for(&warm_tbl, &warm_ov, &warm_res.cycles);
+            let cold_sel = select_for(&cold_tbl, &cold_ov, &cold_res.cycles);
+            assert_eq!(
+                warm_sel.ranked_candidates.len(),
+                DEFAULT_UNIFIED_SCAN_CAP,
+                "{}: test fixture must saturate 112 ranked candidates",
+                case.label
+            );
+            assert_eq!(
+                warm_sel.finalized.selected_seats.len(),
+                DEFAULT_UNIFIED_MAX_SEATS,
+                "{}: test fixture must saturate 28 selected seats",
+                case.label
+            );
+            assert_eq!(
+                warm_sel.ranked_candidates.len(),
+                cold_sel.ranked_candidates.len()
+            );
+            for (wr, cr) in warm_sel
+                .ranked_candidates
+                .iter()
+                .zip(&cold_sel.ranked_candidates)
+            {
+                assert_eq!(wr.edge_ids, cr.edge_ids);
+                assert_eq!(wr.spread_num, cr.spread_num);
+                assert_eq!(wr.spread_den, cr.spread_den);
+                assert_eq!(wr.spread_bps.to_bits(), cr.spread_bps.to_bits());
+                assert_eq!(wr.hops, cr.hops);
+                assert_eq!(wr.hop_bucket, cr.hop_bucket);
+                assert_eq!(wr.in_bucket_rank, cr.in_bucket_rank);
+                assert_eq!(wr.merged_rank, cr.merged_rank);
+            }
+            assert_eq!(
+                warm_sel.finalized.selected_seats.len(),
+                cold_sel.finalized.selected_seats.len()
+            );
+            for (ws, cs) in warm_sel
+                .finalized
+                .selected_seats
+                .iter()
+                .zip(&cold_sel.finalized.selected_seats)
+            {
+                assert_eq!(ws.edge_ids, cs.edge_ids);
+                assert_eq!(ws.pool_set_key, cs.pool_set_key);
+                assert_eq!(ws.spread_bps.to_bits(), cs.spread_bps.to_bits());
+                assert_eq!(ws.hops, cs.hops);
+                assert_eq!(ws.in_bucket_rank, cs.in_bucket_rank);
+                assert_eq!(ws.merged_rank, cs.merged_rank);
+            }
+
+            // 6. Verify BlockScan parity too (cold stream)!
+            let run_blockscan = |tbl: &UnifiedEnumTable| {
+                UnifiedEnumKernel::enumerate(
+                    tbl,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+                        funding_tokens: &[weth_id],
+                        funding_empty: false,
+                        min_spread_bps: 1.0,
+                        max_hops: DEFAULT_UNIFIED_MAX_HOPS,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(DEFAULT_UNIFIED_RAW_SEARCH_CAP),
+                        threads: 2,
+                        memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: 1_700_000_060_000.0,
+                        cancel_flag: None,
+                        clock: Some(&clock),
+                    },
+                )
+                .expect("blockscan enum")
+            };
+            let warm_bs = run_blockscan(&warm_tbl);
+            let cold_bs = run_blockscan(&cold_tbl);
+            assert_eq!(warm_bs.cycles.len(), DEFAULT_UNIFIED_RAW_SEARCH_CAP);
+            assert_eq!(warm_bs.cycles.len(), cold_bs.cycles.len());
+            for (wc, cc) in warm_bs.cycles.iter().zip(&cold_bs.cycles) {
+                assert_eq!(wc.edge_slots, cc.edge_slots);
+                assert_eq!(wc.spread_num, cc.spread_num);
+                assert_eq!(wc.spread_den, cc.spread_den);
+                assert_eq!(wc.spread_bps.to_bits(), cc.spread_bps.to_bits());
+            }
+
+            if case.label == "block_101_canonical" {
+                canonical_101_closure = Some(warm_closure);
+                canonical_101_cycles = warm_res
+                    .cycles
+                    .iter()
+                    .map(|c| c.edge_ids.clone())
+                    .collect();
+            } else if case.label == "block_101_same_height_reorg" {
+                let prev_c = canonical_101_closure
+                    .as_ref()
+                    .expect("canonical 101 closure recorded");
+                assert!(
+                    !warm_closure.is_bit_identical(prev_c),
+                    "same-height reorg MUST rebuild a distinct FrozenClosureTable (zero stale patching)"
+                );
+                let reorg_cycles: Vec<Vec<String>> = warm_res
+                    .cycles
+                    .iter()
+                    .map(|c| c.edge_ids.clone())
+                    .collect();
+                assert_ne!(
+                    reorg_cycles, canonical_101_cycles,
+                    "same-height reorg MUST reflect reorged quotes & disabled edges"
+                );
+            }
         }
     }
 }
