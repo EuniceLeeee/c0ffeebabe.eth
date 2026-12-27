@@ -711,8 +711,16 @@ fn resolve_shared_fields(
     };
 
     let max_probe_edges = match non_empty(env.get("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES")) {
-        Some(v) => parse_u32_strict("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES", &v)?,
-        None => 0,
+        Some(v) => {
+            let parsed = parse_u32_strict("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES", &v)?;
+            if parsed == 0 {
+                return Err(
+                    "SEARCHER_STATE_STREAM_MAX_PROBE_EDGES must be > 0 (default 400)".to_string(),
+                );
+            }
+            parsed
+        }
+        None => u32::try_from(mev_core::r2_overlay::DEFAULT_MAX_R2_PROBE_EDGES).unwrap_or(400),
     };
 
     let max_replacements_per_block =
@@ -723,7 +731,7 @@ fn resolve_shared_fields(
 
     let min_bid_step_bps = match non_empty(env.get("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS")) {
         Some(v) => parse_u32_strict("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS", &v)?,
-        None => 50,
+        None => 500,
     };
     if min_bid_step_bps > 10_000 {
         return Err(format!(
@@ -733,7 +741,7 @@ fn resolve_shared_fields(
 
     let min_bid_step_wei = match non_empty(env.get("SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI")) {
         Some(v) => parse_u256_strict("SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI", &v)?,
-        None => U256::from(100_000_000_000_000u128),
+        None => U256::from(5_000_000_000_000u128),
     };
 
     let backrun_gas_used = match non_empty(env.get("SEARCHER_BACKRUN_GAS_USED")) {
@@ -823,7 +831,7 @@ fn resolve_shared_fields(
         .or_else(|| non_empty(env.get("SEARCHER_BACKRUN_MIN_NET_WEI")))
     {
         Some(v) => parse_u256_strict("SEARCHER_BACKRUN_MIN_NET_WEI/--min-net-profit-wei", &v)?,
-        None => U256::from(1_000_000_000_000_000u128),
+        None => U256::from(1_000_000_000_000u128),
     };
 
     let safety_config = LiveSafetyConfig {
@@ -1630,4 +1638,53 @@ pub fn resolve_accept_config(
         stage7a_smoke: false,
         family_selector_overrides: parse_family_selector_overrides(env)?,
     })
+}
+
+#[cfg(test)]
+mod c61_defaults_tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn c61_live_defaults_match_729c7db1_and_reject_zero_max_probe_edges() {
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/c61-live-defaults-test",
+            "--release-dir",
+            "/tmp/c61-release",
+            "--expected-release-sha256",
+            "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+            "--dry-run",
+        ])
+        .expect("parse live args");
+        let Command::Live(args) = cli.command else {
+            panic!("expected live command");
+        };
+
+        let empty_env = MapEnv::default();
+        let resolved = resolve_live_config(&args, &empty_env).expect("resolve live defaults");
+        assert_eq!(resolved.state_stream_max_probe_edges, 400);
+        assert_eq!(
+            resolved.safety_config.min_net_profit_wei,
+            U256::from(1_000_000_000_000u128)
+        );
+        assert_eq!(resolved.state_stream_min_bid_step_bps, 500);
+        assert_eq!(
+            resolved.state_stream_min_bid_step_wei,
+            U256::from(5_000_000_000_000u128)
+        );
+
+        let zero_env = MapEnv::default().with("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES", "0");
+        let err = match resolve_live_config(&args, &zero_env) {
+            Ok(_) => panic!("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES=0 must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES") && err.contains("> 0"),
+            "unexpected error: {err}"
+        );
+    }
 }

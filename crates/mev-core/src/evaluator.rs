@@ -4623,6 +4623,31 @@ impl UnifiedOpportunityEvaluator {
         sub
     }
 
+    fn frame_venue_and_slot_counts(frame_opt: Option<&StreamFrameSnapshot>) -> (u32, u32) {
+        let Some(frame) = frame_opt else {
+            return (1, 1);
+        };
+        let venues = frame.active_venue_count.max(frame.venues.len());
+        let slots = if frame.slot_count > 0 {
+            frame.slot_count
+        } else {
+            let merged_slots: usize = frame.merged_state_diff.values().map(BTreeMap::len).sum();
+            if merged_slots > 0 {
+                merged_slots
+            } else {
+                frame
+                    .venues
+                    .iter()
+                    .map(|v| v.state_diff.values().map(BTreeMap::len).sum::<usize>())
+                    .sum()
+            }
+        };
+        (
+            u32::try_from(venues).unwrap_or(u32::MAX),
+            u32::try_from(slots).unwrap_or(u32::MAX),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_and_record_settled_wave(
         &self,
@@ -4636,6 +4661,8 @@ impl UnifiedOpportunityEvaluator {
         stream_name: &str,
         connection_epoch: u64,
         seq: u64,
+        venues_count: u32,
+        slots_count: u32,
         received_at_ms: u64,
         eval_started_at_ms: u64,
         r2_ms: f64,
@@ -4670,8 +4697,8 @@ impl UnifiedOpportunityEvaluator {
             target_block: winner.wave_candidate.target_block,
             seq,
             outcome: StateStreamEvalOutcome::ProfitableOpportunity,
-            venues: 1,
-            slots: 1,
+            venues: venues_count,
+            slots: slots_count,
             probed: u32::try_from(r2_probed_count).unwrap_or(u32::MAX),
             cycles: u32::try_from(cycles_evaluated).unwrap_or(u32::MAX),
             r2_cap: u32::try_from(r2_cap_hits).unwrap_or(u32::MAX),
@@ -4800,6 +4827,8 @@ impl UnifiedOpportunityEvaluator {
         stream_name: &str,
         connection_epoch: u64,
         seq: u64,
+        venues_count: u32,
+        slots_count: u32,
         target_block: u64,
         parent_block: u64,
         parent_block_hash: B256,
@@ -4840,8 +4869,8 @@ impl UnifiedOpportunityEvaluator {
                 target_block,
                 seq,
                 outcome,
-                venues: 1,
-                slots: 1,
+                venues: venues_count,
+                slots: slots_count,
                 probed: u32::try_from(r2_probed).unwrap_or(u32::MAX),
                 cycles: u32::try_from(cycles).unwrap_or(u32::MAX),
                 r2_cap: u32::try_from(r2_cap).unwrap_or(u32::MAX),
@@ -5131,6 +5160,8 @@ impl UnifiedOpportunityEvaluator {
                 "claim",
                 1,
                 task.task_id,
+                1,
+                1,
                 received_at_ms,
                 eval_started_at_ms,
                 0.0,
@@ -5284,6 +5315,7 @@ impl UnifiedOpportunityEvaluator {
         let target_block = task
             .target_block
             .unwrap_or_else(|| bundle.snapshot.block_number.saturating_add(1));
+        let (frame_venues_count, frame_slots_count) = Self::frame_venue_and_slot_counts(frame_opt);
         let (received_at_ms, eval_started_at_ms, mut quote_expiry_ms, mut frame_deadline_ms) =
             match self.effective_timestamps(task.received_at_ms, frame_opt, ctx.entry_mode, ctx.clock)
             {
@@ -5296,6 +5328,8 @@ impl UnifiedOpportunityEvaluator {
                             &stream_name,
                             connection_epoch,
                             seq,
+                            frame_venues_count,
+                            frame_slots_count,
                             target_block,
                             bundle.snapshot.block_number,
                             bundle.snapshot.block_hash,
@@ -5377,6 +5411,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -5473,6 +5509,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -5749,6 +5787,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -5882,6 +5922,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -6430,6 +6472,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -6726,6 +6770,8 @@ impl UnifiedOpportunityEvaluator {
                     &stream_name,
                     connection_epoch,
                     seq,
+                    frame_venues_count,
+                    frame_slots_count,
                     target_block,
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
@@ -6821,6 +6867,8 @@ impl UnifiedOpportunityEvaluator {
                 &stream_name,
                 connection_epoch,
                 seq,
+                frame_venues_count,
+                frame_slots_count,
                 received_at_ms,
                 eval_started_at_ms,
                 r2_ms,
@@ -6950,6 +6998,8 @@ impl UnifiedOpportunityEvaluator {
                 &stream_name,
                 connection_epoch,
                 seq,
+                frame_venues_count,
+                frame_slots_count,
                 target_block,
                 bundle.snapshot.block_number,
                 bundle.snapshot.block_hash,
@@ -11282,5 +11332,56 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn c61_state_stream_log_records_real_venue_and_slot_counts() {
+        let mut merged_diff = BTreeMap::new();
+        let mut s1 = BTreeMap::new();
+        s1.insert("0x01".to_string(), "0xaa".to_string());
+        s1.insert("0x02".to_string(), "0xbb".to_string());
+        let mut s2 = BTreeMap::new();
+        s2.insert("0x03".to_string(), "0xcc".to_string());
+        merged_diff.insert("0x1111111111111111111111111111111111111111".to_string(), s1);
+        merged_diff.insert("0x2222222222222222222222222222222222222222".to_string(), s2);
+
+        let frame_explicit = StreamFrameSnapshot {
+            stream_name: "titan-eu".to_string(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block: Some(26_718_616),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_337_585_644.0,
+            earliest_expires_at_ms: 1_798_337_586_642.0,
+            active_venue_count: 16,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: merged_diff.clone(),
+            state_diff_digest: "0x00".to_string(),
+            slot_count: 29,
+            venue_input_digests: None,
+        };
+        assert_eq!(
+            UnifiedOpportunityEvaluator::frame_venue_and_slot_counts(Some(&frame_explicit)),
+            (16, 29)
+        );
+
+        let mut frame_fallback_slots = frame_explicit;
+        frame_fallback_slots.active_venue_count = 13;
+        frame_fallback_slots.slot_count = 0;
+        assert_eq!(
+            UnifiedOpportunityEvaluator::frame_venue_and_slot_counts(Some(&frame_fallback_slots)),
+            (13, 3)
+        );
+        assert_eq!(
+            UnifiedOpportunityEvaluator::frame_venue_and_slot_counts(None),
+            (1, 1)
+        );
     }
 }

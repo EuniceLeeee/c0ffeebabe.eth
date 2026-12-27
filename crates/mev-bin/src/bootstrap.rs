@@ -6188,7 +6188,11 @@ fn build_production_opportunity_evaluator_with_shared(
         weth_address: WETH_ADDRESS,
         max_hops: cfg.max_hops as usize,
         eval_budget_ms: cfg.state_stream_eval_timeout_ms,
-        max_r2_probe_edges: cfg.state_stream_max_probe_edges as usize,
+        max_r2_probe_edges: if cfg.state_stream_max_probe_edges > 0 {
+            cfg.state_stream_max_probe_edges as usize
+        } else {
+            mev_core::r2_overlay::DEFAULT_MAX_R2_PROBE_EDGES
+        },
         bribe_bps: u64::from(cfg.bribe_bps),
         min_net_profit_wei: boot.safety_config.min_net_profit_wei,
         require_trusted_metadata_for_wave: boot.safety_config.require_trusted_metadata_for_wave,
