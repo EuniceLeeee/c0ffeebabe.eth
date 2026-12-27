@@ -216,13 +216,12 @@ pub trait WaveSink: Send + Sync {
     fn on_tx_dropped(&self, _nonce: u64) {}
 
     /// Submits a wave with explicit immutable [`SubmissionContext`] (victim raw txs, victim hashes,
-    /// and target channels) (`P0-14`). Default delegates to [`WaveSink::submit_wave`].
+    /// and target channels) (`P0-14` / `P0-6`). Required trait method so wrapper sinks can never
+    /// silently drop `SubmissionContext` via a default implementation.
     fn submit_wave_with_context(
         &self,
         candidate: &WaveCandidate,
-        _ctx: &SubmissionContext,
+        ctx: &SubmissionContext,
         clock: &dyn RuntimeClock,
-    ) -> WaveDisposition {
-        self.submit_wave(candidate, clock)
-    }
+    ) -> WaveDisposition;
 }

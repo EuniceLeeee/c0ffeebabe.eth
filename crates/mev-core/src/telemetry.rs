@@ -25,9 +25,11 @@ pub mod shutdown;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat};
@@ -420,6 +422,254 @@ fn open_live_log_0600(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+const ORDERFLOW_PAYLOADS_CHANNEL_CAP: usize = 4096;
+const ORDERFLOW_PAYLOADS_BATCH_FLUSH_LINES: usize = 64;
+const ORDERFLOW_PAYLOADS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+enum OrderflowPayloadsCmd {
+    WriteLine(String),
+    Flush(mpsc::SyncSender<Result<(), String>>),
+    Close(mpsc::SyncSender<Result<(), String>>),
+}
+
+fn push_shared_io_error(errors: &Mutex<Vec<String>>, msg: String) {
+    let mut guard = errors.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(msg);
+}
+
+/// Bounded asynchronous FIFO JSONL writer for `orderflow-journal/payloads.jsonl` (`P1-2`).
+///
+/// Mirrors [`JournalActor`] discipline so hot-path `SearcherCore` provenance recording never blocks
+/// on synchronous `writeln! + flush()` syscalls:
+/// - Enforces `0700` dir perms and `0600` file perms;
+/// - Preserves strict FIFO ordering with batched `BufWriter` flushes (every 64 lines or 100 ms);
+/// - Captures all open/write/flush/overflow errors into `recorded_io_errors` (forcing `had_gap=true`
+///   and `clean=false` on shutdown under `P1-07`);
+/// - Guarantees complete channel drain, flush, and thread join on both `flush_and_close()` and `Drop`.
+struct AsyncOrderflowPayloadsWriter {
+    tx: Mutex<Option<mpsc::SyncSender<OrderflowPayloadsCmd>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    closed: AtomicBool,
+    recorded_io_errors: Arc<Mutex<Vec<String>>>,
+}
+
+impl AsyncOrderflowPayloadsWriter {
+    fn open(
+        dir: &Path,
+        payloads_path: &Path,
+        recorded_io_errors: Arc<Mutex<Vec<String>>>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| {
+            let msg = format!(
+                "create orderflow-journal dir {} for payloads.jsonl failed: {e}",
+                dir.display()
+            );
+            push_shared_io_error(&recorded_io_errors, msg.clone());
+            msg
+        })?;
+        set_dir_0700(dir);
+        let file = open_live_log_0600(payloads_path).map_err(|e| {
+            let msg = format!("open {} (0600) failed: {e}", payloads_path.display());
+            push_shared_io_error(&recorded_io_errors, msg.clone());
+            msg
+        })?;
+
+        let mut buf = BufWriter::with_capacity(64 * 1024, file);
+        let (tx, rx) = mpsc::sync_channel::<OrderflowPayloadsCmd>(ORDERFLOW_PAYLOADS_CHANNEL_CAP);
+        let path_display = payloads_path.display().to_string();
+        let errors_for_thread = Arc::clone(&recorded_io_errors);
+
+        let handle = thread::Builder::new()
+            .name("mev-payloads-io".into())
+            .spawn(move || {
+                let mut pending = 0usize;
+                let mut last_io_err: Option<String> = None;
+
+                let write_one = |buf: &mut BufWriter<fs::File>,
+                                 line: String,
+                                 pending: &mut usize,
+                                 last_err: &mut Option<String>| {
+                    if let Err(e) = writeln!(buf, "{line}") {
+                        let msg = format!("write {path_display} failed: {e}");
+                        push_shared_io_error(&errors_for_thread, msg.clone());
+                        *last_err = Some(msg);
+                    } else {
+                        *pending = pending.saturating_add(1);
+                    }
+                };
+
+                let flush_buf = |buf: &mut BufWriter<fs::File>,
+                                 pending: &mut usize,
+                                 last_err: &mut Option<String>|
+                 -> Result<(), String> {
+                    if *pending > 0 {
+                        if let Err(e) = buf.flush() {
+                            let msg = format!("flush {path_display} failed: {e}");
+                            push_shared_io_error(&errors_for_thread, msg.clone());
+                            *last_err = Some(msg.clone());
+                            return Err(msg);
+                        }
+                        *pending = 0;
+                    }
+                    match last_err.clone() {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    }
+                };
+
+                loop {
+                    match rx.recv_timeout(ORDERFLOW_PAYLOADS_FLUSH_INTERVAL) {
+                        Ok(OrderflowPayloadsCmd::WriteLine(line)) => {
+                            write_one(&mut buf, line, &mut pending, &mut last_io_err);
+                            while pending < ORDERFLOW_PAYLOADS_BATCH_FLUSH_LINES {
+                                match rx.try_recv() {
+                                    Ok(OrderflowPayloadsCmd::WriteLine(line2)) => {
+                                        write_one(&mut buf, line2, &mut pending, &mut last_io_err);
+                                    }
+                                    Ok(OrderflowPayloadsCmd::Flush(ack)) => {
+                                        let res =
+                                            flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                                        let _ = ack.try_send(res);
+                                    }
+                                    Ok(OrderflowPayloadsCmd::Close(ack)) => {
+                                        let res =
+                                            flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                                        let _ = ack.try_send(res);
+                                        return;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        let _ = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                                        return;
+                                    }
+                                }
+                            }
+                            if pending >= ORDERFLOW_PAYLOADS_BATCH_FLUSH_LINES {
+                                let _ = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                            }
+                        }
+                        Ok(OrderflowPayloadsCmd::Flush(ack)) => {
+                            let res = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                            let _ = ack.try_send(res);
+                        }
+                        Ok(OrderflowPayloadsCmd::Close(ack)) => {
+                            let res = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                            let _ = ack.try_send(res);
+                            return;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if pending > 0 {
+                                let _ = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = flush_buf(&mut buf, &mut pending, &mut last_io_err);
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                let msg = format!("spawn payloads.jsonl IO thread failed: {e}");
+                push_shared_io_error(&recorded_io_errors, msg.clone());
+                msg
+            })?;
+
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(handle)),
+            closed: AtomicBool::new(false),
+            recorded_io_errors,
+        })
+    }
+
+    fn enqueue_line(&self, line: String) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            let msg = "orderflow payloads.jsonl async writer already closed".to_string();
+            push_shared_io_error(&self.recorded_io_errors, msg.clone());
+            return Err(msg);
+        }
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *guard else {
+            let msg = "orderflow payloads.jsonl async writer already closed".to_string();
+            push_shared_io_error(&self.recorded_io_errors, msg.clone());
+            return Err(msg);
+        };
+        match tx.try_send(OrderflowPayloadsCmd::WriteLine(line)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                let msg = format!(
+                    "orderflow payloads.jsonl async queue full (cap={ORDERFLOW_PAYLOADS_CHANNEL_CAP}); dropped provenance line"
+                );
+                push_shared_io_error(&self.recorded_io_errors, msg.clone());
+                Err(msg)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let msg = "orderflow payloads.jsonl async writer disconnected".to_string();
+                push_shared_io_error(&self.recorded_io_errors, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        tx.send(OrderflowPayloadsCmd::Flush(ack_tx))
+            .map_err(|_| "orderflow payloads.jsonl writer disconnected during flush".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "orderflow payloads.jsonl flush ack channel closed".to_string())?
+    }
+
+    /// Drains ALL queued lines in strict FIFO order, flushes `BufWriter` to disk, and joins the
+    /// background IO thread (`P1-2`). Idempotent across repeated calls and `Drop`.
+    fn flush_and_close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        let tx_opt = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let worker_opt = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+        let mut close_res: Result<(), String> = Ok(());
+        if let Some(tx) = tx_opt {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let send_res = tx.send(OrderflowPayloadsCmd::Close(ack_tx));
+            drop(tx);
+            match send_res {
+                Ok(()) => match ack_rx.recv() {
+                    Ok(res) => close_res = res,
+                    Err(_) => {
+                        close_res =
+                            Err("orderflow payloads.jsonl close ack channel closed".to_string());
+                    }
+                },
+                Err(_) => {
+                    close_res = Err(
+                        "orderflow payloads.jsonl writer exited before close".to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(handle) = worker_opt {
+            if handle.join().is_err() && close_res.is_ok() {
+                close_res = Err("orderflow payloads.jsonl writer thread panicked".to_string());
+            }
+        }
+        close_res
+    }
+}
+
+impl Drop for AsyncOrderflowPayloadsWriter {
+    fn drop(&mut self) {
+        let _ = self.flush_and_close();
+    }
+}
+
 /// Unified `live | replay | accept` telemetry & journal sink owning all 8 Stage 6.5.4 artifacts
 /// and the ordered 5-step `SIGTERM` graceful shutdown sequence.
 pub struct UnifiedTelemetrySink {
@@ -437,11 +687,11 @@ pub struct UnifiedTelemetrySink {
     flight_recorder_bin: Mutex<Option<FlightRecorderCore>>,
     state_stream_journal: Mutex<Option<JournalActor>>,
     orderflow_journal: Mutex<Option<OrderflowJournalWriter>>,
-    orderflow_payloads_file: Mutex<Option<fs::File>>,
+    orderflow_payloads_writer: Mutex<Option<AsyncOrderflowPayloadsWriter>>,
     routes_writer: Mutex<Option<RoutesJsonlWriter>>,
     shadow_writer: Mutex<Option<ShadowJsonlWriter>>,
     lifecycle_ownership: Mutex<LifecycleOwnershipState>,
-    recorded_io_errors: Mutex<Vec<String>>,
+    recorded_io_errors: Arc<Mutex<Vec<String>>>,
     extra_required_artifacts: Mutex<BTreeSet<String>>,
     last_manifest: Mutex<Option<RunArtifactsManifest>>,
     shutdown_coordinator: Arc<ShutdownCoordinator>,
@@ -544,11 +794,11 @@ impl UnifiedTelemetrySink {
             flight_recorder_bin: Mutex::new(flight_recorder_bin),
             state_stream_journal: Mutex::new(state_stream_journal),
             orderflow_journal: Mutex::new(orderflow_journal),
-            orderflow_payloads_file: Mutex::new(None),
+            orderflow_payloads_writer: Mutex::new(None),
             routes_writer: Mutex::new(routes_writer),
             shadow_writer: Mutex::new(shadow_writer),
             lifecycle_ownership: Mutex::new(LifecycleOwnershipState::default()),
-            recorded_io_errors: Mutex::new(Vec::new()),
+            recorded_io_errors: Arc::new(Mutex::new(Vec::new())),
             extra_required_artifacts: Mutex::new(BTreeSet::new()),
             last_manifest: Mutex::new(None),
             shutdown_coordinator: Arc::new(ShutdownCoordinator::new()),
@@ -608,36 +858,36 @@ impl UnifiedTelemetrySink {
             .map_err(|e| format!("serialize orderflow payload provenance failed: {e}"))?;
 
         let mut guard = self
-            .orderflow_payloads_file
+            .orderflow_payloads_writer
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            fs::create_dir_all(&self.contract.orderflow_journal_dir).map_err(|e| {
-                let msg = format!(
-                    "create orderflow-journal dir {} for payloads.jsonl failed: {e}",
-                    self.contract.orderflow_journal_dir.display()
-                );
-                self.record_io_error(msg.clone());
-                msg
-            })?;
-            set_dir_0700(&self.contract.orderflow_journal_dir);
-            let f = open_live_log_0600(&payloads_path).map_err(|e| {
-                let msg = format!("open {} (0600) failed: {e}", payloads_path.display());
-                self.record_io_error(msg.clone());
-                msg
-            })?;
-            *guard = Some(f);
+            let writer = AsyncOrderflowPayloadsWriter::open(
+                &self.contract.orderflow_journal_dir,
+                &payloads_path,
+                Arc::clone(&self.recorded_io_errors),
+            )?;
+            *guard = Some(writer);
         }
-        if let Some(ref mut f) = *guard {
-            if let Err(e) = writeln!(f, "{line}").and_then(|_| f.flush()) {
-                let msg = format!("write/flush {} failed: {e}", payloads_path.display());
-                self.record_io_error(msg.clone());
-                return Err(msg);
-            }
+        if let Some(ref writer) = *guard {
+            writer.enqueue_line(line)?;
         }
         drop(guard);
 
         self.register_required_artifact(format!("orderflow-journal/{ORDERFLOW_PAYLOADS_FILENAME}"));
+        Ok(())
+    }
+
+    /// Synchronously flushes all queued records in the async `orderflow-journal/payloads.jsonl`
+    /// writer to disk without closing it (`P1-2`).
+    pub fn flush_orderflow_payloads(&self) -> Result<(), String> {
+        let guard = self
+            .orderflow_payloads_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref writer) = *guard {
+            writer.flush()?;
+        }
         Ok(())
     }
 
@@ -1482,14 +1732,19 @@ impl UnifiedTelemetrySink {
             }
         }
         {
-            let mut guard = self
-                .orderflow_payloads_file
+            let guard = self
+                .orderflow_payloads_writer
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut f) = *guard {
-                if let Err(err) = f.flush() {
+            if let Some(ref writer) = *guard {
+                if let Err(err) = writer.flush_and_close() {
                     flush_errors.push(format!("orderflow payloads.jsonl flush failed: {err}"));
                 }
+            }
+        }
+        for err in self.recorded_io_errors() {
+            if !flush_errors.contains(&err) {
+                flush_errors.push(err);
             }
         }
 
@@ -2434,6 +2689,8 @@ mod tests {
         )
         .expect("record mev-share hint provenance");
 
+        sink.flush_orderflow_payloads()
+            .expect("flush async payloads.jsonl before mid-run read");
         let payloads_path = dir.join("orderflow-journal").join(ORDERFLOW_PAYLOADS_FILENAME);
         assert!(payloads_path.is_file());
         #[cfg(unix)]
@@ -2989,5 +3246,143 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_2_async_orderflow_payloads_writer_flushes_completely_in_fifo_order_on_shutdown_and_drop()
+    {
+        // Part A: Explicit ordered shutdown drains & flushes all 250 queued async writes in FIFO order.
+        let dir_shutdown = std::env::temp_dir().join(format!(
+            "mev_core_p1_2_payloads_shutdown_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir_shutdown);
+        let cfg_a = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            RunDirContract::from_run_dir(&dir_shutdown),
+            Arc::new(mev_contracts::VirtualClock::new(1_798_270_000_000)),
+            "run-p1-2-shutdown".to_string(),
+            1,
+        );
+        let sink_a = UnifiedTelemetrySink::open_with_config(cfg_a).expect("open sink A");
+        let total_a = 250usize;
+        for idx in 0..total_a {
+            let mut hash = [0u8; 32];
+            hash[24..32].copy_from_slice(&(idx as u64).to_be_bytes());
+            let raw = vec![0x02, 0xf8, (idx & 0xff) as u8, ((idx >> 8) & 0xff) as u8];
+            sink_a
+                .record_orderflow_payload_provenance_raw(
+                    OrderflowTxSource::PublicMempool,
+                    26_720_000 + (idx as u64 / 50),
+                    Some(26_720_001 + (idx as u64 / 50)),
+                    hash,
+                    Some(&raw),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("enqueue provenance record A");
+        }
+        let report_a = sink_a
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("ordered shutdown must flush async payloads writer");
+        assert!(!report_a.had_gap);
+        assert!(report_a.flush_errors.is_empty());
+        assert!(report_a.orderflow_receipt.as_ref().is_some_and(|r| r.clean));
+        let manifest_a = verify_run_artifacts_manifest(&dir_shutdown)
+            .expect("manifest must verify cleanly with async payloads.jsonl");
+        assert!(manifest_a
+            .required_artifacts
+            .iter()
+            .any(|p| p == "orderflow-journal/payloads.jsonl"));
+
+        let payloads_path_a = dir_shutdown
+            .join("orderflow-journal")
+            .join(ORDERFLOW_PAYLOADS_FILENAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(dir_shutdown.join("orderflow-journal"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&payloads_path_a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "orderflow-journal dir must remain 0700");
+            assert_eq!(file_mode, 0o600, "payloads.jsonl must remain 0600");
+        }
+        let parsed_a = read_orderflow_payload_provenance_jsonl(&payloads_path_a)
+            .expect("read payloads.jsonl after shutdown");
+        assert_eq!(parsed_a.len(), total_a);
+        for (idx, rec) in parsed_a.iter().enumerate() {
+            let mut expected_hash = [0u8; 32];
+            expected_hash[24..32].copy_from_slice(&(idx as u64).to_be_bytes());
+            assert_eq!(rec.schema_version, ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION);
+            assert_eq!(rec.stream_source, "public-mempool");
+            assert_eq!(
+                rec.tx_hash.as_deref(),
+                Some(format!("0x{}", hex::encode(expected_hash)).as_str()),
+                "strict FIFO order violated at index {idx}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir_shutdown);
+
+        // Part B: Dropping the sink WITHOUT explicit shutdown MUST still drain & flush 100% in FIFO order!
+        let dir_drop = std::env::temp_dir().join(format!(
+            "mev_core_p1_2_payloads_drop_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir_drop);
+        let cfg_b = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            RunDirContract::from_run_dir(&dir_drop),
+            Arc::new(mev_contracts::VirtualClock::new(1_798_270_100_000)),
+            "run-p1-2-drop".to_string(),
+            1,
+        );
+        let total_b = 150usize;
+        {
+            let sink_b = UnifiedTelemetrySink::open_with_config(cfg_b).expect("open sink B");
+            for idx in 0..total_b {
+                let mut hash = [0u8; 32];
+                hash[24..32].copy_from_slice(&(idx as u64).to_be_bytes());
+                sink_b
+                    .record_orderflow_payload_provenance_raw(
+                        OrderflowTxSource::MevShare,
+                        26_720_100,
+                        Some(26_720_101),
+                        hash,
+                        None,
+                        None,
+                        Some(&format!(r#"{{"logs":[],"seq":{idx}}}"#)),
+                        None,
+                    )
+                    .expect("enqueue provenance record B");
+            }
+            // Drop `sink_b` directly without calling shutdown or flush!
+        }
+        let payloads_path_b = dir_drop
+            .join("orderflow-journal")
+            .join(ORDERFLOW_PAYLOADS_FILENAME);
+        let parsed_b = read_orderflow_payload_provenance_jsonl(&payloads_path_b)
+            .expect("read payloads.jsonl after Drop");
+        assert_eq!(
+            parsed_b.len(),
+            total_b,
+            "Drop MUST drain and flush all queued async payloads.jsonl lines!"
+        );
+        for (idx, rec) in parsed_b.iter().enumerate() {
+            let mut expected_hash = [0u8; 32];
+            expected_hash[24..32].copy_from_slice(&(idx as u64).to_be_bytes());
+            assert_eq!(rec.stream_source, "mev-share");
+            assert_eq!(
+                rec.tx_hash.as_deref(),
+                Some(format!("0x{}", hex::encode(expected_hash)).as_str()),
+                "Drop FIFO order violated at index {idx}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir_drop);
     }
 }

@@ -757,6 +757,52 @@ impl R2OverlayCoordinator {
         self.register_probes_with_pre_failed(specs, &[], false)
     }
 
+    /// Lock-checked cold-probe registration bound to `expected_block_hash` (`P0-5`).
+    ///
+    /// Parses candidate probe specs completely lock-free BEFORE acquiring `self.transition_guard`,
+    /// then checks `prev_bundle.snapshot.block_hash == expected_block_hash` (and that no newer
+    /// `pending_head` transition is already active for a different block hash) INSIDE
+    /// `self.transition_guard` before atomically updating `self.committed_bundle`. Returns `None`
+    /// with ZERO modifications to `self.committed_bundle` if the head already advanced or reorged!
+    pub fn register_probes_for_block(
+        &self,
+        expected_block_hash: B256,
+        specs: &[PropAmmR2ProbeSpec],
+    ) -> Option<R2ProbeRegistrationAudit> {
+        let (parsed, audit) = Self::parse_candidate_probes(specs, &[]);
+        let guard = lock_unpoisoned(&self.transition_guard);
+        if let Some((_, pending_hash)) = guard.pending_head {
+            if pending_hash != expected_block_hash {
+                return None;
+            }
+        }
+        let prev_bundle = self.committed_bundle.load_full();
+        if prev_bundle.snapshot.block_hash != expected_block_hash {
+            return None;
+        }
+        if parsed.is_empty() {
+            return Some(audit);
+        }
+        let mut cloned = HashMap::with_capacity(
+            prev_bundle
+                .registered_probes
+                .len()
+                .saturating_add(parsed.len()),
+        );
+        for (eid, entry) in prev_bundle.registered_probes.iter() {
+            cloned.insert(eid.clone(), Arc::clone(entry));
+        }
+        for (eid, entry) in parsed {
+            cloned.insert(eid, entry);
+        }
+        self.committed_bundle.store(Arc::new(CommittedBlockBundle {
+            snapshot: Arc::clone(&prev_bundle.snapshot),
+            registered_probes: Arc::new(cloned),
+            execution_epoch: prev_bundle.execution_epoch,
+        }));
+        Some(audit)
+    }
+
     fn register_probes_with_pre_failed(
         &self,
         specs: &[PropAmmR2ProbeSpec],
@@ -1227,5 +1273,125 @@ mod tests {
             )
             .expect("empty delta patch commit");
         assert!(Arc::ptr_eq(&after_delta, &coord_delta.load_registered_probes()));
+    }
+
+    #[test]
+    fn p0_5_register_probes_for_block_rejects_stale_and_reorged_heads_atomically() {
+        let topo = StaticTopology::build(1, "p0-5-probes-for-block", B256::repeat_byte(0x55), Vec::new());
+        let h100 = B256::repeat_byte(0x10);
+        let h101 = B256::repeat_byte(0x11);
+        let h101_reorg = B256::repeat_byte(0x21);
+        let h_stale = B256::repeat_byte(0x99);
+        let clock = mev_contracts::VirtualClock::new(1_798_200_200_000);
+
+        let init = make_test_snap(&topo, 1, 1, 100, h100, B256::ZERO);
+        let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(init)));
+
+        let p_seed = make_test_probe_spec("edge:seed", 0x01, 20_000_000_000_000_000);
+        let p_cold_100 = make_test_probe_spec("edge:cold-100", 0x02, 25_000_000_000_000_000);
+        let p_cold_stale = make_test_probe_spec("edge:cold-stale", 0x03, 30_000_000_000_000_000);
+        let p_cold_101 = make_test_probe_spec("edge:cold-101", 0x04, 35_000_000_000_000_000);
+        let p_cold_reorg = make_test_probe_spec("edge:cold-reorg", 0x05, 40_000_000_000_000_000);
+
+        // Existing register_probes remains backward-compatible.
+        let seed_audit = coord.register_probes(std::slice::from_ref(&p_seed));
+        assert_eq!(seed_audit.succeeded_edges, 1);
+        let seed_arc_before = Arc::clone(&coord.load_registered_probes()["edge:seed"]);
+
+        // 1. Matching block hash (h100) succeeds atomically and preserves existing Arc entries zero-copy.
+        let audit_100 = coord
+            .register_probes_for_block(h100, std::slice::from_ref(&p_cold_100))
+            .expect("matching block_hash probe registration must succeed");
+        assert_eq!(audit_100.succeeded_edges, 1);
+        let bundle_after_100 = coord.current_committed_bundle();
+        assert!(bundle_after_100.registered_probes.contains_key("edge:cold-100"));
+        assert!(Arc::ptr_eq(
+            &seed_arc_before,
+            &bundle_after_100.registered_probes["edge:seed"]
+        ));
+
+        // 2. Stale/mismatched block hash returns None without modifying committed_bundle.
+        assert!(coord
+            .register_probes_for_block(h_stale, std::slice::from_ref(&p_cold_stale))
+            .is_none());
+        let bundle_after_stale = coord.current_committed_bundle();
+        assert!(Arc::ptr_eq(&bundle_after_100, &bundle_after_stale));
+        assert!(!bundle_after_stale.registered_probes.contains_key("edge:cold-stale"));
+
+        // 3. During on_new_head(101, h101) transition (before commit), stale h100 registration is rejected.
+        let hdr101 = BlockHeaderSummary {
+            number: 101,
+            hash: h101,
+            parent_hash: h100,
+            timestamp_sec: 1_798_200_212,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let tr101 = coord.on_new_head(&hdr101, &clock);
+        assert!(coord
+            .register_probes_for_block(h100, std::slice::from_ref(&p_cold_stale))
+            .is_none());
+        assert!(Arc::ptr_eq(&bundle_after_100, &coord.current_committed_bundle()));
+
+        // 4. After committing block 101 (h101), h100 registration returns None while h101 succeeds.
+        let snap101 = make_test_snap(&topo, tr101.execution_epoch, 2, 101, h101, h100);
+        coord
+            .commit_block_snapshot(
+                snap101,
+                CommitSnapshotMeta {
+                    probe_commit_policy: Some(ProbeCommitPolicy::PreserveExisting),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("commit 101");
+        let bundle_101_pre = coord.current_committed_bundle();
+        assert!(coord
+            .register_probes_for_block(h100, std::slice::from_ref(&p_cold_stale))
+            .is_none());
+        assert!(Arc::ptr_eq(&bundle_101_pre, &coord.current_committed_bundle()));
+
+        let audit_101 = coord
+            .register_probes_for_block(h101, std::slice::from_ref(&p_cold_101))
+            .expect("matching h101 registration must succeed");
+        assert_eq!(audit_101.succeeded_edges, 1);
+        assert!(coord.load_registered_probes().contains_key("edge:cold-101"));
+
+        // 5. Same-height reorg (h101 -> h101_reorg): old fork h101 rejected, new fork h101_reorg succeeds.
+        let hdr101_reorg = BlockHeaderSummary {
+            number: 101,
+            hash: h101_reorg,
+            parent_hash: h100,
+            timestamp_sec: 1_798_200_213,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let tr_reorg = coord.on_new_head(&hdr101_reorg, &clock);
+        let snap101_reorg =
+            make_test_snap(&topo, tr_reorg.execution_epoch, 3, 101, h101_reorg, h100);
+        coord
+            .commit_block_snapshot(
+                snap101_reorg,
+                CommitSnapshotMeta {
+                    probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("commit reorg 101");
+        let bundle_reorg_pre = coord.current_committed_bundle();
+        assert!(coord
+            .register_probes_for_block(h101, std::slice::from_ref(&p_cold_stale))
+            .is_none());
+        assert!(Arc::ptr_eq(&bundle_reorg_pre, &coord.current_committed_bundle()));
+
+        let audit_reorg = coord
+            .register_probes_for_block(h101_reorg, std::slice::from_ref(&p_cold_reorg))
+            .expect("matching reorg block_hash registration must succeed");
+        assert_eq!(audit_reorg.succeeded_edges, 1);
+        assert!(coord.load_registered_probes().contains_key("edge:cold-reorg"));
+        assert!(!coord.load_registered_probes().contains_key("edge:cold-stale"));
     }
 }

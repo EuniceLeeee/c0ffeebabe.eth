@@ -523,17 +523,73 @@ impl DispatchSlotKey {
     }
 }
 
+const DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP: usize = 64;
+const DEFAULT_INDEPENDENT_QUEUE_DEADLINE_MS: u64 = 12_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VictimIdentityKey {
+    Hash(B256),
+    ServoOrder(String),
+    Claim {
+        claim_id: String,
+        target_contract: Address,
+        target_block: u64,
+    },
+}
+
+fn extract_victim_identity(task: &OpportunityTask) -> Option<VictimIdentityKey> {
+    match task.victim_context.as_ref()? {
+        OrderflowPayload::MevShare { hint_hash, .. } => Some(VictimIdentityKey::Hash(*hint_hash)),
+        OrderflowPayload::MevBlocker { tx_hash, .. } => Some(VictimIdentityKey::Hash(*tx_hash)),
+        OrderflowPayload::Servo { order_id, .. } => {
+            let trimmed = order_id.trim();
+            (!trimmed.is_empty()).then(|| VictimIdentityKey::ServoOrder(trimmed.to_string()))
+        }
+        OrderflowPayload::Claim {
+            claim_id,
+            target_contract,
+            target_block,
+        } => {
+            let trimmed = claim_id.trim();
+            (!trimmed.is_empty()).then(|| VictimIdentityKey::Claim {
+                claim_id: trimmed.to_string(),
+                target_contract: *target_contract,
+                target_block: *target_block,
+            })
+        }
+        OrderflowPayload::SimulatedCall(call) => Some(VictimIdentityKey::Hash(call.tx_hash)),
+        OrderflowPayload::PublicMempool { tx_hash, .. } => Some(VictimIdentityKey::Hash(*tx_hash)),
+        OrderflowPayload::StateStream(_) => None,
+    }
+}
+
+#[inline]
+const fn is_independent_fifo_source(source: OpportunitySource) -> bool {
+    matches!(
+        source,
+        OpportunitySource::MevShare
+            | OpportunitySource::Servo
+            | OpportunitySource::MevBlocker
+            | OpportunitySource::Claim
+    )
+}
+
 struct PendingDispatch {
     task: OpportunityTask,
+    block_number: u64,
     block_hash: B256,
     graph_generation: u64,
     execution_epoch: u64,
+    victim_identity: Option<VictimIdentityKey>,
+    enqueued_at: Instant,
+    deadline_at_ms: u64,
 }
 
 #[derive(Default)]
 struct PerStreamSlot {
     in_flight_active: bool,
     latest_pending: Option<PendingDispatch>,
+    pending_fifo: VecDeque<PendingDispatch>,
     active_cancel: Option<Arc<AtomicBool>>,
     active_block_hash: Option<B256>,
     active_graph_generation: Option<u64>,
@@ -566,7 +622,7 @@ struct LiveDispatchInner {
     stats: AsyncDispatchStats,
 }
 
-/// Non-blocking single-frame `HOT_POOL` dispatcher (`R-20` + `R-26` + `R-29`) decoupling
+/// Non-blocking single-frame `HOT_POOL` dispatcher (`R-20` + `R-26` + `R-29` + `P0-3`) decoupling
 /// `SearcherCore`'s `tokio::select!` ingress loop from synchronous evaluation in `Live` & `Wall1x`.
 struct HotPoolDispatcherState<E: OpportunityEvaluator + ?Sized + 'static> {
     runtime: SharedEvalRuntime,
@@ -578,11 +634,28 @@ struct HotPoolDispatcherState<E: OpportunityEvaluator + ?Sized + 'static> {
     fatal_notify: Notify,
     state_stream_active_atomic: AtomicUsize,
     best_effort_dropped_r29: AtomicU64,
+    independent_queue_overflow_dropped: AtomicU64,
     best_effort_max_in_flight: usize,
+    independent_queue_cap: usize,
+    independent_queue_deadline_ms: u64,
 }
 
 impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
     fn new(runtime: SharedEvalRuntime, evaluator: Arc<E>) -> Arc<Self> {
+        Self::new_with_independent_queue_limits(
+            runtime,
+            evaluator,
+            DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP,
+            DEFAULT_INDEPENDENT_QUEUE_DEADLINE_MS,
+        )
+    }
+
+    fn new_with_independent_queue_limits(
+        runtime: SharedEvalRuntime,
+        evaluator: Arc<E>,
+        independent_queue_cap: usize,
+        independent_queue_deadline_ms: u64,
+    ) -> Arc<Self> {
         let best_effort_max_in_flight = shared_hot_pool_dispatcher()
             .config()
             .best_effort_max_in_flight
@@ -605,8 +678,54 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
             fatal_notify: Notify::new(),
             state_stream_active_atomic: AtomicUsize::new(0),
             best_effort_dropped_r29: AtomicU64::new(0),
+            independent_queue_overflow_dropped: AtomicU64::new(0),
             best_effort_max_in_flight,
+            independent_queue_cap: independent_queue_cap.max(1),
+            independent_queue_deadline_ms: independent_queue_deadline_ms.max(1),
         })
+    }
+
+    #[inline]
+    fn compute_independent_deadline_ms(&self, task_received_at_ms: u64) -> u64 {
+        let now_ms = self.runtime.clock.now_unix_ms();
+        let base_ms = if task_received_at_ms > 0
+            && task_received_at_ms <= now_ms
+            && now_ms.saturating_sub(task_received_at_ms) <= 60_000
+        {
+            task_received_at_ms
+        } else {
+            now_ms
+        };
+        base_ms.saturating_add(self.independent_queue_deadline_ms)
+    }
+
+    #[inline]
+    fn is_pending_stale_or_expired(
+        &self,
+        pending: &PendingDispatch,
+        cur_epoch: u64,
+        now_ms: u64,
+    ) -> bool {
+        if pending.task.cancel_token.load(Ordering::Acquire) {
+            return true;
+        }
+        if pending.execution_epoch < cur_epoch
+            || self
+                .runtime
+                .r2_overlay
+                .validate_task_bundle(
+                    pending.block_number,
+                    pending.block_hash,
+                    pending.graph_generation,
+                    pending.execution_epoch,
+                )
+                .is_none()
+        {
+            return true;
+        }
+        now_ms >= pending.deadline_at_ms
+            || pending.enqueued_at.elapsed()
+                >= Duration::from_millis(self.independent_queue_deadline_ms)
     }
 
     #[inline]
@@ -626,13 +745,16 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
         }
     }
 
-    /// Dispatches one task non-blockingly (`< 1 µs`) onto `shared_hot_pool()` respecting:
+    /// Dispatches one task non-blockingly (`< 1 µs`) onto `shared_hot_pool()` respecting (`P0-3`):
     /// - `StateStream`: per-stream concurrency `<= 1` (`LatestWins`), ZERO cross-stream cancel;
-    /// - `BlockScan`: single non-blocking task cancelled cleanly on next head/reorg;
-    /// - `MevShare` / `Servo`: per-source concurrency `<= 1` off-loop;
-    /// - `BestEffortMempool` (`PublicMempool`, `MevBlocker`, `Claim`): non-blocking `R-29`
-    ///   `try_acquire(BestEffortMempool)` check BEFORE spawning — drops immediately in `< 500 ns`
-    ///   when `StateStream` is active or permits are saturated!
+    /// - `BlockScan`: single non-blocking task superseded/cancelled cleanly on next head/reorg;
+    /// - `MevShare` / `Servo` / `MevBlocker` / `Claim`: bounded per-source FIFO queue (`cap = 64`)
+    ///   with victim-identity deduplication, stale-epoch/expired-deadline pruning on pop, and
+    ///   non-`BestEffortMempool` single-frame dispatch (NEVER overwritten by 1-slot replace and
+    ///   NEVER dropped simply because `StateStream` is active!);
+    /// - `PublicMempool`: STRICT `R-29` `< 500 ns` `BestEffortMempool` shedding via
+    ///   `try_acquire(BestEffortMempool)` BEFORE spawning (`best_effort_dropped_r29`) so public
+    ///   mempool bursts never starve `StateStream`.
     fn dispatch_task(self: &Arc<Self>, task: OpportunityTask) {
         match task.source {
             OpportunitySource::StateStream => {
@@ -641,12 +763,13 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
             OpportunitySource::BlockScan => {
                 self.dispatch_per_stream_slot(task, false, true);
             }
-            OpportunitySource::MevShare | OpportunitySource::Servo => {
-                self.dispatch_per_stream_slot(task, false, false);
-            }
-            OpportunitySource::PublicMempool
+            OpportunitySource::MevShare
+            | OpportunitySource::Servo
             | OpportunitySource::MevBlocker
             | OpportunitySource::Claim => {
+                self.dispatch_independent_source_task(task);
+            }
+            OpportunitySource::PublicMempool => {
                 self.dispatch_best_effort_task(task);
             }
         }
@@ -659,6 +782,7 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
         cancel_same_slot_in_flight: bool,
     ) {
         let key = DispatchSlotKey::for_task(&task);
+        let block_number = task.block_snapshot.block_number;
         let block_hash = task.block_snapshot.block_hash;
         let graph_generation = task.block_snapshot.graph_generation;
         let execution_epoch = task.block_snapshot.execution_epoch;
@@ -679,9 +803,13 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                 }
                 let pending = PendingDispatch {
                     task,
+                    block_number,
                     block_hash,
                     graph_generation,
                     execution_epoch,
+                    victim_identity: None,
+                    enqueued_at: Instant::now(),
+                    deadline_at_ms: u64::MAX,
                 };
                 if let Some(old_pending) = slot.latest_pending.replace(pending) {
                     old_pending.task.cancel_token.store(true, Ordering::Release);
@@ -699,6 +827,107 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                     self.state_stream_active_atomic
                         .fetch_add(1, Ordering::AcqRel);
                 }
+                Some(task)
+            }
+        };
+
+        if let Some(task_to_run) = should_spawn {
+            Self::spawn_single_slot_task(Arc::clone(self), key, task_to_run);
+        }
+    }
+
+    /// Dispatches independent orderflow sources (`MevShare`, `Servo`, `MevBlocker`, `Claim`)
+    /// through a per-source bounded FIFO queue (`P0-3`):
+    /// - Never overwrites distinct queued victims with a 1-slot `replace()`;
+    /// - Never cancels an in-flight victim from the same source when a distinct victim arrives;
+    /// - Deduplicates identical victim identities already queued (skipping duplicates without
+    ///   counting them as capacity overflow);
+    /// - Prunes stale/expired entries before declaring genuine capacity overflow, counting genuine
+    ///   overflows in `independent_queue_overflow_dropped`;
+    /// - Dispatches one non-blocking single-frame task at a time onto `shared_hot_pool()` without
+    ///   `BestEffortMempool` rejection so `StateStream` activity never drops `MevBlocker`/`Claim`!
+    fn dispatch_independent_source_task(self: &Arc<Self>, mut task: OpportunityTask) {
+        // P0-3: Independent orderflow sources (`MevShare`, `Servo`, `MevBlocker`, `Claim`) are
+        // dispatched off the R-29 `BestEffortMempool` shed path so active `StateStream` frames
+        // NEVER cause `HotPoolRejected::HighPriorityActive` inside downstream evaluators.
+        if task.tier == HotPoolTier::BestEffortMempool {
+            task.tier = HotPoolTier::HighPriority;
+        }
+        let key = DispatchSlotKey::for_task(&task);
+        let block_number = task.block_snapshot.block_number;
+        let block_hash = task.block_snapshot.block_hash;
+        let graph_generation = task.block_snapshot.graph_generation;
+        let execution_epoch = task.block_snapshot.execution_epoch;
+        let victim_identity = extract_victim_identity(&task);
+        let deadline_at_ms = self.compute_independent_deadline_ms(task.received_at_ms);
+
+        let should_spawn = {
+            let mut inner_guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *inner_guard;
+            if inner.shutting_down || self.fatal_flag.load(Ordering::Acquire) {
+                task.cancel_token.store(true, Ordering::Release);
+                return;
+            }
+            let slot = inner.slots.entry(key.clone()).or_default();
+            if slot.in_flight_active {
+                if victim_identity.is_some()
+                    && slot
+                        .pending_fifo
+                        .iter()
+                        .any(|p| p.victim_identity == victim_identity)
+                {
+                    task.cancel_token.store(true, Ordering::Release);
+                    return;
+                }
+                if slot.pending_fifo.len() >= self.independent_queue_cap {
+                    let cur_epoch = self.runtime.r2_overlay.current_execution_epoch();
+                    let now_ms = self.runtime.clock.now_unix_ms();
+                    let mut idx = 0usize;
+                    let mut pruned_stale = 0u64;
+                    while idx < slot.pending_fifo.len() {
+                        if self.is_pending_stale_or_expired(
+                            &slot.pending_fifo[idx],
+                            cur_epoch,
+                            now_ms,
+                        ) {
+                            if let Some(removed) = slot.pending_fifo.remove(idx) {
+                                if !removed.task.cancel_token.swap(true, Ordering::AcqRel) {
+                                    pruned_stale = pruned_stale.saturating_add(1);
+                                }
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    inner.stats.stale_orderflow_events_skipped = inner
+                        .stats
+                        .stale_orderflow_events_skipped
+                        .saturating_add(pruned_stale);
+                }
+                if slot.pending_fifo.len() >= self.independent_queue_cap {
+                    task.cancel_token.store(true, Ordering::Release);
+                    self.independent_queue_overflow_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                slot.pending_fifo.push_back(PendingDispatch {
+                    task,
+                    block_number,
+                    block_hash,
+                    graph_generation,
+                    execution_epoch,
+                    victim_identity,
+                    enqueued_at: Instant::now(),
+                    deadline_at_ms,
+                });
+                None
+            } else {
+                slot.in_flight_active = true;
+                slot.active_cancel = Some(Arc::clone(&task.cancel_token));
+                slot.active_block_hash = Some(block_hash);
+                slot.active_graph_generation = Some(graph_generation);
+                slot.active_execution_epoch = Some(execution_epoch);
+                inner.in_flight_total = inner.in_flight_total.saturating_add(1);
                 Some(task)
             }
         };
@@ -758,13 +987,22 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
     }
 
     /// Spawns ONE strictly non-looping single-frame evaluation onto `shared_hot_pool()` (`R-20`).
-    /// On completion, if `latest_pending` holds a newer frame for the same slot, spawns ONE fresh
-    /// single-frame task and returns immediately so the Rayon worker unwinds completely (ZERO LIFO
-    /// stack pinning!).
+    ///
+    /// - `StateStream` acquires `HotPoolTier::HighPriority` BEFORE spawning so `HOT_IN_FLIGHT > 0`
+    ///   immediately (zero wakeup race against `PublicMempool` R-29 shedding or `BULK_POOL`).
+    /// - Independent FIFO sources (`MevShare`, `Servo`, `MevBlocker`, `Claim`) and `BlockScan`
+    ///   spawn directly onto `shared_hot_pool()` without `BestEffortMempool` admission gating (so
+    ///   they are NEVER rejected by `HighPriorityActive`) and without holding an outer
+    ///   `HotInFlightGuard` (so `StateStream` stays completely unblocked and per-task evaluator
+    ///   tier checks never self-reject).
+    /// - On completion, if another fresh task is queued in `latest_pending` (LatestWins) or
+    ///   `pending_fifo` (BoundedFifo), spawns ONE fresh single-frame task and returns immediately
+    ///   so the Rayon worker unwinds completely (ZERO LIFO stack pinning!).
     fn spawn_single_slot_task(shared: Arc<Self>, key: DispatchSlotKey, task: OpportunityTask) {
         let is_state_stream = key.source == OpportunitySource::StateStream;
-        // Acquire `HotPoolTier::HighPriority` permit BEFORE spawning so `HOT_IN_FLIGHT > 0`
-        // immediately (zero wakeup race against `BestEffortMempool` or `BULK_POOL`).
+        let is_independent_fifo = is_independent_fifo_source(key.source);
+        // Acquire `HotPoolTier::HighPriority` permit BEFORE spawning for StateStream so
+        // `HOT_IN_FLIGHT > 0` immediately (zero wakeup race against `BestEffortMempool` or `BULK_POOL`).
         let hp_permit = if is_state_stream {
             shared_hot_pool_dispatcher()
                 .try_acquire(HotPoolTier::HighPriority)
@@ -824,8 +1062,42 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                         if let Some(pending) = slot.latest_pending.take() {
                             pending.task.cancel_token.store(true, Ordering::Release);
                         }
+                        while let Some(pending) = slot.pending_fifo.pop_front() {
+                            pending.task.cancel_token.store(true, Ordering::Release);
+                        }
                     }
                     None
+                } else if is_independent_fifo {
+                    let cur_epoch = shared.runtime.r2_overlay.current_execution_epoch();
+                    let now_ms = shared.runtime.clock.now_unix_ms();
+                    let mut pruned_stale = 0u64;
+                    let picked = if let Some(slot) = inner.slots.get_mut(&key) {
+                        let mut found = None;
+                        while let Some(pending) = slot.pending_fifo.pop_front() {
+                            if pending.task.cancel_token.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if shared.is_pending_stale_or_expired(&pending, cur_epoch, now_ms) {
+                                pending.task.cancel_token.store(true, Ordering::Release);
+                                pruned_stale = pruned_stale.saturating_add(1);
+                                continue;
+                            }
+                            slot.active_cancel = Some(Arc::clone(&pending.task.cancel_token));
+                            slot.active_block_hash = Some(pending.block_hash);
+                            slot.active_graph_generation = Some(pending.graph_generation);
+                            slot.active_execution_epoch = Some(pending.execution_epoch);
+                            found = Some(pending.task);
+                            break;
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    inner.stats.stale_orderflow_events_skipped = inner
+                        .stats
+                        .stale_orderflow_events_skipped
+                        .saturating_add(pruned_stale);
+                    picked
                 } else if let Some(slot) = inner.slots.get_mut(&key) {
                     slot.latest_pending.take().and_then(|pending| {
                         if pending.task.cancel_token.load(Ordering::Acquire) {
@@ -963,6 +1235,15 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                     stale.task.cancel_token.store(true, Ordering::Release);
                 }
             }
+            let mut retained = VecDeque::with_capacity(slot.pending_fifo.len());
+            while let Some(pending) = slot.pending_fifo.pop_front() {
+                if pending.execution_epoch < new_execution_epoch {
+                    pending.task.cancel_token.store(true, Ordering::Release);
+                } else {
+                    retained.push_back(pending);
+                }
+            }
+            slot.pending_fifo = retained;
         }
         for entry in &inner.best_effort_active {
             if entry.execution_epoch < new_execution_epoch {
@@ -998,6 +1279,18 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                     stale.task.cancel_token.store(true, Ordering::Release);
                 }
             }
+            let mut retained = VecDeque::with_capacity(slot.pending_fifo.len());
+            while let Some(pending) = slot.pending_fifo.pop_front() {
+                if pending.block_hash != current_block_hash
+                    || pending.graph_generation != current_graph_generation
+                    || pending.execution_epoch != current_execution_epoch
+                {
+                    pending.task.cancel_token.store(true, Ordering::Release);
+                } else {
+                    retained.push_back(pending);
+                }
+            }
+            slot.pending_fifo = retained;
         }
         for entry in &inner.best_effort_active {
             if entry.block_hash != current_block_hash
@@ -1017,6 +1310,9 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
                 cancel.store(true, Ordering::Release);
             }
             if let Some(pending) = slot.latest_pending.take() {
+                pending.task.cancel_token.store(true, Ordering::Release);
+            }
+            while let Some(pending) = slot.pending_fifo.pop_front() {
                 pending.task.cancel_token.store(true, Ordering::Release);
             }
         }
@@ -1085,6 +1381,9 @@ impl<E: OpportunityEvaluator + ?Sized + 'static> Drop for SlotPanicGuard<E> {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = inner.slots.get_mut(&self.key) {
             if let Some(pending) = slot.latest_pending.take() {
+                pending.task.cancel_token.store(true, Ordering::Release);
+            }
+            while let Some(pending) = slot.pending_fifo.pop_front() {
                 pending.task.cancel_token.store(true, Ordering::Release);
             }
             slot.in_flight_active = false;
@@ -2345,6 +2644,19 @@ mod tests {
         fn submit_wave(
             &self,
             candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            self.submit_wave_with_context(
+                candidate,
+                &mev_contracts::SubmissionContext::default(),
+                clock,
+            )
+        }
+
+        fn submit_wave_with_context(
+            &self,
+            candidate: &WaveCandidate,
+            _ctx: &mev_contracts::SubmissionContext,
             clock: &dyn RuntimeClock,
         ) -> WaveDisposition {
             let _ = self.tag.fetch_add(1, Ordering::Relaxed);
@@ -5726,5 +6038,713 @@ mod tests {
                 .copied(),
             Some(2)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_3_mev_share_distinct_victims_fifo_all_execute_with_dedup_overflow_and_epoch_prune()
+    {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        use mev_contracts::SystemClock;
+
+        let topo = StaticTopology::build(1, "p0-3-ms-fifo", B256::repeat_byte(0xd1), Vec::new());
+
+        // Part A: 3 distinct MevShare victims A, B, C arriving concurrently (plus duplicate B2!)
+        // ALL execute in strict FIFO order [A, B, C] (B is NEVER overwritten by C, duplicate B2
+        // is skipped without counting as capacity overflow, max active concurrency <= 1).
+        let snap_a = mk_snap_at(Arc::clone(&topo), 900, 0x10, 1, 1);
+        let snaps_a = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap_a)));
+        let r2_a = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snaps_a)));
+
+        struct GatedMevShareEval {
+            first_started: AtomicBool,
+            release_first: AtomicBool,
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            executed_hashes: Mutex<Vec<B256>>,
+        }
+
+        impl OpportunityEvaluator for GatedMevShareEval {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_active.fetch_max(cur, Ordering::AcqRel);
+                let hash = match task.victim_context.as_ref() {
+                    Some(OrderflowPayload::MevShare { hint_hash, .. }) => *hint_hash,
+                    _ => B256::ZERO,
+                };
+                if !self.first_started.swap(true, Ordering::AcqRel) {
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    while !self.release_first.load(Ordering::Acquire) && Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                self.executed_hashes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(hash);
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+        }
+
+        let eval_a = Arc::new(GatedMevShareEval {
+            first_started: AtomicBool::new(false),
+            release_first: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            executed_hashes: Mutex::new(Vec::new()),
+        });
+        let clock_a: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+        let rt_a = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&clock_a),
+            r2_overlay: Arc::clone(&r2_a),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp_a = HotPoolDispatcherState::new(rt_a, Arc::clone(&eval_a));
+
+        let mk_ms_task = |id: u64, hash: B256, snap: Arc<BlockSnapshot>, ts: u64| {
+            let ev = OrderflowEvent {
+                stream_kind: OrderflowStreamKind::MevShare,
+                stream_name: "mev-share".into(),
+                tier: OrderflowStreamKind::MevShare.hot_pool_tier(),
+                connection_epoch: 1,
+                seq: id,
+                target_block: Some(snap.block_number + 1),
+                received_at_ms: ts,
+                payload: OrderflowPayload::MevShare {
+                    hint_hash: hash,
+                    logs_json: "[]".into(),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            SearcherCore::normalize_orderflow_event(id, ev, snap, true).expect("normalize ms")
+        };
+
+        let hash_a = B256::repeat_byte(0xa1);
+        let hash_b = B256::repeat_byte(0xb2);
+        let hash_c = B256::repeat_byte(0xc3);
+        let now_a = clock_a.now_unix_ms();
+
+        // Dispatch victim A (starts immediately and blocks on `release_first`).
+        disp_a.dispatch_task(mk_ms_task(1, hash_a, Arc::clone(&snap_a), now_a));
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while !eval_a.first_started.load(Ordering::Acquire) && Instant::now() < wait_dl {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval_a.first_started.load(Ordering::Acquire));
+
+        // While A is actively running, dispatch B, duplicate B2 (same hint_hash), and C!
+        let dup_b2 = mk_ms_task(3, hash_b, Arc::clone(&snap_a), now_a);
+        let dup_b2_cancel = Arc::clone(&dup_b2.cancel_token);
+        disp_a.dispatch_task(mk_ms_task(2, hash_b, Arc::clone(&snap_a), now_a));
+        disp_a.dispatch_task(dup_b2);
+        disp_a.dispatch_task(mk_ms_task(4, hash_c, Arc::clone(&snap_a), now_a));
+
+        assert!(
+            dup_b2_cancel.load(Ordering::Acquire),
+            "duplicate queued victim B2 must be deduplicated cleanly"
+        );
+        assert_eq!(
+            disp_a
+                .independent_queue_overflow_dropped
+                .load(Ordering::Acquire),
+            0,
+            "deduplication must NOT increment independent_queue_overflow_dropped"
+        );
+
+        // Release A and drain!
+        eval_a.release_first.store(true, Ordering::Release);
+        disp_a.drain_all_on_eof().await;
+
+        let executed_a = eval_a
+            .executed_hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(
+            executed_a,
+            vec![hash_a, hash_b, hash_c],
+            "P0-3 VIOLATION: all 3 distinct MevShare victims [A, B, C] MUST execute in strict FIFO order (B must NOT be overwritten by C)!"
+        );
+        assert_eq!(
+            eval_a.max_active.load(Ordering::Acquire),
+            1,
+            "MevShare per-source concurrency MUST stay strictly <= 1"
+        );
+
+        // Part B: Capacity overflow (cap = 64 -> 1 active + 64 queued + 5 overflow = 70 distinct victims).
+        let eval_b = Arc::new(GatedMevShareEval {
+            first_started: AtomicBool::new(false),
+            release_first: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            executed_hashes: Mutex::new(Vec::new()),
+        });
+        let rt_b = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&clock_a),
+            r2_overlay: Arc::clone(&r2_a),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp_b = HotPoolDispatcherState::new(rt_b, Arc::clone(&eval_b));
+        let now_b = clock_a.now_unix_ms();
+        disp_b.dispatch_task(mk_ms_task(100, B256::from_slice(&[1u8; 32]), Arc::clone(&snap_a), now_b));
+        let wait_dl_b = Instant::now() + Duration::from_secs(2);
+        while !eval_b.first_started.load(Ordering::Acquire) && Instant::now() < wait_dl_b {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval_b.first_started.load(Ordering::Acquire));
+
+        let overflow_count = 5usize;
+        for idx in 1..=(DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP + overflow_count) {
+            let mut h = [0u8; 32];
+            h[24..32].copy_from_slice(&(idx as u64 + 1000).to_be_bytes());
+            disp_b.dispatch_task(mk_ms_task(
+                200 + idx as u64,
+                B256::from(h),
+                Arc::clone(&snap_a),
+                now_b,
+            ));
+        }
+        assert_eq!(
+            disp_b
+                .independent_queue_overflow_dropped
+                .load(Ordering::Acquire),
+            overflow_count as u64,
+            "genuine capacity overflow beyond cap=64 MUST be counted transparently in independent_queue_overflow_dropped"
+        );
+        eval_b.release_first.store(true, Ordering::Release);
+        disp_b.drain_all_on_eof().await;
+        let executed_b = eval_b
+            .executed_hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert_eq!(executed_b, 1 + DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP);
+
+        // Part C: Expired-deadline pruning on pop + cancel_old_epoch_tasks drains queued entries cleanly!
+        let vclock = Arc::new(VirtualClock::new(1_798_600_000_000));
+        let eval_c = Arc::new(GatedMevShareEval {
+            first_started: AtomicBool::new(false),
+            release_first: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            executed_hashes: Mutex::new(Vec::new()),
+        });
+        let rt_c = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&vclock) as Arc<dyn RuntimeClock>,
+            r2_overlay: Arc::clone(&r2_a),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp_c = HotPoolDispatcherState::new_with_independent_queue_limits(
+            rt_c,
+            Arc::clone(&eval_c),
+            16,
+            100, // 100 ms queue deadline
+        );
+        let t0 = vclock.now_unix_ms();
+        let h_first = B256::repeat_byte(0xe1);
+        let h_exp = B256::repeat_byte(0xe2);
+        let h_fresh = B256::repeat_byte(0xe3);
+
+        disp_c.dispatch_task(mk_ms_task(1, h_first, Arc::clone(&snap_a), t0));
+        let wait_dl_c = Instant::now() + Duration::from_secs(2);
+        while !eval_c.first_started.load(Ordering::Acquire) && Instant::now() < wait_dl_c {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let t_exp = mk_ms_task(2, h_exp, Arc::clone(&snap_a), t0);
+        let t_exp_cancel = Arc::clone(&t_exp.cancel_token);
+        disp_c.dispatch_task(t_exp);
+
+        // Advance VirtualClock past t0 + 100ms so `t_exp` is expired, then queue fresh `h_fresh`!
+        vclock.advance_ms(250);
+        disp_c.dispatch_task(mk_ms_task(3, h_fresh, Arc::clone(&snap_a), vclock.now_unix_ms()));
+
+        eval_c.release_first.store(true, Ordering::Release);
+        disp_c.drain_all_on_eof().await;
+        assert!(
+            t_exp_cancel.load(Ordering::Acquire),
+            "expired queued item must be cancelled & pruned on pop"
+        );
+        let executed_c = eval_c
+            .executed_hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(executed_c, vec![h_first, h_fresh]);
+
+        // Verify cancel_old_epoch_tasks drains & cancels queued FIFO entries from old epochs cleanly!
+        let eval_d = Arc::new(GatedMevShareEval {
+            first_started: AtomicBool::new(false),
+            release_first: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            executed_hashes: Mutex::new(Vec::new()),
+        });
+        let rt_d = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&clock_a),
+            r2_overlay: Arc::clone(&r2_a),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp_d = HotPoolDispatcherState::new(rt_d, Arc::clone(&eval_d));
+        let now_d = clock_a.now_unix_ms();
+        disp_d.dispatch_task(mk_ms_task(1, B256::repeat_byte(0xf1), Arc::clone(&snap_a), now_d));
+        let wait_dl_d = Instant::now() + Duration::from_secs(2);
+        while !eval_d.first_started.load(Ordering::Acquire) && Instant::now() < wait_dl_d {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued_old = mk_ms_task(2, B256::repeat_byte(0xf2), Arc::clone(&snap_a), now_d);
+        let queued_old_cancel = Arc::clone(&queued_old.cancel_token);
+        disp_d.dispatch_task(queued_old);
+        disp_d.cancel_old_epoch_tasks(2);
+        assert!(
+            queued_old_cancel.load(Ordering::Acquire),
+            "cancel_old_epoch_tasks MUST drain and cancel queued independent FIFO items!"
+        );
+        eval_d.release_first.store(true, Ordering::Release);
+        disp_d.drain_all_on_eof().await;
+        assert_eq!(
+            eval_d
+                .executed_hashes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_slice(),
+            &[B256::repeat_byte(0xf1)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_3_servo_mev_blocker_and_claim_execute_while_state_stream_active_and_public_mempool_sheds_r29(
+    ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        use mev_contracts::SystemClock;
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+        let topo = StaticTopology::build(1, "p0-3-indep-ss", B256::repeat_byte(0xd2), Vec::new());
+        let init = mk_snap_at(Arc::clone(&topo), 950, 0x10, 0, 0);
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        struct IndependentWhileStateStreamEvaluator {
+            ss_started: AtomicBool,
+            release_ss: AtomicBool,
+            ss_active: AtomicUsize,
+            ss_completed: AtomicUsize,
+            servo_orders: Mutex<Vec<String>>,
+            mev_blocker_hashes: Mutex<Vec<B256>>,
+            claim_ids: Mutex<Vec<String>>,
+            indep_ran_while_ss_active: AtomicUsize,
+            mempool_ran_total: AtomicUsize,
+            mempool_ran_while_ss_active: AtomicUsize,
+        }
+
+        impl OpportunityEvaluator for IndependentWhileStateStreamEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                match task.source {
+                    OpportunitySource::BlockScan => Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: None,
+                    }),
+                    OpportunitySource::StateStream => {
+                        self.ss_active.fetch_add(1, Ordering::AcqRel);
+                        self.ss_started.store(true, Ordering::Release);
+                        let dl = Instant::now() + Duration::from_secs(3);
+                        while !self.release_ss.load(Ordering::Acquire) && Instant::now() < dl {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        self.ss_active.fetch_sub(1, Ordering::AcqRel);
+                        self.ss_completed.fetch_add(1, Ordering::AcqRel);
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::Servo => {
+                        if self.ss_active.load(Ordering::Acquire) > 0 {
+                            self.indep_ran_while_ss_active
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        if let Some(OrderflowPayload::Servo { order_id, .. }) =
+                            task.victim_context.as_ref()
+                        {
+                            self.servo_orders
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(order_id.clone());
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::MevBlocker => {
+                        assert_eq!(
+                            task.tier,
+                            HotPoolTier::HighPriority,
+                            "P0-3: MevBlocker dispatched via independent FIFO queue must not carry BestEffortMempool tier"
+                        );
+                        if self.ss_active.load(Ordering::Acquire) > 0 {
+                            self.indep_ran_while_ss_active
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        if let Some(OrderflowPayload::MevBlocker { tx_hash, .. }) =
+                            task.victim_context.as_ref()
+                        {
+                            self.mev_blocker_hashes
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(*tx_hash);
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::Claim => {
+                        assert_eq!(
+                            task.tier,
+                            HotPoolTier::HighPriority,
+                            "P0-3: Claim dispatched via independent FIFO queue must not carry BestEffortMempool tier"
+                        );
+                        if self.ss_active.load(Ordering::Acquire) > 0 {
+                            self.indep_ran_while_ss_active
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        if let Some(OrderflowPayload::Claim { claim_id, .. }) =
+                            task.victim_context.as_ref()
+                        {
+                            self.claim_ids
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(claim_id.clone());
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::PublicMempool => {
+                        self.mempool_ran_total.fetch_add(1, Ordering::AcqRel);
+                        if self.ss_active.load(Ordering::Acquire) > 0 {
+                            self.mempool_ran_while_ss_active
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::MevShare => Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: None,
+                    }),
+                }
+            }
+        }
+
+        let evaluator = Arc::new(IndependentWhileStateStreamEvaluator {
+            ss_started: AtomicBool::new(false),
+            release_ss: AtomicBool::new(false),
+            ss_active: AtomicUsize::new(0),
+            ss_completed: AtomicUsize::new(0),
+            servo_orders: Mutex::new(Vec::new()),
+            mev_blocker_hashes: Mutex::new(Vec::new()),
+            claim_ids: Mutex::new(Vec::new()),
+            indep_ran_while_ss_active: AtomicUsize::new(0),
+            mempool_ran_total: AtomicUsize::new(0),
+            mempool_ran_while_ss_active: AtomicUsize::new(0),
+        });
+
+        let mb_h1 = B256::repeat_byte(0x71);
+        let mb_h2 = B256::repeat_byte(0x72);
+        let (block_tx, block_rx) = mpsc::channel::<BlockEvent>(16);
+        let (of_tx, of_rx) = mpsc::channel::<OrderflowEvent>(128);
+        let clk_p = Arc::clone(&clock);
+        let eval_p = Arc::clone(&evaluator);
+
+        let producer = tokio::spawn(async move {
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(951, 0x21, 0x10),
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 1,
+                    received_at_ms: clk_p.now_unix_ms(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // Start StateStream(bombora) and wait until it is deterministically ACTIVE!
+            let _ = of_tx
+                .send(mk_ss_orderflow_event("bombora", 1, 952, clk_p.now_unix_ms()))
+                .await;
+            let dl_ss = Instant::now() + Duration::from_secs(2);
+            while !eval_p.ss_started.load(Ordering::Acquire) && Instant::now() < dl_ss {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(eval_p.ss_started.load(Ordering::Acquire));
+
+            // WHILE StateStream is actively running (NOT released yet!), emit:
+            // - 2 distinct Servo orders,
+            // - 2 distinct MevBlocker victims,
+            // - 2 distinct Claim opportunities,
+            // - 30 PublicMempool flood txs!
+            let now = clk_p.now_unix_ms();
+            for (seq, oid) in [(1u64, "servo-a"), (2u64, "servo-b")] {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::Servo,
+                        stream_name: "servo".into(),
+                        tier: OrderflowStreamKind::Servo.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(952),
+                        received_at_ms: now,
+                        payload: OrderflowPayload::Servo {
+                            order_id: oid.into(),
+                            target_block: 952,
+                            raw_payload: "{}".into(),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+            for (seq, h) in [(1u64, mb_h1), (2u64, mb_h2)] {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::MevBlocker,
+                        stream_name: "mev-blocker".into(),
+                        tier: OrderflowStreamKind::MevBlocker.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(952),
+                        received_at_ms: now,
+                        payload: OrderflowPayload::MevBlocker {
+                            tx_hash: h,
+                            hint_json: "{}".into(),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+            for (seq, cid) in [(1u64, "claim-a"), (2u64, "claim-b")] {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::Claim,
+                        stream_name: "claim".into(),
+                        tier: OrderflowStreamKind::Claim.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(952),
+                        received_at_ms: now,
+                        payload: OrderflowPayload::Claim {
+                            claim_id: cid.into(),
+                            target_contract: CLAIM_TARGET,
+                            target_block: 952,
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+            for seq in 1..=30u64 {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(952),
+                        received_at_ms: now,
+                        payload: OrderflowPayload::PublicMempool {
+                            tx_hash: B256::repeat_byte((seq & 0xff) as u8),
+                            from: Address::repeat_byte(0x01),
+                            to: Some(POOL_A),
+                            raw_tx: Bytes::from_static(&[0x02, 0xf8]),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+
+            // Wait until ALL 6 independent tasks (2 Servo + 2 MevBlocker + 2 Claim) complete
+            // WHILE StateStream is STILL actively running!
+            let dl_indep = Instant::now() + Duration::from_secs(2);
+            while eval_p.indep_ran_while_ss_active.load(Ordering::Acquire) < 6
+                && Instant::now() < dl_indep
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // Give the ingress loop a tiny moment to drain the 30 PublicMempool events while SS is active.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Now release StateStream and terminate feeds cleanly.
+            eval_p.release_ss.store(true, Ordering::Release);
+            let dl_done = Instant::now() + Duration::from_secs(2);
+            while eval_p.ss_completed.load(Ordering::Acquire) < 1 && Instant::now() < dl_done {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            let _ = block_tx
+                .send(BlockEvent::EndOfStream {
+                    reason: "p0_3_done".into(),
+                })
+                .await;
+            drop(block_tx);
+            drop(of_tx);
+        });
+
+        let mock_sink = Arc::new(MockWaveSink {
+            tag: AtomicUsize::new(0),
+        });
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Live,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock),
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: block_rx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: of_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::clone(&mock_sink) as Arc<dyn WaveSink>,
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+
+        let _summary = core
+            .run_until_complete_with_shared_evaluator(Arc::clone(&evaluator))
+            .await
+            .expect("P0-3 live run must succeed");
+        producer.await.expect("producer joined");
+
+        assert_eq!(evaluator.ss_completed.load(Ordering::Acquire), 1);
+        assert_eq!(
+            evaluator
+                .servo_orders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_slice(),
+            &["servo-a".to_string(), "servo-b".to_string()],
+            "Servo distinct orders MUST all execute cleanly in FIFO order while StateStream is active"
+        );
+        assert_eq!(
+            evaluator
+                .mev_blocker_hashes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_slice(),
+            &[mb_h1, mb_h2],
+            "MevBlocker MUST NOT be dropped while StateStream is active and MUST execute in FIFO order"
+        );
+        assert_eq!(
+            evaluator
+                .claim_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_slice(),
+            &["claim-a".to_string(), "claim-b".to_string()],
+            "Claim MUST NOT be dropped while StateStream is active and MUST execute in FIFO order"
+        );
+        assert_eq!(
+            evaluator.indep_ran_while_ss_active.load(Ordering::Acquire),
+            6,
+            "All 6 Servo/MevBlocker/Claim tasks MUST execute even while StateStream is active!"
+        );
+        assert_eq!(
+            evaluator.mempool_ran_while_ss_active.load(Ordering::Acquire),
+            0,
+            "R-29 VIOLATION: PublicMempool MUST STILL shed whenever StateStream is active!"
+        );
+        assert_eq!(
+            evaluator.mempool_ran_total.load(Ordering::Acquire),
+            0,
+            "R-29 VIOLATION: PublicMempool flood during active StateStream MUST be dropped!"
+        );
+
+        // Verify explicit `MockWaveSink::submit_wave_with_context` through `&dyn WaveSink`.
+        let dyn_sink: &dyn WaveSink = mock_sink.as_ref();
+        let now_ms = clock.now_unix_ms();
+        let disp = dyn_sink.submit_wave_with_context(
+            &WaveCandidate {
+                stream_name: "mev-blocker".into(),
+                connection_epoch: 1,
+                seq: 1,
+                target_block: 952,
+                parent_block: 951,
+                head_hash: B256::repeat_byte(0x21),
+                graph_generation: 1,
+                execution_epoch: 1,
+                logical_replacement_uuid: "uuid-1".into(),
+                cancel_gen: 0,
+                revision: 1,
+                wave_index: 0,
+                edge_ids: Vec::new(),
+                executor_address: Address::repeat_byte(0xee),
+                profit_token: WETH,
+                gross_profit_wei: U256::from(1_000u64),
+                net_profit_wei: U256::from(900u64),
+                coinbase_bid_wei: U256::from(100u64),
+                gas_limit: 200_000,
+                max_fee_per_gas_wei: 10_000_000_000,
+                max_priority_fee_per_gas_wei: 1_000_000_000,
+                nonce: 1,
+                calldata: Bytes::from_static(&[0x16]),
+                pinned_venue_versions: Vec::new(),
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: now_ms + 500,
+                frame_deadline_ms: now_ms + 500,
+                received_at_ms: now_ms,
+                eval_started_at_ms: now_ms,
+            },
+            &mev_contracts::SubmissionContext::default(),
+            clock.as_ref(),
+        );
+        assert_eq!(disp.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(mock_sink.tag.load(Ordering::Acquire), 1);
     }
 }

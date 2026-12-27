@@ -369,6 +369,8 @@ pub struct DryRunWaveSink {
     followup: Option<Arc<SubmissionFollowup>>,
     order_state: Mutex<SubmitterOrderState>,
     revocations: Mutex<Vec<RevokeOrReplaceRequest>>,
+    last_submission_context: Mutex<Option<SubmissionContext>>,
+    submission_contexts: Mutex<BTreeMap<String, SubmissionContext>>,
 }
 
 impl DryRunWaveSink {
@@ -392,6 +394,8 @@ impl DryRunWaveSink {
             followup: None,
             order_state: Mutex::new(SubmitterOrderState::new()),
             revocations: Mutex::new(Vec::new()),
+            last_submission_context: Mutex::new(None),
+            submission_contexts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -427,6 +431,21 @@ impl DryRunWaveSink {
 
     pub fn active_orders(&self) -> Vec<ActiveSubmittedOrder> {
         lock_unpoisoned(&self.order_state).active_orders()
+    }
+
+    /// Returns the most recent [`SubmissionContext`] passed to [`Self::submit_wave_with_context`] (`P0-6`).
+    pub fn last_submission_context(&self) -> Option<SubmissionContext> {
+        lock_unpoisoned(&self.last_submission_context).clone()
+    }
+
+    /// Returns the stored [`SubmissionContext`] for `logical_replacement_uuid`, if recorded (`P0-6`).
+    pub fn stored_submission_context(
+        &self,
+        logical_replacement_uuid: &str,
+    ) -> Option<SubmissionContext> {
+        lock_unpoisoned(&self.submission_contexts)
+            .get(logical_replacement_uuid)
+            .cloned()
     }
 
     fn dry_run_signer_address(&self) -> Address {
@@ -480,31 +499,16 @@ impl DryRunWaveSink {
         let signer = self.dry_run_signer_address();
         lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
     }
-}
 
-impl WaveSink for DryRunWaveSink {
-    fn channel_kind(&self) -> WaveChannelKind {
-        WaveChannelKind::DryRun
-    }
-
-    fn validate_quote_dependencies(
-        &self,
-        req: &QuoteDependencyCheckRequest,
-    ) -> QuoteDependencyCheckResult {
-        self.quote_validator.validate(req)
-    }
-
-    fn sign_wave(
+    /// Explicit dry-run submission path preserving [`SubmissionContext`] (`P0-6`).
+    pub fn submit_wave_with_context(
         &self,
         candidate: &WaveCandidate,
+        ctx: &SubmissionContext,
         clock: &dyn RuntimeClock,
-    ) -> Result<SignedWavePayload, String> {
-        let signer = self.dry_run_signer_address();
-        let nonce = lock_unpoisoned(&self.order_state).try_allocate_nonce(signer, candidate, false)?;
-        self.sign_dry_run_candidate(candidate, nonce, clock)
-    }
+    ) -> WaveDisposition {
+        *lock_unpoisoned(&self.last_submission_context) = Some(ctx.clone());
 
-    fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
         let pre_sign_ms = clock.now_unix_ms();
         let pre_check =
             self.validate_quote_dependencies(&build_dep_check_request(candidate, pre_sign_ms));
@@ -654,6 +658,14 @@ impl WaveSink for DryRunWaveSink {
             (gen, rev)
         };
 
+        {
+            let mut ctxs = lock_unpoisoned(&self.submission_contexts);
+            if ctxs.len() >= 4_096 && !ctxs.contains_key(&candidate.logical_replacement_uuid) {
+                let _ = ctxs.pop_first();
+            }
+            ctxs.insert(candidate.logical_replacement_uuid.clone(), ctx.clone());
+        }
+
         WaveDisposition {
             stream_name: candidate.stream_name.clone(),
             connection_epoch: candidate.connection_epoch,
@@ -671,6 +683,42 @@ impl WaveSink for DryRunWaveSink {
             reason: None,
             remote_order_unknown: false,
         }
+    }
+}
+
+impl WaveSink for DryRunWaveSink {
+    fn channel_kind(&self) -> WaveChannelKind {
+        WaveChannelKind::DryRun
+    }
+
+    fn validate_quote_dependencies(
+        &self,
+        req: &QuoteDependencyCheckRequest,
+    ) -> QuoteDependencyCheckResult {
+        self.quote_validator.validate(req)
+    }
+
+    fn sign_wave(
+        &self,
+        candidate: &WaveCandidate,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SignedWavePayload, String> {
+        let signer = self.dry_run_signer_address();
+        let nonce = lock_unpoisoned(&self.order_state).try_allocate_nonce(signer, candidate, false)?;
+        self.sign_dry_run_candidate(candidate, nonce, clock)
+    }
+
+    fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
+        self.submit_wave_with_context(candidate, &SubmissionContext::default(), clock)
+    }
+
+    fn submit_wave_with_context(
+        &self,
+        candidate: &WaveCandidate,
+        ctx: &SubmissionContext,
+        clock: &dyn RuntimeClock,
+    ) -> WaveDisposition {
+        DryRunWaveSink::submit_wave_with_context(self, candidate, ctx, clock)
     }
 
     fn revoke_or_replace(
@@ -701,6 +749,7 @@ impl WaveSink for DryRunWaveSink {
             });
         } else {
             st.mark_revoked(&req.logical_replacement_uuid, req.cancel_gen, false);
+            lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
         }
         Ok(RevokeOrReplaceOutcome::DryRunRecorded)
     }
@@ -3222,4 +3271,165 @@ async fn dispatch_http_requests(
         }
     }
     outcomes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Bytes;
+    use mev_contracts::VirtualClock;
+
+    const TEST_ANVIL_PK_0: &str =
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    fn sample_dry_run_safety_config() -> LiveSafetyConfig {
+        LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: true,
+            broadcast_enabled: false,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000u128),
+            require_pending_bounded_live_session: false,
+            require_coinbase_tipper_deployed: false,
+            enforce_standing_position_safety: false,
+            require_trusted_metadata_for_wave: false,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: Address::repeat_byte(0x22),
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-dryrun-ctx-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        }
+    }
+
+    fn sample_candidate(uuid: &str, seq: u64, now_ms: u64) -> WaveCandidate {
+        WaveCandidate {
+            stream_name: "mev-share".to_string(),
+            connection_epoch: 1,
+            seq,
+            target_block: 26_708_700,
+            parent_block: 26_708_699,
+            head_hash: B256::repeat_byte(0xaa),
+            graph_generation: 1,
+            execution_epoch: 1,
+            logical_replacement_uuid: uuid.to_string(),
+            cancel_gen: 0,
+            revision: 1,
+            wave_index: 0,
+            edge_ids: vec!["e1".to_string(), "e2".to_string()],
+            executor_address: Address::repeat_byte(0x11),
+            profit_token: Address::repeat_byte(0xc0),
+            gross_profit_wei: U256::from(25_000_000_000_000_000u128),
+            net_profit_wei: U256::from(5_000_000_000_000_000u128),
+            coinbase_bid_wei: U256::from(19_000_000_000_000_000u128),
+            gas_limit: 300_000,
+            max_fee_per_gas_wei: 20_000_000_000,
+            max_priority_fee_per_gas_wei: 1_000_000_000,
+            nonce: 0,
+            calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            pinned_venue_versions: vec![("v1".to_string(), 1)],
+            shared_state_versions: Vec::new(),
+            quote_expiry_ms: now_ms.saturating_add(10_000),
+            frame_deadline_ms: now_ms.saturating_add(5_000),
+            received_at_ms: now_ms,
+            eval_started_at_ms: now_ms,
+        }
+    }
+
+    #[test]
+    fn p0_6_dry_run_wave_sink_preserves_submission_context_via_dyn_wave_sink() {
+        let now_ms = 1_798_000_123_456u64;
+        let clock = VirtualClock::new(now_ms);
+        let sink = DryRunWaveSink::new(1, TEST_ANVIL_PK_0, sample_dry_run_safety_config());
+        let dyn_sink: &dyn WaveSink = &sink;
+
+        assert_eq!(sink.last_submission_context(), None);
+
+        let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc, 0xdd]);
+        let victim_hash = B256::repeat_byte(0xef);
+        let explicit_ctx = SubmissionContext {
+            victim_raw_txs: vec![victim_raw.clone()],
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
+            requires_victim_context: true,
+        };
+
+        let cand1 = sample_candidate("dryrun:p0-6:w1", 1, now_ms);
+        let disp1 = dyn_sink.submit_wave_with_context(&cand1, &explicit_ctx, &clock);
+        assert_eq!(disp1.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(disp1.first_wave_ready_at_ms, Some(now_ms));
+        assert!(disp1.signed_tx_hash.is_some());
+
+        // P0-6: `&dyn WaveSink::submit_wave_with_context` MUST retain exact SubmissionContext!
+        assert_eq!(sink.last_submission_context(), Some(explicit_ctx.clone()));
+        assert_eq!(
+            sink.stored_submission_context(&cand1.logical_replacement_uuid),
+            Some(explicit_ctx.clone())
+        );
+
+        // `submit_wave` delegates cleanly to `submit_wave_with_context` with default context,
+        // without clobbering `cand1`'s stored context.
+        let cand2 = sample_candidate("dryrun:p0-6:w2", 2, now_ms);
+        let disp2 = dyn_sink.submit_wave(&cand2, &clock);
+        assert_eq!(disp2.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            sink.last_submission_context(),
+            Some(SubmissionContext::default())
+        );
+        assert_eq!(
+            sink.stored_submission_context(&cand1.logical_replacement_uuid),
+            Some(explicit_ctx.clone())
+        );
+        assert_eq!(
+            sink.stored_submission_context(&cand2.logical_replacement_uuid),
+            Some(SubmissionContext::default())
+        );
+
+        // Wave 2 replacement preserves stored SubmissionContext; pure revocation removes it.
+        let repl_signed = dyn_sink
+            .sign_wave(&cand1, &clock)
+            .expect("sign replacement");
+        let repl_out = dyn_sink
+            .revoke_or_replace(
+                &RevokeOrReplaceRequest {
+                    stream_name: cand1.stream_name.clone(),
+                    target_block: cand1.target_block,
+                    logical_replacement_uuid: cand1.logical_replacement_uuid.clone(),
+                    cancel_gen: 0,
+                    reason: "wave2_replace".to_string(),
+                    revoked_venue_keys: Vec::new(),
+                    replacement: Some(repl_signed),
+                    requested_at_ms: now_ms + 10,
+                },
+                &clock,
+            )
+            .expect("replacement recorded");
+        assert_eq!(repl_out, RevokeOrReplaceOutcome::DryRunRecorded);
+        assert_eq!(
+            sink.stored_submission_context(&cand1.logical_replacement_uuid),
+            Some(explicit_ctx)
+        );
+
+        let rev_out = dyn_sink
+            .revoke_or_replace(
+                &RevokeOrReplaceRequest {
+                    stream_name: cand1.stream_name.clone(),
+                    target_block: cand1.target_block,
+                    logical_replacement_uuid: cand1.logical_replacement_uuid.clone(),
+                    cancel_gen: 1,
+                    reason: "venue_withdrawn".to_string(),
+                    revoked_venue_keys: vec!["v1".to_string()],
+                    replacement: None,
+                    requested_at_ms: now_ms + 20,
+                },
+                &clock,
+            )
+            .expect("revoke recorded");
+        assert_eq!(rev_out, RevokeOrReplaceOutcome::DryRunRecorded);
+        assert_eq!(
+            sink.stored_submission_context(&cand1.logical_replacement_uuid),
+            None
+        );
+    }
 }

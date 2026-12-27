@@ -4,11 +4,8 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
-#[cfg(test)]
-use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use mev_contracts::clock::RuntimeClock;
 use num_bigint::BigUint;
@@ -489,6 +486,12 @@ pub struct FrozenClosureTable {
     /// stored directly inside `FrozenClosureTable` so every block cutover & `R-22` self-heal rebuild
     /// starts with a fresh empty cache (zero cross-block or reorg staleness).
     base_deep_cache: RwLock<FxHashMap<u32, Arc<BaseDeepTargetBounds>>>,
+    /// Cancel-safe per-`(target_u, need_ub4)` single-flight coordination (`P1-1 ①`) so concurrent
+    /// State-Stream threads missing on the same `(target_u, need_ub4)` compute `base_ub3`/`base_ub4`
+    /// exactly once and share the resulting `Arc<BaseDeepTargetBounds>`.
+    base_deep_inflight: Mutex<FxHashMap<(u32, bool), Arc<InFlightBaseDeep>>>,
+    /// Counts actual `base_ub3`/`base_ub4` compute executions on cache misses/upgrades.
+    base_deep_compute_count: AtomicU64,
 }
 
 impl FrozenClosureTable {
@@ -498,8 +501,15 @@ impl FrozenClosureTable {
     }
 
     #[inline]
-    pub(crate) fn hub_tokens(&self) -> &[u32] {
+    pub fn hub_tokens(&self) -> &[u32] {
         &self.hub_tokens
+    }
+
+    /// Returns the number of actual `BaseDeepTargetBounds` (`base_ub3`/`base_ub4`) compute
+    /// executions performed on this `FrozenClosureTable`.
+    #[inline]
+    pub fn base_deep_compute_count(&self) -> u64 {
+        self.base_deep_compute_count.load(AtomicOrdering::Relaxed)
     }
 
     #[inline]
@@ -1070,6 +1080,8 @@ impl FrozenClosureTable {
                 pair_map: FxHashMap::default(),
                 precomputed_ub2: FxHashMap::default(),
                 base_deep_cache: RwLock::new(FxHashMap::default()),
+                base_deep_inflight: Mutex::new(FxHashMap::default()),
+                base_deep_compute_count: AtomicU64::new(0),
             });
         }
 
@@ -2043,6 +2055,8 @@ impl FrozenClosureTable {
             pair_map,
             precomputed_ub2,
             base_deep_cache: RwLock::new(FxHashMap::default()),
+            base_deep_inflight: Mutex::new(FxHashMap::default()),
+            base_deep_compute_count: AtomicU64::new(0),
         })
     }
 
@@ -3151,7 +3165,7 @@ impl FrozenClosureTable {
 /// indexed by compact `FrozenClosureTable::live_tok_id` (`0..live_tok_count`, ~6k–10k on mainnet =
 /// ~96–160 KB per target, fitting in L2 cache). Stored directly inside `FrozenClosureTable::base_deep_cache`
 /// so every block cutover & `R-22` self-heal rebuild starts cleanly with an empty cache.
-struct BaseDeepTargetBounds {
+pub struct BaseDeepTargetBounds {
     /// Exact pure-`f64` base 3-hop reverse bound `base_ub3(x -> u)` indexed by `live_tok_id[x]`.
     base_ub3: Vec<f64>,
     /// Exact pure-`f64` base 4-hop reverse bound `base_ub4(x -> u)` indexed by `live_tok_id[x]`.
@@ -3161,6 +3175,26 @@ struct BaseDeepTargetBounds {
 }
 
 impl BaseDeepTargetBounds {
+    #[inline]
+    pub fn max_base_ub3(&self) -> f64 {
+        self.max_base_ub3
+    }
+
+    #[inline]
+    pub fn max_base_ub4(&self) -> f64 {
+        self.max_base_ub4
+    }
+
+    #[inline]
+    pub fn base_ub3(&self) -> &[f64] {
+        &self.base_ub3
+    }
+
+    #[inline]
+    pub fn base_ub4(&self) -> Option<&[f64]> {
+        self.base_ub4.as_deref()
+    }
+
     #[inline]
     fn ub3_of(&self, table: &FrozenClosureTable, tok: u32) -> f64 {
         let lid = table.live_tok_id(tok);
@@ -3181,6 +3215,83 @@ impl BaseDeepTargetBounds {
             u4[lid as usize]
         } else {
             0.0
+        }
+    }
+}
+
+struct InFlightBaseDeepState {
+    done: bool,
+    result: Option<Arc<BaseDeepTargetBounds>>,
+}
+
+struct InFlightBaseDeep {
+    state: Mutex<InFlightBaseDeepState>,
+    cvar: Condvar,
+}
+
+impl InFlightBaseDeep {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightBaseDeepState {
+                done: false,
+                result: None,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+/// Drop guard guaranteeing cancel- and panic-safe single-flight cleanup: on early return (`?` from
+/// cancel/deadline/memory abort) or panic unwind, removes the `(target_u, need_ub4)` entry from
+/// `base_deep_inflight`, marks completion with `None` (never poisoning `base_deep_cache`), and wakes
+/// all waiting followers via `notify_all()` so a surviving follower cleanly takes over leadership.
+struct InFlightBaseDeepGuard<'a> {
+    table: &'a FrozenClosureTable,
+    key: (u32, bool),
+    flight: Arc<InFlightBaseDeep>,
+    result: Option<Arc<BaseDeepTargetBounds>>,
+    finished: bool,
+}
+
+impl<'a> InFlightBaseDeepGuard<'a> {
+    fn finish(mut self, result: Option<Arc<BaseDeepTargetBounds>>) {
+        self.result = result;
+        self.complete();
+        self.finished = true;
+    }
+
+    fn complete(&mut self) {
+        {
+            let mut inflight = self
+                .table
+                .base_deep_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inflight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                inflight.remove(&self.key);
+            }
+        }
+        {
+            let mut st = self
+                .flight
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.result = self.result.take();
+            st.done = true;
+        }
+        self.flight.cvar.notify_all();
+    }
+}
+
+impl Drop for InFlightBaseDeepGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete();
+            self.finished = true;
         }
     }
 }
@@ -3246,71 +3357,19 @@ impl FrozenClosureTable {
         Some((base_ub4, max_base_ub4))
     }
 
-    /// Lazily build and cache per-block exact pure-`f64` base-graph 3-hop & 4-hop reverse bounds
-    /// (`BaseDeepTargetBounds`) for `target_u` directly inside `self.base_deep_cache`.
+    /// Compute exact pure-`f64` `base_ub3` (length `live_tok_count`) for `target_u`.
+    /// Returns `None` on cancel/deadline/memory abort.
     #[allow(clippy::too_many_arguments)]
-    fn get_or_build_base_deep_bounds(
+    fn compute_base_ub3(
         &self,
         target_u: u32,
-        need_ub4: bool,
         cancel_flag: Option<&AtomicBool>,
         deadline_at_ms: f64,
         deadline_hit_flag: &AtomicBool,
         clock: Option<&dyn RuntimeClock>,
         memory_limit_hit_flag: &AtomicBool,
-    ) -> Option<Arc<BaseDeepTargetBounds>> {
-        // Fast lock-free-style read check (~20ns hit on frames 2..120 of the block!).
-        let existing_opt = self
-            .base_deep_cache
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(&target_u).cloned());
-        if let Some(ref existing) = existing_opt {
-            if !need_ub4 || existing.base_ub4.is_some() {
-                return Some(Arc::clone(existing));
-            }
-            // Upgrade an existing `ub3`-only entry by computing `base_ub4` once without redoing `base_ub3`.
-            let (u4, max4) = self.compute_base_ub4_from_ub3(
-                &existing.base_ub3,
-                cancel_flag,
-                deadline_at_ms,
-                deadline_hit_flag,
-                clock,
-                memory_limit_hit_flag,
-            )?;
-            let upgraded = Arc::new(BaseDeepTargetBounds {
-                base_ub3: existing.base_ub3.clone(),
-                base_ub4: Some(u4),
-                max_base_ub3: existing.max_base_ub3,
-                max_base_ub4: max4,
-            });
-            if let Ok(mut guard) = self.base_deep_cache.write() {
-                if guard.get(&target_u).is_none_or(|cur| cur.base_ub4.is_none()) {
-                    guard.insert(target_u, Arc::clone(&upgraded));
-                } else if let Some(cur) = guard.get(&target_u) {
-                    return Some(Arc::clone(cur));
-                }
-            }
-            return Some(upgraded);
-        }
-
+    ) -> Option<(Vec<f64>, f64)> {
         let live_n = self.live_tok_count;
-        if live_n == 0 || (target_u as usize) >= self.tokens_len || self.in_pairs_of(target_u).is_empty()
-        {
-            let empty = Arc::new(BaseDeepTargetBounds {
-                base_ub3: vec![0.0_f64; live_n],
-                base_ub4: need_ub4.then(|| vec![0.0_f64; live_n]),
-                max_base_ub3: 0.0,
-                max_base_ub4: 0.0,
-            });
-            if let Ok(mut guard) = self.base_deep_cache.write() {
-                if guard.len() < BASE_DEEP_CACHE_MAX_ENTRIES || guard.contains_key(&target_u) {
-                    guard.entry(target_u).or_insert_with(|| Arc::clone(&empty));
-                }
-            }
-            return Some(empty);
-        }
-
         let mut ticks = 0u32;
         let check_abort = |ticks: &mut u32| -> bool {
             *ticks = ticks.wrapping_add(1);
@@ -3491,38 +3550,219 @@ impl FrozenClosureTable {
                 }
             }
         }
+        Some((base_ub3, max_base_ub3))
+    }
 
-        let (base_ub4, max_base_ub4) = if need_ub4 {
-            let (u4, max4) = self.compute_base_ub4_from_ub3(
-                &base_ub3,
-                cancel_flag,
-                deadline_at_ms,
-                deadline_hit_flag,
-                clock,
-                memory_limit_hit_flag,
-            )?;
-            (Some(u4), max4)
-        } else {
-            (None, 0.0)
-        };
-
-        let built = Arc::new(BaseDeepTargetBounds {
-            base_ub3,
-            base_ub4,
-            max_base_ub3,
-            max_base_ub4,
-        });
-        if let Ok(mut guard) = self.base_deep_cache.write() {
-            if let Some(cur) = guard.get(&target_u) {
-                if !need_ub4 || cur.base_ub4.is_some() {
-                    return Some(Arc::clone(cur));
-                }
-                guard.insert(target_u, Arc::clone(&built));
-            } else if guard.len() < BASE_DEEP_CACHE_MAX_ENTRIES {
-                guard.insert(target_u, Arc::clone(&built));
+    /// Lazily build and cache per-block exact pure-`f64` base-graph 3-hop & 4-hop reverse bounds
+    /// (`BaseDeepTargetBounds`) for `target_u` directly inside `self.base_deep_cache`, using
+    /// cancel- and panic-safe per-`(target_u, need_ub4)` single-flight coordination (`P1-1 ①`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_base_deep_bounds(
+        &self,
+        target_u: u32,
+        need_ub4: bool,
+        cancel_flag: Option<&AtomicBool>,
+        deadline_at_ms: f64,
+        deadline_hit_flag: &AtomicBool,
+        clock: Option<&dyn RuntimeClock>,
+        memory_limit_hit_flag: &AtomicBool,
+    ) -> Option<Arc<BaseDeepTargetBounds>> {
+        // Fast read-lock hit (~20ns on frames 2..120 of the block!).
+        if let Some(existing) = self
+            .base_deep_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&target_u).cloned())
+        {
+            if !need_ub4 || existing.base_ub4.is_some() {
+                return Some(existing);
             }
         }
-        Some(built)
+
+        let live_n = self.live_tok_count;
+        if live_n == 0
+            || (target_u as usize) >= self.tokens_len
+            || self.in_pairs_of(target_u).is_empty()
+        {
+            let empty = Arc::new(BaseDeepTargetBounds {
+                base_ub3: vec![0.0_f64; live_n],
+                base_ub4: need_ub4.then(|| vec![0.0_f64; live_n]),
+                max_base_ub3: 0.0,
+                max_base_ub4: 0.0,
+            });
+            if let Ok(mut guard) = self.base_deep_cache.write() {
+                if let Some(cur) = guard.get(&target_u) {
+                    if !need_ub4 || cur.base_ub4.is_some() {
+                        return Some(Arc::clone(cur));
+                    }
+                    guard.insert(target_u, Arc::clone(&empty));
+                } else if guard.len() < BASE_DEEP_CACHE_MAX_ENTRIES {
+                    guard.insert(target_u, Arc::clone(&empty));
+                }
+            }
+            return Some(empty);
+        }
+
+        let caller_aborted = || -> bool {
+            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                || deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+            {
+                return true;
+            }
+            if deadline_expired_with_clock(deadline_at_ms, clock) {
+                deadline_hit_flag.store(true, AtomicOrdering::Relaxed);
+                return true;
+            }
+            false
+        };
+
+        let flight_key = (target_u, need_ub4);
+
+        loop {
+            if caller_aborted() {
+                return None;
+            }
+
+            // Strict lock order: `base_deep_inflight` -> `base_deep_cache` (read).
+            // Re-checking `base_deep_cache` under `base_deep_inflight` closes the race window
+            // where a leader inserts into `base_deep_cache` and removes itself from
+            // `base_deep_inflight` between our fast-path check and mutex acquisition.
+            let (flight_to_wait, existing_for_upgrade, leader_flight) = {
+                let mut inflight = self
+                    .base_deep_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+
+                let existing_opt = self
+                    .base_deep_cache
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.get(&target_u).cloned());
+                if let Some(ref existing) = existing_opt {
+                    if !need_ub4 || existing.base_ub4.is_some() {
+                        return Some(Arc::clone(existing));
+                    }
+                }
+
+                if let Some(existing_flight) = inflight.get(&flight_key) {
+                    (Some(Arc::clone(existing_flight)), None, None)
+                } else {
+                    let flight = Arc::new(InFlightBaseDeep::new());
+                    inflight.insert(flight_key, Arc::clone(&flight));
+                    (None, existing_opt, Some(flight))
+                }
+            };
+
+            // Follower path: wait for the leader's result; if our own cancel/deadline trips while
+            // waiting, return `None` cleanly without aborting the leader.
+            if let Some(flight) = flight_to_wait {
+                let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if caller_aborted() {
+                        return None;
+                    }
+                    if st.done {
+                        if let Some(res) = st.result.as_ref() {
+                            return Some(Arc::clone(res));
+                        }
+                        // Leader aborted or panicked without publishing; retry outer loop so a
+                        // surviving follower cleanly takes over leadership.
+                        break;
+                    }
+                    let (next_st, _) = flight
+                        .cvar
+                        .wait_timeout(st, Duration::from_micros(200))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next_st;
+                }
+                continue;
+            }
+
+            // Leader path: install Drop guard immediately so any early return (`?`) or panic
+            // removes the inflight entry and notifies all followers with `None`.
+            let leader_flight = leader_flight.expect("leader_flight present on leader path");
+            let guard = InFlightBaseDeepGuard {
+                table: self,
+                key: flight_key,
+                flight: leader_flight,
+                result: None,
+                finished: false,
+            };
+
+            self.base_deep_compute_count
+                .fetch_add(1, AtomicOrdering::Relaxed);
+
+            let built = if let Some(existing) = existing_for_upgrade {
+                // Upgrade an existing `ub3`-only entry by computing `base_ub4` once without
+                // redoing `base_ub3`.
+                let (u4, max4) = self.compute_base_ub4_from_ub3(
+                    &existing.base_ub3,
+                    cancel_flag,
+                    deadline_at_ms,
+                    deadline_hit_flag,
+                    clock,
+                    memory_limit_hit_flag,
+                )?;
+                Arc::new(BaseDeepTargetBounds {
+                    base_ub3: existing.base_ub3.clone(),
+                    base_ub4: Some(u4),
+                    max_base_ub3: existing.max_base_ub3,
+                    max_base_ub4: max4,
+                })
+            } else {
+                let (base_ub3, max_base_ub3) = self.compute_base_ub3(
+                    target_u,
+                    cancel_flag,
+                    deadline_at_ms,
+                    deadline_hit_flag,
+                    clock,
+                    memory_limit_hit_flag,
+                )?;
+                let (base_ub4, max_base_ub4) = if need_ub4 {
+                    let (u4, max4) = self.compute_base_ub4_from_ub3(
+                        &base_ub3,
+                        cancel_flag,
+                        deadline_at_ms,
+                        deadline_hit_flag,
+                        clock,
+                        memory_limit_hit_flag,
+                    )?;
+                    (Some(u4), max4)
+                } else {
+                    (None, 0.0)
+                };
+                Arc::new(BaseDeepTargetBounds {
+                    base_ub3,
+                    base_ub4,
+                    max_base_ub3,
+                    max_base_ub4,
+                })
+            };
+
+            // Publish into `base_deep_cache` BEFORE releasing the single-flight entry so new
+            // callers arriving after removal hit `base_deep_cache` directly.
+            let final_arc = if let Ok(mut cache) = self.base_deep_cache.write() {
+                if let Some(cur) = cache.get(&target_u) {
+                    if !need_ub4 || cur.base_ub4.is_some() {
+                        Arc::clone(cur)
+                    } else {
+                        cache.insert(target_u, Arc::clone(&built));
+                        built
+                    }
+                } else if cache.len() < BASE_DEEP_CACHE_MAX_ENTRIES {
+                    cache.insert(target_u, Arc::clone(&built));
+                    built
+                } else {
+                    built
+                }
+            } else {
+                built
+            };
+
+            guard.finish(Some(Arc::clone(&final_arc)));
+            return Some(final_arc);
+        }
     }
 }
 

@@ -3034,3 +3034,810 @@ try {
     );
     Ok(())
 }
+
+// ============================================================================
+// Gate B Async Parity — Production `SearcherCore` Shared-Evaluator `Wall1x`
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "release-only heavy dominance gate; run with --release --ignored --test-threads=1"]
+async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), String> {
+    if !Path::new(SEALED_PKG_DIR).is_dir()
+        || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
+        || !Path::new(PACKAGE_B_DIR).is_dir()
+    {
+        return Err("Stage 0 golden fixtures missing on host".to_string());
+    }
+
+    let wall_clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+    let sel_root = selector_native_root();
+    let ready_rt = Arc::new(load_ready_runtime(
+        Path::new(SEALED_PKG_DIR),
+        &sel_root,
+        &SealedPackageLoadOptions {
+            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.to_string()),
+            require_all_listed_release_files: false,
+            enforce_touch_engine_fingerprint: None,
+        },
+        wall_clock.as_ref(),
+    )?);
+    let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&sel_root)?);
+    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)?;
+    let botvm_code_hex = load_botvm_v5_code_hex(&sqlite)?;
+
+    // Exact same 4 Gate B Stage 0 winning frames spanning blocks 26708697 & 26708720.
+    let all_frames = load_all_215_stage0_winning_frames()?;
+    let selected_blocks = BTreeSet::from([26_708_697u64, 26_708_720u64]);
+    let mut selected_frames: Vec<&Stage0WinningFrame> = all_frames
+        .iter()
+        .filter(|f| selected_blocks.contains(&f.parent_block))
+        .collect();
+    selected_frames.sort_by_key(|f| (f.parent_block, f.received_at_ms, f.seq));
+    let mut chosen: Vec<&Stage0WinningFrame> = Vec::new();
+    for blk in [26_708_697u64, 26_708_720u64] {
+        for f in selected_frames.iter().filter(|f| f.parent_block == blk).take(3) {
+            chosen.push(*f);
+        }
+    }
+    assert_eq!(
+        chosen.len(),
+        4,
+        "Gate B async parity: expected exact 4 real Stage 0 winning frames across blocks 26708697 & 26708720"
+    );
+
+    let block_states = load_block_price_states(&selected_blocks)?;
+    let (route_compiler, leg_session) = build_backrun_route_compiler_from_ready(
+        BOTVM_EXECUTOR,
+        BOTVM_OWNER,
+        Some(botvm_code_hex),
+        Arc::clone(&catalog),
+        &ready_rt,
+        1_024,
+    );
+    let split_ov = build_r3a_overrides_r12_clean(
+        BOTVM_OWNER,
+        BOTVM_EXECUTOR,
+        &[BOTVM_OWNER, RECORDER_HARNESS],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: Some("50000000000000000000".to_string()),
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        }],
+        &[],
+    )?;
+
+    let mut headers = Vec::new();
+    for &blk in &selected_blocks {
+        let h = sqlite.read_header(blk)?;
+        headers.push(BlockHeaderSummary {
+            number: h.block_number,
+            hash: h.block_hash,
+            parent_hash: h.parent_hash,
+            timestamp_sec: h.timestamp,
+            base_fee_per_gas_wei: h.base_fee_per_gas as u128,
+            gas_limit: h.gas_limit,
+            gas_used: h.gas_used,
+            slot: None,
+        });
+    }
+
+    let mut r2_map = HashMap::new();
+    let mut ts_gross = U256::ZERO;
+    let mut ts_net = U256::ZERO;
+    let mut ts_bid = U256::ZERO;
+    for wf in &chosen {
+        r2_map.insert(
+            (wf.stream_name.clone(), wf.seq),
+            (wf.r2_positive_quotes.clone(), wf.r2_failed_or_zero_edges.clone()),
+        );
+        ts_gross = ts_gross.saturating_add(wf.ts_gross_wei);
+        ts_net = ts_net.saturating_add(wf.ts_net_wei);
+        ts_bid = ts_bid.saturating_add(wf.ts_bid_wei);
+    }
+    let r2_provider = Arc::new(RecordedFrameR2Provider { by_key: r2_map });
+
+    let eval_cfg = UnifiedEvaluatorConfig {
+        chain_id: 1,
+        executor_address: BOTVM_EXECUTOR,
+        owner_address: BOTVM_OWNER,
+        weth_address: WETH_ADDRESS,
+        max_hops: DEFAULT_UNIFIED_MAX_HOPS,
+        min_spread_bps: 1.0,
+        raw_search_cap: DEFAULT_UNIFIED_RAW_SEARCH_CAP,
+        scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+        max_seats: DEFAULT_UNIFIED_MAX_SEATS,
+        enum_threads: hot_pool_threads().max(4) as u32,
+        enum_budget_ms: if cfg!(debug_assertions) { 250 } else { 35 },
+        block_scan_enum_budget_ms: Some(1),
+        run_block_scan_sizing: false,
+        eval_budget_ms: 15_000,
+        bribe_bps: 9_900,
+        min_net_profit_wei: U256::from(1_000_000_000_000u64),
+        require_trusted_metadata_for_wave: false,
+        enable_whale_extrapolation: true,
+        multi_cycle_packing_enabled: true,
+        verify_final_sweep_on_revm: true,
+        base_r2_overrides: split_ov.base_r2_overrides,
+        base_r3a_overrides: split_ov.base_r3a_overrides,
+        forbidden_r2_harness_addresses: vec![RECORDER_HARNESS],
+        required_code_bundle_ids: split_ov.r3a_required_code_bundle_ids,
+        wallet_balance_wei: Some(U256::from(50_000_000_000_000_000_000u128)),
+        funding_tokens: ready_rt.topology.funding_tokens.clone(),
+        ..UnifiedEvaluatorConfig::default()
+    };
+
+    // Single pre-timed RAM snapshot & template warmup shared identically by BOTH inline & async runs.
+    let warmup_dir =
+        std::env::temp_dir().join(format!("mev_gate_b_async_warmup_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&warmup_dir);
+    fs::create_dir_all(&warmup_dir).map_err(|e| format!("mkdir warmup: {e}"))?;
+    let warmup_safety = build_stage0_safety_config(&warmup_dir);
+    let mut wtcfg = UnifiedTelemetryConfig::full_for_entry_mode(
+        EntryMode::Replay,
+        RunDirContract::from_run_dir(&warmup_dir),
+        Arc::clone(&wall_clock),
+        "gate-b-async-warmup".to_string(),
+        1,
+    );
+    wtcfg.enable_flight_recorder_bin = false;
+    let warmup_telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(wtcfg)?);
+    let warmup_wave_sink = Arc::new(DryRunWaveSink::new(1, DRY_RUN_PK, warmup_safety));
+
+    let first_hdr = &headers[0];
+    let make_init_snap = || {
+        Arc::new(BlockSnapshot {
+            execution_epoch: 0,
+            graph_generation: 0,
+            block_number: first_hdr.number.saturating_sub(1),
+            block_hash: first_hdr.parent_hash,
+            parent_hash: B256::ZERO,
+            timestamp_sec: first_hdr.timestamp_sec.saturating_sub(12),
+            base_fee_per_gas_wei: first_hdr.base_fee_per_gas_wei,
+            next_base_fee_wei: first_hdr.base_fee_per_gas_wei,
+            gas_limit: first_hdr.gas_limit,
+            gas_used: first_hdr.gas_used,
+            static_topology: Arc::clone(&ready_rt.topology.static_topology),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        })
+    };
+
+    let warmup_revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    let warmup_store = Arc::new(BlockSnapshotStore::new(make_init_snap()));
+    let warmup_r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+        warmup_store,
+        Arc::clone(&warmup_revm),
+    ));
+    let collecting_seeder = Arc::new(CollectingSqliteSeeder {
+        sqlite: Mutex::new(sqlite),
+        collected: Mutex::new(HashMap::new()),
+    });
+    let warmup_evaluator = UnifiedOpportunityEvaluator::new(
+        eval_cfg.clone(),
+        Arc::clone(&warmup_revm),
+        Some(Arc::clone(&route_compiler)),
+        Some(Arc::clone(&leg_session)),
+        Some(Arc::clone(&catalog)),
+    )
+    .with_r2_quote_provider(Arc::clone(&r2_provider) as Arc<dyn FrameR2QuoteProvider>)
+    .with_pre_sizing_seeder(Arc::clone(&collecting_seeder) as Arc<dyn PreSizingStateSeeder>);
+
+    let mut precomputed_tables: HashMap<u64, Arc<UnifiedEnumTable>> = HashMap::new();
+    for (&blk, st) in &block_states {
+        let tbl = build_unified_table_for_block(&ready_rt, st)?;
+        warmup_evaluator.insert_precomputed_enum_table(blk, Arc::clone(&tbl));
+        precomputed_tables.insert(blk, tbl);
+    }
+
+    for (hdr_idx, hdr) in headers.iter().enumerate() {
+        let warm_epoch = warmup_r2_overlay
+            .on_new_head(hdr, wall_clock.as_ref())
+            .execution_epoch;
+        let next_bf = warmup_revm
+            .read_head_next_base_fee_inproc(
+                hdr.base_fee_per_gas_wei,
+                hdr.gas_used,
+                hdr.gas_limit,
+            )
+            .and_then(|v| u128::try_from(v).ok())
+            .unwrap_or(hdr.base_fee_per_gas_wei);
+        let st = block_states.get(&hdr.number);
+        let warm_snap = Arc::new(BlockSnapshot {
+            execution_epoch: warm_epoch,
+            graph_generation: (hdr_idx as u64) + 1,
+            block_number: hdr.number,
+            block_hash: hdr.hash,
+            parent_hash: hdr.parent_hash,
+            timestamp_sec: hdr.timestamp_sec,
+            base_fee_per_gas_wei: hdr.base_fee_per_gas_wei,
+            next_base_fee_wei: next_bf,
+            gas_limit: hdr.gas_limit,
+            gas_used: hdr.gas_used,
+            static_topology: Arc::clone(&ready_rt.topology.static_topology),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: hdr.number,
+                block_hash: hdr.hash,
+                quotes: ShardedQuoteMap::new(),
+                changed_edge_ids: BTreeSet::new(),
+                removed_edge_ids: BTreeSet::new(),
+                disabled_edge_ids: st.map(|s| s.disabled.clone()).unwrap_or_default(),
+                token_to_weth_ratios: st.map(|s| s.marks.clone()).unwrap_or_default(),
+                force_refresh_edge_ids: BTreeSet::new(),
+            }),
+        });
+        warmup_r2_overlay
+            .commit_block_snapshot(Arc::clone(&warm_snap), CommitSnapshotMeta::default())
+            .map_err(|e| format!("warmup commit_block_snapshot block {} failed: {e}", hdr.number))?;
+        let wctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: wall_clock.as_ref(),
+            r2_overlay: warmup_r2_overlay.as_ref(),
+            wave_sink: warmup_wave_sink.as_ref(),
+            telemetry: warmup_telemetry.as_ref(),
+        };
+        for (idx, wf) in chosen
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.parent_block == hdr.number)
+        {
+            let needs_connect = !matches!(
+                warmup_r2_overlay.overlay_store().with_tracker(&wf.stream_name, |t| {
+                    (t.is_connected(), t.connection_epoch())
+                }),
+                Some((true, epoch)) if epoch == wf.connection_epoch
+            );
+            if needs_connect {
+                warmup_r2_overlay
+                    .overlay_store()
+                    .on_stream_connect(&wf.stream_name, wf.connection_epoch);
+            }
+            let _ = warmup_r2_overlay
+                .overlay_store()
+                .apply_snapshot(&wf.frame_snapshot);
+            let warm_t = OpportunityTask {
+                task_id: 95_000 + idx as u64,
+                source: OpportunitySource::StateStream,
+                stream_name: wf.stream_name.clone(),
+                tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
+                block_snapshot: Arc::clone(&warm_snap),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: Some(OrderflowPayload::StateStream(Box::new(
+                    wf.frame_snapshot.clone(),
+                ))),
+                channel_hint: None,
+                target_block: Some(wf.target_block),
+                received_at_ms: wf.received_at_ms,
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            let _ = warmup_evaluator.evaluate_opportunity_task_detailed(&warm_t, &wctx)?;
+        }
+    }
+    let preseeded_snapshots = collecting_seeder
+        .collected
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let shared_seat_cache = warmup_evaluator.seat_template_cache();
+
+    struct GateBAsyncParityFeed {
+        inner: UnifiedOrderflowFeed,
+        r2_overlay: Arc<R2OverlayCoordinator>,
+    }
+
+    impl OrderflowFeed for GateBAsyncParityFeed {
+        fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+            self.inner.subscribed_streams()
+        }
+
+        fn next_event<'a>(
+            &'a mut self,
+            clock: &'a dyn RuntimeClock,
+        ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+            let r2 = Arc::clone(&self.r2_overlay);
+            Box::pin(async move {
+                let ev = self.inner.next_event(clock).await?;
+                if let OrderflowPayload::StateStream(ref frame) = ev.payload {
+                    let needs_connect = !matches!(
+                        r2.overlay_store().with_tracker(&frame.stream_name, |t| {
+                            (t.is_connected(), t.connection_epoch())
+                        }),
+                        Some((true, epoch)) if epoch == frame.connection_epoch
+                    );
+                    if needs_connect {
+                        r2.overlay_store()
+                            .on_stream_connect(&frame.stream_name, frame.connection_epoch);
+                    }
+                    let _ = r2.overlay_store().apply_snapshot(frame);
+                }
+                Some(ev)
+            })
+        }
+
+        fn stop_ingress(&self) {
+            self.inner.stop_ingress();
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct GateBFrameOutcome {
+        profitable: bool,
+        gross: U256,
+        net: U256,
+        bid: U256,
+        eval_ms: u64,
+    }
+
+    struct GateBRunResult {
+        summary: mev_core::searcher_core::SearcherRunSummary,
+        frames: BTreeMap<(String, u64), GateBFrameOutcome>,
+        waves: usize,
+        gross: U256,
+        net: U256,
+        bid: U256,
+        had_gap: bool,
+        flush_errors: usize,
+        sqlite_rows: i64,
+        latency_py_json: String,
+    }
+
+    let run_gate_b_mode = |mode_label: &str, use_async_shared: bool| {
+        let ready_rt = Arc::clone(&ready_rt);
+        let catalog = Arc::clone(&catalog);
+        let route_compiler = Arc::clone(&route_compiler);
+        let leg_session = Arc::clone(&leg_session);
+        let r2_provider = Arc::clone(&r2_provider);
+        let eval_cfg = eval_cfg.clone();
+        let headers = headers.clone();
+        let chosen = chosen.clone();
+        let block_states: BTreeMap<u64, BlockPriceState> = block_states
+            .iter()
+            .map(|(&k, v)| {
+                (
+                    k,
+                    BlockPriceState {
+                        quotes: v.quotes.clone(),
+                        disabled: v.disabled.clone(),
+                        marks: v.marks.clone(),
+                    },
+                )
+            })
+            .collect();
+        let precomputed_tables = precomputed_tables.clone();
+        let preseeded_snapshots = preseeded_snapshots.clone();
+        let shared_seat_cache = Arc::clone(&shared_seat_cache);
+        let mode_label = mode_label.to_string();
+
+        async move {
+            let run_dir = std::env::temp_dir().join(format!(
+                "mev_gate_b_parity_{mode_label}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&run_dir);
+            fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {mode_label}: {e}"))?;
+
+            let safety_cfg = build_stage0_safety_config(&run_dir);
+            let snapshots = Arc::new(BlockSnapshotStore::new(Arc::new(BlockSnapshot {
+                execution_epoch: 0,
+                graph_generation: 0,
+                block_number: headers[0].number.saturating_sub(1),
+                block_hash: headers[0].parent_hash,
+                parent_hash: B256::ZERO,
+                timestamp_sec: headers[0].timestamp_sec.saturating_sub(12),
+                base_fee_per_gas_wei: headers[0].base_fee_per_gas_wei,
+                next_base_fee_wei: headers[0].base_fee_per_gas_wei,
+                gas_limit: headers[0].gas_limit,
+                gas_used: headers[0].gas_used,
+                static_topology: Arc::clone(&ready_rt.topology.static_topology),
+                quote_overlay: Arc::new(QuoteOverlay::default()),
+            })));
+            let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+            let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+                Arc::clone(&snapshots),
+                Arc::clone(&revm_core),
+            ));
+
+            let r2_for_val = Arc::clone(&r2_overlay);
+            let wave_sink = Arc::new(
+                DryRunWaveSink::new(1, DRY_RUN_PK, safety_cfg.clone()).with_quote_validator(
+                    Arc::new(FnQuoteDependencyValidator(
+                        move |req: &QuoteDependencyCheckRequest| -> QuoteDependencyCheckResult {
+                            let now = req.now_ms.unwrap_or(0);
+                            if now > 0 && req.quote_expiry_ms > 0 && now >= req.quote_expiry_ms {
+                                return QuoteDependencyCheckResult::invalid(
+                                    "quote_expired",
+                                    Vec::new(),
+                                    Vec::new(),
+                                );
+                            }
+                            let bundle = r2_for_val.current_committed_bundle();
+                            if r2_for_val.is_context_committed() && !req.head_hash.is_empty() {
+                                let exp = format!("{:#x}", bundle.snapshot.block_hash);
+                                if !exp.eq_ignore_ascii_case(req.head_hash.trim()) {
+                                    return QuoteDependencyCheckResult::invalid(
+                                        "stale_head_hash",
+                                        Vec::new(),
+                                        Vec::new(),
+                                    );
+                                }
+                            }
+                            QuoteDependencyCheckResult::ok()
+                        },
+                    )),
+                ),
+            );
+
+            let base_orig_ts = chosen[0].received_at_ms;
+            let frame_step_ms: u64 = if cfg!(debug_assertions) { 2_500 } else { 220 };
+            let block_gap_ms: u64 = if cfg!(debug_assertions) { 6_000 } else { 500 };
+            let of_max_gap_ms: u64 = if cfg!(debug_assertions) { 7_000 } else { 700 };
+            let rebased_clock = Arc::new(RebasedWall1xClock::new(base_orig_ts, of_max_gap_ms));
+
+            let mut tcfg = UnifiedTelemetryConfig::full_for_entry_mode(
+                EntryMode::Replay,
+                RunDirContract::from_run_dir(&run_dir),
+                Arc::clone(&rebased_clock) as Arc<dyn RuntimeClock>,
+                format!("gate-b-wall1x-{mode_label}"),
+                1,
+            );
+            tcfg.enable_flight_recorder_bin = false;
+            let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
+            telemetry.ensure_price_continuation_dir()?;
+            telemetry.emit_bootstrap_mode_marker(EntryMode::Replay, true)?;
+            let identity = JournalRunIdentity {
+                release_commit: "729c7db18cdd87782a9bab4267bd07263314796a".to_string(),
+                l0_pricing_kernel_id: ready_rt.topology.continuation_identity.clone(),
+                l1_family_fingerprint: ready_rt.topology.l1_family_fingerprint.clone(),
+                runtime_input_edge_sha256: format!(
+                    "0x{}",
+                    hex::encode(ready_rt.topology.runtime_input_edge_sha256.as_slice())
+                ),
+                botvm_address: format!("{BOTVM_EXECUTOR:#x}"),
+                botvm_code_hash:
+                    "0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914"
+                        .to_string(),
+            };
+            telemetry.emit_state_stream_policy(&identity, Some("bombora"), None)?;
+            telemetry.record_block_timing(&BlockTimingRecord {
+                phase: "endpoint-prewarm".to_string(),
+                status: "returned".to_string(),
+                source_block: 26_708_697,
+                wall_ms: 0.4,
+            })?;
+            for hdr in &headers {
+                telemetry.record_orderflow_head_observed(
+                    hdr.number,
+                    hdr.hash.0,
+                    OrderflowHeadFlags {
+                        state_stream_bombora_connected: true,
+                        state_stream_titan_eu_connected: true,
+                        ..OrderflowHeadFlags::default()
+                    },
+                )?;
+            }
+
+            let mut orderflow_events = Vec::new();
+            let mut blk1_i = 0u64;
+            let mut blk2_i = 0u64;
+            for wf in &chosen {
+                let synthetic_orig_ts = if wf.parent_block == headers[0].number {
+                    let ts = base_orig_ts + blk1_i * frame_step_ms;
+                    blk1_i += 1;
+                    ts
+                } else {
+                    let ts = base_orig_ts + block_gap_ms + 130 + blk2_i * frame_step_ms;
+                    blk2_i += 1;
+                    ts
+                };
+                let mut fr_snap = wf.frame_snapshot.clone();
+                fr_snap.received_at_ms = synthetic_orig_ts as f64;
+                fr_snap.earliest_expires_at_ms = (synthetic_orig_ts + 5_000) as f64;
+                orderflow_events.push(OrderflowEvent {
+                    stream_kind: OrderflowStreamKind::StateStream,
+                    stream_name: wf.stream_name.clone(),
+                    tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
+                    connection_epoch: wf.connection_epoch,
+                    seq: wf.seq,
+                    target_block: Some(wf.target_block),
+                    received_at_ms: synthetic_orig_ts,
+                    payload: OrderflowPayload::StateStream(Box::new(fr_snap)),
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                });
+            }
+
+            let evaluator = Arc::new(
+                UnifiedOpportunityEvaluator::new(
+                    eval_cfg,
+                    Arc::clone(&revm_core),
+                    Some(route_compiler),
+                    Some(leg_session),
+                    Some(catalog),
+                )
+                .with_shared_seat_template_cache(shared_seat_cache)
+                .with_telemetry_sink(Arc::clone(&telemetry))
+                .with_r2_quote_provider(r2_provider),
+            );
+            for (blk, tbl) in precomputed_tables {
+                evaluator.insert_precomputed_enum_table(blk, tbl);
+            }
+
+            let block_feed = ReplayBlockFeed::from_headers_with_options(
+                headers,
+                ReplayBlockFeedOptions {
+                    timing_mode: ReplayTimingMode::Wall1x,
+                    max_gap_ms: block_gap_ms,
+                    validate_parent_chain: false,
+                    allow_synthetic_reorgs: false,
+                    ..ReplayBlockFeedOptions::default()
+                },
+            )
+            .map_err(|e| format!("build ReplayBlockFeed: {e}"))?;
+
+            let replay_of = ReplayOrderflowFeed::from_events(
+                orderflow_events,
+                ReplayOrderflowOptions {
+                    timing_mode: ReplayTimingMode::Wall1x,
+                    max_gap_ms: of_max_gap_ms,
+                    rebased_clock: Some(Arc::clone(&rebased_clock)),
+                    wall1x_latest_wins_preemption: true,
+                    ..ReplayOrderflowOptions::default()
+                },
+            );
+            let orderflow_feed = GateBAsyncParityFeed {
+                inner: UnifiedOrderflowFeed::from_feeds(vec![Box::new(replay_of)]),
+                r2_overlay: Arc::clone(&r2_overlay),
+            };
+
+            let mut core = SearcherCore {
+                entry_mode: EntryMode::Replay,
+                safety_config: safety_cfg,
+                clock: Arc::clone(&rebased_clock) as Arc<dyn RuntimeClock>,
+                snapshots,
+                r2_overlay,
+                block_pricer: Box::new(Stage0ReplayBlockPricer {
+                    block_states,
+                    revm_core: Arc::clone(&revm_core),
+                    preseeded_snapshots,
+                }),
+                block_feed: Box::new(block_feed),
+                orderflow_feed: Box::new(orderflow_feed),
+                wave_sink,
+                telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
+            };
+
+            // Production Wall1x path (`crates/mev-bin/src/main.rs:476-491`):
+            // `run_until_complete_with_shared_evaluator` delegates to
+            // `run_until_complete_with_shared_evaluator_with_dispatch_mode(evaluator, entry_mode == Live)`.
+            // For `Wall1x` Replay, pass `async_hot_pool_dispatch = true` so the REAL
+            // `EvalDispatchBackend::AsyncHotPool` (`HotPoolDispatcherState` + `shared_hot_pool`)
+            // executes and drains cleanly!
+            let summary = if use_async_shared {
+                core.run_until_complete_with_shared_evaluator_with_dispatch_mode(
+                    Arc::clone(&evaluator),
+                    true,
+                )
+                .await?
+            } else {
+                core.run_until_complete_with_evaluator(evaluator.as_ref())
+                    .await?
+            };
+
+            let gap_report = telemetry.write_gap_report_v2(26_708_697, 26_708_720, 2, 0, 0, 0)?;
+            gap_report.verify_stage0_invariants()?;
+            let verified_manifest = verify_run_artifacts_manifest(&run_dir)?;
+
+            let latency_py = Path::new(WAVE_ABC_TESTS_DIR).join("latency.py");
+            let lat_out = Command::new("python3")
+                .arg("-B")
+                .arg(&latency_py)
+                .arg(run_dir.join("live.log"))
+                .output()
+                .map_err(|e| format!("run latency.py ({mode_label}): {e}"))?;
+            let lat_json_str = String::from_utf8_lossy(&lat_out.stdout).to_string();
+            let lat_stderr_str = String::from_utf8_lossy(&lat_out.stderr).to_string();
+            assert_ne!(
+                lat_out.status.code(),
+                Some(2),
+                "latency.py ({mode_label}) reported no data: stdout={lat_json_str} stderr={lat_stderr_str}"
+            );
+            let lat_val: Value = serde_json::from_str(&lat_json_str).map_err(|e| {
+                format!("parse latency.py json ({mode_label}): {e}: stdout={lat_json_str}")
+            })?;
+            let lat_stats = &lat_val["stats"];
+            for bad in [
+                "unclassified",
+                "bad_record",
+                "missing_r2cap",
+                "r2_capped",
+                "aborted",
+                "pre_candidate_abort",
+            ] {
+                assert_eq!(
+                    lat_stats.get(bad).and_then(Value::as_u64).unwrap_or(0),
+                    0,
+                    "latency.py ({mode_label}) {bad} != 0: {lat_json_str}"
+                );
+            }
+            assert_eq!(
+                lat_stats["profitable"].as_u64().unwrap_or(0),
+                4,
+                "latency.py ({mode_label}) must report 4/4 profitable waves: {lat_json_str}"
+            );
+            if !cfg!(debug_assertions) {
+                assert!(
+                    lat_out.status.success(),
+                    "release Wall1x latency.py ({mode_label}) non-zero exit: stdout={lat_json_str} stderr={lat_stderr_str}"
+                );
+                assert_eq!(
+                    lat_val["candidate100ms"].as_str(),
+                    Some("PASS"),
+                    "release Wall1x latency.py ({mode_label}) candidate100ms != PASS: {lat_json_str}"
+                );
+            }
+
+            let records = evaluator.metrics().snapshot_records();
+            let mut frames = BTreeMap::new();
+            let mut waves = 0usize;
+            let mut gross = U256::ZERO;
+            let mut net = U256::ZERO;
+            let mut bid = U256::ZERO;
+            for r in records
+                .iter()
+                .filter(|r| r.source == OpportunitySource::StateStream)
+            {
+                if r.profitable {
+                    waves += 1;
+                    gross = gross.saturating_add(r.gross_profit_wei);
+                    net = net.saturating_add(r.net_profit_wei);
+                    bid = bid.saturating_add(r.coinbase_bid_wei);
+                }
+                frames.insert(
+                    (r.stream_name.clone(), r.seq),
+                    GateBFrameOutcome {
+                        profitable: r.profitable,
+                        gross: r.gross_profit_wei,
+                        net: r.net_profit_wei,
+                        bid: r.coinbase_bid_wei,
+                        eval_ms: r.eval_ms,
+                    },
+                );
+            }
+
+            let _ = fs::remove_dir_all(&run_dir);
+            Ok::<GateBRunResult, String>(GateBRunResult {
+                summary,
+                frames,
+                waves,
+                gross,
+                net,
+                bid,
+                had_gap: verified_manifest.had_gap,
+                flush_errors: verified_manifest.flush_errors.len(),
+                sqlite_rows: verified_manifest.flight_recorder_sqlite.row_count,
+                latency_py_json: lat_json_str.trim().to_string(),
+            })
+        }
+    };
+
+    let inline_res = run_gate_b_mode("inline", false).await?;
+    let async_res = run_gate_b_mode("async_shared", true).await?;
+    let _ = fs::remove_dir_all(&warmup_dir);
+
+    let mut async_eval_ms: Vec<u64> = async_res.frames.values().map(|f| f.eval_ms).collect();
+    async_eval_ms.sort_unstable();
+
+    println!("==================================================================");
+    println!("[GATE B ASYNC SHARED-EVALUATOR WALL1X PARITY]");
+    println!(
+        "  inline : waves={}/4 gross={} net={} bid={} had_gap={} skipped={}",
+        inline_res.waves,
+        inline_res.gross,
+        inline_res.net,
+        inline_res.bid,
+        inline_res.had_gap,
+        inline_res.summary.stale_orderflow_events_skipped,
+    );
+    println!(
+        "  async  : waves={}/4 gross={} net={} bid={} had_gap={} flush_errors={} sqlite_rows={} skipped={} dropped_eos={}",
+        async_res.waves,
+        async_res.gross,
+        async_res.net,
+        async_res.bid,
+        async_res.had_gap,
+        async_res.flush_errors,
+        async_res.sqlite_rows,
+        async_res.summary.stale_orderflow_events_skipped,
+        async_res.summary.dropped_after_block_eos,
+    );
+    println!("  async eval_ms samples = {async_eval_ms:?}");
+    println!("  async latency_py      = {}", async_res.latency_py_json);
+    println!("==================================================================");
+
+    // Manifest / gap / dispatch hygiene invariants (zero skipped valid waves, had_gap=false).
+    assert_eq!(async_res.summary.block_events_processed, 2);
+    assert_eq!(async_res.summary.snapshots_committed, 2);
+    assert!(async_res.summary.static_topology_ptr_reused_all);
+    assert_eq!(async_res.summary.orderflow_events_processed, 4);
+    assert_eq!(
+        async_res.summary.stale_orderflow_events_skipped, 0,
+        "Gate B async Wall1x must skip ZERO valid waves"
+    );
+    assert_eq!(async_res.summary.dropped_after_block_eos, 0);
+    assert_eq!(async_res.summary.future_buffer_evicted, 0);
+    assert_eq!(async_res.summary.future_buffer_overflow, 0);
+    assert!(!async_res.summary.data_incomplete);
+    assert_eq!(
+        async_res
+            .summary
+            .dispatched_by_source
+            .get(&OpportunitySource::StateStream)
+            .copied(),
+        Some(4),
+        "Gate B async shared-evaluator must dispatch ALL 4/4 StateStream waves"
+    );
+    assert!(!async_res.had_gap, "Gate B async manifest had_gap must be false");
+    assert_eq!(async_res.flush_errors, 0, "Gate B async flush_errors must be 0");
+
+    // Exact 4/4 wave & 0-wei per-frame + aggregate parity vs inline Gate B!
+    assert_eq!(inline_res.frames.len(), 4);
+    assert_eq!(inline_res.waves, 4);
+    assert_eq!(async_res.frames.len(), 4);
+    assert_eq!(async_res.waves, 4);
+    assert_eq!(
+        async_res.frames.keys().collect::<Vec<_>>(),
+        inline_res.frames.keys().collect::<Vec<_>>(),
+        "Gate B async must evaluate the exact same 4 (stream_name, seq) frames as inline Gate B"
+    );
+    for (key, inline_f) in &inline_res.frames {
+        let async_f = async_res
+            .frames
+            .get(key)
+            .ok_or_else(|| format!("missing async outcome for frame {key:?}"))?;
+        assert!(
+            async_f.profitable && inline_f.profitable,
+            "frame {key:?} must be profitable in both inline and async"
+        );
+        assert_eq!(
+            async_f.gross, inline_f.gross,
+            "0-wei gross mismatch on frame {key:?}: async={} vs inline={}",
+            async_f.gross, inline_f.gross
+        );
+        assert_eq!(
+            async_f.net, inline_f.net,
+            "0-wei net mismatch on frame {key:?}: async={} vs inline={}",
+            async_f.net, inline_f.net
+        );
+        assert_eq!(
+            async_f.bid, inline_f.bid,
+            "0-wei bid mismatch on frame {key:?}: async={} vs inline={}",
+            async_f.bid, inline_f.bid
+        );
+    }
+    assert_eq!(
+        async_res.gross, inline_res.gross,
+        "aggregate 0-wei gross parity failed: async={} vs inline={}",
+        async_res.gross, inline_res.gross
+    );
+    assert_eq!(
+        async_res.net, inline_res.net,
+        "aggregate 0-wei net parity failed: async={} vs inline={}",
+        async_res.net, inline_res.net
+    );
+    assert_eq!(
+        async_res.bid, inline_res.bid,
+        "aggregate 0-wei bid parity failed: async={} vs inline={}",
+        async_res.bid, inline_res.bid
+    );
+
+    // Confirm dominance vs TS 7C-v5 still holds identically.
+    assert!(async_res.gross >= ts_gross);
+    assert!(async_res.net >= ts_net);
+    assert!(async_res.bid >= ts_bid);
+
+    Ok(())
+}

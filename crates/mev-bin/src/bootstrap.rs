@@ -1557,7 +1557,16 @@ impl WaveSink for PersistingBoundedSessionWaveSink {
     }
 
     fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
-        let disp = self.inner.submit_wave(candidate, clock);
+        self.submit_wave_with_context(candidate, &SubmissionContext::default(), clock)
+    }
+
+    fn submit_wave_with_context(
+        &self,
+        candidate: &WaveCandidate,
+        ctx: &SubmissionContext,
+        clock: &dyn RuntimeClock,
+    ) -> WaveDisposition {
+        let disp = self.inner.submit_wave_with_context(candidate, ctx, clock);
         self.sync_spend_state();
         disp
     }
@@ -1574,6 +1583,18 @@ impl WaveSink for PersistingBoundedSessionWaveSink {
 
     fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
         self.inner.sync_onchain_nonce(onchain_pending_nonce)
+    }
+
+    fn allocate_nonce_for_candidate(&self, candidate: &WaveCandidate) -> Result<u64, String> {
+        self.inner.allocate_nonce_for_candidate(candidate)
+    }
+
+    fn on_tx_confirmed(&self, nonce: u64) {
+        self.inner.on_tx_confirmed(nonce);
+    }
+
+    fn on_tx_dropped(&self, nonce: u64) {
+        self.inner.on_tx_dropped(nonce);
     }
 }
 
@@ -5629,9 +5650,10 @@ impl ColdProbeCompiler for SingleFlightBulkColdProbeCompiler {
                 }
             };
 
-            if !specs.is_empty() && r2.current_snapshot().block_hash == block_hash {
-                let reg_audit = r2.register_probes(&specs);
-                compiled_counter.fetch_add(reg_audit.succeeded_edges as u64, Ordering::AcqRel);
+            if !specs.is_empty() {
+                if let Some(reg_audit) = r2.register_probes_for_block(block_hash, &specs) {
+                    compiled_counter.fetch_add(reg_audit.succeeded_edges as u64, Ordering::AcqRel);
+                }
             }
 
             let mut dguard = dedup.lock().unwrap_or_else(|p| p.into_inner());
@@ -11359,5 +11381,406 @@ mod tests {
 
         let _ = telemetry.execute_ordered_shutdown(false);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn p0_6_persisting_bounded_session_wave_sink_preserves_submission_context_via_dyn_wave_sink() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        #[derive(Debug, Clone)]
+        struct CapturedRelayRequest {
+            headers: BTreeMap<String, String>,
+            body: String,
+        }
+
+        struct CaptureMockRelayServer {
+            url: String,
+            captured: Arc<Mutex<Vec<CapturedRelayRequest>>>,
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl CaptureMockRelayServer {
+            fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay");
+                let addr = listener.local_addr().expect("local_addr");
+                listener.set_nonblocking(true).expect("set_nonblocking");
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                let captured_bg = Arc::clone(&captured);
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+
+                let handle = std::thread::spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = Vec::new();
+                                let mut chunk = [0u8; 4096];
+                                let mut header_end = None;
+                                let mut content_len = 0usize;
+                                let mut headers = BTreeMap::new();
+                                loop {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            buf.extend_from_slice(&chunk[..n]);
+                                            if header_end.is_none() {
+                                                if let Some(pos) =
+                                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                                {
+                                                    header_end = Some(pos + 4);
+                                                    let hdr_str =
+                                                        String::from_utf8_lossy(&buf[..pos]);
+                                                    for line in hdr_str.lines().skip(1) {
+                                                        if let Some((k, v)) = line.split_once(':') {
+                                                            let kl = k.trim().to_ascii_lowercase();
+                                                            let vt = v.trim().to_string();
+                                                            if kl == "content-length" {
+                                                                content_len =
+                                                                    vt.parse::<usize>().unwrap_or(0);
+                                                            }
+                                                            headers.insert(kl, vt);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(hend) = header_end {
+                                                if buf.len() >= hend + content_len {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let body_slice = header_end
+                                    .map(|h| &buf[h..buf.len().min(h + content_len)])
+                                    .unwrap_or(&[]);
+                                let body = String::from_utf8_lossy(body_slice).into_owned();
+                                let req_id = serde_json::from_str::<Value>(&body)
+                                    .ok()
+                                    .and_then(|v| v.get("id").and_then(Value::as_i64))
+                                    .unwrap_or(1);
+                                captured_bg
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(CapturedRelayRequest { headers, body });
+                                let resp_body = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "bundleHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                                    }
+                                })
+                                .to_string();
+                                let http = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                let _ = stream.write_all(http.as_bytes());
+                                let _ = stream.flush();
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                Self {
+                    url: format!("http://{addr}"),
+                    captured,
+                    stop,
+                    handle: Some(handle),
+                }
+            }
+
+            fn requests(&self) -> Vec<CapturedRelayRequest> {
+                self.captured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            }
+        }
+
+        impl Drop for CaptureMockRelayServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let owner = derive_signer_address(anvil0_pk).expect("derive owner");
+        let now_ms = 1_798_000_500_000u64;
+        let target_block = 26_708_710u64;
+        let clock = mev_contracts::VirtualClock::new(now_ms);
+
+        let builder_srv = CaptureMockRelayServer::start();
+        let mev_share_srv = CaptureMockRelayServer::start();
+        let mev_blocker_srv = CaptureMockRelayServer::start();
+        let servo_srv = CaptureMockRelayServer::start();
+
+        let run_dir = make_unique_temp_dir("p0_6_persisting_ctx");
+        let state_path = bounded_session_state_path(&run_dir);
+        let initial_bounds = BoundedLiveSessionBounds {
+            first_target_block: target_block,
+            last_target_block: target_block + 9,
+            cumulative_spent_wei: U256::from(1_000_000_000_000_000u128),
+        };
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-p06-ctx".to_string(),
+                start_block: initial_bounds.first_target_block,
+                end_block: initial_bounds.last_target_block,
+                cumulative_spent_wei: initial_bounds.cumulative_spent_wei.to_string(),
+            },
+        )
+        .expect("init persisted session state");
+
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(200_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: false,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: run_dir.to_string_lossy().into_owned(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let safety_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: owner_balance,
+            max_wallet_wei: Some(AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(BoundedLiveSessionMarker {
+                session_id: "sess-p06-ctx".to_string(),
+                max_blocks: 10,
+                max_spend_wei: U256::from(100_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 600_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(initial_bounds.clone()),
+            coinbase_tipper_bytecode: mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(U256::from(99_000_000_000_000_000u128)),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+
+        let routes = vec![
+            ChannelRouteConfig::builder_bundle(vec![BuilderEndpointConfig::flashbots(
+                builder_srv.url.clone(),
+            )]),
+            ChannelRouteConfig::mev_share(mev_share_srv.url.clone()),
+            ChannelRouteConfig::mev_blocker(
+                mev_blocker_srv.url.clone(),
+                None,
+                MevBlockerWireMode::SendBundle,
+            ),
+            ChannelRouteConfig::servo(servo_srv.url.clone(), Some("servo-key-p06".to_string())),
+        ];
+
+        let inner = LiveMultiChannelWaveSink::new_multi_channel(routes, safety_cfg.clone())
+            .expect("construct multi-channel live sink")
+            .with_signer_private_key(anvil0_pk)
+            .with_allow_localhost_for_tests(true)
+            .with_followup(Arc::new(SubmissionFollowup::new(
+                CircuitBreakerConfig::default(),
+                Some(owner_balance),
+            )))
+            .with_safety_state(safety_state);
+        inner.sync_onchain_nonce(7).expect("sync nonce");
+
+        let persisting = PersistingBoundedSessionWaveSink::new(
+            inner,
+            state_path.clone(),
+            "sess-p06-ctx".to_string(),
+            initial_bounds.clone(),
+        );
+        // Invoke STRICTLY through `&dyn WaveSink` to prove dynamic dispatch does NOT drop context!
+        let dyn_sink: &dyn WaveSink = &persisting;
+
+        let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc, 0xdd]);
+        let victim_raw_hex = format!("0x{}", hex::encode(&victim_raw));
+        let victim_hash = B256::repeat_byte(0xef);
+        let victim_hash_hex = format!("{victim_hash:#x}");
+        let mev_share_hint_json = serde_json::json!({
+            "hash": victim_hash_hex,
+            "txs": [{ "raw": victim_raw_hex }]
+        })
+        .to_string();
+        let parsed_hint: Value =
+            serde_json::from_str(&mev_share_hint_json).expect("parse mev_share_hint_json");
+        let hint_hash_from_json: B256 = parsed_hint["hash"]
+            .as_str()
+            .expect("hint hash")
+            .parse()
+            .expect("valid B256");
+        let hint_raw_from_json = Bytes::from(
+            hex::decode(
+                parsed_hint["txs"][0]["raw"]
+                    .as_str()
+                    .expect("hint raw")
+                    .trim_start_matches("0x"),
+            )
+            .expect("valid raw hex"),
+        );
+
+        let explicit_ctx = SubmissionContext {
+            victim_raw_txs: vec![hint_raw_from_json],
+            victim_tx_hashes: vec![hint_hash_from_json],
+            target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
+            requires_victim_context: true,
+        };
+
+        let cand = WaveCandidate {
+            stream_name: "mev-share".to_string(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block,
+            parent_block: target_block - 1,
+            head_hash: B256::repeat_byte(0x55),
+            graph_generation: 1,
+            execution_epoch: 1,
+            logical_replacement_uuid: "p0-6:persisting:mev-share:42".to_string(),
+            cancel_gen: 0,
+            revision: 1,
+            wave_index: 0,
+            edge_ids: vec!["e1".to_string(), "e2".to_string()],
+            executor_address: safety_cfg.executor_address,
+            profit_token: WETH_ADDRESS,
+            gross_profit_wei: U256::from(20_000_000_000_000_000u128),
+            net_profit_wei: U256::from(5_000_000_000_000_000u128),
+            coinbase_bid_wei: U256::from(14_000_000_000_000_000u128),
+            gas_limit: 250_000,
+            max_fee_per_gas_wei: 20_000_000_000,
+            max_priority_fee_per_gas_wei: 1_000_000_000,
+            nonce: 0,
+            calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            pinned_venue_versions: Vec::new(),
+            shared_state_versions: Vec::new(),
+            quote_expiry_ms: now_ms + 10_000,
+            frame_deadline_ms: now_ms + 10_000,
+            received_at_ms: now_ms,
+            eval_started_at_ms: now_ms,
+        };
+
+        let disp = dyn_sink.submit_wave_with_context(&cand, &explicit_ctx, &clock);
+        assert_eq!(
+            disp.kind,
+            WaveDispositionKind::Submitted,
+            "P0-6: PersistingBoundedSessionWaveSink must forward SubmissionContext cleanly: reason={:?}",
+            disp.reason
+        );
+
+        // 1. Target channels honored: ONLY BuilderBundle + MevShare received requests (0 to MevBlocker/Servo)!
+        let b_reqs = builder_srv.requests();
+        let ms_reqs = mev_share_srv.requests();
+        let mb_reqs = mev_blocker_srv.requests();
+        let sv_reqs = servo_srv.requests();
+        assert_eq!(b_reqs.len(), 1, "BuilderBundle must receive 1 bundle");
+        assert_eq!(ms_reqs.len(), 1, "MevShare must receive 1 bundle");
+        assert!(
+            mb_reqs.is_empty(),
+            "MevBlocker must receive 0 requests when omitted from target_channels"
+        );
+        assert!(
+            sv_reqs.is_empty(),
+            "Servo must receive 0 requests when omitted from target_channels"
+        );
+
+        // 2. Victim raw tx + victim tx hash + Flashbots auth preserved end-to-end on the wire!
+        assert!(
+            b_reqs[0].body.contains(&victim_raw_hex),
+            "BuilderBundle 2-tx payload must include victim_raw_txs: {}",
+            b_reqs[0].body
+        );
+        assert!(
+            ms_reqs[0].body.contains(&victim_hash_hex)
+                && ms_reqs[0].headers.contains_key("x-flashbots-signature"),
+            "MevShare payload must include victim_tx_hashes and X-Flashbots-Signature: body={} headers={:?}",
+            ms_reqs[0].body,
+            ms_reqs[0].headers
+        );
+
+        // 3. Stored SubmissionContext inside inner LiveMultiChannelWaveSink preserved verbatim!
+        assert_eq!(
+            persisting
+                .inner
+                .stored_submission_context(&cand.logical_replacement_uuid),
+            Some(explicit_ctx)
+        );
+
+        // 4. Bounded session spend persistence (`sync_spend_state`) preserved verbatim!
+        let persisted_raw = fs::read_to_string(&state_path).expect("read persisted session state");
+        let persisted: PersistedBoundedSessionState =
+            serde_json::from_str(&persisted_raw).expect("parse persisted session state");
+        let persisted_spent =
+            U256::from_str_radix(&persisted.cumulative_spent_wei, 10).expect("spent u256");
+        assert!(
+            persisted_spent > initial_bounds.cumulative_spent_wei,
+            "P0-6: persisted cumulative_spent_wei must advance after submit_wave_with_context (got {persisted_spent} vs initial {})",
+            initial_bounds.cumulative_spent_wei
+        );
+
+        // 5. Fail-closed check through `&dyn WaveSink`: missing victim hashes on MevShare rejected!
+        let missing_ctx = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: Vec::new(),
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+        };
+        let mut cand_missing = cand.clone();
+        cand_missing.seq = 43;
+        cand_missing.logical_replacement_uuid = "p0-6:persisting:missing".to_string();
+        let disp_rej = dyn_sink.submit_wave_with_context(&cand_missing, &missing_ctx, &clock);
+        assert_eq!(disp_rej.kind, WaveDispositionKind::RejectedSafetyGuard);
+        assert!(
+            disp_rej
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("mev_share_missing_victim_tx_hashes"),
+            "expected mev_share_missing_victim_tx_hashes, got {:?}",
+            disp_rej.reason
+        );
+        assert_eq!(mev_share_srv.requests().len(), 1);
+
+        // 6. Nonce forwarding through `&dyn WaveSink` works cleanly (reuses slot for same UUID)!
+        let reused_nonce = dyn_sink
+            .allocate_nonce_for_candidate(&cand)
+            .expect("reuse active replacement slot nonce");
+        assert_eq!(reused_nonce, 7);
+        dyn_sink.on_tx_confirmed(7);
+        let next_nonce = dyn_sink
+            .allocate_nonce_for_candidate(&cand_missing)
+            .expect("allocate next nonce after confirm");
+        assert_eq!(next_nonce, 8);
+        dyn_sink.on_tx_dropped(8);
+
+        let _ = fs::remove_dir_all(&run_dir);
     }
 }

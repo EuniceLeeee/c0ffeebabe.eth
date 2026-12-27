@@ -38,6 +38,222 @@ pub(crate) fn u256_to_biguint(v: U256) -> BigUint {
     BigUint::from_bytes_be(&v.to_be_bytes::<32>())
 }
 
+/// Extracts normalized (no trailing zeros) little-endian `u32` limbs from a `U256` directly on
+/// the stack, bit-exact identical to `u256_to_biguint(v).to_u32_digits()` for every non-zero `v`.
+#[inline]
+fn u256_to_le_u32_limbs(v: U256) -> ([u32; 8], usize) {
+    let limbs = v.as_limbs();
+    let buf = [
+        limbs[0] as u32,
+        (limbs[0] >> 32) as u32,
+        limbs[1] as u32,
+        (limbs[1] >> 32) as u32,
+        limbs[2] as u32,
+        (limbs[2] >> 32) as u32,
+        limbs[3] as u32,
+        (limbs[3] >> 32) as u32,
+    ];
+    let mut len = 8usize;
+    while len > 0 && buf[len - 1] == 0 {
+        len -= 1;
+    }
+    (buf, len)
+}
+
+/// Stack-only top-60-bit extraction from `U256`, bit-exact identical to `joint_dfs::biguint_top60`.
+#[inline]
+fn u256_top60(x: U256) -> (f64, i32) {
+    let bits = x.bit_len();
+    if bits == 0 {
+        return (0.0, 0);
+    }
+    let limbs = x.as_limbs();
+    if bits <= 60 {
+        return (limbs[0] as f64, 0);
+    }
+    let shift = bits - 60;
+    let word = shift >> 6;
+    let bit = shift & 63;
+    let val = if bit == 0 {
+        limbs[word]
+    } else {
+        let lo = limbs[word] >> bit;
+        let hi = if word + 1 < 4 {
+            limbs[word + 1] << (64 - bit)
+        } else {
+            0
+        };
+        lo | hi
+    };
+    (val as f64, shift as i32)
+}
+
+/// Stack-only positive `U256` ratio to `f64`, bit-exact identical to `fast_positive_ratio_float`.
+#[inline]
+fn u256_ratio_f64(num: U256, den: U256) -> f64 {
+    let (mn, sn) = u256_top60(num);
+    let (md, sd) = u256_top60(den);
+    if mn <= 0.0 || md <= 0.0 || !mn.is_finite() || !md.is_finite() {
+        return f64::NAN;
+    }
+    let exp_diff = sn - sd;
+    if !(-1000..=1000).contains(&exp_diff) {
+        return f64::NAN;
+    }
+    let q = (mn / md) * (2.0_f64).powi(exp_diff);
+    if q > 0.0 && q.is_finite() {
+        q
+    } else {
+        f64::NAN
+    }
+}
+
+#[inline]
+fn limbs_bit_len(digits: &[u32]) -> usize {
+    if digits.is_empty() {
+        return 0;
+    }
+    let top_idx = digits.len() - 1;
+    top_idx * 32 + (32 - digits[top_idx].leading_zeros() as usize)
+}
+
+#[inline]
+fn limbs_shr_to_u64(digits: &[u32], shift: usize) -> u64 {
+    let w = shift >> 5;
+    let b = shift & 31;
+    let w0 = u64::from(*digits.get(w).unwrap_or(&0));
+    let w1 = u64::from(*digits.get(w + 1).unwrap_or(&0));
+    if b == 0 {
+        w0 | (w1 << 32)
+    } else {
+        let w2 = u64::from(*digits.get(w + 2).unwrap_or(&0));
+        (w0 >> b) | (w1 << (32 - b)) | (w2 << (64 - b))
+    }
+}
+
+/// Stack-only top-60-bit extraction from normalized little-endian `u32` limbs, bit-exact identical
+/// to `joint_dfs::biguint_top60`.
+#[inline]
+fn limbs_top60(digits: &[u32]) -> (f64, i32) {
+    let bits = limbs_bit_len(digits);
+    if bits == 0 {
+        return (0.0, 0);
+    }
+    if bits <= 60 {
+        let val = if digits.len() == 1 {
+            u64::from(digits[0])
+        } else {
+            u64::from(digits[0]) | (u64::from(digits[1]) << 32)
+        };
+        return (val as f64, 0);
+    }
+    let shift = bits - 60;
+    (limbs_shr_to_u64(digits, shift) as f64, shift as i32)
+}
+
+/// Stack-only positive limb ratio to `f64`, bit-exact identical to `fast_positive_ratio_float`.
+#[inline]
+fn limbs_ratio_f64(num: &[u32], den: &[u32]) -> f64 {
+    let (mn, sn) = limbs_top60(num);
+    let (md, sd) = limbs_top60(den);
+    if mn <= 0.0 || md <= 0.0 || !mn.is_finite() || !md.is_finite() {
+        return f64::NAN;
+    }
+    let exp_diff = sn - sd;
+    if !(-1000..=1000).contains(&exp_diff) {
+        return f64::NAN;
+    }
+    let q = (mn / md) * (2.0_f64).powi(exp_diff);
+    if q > 0.0 && q.is_finite() {
+        q
+    } else {
+        f64::NAN
+    }
+}
+
+/// Stack-only positive limb ratio to `f64`, bit-exact identical to `econ_rules::biguint_ratio_f64`.
+#[inline]
+fn limbs_biguint_ratio_f64(n_limbs: &[u32], d_limbs: &[u32]) -> f64 {
+    let n_bits = limbs_bit_len(n_limbs) as i64;
+    let d_bits = limbs_bit_len(d_limbs) as i64;
+    if n_bits == 0 || d_bits == 0 {
+        return 0.0;
+    }
+    let exp = n_bits - d_bits;
+    if exp > 1020 {
+        return f64::INFINITY;
+    }
+    if exp < -1070 {
+        return 0.0;
+    }
+    const KEEP_BITS: i64 = 64;
+    let n_shift = (n_bits - KEEP_BITS).max(0) as usize;
+    let d_shift = (d_bits - KEEP_BITS).max(0) as usize;
+    let n_val = limbs_shr_to_u64(n_limbs, n_shift) as f64;
+    let d_val = limbs_shr_to_u64(d_limbs, d_shift) as f64;
+    if d_val == 0.0 {
+        return 0.0;
+    }
+    let shift_diff = (n_shift as i32) - (d_shift as i32);
+    (n_val / d_val) * 2.0_f64.powi(shift_diff)
+}
+
+/// Multiplies two normalized (no trailing zeros) little-endian `u32` slices into `dst`,
+/// returning the normalized limb count. Caller must guarantee `dst.len() >= a.len() + b.len()`.
+#[inline]
+fn mul_u32_limbs(a: &[u32], b: &[u32], dst: &mut [u32]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if b.len() == 1 && b[0] == 1 {
+        dst[..a.len()].copy_from_slice(a);
+        return a.len();
+    }
+    if a.len() == 1 && a[0] == 1 {
+        dst[..b.len()].copy_from_slice(b);
+        return b.len();
+    }
+    let out_len = a.len() + b.len();
+    dst[..out_len].fill(0);
+    for (i, &ai) in a.iter().enumerate() {
+        let ai64 = u64::from(ai);
+        if ai64 == 0 {
+            continue;
+        }
+        let mut carry = 0u64;
+        for (j, &bj) in b.iter().enumerate() {
+            let prod = ai64 * u64::from(bj) + u64::from(dst[i + j]) + carry;
+            dst[i + j] = prod as u32;
+            carry = prod >> 32;
+        }
+        dst[i + b.len()] = carry as u32;
+    }
+    let mut len = out_len;
+    while len > 0 && dst[len - 1] == 0 {
+        len -= 1;
+    }
+    len
+}
+
+#[derive(Clone, Copy)]
+struct PackedMark {
+    num: WordRange,
+    den: WordRange,
+}
+
+struct CompiledBuildPayload {
+    slot_quote_idx: Vec<u32>,
+    slot_quote_vals: Vec<(U256, U256)>,
+    base_quotes: HashMap<String, (U256, U256)>,
+    base_marks: BTreeMap<Address, TokenMarkRate>,
+    base_disabled_edge_ids: Arc<BTreeSet<String>>,
+    standby_edge_ids: Arc<BTreeSet<String>>,
+    public_quote_edge_ids: Arc<BTreeSet<String>>,
+    hop_tokens_per_step: usize,
+    allow_protocol_repeats: bool,
+    initial_hub_tokens: Vec<Address>,
+}
+
 /// Specification of a single edge loaded into [`UnifiedEnumTable`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedEdgeSpec {
@@ -133,13 +349,13 @@ pub struct CompiledStaticGraph {
     static_topology: Option<Arc<StaticTopology>>,
     weth_address: Address,
     topology_index: EdgeTopologyIndex,
-    edge_id_to_slot: HashMap<String, u32>,
+    edge_id_to_slot: FxHashMap<String, u32>,
     slot_to_edge_id: Vec<String>,
     edge_specs: Vec<UnifiedEdgeSpec>,
     token_addrs: Vec<Address>,
     token_names: Arc<Vec<String>>,
-    token_addr_to_id: HashMap<Address, u32>,
-    pool_key_to_id: HashMap<String, u32>,
+    token_addr_to_id: FxHashMap<Address, u32>,
+    pool_key_to_id: FxHashMap<String, u32>,
     pools_len: usize,
     from_vec: Vec<u32>,
     to_vec: Vec<u32>,
@@ -156,6 +372,9 @@ pub struct CompiledStaticGraph {
     all_in: Arc<Vec<Vec<u32>>>,
     token_in_protocol_count: Arc<Vec<u32>>,
     static_standby_edge_ids: Arc<BTreeSet<String>>,
+    /// Compact slot-indexed mask of statically blocked slots (`spec.is_standby || !spec.conversion
+    /// || static_standby_edge_ids.contains(&spec.edge_id)`), cloned in O(E/8) memcpy per block.
+    static_blocked_slot: Vec<bool>,
     /// Lazily built on first request (`from_block_snapshot` / `public_quote_edge_ids: None`) so
     /// cold `UnifiedEnumTable::build` callers providing custom `public_quote_edge_ids` pay zero
     /// time/memory for an unused 178k-entry `BTreeSet<String>`.
@@ -223,17 +442,18 @@ impl CompiledStaticGraph {
     ) -> Result<Arc<Self>, String> {
         let edge_count = edges.len();
         let mut topology_index = EdgeTopologyIndex::new();
-        let mut edge_id_to_slot: HashMap<String, u32> = HashMap::with_capacity(edge_count);
+        let mut edge_id_to_slot: FxHashMap<String, u32> =
+            FxHashMap::with_capacity_and_hasher(edge_count, Default::default());
         let mut slot_to_edge_id: Vec<String> = Vec::with_capacity(edge_count);
         let mut token_addrs: Vec<Address> = Vec::new();
         let mut token_names: Vec<String> = Vec::new();
-        let mut token_addr_to_id: HashMap<Address, u32> = HashMap::new();
-        let mut pool_key_to_id: HashMap<String, u32> = HashMap::new();
+        let mut token_addr_to_id: FxHashMap<Address, u32> = FxHashMap::default();
+        let mut pool_key_to_id: FxHashMap<String, u32> = FxHashMap::default();
 
         let intern_token = |addr: Address,
                             addrs: &mut Vec<Address>,
                             names: &mut Vec<String>,
-                            map: &mut HashMap<Address, u32>|
+                            map: &mut FxHashMap<Address, u32>|
          -> u32 {
             if let Some(&id) = map.get(&addr) {
                 return id;
@@ -245,7 +465,7 @@ impl CompiledStaticGraph {
             id
         };
 
-        let intern_pool = |key: &str, map: &mut HashMap<String, u32>| -> u32 {
+        let intern_pool = |key: &str, map: &mut FxHashMap<String, u32>| -> u32 {
             if let Some(&id) = map.get(key) {
                 return id;
             }
@@ -365,6 +585,14 @@ impl CompiledStaticGraph {
         for i in 0..edge_count {
             slot_order.push(((i as u64) + 1) * SLOT_ORDER_STEP);
         }
+        let mut static_blocked_slot = Vec::with_capacity(edge_count);
+        for spec in &edges {
+            static_blocked_slot.push(
+                spec.is_standby
+                    || !spec.conversion
+                    || static_standby_edge_ids.contains(&spec.edge_id),
+            );
+        }
 
         Ok(Arc::new(Self {
             static_topology,
@@ -393,6 +621,7 @@ impl CompiledStaticGraph {
             all_in: Arc::new(all_in),
             token_in_protocol_count: Arc::new(token_in_protocol_count),
             static_standby_edge_ids: Arc::new(static_standby_edge_ids),
+            static_blocked_slot,
             static_public_quote_edge_ids: OnceLock::new(),
         }))
     }
@@ -671,10 +900,37 @@ impl UnifiedEnumTable {
 
         let overlay = &snapshot.quote_overlay;
         let weth_address = compiled.weth_address;
+        let edge_count = compiled.edge_specs.len();
 
+        // Build compact slot-indexed disabled mask in O(|disabled|) once instead of 356k
+        // BTreeSet<String> lookups in the per-edge loop.
+        let mut slot_blocked = compiled.static_blocked_slot.clone();
+        for eid in &overlay.disabled_edge_ids {
+            if let Some(&slot) = compiled.edge_id_to_slot.get(eid) {
+                slot_blocked[slot as usize] = true;
+            }
+        }
+
+        // Single pass over `overlay.quotes`: preserve `table.base_quotes()` intact with ONE key
+        // clone per quoted edge while simultaneously indexing positive non-blocked quotes by
+        // `slot_usize` via O(1) `FxHashMap` lookup (zero second pass or 178k HashMap lookups).
         let mut base_quotes = HashMap::with_capacity(overlay.quotes.len());
+        let mut slot_quote_idx = vec![u32::MAX; edge_count];
+        let mut slot_quote_vals: Vec<(U256, U256)> = Vec::with_capacity(overlay.quotes.len());
         for (eid, entry) in &overlay.quotes {
-            base_quotes.insert(eid.clone(), (entry.amount_in_raw, entry.amount_out_raw));
+            let amt_in = entry.amount_in_raw;
+            let amt_out = entry.amount_out_raw;
+            if !amt_in.is_zero() && !amt_out.is_zero() {
+                if let Some(&slot) = compiled.edge_id_to_slot.get(eid) {
+                    let s = slot as usize;
+                    if !slot_blocked[s] {
+                        let idx = slot_quote_vals.len() as u32;
+                        slot_quote_vals.push((amt_in, amt_out));
+                        slot_quote_idx[s] = idx;
+                    }
+                }
+            }
+            base_quotes.insert(eid.clone(), (amt_in, amt_out));
         }
 
         let mut token_marks = BTreeMap::new();
@@ -685,14 +941,20 @@ impl UnifiedEnumTable {
             }
         }
 
-        Self::build_with_compiled_static(
+        let standby_edge_ids = Arc::clone(&compiled.static_standby_edge_ids);
+        let public_quote_edge_ids = Arc::clone(compiled.static_public_quote_edge_ids_arc());
+        let base_disabled_edge_ids = Arc::new(overlay.disabled_edge_ids.clone());
+
+        Self::build_with_compiled_static_impl(
             compiled,
-            UnifiedTableDynamicInput {
+            CompiledBuildPayload {
+                slot_quote_idx,
+                slot_quote_vals,
                 base_quotes,
-                token_marks,
-                base_disabled_edge_ids: overlay.disabled_edge_ids.clone(),
-                standby_edge_ids: BTreeSet::new(),
-                public_quote_edge_ids: None,
+                base_marks: token_marks,
+                base_disabled_edge_ids,
+                standby_edge_ids,
+                public_quote_edge_ids,
                 hop_tokens_per_step: 0,
                 allow_protocol_repeats,
                 initial_hub_tokens: vec![weth_address],
@@ -729,8 +991,37 @@ impl UnifiedEnumTable {
         input: UnifiedTableDynamicInput,
     ) -> Result<Self, String> {
         let edge_count = compiled.edge_specs.len();
-        let tokens_len = compiled.token_addrs.len();
-        let weth_address = compiled.weth_address;
+
+        // Build compact slot-indexed disabled/standby bitmask in O(|disabled| + |extra_standby|).
+        let mut slot_blocked = compiled.static_blocked_slot.clone();
+        for eid in &input.base_disabled_edge_ids {
+            if let Some(&slot) = compiled.edge_id_to_slot.get(eid) {
+                slot_blocked[slot as usize] = true;
+            }
+        }
+        for eid in &input.standby_edge_ids {
+            if let Some(&slot) = compiled.edge_id_to_slot.get(eid) {
+                slot_blocked[slot as usize] = true;
+            }
+        }
+
+        // Index positive non-blocked quotes by `slot_usize` in O(|base_quotes|) via `FxHashMap`
+        // (eliminating 178k SipHash lookups in the per-edge loop).
+        let mut slot_quote_idx = vec![u32::MAX; edge_count];
+        let mut slot_quote_vals: Vec<(U256, U256)> = Vec::with_capacity(input.base_quotes.len());
+        for (eid, &(amt_in, amt_out)) in &input.base_quotes {
+            if amt_in.is_zero() || amt_out.is_zero() {
+                continue;
+            }
+            if let Some(&slot) = compiled.edge_id_to_slot.get(eid) {
+                let s = slot as usize;
+                if !slot_blocked[s] {
+                    let idx = slot_quote_vals.len() as u32;
+                    slot_quote_vals.push((amt_in, amt_out));
+                    slot_quote_idx[s] = idx;
+                }
+            }
+        }
 
         let standby_edge_ids: Arc<BTreeSet<String>> = if input.standby_edge_ids.is_empty() {
             Arc::clone(&compiled.static_standby_edge_ids)
@@ -747,7 +1038,45 @@ impl UnifiedEnumTable {
             None => Arc::clone(compiled.static_public_quote_edge_ids_arc()),
         };
 
-        let mut base_marks = input.token_marks;
+        Self::build_with_compiled_static_impl(
+            compiled,
+            CompiledBuildPayload {
+                slot_quote_idx,
+                slot_quote_vals,
+                base_quotes: input.base_quotes,
+                base_marks: input.token_marks,
+                base_disabled_edge_ids,
+                standby_edge_ids,
+                public_quote_edge_ids,
+                hop_tokens_per_step: input.hop_tokens_per_step,
+                allow_protocol_repeats: input.allow_protocol_repeats,
+                initial_hub_tokens: input.initial_hub_tokens,
+            },
+        )
+    }
+
+    fn build_with_compiled_static_impl(
+        compiled: Arc<CompiledStaticGraph>,
+        payload: CompiledBuildPayload,
+    ) -> Result<Self, String> {
+        const STACK_LIMB_CAP: usize = 32;
+
+        let edge_count = compiled.edge_specs.len();
+        let tokens_len = compiled.token_addrs.len();
+        let weth_address = compiled.weth_address;
+        let CompiledBuildPayload {
+            slot_quote_idx,
+            slot_quote_vals,
+            base_quotes,
+            mut base_marks,
+            base_disabled_edge_ids,
+            standby_edge_ids,
+            public_quote_edge_ids,
+            hop_tokens_per_step,
+            allow_protocol_repeats,
+            initial_hub_tokens,
+        } = payload;
+
         base_marks
             .entry(weth_address)
             .or_insert_with(TokenMarkRate::one);
@@ -757,60 +1086,141 @@ impl UnifiedEnumTable {
             .entry(Address::ZERO)
             .or_insert_with(TokenMarkRate::one);
 
+        // Pre-index valid `base_marks` ONCE into `marks_by_tid` + packed `mark_words` AND seed
+        // `token_seed_scales` in one O(|base_marks|) pass, eliminating ~192k + 80k BTreeMap<Address>
+        // lookups and ~157k temporary BigUint shift/digit heap allocations per block.
+        let mut mark_words: Vec<u32> = Vec::with_capacity(base_marks.len().saturating_mul(6));
+        let mut marks_by_tid: Vec<Option<PackedMark>> = vec![None; tokens_len];
+        let mut token_seed_scales = vec![0.0_f64; tokens_len];
+        for (addr, mark) in &base_marks {
+            if !mark.is_valid() {
+                continue;
+            }
+            if let Some(&tid) = compiled.token_addr_to_id.get(addr) {
+                let tid_usize = tid as usize;
+                let ns = mark_words.len() as u32;
+                mark_words.extend(mark.num.iter_u32_digits());
+                let ne = mark_words.len() as u32;
+                let ds = mark_words.len() as u32;
+                mark_words.extend(mark.den.iter_u32_digits());
+                let de = mark_words.len() as u32;
+                marks_by_tid[tid_usize] = Some(PackedMark {
+                    num: WordRange { start: ns, end: ne },
+                    den: WordRange { start: ds, end: de },
+                });
+                if *addr != weth_address && *addr != Address::ZERO {
+                    let s = limbs_biguint_ratio_f64(
+                        &mark_words[ns as usize..ne as usize],
+                        &mark_words[ds as usize..de as usize],
+                    );
+                    if s.is_finite() && (1e-100..=1e100).contains(&s) {
+                        token_seed_scales[tid_usize] = s;
+                    }
+                }
+            }
+        }
+        if let Some(&weth_tid) = compiled.token_addr_to_id.get(&weth_address) {
+            token_seed_scales[weth_tid as usize] = 1.0;
+        }
+        if let Some(&zero_tid) = compiled.token_addr_to_id.get(&Address::ZERO) {
+            token_seed_scales[zero_tid as usize] = 1.0;
+        }
+
+        // Seed caller hubs first so we know whether we need to record `(tid, pool)` pairs for
+        // top-48 liquidity hub ranking.
+        let mut hub_ids: Vec<u32> = Vec::with_capacity(48);
+        let mut hub_seen: FxHashSet<u32> = FxHashSet::default();
+        for addr in &initial_hub_tokens {
+            if let Some(&tid) = compiled.token_addr_to_id.get(addr) {
+                if hub_seen.insert(tid) {
+                    hub_ids.push(tid);
+                }
+            }
+        }
+        let need_hub_ranking = hub_ids.len() < 48;
+
         // Pass 2 (`P0-03`): Decouple executable raw quotes (`amt_in > 0 && amt_out > 0` => `has_value = true`)
         // from WETH `token_marks`! NEVER drop a valid executable edge because a token lacks a WETH mark!
+        // Uses pure stack limb extraction/multiplication + flat `Vec<u64>` hub-pair buffer
+        // (zero per-edge `BigUint` / `FxHashSet` heap allocations) with 100% bit-exact parity.
+        let quoted_count = slot_quote_vals.len();
         let mut new_edges: Vec<JointEdge> = Vec::with_capacity(edge_count);
-        let mut bigint_words: Vec<u32> = Vec::with_capacity(edge_count * 4);
+        let mut bigint_words: Vec<u32> = Vec::with_capacity(
+            quoted_count
+                .saturating_mul(16)
+                .max(edge_count.saturating_mul(4)),
+        );
         let mut live_words: usize = 0;
-        let mut token_live_pools: Vec<FxHashSet<u32>> = vec![FxHashSet::default(); tokens_len];
+        let mut live_token_pool_pairs: Vec<u64> = if need_hub_ranking {
+            Vec::with_capacity(quoted_count.saturating_mul(2))
+        } else {
+            Vec::new()
+        };
         let core_alive = &compiled.two_pool_core;
+        let from_vec = &compiled.from_vec;
+        let to_vec = &compiled.to_vec;
+        let pool_vec = &compiled.pool_vec;
+        let is_protocol_vec = &compiled.is_protocol_vec;
 
-        for (slot_usize, spec) in compiled.edge_specs.iter().enumerate() {
-            let from = compiled.from_vec[slot_usize];
-            let to = compiled.to_vec[slot_usize];
-            let pool = compiled.pool_vec[slot_usize];
-            let is_protocol = compiled.is_protocol_vec[slot_usize] != 0;
+        let mut vn_tmp = [0u32; STACK_LIMB_CAP];
+        let mut vn_buf = [0u32; STACK_LIMB_CAP];
+        let mut vd_tmp = [0u32; STACK_LIMB_CAP];
+        let mut vd_buf = [0u32; STACK_LIMB_CAP];
 
-            let is_disabled = base_disabled_edge_ids.contains(&spec.edge_id)
-                || standby_edge_ids.contains(&spec.edge_id)
-                || !spec.conversion;
+        for slot_usize in 0..edge_count {
+            let from = from_vec[slot_usize];
+            let to = to_vec[slot_usize];
+            let pool = pool_vec[slot_usize];
+            let is_protocol = is_protocol_vec[slot_usize] != 0;
 
-            let mut admitted_base = false;
-            if !is_disabled {
-                if let Some(&(amt_in, amt_out)) = input.base_quotes.get(&spec.edge_id) {
-                    if !amt_in.is_zero() && !amt_out.is_zero() {
-                        let rn = u256_to_biguint(amt_out);
-                        let rd = u256_to_biguint(amt_in);
-                        let qf_raw = fast_positive_ratio_float(&rn, &rd);
-                        let qf = if qf_raw.is_finite() && qf_raw > 0.0 {
-                            qf_raw
-                        } else {
-                            f64::NAN
-                        };
+            let q_idx = slot_quote_idx[slot_usize];
+            if q_idx != u32::MAX {
+                let (amt_in, amt_out) = slot_quote_vals[q_idx as usize];
+                let (rn_buf, rn_len) = u256_to_le_u32_limbs(amt_out);
+                let (rd_buf, rd_len) = u256_to_le_u32_limbs(amt_in);
+                let rn_slice = &rn_buf[..rn_len];
+                let rd_slice = &rd_buf[..rd_len];
 
-                        let o0 = bigint_words.len() as u32;
-                        bigint_words.extend_from_slice(&rn.to_u32_digits());
-                        let o1 = bigint_words.len() as u32;
-                        bigint_words.extend_from_slice(&rd.to_u32_digits());
-                        let o2 = bigint_words.len() as u32;
+                let qf_raw = u256_ratio_f64(amt_out, amt_in);
+                let qf = if qf_raw.is_finite() && qf_raw > 0.0 {
+                    qf_raw
+                } else {
+                    f64::NAN
+                };
 
-                        let val_opt = match (
-                            base_marks.get(&spec.token_in),
-                            base_marks.get(&spec.token_out),
-                        ) {
-                            (Some(m_in), Some(m_out)) if m_in.is_valid() && m_out.is_valid() => {
-                                let vn = &rn * &m_out.num * &m_in.den;
-                                let vd = &rd * &m_out.den * &m_in.num;
-                                let vf = fast_positive_ratio_float(&vn, &vd);
-                                Some((vn, vd, vf))
-                            }
-                            _ => None,
-                        };
+                let o0 = bigint_words.len() as u32;
+                bigint_words.extend_from_slice(rn_slice);
+                let o1 = bigint_words.len() as u32;
+                bigint_words.extend_from_slice(rd_slice);
+                let o2 = bigint_words.len() as u32;
 
-                        let (o3, o4, vf_raw) = if let Some((vn, vd, vf)) = val_opt {
-                            bigint_words.extend_from_slice(&vn.to_u32_digits());
+                let (o3, o4, vf_raw) = match (
+                    marks_by_tid[from as usize],
+                    marks_by_tid[to as usize],
+                ) {
+                    (Some(m_in), Some(m_out)) => {
+                        let m_out_num =
+                            &mark_words[m_out.num.start as usize..m_out.num.end as usize];
+                        let m_out_den =
+                            &mark_words[m_out.den.start as usize..m_out.den.end as usize];
+                        let m_in_num =
+                            &mark_words[m_in.num.start as usize..m_in.num.end as usize];
+                        let m_in_den =
+                            &mark_words[m_in.den.start as usize..m_in.den.end as usize];
+
+                        let vn_bound = rn_len + m_out_num.len() + m_in_den.len();
+                        let vd_bound = rd_len + m_out_den.len() + m_in_num.len();
+                        if vn_bound <= STACK_LIMB_CAP && vd_bound <= STACK_LIMB_CAP {
+                            let t1 = mul_u32_limbs(rn_slice, m_out_num, &mut vn_tmp);
+                            let vn_len = mul_u32_limbs(&vn_tmp[..t1], m_in_den, &mut vn_buf);
+                            let t2 = mul_u32_limbs(rd_slice, m_out_den, &mut vd_tmp);
+                            let vd_len = mul_u32_limbs(&vd_tmp[..t2], m_in_num, &mut vd_buf);
+                            let vn_slice = &vn_buf[..vn_len];
+                            let vd_slice = &vd_buf[..vd_len];
+                            let vf = limbs_ratio_f64(vn_slice, vd_slice);
+                            bigint_words.extend_from_slice(vn_slice);
                             let o3 = bigint_words.len() as u32;
-                            bigint_words.extend_from_slice(&vd.to_u32_digits());
+                            bigint_words.extend_from_slice(vd_slice);
                             let o4 = bigint_words.len() as u32;
                             (
                                 o3,
@@ -822,45 +1232,67 @@ impl UnifiedEnumTable {
                                 },
                             )
                         } else {
-                            // Executable quote without WETH mark: keep empty `val_n/val_d` (`has_val = false`)!
-                            (o2, o2, f64::NAN)
-                        };
-
-                        let rate_n = WordRange { start: o0, end: o1 };
-                        let rate_d = WordRange { start: o1, end: o2 };
-                        let val_n = WordRange { start: o2, end: o3 };
-                        let val_d = WordRange { start: o3, end: o4 };
-                        let has_val =
-                            val_n.is_nonzero(&bigint_words) && val_d.is_nonzero(&bigint_words);
-                        let vf = if has_val { vf_raw } else { 1.0 };
-
-                        live_words += (o4 - o0) as usize;
-                        new_edges.push(JointEdge {
-                            from,
-                            to,
-                            pool,
-                            has_value: true,
-                            has_val,
-                            is_protocol,
-                            rate_n,
-                            rate_d,
-                            val_n,
-                            val_d,
-                            val_float: vf,
-                            val_exact_only: has_val && (!vf.is_finite() || vf <= 0.0),
-                            quote_float: qf,
-                            quote_exact_only: !qf.is_finite() || qf <= 0.0,
-                        });
-                        if core_alive[slot_usize] {
-                            token_live_pools[from as usize].insert(pool);
-                            token_live_pools[to as usize].insert(pool);
+                            let rn_big = BigUint::from_slice(rn_slice);
+                            let rd_big = BigUint::from_slice(rd_slice);
+                            let vn = rn_big
+                                * BigUint::from_slice(m_out_num)
+                                * BigUint::from_slice(m_in_den);
+                            let vd = rd_big
+                                * BigUint::from_slice(m_out_den)
+                                * BigUint::from_slice(m_in_num);
+                            let vf = fast_positive_ratio_float(&vn, &vd);
+                            bigint_words.extend(vn.iter_u32_digits());
+                            let o3 = bigint_words.len() as u32;
+                            bigint_words.extend(vd.iter_u32_digits());
+                            let o4 = bigint_words.len() as u32;
+                            (
+                                o3,
+                                o4,
+                                if vf.is_finite() && vf > 0.0 {
+                                    vf
+                                } else {
+                                    f64::NAN
+                                },
+                            )
                         }
-                        admitted_base = true;
                     }
-                }
-            }
+                    _ => {
+                        // Executable quote without WETH mark: keep empty `val_n/val_d` (`has_val = false`)!
+                        (o2, o2, f64::NAN)
+                    }
+                };
 
-            if !admitted_base {
+                let rate_n = WordRange { start: o0, end: o1 };
+                let rate_d = WordRange { start: o1, end: o2 };
+                let val_n = WordRange { start: o2, end: o3 };
+                let val_d = WordRange { start: o3, end: o4 };
+                let has_val =
+                    val_n.is_nonzero(&bigint_words) && val_d.is_nonzero(&bigint_words);
+                let vf = if has_val { vf_raw } else { 1.0 };
+
+                live_words += (o4 - o0) as usize;
+                new_edges.push(JointEdge {
+                    from,
+                    to,
+                    pool,
+                    has_value: true,
+                    has_val,
+                    is_protocol,
+                    rate_n,
+                    rate_d,
+                    val_n,
+                    val_d,
+                    val_float: vf,
+                    val_exact_only: has_val && (!vf.is_finite() || vf <= 0.0),
+                    quote_float: qf,
+                    quote_exact_only: !qf.is_finite() || qf <= 0.0,
+                });
+                if need_hub_ranking && core_alive[slot_usize] {
+                    let p64 = u64::from(pool);
+                    live_token_pool_pairs.push((u64::from(from) << 32) | p64);
+                    live_token_pool_pairs.push((u64::from(to) << 32) | p64);
+                }
+            } else {
                 let pos = bigint_words.len() as u32;
                 let empty = WordRange {
                     start: pos,
@@ -885,21 +1317,6 @@ impl UnifiedEnumTable {
             }
         }
 
-        // Seed WETH = 1.0 and all known finite positive `token_marks` for telescoping BFS scales (`P0-03`).
-        let mut token_seed_scales = vec![0.0_f64; tokens_len];
-        for (tid, addr) in compiled.token_addrs.iter().enumerate() {
-            if *addr == weth_address || *addr == Address::ZERO {
-                token_seed_scales[tid] = 1.0;
-            } else if let Some(mark) = base_marks.get(addr) {
-                if mark.is_valid() {
-                    let s = biguint_ratio_f64(&mark.num, &mark.den);
-                    if s.is_finite() && (1e-100..=1e100).contains(&s) {
-                        token_seed_scales[tid] = s;
-                    }
-                }
-            }
-        }
-
         let mut session = JointSessionState::new();
         session.init_from_compiled_static(
             new_edges,
@@ -916,30 +1333,30 @@ impl UnifiedEnumTable {
             Arc::clone(&compiled.slot_order),
             Arc::clone(&compiled.two_pool_core),
             compiled.pools_len,
-            input.hop_tokens_per_step,
+            hop_tokens_per_step,
         )?;
 
-        // Seed caller hubs FIRST, then automatically fill up to 48 top core liquidity hubs
-        // (matching `FrozenClosureTable`'s `PRECOMPUTED_UB2_MAX_HUBS`!) so dense `ub2`/`ub3`
-        // bounds and `DeepTargetBounds::successors` cover WETH, USDC, USDT, DAI, WBTC, etc.
-        let mut hub_ids: Vec<u32> = Vec::with_capacity(48);
-        let mut hub_seen: FxHashSet<u32> = FxHashSet::default();
-        for addr in &input.initial_hub_tokens {
-            if let Some(&tid) = compiled.token_addr_to_id.get(addr) {
-                if hub_seen.insert(tid) {
-                    hub_ids.push(tid);
+        // Automatically fill up to 48 top core liquidity hubs (matching `FrozenClosureTable`'s
+        // `PRECOMPUTED_UB2_MAX_HUBS`) using flat sorted+deduped `(tid, pool)` pairs instead of
+        // `tokens_len` (~80.7k) per-token `FxHashSet` allocations.
+        if need_hub_ranking {
+            live_token_pool_pairs.sort_unstable();
+            live_token_pool_pairs.dedup();
+            let mut ranked_hubs: Vec<(usize, u32)> = Vec::new();
+            let n = live_token_pool_pairs.len();
+            let mut i = 0usize;
+            while i < n {
+                let tid = (live_token_pool_pairs[i] >> 32) as u32;
+                let start = i;
+                i += 1;
+                while i < n && ((live_token_pool_pairs[i] >> 32) as u32) == tid {
+                    i += 1;
+                }
+                let deg = i - start;
+                if deg >= 2 {
+                    ranked_hubs.push((deg, tid));
                 }
             }
-        }
-        if hub_ids.len() < 48 {
-            let mut ranked_hubs: Vec<(usize, u32)> = token_live_pools
-                .iter()
-                .enumerate()
-                .filter_map(|(tid, pools)| {
-                    let deg = pools.len();
-                    (deg >= 2).then_some((deg, tid as u32))
-                })
-                .collect();
             ranked_hubs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (_, tid) in ranked_hubs {
                 if hub_ids.len() >= 48 {
@@ -955,7 +1372,7 @@ impl UnifiedEnumTable {
         let closure = Arc::new(FrozenClosureTable::build(
             &session,
             &hub_ids,
-            input.allow_protocol_repeats,
+            allow_protocol_repeats,
             5,
         )?);
         let base_revision = session.base_revision();
@@ -972,7 +1389,7 @@ impl UnifiedEnumTable {
         Ok(Self {
             base_revision,
             compiled,
-            base_quotes: input.base_quotes,
+            base_quotes,
             base_marks,
             base_disabled_edge_ids,
             standby_edge_ids,

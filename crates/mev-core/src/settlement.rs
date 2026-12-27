@@ -553,9 +553,10 @@ pub fn value_token_amount_in_weth_exact(raw_amount: U256, mark: &TokenMarkRate) 
 
 #[derive(Debug, Clone)]
 struct BlockScopedTokenMarks {
+    block_number: Option<u64>,
     head_hash: B256,
     graph_generation: u64,
-    marks: BTreeMap<Address, TokenMarkRate>,
+    marks: Arc<BTreeMap<Address, TokenMarkRate>>,
 }
 
 /// Pure-Rust unified `0x16` / `0x17` settlement and multi-cycle packing engine.
@@ -583,6 +584,40 @@ impl SettlementAndPacker {
         self
     }
 
+    /// Publishes block-number, block-hash, and graph-generation bound token->WETH marks zero-clone
+    /// via `Arc` (`P0-5`), enforcing a monotonic guard so stale concurrent tasks from an older
+    /// block or an older graph generation on the same `(block_number, head_hash)` NEVER overwrite
+    /// newer marks! Same-height reorgs (`existing.head_hash != head_hash`) are accepted cleanly.
+    pub fn set_block_token_marks_arc(
+        &self,
+        block_number: u64,
+        head_hash: B256,
+        graph_generation: u64,
+        marks: Arc<BTreeMap<Address, TokenMarkRate>>,
+    ) {
+        let mut guard = self
+            .block_token_marks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *guard {
+            if existing.block_number > Some(block_number) {
+                return;
+            }
+            if existing.block_number == Some(block_number)
+                && existing.head_hash == head_hash
+                && existing.graph_generation > graph_generation
+            {
+                return;
+            }
+        }
+        *guard = Some(BlockScopedTokenMarks {
+            block_number: Some(block_number),
+            head_hash,
+            graph_generation,
+            marks,
+        });
+    }
+
     /// Publishes block-hash & graph-generation bound token->WETH marks (`P0-11`, `P1-04`) so
     /// final REVM verification re-values measured non-WETH deltas strictly from the active block's
     /// marks (never reusing stale marks from another block/generation!).
@@ -597,9 +632,10 @@ impl SettlementAndPacker {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(BlockScopedTokenMarks {
+            block_number: None,
             head_hash,
             graph_generation,
-            marks,
+            marks: Arc::new(marks),
         });
     }
 
@@ -1973,6 +2009,7 @@ mod tests {
 
     #[test]
     fn p0_11_and_p1_08_default_verifies_final_0x17_rejects_revert_oog_missing_revm_and_overflow() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         // 1. P0-11 default config MUST have `verify_final_sweep_on_revm == true`!
         let cfg = SettlementConfig::default();
         assert!(
@@ -2178,6 +2215,7 @@ mod tests {
     #[test]
     fn p0_11_gas_limit_headroom_escalation_verifies_exact_signed_gas_limit_and_enforces_wallet_floor(
     ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         // Real EVM bytecode requiring `gasleft() >= 250_000` (`0x03d090`), reverting otherwise,
         // and when satisfied calling `TEST_WETH` to realize real measured profit on-chain
         // (reproduces mainnet pool/hook `"IG"` gasleft() checks when 1.3x gas_limit is too tight):
@@ -2260,6 +2298,7 @@ mod tests {
     #[test]
     fn p0_11_rejects_actual_final_gross_below_gas_cost_for_both_weth_and_non_weth_and_missing_mark()
     {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         // Deterministic Astra Round 2 P0-11 counterexample scaled into valid EVM gas units:
         // - Pre-sweep expected gross = 100 units (1_000_000_000 wei, i.e., 100 * 10_000_000 wei)
         // - Final REVM actual measured gross = 10 units (100_000_000 wei, i.e., 10 * 10_000_000 wei)
@@ -2506,6 +2545,7 @@ mod tests {
 
     #[test]
     fn u3_item5_fused_final_tx_verify_zero_wei_parity_vs_legacy_two_call() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         use mev_revm::revm_types::{WireVictimCallInput, WireVictimTxSimReq};
 
         // Explicit legacy two-call reference implementation (Call #1 `run_r3a_sizing_inproc_with_cancel`
@@ -3123,5 +3163,103 @@ mod tests {
             );
             assert_eq!(fused_poor.unwrap_err(), legacy_poor.unwrap_err());
         }
+    }
+
+    #[test]
+    fn p0_5_set_block_token_marks_arc_enforces_monotonic_guard_and_zero_clone_storage() {
+        let tok = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let h100 = B256::repeat_byte(0x10);
+        let h101 = B256::repeat_byte(0x11);
+        let h101_reorg = B256::repeat_byte(0x21);
+        let h102 = B256::repeat_byte(0x12);
+
+        let mk_marks = |num: u64| -> Arc<BTreeMap<Address, TokenMarkRate>> {
+            let mut m = BTreeMap::new();
+            m.insert(
+                tok,
+                TokenMarkRate::from_u256(U256::from(num), U256::from(1_000u64)).unwrap(),
+            );
+            Arc::new(m)
+        };
+
+        let packer = SettlementAndPacker::new(SettlementConfig::default());
+
+        // 1. Initial Arc publication stores the exact Arc pointer zero-clone.
+        let m101_g2 = mk_marks(200);
+        packer.set_block_token_marks_arc(101, h101, 2, Arc::clone(&m101_g2));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().expect("marks stored");
+            assert_eq!(scoped.block_number, Some(101));
+            assert_eq!(scoped.head_hash, h101);
+            assert_eq!(scoped.graph_generation, 2);
+            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+        }
+
+        // 2. Monotonic block-number guard: older block 100 MUST be ignored even with higher gen!
+        let m100_stale = mk_marks(100);
+        packer.set_block_token_marks_arc(100, h100, 99, Arc::clone(&m100_stale));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().unwrap();
+            assert_eq!(scoped.block_number, Some(101));
+            assert_eq!(scoped.head_hash, h101);
+            assert_eq!(scoped.graph_generation, 2);
+            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+        }
+
+        // 3. Monotonic generation guard: same (block 101, h101) with older gen=1 MUST be ignored!
+        let m101_g1_stale = mk_marks(150);
+        packer.set_block_token_marks_arc(101, h101, 1, Arc::clone(&m101_g1_stale));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().unwrap();
+            assert_eq!(scoped.graph_generation, 2);
+            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+        }
+
+        // 4. Same (block 101, h101) with newer gen=3 MUST be accepted zero-clone!
+        let m101_g3 = mk_marks(300);
+        packer.set_block_token_marks_arc(101, h101, 3, Arc::clone(&m101_g3));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().unwrap();
+            assert_eq!(scoped.graph_generation, 3);
+            assert!(Arc::ptr_eq(&scoped.marks, &m101_g3));
+        }
+
+        // 5. Same-height reorg (block 101, h101_reorg) MUST be accepted even if gen resets!
+        let m101_reorg = mk_marks(310);
+        packer.set_block_token_marks_arc(101, h101_reorg, 1, Arc::clone(&m101_reorg));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().unwrap();
+            assert_eq!(scoped.block_number, Some(101));
+            assert_eq!(scoped.head_hash, h101_reorg);
+            assert_eq!(scoped.graph_generation, 1);
+            assert!(Arc::ptr_eq(&scoped.marks, &m101_reorg));
+        }
+
+        // 6. Newer block 102 MUST be accepted zero-clone!
+        let m102 = mk_marks(400);
+        packer.set_block_token_marks_arc(102, h102, 1, Arc::clone(&m102));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().unwrap();
+            assert_eq!(scoped.block_number, Some(102));
+            assert_eq!(scoped.head_hash, h102);
+            assert!(Arc::ptr_eq(&scoped.marks, &m102));
+        }
+
+        // 7. Legacy set_block_token_marks still works and resolves cleanly via Arc wrapper.
+        let mut legacy_map = BTreeMap::new();
+        let legacy_rate = TokenMarkRate::from_u256(U256::from(500u64), U256::from(1_000u64)).unwrap();
+        legacy_map.insert(tok, legacy_rate.clone());
+        let h103 = B256::repeat_byte(0x13);
+        packer.set_block_token_marks(h103, 7, legacy_map);
+        let mut ctx_103 = mk_test_ctx(10_000_000_000, U256::from(1_000_000_000_000_000_000u128));
+        ctx_103.head_hash = h103;
+        ctx_103.graph_generation = 7;
+        assert_eq!(packer.resolve_token_mark(&ctx_103, tok), Some(legacy_rate));
     }
 }
