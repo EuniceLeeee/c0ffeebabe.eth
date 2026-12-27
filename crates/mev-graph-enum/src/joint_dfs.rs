@@ -505,9 +505,9 @@ pub fn validate_joint_options(
             "maxPrefixDrawdownBps must be a safe integer from 0 to 10000",
         ));
     }
-    if !(1..=8).contains(&threads) {
+    if !(1..=64).contains(&threads) {
         return Err(err_reason(
-            "Rust enumeration threads must be an integer from 1 to 8",
+            "Rust enumeration threads must be an integer from 1 to 64",
         ));
     }
     if !safe_integer(memory_limit_bytes)
@@ -614,7 +614,7 @@ pub(crate) struct CompactJointDeltaSlices<'a> {
     pub(crate) is_protocol: Option<&'a [u8]>,
 }
 
-fn parse_extra_resources(
+pub(crate) fn parse_extra_resources(
     count: usize,
     primary_pools: &[u32],
     offsets_opt: Option<&[u32]>,
@@ -739,7 +739,7 @@ fn parse_delta_extra_resources(
     }
 }
 
-const SLOT_ORDER_STEP: u64 = 1u64 << 28;
+pub(crate) const SLOT_ORDER_STEP: u64 = 1u64 << 28;
 
 #[inline]
 fn empty_joint_edge() -> JointEdge {
@@ -840,20 +840,20 @@ pub struct JointSessionState {
     /// Optional WETH-seeded positive finite token scales (`P0-03`); `0.0` = unseeded (computed via BFS).
     token_seed_scales: Vec<f64>,
     /// Optional 2-Pool-Core edge mask (`P0-04`): applied ONLY when `!query.allow_repeated_pools`!
-    two_pool_core_alive: Vec<bool>,
+    two_pool_core_alive: Arc<Vec<bool>>,
     edges: Vec<JointEdge>,
-    extra_resources: Vec<Vec<u32>>,
+    extra_resources: Arc<Vec<Vec<u32>>>,
     extra_non_empty_slots: usize,
-    slot_active: Vec<bool>,
-    slot_order: Vec<u64>,
+    slot_active: Arc<Vec<bool>>,
+    slot_order: Arc<Vec<u64>>,
     bigint_words: Vec<u32>,
     live_words: usize,
-    token_names: Vec<String>,
+    token_names: Arc<Vec<String>>,
     pools_len: usize,
     hop_tokens_per_step: usize,
-    all_out: Vec<Vec<u32>>,
-    all_in: Vec<Vec<u32>>,
-    token_in_protocol_count: Vec<u32>,
+    all_out: Arc<Vec<Vec<u32>>>,
+    all_in: Arc<Vec<Vec<u32>>>,
+    token_in_protocol_count: Arc<Vec<u32>>,
     sel_out: Vec<Vec<u32>>,
     sel_in: Vec<Vec<u32>>,
     forward_selected: Vec<bool>,
@@ -877,20 +877,20 @@ impl JointSessionState {
             self_heal_merge_lock: std::sync::Mutex::new(()),
             endpoint_signals_cache: RwLock::new(None),
             token_seed_scales: Vec::new(),
-            two_pool_core_alive: Vec::new(),
+            two_pool_core_alive: Arc::new(Vec::new()),
             edges: Vec::new(),
-            extra_resources: Vec::new(),
+            extra_resources: Arc::new(Vec::new()),
             extra_non_empty_slots: 0,
-            slot_active: Vec::new(),
-            slot_order: Vec::new(),
+            slot_active: Arc::new(Vec::new()),
+            slot_order: Arc::new(Vec::new()),
             bigint_words: Vec::new(),
             live_words: 0,
-            token_names: Vec::new(),
+            token_names: Arc::new(Vec::new()),
             pools_len: 0,
             hop_tokens_per_step: 0,
-            all_out: Vec::new(),
-            all_in: Vec::new(),
-            token_in_protocol_count: Vec::new(),
+            all_out: Arc::new(Vec::new()),
+            all_in: Arc::new(Vec::new()),
+            token_in_protocol_count: Arc::new(Vec::new()),
             sel_out: Vec::new(),
             sel_in: Vec::new(),
             forward_selected: Vec::new(),
@@ -918,16 +918,117 @@ impl JointSessionState {
 
     #[inline]
     pub(crate) fn set_two_pool_core_alive(&mut self, mask: Vec<bool>) {
-        self.two_pool_core_alive = mask;
+        self.two_pool_core_alive = Arc::new(mask);
     }
 
     #[inline]
     pub(crate) fn two_pool_core_alive(&self) -> Option<&[bool]> {
         if self.two_pool_core_alive.len() == self.edges.len() {
-            Some(&self.two_pool_core_alive)
+            Some(self.two_pool_core_alive.as_slice())
         } else {
             None
         }
+    }
+
+    /// Initializes a fresh per-block session sharing startup-once immutable `Arc` topology slices
+    /// from [`crate::unified::CompiledStaticGraph`] with zero cloning of static adjacency/names/core.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init_from_compiled_static(
+        &mut self,
+        edges: Vec<JointEdge>,
+        bigint_words: Vec<u32>,
+        live_words: usize,
+        token_seed_scales: Vec<f64>,
+        token_names: Arc<Vec<String>>,
+        all_out: Arc<Vec<Vec<u32>>>,
+        all_in: Arc<Vec<Vec<u32>>>,
+        token_in_protocol_count: Arc<Vec<u32>>,
+        extra_resources: Arc<Vec<Vec<u32>>>,
+        extra_non_empty_slots: usize,
+        slot_active: Arc<Vec<bool>>,
+        slot_order: Arc<Vec<u64>>,
+        two_pool_core_alive: Arc<Vec<bool>>,
+        pools_len: usize,
+        hop_tokens_per_step: usize,
+    ) -> Result<()> {
+        validate_joint_options(
+            hop_tokens_per_step as f64,
+            0.0,
+            6.0,
+            500.0,
+            1,
+            256.0 * 1024.0 * 1024.0,
+        )?;
+        let tokens_len = token_names.len();
+        self.valid = false;
+        self.token_seed_scales = token_seed_scales;
+        self.two_pool_core_alive = two_pool_core_alive;
+        self.edges = edges;
+        self.extra_resources = extra_resources;
+        self.extra_non_empty_slots = extra_non_empty_slots;
+        self.slot_active = slot_active;
+        self.slot_order = slot_order;
+        self.bigint_words = bigint_words;
+        self.live_words = live_words;
+        self.token_names = token_names;
+        self.pools_len = pools_len;
+        self.hop_tokens_per_step = hop_tokens_per_step;
+        self.all_out = all_out;
+        self.all_in = all_in;
+        self.token_in_protocol_count = token_in_protocol_count;
+
+        if hop_tokens_per_step == 0 {
+            // Lossless all-edges mode: `closure.rs` and `seeds.rs` read `edges`/`all_out`/`all_in`
+            // directly; skip allocating 200k per-token `sel_out`/`sel_in` Vecs on block cutover!
+            self.forward_selected.clear();
+            self.reverse_selected.clear();
+            self.fwd_count = 0;
+            self.rev_count = 0;
+            self.sel_out.clear();
+            self.sel_in.clear();
+            self.stamp.clear();
+            self.stamp_gen = 0;
+            self.slot.clear();
+            self.outgoing_csr = CsrAdj::default();
+            self.incoming_csr = CsrAdj::default();
+        } else {
+            let (forward_selected, reverse_selected, fwd_count, rev_count) = select_top_hop_tokens(
+                &self.edges,
+                &self.bigint_words,
+                &self.token_names,
+                hop_tokens_per_step,
+            );
+            self.forward_selected = forward_selected;
+            self.reverse_selected = reverse_selected;
+            self.fwd_count = fwd_count;
+            self.rev_count = rev_count;
+            self.sel_out.clear();
+            self.sel_out.resize_with(tokens_len, Vec::new);
+            self.sel_in.clear();
+            self.sel_in.resize_with(tokens_len, Vec::new);
+            for (id, e) in self.edges.iter().enumerate() {
+                if self.forward_selected[id] {
+                    self.sel_out[e.from as usize].push(id as u32);
+                }
+                if self.reverse_selected[id] {
+                    self.sel_in[e.to as usize].push(id as u32);
+                }
+            }
+            self.stamp.clear();
+            self.stamp.resize(tokens_len, 0);
+            self.stamp_gen = 0;
+            self.slot.clear();
+            self.slot.resize(tokens_len, 0);
+            self.outgoing_csr
+                .rebuild_from_selected(&self.edges, &self.sel_out, false);
+            self.incoming_csr
+                .rebuild_from_selected(&self.edges, &self.sel_in, true);
+        }
+
+        self.base_revision = self.base_revision.wrapping_add(1);
+        self.effective_state.store(Arc::new(None));
+        self.valid = true;
+        Ok(())
     }
 
     fn next_stamp(&mut self) -> u32 {
@@ -1225,35 +1326,40 @@ impl JointSessionState {
         // Validation complete — commit session state atomically.
         self.valid = false;
         self.token_seed_scales.clear();
-        self.two_pool_core_alive.clear();
+        self.two_pool_core_alive = Arc::new(Vec::new());
         self.edges = new_edges;
-        self.extra_resources = new_extra_resources;
+        self.extra_resources = Arc::new(new_extra_resources);
         self.extra_non_empty_slots = new_extra_non_empty;
-        self.slot_active.clear();
-        self.slot_active.resize(quote_count, true);
-        self.slot_order.clear();
-        self.slot_order.reserve(quote_count);
+        let slot_active_mut = Arc::make_mut(&mut self.slot_active);
+        slot_active_mut.clear();
+        slot_active_mut.resize(quote_count, true);
+        let slot_order_mut = Arc::make_mut(&mut self.slot_order);
+        slot_order_mut.clear();
+        slot_order_mut.reserve(quote_count);
         for i in 0..quote_count {
-            self.slot_order.push(((i as u64) + 1) * SLOT_ORDER_STEP);
+            slot_order_mut.push(((i as u64) + 1) * SLOT_ORDER_STEP);
         }
         self.bigint_words.clear();
         self.bigint_words.extend_from_slice(bigint_words);
         self.live_words = live_words;
-        self.token_names = input.token_names;
+        self.token_names = Arc::new(input.token_names);
         self.pools_len = pools_len;
         self.hop_tokens_per_step = hop_tokens_per_step;
 
-        self.all_out.clear();
-        self.all_out.resize_with(tokens_len, Vec::new);
-        self.all_in.clear();
-        self.all_in.resize_with(tokens_len, Vec::new);
-        self.token_in_protocol_count.clear();
-        self.token_in_protocol_count.resize(tokens_len, 0);
+        let all_out_mut = Arc::make_mut(&mut self.all_out);
+        all_out_mut.clear();
+        all_out_mut.resize_with(tokens_len, Vec::new);
+        let all_in_mut = Arc::make_mut(&mut self.all_in);
+        all_in_mut.clear();
+        all_in_mut.resize_with(tokens_len, Vec::new);
+        let proto_cnt_mut = Arc::make_mut(&mut self.token_in_protocol_count);
+        proto_cnt_mut.clear();
+        proto_cnt_mut.resize(tokens_len, 0);
         for (id, e) in self.edges.iter().enumerate() {
-            self.all_out[e.from as usize].push(id as u32);
-            self.all_in[e.to as usize].push(id as u32);
+            all_out_mut[e.from as usize].push(id as u32);
+            all_in_mut[e.to as usize].push(id as u32);
             if e.is_protocol {
-                self.token_in_protocol_count[e.to as usize] += 1;
+                proto_cnt_mut[e.to as usize] += 1;
             }
         }
 
@@ -1424,10 +1530,10 @@ impl JointSessionState {
         // Validation complete — apply delta in place.
         self.valid = false;
         if !delta.new_token_names.is_empty() {
-            self.token_names.extend(delta.new_token_names);
-            self.all_out.resize_with(new_tokens_len, Vec::new);
-            self.all_in.resize_with(new_tokens_len, Vec::new);
-            self.token_in_protocol_count.resize(new_tokens_len, 0);
+            Arc::make_mut(&mut self.token_names).extend(delta.new_token_names);
+            Arc::make_mut(&mut self.all_out).resize_with(new_tokens_len, Vec::new);
+            Arc::make_mut(&mut self.all_in).resize_with(new_tokens_len, Vec::new);
+            Arc::make_mut(&mut self.token_in_protocol_count).resize(new_tokens_len, 0);
             self.sel_out.resize_with(new_tokens_len, Vec::new);
             self.sel_in.resize_with(new_tokens_len, Vec::new);
             self.stamp.resize(new_tokens_len, 0);
@@ -1435,15 +1541,15 @@ impl JointSessionState {
         }
         if new_slots_len > old_slots_len {
             self.edges.resize(new_slots_len, empty_joint_edge());
-            self.slot_active.resize(new_slots_len, false);
-            self.slot_order.resize(new_slots_len, 0);
+            Arc::make_mut(&mut self.slot_active).resize(new_slots_len, false);
+            Arc::make_mut(&mut self.slot_order).resize(new_slots_len, 0);
             self.forward_selected.resize(new_slots_len, false);
             self.reverse_selected.resize(new_slots_len, false);
         }
         if (!self.extra_resources.is_empty() || delta_has_extra)
             && self.extra_resources.len() < new_slots_len
         {
-            self.extra_resources.resize_with(new_slots_len, Vec::new);
+            Arc::make_mut(&mut self.extra_resources).resize_with(new_slots_len, Vec::new);
         }
         self.pools_len = new_pools_len;
 
@@ -1457,7 +1563,7 @@ impl JointSessionState {
                 continue;
             }
             if idx < self.extra_resources.len() && !self.extra_resources[idx].is_empty() {
-                self.extra_resources[idx].clear();
+                Arc::make_mut(&mut self.extra_resources)[idx].clear();
                 self.extra_non_empty_slots -= 1;
             }
             let old = self.edges[idx];
@@ -1469,12 +1575,20 @@ impl JointSessionState {
                 dirty_in.insert(old.to as usize);
             }
             if old.is_protocol {
-                self.token_in_protocol_count[old.to as usize] =
-                    self.token_in_protocol_count[old.to as usize].saturating_sub(1);
+                let pc = Arc::make_mut(&mut self.token_in_protocol_count);
+                pc[old.to as usize] = pc[old.to as usize].saturating_sub(1);
             }
             self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
-            sorted_remove_by_order(&mut self.all_out[old.from as usize], r, &self.slot_order);
-            sorted_remove_by_order(&mut self.all_in[old.to as usize], r, &self.slot_order);
+            sorted_remove_by_order(
+                &mut Arc::make_mut(&mut self.all_out)[old.from as usize],
+                r,
+                &self.slot_order,
+            );
+            sorted_remove_by_order(
+                &mut Arc::make_mut(&mut self.all_in)[old.to as usize],
+                r,
+                &self.slot_order,
+            );
             if was_fwd_sel {
                 self.forward_selected[idx] = false;
                 self.fwd_count -= 1;
@@ -1485,7 +1599,7 @@ impl JointSessionState {
                 self.rev_count -= 1;
                 sorted_remove_by_order(&mut self.sel_in[old.to as usize], r, &self.slot_order);
             }
-            self.slot_active[idx] = false;
+            Arc::make_mut(&mut self.slot_active)[idx] = false;
             self.edges[idx] = empty_joint_edge();
         }
 
@@ -1559,11 +1673,11 @@ impl JointSessionState {
                 }
             };
             if was_active && old.is_protocol {
-                self.token_in_protocol_count[old.to as usize] =
-                    self.token_in_protocol_count[old.to as usize].saturating_sub(1);
+                let pc = Arc::make_mut(&mut self.token_in_protocol_count);
+                pc[old.to as usize] = pc[old.to as usize].saturating_sub(1);
             }
             if is_protocol {
-                self.token_in_protocol_count[to as usize] += 1;
+                Arc::make_mut(&mut self.token_in_protocol_count)[to as usize] += 1;
             }
 
             let next = JointEdge {
@@ -1587,9 +1701,10 @@ impl JointSessionState {
             if let Some(ref mut extra_vec) = parsed_delta_extra {
                 let next_extra = std::mem::take(&mut extra_vec[i]);
                 if !self.extra_resources.is_empty() {
-                    let was_non_empty = !self.extra_resources[idx].is_empty();
+                    let er = Arc::make_mut(&mut self.extra_resources);
+                    let was_non_empty = !er[idx].is_empty();
                     let now_non_empty = !next_extra.is_empty();
-                    self.extra_resources[idx] = next_extra;
+                    er[idx] = next_extra;
                     if !was_non_empty && now_non_empty {
                         self.extra_non_empty_slots += 1;
                     } else if was_non_empty && !now_non_empty {
@@ -1597,34 +1712,43 @@ impl JointSessionState {
                     }
                 }
             } else if idx < self.extra_resources.len() && !self.extra_resources[idx].is_empty() {
+                let er = Arc::make_mut(&mut self.extra_resources);
                 if !was_active {
-                    self.extra_resources[idx].clear();
+                    er[idx].clear();
                     self.extra_non_empty_slots -= 1;
                 } else if old.pool != pool {
-                    self.extra_resources[idx].retain(|&r| r != pool);
-                    if self.extra_resources[idx].is_empty() {
+                    er[idx].retain(|&r| r != pool);
+                    if er[idx].is_empty() {
                         self.extra_non_empty_slots -= 1;
                     }
                 }
             }
 
             if !was_active {
-                self.slot_active[idx] = true;
-                self.slot_order[idx] = slot_orders_slice
+                Arc::make_mut(&mut self.slot_active)[idx] = true;
+                Arc::make_mut(&mut self.slot_order)[idx] = slot_orders_slice
                     .and_then(|orders| orders.get(i).copied())
                     .map(|ord| ord as u64)
                     .unwrap_or(((idx as u64) + 1) * SLOT_ORDER_STEP);
-                sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
-                sorted_insert_by_order(&mut self.all_in[to as usize], id_u32, &self.slot_order);
+                sorted_insert_by_order(
+                    &mut Arc::make_mut(&mut self.all_out)[from as usize],
+                    id_u32,
+                    &self.slot_order,
+                );
+                sorted_insert_by_order(
+                    &mut Arc::make_mut(&mut self.all_in)[to as usize],
+                    id_u32,
+                    &self.slot_order,
+                );
             } else {
                 if old.from != from {
                     sorted_remove_by_order(
-                        &mut self.all_out[old.from as usize],
+                        &mut Arc::make_mut(&mut self.all_out)[old.from as usize],
                         id_u32,
                         &self.slot_order,
                     );
                     sorted_insert_by_order(
-                        &mut self.all_out[from as usize],
+                        &mut Arc::make_mut(&mut self.all_out)[from as usize],
                         id_u32,
                         &self.slot_order,
                     );
@@ -1641,12 +1765,12 @@ impl JointSessionState {
                 }
                 if old.to != to {
                     sorted_remove_by_order(
-                        &mut self.all_in[old.to as usize],
+                        &mut Arc::make_mut(&mut self.all_in)[old.to as usize],
                         id_u32,
                         &self.slot_order,
                     );
                     sorted_insert_by_order(
-                        &mut self.all_in[to as usize],
+                        &mut Arc::make_mut(&mut self.all_in)[to as usize],
                         id_u32,
                         &self.slot_order,
                     );
@@ -1710,7 +1834,7 @@ impl JointSessionState {
         }
         if base_graph_mutated {
             self.base_revision = self.base_revision.wrapping_add(1);
-            self.two_pool_core_alive.clear();
+            self.two_pool_core_alive = Arc::new(Vec::new());
             self.effective_state.store(Arc::new(None));
         }
         self.valid = true;
