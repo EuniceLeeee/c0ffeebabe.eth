@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use alloy_primitives::{hex, Address, Bytes, B256, U256};
-use mev_botvm::execution_policy::ExecutionLegSession;
+use mev_botvm::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
 use mev_botvm::route_compiler::{
     build_prop_amm_r2_probe_specs_with_audit, BuildPropAmmR2ProbeSpecsInput,
     CompiledQuoteProbeItem, RouteEdgeDescriptor,
@@ -2041,7 +2042,7 @@ pub fn build_production_wave_sink_with_env(
             .to_string()
     })?;
     assert_loopback_l0_rpc_url(rpc_url)?;
-    let rpc_client = GzipJsonRpcClient::new(rpc_url.to_string(), GzipRpcConfig::default(), None)?;
+    let rpc_client = cached_loopback_rpc_client(rpc_url)?;
 
     let revm_core_opt = r2_overlay
         .probe_executor()
@@ -3167,11 +3168,7 @@ fn resolve_verified_mdbx_tip_header(
 ) -> Result<BlockHeaderSummary, String> {
     let loopback_rpc = match rpc_url {
         Some(url) if !url.trim().is_empty() && assert_loopback_l0_rpc_url(url).is_ok() => {
-            Some(GzipJsonRpcClient::new(
-                url.to_string(),
-                GzipRpcConfig::default(),
-                None,
-            )?)
+            Some(cached_loopback_rpc_client(url)?)
         }
         _ => None,
     };
@@ -4039,8 +4036,113 @@ fn execute_loopback_rpc_json(
     }
 }
 
+/// Returns a persistent, zero-gzip, `TCP_NODELAY` HTTP/1.1 keep-alive [`GzipJsonRpcClient`]
+/// reused across block cutovers and helper calls for the same verified loopback Reth URL
+/// (`U3-1` Item #7, 0 Alchemy CU).
+fn cached_loopback_rpc_client(url: &str) -> Result<GzipJsonRpcClient, String> {
+    assert_loopback_l0_rpc_url(url)?;
+    static CLIENTS: OnceLock<Mutex<HashMap<String, GzipJsonRpcClient>>> = OnceLock::new();
+    let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = guard.get(url) {
+        return Ok(existing.clone());
+    }
+    let client = GzipJsonRpcClient::new(url.to_string(), GzipRpcConfig::default(), None)?;
+    guard.insert(url.to_string(), client.clone());
+    Ok(client)
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcGetLogsResponse {
+    #[serde(default)]
+    result: Option<Vec<TypedRpcLog>>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TypedRpcLog {
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    topics: Option<Vec<String>>,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default, rename = "blockHash")]
+    block_hash: Option<String>,
+    #[serde(default)]
+    removed: Option<bool>,
+}
+
+#[derive(Debug)]
+enum ParsedEthGetLogsRpc {
+    Logs(Vec<RawEthLog>),
+    RpcError(Value),
+}
+
+/// Directly deserializes an `eth_getLogs` JSON-RPC response into typed [`RpcGetLogsResponse`] /
+/// [`TypedRpcLog`] structs without allocating full `serde_json::Value` DOM trees (`U3-1` Item #7),
+/// enforcing strict fail-closed validation on `blockHash`, `removed`, `address`, `topics`, and `data`.
+fn parse_typed_eth_get_logs_response(
+    resp_text: &str,
+    expected_block_hash: B256,
+) -> Result<ParsedEthGetLogsRpc, String> {
+    let doc: RpcGetLogsResponse = serde_json::from_str(resp_text)
+        .map_err(|e| format!("parse eth_getLogs JSON response: {e}"))?;
+    if let Some(err) = doc.error.filter(|v| !v.is_null()) {
+        return Ok(ParsedEthGetLogsRpc::RpcError(err));
+    }
+    let arr = doc
+        .result
+        .ok_or_else(|| "eth_getLogs response missing result array".to_string())?;
+    let mut logs = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        // Fail-closed on reorg-removed logs (non-boolean `removed` is already rejected by serde).
+        if item.removed == Some(true) {
+            return Err(format!(
+                "eth_getLogs log[{idx}] has removed=true for blockHash {expected_block_hash:#x}"
+            ));
+        }
+
+        // Fail-closed on missing or mismatched `blockHash`.
+        let log_bh_str = item
+            .block_hash
+            .as_deref()
+            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing blockHash"))?;
+        let log_bh = parse_b256_strict("eth_getLogs.blockHash", log_bh_str)?;
+        if log_bh != expected_block_hash {
+            return Err(format!(
+                "eth_getLogs log[{idx}] blockHash mismatch: expected={expected_block_hash:#x} actual={log_bh:#x}"
+            ));
+        }
+
+        let addr = item
+            .address
+            .as_deref()
+            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing address"))?;
+        let data = item
+            .data
+            .as_deref()
+            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing data"))?;
+        let topics = item
+            .topics
+            .as_deref()
+            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing topics array"))?;
+        if topics.len() > 4 {
+            return Err(format!(
+                "eth_getLogs log[{idx}] has {} topics (max 4)",
+                topics.len()
+            ));
+        }
+        let parsed = parse_raw_eth_log_fields_strict(addr, topics, data)
+            .map_err(|e| format!("eth_getLogs log[{idx}] validation failed: {e}"))?;
+        logs.push(parsed);
+    }
+    Ok(ParsedEthGetLogsRpc::Logs(logs))
+}
+
 /// Fetches raw Ethereum logs pinned strictly to `expected_block_hash` (`{"blockHash": "0x..."}`)
-/// from a verified local loopback Reth JSON-RPC endpoint (`P0-04`, `P1-03`, 0 Alchemy CU).
+/// from a verified local loopback Reth JSON-RPC endpoint (`P0-04`, `P1-03`, `U3-1` Item #7, 0 Alchemy CU).
 ///
 /// Validates EVERY returned log strictly (`blockHash == expected_block_hash`, `removed != true`,
 /// valid 20-byte `address`, `topics.len() <= 4` valid 32-byte hashes, valid hex `data`) and
@@ -4065,96 +4167,28 @@ pub fn fetch_block_logs_loopback_rpc(
     .to_string();
 
     let mut last_not_found_err: Option<String> = None;
-    let mut doc_opt: Option<Value> = None;
     for attempt in 0..8usize {
         let resp_text =
             execute_loopback_rpc_json(client, "eth_getLogs", &body, Duration::from_secs(2))?;
-        let doc: Value = serde_json::from_str(&resp_text)
-            .map_err(|e| format!("parse eth_getLogs JSON response: {e}"))?;
-        if let Some(err) = doc.get("error") {
-            let err_s = err.to_string();
-            let err_lower = err_s.to_ascii_lowercase();
-            let is_transient_not_found = attempt < 7
-                && (err_lower.contains("unknown block")
-                    || err_lower.contains("block not found")
-                    || err_lower.contains("header not found"));
-            if is_transient_not_found {
-                last_not_found_err = Some(format!("eth_getLogs RPC error: {err}"));
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            return Err(format!("eth_getLogs RPC error: {err}"));
-        }
-        doc_opt = Some(doc);
-        break;
-    }
-    let doc = doc_opt.ok_or_else(|| {
-        last_not_found_err.unwrap_or_else(|| "eth_getLogs failed after retries".to_string())
-    })?;
-    let arr = doc
-        .get("result")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "eth_getLogs response missing result array".to_string())?;
-    let mut logs = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| format!("eth_getLogs log[{idx}] is not a JSON object"))?;
-
-        // Fail-closed on reorg-removed logs or non-boolean `removed` field.
-        if let Some(removed_val) = obj.get("removed") {
-            let removed = removed_val
-                .as_bool()
-                .ok_or_else(|| format!("eth_getLogs log[{idx}] has non-boolean removed field"))?;
-            if removed {
-                return Err(format!(
-                    "eth_getLogs log[{idx}] has removed=true for blockHash {expected_block_hash:#x}"
-                ));
+        match parse_typed_eth_get_logs_response(&resp_text, expected_block_hash)? {
+            ParsedEthGetLogsRpc::Logs(logs) => return Ok(logs),
+            ParsedEthGetLogsRpc::RpcError(err) => {
+                let err_s = err.to_string();
+                let err_lower = err_s.to_ascii_lowercase();
+                let is_transient_not_found = attempt < 7
+                    && (err_lower.contains("unknown block")
+                        || err_lower.contains("block not found")
+                        || err_lower.contains("header not found"));
+                if is_transient_not_found {
+                    last_not_found_err = Some(format!("eth_getLogs RPC error: {err}"));
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                return Err(format!("eth_getLogs RPC error: {err}"));
             }
         }
-
-        // Fail-closed on missing or mismatched `blockHash`.
-        let log_bh_str = obj
-            .get("blockHash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing blockHash"))?;
-        let log_bh = parse_b256_strict("eth_getLogs.blockHash", log_bh_str)?;
-        if log_bh != expected_block_hash {
-            return Err(format!(
-                "eth_getLogs log[{idx}] blockHash mismatch: expected={expected_block_hash:#x} actual={log_bh:#x}"
-            ));
-        }
-
-        let addr = obj
-            .get("address")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing address"))?;
-        let data = obj
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing data"))?;
-        let topics_arr = obj
-            .get("topics")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("eth_getLogs log[{idx}] missing topics array"))?;
-        if topics_arr.len() > 4 {
-            return Err(format!(
-                "eth_getLogs log[{idx}] has {} topics (max 4)",
-                topics_arr.len()
-            ));
-        }
-        let mut topics = Vec::with_capacity(topics_arr.len());
-        for (t_idx, tv) in topics_arr.iter().enumerate() {
-            let ts = tv
-                .as_str()
-                .ok_or_else(|| format!("eth_getLogs log[{idx}].topics[{t_idx}] is not a string"))?;
-            topics.push(ts.to_string());
-        }
-        let parsed = parse_raw_eth_log_fields_strict(addr, &topics, data)
-            .map_err(|e| format!("eth_getLogs log[{idx}] validation failed: {e}"))?;
-        logs.push(parsed);
     }
-    Ok(logs)
+    Err(last_not_found_err.unwrap_or_else(|| "eth_getLogs failed after retries".to_string()))
 }
 
 /// Fetches a canonical block header by exact `block_hash` (`eth_getBlockByHash(hash, false)`)
@@ -4321,7 +4355,7 @@ fn prefetch_recent_canonical_block_hashes_loopback_rpc(
     window: u64,
 ) -> Result<Vec<(u64, B256)>, String> {
     assert_loopback_l0_rpc_url(rpc_url)?;
-    let client = GzipJsonRpcClient::new(rpc_url.to_string(), GzipRpcConfig::default(), None)?;
+    let client = cached_loopback_rpc_client(rpc_url)?;
     let start_block = tip_block.saturating_sub(window);
     let numbers: Vec<u64> = (start_block..=tip_block).collect();
     let mut out = Vec::with_capacity(numbers.len());
@@ -4441,10 +4475,23 @@ pub fn run_cold_start_forward_propagation_pricing<Q: L0EdgeQuoter + ?Sized>(
 /// across block cutovers (`C6.2`, matching `729c7db1` `MAX_DYNAMIC_OBSERVED_PROBE_EDGES = 4_096`).
 pub const MAX_DYNAMIC_OBSERVED_PROBE_EDGES: usize = 4_096;
 
-/// Maintains the live compiled PropAMM R2 probe table across block cutovers (`P0-05`, `C6.2`):
-/// incrementally recompiles affected PropAMM R2 probes, prunes disabled/removed static edges,
-/// retains dynamically observed live overlay/victim probes (`<= 4,096` FIFO) across cutovers, and
-/// supplies the complete updated probe table for atomic `ProbeCommitPolicy::ReplaceAll` commits!
+/// Outcome of a single block-cutover probe refresh pass (`U3-1` Item #6).
+pub struct ProbeRefreshOutcome {
+    pub policy: ProbeCommitPolicy,
+    pub full_specs_for_replace_all: Vec<PropAmmR2ProbeSpec>,
+    pub failed_reasons: Vec<(String, String)>,
+    #[allow(dead_code)]
+    pub compiled_edge_count: usize,
+    #[allow(dead_code)]
+    pub skipped_cached_failed_count: usize,
+}
+
+/// Maintains the live compiled PropAMM R2 probe table across block cutovers (`P0-05`, `C6.2`, `U3-1` Item #6):
+/// incrementally recompiles affected PropAMM R2 probes using startup-indexed WETH prefix tables
+/// and a strictly dependency-invalidated failed-compile cache, prunes disabled/removed static
+/// edges, retains dynamically observed live overlay/victim probes (`<= 4,096` FIFO) across
+/// cutovers, and publishes incremental updates via `ProbeCommitPolicy::DeltaPatch` (falling back
+/// to `ProbeCommitPolicy::ReplaceAll` on full cold-start rebuilds)!
 pub struct PropAmmR2ProbeTableManager {
     ready_rt: Arc<LoadedReadyRuntime>,
     leg_session: Arc<ReadySelectorExecutionLegSession>,
@@ -4453,14 +4500,30 @@ pub struct PropAmmR2ProbeTableManager {
     reference_weth_input: U256,
     target_edge_ids: Vec<String>,
     static_target_set: HashSet<String>,
+    /// Pre-indexed at startup in ascending `edge_meta` order: `token_out -> [edge_meta idx]`
+    /// for all non-standby `WETH -> token_out` edges (eliminates 178k-edge scans on cutover!).
+    weth_out_edges_by_token: HashMap<Address, Vec<usize>>,
+    /// Pre-indexed at startup in ascending `edge_meta` order: `token_out -> [edge_meta idx]`
+    /// for non-standby `mid -> token_out` edges where `mid` has a direct WETH entry edge.
+    two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>>,
     dynamic_observed_order: VecDeque<String>,
     dynamic_observed_set: HashSet<String>,
     dynamic_disabled_exempt: HashSet<String>,
     edge_slot_map: BTreeMap<String, u32>,
     current_specs_by_edge: BTreeMap<String, PropAmmR2ProbeSpec>,
+    /// Exact `(resolved_prefix_edge_id, resolved_amount_in)` key each currently-compiled probe was
+    /// built with, enabling exact O(1) prefix-change detection without false positives from
+    /// cumulative `disabled_edge_ids` / `removed_edge_ids`.
+    compiled_key_by_edge: HashMap<String, (Option<String>, U256)>,
     prefix_edge_by_probe_edge: HashMap<String, String>,
     second_prefix_edge_by_probe_edge: HashMap<String, String>,
     current_failed_reasons: BTreeMap<String, String>,
+    /// Strictly dependency-invalidated failed-compile cache keyed by
+    /// `(resolved_prefix_edge_id, resolved_amount_in)` (NEVER a permanent `HashSet<String>`!).
+    failed_compile_key_by_edge: HashMap<String, (Option<String>, U256)>,
+    pending_dynamic_upserts: BTreeSet<String>,
+    pending_dynamic_removals: BTreeSet<String>,
+    has_committed_baseline: bool,
 }
 
 impl PropAmmR2ProbeTableManager {
@@ -4496,6 +4559,32 @@ impl PropAmmR2ProbeTableManager {
                 target_edge_ids.push(eid);
             }
         }
+
+        // Pre-index 1-hop (`WETH -> token`) and 2-hop (`mid -> token`) candidate edges ONCE at
+        // startup in exact ascending `edge_meta` index order (`U3-1` Item #6).
+        let mut weth_out_edges_by_token: HashMap<Address, Vec<usize>> = HashMap::new();
+        for (idx, meta) in ready_rt.topology.edge_meta.iter().enumerate() {
+            if meta.token_in == WETH_ADDRESS && meta.token_out != WETH_ADDRESS && !meta.is_standby {
+                weth_out_edges_by_token
+                    .entry(meta.token_out)
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let mut two_hop_candidates_by_token_out: HashMap<Address, Vec<usize>> = HashMap::new();
+        for (idx, meta) in ready_rt.topology.edge_meta.iter().enumerate() {
+            if meta.token_in != WETH_ADDRESS
+                && meta.token_out != WETH_ADDRESS
+                && !meta.is_standby
+                && weth_out_edges_by_token.contains_key(&meta.token_in)
+            {
+                two_hop_candidates_by_token_out
+                    .entry(meta.token_out)
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
         Self {
             ready_rt,
             leg_session,
@@ -4504,103 +4593,173 @@ impl PropAmmR2ProbeTableManager {
             reference_weth_input,
             target_edge_ids,
             static_target_set,
+            weth_out_edges_by_token,
+            two_hop_candidates_by_token_out,
             dynamic_observed_order: VecDeque::new(),
             dynamic_observed_set: HashSet::new(),
             dynamic_disabled_exempt: HashSet::new(),
             edge_slot_map,
             current_specs_by_edge: BTreeMap::new(),
+            compiled_key_by_edge: HashMap::new(),
             prefix_edge_by_probe_edge: HashMap::new(),
             second_prefix_edge_by_probe_edge: HashMap::new(),
             current_failed_reasons: BTreeMap::new(),
+            failed_compile_key_by_edge: HashMap::new(),
+            pending_dynamic_upserts: BTreeSet::new(),
+            pending_dynamic_removals: BTreeSet::new(),
+            has_committed_baseline: false,
         }
     }
 
-    /// Builds best 1-hop (`WETH -> token`) and 2-hop (`WETH -> mid -> token`) prefix lookup tables
-    /// prioritizing maximum quoted `amount_out_raw` (aligned with U1 `token_ref_amounts` max valid
-    /// output rule so non-WETH R2 probes always use the deepest liquid funding prefix!).
-    #[allow(clippy::type_complexity)]
-    fn build_weth_prefix_tables<'a>(
-        ready_rt: &'a LoadedReadyRuntime,
+    /// Resolves the best 1-hop (`WETH -> token`) prefix edge using the startup-built
+    /// `weth_out_edges_by_token` index (100% mathematically identical to scanning all 178k
+    /// `edge_meta` entries, preserving exact ascending-index tie-breaking).
+    fn resolve_1hop_weth_prefix<'a>(
+        &'a self,
+        token: Address,
         snapshot: &BlockSnapshot,
-    ) -> (
-        HashMap<Address, &'a ReadyEdgeMeta>,
-        HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)>,
-    ) {
+        one_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, U256, bool)>>,
+    ) -> Option<(&'a ReadyEdgeMeta, U256, bool)> {
+        if let Some(&cached) = one_hop_cache.get(&token) {
+            return cached;
+        }
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
-        let mut one_hop_best: HashMap<Address, (&'a ReadyEdgeMeta, U256, bool)> = HashMap::new();
-        for meta in &ready_rt.topology.edge_meta {
-            if meta.token_in == WETH_ADDRESS
-                && meta.token_out != WETH_ADDRESS
-                && !meta.is_standby
-                && !disabled.contains(&meta.edge_id)
-                && !removed.contains(&meta.edge_id)
-            {
+        let mut best: Option<(&'a ReadyEdgeMeta, U256, bool)> = None;
+        if let Some(indices) = self.weth_out_edges_by_token.get(&token) {
+            for &idx in indices {
+                let meta = &self.ready_rt.topology.edge_meta[idx];
+                if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
+                    continue;
+                }
                 let (has_quote, out_amt) = match snapshot.quote_overlay.quotes.get(&meta.edge_id) {
                     Some(q) if !q.amount_out_raw.is_zero() => (true, q.amount_out_raw),
                     _ => (false, U256::ZERO),
                 };
-                match one_hop_best.get(&meta.token_out) {
-                    None => {
-                        one_hop_best.insert(meta.token_out, (meta, out_amt, has_quote));
-                    }
-                    Some(&(_, prev_out, prev_has_quote)) => {
+                match best {
+                    None => best = Some((meta, out_amt, has_quote)),
+                    Some((_, prev_out, prev_has_quote)) => {
                         let better = (has_quote && !prev_has_quote)
                             || (has_quote && prev_has_quote && out_amt > prev_out);
                         if better {
-                            one_hop_best.insert(meta.token_out, (meta, out_amt, has_quote));
+                            best = Some((meta, out_amt, has_quote));
                         }
                     }
                 }
             }
         }
-        let weth_1hop: HashMap<Address, &'a ReadyEdgeMeta> = one_hop_best
-            .iter()
-            .map(|(&tok, &(meta, _, _))| (tok, meta))
-            .collect();
-
-        // 2-hop prefix (`WETH -> mid -> token`) for tokens not directly paired with WETH.
-        let mut two_hop_best: HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta, U256)> =
-            HashMap::new();
-        for meta in &ready_rt.topology.edge_meta {
-            if meta.token_in != WETH_ADDRESS
-                && meta.token_out != WETH_ADDRESS
-                && !weth_1hop.contains_key(&meta.token_out)
-                && !meta.is_standby
-                && !disabled.contains(&meta.edge_id)
-                && !removed.contains(&meta.edge_id)
-            {
-                if let Some(&(first_meta, _, true)) = one_hop_best.get(&meta.token_in) {
-                    if let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) {
-                        if !q2.amount_out_raw.is_zero() {
-                            let replace = match two_hop_best.get(&meta.token_out) {
-                                None => true,
-                                Some(&(_, _, prev_out)) => q2.amount_out_raw > prev_out,
-                            };
-                            if replace {
-                                two_hop_best.insert(
-                                    meta.token_out,
-                                    (first_meta, meta, q2.amount_out_raw),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let weth_2hop: HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)> = two_hop_best
-            .into_iter()
-            .map(|(tok, (m1, m2, _))| (tok, (m1, m2)))
-            .collect();
-
-        (weth_1hop, weth_2hop)
+        one_hop_cache.insert(token, best);
+        best
     }
 
-    fn compile_subset_with_policy(
-        &self,
+    /// Resolves the best 2-hop (`WETH -> mid -> token`) prefix pair for tokens lacking a direct
+    /// 1-hop `WETH -> token` prefix, using `two_hop_candidates_by_token_out` + memoized 1-hop
+    /// lookup (100% mathematically identical to scanning all 178k `edge_meta` entries).
+    #[allow(clippy::type_complexity)]
+    fn resolve_2hop_weth_prefix<'a>(
+        &'a self,
+        token: Address,
+        snapshot: &BlockSnapshot,
+        one_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, U256, bool)>>,
+        two_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)>>,
+    ) -> Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)> {
+        if let Some(&cached) = two_hop_cache.get(&token) {
+            return cached;
+        }
+        let disabled = &snapshot.quote_overlay.disabled_edge_ids;
+        let removed = &snapshot.quote_overlay.removed_edge_ids;
+        let mut best: Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta, U256)> = None;
+        if let Some(indices) = self.two_hop_candidates_by_token_out.get(&token) {
+            for &idx in indices {
+                let meta = &self.ready_rt.topology.edge_meta[idx];
+                if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
+                    continue;
+                }
+                let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) else {
+                    continue;
+                };
+                if q2.amount_out_raw.is_zero() {
+                    continue;
+                }
+                if let Some((first_meta, _, true)) =
+                    self.resolve_1hop_weth_prefix(meta.token_in, snapshot, one_hop_cache)
+                {
+                    let replace = match best {
+                        None => true,
+                        Some((_, _, prev_out)) => q2.amount_out_raw > prev_out,
+                    };
+                    if replace {
+                        best = Some((first_meta, meta, q2.amount_out_raw));
+                    }
+                }
+            }
+        }
+        let resolved = best.map(|(m1, m2, _)| (m1, m2));
+        two_hop_cache.insert(token, resolved);
+        resolved
+    }
+
+    /// Computes the exact dependency key `(resolved_prefix_edge_id, resolved_amount_in)` for
+    /// `eid` against `snapshot` using the startup-built indexed prefix tables.
+    #[allow(clippy::type_complexity)]
+    fn resolve_compile_dependency_key<'a>(
+        &'a self,
+        eid: &str,
+        snapshot: &BlockSnapshot,
+        one_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, U256, bool)>>,
+        two_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)>>,
+    ) -> (Option<String>, U256) {
+        let Some(meta) = self.leg_session.edge_meta(eid) else {
+            return (None, self.reference_weth_input);
+        };
+        if meta.token_in == WETH_ADDRESS {
+            let amount_in = snapshot
+                .quote_overlay
+                .quotes
+                .get(eid)
+                .filter(|q| !q.amount_in_raw.is_zero())
+                .map(|q| q.amount_in_raw)
+                .unwrap_or(self.reference_weth_input);
+            return (None, amount_in);
+        }
+        if let Some((prefix_meta, _, _)) =
+            self.resolve_1hop_weth_prefix(meta.token_in, snapshot, one_hop_cache)
+        {
+            let amount_in = snapshot
+                .quote_overlay
+                .quotes
+                .get(&prefix_meta.edge_id)
+                .filter(|q| !q.amount_in_raw.is_zero())
+                .map(|q| q.amount_in_raw)
+                .unwrap_or(self.reference_weth_input);
+            return (Some(prefix_meta.edge_id.clone()), amount_in);
+        }
+        if let Some((first_meta, second_meta)) =
+            self.resolve_2hop_weth_prefix(meta.token_in, snapshot, one_hop_cache, two_hop_cache)
+        {
+            let amount_in = snapshot
+                .quote_overlay
+                .quotes
+                .get(&first_meta.edge_id)
+                .filter(|q| !q.amount_in_raw.is_zero())
+                .map(|q| q.amount_in_raw)
+                .unwrap_or(self.reference_weth_input);
+            return (
+                Some(format!("{}|{}", first_meta.edge_id, second_meta.edge_id)),
+                amount_in,
+            );
+        }
+        (None, self.reference_weth_input)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compile_subset_with_policy<'a>(
+        &'a self,
         subset_edge_ids: &[String],
         snapshot: &BlockSnapshot,
         allow_disabled_overlay_edges: bool,
+        one_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, U256, bool)>>,
+        two_hop_cache: &mut HashMap<Address, Option<(&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)>>,
     ) -> (
         Vec<PropAmmR2ProbeSpec>,
         HashMap<String, String>,
@@ -4620,13 +4779,56 @@ impl PropAmmR2ProbeTableManager {
             snapshot.block_hash,
             snapshot.graph_generation,
         );
-        let (weth_prefix_by_token, weth_2hop_prefix_by_token) =
-            Self::build_weth_prefix_tables(&self.ready_rt, snapshot);
+
+        // Pre-resolve prefixes ONLY for the unique non-WETH `token_in`s present in `subset_edge_ids`
+        // via the startup-built `weth_out_edges_by_token` / `two_hop_candidates_by_token_out` indices!
+        let mut weth_prefix_by_token: HashMap<Address, &'a ReadyEdgeMeta> = HashMap::new();
+        let mut weth_2hop_prefix_by_token: HashMap<Address, (&'a ReadyEdgeMeta, &'a ReadyEdgeMeta)> =
+            HashMap::new();
+        let mut seen_tokens: HashSet<Address> = HashSet::new();
+        for eid in subset_edge_ids {
+            if let Some(meta) = self.leg_session.edge_meta(eid) {
+                if meta.token_in != WETH_ADDRESS && seen_tokens.insert(meta.token_in) {
+                    if let Some((prefix_meta, _, _)) =
+                        self.resolve_1hop_weth_prefix(meta.token_in, snapshot, one_hop_cache)
+                    {
+                        weth_prefix_by_token.insert(meta.token_in, prefix_meta);
+                    } else if let Some(pair) = self.resolve_2hop_weth_prefix(
+                        meta.token_in,
+                        snapshot,
+                        one_hop_cache,
+                        two_hop_cache,
+                    ) {
+                        weth_2hop_prefix_by_token.insert(meta.token_in, pair);
+                    }
+                }
+            }
+        }
+
         let executor_hex = format!("{:#x}", self.executor_addr);
         let owner_hex = format!("{:#x}", self.owner_addr);
         let gas_cap = DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
         let prefix_used: RwLock<HashMap<String, String>> = RwLock::new(HashMap::new());
         let second_prefix_used: RwLock<HashMap<String, String>> = RwLock::new(HashMap::new());
+        // Single-slot handoff eliminating duplicate `compile_execution_leg(eid)` between
+        // `is_edge_prepared` and `compile_probe` (`U3-1` Item #6: strictly <= 1 call per edge!).
+        let pending_main_leg: RefCell<Option<(String, CompiledExecutionLeg)>> = RefCell::new(None);
+        // Pass-local prefix leg cache so shared `WETH -> token` prefixes don't repeat RwLock lookups.
+        let prefix_leg_cache: RefCell<HashMap<String, Option<Vec<u8>>>> =
+            RefCell::new(HashMap::new());
+        let get_prefix_program = |prefix_eid: &str| -> Option<Vec<u8>> {
+            if let Some(hit) = prefix_leg_cache.borrow().get(prefix_eid) {
+                return hit.clone();
+            }
+            let compiled = self
+                .leg_session
+                .compile_execution_leg(prefix_eid, &executor_hex, None)
+                .map(|leg| leg.program);
+            prefix_leg_cache
+                .borrow_mut()
+                .insert(prefix_eid.to_string(), compiled.clone());
+            compiled
+        };
 
         let (specs, compile_audit) = build_prop_amm_r2_probe_specs_with_audit(
             &BuildPropAmmR2ProbeSpecsInput {
@@ -4654,11 +4856,21 @@ impl PropAmmR2ProbeTableManager {
                 })
             },
             |eid| {
-                self.leg_session
-                    .compile_execution_leg(eid, &executor_hex, None)
-                    .is_some()
+                let compiled = self
+                    .leg_session
+                    .compile_execution_leg(eid, &executor_hex, None);
+                let ok = compiled.is_some();
+                *pending_main_leg.borrow_mut() = compiled.map(|leg| (eid.to_string(), leg));
+                ok
             },
             |eid| {
+                let taken_leg = {
+                    let mut slot = pending_main_leg.borrow_mut();
+                    match slot.take() {
+                        Some((cached_id, leg)) if cached_id == eid => Some(leg),
+                        _ => None,
+                    }
+                };
                 let Some(meta) = self.leg_session.edge_meta(eid) else {
                     return Ok(None);
                 };
@@ -4670,10 +4882,7 @@ impl PropAmmR2ProbeTableManager {
                 if !exempt_disabled && snapshot.quote_overlay.disabled_edge_ids.contains(eid) {
                     return Ok(None);
                 }
-                let Some(main_leg) =
-                    self.leg_session
-                        .compile_execution_leg(eid, &executor_hex, None)
-                else {
+                let Some(main_leg) = taken_leg else {
                     return Ok(None);
                 };
                 let mut legs = Vec::with_capacity(3);
@@ -4690,11 +4899,7 @@ impl PropAmmR2ProbeTableManager {
                         program_bytes: main_leg.program,
                     });
                 } else if let Some(prefix_meta) = weth_prefix_by_token.get(&meta.token_in) {
-                    let Some(prefix_leg) = self.leg_session.compile_execution_leg(
-                        &prefix_meta.edge_id,
-                        &executor_hex,
-                        None,
-                    ) else {
+                    let Some(prefix_prog) = get_prefix_program(&prefix_meta.edge_id) else {
                         return Ok(None);
                     };
                     if let Some(q) = snapshot.quote_overlay.quotes.get(&prefix_meta.edge_id) {
@@ -4709,7 +4914,7 @@ impl PropAmmR2ProbeTableManager {
                     legs.push(StartupPrefixLegSpec {
                         token_in: prefix_meta.token_in,
                         token_out: prefix_meta.token_out,
-                        program_bytes: prefix_leg.program,
+                        program_bytes: prefix_prog,
                     });
                     legs.push(StartupPrefixLegSpec {
                         token_in: meta.token_in,
@@ -4719,18 +4924,10 @@ impl PropAmmR2ProbeTableManager {
                 } else if let Some(&(first_meta, second_meta)) =
                     weth_2hop_prefix_by_token.get(&meta.token_in)
                 {
-                    let Some(first_leg) = self.leg_session.compile_execution_leg(
-                        &first_meta.edge_id,
-                        &executor_hex,
-                        None,
-                    ) else {
+                    let Some(first_prog) = get_prefix_program(&first_meta.edge_id) else {
                         return Ok(None);
                     };
-                    let Some(second_leg) = self.leg_session.compile_execution_leg(
-                        &second_meta.edge_id,
-                        &executor_hex,
-                        None,
-                    ) else {
+                    let Some(second_prog) = get_prefix_program(&second_meta.edge_id) else {
                         return Ok(None);
                     };
                     if let Some(q) = snapshot.quote_overlay.quotes.get(&first_meta.edge_id) {
@@ -4749,12 +4946,12 @@ impl PropAmmR2ProbeTableManager {
                     legs.push(StartupPrefixLegSpec {
                         token_in: first_meta.token_in,
                         token_out: first_meta.token_out,
-                        program_bytes: first_leg.program,
+                        program_bytes: first_prog,
                     });
                     legs.push(StartupPrefixLegSpec {
                         token_in: second_meta.token_in,
                         token_out: second_meta.token_out,
-                        program_bytes: second_leg.program,
+                        program_bytes: second_prog,
                     });
                     legs.push(StartupPrefixLegSpec {
                         token_in: meta.token_in,
@@ -4824,10 +5021,15 @@ impl PropAmmR2ProbeTableManager {
                     self.dynamic_observed_set.remove(&evicted);
                     self.dynamic_disabled_exempt.remove(&evicted);
                     if !self.static_target_set.contains(&evicted) {
-                        self.current_specs_by_edge.remove(&evicted);
+                        if self.current_specs_by_edge.remove(&evicted).is_some() {
+                            self.pending_dynamic_removals.insert(evicted.clone());
+                        }
+                        self.compiled_key_by_edge.remove(&evicted);
+                        self.pending_dynamic_upserts.remove(&evicted);
                         self.prefix_edge_by_probe_edge.remove(&evicted);
                         self.second_prefix_edge_by_probe_edge.remove(&evicted);
                         self.current_failed_reasons.remove(&evicted);
+                        self.failed_compile_key_by_edge.remove(&evicted);
                     }
                 }
                 self.dynamic_observed_order.push_back(eid.clone());
@@ -4851,12 +5053,48 @@ impl PropAmmR2ProbeTableManager {
         if accepted.is_empty() {
             return (Vec::new(), R2ProbeRegistrationAudit::default());
         }
-        let (specs, used_map, second_used_map, audit) =
-            self.compile_subset_with_policy(&accepted, snapshot, allow_disabled_overlay_edges);
+        let (specs, used_map, second_used_map, audit, compiled_keys, failed_keys) = {
+            let mut one_hop_cache = HashMap::new();
+            let mut two_hop_cache = HashMap::new();
+            let (specs, used_map, second_used_map, audit) = self.compile_subset_with_policy(
+                &accepted,
+                snapshot,
+                allow_disabled_overlay_edges,
+                &mut one_hop_cache,
+                &mut two_hop_cache,
+            );
+            let mut compiled_keys = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                let key = self.resolve_compile_dependency_key(
+                    &spec.edge_id,
+                    snapshot,
+                    &mut one_hop_cache,
+                    &mut two_hop_cache,
+                );
+                compiled_keys.push((spec.edge_id.clone(), key));
+            }
+            let mut failed_keys = Vec::with_capacity(audit.failed_reasons.len());
+            for (eid, _) in &audit.failed_reasons {
+                let key = self.resolve_compile_dependency_key(
+                    eid,
+                    snapshot,
+                    &mut one_hop_cache,
+                    &mut two_hop_cache,
+                );
+                failed_keys.push((eid.clone(), key));
+            }
+            (specs, used_map, second_used_map, audit, compiled_keys, failed_keys)
+        };
         for spec in &specs {
             self.current_specs_by_edge
                 .insert(spec.edge_id.clone(), spec.clone());
+            self.pending_dynamic_upserts.insert(spec.edge_id.clone());
+            self.pending_dynamic_removals.remove(&spec.edge_id);
             self.current_failed_reasons.remove(&spec.edge_id);
+            self.failed_compile_key_by_edge.remove(&spec.edge_id);
+        }
+        for (eid, dep_key) in compiled_keys {
+            self.compiled_key_by_edge.insert(eid, dep_key);
         }
         for (eid, p1) in used_map {
             self.prefix_edge_by_probe_edge.insert(eid, p1);
@@ -4867,6 +5105,9 @@ impl PropAmmR2ProbeTableManager {
         for (eid, reason) in &audit.failed_reasons {
             self.current_failed_reasons
                 .insert(eid.clone(), reason.clone());
+        }
+        for (eid, dep_key) in failed_keys {
+            self.failed_compile_key_by_edge.insert(eid, dep_key);
         }
         (specs, audit)
     }
@@ -4900,60 +5141,123 @@ impl PropAmmR2ProbeTableManager {
                 eligible.push(eid.clone());
             }
         }
-        let (specs, used_map, second_used_map, audit) =
-            self.compile_subset_with_policy(&eligible, snapshot, false);
+        let (specs, used_map, second_used_map, audit, compiled_keys, failed_keys) = {
+            let mut one_hop_cache = HashMap::new();
+            let mut two_hop_cache = HashMap::new();
+            let (specs, used_map, second_used_map, audit) = self.compile_subset_with_policy(
+                &eligible,
+                snapshot,
+                false,
+                &mut one_hop_cache,
+                &mut two_hop_cache,
+            );
+            let mut compiled_keys = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                let key = self.resolve_compile_dependency_key(
+                    &spec.edge_id,
+                    snapshot,
+                    &mut one_hop_cache,
+                    &mut two_hop_cache,
+                );
+                compiled_keys.push((spec.edge_id.clone(), key));
+            }
+            let mut failed_keys = Vec::with_capacity(audit.failed_reasons.len());
+            for (eid, _) in &audit.failed_reasons {
+                let key = self.resolve_compile_dependency_key(
+                    eid,
+                    snapshot,
+                    &mut one_hop_cache,
+                    &mut two_hop_cache,
+                );
+                failed_keys.push((eid.clone(), key));
+            }
+            (specs, used_map, second_used_map, audit, compiled_keys, failed_keys)
+        };
         self.current_specs_by_edge.clear();
+        self.compiled_key_by_edge.clear();
         for spec in &specs {
             self.current_specs_by_edge
                 .insert(spec.edge_id.clone(), spec.clone());
         }
+        for (eid, dep_key) in compiled_keys {
+            self.compiled_key_by_edge.insert(eid, dep_key);
+        }
         self.prefix_edge_by_probe_edge = used_map;
         self.second_prefix_edge_by_probe_edge = second_used_map;
         self.current_failed_reasons.clear();
+        self.failed_compile_key_by_edge.clear();
+        self.pending_dynamic_upserts.clear();
+        self.pending_dynamic_removals.clear();
         for (eid, reason) in &audit.failed_reasons {
             self.current_failed_reasons
                 .insert(eid.clone(), reason.clone());
         }
+        for (eid, dep_key) in failed_keys {
+            self.failed_compile_key_by_edge.insert(eid, dep_key);
+        }
+        self.has_committed_baseline = true;
         (specs, audit)
     }
 
-    /// Incrementally prunes disabled/removed probes and recompiles affected PropAMM R2 probes on
-    /// block cutover, returning the complete updated probe table for atomic
-    /// `ProbeCommitPolicy::ReplaceAll` publication (`P0-05`, `C6.2`).
-    pub fn refresh_for_snapshot(
+    /// Incrementally prunes disabled/removed probes and recompiles ONLY affected PropAMM R2
+    /// probes on block cutover, skipping previously-failed edges ONLY when their exact resolved
+    /// `(prefix_edge_id, amount_in_raw)` dependency key is unchanged, and emitting an atomic
+    /// [`ProbeCommitPolicy::DeltaPatch`] (or [`ProbeCommitPolicy::ReplaceAll`] when
+    /// `force_full_rebuild == true` or no baseline was committed yet — `P0-05`, `C6.2`, `U3-1` Item #6).
+    pub fn refresh_for_snapshot_delta(
         &mut self,
         snapshot: &BlockSnapshot,
         force_full_rebuild: bool,
-    ) -> (Vec<PropAmmR2ProbeSpec>, Vec<(String, String)>) {
-        if force_full_rebuild {
+    ) -> ProbeRefreshOutcome {
+        if force_full_rebuild || !self.has_committed_baseline {
             let (specs, audit) = self.build_initial_specs(snapshot);
-            return (specs, audit.failed_reasons);
+            let compiled_edge_count = audit.target_edges as usize;
+            return ProbeRefreshOutcome {
+                policy: ProbeCommitPolicy::ReplaceAll,
+                full_specs_for_replace_all: specs,
+                failed_reasons: audit.failed_reasons,
+                compiled_edge_count,
+                skipped_cached_failed_count: 0,
+            };
         }
 
         let changed = &snapshot.quote_overlay.changed_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
+        let mut removals: BTreeSet<String> = std::mem::take(&mut self.pending_dynamic_removals);
 
         // 1. Prune removed edges unconditionally, and prune newly disabled static edges (`P0-05`),
         //    while keeping dynamically observed live overlay/PropAMM edges warm across cutovers!
         for eid in removed {
-            self.current_specs_by_edge.remove(eid);
+            if self.current_specs_by_edge.remove(eid).is_some() {
+                removals.insert(eid.clone());
+            }
+            self.compiled_key_by_edge.remove(eid);
+            self.pending_dynamic_upserts.remove(eid);
             self.prefix_edge_by_probe_edge.remove(eid);
             self.second_prefix_edge_by_probe_edge.remove(eid);
             self.current_failed_reasons.remove(eid);
+            self.failed_compile_key_by_edge.remove(eid);
         }
         for eid in disabled {
             if !self.dynamic_disabled_exempt.contains(eid) {
-                self.current_specs_by_edge.remove(eid);
+                if self.current_specs_by_edge.remove(eid).is_some() {
+                    removals.insert(eid.clone());
+                }
+                self.compiled_key_by_edge.remove(eid);
+                self.pending_dynamic_upserts.remove(eid);
                 self.prefix_edge_by_probe_edge.remove(eid);
                 self.second_prefix_edge_by_probe_edge.remove(eid);
                 self.current_failed_reasons.remove(eid);
+                self.failed_compile_key_by_edge.remove(eid);
             }
         }
 
-        // 2. Collect tokens whose `WETH -> token` prefix changed so dependent multi-leg probes recompile.
+        // 2. Collect tokens whose `WETH -> token` prefix edge was actively repriced in `changed`
+        //    (NOTE: `disabled` / `removed` are cumulative across blocks and are handled exactly
+        //    via `prefix_invalidated` + O(1) `resolve_compile_dependency_key` below!).
         let mut changed_weth_prefix_tokens: HashSet<Address> = HashSet::new();
-        for eid in changed.iter().chain(removed.iter()).chain(disabled.iter()) {
+        for eid in changed {
             if let Some(meta) = self.leg_session.edge_meta(eid) {
                 if meta.token_in == WETH_ADDRESS && meta.token_out != WETH_ADDRESS {
                     changed_weth_prefix_tokens.insert(meta.token_out);
@@ -4961,55 +5265,158 @@ impl PropAmmR2ProbeTableManager {
             }
         }
 
-        // 3. Identify target static + dynamic PropAMM edges that need incremental recompilation.
-        let mut affected: Vec<String> = Vec::new();
-        for eid in self
-            .target_edge_ids
-            .iter()
-            .chain(self.dynamic_observed_order.iter())
-        {
-            if removed.contains(eid) {
-                continue;
-            }
-            if disabled.contains(eid) && !self.dynamic_disabled_exempt.contains(eid) {
-                continue;
-            }
-            let prefix_invalidated = self
-                .prefix_edge_by_probe_edge
-                .get(eid)
-                .is_some_and(|p| changed.contains(p) || removed.contains(p) || disabled.contains(p))
-                || self
-                    .second_prefix_edge_by_probe_edge
+        // 3. Identify target static + dynamic PropAMM edges needing incremental recompilation,
+        //    strictly consulting `failed_compile_key_by_edge` ONLY when `eid` is not in `changed`,
+        //    its token's WETH prefix did NOT change, AND its resolved `(prefix_edge_id, amount_in)`
+        //    matches the cached failed key identically!
+        let (
+            affected,
+            skipped_cached_failed_count,
+            recompiled,
+            used_map,
+            second_used_map,
+            audit,
+            compiled_keys,
+            failed_keys,
+        ) = {
+            let mut one_hop_cache = HashMap::new();
+            let mut two_hop_cache = HashMap::new();
+            let mut affected: Vec<String> = Vec::new();
+            let mut skipped_cached_failed_count = 0usize;
+
+            for eid in self
+                .target_edge_ids
+                .iter()
+                .chain(self.dynamic_observed_order.iter())
+            {
+                if removed.contains(eid) {
+                    continue;
+                }
+                if disabled.contains(eid) && !self.dynamic_disabled_exempt.contains(eid) {
+                    continue;
+                }
+                let prefix_invalidated = self
+                    .prefix_edge_by_probe_edge
                     .get(eid)
                     .is_some_and(|p| {
                         changed.contains(p) || removed.contains(p) || disabled.contains(p)
-                    });
-            let token_prefix_changed = self.leg_session.edge_meta(eid).is_some_and(|m| {
-                m.token_in != WETH_ADDRESS && changed_weth_prefix_tokens.contains(&m.token_in)
-            });
-            let needs_compile = changed.contains(eid)
-                || !self.current_specs_by_edge.contains_key(eid)
-                || prefix_invalidated
-                || token_prefix_changed;
-            if needs_compile {
+                    })
+                    || self
+                        .second_prefix_edge_by_probe_edge
+                        .get(eid)
+                        .is_some_and(|p| {
+                            changed.contains(p) || removed.contains(p) || disabled.contains(p)
+                        });
+                let token_prefix_changed = self.leg_session.edge_meta(eid).is_some_and(|m| {
+                    m.token_in != WETH_ADDRESS && changed_weth_prefix_tokens.contains(&m.token_in)
+                });
+                let is_changed = changed.contains(eid);
+                let has_current_spec = self.current_specs_by_edge.contains_key(eid);
+                if has_current_spec {
+                    if is_changed || prefix_invalidated || token_prefix_changed {
+                        affected.push(eid.clone());
+                        continue;
+                    }
+                    let current_key = self.resolve_compile_dependency_key(
+                        eid,
+                        snapshot,
+                        &mut one_hop_cache,
+                        &mut two_hop_cache,
+                    );
+                    if self.compiled_key_by_edge.get(eid) != Some(&current_key) {
+                        affected.push(eid.clone());
+                    }
+                    continue;
+                }
+                // Not currently in `current_specs_by_edge`: skip ONLY when previously failed with
+                // unchanged edge, unchanged WETH prefix token, AND exact matching dependency key!
+                if !is_changed && !prefix_invalidated && !token_prefix_changed {
+                    if let Some(cached_fail_key) = self.failed_compile_key_by_edge.get(eid) {
+                        let current_key = self.resolve_compile_dependency_key(
+                            eid,
+                            snapshot,
+                            &mut one_hop_cache,
+                            &mut two_hop_cache,
+                        );
+                        if current_key == *cached_fail_key {
+                            skipped_cached_failed_count =
+                                skipped_cached_failed_count.saturating_add(1);
+                            continue;
+                        }
+                    }
+                }
                 affected.push(eid.clone());
             }
-        }
 
+            if affected.is_empty() {
+                (
+                    affected,
+                    skipped_cached_failed_count,
+                    Vec::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    R2ProbeRegistrationAudit::default(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                let (recompiled, used_map, second_used_map, audit) = self
+                    .compile_subset_with_policy(
+                        &affected,
+                        snapshot,
+                        false,
+                        &mut one_hop_cache,
+                        &mut two_hop_cache,
+                    );
+                let mut compiled_keys = Vec::with_capacity(recompiled.len());
+                for spec in &recompiled {
+                    let key = self.resolve_compile_dependency_key(
+                        &spec.edge_id,
+                        snapshot,
+                        &mut one_hop_cache,
+                        &mut two_hop_cache,
+                    );
+                    compiled_keys.push((spec.edge_id.clone(), key));
+                }
+                let mut failed_keys = Vec::with_capacity(audit.failed_reasons.len());
+                for (eid, _) in &audit.failed_reasons {
+                    let key = self.resolve_compile_dependency_key(
+                        eid,
+                        snapshot,
+                        &mut one_hop_cache,
+                        &mut two_hop_cache,
+                    );
+                    failed_keys.push((eid.clone(), key));
+                }
+                (
+                    affected,
+                    skipped_cached_failed_count,
+                    recompiled,
+                    used_map,
+                    second_used_map,
+                    audit,
+                    compiled_keys,
+                    failed_keys,
+                )
+            }
+        };
+
+        let compiled_edge_count = affected.len();
+        let mut upserts_by_id: BTreeMap<String, PropAmmR2ProbeSpec> = BTreeMap::new();
         if !affected.is_empty() {
-            let (recompiled, used_map, second_used_map, audit) =
-                self.compile_subset_with_policy(&affected, snapshot, false);
             let mut recompiled_by_id: HashMap<String, PropAmmR2ProbeSpec> = recompiled
                 .into_iter()
                 .map(|s| (s.edge_id.clone(), s))
                 .collect();
             for eid in &affected {
-                self.current_specs_by_edge.remove(eid);
+                let had_spec = self.current_specs_by_edge.remove(eid).is_some();
+                self.compiled_key_by_edge.remove(eid);
                 self.prefix_edge_by_probe_edge.remove(eid);
                 self.second_prefix_edge_by_probe_edge.remove(eid);
                 self.current_failed_reasons.remove(eid);
+                self.failed_compile_key_by_edge.remove(eid);
                 if let Some(spec) = recompiled_by_id.remove(eid) {
-                    self.current_specs_by_edge.insert(eid.clone(), spec);
+                    self.current_specs_by_edge.insert(eid.clone(), spec.clone());
                     if let Some(prefix_eid) = used_map.get(eid) {
                         self.prefix_edge_by_probe_edge
                             .insert(eid.clone(), prefix_eid.clone());
@@ -5018,21 +5425,69 @@ impl PropAmmR2ProbeTableManager {
                         self.second_prefix_edge_by_probe_edge
                             .insert(eid.clone(), p2.clone());
                     }
+                    removals.remove(eid);
+                    upserts_by_id.insert(eid.clone(), spec);
+                } else if had_spec {
+                    removals.insert(eid.clone());
                 }
+            }
+            for (eid, dep_key) in compiled_keys {
+                self.compiled_key_by_edge.insert(eid, dep_key);
             }
             for (eid, reason) in audit.failed_reasons {
                 self.current_failed_reasons.insert(eid, reason);
             }
+            for (eid, dep_key) in failed_keys {
+                self.failed_compile_key_by_edge.insert(eid, dep_key);
+            }
         }
 
-        let full_specs: Vec<PropAmmR2ProbeSpec> =
-            self.current_specs_by_edge.values().cloned().collect();
-        let failed: Vec<(String, String)> = self
+        // Flush any dynamically compiled C6.2 probes observed during the prior block so the
+        // DeltaPatch is 100% immune to any race between `BULK_POOL` and block cutover!
+        for dyn_eid in std::mem::take(&mut self.pending_dynamic_upserts) {
+            if let Some(spec) = self.current_specs_by_edge.get(&dyn_eid) {
+                removals.remove(&dyn_eid);
+                upserts_by_id
+                    .entry(dyn_eid)
+                    .or_insert_with(|| spec.clone());
+            }
+        }
+
+        let failed_reasons: Vec<(String, String)> = self
             .current_failed_reasons
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        (full_specs, failed)
+        ProbeRefreshOutcome {
+            policy: ProbeCommitPolicy::DeltaPatch {
+                upserts: upserts_by_id.into_values().collect(),
+                removals: removals.into_iter().collect(),
+            },
+            full_specs_for_replace_all: Vec::new(),
+            failed_reasons,
+            compiled_edge_count,
+            skipped_cached_failed_count,
+        }
+    }
+
+    /// Incrementally prunes disabled/removed probes and recompiles affected PropAMM R2 probes on
+    /// block cutover, returning the complete updated probe table for backward-compatible
+    /// `ProbeCommitPolicy::ReplaceAll` callers (`P0-05`, `C6.2`).
+    #[allow(dead_code)]
+    pub fn refresh_for_snapshot(
+        &mut self,
+        snapshot: &BlockSnapshot,
+        force_full_rebuild: bool,
+    ) -> (Vec<PropAmmR2ProbeSpec>, Vec<(String, String)>) {
+        let outcome = self.refresh_for_snapshot_delta(snapshot, force_full_rebuild);
+        let full_specs = if !outcome.full_specs_for_replace_all.is_empty()
+            || matches!(outcome.policy, ProbeCommitPolicy::ReplaceAll)
+        {
+            outcome.full_specs_for_replace_all
+        } else {
+            self.current_specs_by_edge.values().cloned().collect()
+        };
+        (full_specs, outcome.failed_reasons)
     }
 }
 
@@ -5191,15 +5646,31 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     telemetry: Arc<UnifiedTelemetrySink>,
 }
 
+/// Adaptive `A1` MDBX tip-wait backoff schedule (`U3-1` Item #7):
+/// - `1 ms` for the first `20 ms`,
+/// - `2 ms` for the next `80 ms` (`20..100 ms`),
+/// - `5 ms` thereafter (never busy-spinning co-located Reth).
+#[inline]
+fn mdbx_tip_wait_backoff(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_millis(20) {
+        Duration::from_millis(1)
+    } else if elapsed < Duration::from_millis(100) {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(5)
+    }
+}
+
 impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
     /// Returns the frozen `reference_weth_input` (`0.02 WETH`) configured on this pricer.
     pub fn reference_weth_input(&self) -> U256 {
         self.l0_config.reference_weth_input
     }
 
-    /// Bounded live wait (`<= 2.5s`, 15ms poll strictly inside `shared_bulk_pool()`) so that when
-    /// Nimbus Beacon SSE beats local Reth's MDBX commit by `50-300ms`, we wait cleanly for Reth
-    /// (`--engine.persistence-threshold 0`) to persist `header.hash` before reading MDBX!
+    /// Bounded live wait (`<= 2.5s`, adaptive `1/2/5 ms` backoff strictly inside
+    /// `shared_bulk_pool()`) so that when Nimbus Beacon SSE beats local Reth's MDBX commit by
+    /// `50-300ms`, we wait cleanly for Reth (`--engine.persistence-threshold 0`) to persist
+    /// `header.hash` before reading MDBX without busy-spinning co-located Reth!
     fn wait_for_live_mdbx_tip_if_needed(&self, header: &BlockHeaderSummary) {
         if self.entry_mode != EntryMode::Live {
             return;
@@ -5229,7 +5700,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             if ready {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(mdbx_tip_wait_backoff(start.elapsed()));
         }
     }
 
@@ -5337,13 +5808,21 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             }
         }
 
-        let (prop_amm_r2_probes, pre_commit_failed_probes) = match self.probe_manager.as_ref() {
-            Some(mgr) => mgr
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .refresh_for_snapshot(next_snapshot, force_full_probe_rebuild),
-            None => (Vec::new(), Vec::new()),
-        };
+        let (prop_amm_r2_probes, pre_commit_failed_probes, probe_commit_policy) =
+            match self.probe_manager.as_ref() {
+                Some(mgr) => {
+                    let outcome = mgr
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .refresh_for_snapshot_delta(next_snapshot, force_full_probe_rebuild);
+                    (
+                        outcome.full_specs_for_replace_all,
+                        outcome.failed_reasons,
+                        outcome.policy,
+                    )
+                }
+                None => (Vec::new(), Vec::new(), ProbeCommitPolicy::ReplaceAll),
+            };
 
         CommitSnapshotMeta {
             refreshed_quotes,
@@ -5352,9 +5831,10 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             incremental_quotes: !force_full_probe_rebuild,
             prop_amm_r2_probes,
             pre_commit_failed_probes,
-            // P0-05: NEVER hardcode `PreserveExisting` — ALWAYS atomically publish the
-            // refreshed & pruned full probe table via `ReplaceAll`!
-            probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+            // P0-05 / U3-1 Item #6: full rebuilds publish via `ProbeCommitPolicy::ReplaceAll`,
+            // while incremental block cutovers apply atomic `ProbeCommitPolicy::DeltaPatch`
+            // reusing unchanged `Arc<RegisteredProbeEntry>` entries zero-copy!
+            probe_commit_policy: Some(probe_commit_policy),
         }
     }
 
@@ -6109,7 +6589,7 @@ fn seed_initial_quote_overlay(
         let mut final_snap = start_snap;
         if let Some(rpc_url) = cfg.rpc_url.as_deref() {
             if assert_loopback_l0_rpc_url(rpc_url).is_ok() {
-                let rpc = GzipJsonRpcClient::new(rpc_url.to_string(), GzipRpcConfig::default(), None)?;
+                let rpc = cached_loopback_rpc_client(rpc_url)?;
                 let mut catchup_engine = L0PricingEngine::new(
                     l0_cfg.clone(),
                     cont_identity.clone(),
@@ -6287,12 +6767,7 @@ fn build_production_block_pricer(
     // `eth_getLogs` client.
     let live_loopback_rpc = if cfg.entry_mode == EntryMode::Live {
         if let Some(ref url) = cfg.rpc_url {
-            assert_loopback_l0_rpc_url(url)?;
-            Some(GzipJsonRpcClient::new(
-                url.clone(),
-                GzipRpcConfig::default(),
-                None,
-            )?)
+            Some(cached_loopback_rpc_client(url)?)
         } else {
             None
         }
@@ -7404,10 +7879,13 @@ mod tests {
             Some(expected_hash_hex.as_str()),
             "P0-04: eth_getLogs must be pinned strictly by blockHash"
         );
-        assert_eq!(
-            priced.commit_meta.probe_commit_policy,
-            Some(ProbeCommitPolicy::ReplaceAll),
-            "P0-05: block cutover MUST publish probes via ProbeCommitPolicy::ReplaceAll"
+        assert!(
+            matches!(
+                priced.commit_meta.probe_commit_policy,
+                Some(ProbeCommitPolicy::DeltaPatch { .. })
+            ),
+            "P0-05 / U3-1: incremental block cutover MUST publish probes via ProbeCommitPolicy::DeltaPatch, got {:?}",
+            priced.commit_meta.probe_commit_policy
         );
         let commit = components
             .r2_overlay
@@ -10012,6 +10490,458 @@ mod tests {
             mgr_guard.dynamic_observed_count(),
             MAX_DYNAMIC_OBSERVED_PROBE_EDGES,
             "dynamic observed probe set must be strictly capped at 4,096"
+        );
+    }
+
+    #[test]
+    fn u3_item6_failed_probe_cache_skips_unchanged_and_recompiles_on_prefix_or_ref_amount_change()
+    {
+        let venues_dir = selector_native_venues_dir();
+        let mut base_rt =
+            (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let dai: Address = "0x6b175474e89094c44da98b954eedeac495271d0f"
+            .parse()
+            .expect("dai");
+        let pool_p1 = Address::repeat_byte(0x31);
+        let pool_p2 = Address::repeat_byte(0x32);
+        let pool_target = Address::repeat_byte(0x33);
+        let pool_bad = Address::repeat_byte(0x34);
+
+        let e_p1 = "edge:prefix:weth-usdc-a".to_string();
+        let e_p2 = "edge:prefix:weth-usdc-b".to_string();
+        let e_target = "edge:propamm:usdc-dai".to_string();
+        let e_bad = "edge:propamm:uncompilable-weth-usdc".to_string();
+
+        let mk_pair = |eid: &str,
+                       sel: &str,
+                       pool: Address,
+                       tin: Address,
+                       tout: Address,
+                       is_standby: bool| {
+            let ik = format!("{sel}:{pool:#x}:{tin:#x}:{tout:#x}");
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: tin,
+                token_out: tout,
+                instance_key: ik.clone(),
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: sel.to_string(),
+                adapter_id: format!("selector-native-{sel}"),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: tin,
+                token_out: tout,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: ik,
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{tout:#x}")),
+                    ("descriptor.token1".to_string(), format!("{tin:#x}")),
+                ],
+            };
+            (stat, meta)
+        };
+
+        let mut static_edges = base_rt.topology.static_topology.edges.clone();
+        for (stat, meta) in [
+            mk_pair(&e_p1, "0x9908fc8b", pool_p1, weth, usdc, false),
+            mk_pair(&e_p2, "0x9908fc8b", pool_p2, weth, usdc, false),
+            mk_pair(&e_target, "0x9908fc8b", pool_target, usdc, dai, true),
+            mk_pair(&e_bad, "0xdeadbeef", pool_bad, weth, usdc, true),
+        ] {
+            static_edges.push(stat);
+            base_rt.topology.edge_meta.push(meta);
+        }
+        base_rt.topology.standby_edge_keys.insert(e_target.clone());
+        base_rt.topology.standby_edge_keys.insert(e_bad.clone());
+        base_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "u3-item6-failed-cache-fp",
+            B256::repeat_byte(0x66),
+            static_edges,
+        );
+        let ready_rt = Arc::new(base_rt);
+
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        let ref_in = U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI);
+        let mk_snap = |blk: u64,
+                       bh: B256,
+                       ph: B256,
+                       epoch: u64,
+                       gen: u64,
+                       quotes: BTreeMap<String, EdgeQuoteEntry>,
+                       changed: BTreeSet<String>,
+                       disabled: BTreeSet<String>| {
+            Arc::new(BlockSnapshot {
+                execution_epoch: epoch,
+                graph_generation: gen,
+                block_number: blk,
+                block_hash: bh,
+                parent_hash: ph,
+                timestamp_sec: 1_798_200_000 + blk,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&ready_rt.topology.static_topology),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: blk,
+                    block_hash: bh,
+                    quotes: ShardedQuoteMap::from_btree_map(&quotes),
+                    changed_edge_ids: changed,
+                    disabled_edge_ids: disabled,
+                    ..QuoteOverlay::default()
+                }),
+            })
+        };
+
+        // Block 100: BOTH WETH->USDC prefix edges are disabled -> `e_target` fails (no prefix),
+        // `e_bad` fails (unknown selector), base `edge:propamm:0x9908fc8b:weth-usdc` succeeds.
+        let h100 = B256::repeat_byte(0x10);
+        let snap100 = mk_snap(
+            100,
+            h100,
+            B256::ZERO,
+            1,
+            1,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::from([e_p1.clone(), e_p2.clone()]),
+        );
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(
+            Arc::clone(&snap100),
+        ))));
+        let (mut mgr, init_audit) = compile_and_register_prop_amm_r2_probes(
+            &r2,
+            &ready_rt,
+            &leg_session,
+            &snap100,
+            exec,
+            owner,
+            ref_in,
+        );
+        assert_eq!(init_audit.succeeded_edges, 1);
+        assert_eq!(init_audit.failed_edges, 2);
+        assert!(mgr.failed_compile_key_by_edge.contains_key(&e_target));
+        assert!(mgr.failed_compile_key_by_edge.contains_key(&e_bad));
+        assert!(mgr.weth_out_edges_by_token.get(&usdc).is_some_and(|v| v.len() == 2));
+
+        // Block 101: NOTHING changes -> BOTH failed edges MUST be skipped via dependency-key cache!
+        let h101 = B256::repeat_byte(0x11);
+        let snap101 = mk_snap(
+            101,
+            h101,
+            h100,
+            2,
+            2,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::from([e_p1.clone(), e_p2.clone()]),
+        );
+        let out101 = mgr.refresh_for_snapshot_delta(&snap101, false);
+        assert_eq!(out101.compiled_edge_count, 0, "unchanged failed edges must not recompile");
+        assert_eq!(out101.skipped_cached_failed_count, 2);
+        assert_eq!(
+            out101.policy,
+            ProbeCommitPolicy::DeltaPatch {
+                upserts: Vec::new(),
+                removals: Vec::new(),
+            }
+        );
+
+        // Block 102: `e_p1` leaves `disabled_edge_ids` (prefix route becomes available even
+        // without `e_p1` in `changed_edge_ids`!) -> `e_target` IMMEDIATELY recompiles & recovers!
+        let h102 = B256::repeat_byte(0x12);
+        let snap102 = mk_snap(
+            102,
+            h102,
+            h101,
+            3,
+            3,
+            BTreeMap::from([(
+                e_p1.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: ref_in,
+                    amount_out_raw: U256::from(50_000_000u64),
+                },
+            )]),
+            BTreeSet::new(),
+            BTreeSet::from([e_p2.clone()]),
+        );
+        let out102 = mgr.refresh_for_snapshot_delta(&snap102, false);
+        assert_eq!(out102.compiled_edge_count, 1, "e_target must immediately recompile when prefix recovers");
+        assert_eq!(out102.skipped_cached_failed_count, 1, "unchanged e_bad stays skipped");
+        match &out102.policy {
+            ProbeCommitPolicy::DeltaPatch { upserts, removals } => {
+                assert!(removals.is_empty());
+                assert_eq!(upserts.len(), 1);
+                assert_eq!(upserts[0].edge_id, e_target);
+            }
+            other => panic!("expected DeltaPatch, got {other:?}"),
+        }
+        assert_eq!(
+            mgr.prefix_edge_by_probe_edge.get(&e_target).map(String::as_str),
+            Some(e_p1.as_str())
+        );
+        assert!(!mgr.failed_compile_key_by_edge.contains_key(&e_target));
+
+        // Block 103: `e_bad` has its `amount_in_raw` (U1 ref_amount) changed to 0.05 WETH WITHOUT
+        // appearing in `changed_edge_ids` -> dependency key `(None, 0.05 WETH)` != cached
+        // `(None, 0.02 WETH)` -> MUST immediately trigger recompilation!
+        let ref_in_005 = U256::from(50_000_000_000_000_000u128);
+        let h103 = B256::repeat_byte(0x13);
+        let snap103 = mk_snap(
+            103,
+            h103,
+            h102,
+            4,
+            4,
+            BTreeMap::from([
+                (
+                    e_p1.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in,
+                        amount_out_raw: U256::from(50_000_000u64),
+                    },
+                ),
+                (
+                    e_bad.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in_005,
+                        amount_out_raw: U256::from(125_000_000u64),
+                    },
+                ),
+            ]),
+            BTreeSet::new(),
+            BTreeSet::from([e_p2.clone()]),
+        );
+        let out103 = mgr.refresh_for_snapshot_delta(&snap103, false);
+        assert_eq!(
+            out103.compiled_edge_count, 1,
+            "ref_amount change MUST invalidate failed_compile_key_by_edge immediately"
+        );
+        assert_eq!(out103.skipped_cached_failed_count, 0);
+        assert_eq!(
+            mgr.failed_compile_key_by_edge.get(&e_bad),
+            Some(&(None, ref_in_005))
+        );
+
+        // Block 104: `e_p2` recovers with deeper liquidity than `e_p1` (prefix route switch!) ->
+        // `e_target` recompiles onto `e_p2` while unchanged `e_bad` at 0.05 WETH is skipped!
+        let h104 = B256::repeat_byte(0x14);
+        let snap104 = mk_snap(
+            104,
+            h104,
+            h103,
+            5,
+            5,
+            BTreeMap::from([
+                (
+                    e_p1.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in,
+                        amount_out_raw: U256::from(50_000_000u64),
+                    },
+                ),
+                (
+                    e_p2.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in_005,
+                        amount_out_raw: U256::from(90_000_000u64),
+                    },
+                ),
+                (
+                    e_bad.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in_005,
+                        amount_out_raw: U256::from(125_000_000u64),
+                    },
+                ),
+            ]),
+            BTreeSet::from([e_p2.clone()]),
+            BTreeSet::new(),
+        );
+        let out104 = mgr.refresh_for_snapshot_delta(&snap104, false);
+        assert_eq!(out104.compiled_edge_count, 1);
+        assert_eq!(out104.skipped_cached_failed_count, 1);
+        assert_eq!(
+            mgr.prefix_edge_by_probe_edge.get(&e_target).map(String::as_str),
+            Some(e_p2.as_str()),
+            "startup-indexed prefix resolver must switch to deepest WETH->USDC prefix edge"
+        );
+        assert_eq!(
+            mgr.current_specs_by_edge[&e_target].amount_in_raw,
+            ref_in_005.to_string()
+        );
+    }
+
+    #[test]
+    fn u3_item7_typed_rpc_get_logs_matches_value_dom_and_loopback_disables_gzip_and_adaptive_backoff()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Adaptive A1 MDBX tip backoff curve: 1ms (<20ms), 2ms (20..100ms), 5ms (>=100ms).
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(0)), Duration::from_millis(1));
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(19)), Duration::from_millis(1));
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(20)), Duration::from_millis(2));
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(99)), Duration::from_millis(2));
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(100)), Duration::from_millis(5));
+        assert_eq!(mdbx_tip_wait_backoff(Duration::from_millis(500)), Duration::from_millis(5));
+
+        // 2. Typed `RpcGetLogsResponse` vs legacy `serde_json::Value` DOM parser on realistic Reth JSON.
+        let bh = B256::repeat_byte(0xab);
+        let t0 = B256::repeat_byte(0x01);
+        let t1 = B256::repeat_byte(0x02);
+        let t2 = B256::repeat_byte(0x03);
+        let t3 = B256::repeat_byte(0x04);
+        let reth_json = format!(
+            r#"{{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [
+                    {{
+                        "address": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+                        "topics": ["{t0:#x}", "{t1:#x}", "{t2:#x}", "{t3:#x}"],
+                        "data": "0x00000000000000000000000000000000000000000000000000000000000f4240",
+                        "blockNumber": "0x1978b6b",
+                        "transactionHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "transactionIndex": "0x0",
+                        "blockHash": "{bh:#x}",
+                        "blockTimestamp": "0x6789abcd",
+                        "logIndex": "0x0",
+                        "removed": false
+                    }},
+                    {{
+                        "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                        "topics": [],
+                        "data": "0x",
+                        "blockNumber": "0x1978b6b",
+                        "transactionHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "transactionIndex": "0x1",
+                        "blockHash": "{bh:#x}",
+                        "logIndex": "0x1",
+                        "removed": false
+                    }}
+                ]
+            }}"#
+        );
+
+        let typed_logs = match parse_typed_eth_get_logs_response(&reth_json, bh)
+            .expect("typed parse succeeds")
+        {
+            ParsedEthGetLogsRpc::Logs(logs) => logs,
+            ParsedEthGetLogsRpc::RpcError(e) => panic!("unexpected rpc error: {e}"),
+        };
+
+        // Reference `serde_json::Value` DOM parse for exact parity proof.
+        let doc: Value = serde_json::from_str(&reth_json).expect("value parse");
+        let expected_logs: Vec<RawEthLog> = doc["result"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .map(|item| {
+                let topics: Vec<String> = item["topics"]
+                    .as_array()
+                    .expect("topics")
+                    .iter()
+                    .map(|v| v.as_str().expect("str").to_string())
+                    .collect();
+                parse_raw_eth_log_fields_strict(
+                    item["address"].as_str().expect("addr"),
+                    &topics,
+                    item["data"].as_str().expect("data"),
+                )
+                .expect("strict parse")
+            })
+            .collect();
+        assert_eq!(typed_logs.len(), expected_logs.len());
+        for (a, b) in typed_logs.iter().zip(expected_logs.iter()) {
+            assert_eq!(a.address, b.address);
+            assert_eq!(a.topics, b.topics);
+            assert_eq!(a.data, b.data);
+        }
+
+        // Fail-closed parity on non-boolean `removed`, missing `blockHash`, and RPC error.
+        let bad_removed = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":[{{"address":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2","topics":[],"data":"0x","blockHash":"{bh:#x}","removed":"yes"}}]}}"#
+        );
+        assert!(parse_typed_eth_get_logs_response(&bad_removed, bh).is_err());
+
+        // 3. Verify loopback `GzipJsonRpcClient` sends `Accept-Encoding: identity` (NO gzip!)
+        //    and reuses persistent HTTP/1.1 keep-alive connection cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let resp_body = reth_json.clone();
+        let captured_headers = Arc::new(Mutex::new(String::new()));
+        let captured_bg = Arc::clone(&captured_headers);
+        let server_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).expect("read req");
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            *captured_bg.lock().unwrap_or_else(|p| p.into_inner()) = req_text;
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http_resp.as_bytes()).expect("write resp");
+        });
+
+        let url = format!("http://{addr}");
+        let client = cached_loopback_rpc_client(&url).expect("loopback client");
+        let fetched = fetch_block_logs_loopback_rpc(&client, bh).expect("fetch logs");
+        server_handle.join().expect("server thread");
+
+        assert_eq!(fetched.len(), 2);
+        let raw_req_lower = captured_headers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .to_ascii_lowercase();
+        assert!(
+            raw_req_lower.contains("accept-encoding: identity"),
+            "loopback eth_getLogs MUST explicitly send Accept-Encoding: identity, got:\n{raw_req_lower}"
+        );
+        assert!(
+            !raw_req_lower.contains("gzip"),
+            "loopback eth_getLogs MUST NOT advertise or send gzip, got:\n{raw_req_lower}"
         );
     }
 }

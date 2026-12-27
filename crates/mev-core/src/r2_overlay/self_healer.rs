@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard};
 
@@ -523,14 +524,14 @@ impl SingleLegSelfHealer {
 // ============================================================================
 
 /// Input parameters for a detached single-leg self-heal verification run on `BULK_POOL`.
-pub struct DetachedSelfHealVerifyInput<'a> {
+pub struct DetachedSelfHealVerifyInput<'a, P = RegisteredProbeEntry> {
     pub chain_id: u64,
     pub parent_hash: B256,
     pub target_env: WireTargetEnv,
     pub owner_address: Address,
     pub expected_self_heal_epoch: u64,
     pub suspected_edge_ids: &'a BTreeSet<String>,
-    pub single_leg_probes: &'a HashMap<String, RegisteredProbeEntry>,
+    pub single_leg_probes: &'a HashMap<String, P>,
     pub base_quotes: &'a HashMap<String, (U256, U256)>,
     pub base_r2_overrides: &'a [WireMdbxAccountOverride],
     pub required_code_bundle_ids: &'a [WireBundleId],
@@ -665,10 +666,10 @@ impl DetachedSelfHealCoordinator {
     /// and yielding whenever `HOT_IN_FLIGHT > 0` per R-03), emits `disabled_edge_ids`, intra-block
     /// `passive` refreshed quotes, and bounded `force_refresh_keys` (cap `2,048`), and triggers
     /// read-lock `FrozenClosureTable` bound refresh (R-22) when any edge is disabled or downgraded.
-    pub fn verify_suspected_edges_detached(
+    pub fn verify_suspected_edges_detached<P: Borrow<RegisteredProbeEntry>>(
         &self,
         revm_core: &RevmCoreInner,
-        input: &DetachedSelfHealVerifyInput<'_>,
+        input: &DetachedSelfHealVerifyInput<'_, P>,
         joint_session: Option<&JointDfsSessionHandle>,
         edge_slot_map: Option<&HashMap<String, u32>>,
     ) -> Result<DetachedSelfHealReport, String> {
@@ -684,10 +685,10 @@ impl DetachedSelfHealCoordinator {
     /// `P0-06` unified variant: runs detached single-leg verification strictly on `BULK_POOL` and,
     /// when any edge is disabled or downgraded, directly refreshes the SINGLE authoritative
     /// [`UnifiedEnumTable`] via `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool`!
-    pub fn verify_suspected_edges_detached_for_unified_table(
+    pub fn verify_suspected_edges_detached_for_unified_table<P: Borrow<RegisteredProbeEntry>>(
         &self,
         revm_core: &RevmCoreInner,
-        input: &DetachedSelfHealVerifyInput<'_>,
+        input: &DetachedSelfHealVerifyInput<'_, P>,
         unified_table: &UnifiedEnumTable,
     ) -> Result<DetachedSelfHealReport, String> {
         self.verify_suspected_edges_detached_inner(
@@ -699,27 +700,27 @@ impl DetachedSelfHealCoordinator {
         )
     }
 
-    fn verify_suspected_edges_detached_inner(
+    fn verify_suspected_edges_detached_inner<P: Borrow<RegisteredProbeEntry>>(
         &self,
         revm_core: &RevmCoreInner,
-        input: &DetachedSelfHealVerifyInput<'_>,
+        input: &DetachedSelfHealVerifyInput<'_, P>,
         unified_table: Option<&UnifiedEnumTable>,
         joint_session: Option<&JointDfsSessionHandle>,
         edge_slot_map: Option<&HashMap<String, u32>>,
     ) -> Result<DetachedSelfHealReport, String> {
         let sh_epoch = input.expected_self_heal_epoch;
         let drift_bps = input.drift_threshold_bps.max(1);
-        let mut to_probe: Vec<(String, RegisteredProbeEntry)> = Vec::new();
+        let mut to_probe: Vec<(String, &RegisteredProbeEntry)> = Vec::new();
         let mut missing_probe_edge_ids = Vec::new();
 
         for eid in input.suspected_edge_ids {
-            let Some(reg) = input.single_leg_probes.get(eid) else {
+            let Some(reg_entry) = input.single_leg_probes.get(eid) else {
                 self.healer.record_missing_probe_edge(eid, sh_epoch);
                 missing_probe_edge_ids.push(eid.clone());
                 continue;
             };
             if self.healer.claim_probe_slot(eid, sh_epoch) {
-                to_probe.push((eid.clone(), reg.clone()));
+                to_probe.push((eid.clone(), reg_entry.borrow()));
             }
         }
 

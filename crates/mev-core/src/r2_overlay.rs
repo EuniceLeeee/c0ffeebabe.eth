@@ -107,7 +107,7 @@ pub struct NewHeadTransition {
 }
 
 /// Explicit probe-table replacement semantics for [`R2OverlayCoordinator::commit_block_snapshot`] (`P0-10`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeCommitPolicy {
     /// Atomically replace the entire `registered_probes` table with the candidate map (even when
     /// empty, clearing stale probes from the previous block!).
@@ -116,6 +116,20 @@ pub enum ProbeCommitPolicy {
     MergeExisting,
     /// Preserve the current `registered_probes` map untouched.
     PreserveExisting,
+    /// Atomically apply an incremental delta patch (`removals` + `upserts`) over the previous
+    /// bundle's `registered_probes`, reusing unchanged `Arc<RegisteredProbeEntry>` values
+    /// zero-copy and publishing via ONE atomic `ArcSwap::store` (`U3-1` Item #6).
+    DeltaPatch {
+        upserts: Vec<PropAmmR2ProbeSpec>,
+        removals: Vec<String>,
+    },
+}
+
+enum ResolvedProbeCommitPolicy {
+    ReplaceAll,
+    MergeExisting,
+    PreserveExisting,
+    DeltaPatch { removals: Vec<String> },
 }
 
 /// Optional metadata supplied to [`R2OverlayCoordinator::commit_block_snapshot`].
@@ -170,7 +184,7 @@ impl Drop for ActiveFrameCancelGuard<'_> {
 #[derive(Debug, Clone)]
 pub struct CommittedBlockBundle {
     pub snapshot: Arc<BlockSnapshot>,
-    pub registered_probes: Arc<HashMap<String, RegisteredProbeEntry>>,
+    pub registered_probes: Arc<HashMap<String, Arc<RegisteredProbeEntry>>>,
     pub execution_epoch: u64,
 }
 
@@ -340,7 +354,7 @@ impl R2OverlayCoordinator {
 
     /// Lock-free read of the current registered R2 probe table from the atomic bundle (`P0-10`).
     #[inline]
-    pub fn load_registered_probes(&self) -> Arc<HashMap<String, RegisteredProbeEntry>> {
+    pub fn load_registered_probes(&self) -> Arc<HashMap<String, Arc<RegisteredProbeEntry>>> {
         Arc::clone(&self.committed_bundle.load().registered_probes)
     }
 
@@ -430,21 +444,53 @@ impl R2OverlayCoordinator {
     ) -> Result<CommitSnapshotOutcome, String> {
         // Step 1 (`P0-10`): Parse and construct candidate probe map completely lock-free BEFORE
         // acquiring `transition_guard`, producing ZERO shared-state writes.
-        let (candidate_probes, probe_audit) = Self::parse_candidate_probes(
-            &meta.prop_amm_r2_probes,
-            &meta.pre_commit_failed_probes,
-        );
-        let probe_policy = meta.probe_commit_policy.unwrap_or(
-            if meta.is_authority_refresh {
-                if candidate_probes.is_empty() && meta.pre_commit_failed_probes.is_empty() {
-                    ProbeCommitPolicy::PreserveExisting
+        let (candidate_probes, probe_audit, probe_policy) = match meta.probe_commit_policy {
+            Some(ProbeCommitPolicy::DeltaPatch { upserts, removals }) => {
+                let (parsed, audit) = if !upserts.is_empty() {
+                    Self::parse_candidate_probes(&upserts, &meta.pre_commit_failed_probes)
                 } else {
-                    ProbeCommitPolicy::MergeExisting
-                }
-            } else {
-                ProbeCommitPolicy::ReplaceAll
-            },
-        );
+                    Self::parse_candidate_probes(
+                        &meta.prop_amm_r2_probes,
+                        &meta.pre_commit_failed_probes,
+                    )
+                };
+                (
+                    parsed,
+                    audit,
+                    ResolvedProbeCommitPolicy::DeltaPatch { removals },
+                )
+            }
+            other => {
+                let (parsed, audit) = Self::parse_candidate_probes(
+                    &meta.prop_amm_r2_probes,
+                    &meta.pre_commit_failed_probes,
+                );
+                let resolved = match other {
+                    Some(ProbeCommitPolicy::ReplaceAll) => ResolvedProbeCommitPolicy::ReplaceAll,
+                    Some(ProbeCommitPolicy::MergeExisting) => {
+                        ResolvedProbeCommitPolicy::MergeExisting
+                    }
+                    Some(ProbeCommitPolicy::PreserveExisting) => {
+                        ResolvedProbeCommitPolicy::PreserveExisting
+                    }
+                    Some(ProbeCommitPolicy::DeltaPatch { removals, .. }) => {
+                        ResolvedProbeCommitPolicy::DeltaPatch { removals }
+                    }
+                    None => {
+                        if meta.is_authority_refresh {
+                            if parsed.is_empty() && meta.pre_commit_failed_probes.is_empty() {
+                                ResolvedProbeCommitPolicy::PreserveExisting
+                            } else {
+                                ResolvedProbeCommitPolicy::MergeExisting
+                            }
+                        } else {
+                            ResolvedProbeCommitPolicy::ReplaceAll
+                        }
+                    }
+                };
+                (parsed, audit, resolved)
+            }
+        };
 
         let (committed_epoch, self_heal_epoch, sh_summary, ptr_reused) = {
             let mut g = lock_unpoisoned(&self.transition_guard);
@@ -534,17 +580,48 @@ impl R2OverlayCoordinator {
                 next_epoch,
             );
 
-            let next_probes: Arc<HashMap<String, RegisteredProbeEntry>> = match probe_policy {
-                ProbeCommitPolicy::ReplaceAll => Arc::new(candidate_probes),
-                ProbeCommitPolicy::MergeExisting => {
-                    let mut merged = (*prev_bundle.registered_probes).clone();
-                    merged.reserve(candidate_probes.len());
+            let next_probes: Arc<HashMap<String, Arc<RegisteredProbeEntry>>> = match probe_policy {
+                ResolvedProbeCommitPolicy::ReplaceAll => Arc::new(candidate_probes),
+                ResolvedProbeCommitPolicy::MergeExisting => {
+                    let mut merged = HashMap::with_capacity(
+                        prev_bundle
+                            .registered_probes
+                            .len()
+                            .saturating_add(candidate_probes.len()),
+                    );
+                    for (eid, entry) in prev_bundle.registered_probes.iter() {
+                        merged.insert(eid.clone(), Arc::clone(entry));
+                    }
                     for (eid, entry) in candidate_probes {
                         merged.insert(eid, entry);
                     }
                     Arc::new(merged)
                 }
-                ProbeCommitPolicy::PreserveExisting => Arc::clone(&prev_bundle.registered_probes),
+                ResolvedProbeCommitPolicy::PreserveExisting => {
+                    Arc::clone(&prev_bundle.registered_probes)
+                }
+                ResolvedProbeCommitPolicy::DeltaPatch { removals } => {
+                    if candidate_probes.is_empty() && removals.is_empty() {
+                        Arc::clone(&prev_bundle.registered_probes)
+                    } else {
+                        let mut patched = HashMap::with_capacity(
+                            prev_bundle
+                                .registered_probes
+                                .len()
+                                .saturating_add(candidate_probes.len()),
+                        );
+                        for (eid, entry) in prev_bundle.registered_probes.iter() {
+                            patched.insert(eid.clone(), Arc::clone(entry));
+                        }
+                        for eid in &removals {
+                            patched.remove(eid);
+                        }
+                        for (eid, entry) in candidate_probes {
+                            patched.insert(eid, entry);
+                        }
+                        Arc::new(patched)
+                    }
+                }
             };
 
             // Single atomic lock-free ArcSwap::store publishing snapshot + probes + epoch together (`P0-10`)!
@@ -582,7 +659,7 @@ impl R2OverlayCoordinator {
         specs: &[PropAmmR2ProbeSpec],
         pre_failed: &[(String, String)],
     ) -> (
-        HashMap<String, RegisteredProbeEntry>,
+        HashMap<String, Arc<RegisteredProbeEntry>>,
         R2ProbeRegistrationAudit,
     ) {
         let mut audit = R2ProbeRegistrationAudit {
@@ -595,7 +672,7 @@ impl R2OverlayCoordinator {
             match RegisteredProbeEntry::from_spec(spec) {
                 Ok(entry) => {
                     audit.succeeded_edges = audit.succeeded_edges.saturating_add(1);
-                    parsed.insert(spec.edge_id.clone(), entry);
+                    parsed.insert(spec.edge_id.clone(), Arc::new(entry));
                 }
                 Err(reason) => {
                     audit.failed_edges = audit.failed_edges.saturating_add(1);
@@ -692,8 +769,15 @@ impl R2OverlayCoordinator {
         let next_map = if replace_existing {
             parsed
         } else {
-            let mut cloned = (*prev_bundle.registered_probes).clone();
-            cloned.reserve(parsed.len());
+            let mut cloned = HashMap::with_capacity(
+                prev_bundle
+                    .registered_probes
+                    .len()
+                    .saturating_add(parsed.len()),
+            );
+            for (eid, entry) in prev_bundle.registered_probes.iter() {
+                cloned.insert(eid.clone(), Arc::clone(entry));
+            }
             for (eid, entry) in parsed {
                 cloned.insert(eid, entry);
             }
@@ -933,5 +1017,215 @@ mod tests {
         assert!(coord
             .validate_task_bundle(500, B256::repeat_byte(0x50), 12, 8)
             .is_none());
+    }
+
+    fn make_test_probe_spec(edge_id: &str, pool_byte: u8, amount_in_wei: u128) -> PropAmmR2ProbeSpec {
+        let pool = Address::repeat_byte(pool_byte);
+        let owner = Address::repeat_byte(0xee);
+        let tok_in = Address::repeat_byte(0xaa);
+        let tok_out = Address::repeat_byte(0xbb);
+        PropAmmR2ProbeSpec {
+            edge_id: edge_id.to_string(),
+            protocol: mev_contracts::ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c0000".to_string(),
+            gas_limit: 1_500_000,
+            amount_in_raw: amount_in_wei.to_string(),
+            pool_address: format!("{pool:#x}"),
+            instance_key: format!("0x9908fc8b:{pool:#x}"),
+            token_in: format!("{tok_in:#x}"),
+            token_out: format!("{tok_out:#x}"),
+            recorder_address: Some(format!("{:#x}", Address::repeat_byte(0xdd))),
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: vec![
+                format!("{:#x}", B256::repeat_byte(0x11)),
+                format!("{:#x}", B256::repeat_byte(0x22)),
+            ],
+            is_standby: false,
+            slot_index: Some(u32::from(pool_byte)),
+            conflict_resources: vec![format!("{pool:#x}")],
+        }
+    }
+
+    fn make_test_snap(
+        topo: &Arc<StaticTopology>,
+        epoch: u64,
+        gen: u64,
+        block_number: u64,
+        block_hash: B256,
+        parent_hash: B256,
+    ) -> Arc<BlockSnapshot> {
+        Arc::new(BlockSnapshot {
+            execution_epoch: epoch,
+            graph_generation: gen,
+            block_number,
+            block_hash,
+            parent_hash,
+            timestamp_sec: 1_798_200_000 + block_number,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number,
+                block_hash,
+                quotes: ShardedQuoteMap::new(),
+                ..QuoteOverlay::default()
+            }),
+        })
+    }
+
+    #[test]
+    fn u3_delta_patch_matches_replace_all_reuses_unchanged_arcs_and_preserves_cold_entries() {
+        let topo = StaticTopology::build(1, "u3-delta-patch", B256::repeat_byte(0x44), Vec::new());
+        let h100 = B256::repeat_byte(0x10);
+        let h101 = B256::repeat_byte(0x11);
+        let clock = mev_contracts::VirtualClock::new(1_798_200_100_000);
+
+        let init_a = make_test_snap(&topo, 1, 1, 100, h100, B256::ZERO);
+        let init_b = make_test_snap(&topo, 1, 1, 100, h100, B256::ZERO);
+        let coord_delta = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(init_a)));
+        let coord_replace = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(init_b)));
+
+        let p_keep = make_test_probe_spec("edge:keep", 0x01, 20_000_000_000_000_000);
+        let p_update_v1 = make_test_probe_spec("edge:update", 0x02, 20_000_000_000_000_000);
+        let p_remove = make_test_probe_spec("edge:remove", 0x03, 20_000_000_000_000_000);
+        let p_cold = make_test_probe_spec("edge:cold-c62", 0x04, 20_000_000_000_000_000);
+
+        // Initial seed on both coordinators + C6.2 cold-compiled dynamic probe via register_probes.
+        let initial_specs = vec![p_keep.clone(), p_update_v1.clone(), p_remove.clone()];
+        coord_delta.register_probes(&initial_specs);
+        coord_replace.register_probes(&initial_specs);
+        coord_delta.register_probes(std::slice::from_ref(&p_cold));
+        coord_replace.register_probes(std::slice::from_ref(&p_cold));
+
+        let before_delta = coord_delta.load_registered_probes();
+        let keep_arc_before = Arc::clone(&before_delta["edge:keep"]);
+        let cold_arc_before = Arc::clone(&before_delta["edge:cold-c62"]);
+
+        // Block 101 transition on both coordinators.
+        let hdr101 = BlockHeaderSummary {
+            number: 101,
+            hash: h101,
+            parent_hash: h100,
+            timestamp_sec: 1_798_200_112,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let t_delta = coord_delta.on_new_head(&hdr101, &clock);
+        let t_replace = coord_replace.on_new_head(&hdr101, &clock);
+
+        let p_update_v2 = make_test_probe_spec("edge:update", 0x02, 50_000_000_000_000_000);
+        let p_new = make_test_probe_spec("edge:new", 0x05, 30_000_000_000_000_000);
+
+        // Stale epoch DeltaPatch must fail closed with ZERO side effects (`P0-10`).
+        let stale_snap = make_test_snap(&topo, 1, 2, 101, h101, h100);
+        assert!(coord_delta
+            .commit_block_snapshot(
+                stale_snap,
+                CommitSnapshotMeta {
+                    probe_commit_policy: Some(ProbeCommitPolicy::DeltaPatch {
+                        upserts: vec![p_new.clone()],
+                        removals: vec!["edge:keep".to_string()],
+                    }),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .is_err());
+        assert!(Arc::ptr_eq(&before_delta, &coord_delta.load_registered_probes()));
+
+        // Commit block 101 via DeltaPatch vs ReplaceAll.
+        let snap101_delta = make_test_snap(&topo, t_delta.execution_epoch, 2, 101, h101, h100);
+        let snap101_replace = make_test_snap(&topo, t_replace.execution_epoch, 2, 101, h101, h100);
+
+        coord_delta
+            .commit_block_snapshot(
+                snap101_delta,
+                CommitSnapshotMeta {
+                    probe_commit_policy: Some(ProbeCommitPolicy::DeltaPatch {
+                        upserts: vec![p_update_v2.clone(), p_new.clone()],
+                        removals: vec!["edge:remove".to_string()],
+                    }),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("delta patch commit");
+
+        coord_replace
+            .commit_block_snapshot(
+                snap101_replace,
+                CommitSnapshotMeta {
+                    prop_amm_r2_probes: vec![
+                        p_keep.clone(),
+                        p_update_v2.clone(),
+                        p_cold.clone(),
+                        p_new.clone(),
+                    ],
+                    probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("replace all commit");
+
+        let after_delta = coord_delta.load_registered_probes();
+        let after_replace = coord_replace.load_registered_probes();
+
+        // Exact key-set and field-by-field equivalence with ReplaceAll.
+        let keys_delta: BTreeSet<&String> = after_delta.keys().collect();
+        let keys_replace: BTreeSet<&String> = after_replace.keys().collect();
+        assert_eq!(keys_delta, keys_replace);
+        assert_eq!(after_delta.len(), 4);
+        assert!(!after_delta.contains_key("edge:remove"));
+        for k in keys_delta {
+            let a = &after_delta[k];
+            let b = &after_replace[k];
+            assert_eq!(a.pool_address, b.pool_address);
+            assert_eq!(a.instance_key, b.instance_key);
+            assert_eq!(a.token_in, b.token_in);
+            assert_eq!(a.token_out, b.token_out);
+            assert_eq!(a.slot_index, b.slot_index);
+            assert_eq!(a.validated.expected_funding_amount, b.validated.expected_funding_amount);
+            assert_eq!(a.validated.calldata, b.validated.calldata);
+        }
+
+        // Unchanged static AND cold-compiled C6.2 entries MUST reuse exact Arc pointers zero-copy!
+        assert!(Arc::ptr_eq(&keep_arc_before, &after_delta["edge:keep"]));
+        assert!(Arc::ptr_eq(&cold_arc_before, &after_delta["edge:cold-c62"]));
+        assert_eq!(
+            after_delta["edge:update"].validated.expected_funding_amount,
+            U256::from(50_000_000_000_000_000u128)
+        );
+
+        // Empty DeltaPatch (0 upserts, 0 removals) reuses the exact outer Arc<HashMap>!
+        let h102 = B256::repeat_byte(0x12);
+        let hdr102 = BlockHeaderSummary {
+            number: 102,
+            hash: h102,
+            parent_hash: h101,
+            timestamp_sec: 1_798_200_124,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let t_delta2 = coord_delta.on_new_head(&hdr102, &clock);
+        let snap102 = make_test_snap(&topo, t_delta2.execution_epoch, 3, 102, h102, h101);
+        coord_delta
+            .commit_block_snapshot(
+                snap102,
+                CommitSnapshotMeta {
+                    probe_commit_policy: Some(ProbeCommitPolicy::DeltaPatch {
+                        upserts: Vec::new(),
+                        removals: Vec::new(),
+                    }),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("empty delta patch commit");
+        assert!(Arc::ptr_eq(&after_delta, &coord_delta.load_registered_probes()));
     }
 }

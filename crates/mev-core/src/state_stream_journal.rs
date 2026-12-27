@@ -7103,6 +7103,22 @@ pub mod disk_writer {
     }
 
     pub fn snapshot_to_core_node(snap: &StreamFrameSnapshot, scrubbed_url: &str) -> CoreNode {
+        snapshot_to_core_node_with_timestamps(
+            snap,
+            scrubbed_url,
+            snap.received_at_ms.max(0.0) as u64,
+            snap.earliest_expires_at_ms.max(0.0) as u64,
+        )
+    }
+
+    /// Zero-clone variant of [`snapshot_to_core_node`] accepting effective `(received_at_ms,
+    /// earliest_expires_at_ms)` overrides without deep-cloning [`StreamFrameSnapshot`].
+    pub fn snapshot_to_core_node_with_timestamps(
+        snap: &StreamFrameSnapshot,
+        scrubbed_url: &str,
+        received_at_ms: u64,
+        earliest_expires_at_ms: u64,
+    ) -> CoreNode {
         let venues: Vec<CoreNode> = snap
             .venues
             .iter()
@@ -7129,8 +7145,8 @@ pub mod disk_writer {
             .ou("targetSlot", snap.target_slot)
             .os("feeRecipient", snap.fee_recipient.as_deref())
             .b("hasTrustedMetadata", snap.has_trusted_metadata)
-            .u("receivedAtMs", snap.received_at_ms.max(0.0) as u64)
-            .u("earliestExpiresAtMs", snap.earliest_expires_at_ms.max(0.0) as u64)
+            .u("receivedAtMs", received_at_ms)
+            .u("earliestExpiresAtMs", earliest_expires_at_ms)
             .u("activeVenueCount", snap.active_venue_count as u64)
             .n("venues", CoreNode::Array(venues))
             .n("pricedAddresses", str_arr(&snap.priced_addresses))

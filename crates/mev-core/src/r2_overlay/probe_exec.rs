@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1059,7 +1060,7 @@ impl RegisteredProbeEntry {
 }
 
 /// Parameters for executing a batch of R2 probes strictly on `HOT_POOL` (`HighPriority`).
-pub struct R2ProbeBatchRequest<'a> {
+pub struct R2ProbeBatchRequest<'a, P = RegisteredProbeEntry> {
     pub chain_id: u64,
     pub parent_hash: B256,
     pub graph_generation: u64,
@@ -1072,7 +1073,7 @@ pub struct R2ProbeBatchRequest<'a> {
     pub exec_state_diff: &'a CanonicalStateDiff,
     pub state_diff_digest: B256,
     pub target_edge_ids: &'a [String],
-    pub probes: &'a HashMap<String, RegisteredProbeEntry>,
+    pub probes: &'a HashMap<String, P>,
     pub base_r2_overrides: &'a [WireMdbxAccountOverride],
     pub required_code_bundle_ids: &'a [WireBundleId],
     pub default_recorder_code_bundle_id: Option<WireBundleId>,
@@ -1255,9 +1256,9 @@ impl R2ProbeExecutor {
     /// - R-05 `ExecFact` sole gatekeeper for `R2SimRejectCache` & negative witness cache;
     /// - R-06 complete `touched_accounts` preservation on witness cache hits;
     /// - R-23 `stale_tip:` / superseded-context classification as `Preempted`, NEVER `r2_infra_error`.
-    pub fn execute_batch_on_hot_pool(
+    pub fn execute_batch_on_hot_pool<P: Borrow<RegisteredProbeEntry>>(
         &self,
-        req: &R2ProbeBatchRequest<'_>,
+        req: &R2ProbeBatchRequest<'_, P>,
         overlay_store: &NativePropAmmOverlayStore,
         cancel_flag: &AtomicBool,
         is_context_current: impl Fn() -> bool + Sync,
@@ -1276,9 +1277,9 @@ impl R2ProbeExecutor {
     /// Tier-aware R2 probe batch execution (`P1-02`, R-29): dispatches strictly onto
     /// `shared_hot_pool_dispatcher().install(hot_pool_tier, ...)` so `BestEffortMempool` tasks
     /// NEVER escalate to `HotPoolTier::HighPriority`!
-    pub fn execute_batch_on_hot_pool_with_tier(
+    pub fn execute_batch_on_hot_pool_with_tier<P: Borrow<RegisteredProbeEntry>>(
         &self,
-        req: &R2ProbeBatchRequest<'_>,
+        req: &R2ProbeBatchRequest<'_, P>,
         hot_pool_tier: HotPoolTier,
         overlay_store: &NativePropAmmOverlayStore,
         cancel_flag: &AtomicBool,
@@ -1302,9 +1303,9 @@ impl R2ProbeExecutor {
     /// double-acquiring a second `BestEffortMempool` permit on 2-thread pools where
     /// `best_effort_max_in_flight == 1`.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_batch_on_hot_pool_with_tier_and_permit_held(
+    pub fn execute_batch_on_hot_pool_with_tier_and_permit_held<P: Borrow<RegisteredProbeEntry>>(
         &self,
-        req: &R2ProbeBatchRequest<'_>,
+        req: &R2ProbeBatchRequest<'_, P>,
         hot_pool_tier: HotPoolTier,
         permit_already_held: bool,
         overlay_store: &NativePropAmmOverlayStore,
@@ -1342,7 +1343,7 @@ impl R2ProbeExecutor {
         let mut cache_hits = 0u32;
         let mut witness_hits = 0u32;
         let mut unwitnessed_edges = 0u32;
-        let mut dirty_batch: Vec<(String, B256, RegisteredProbeEntry)> = Vec::new();
+        let mut dirty_batch: Vec<(String, B256, &RegisteredProbeEntry)> = Vec::new();
 
         {
             let mut caches = lock_unpoisoned(&self.witness_caches);
@@ -1352,7 +1353,7 @@ impl R2ProbeExecutor {
             wcache.sync_scope(overlay_store, req.block_scope_digest);
 
             for eid in req.target_edge_ids {
-                let Some(reg) = req.probes.get(eid) else {
+                let Some(reg_entry) = req.probes.get(eid) else {
                     if !missing_probe_edge_ids.contains(eid) {
                         missing_probe_edge_ids.push(eid.clone());
                     }
@@ -1367,6 +1368,7 @@ impl R2ProbeExecutor {
                     ));
                     continue;
                 };
+                let reg: &RegisteredProbeEntry = reg_entry.borrow();
                 let dep_digest = compute_edge_dep_digest(
                     eid,
                     reg,
@@ -1430,7 +1432,7 @@ impl R2ProbeExecutor {
                         }
                     }
                 } else {
-                    dirty_batch.push((eid.clone(), dep_digest, reg.clone()));
+                    dirty_batch.push((eid.clone(), dep_digest, reg));
                 }
             }
         }

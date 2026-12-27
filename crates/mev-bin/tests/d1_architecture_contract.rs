@@ -1700,10 +1700,13 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
             boot.clock.as_ref(),
         )
         .expect("ProductionBlockPricer::price_block");
-    assert_eq!(
-        priced.commit_meta.probe_commit_policy,
-        Some(ProbeCommitPolicy::ReplaceAll),
-        "G-05/P0-05: block cutover MUST publish probes atomically with ReplaceAll"
+    assert!(
+        matches!(
+            priced.commit_meta.probe_commit_policy,
+            Some(ProbeCommitPolicy::DeltaPatch { .. }) | Some(ProbeCommitPolicy::ReplaceAll)
+        ),
+        "G-05/P0-05: block cutover MUST publish probes atomically via DeltaPatch or ReplaceAll, got {:?}",
+        priced.commit_meta.probe_commit_policy
     );
     let commit = components
         .r2_overlay

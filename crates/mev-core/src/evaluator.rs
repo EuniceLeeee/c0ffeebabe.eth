@@ -5446,14 +5446,14 @@ impl UnifiedOpportunityEvaluator {
                 }
             };
 
-        // Emit frame ingress telemetry on `UnifiedTelemetrySink` when handling State-Stream frames.
+        // Emit frame ingress telemetry on `UnifiedTelemetrySink` when handling State-Stream frames
+        // (zero deep `StreamFrameSnapshot::clone()` on the hot ingress path).
         if let (Some(frame), Some(sink)) = (frame_opt, self.telemetry_sink.as_ref()) {
-            let mut ingress_snap = frame.clone();
-            ingress_snap.received_at_ms = received_at_ms as f64;
-            ingress_snap.earliest_expires_at_ms = quote_expiry_ms as f64;
-            let _ = sink.record_state_stream_frame_ingress(
+            let _ = sink.record_state_stream_frame_ingress_with_timestamps(
                 trace_id,
-                &ingress_snap,
+                frame,
+                received_at_ms,
+                quote_expiry_ms,
                 &frame.ws_url,
                 bundle.snapshot.block_number,
                 &format!("{:#x}", bundle.snapshot.block_hash),

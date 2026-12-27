@@ -36,8 +36,8 @@ use mev_contracts::{
 use tokio::sync::{Notify, Semaphore};
 
 use crate::fast_sign::{
-    derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_flashbots_auth_header_value,
-    FastSignEip1559Input,
+    derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_eip1559_tx_typed,
+    fast_sign_flashbots_auth_header_cached, CachedSigner, FastSignEip1559Input,
 };
 use crate::followup::{SubmissionFollowup, TrackedSubmission};
 use crate::nonce::{ActiveSubmittedOrder, SubmitterOrderState};
@@ -259,6 +259,36 @@ fn build_dep_check_request(candidate: &WaveCandidate, now_ms: u64) -> QuoteDepen
     }
 }
 
+fn sign_candidate_with_cached_signer(
+    chain_id: u64,
+    signer: &CachedSigner,
+    candidate: &WaveCandidate,
+    nonce: u64,
+    clock: &dyn RuntimeClock,
+) -> Result<SignedWavePayload, String> {
+    let signed = fast_sign_eip1559_tx_typed(
+        signer,
+        chain_id,
+        nonce,
+        U256::from(candidate.max_priority_fee_per_gas_wei),
+        U256::from(candidate.max_fee_per_gas_wei),
+        candidate.gas_limit,
+        Some(candidate.executor_address),
+        U256::ZERO,
+        &candidate.calldata,
+        &[],
+    )?;
+    // Honest post-sign timestamping: stamped strictly AFTER fast_sign completes.
+    let post_sign_ms = clock.now_unix_ms();
+    Ok(SignedWavePayload {
+        raw_tx: signed.raw_tx.into(),
+        tx_hash: signed.tx_hash,
+        nonce,
+        signed_at_ms: post_sign_ms,
+        first_wave_ready_at_ms: post_sign_ms,
+    })
+}
+
 fn sign_candidate_with_fast_sign(
     chain_id: u64,
     private_key_hex: &str,
@@ -332,6 +362,7 @@ fn scrub_secrets(text: &str, secrets: &[String]) -> String {
 pub struct DryRunWaveSink {
     pub chain_id: u64,
     pub dry_run_private_key_hex: String,
+    cached_signer: Option<Arc<CachedSigner>>,
     pub safety_config: LiveSafetyConfig,
     quote_validator: Arc<dyn QuoteDependencyValidator>,
     safety_state: Mutex<LiveSafetyRuntimeState>,
@@ -347,9 +378,14 @@ impl DryRunWaveSink {
         safety_config: LiveSafetyConfig,
     ) -> Self {
         let initial_state = LiveSafetyRuntimeState::for_dry_run(&safety_config);
+        let pk_hex = dry_run_private_key_hex.into();
+        let cached_signer = CachedSigner::from_private_key_hex(&pk_hex)
+            .ok()
+            .map(Arc::new);
         Self {
             chain_id,
-            dry_run_private_key_hex: dry_run_private_key_hex.into(),
+            dry_run_private_key_hex: pk_hex,
+            cached_signer,
             safety_config,
             quote_validator: Arc::new(TimeBoundsQuoteValidator),
             safety_state: Mutex::new(initial_state),
@@ -394,8 +430,30 @@ impl DryRunWaveSink {
     }
 
     fn dry_run_signer_address(&self) -> Address {
+        if let Some(ref signer) = self.cached_signer {
+            return signer.address();
+        }
         derive_signer_address(&self.dry_run_private_key_hex)
             .unwrap_or(self.safety_config.owner_address)
+    }
+
+    fn sign_dry_run_candidate(
+        &self,
+        candidate: &WaveCandidate,
+        nonce: u64,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SignedWavePayload, String> {
+        if let Some(ref signer) = self.cached_signer {
+            sign_candidate_with_cached_signer(self.chain_id, signer, candidate, nonce, clock)
+        } else {
+            sign_candidate_with_fast_sign(
+                self.chain_id,
+                &self.dry_run_private_key_hex,
+                candidate,
+                nonce,
+                clock,
+            )
+        }
     }
 
     /// Synchronizes on-chain pending nonce baseline into dry-run `NonceManager` (`P0-13`).
@@ -443,13 +501,7 @@ impl WaveSink for DryRunWaveSink {
     ) -> Result<SignedWavePayload, String> {
         let signer = self.dry_run_signer_address();
         let nonce = lock_unpoisoned(&self.order_state).try_allocate_nonce(signer, candidate, false)?;
-        sign_candidate_with_fast_sign(
-            self.chain_id,
-            &self.dry_run_private_key_hex,
-            candidate,
-            nonce,
-            clock,
-        )
+        self.sign_dry_run_candidate(candidate, nonce, clock)
     }
 
     fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
@@ -530,13 +582,7 @@ impl WaveSink for DryRunWaveSink {
             }
         };
 
-        let signed = match sign_candidate_with_fast_sign(
-            self.chain_id,
-            &self.dry_run_private_key_hex,
-            candidate,
-            nonce,
-            clock,
-        ) {
+        let signed = match self.sign_dry_run_candidate(candidate, nonce, clock) {
             Ok(s) => s,
             Err(err) => {
                 lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
@@ -898,6 +944,18 @@ pub struct OnchainReconciliationSummary {
     pub circuit_breaker_tripped: bool,
 }
 
+fn build_live_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_millis(timeout_ms))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|e| format!("failed to build rustls reqwest client: {e}"))
+}
+
 /// Production 4-channel live `WaveSink` (`BuilderBundle`, `MevShare`, `MevBlocker`, `Servo`)
 /// backed by pure-Rust `reqwest` + `rustls (ring)` (ZERO `openssl`).
 pub struct LiveMultiChannelWaveSink {
@@ -906,6 +964,9 @@ pub struct LiveMultiChannelWaveSink {
     pub safety_config: LiveSafetyConfig,
     http_client: reqwest::Client,
     signer_private_key_hex: Option<String>,
+    cached_signer: Option<Arc<CachedSigner>>,
+    flashbots_auth_private_key_hex: Option<String>,
+    cached_flashbots_auth_signer: Option<Arc<CachedSigner>>,
     configured_channels: Vec<ChannelRouteConfig>,
     builder_endpoints: Vec<BuilderEndpointConfig>,
     replacement_domain: String,
@@ -941,11 +1002,7 @@ impl LiveMultiChannelWaveSink {
         let endpoint_url = endpoint_url.into();
         let primary_route = ChannelRouteConfig::from_single_channel(channel, endpoint_url.clone());
         let http_timeout_ms = DEFAULT_LIVE_HTTP_TIMEOUT_MS;
-        let http_client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_millis(http_timeout_ms))
-            .build()
-            .map_err(|e| format!("failed to build rustls reqwest client: {e}"))?;
+        let http_client = build_live_http_client(http_timeout_ms)?;
         let initial_state = LiveSafetyRuntimeState::for_dry_run(&safety_config);
         Ok(Self {
             channel,
@@ -953,6 +1010,9 @@ impl LiveMultiChannelWaveSink {
             safety_config,
             http_client,
             signer_private_key_hex: None,
+            cached_signer: None,
+            flashbots_auth_private_key_hex: None,
+            cached_flashbots_auth_signer: None,
             configured_channels: vec![primary_route],
             builder_endpoints: Vec::new(),
             replacement_domain: "state-stream".to_string(),
@@ -1042,14 +1102,50 @@ impl LiveMultiChannelWaveSink {
 
     pub fn with_signer_private_key(mut self, pk_hex: impl Into<String>) -> Self {
         let pk = pk_hex.into();
-        if let Ok(addr) = derive_signer_address(&pk) {
+        let cached = CachedSigner::from_private_key_hex(&pk).ok().map(Arc::new);
+        if let Some(ref signer) = cached {
             let mut st = lock_unpoisoned(&self.safety_state);
             if st.signer_address.is_none() {
-                st.signer_address = Some(addr);
+                st.signer_address = Some(signer.address());
             }
         }
+        self.cached_signer = cached;
         self.signer_private_key_hex = Some(pk);
         self
+    }
+
+    /// Configures and pre-caches an optional dedicated Flashbots authentication signing key
+    /// (`X-Flashbots-Signature`). When unset, the cached execution signer is reused.
+    pub fn with_flashbots_auth_private_key(mut self, pk_hex: impl Into<String>) -> Self {
+        let pk = pk_hex.into();
+        self.cached_flashbots_auth_signer =
+            CachedSigner::from_private_key_hex(&pk).ok().map(Arc::new);
+        self.flashbots_auth_private_key_hex = Some(pk);
+        self
+    }
+
+    fn resolve_execution_signer(&self, missing_msg: &str) -> Result<Arc<CachedSigner>, String> {
+        if let Some(ref signer) = self.cached_signer {
+            return Ok(Arc::clone(signer));
+        }
+        let pk = self
+            .signer_private_key_hex
+            .as_deref()
+            .ok_or_else(|| missing_msg.to_string())?;
+        CachedSigner::from_private_key_hex(pk).map(Arc::new)
+    }
+
+    fn resolve_flashbots_auth_signer(
+        &self,
+        exec_signer: &Arc<CachedSigner>,
+    ) -> Result<Arc<CachedSigner>, String> {
+        if let Some(ref auth_signer) = self.cached_flashbots_auth_signer {
+            return Ok(Arc::clone(auth_signer));
+        }
+        if let Some(ref pk) = self.flashbots_auth_private_key_hex {
+            return CachedSigner::from_private_key_hex(pk).map(Arc::new);
+        }
+        Ok(Arc::clone(exec_signer))
     }
 
     pub fn with_builder_endpoints(mut self, endpoints: Vec<BuilderEndpointConfig>) -> Self {
@@ -1085,11 +1181,7 @@ impl LiveMultiChannelWaveSink {
 
     pub fn with_http_timeout_ms(mut self, timeout_ms: u64) -> Result<Self, String> {
         let clamped = timeout_ms.max(1);
-        self.http_client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_millis(clamped))
-            .build()
-            .map_err(|e| format!("failed to rebuild rustls reqwest client: {e}"))?;
+        self.http_client = build_live_http_client(clamped)?;
         self.http_timeout_ms = clamped;
         Ok(self)
     }
@@ -1143,7 +1235,9 @@ impl LiveMultiChannelWaveSink {
 
     pub fn update_safety_state(&self, mut state: LiveSafetyRuntimeState) {
         if state.signer_address.is_none() && !state.dry_run_state_only {
-            if let Some(ref pk) = self.signer_private_key_hex {
+            if let Some(ref signer) = self.cached_signer {
+                state.signer_address = Some(signer.address());
+            } else if let Some(ref pk) = self.signer_private_key_hex {
                 state.signer_address = derive_signer_address(pk).ok();
             }
         }
@@ -1172,33 +1266,27 @@ impl LiveMultiChannelWaveSink {
     /// Synchronizes the signer's on-chain pending nonce baseline into the authoritative
     /// `NonceManager` (`P0-13`). REQUIRED before live broadcast!
     pub fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
-        let pk = self
-            .signer_private_key_hex
-            .as_deref()
-            .ok_or_else(|| "signer_private_key_hex not configured".to_string())?;
-        let signer = derive_signer_address(pk)?;
+        let signer = self
+            .resolve_execution_signer("signer_private_key_hex not configured")?
+            .address();
         lock_unpoisoned(&self.order_state).sync_onchain_nonce(signer, onchain_pending_nonce);
         Ok(())
     }
 
     /// Returns `true` iff `sync_onchain_nonce` has been called for the configured signer (`P0-13`).
     pub fn is_nonce_synced(&self) -> bool {
-        let Some(pk) = self.signer_private_key_hex.as_deref() else {
+        let Ok(signer) = self.resolve_execution_signer("signer_private_key_hex not configured")
+        else {
             return false;
         };
-        let Ok(signer) = derive_signer_address(pk) else {
-            return false;
-        };
-        lock_unpoisoned(&self.order_state).is_nonce_synced(signer)
+        lock_unpoisoned(&self.order_state).is_nonce_synced(signer.address())
     }
 
     /// Allocates or reuses the authoritative nonce for `candidate` (`P0-13`).
     pub fn allocate_nonce_for_candidate(&self, candidate: &WaveCandidate) -> Result<u64, String> {
-        let pk = self
-            .signer_private_key_hex
-            .as_deref()
-            .ok_or_else(|| "signer_private_key_hex not configured".to_string())?;
-        let signer = derive_signer_address(pk)?;
+        let signer = self
+            .resolve_execution_signer("signer_private_key_hex not configured")?
+            .address();
         lock_unpoisoned(&self.order_state).try_allocate_nonce(
             signer,
             candidate,
@@ -1208,19 +1296,15 @@ impl LiveMultiChannelWaveSink {
 
     /// Notifies the authoritative `NonceManager` that `nonce` was confirmed on-chain (`P0-13`).
     pub fn on_tx_confirmed(&self, nonce: u64) {
-        if let Some(pk) = self.signer_private_key_hex.as_deref() {
-            if let Ok(signer) = derive_signer_address(pk) {
-                lock_unpoisoned(&self.order_state).on_tx_confirmed(signer, nonce);
-            }
+        if let Ok(signer) = self.resolve_execution_signer("signer_private_key_hex not configured") {
+            lock_unpoisoned(&self.order_state).on_tx_confirmed(signer.address(), nonce);
         }
     }
 
     /// Notifies the authoritative `NonceManager` that `nonce` was definitively dropped (`P0-13`).
     pub fn on_tx_dropped(&self, nonce: u64) {
-        if let Some(pk) = self.signer_private_key_hex.as_deref() {
-            if let Ok(signer) = derive_signer_address(pk) {
-                lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
-            }
+        if let Ok(signer) = self.resolve_execution_signer("signer_private_key_hex not configured") {
+            lock_unpoisoned(&self.order_state).on_tx_dropped(signer.address(), nonce);
         }
     }
 
@@ -1234,11 +1318,9 @@ impl LiveMultiChannelWaveSink {
         owner_eth_balance_wei: U256,
         now_ms: u64,
     ) -> Result<OnchainReconciliationSummary, String> {
-        let pk = self
-            .signer_private_key_hex
-            .as_deref()
-            .ok_or_else(|| "signer_private_key_hex not configured".to_string())?;
-        let signer = derive_signer_address(pk)?;
+        let signer = self
+            .resolve_execution_signer("signer_private_key_hex not configured")?
+            .address();
 
         let nonce_outcome = lock_unpoisoned(&self.order_state).reconcile_onchain_head(
             signer,
@@ -1505,6 +1587,11 @@ impl LiveMultiChannelWaveSink {
                 secrets.push(k.clone());
             }
         }
+        if let Some(ref k) = self.flashbots_auth_private_key_hex {
+            if !k.trim().is_empty() && !secrets.contains(k) {
+                secrets.push(k.clone());
+            }
+        }
         for r in routes {
             if let Some(ref k) = r.api_key {
                 if !k.trim().is_empty() && !secrets.contains(k) {
@@ -1632,8 +1719,8 @@ impl LiveMultiChannelWaveSink {
                 false,
             )));
         };
-        let signer_addr = match derive_signer_address(&pk) {
-            Ok(a) => a,
+        let exec_signer = match self.resolve_execution_signer("live channel requires signer_private_key_hex") {
+            Ok(s) => s,
             Err(err) => {
                 return Err(Box::new(self.make_disposition(
                     candidate,
@@ -1649,6 +1736,27 @@ impl LiveMultiChannelWaveSink {
                 )));
             }
         };
+        let flashbots_auth_signer = match self.resolve_flashbots_auth_signer(&exec_signer) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(Box::new(self.make_disposition(
+                    candidate,
+                    primary_channel,
+                    candidate.cancel_gen,
+                    candidate.revision,
+                    WaveDispositionKind::ChannelError,
+                    None,
+                    None,
+                    None,
+                    Some(scrub_secret(
+                        &err,
+                        self.flashbots_auth_private_key_hex.as_deref(),
+                    )),
+                    false,
+                )));
+            }
+        };
+        let signer_addr = exec_signer.address();
 
         let (nonce, cancel_gen, revision) = {
             let mut st = lock_unpoisoned(&self.order_state);
@@ -1718,9 +1826,9 @@ impl LiveMultiChannelWaveSink {
         };
 
         // 6. Real EIP-1559 fast_sign stamping `first_wave_ready_at_ms` strictly POST-SIGN
-        let signed = match sign_candidate_with_fast_sign(
+        let signed = match sign_candidate_with_cached_signer(
             self.safety_config.chain_id,
-            &pk,
+            &exec_signer,
             candidate,
             nonce,
             clock,
@@ -1814,6 +1922,7 @@ impl LiveMultiChannelWaveSink {
             signed,
             signer_addr,
             private_key_hex: pk,
+            flashbots_auth_signer,
             routes,
             submission_context: ctx.clone(),
             primary_channel,
@@ -1834,7 +1943,7 @@ impl LiveMultiChannelWaveSink {
         target_block: u64,
         logical_replacement_uuid: &str,
         cancel_gen: u32,
-        pk_hex: &str,
+        auth_signer: &CachedSigner,
     ) -> Result<Vec<ChannelHttpRequest>, String> {
         let mut reqs = Vec::new();
         let ctx_victim_raw_hexes: Vec<String> = ctx
@@ -1897,7 +2006,7 @@ impl LiveMultiChannelWaveSink {
                             }
                         };
                         let flashbots_sig = if ep.auth_signer {
-                            Some(fast_sign_flashbots_auth_header_value(pk_hex, &body)?)
+                            Some(fast_sign_flashbots_auth_header_cached(auth_signer, &body)?)
                         } else {
                             None
                         };
@@ -1931,7 +2040,8 @@ impl LiveMultiChannelWaveSink {
                         signed_raw_tx_hex,
                         target_block,
                     )?;
-                    let flashbots_sig = fast_sign_flashbots_auth_header_value(pk_hex, &body)?;
+                    let flashbots_sig =
+                        fast_sign_flashbots_auth_header_cached(auth_signer, &body)?;
                     reqs.push(ChannelHttpRequest {
                         channel: WaveChannelKind::MevShare,
                         endpoint_name: "flashbots-mev-share".to_string(),
@@ -2268,7 +2378,7 @@ impl LiveMultiChannelWaveSink {
             candidate.target_block,
             &candidate.logical_replacement_uuid,
             prep.cancel_gen,
-            &prep.private_key_hex,
+            &prep.flashbots_auth_signer,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -2366,7 +2476,7 @@ impl LiveMultiChannelWaveSink {
         &self,
         active: &ActiveSubmittedOrder,
         routes: &[ChannelRouteConfig],
-        pk: &str,
+        auth_signer: &CachedSigner,
     ) -> Result<Vec<ChannelHttpRequest>, String> {
         let mut cancel_reqs = Vec::new();
         for route in routes {
@@ -2387,7 +2497,7 @@ impl LiveMultiChannelWaveSink {
                             continue;
                         }
                         let flashbots_sig = if ep.auth_signer {
-                            Some(fast_sign_flashbots_auth_header_value(pk, &body)?)
+                            Some(fast_sign_flashbots_auth_header_cached(auth_signer, &body)?)
                         } else {
                             None
                         };
@@ -2581,6 +2691,9 @@ impl LiveMultiChannelWaveSink {
             .signer_private_key_hex
             .clone()
             .ok_or_else(|| "live revoke_or_replace requires signer_private_key_hex".to_string())?;
+        let exec_signer = self
+            .resolve_execution_signer("live revoke_or_replace requires signer_private_key_hex")?;
+        let auth_signer = self.resolve_flashbots_auth_signer(&exec_signer)?;
         // P0-14: Inherit the original wave's stored SubmissionContext (target channels + victim
         // raw txs + victim tx hashes) instead of constructing `SubmissionContext::default()`.
         let (inherited_ctx, routes) =
@@ -2608,7 +2721,7 @@ impl LiveMultiChannelWaveSink {
                 req.target_block,
                 &req.logical_replacement_uuid,
                 cur_gen,
-                &pk,
+                &auth_signer,
             )?;
             let mut secrets = self.collect_api_key_secrets(&routes);
             secrets.push(pk);
@@ -2638,7 +2751,7 @@ impl LiveMultiChannelWaveSink {
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &routes, &pk)?;
+        let cancel_reqs = self.build_cancel_requests(&active, &routes, &auth_signer)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
@@ -2675,7 +2788,7 @@ impl LiveMultiChannelWaveSink {
             candidate.target_block,
             &candidate.logical_replacement_uuid,
             prep.cancel_gen,
-            &prep.private_key_hex,
+            &prep.flashbots_auth_signer,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -2759,17 +2872,13 @@ impl WaveSink for LiveMultiChannelWaveSink {
         candidate: &WaveCandidate,
         clock: &dyn RuntimeClock,
     ) -> Result<SignedWavePayload, String> {
-        let pk = self
-            .signer_private_key_hex
-            .as_deref()
-            .ok_or_else(|| "live sign_wave requires signer_private_key_hex".to_string())?;
-        let signer = derive_signer_address(pk)?;
+        let signer = self.resolve_execution_signer("live sign_wave requires signer_private_key_hex")?;
         let nonce = lock_unpoisoned(&self.order_state).try_allocate_nonce(
-            signer,
+            signer.address(),
             candidate,
             self.safety_config.broadcast_enabled,
         )?;
-        sign_candidate_with_fast_sign(self.safety_config.chain_id, pk, candidate, nonce, clock)
+        sign_candidate_with_cached_signer(self.safety_config.chain_id, &signer, candidate, nonce, clock)
     }
 
     fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
@@ -2794,6 +2903,9 @@ impl WaveSink for LiveMultiChannelWaveSink {
             .signer_private_key_hex
             .clone()
             .ok_or_else(|| "live revoke_or_replace requires signer_private_key_hex".to_string())?;
+        let exec_signer = self
+            .resolve_execution_signer("live revoke_or_replace requires signer_private_key_hex")?;
+        let auth_signer = self.resolve_flashbots_auth_signer(&exec_signer)?;
         // P0-14: Inherit the original wave's stored SubmissionContext (target channels + victim
         // raw txs + victim tx hashes) instead of constructing `SubmissionContext::default()`.
         let (inherited_ctx, routes) =
@@ -2820,7 +2932,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 req.target_block,
                 &req.logical_replacement_uuid,
                 cur_gen,
-                &pk,
+                &auth_signer,
             )?;
             let client = self.http_client.clone();
             let mut secrets = self.collect_api_key_secrets(&routes);
@@ -2851,7 +2963,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &routes, &pk)?;
+        let cancel_reqs = self.build_cancel_requests(&active, &routes, &auth_signer)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
@@ -2892,6 +3004,7 @@ struct PreparedLiveWave {
     signed: SignedWavePayload,
     signer_addr: Address,
     private_key_hex: String,
+    flashbots_auth_signer: Arc<CachedSigner>,
     routes: Vec<ChannelRouteConfig>,
     submission_context: SubmissionContext,
     primary_channel: WaveChannelKind,

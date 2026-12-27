@@ -14,9 +14,10 @@ pub mod wave_sink;
 pub mod wire_core;
 
 pub use fast_sign::{
-    derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_flashbots_auth_header_value,
-    fast_sign_flashbots_header_impl, AccessListItemInput, FastSignEip1559Input,
-    FastSignEip1559Output,
+    derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_eip1559_tx_typed,
+    fast_sign_flashbots_auth_header_cached, fast_sign_flashbots_auth_header_value,
+    fast_sign_flashbots_header_impl, AccessListItemInput, CachedSigner, FastSignEip1559Input,
+    FastSignEip1559Output, FastSignEip1559TypedOutput,
 };
 pub use fees_core::{
     can_pay_bribe_via_coinbase, capped_bribe_wei, compute_submission_fees,
