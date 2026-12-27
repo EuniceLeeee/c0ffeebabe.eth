@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -244,6 +244,11 @@ fn hop_bucket_index(hops: usize) -> usize {
     }
 }
 
+/// Maximum number of per-block cached `BaseDeepTargetBounds` entries retained on a single
+/// `FrozenClosureTable` (on mainnet, unique State-Stream root targets per 12s block are ~20–64
+/// at ~96–160 KB each -> < 10 MB; cap prevents unbounded growth on adversarial synthetic scans).
+const BASE_DEEP_CACHE_MAX_ENTRIES: usize = 256;
+
 /// Admissible upper-bound multiplication on positive `f64` rates:
 /// - `0.0` (absent path) annihilates (`0.0`).
 /// - Any non-finite operand (`INFINITY`/`NaN`), overflow, or positive subnormal underflow to `0.0`
@@ -262,6 +267,20 @@ pub(crate) fn mul_ub_admissible(a: f64, b: f64) -> f64 {
         p
     } else {
         f64::INFINITY
+    }
+}
+
+/// Admissible reassociation-safe upper-bound multiplication used when factoring multi-hop products
+/// `(a * b) * c` vs `a * (b * c)` across precomputed `ub2` / `base_ub3` slices (`1e-12` >> `6 * f64::EPSILON`,
+/// guaranteeing mathematically `>=` for 100% of IEEE-754 inputs while remaining `10,000x` tighter
+/// than `FLOAT_EARLY_BREAK_MARGIN`).
+#[inline]
+fn mul_ub_reassoc_admissible(a: f64, b: f64) -> f64 {
+    let p = mul_ub_admissible(a, b);
+    if p.is_finite() && p > 0.0 {
+        mul_ub_admissible(p, 1.0 + 1e-12)
+    } else {
+        p
     }
 }
 
@@ -415,6 +434,20 @@ pub struct FrozenClosureTable {
     /// Compact dense index (`0..live_out_count`) for tokens with >= 1 active base outgoing edge;
     /// `u32::MAX` for pure dead-end sink tokens (`base_out_deg == 0`).
     live_out_id: Vec<u32>,
+    /// Reverse map (`0..live_out_count -> raw tok: u32`) enabling O(`live_out_count`) iteration
+    /// over `PrecomputedUb2::Dense` without scanning unquoted catalog tokens (`80k+`).
+    live_out_to_raw: Vec<u32>,
+    /// Direct map (`0..live_out_count -> live_tok_id[raw]`) avoiding random lookups into the
+    /// `tokens_len`-sized `live_tok_id` array inside hot mega-hub relaxation loops.
+    live_out_to_tok_lid: Vec<u32>,
+    /// Compact dense index (`0..live_tok_count`) for tokens with `base_out_deg > 0 || base_in_deg > 0`;
+    /// `u32::MAX` for unquoted tokens (0 base edges). Restores `dense_cap = 32` & L2-resident
+    /// `BaseDeepTargetBounds` on 80k-token mainnet catalogs (`live_tok_count ~ 6k–10k`).
+    live_tok_id: Vec<u32>,
+    /// Reverse map (`0..live_tok_count -> raw tok: u32`).
+    live_tok_to_raw: Vec<u32>,
+    /// Number of tokens with at least one active base incoming or outgoing edge.
+    live_tok_count: usize,
     /// `1` iff token has >= 1 active base outgoing edge with `is_protocol == true`.
     token_has_out_proto: Vec<u8>,
     /// All token IDs with `token_has_out_proto[tok] != 0` (typically 0..20 ERC-4626 tokens).
@@ -438,18 +471,24 @@ pub struct FrozenClosureTable {
     max_in_ub1: Vec<f64>,
     /// Total number of unique ordered `(from, to)` base pairs (across dense hub index + `pair_map`).
     total_pair_count: usize,
+    /// Number of dense-out hub slots (`<= DENSE_HUB_INDEX_MAX_SLOTS`), governing `DeepTargetBounds::successors`.
+    dense_out_hub_count: usize,
     /// Direct O(1) dense lookup slots for top-K highest-out-degree & highest-in-degree hubs
-    /// (`u8::MAX` if non-dense), eliminating 99% of `pair_map` HashMap probes during hot queries.
+    /// (`u8::MAX` if non-dense), indexed by compact `live_tok_id` (`[slot * live_tok_count + live_id]`).
     dense_out_slot: Vec<u8>,
     dense_out_idx: Vec<u32>,
     dense_in_slot: Vec<u8>,
     dense_in_idx: Vec<u32>,
-    /// Direct 4-byte admissible `f32` upper bound `ub1(from, hub)` indexed by `[in_slot * tokens_len + from]`.
+    /// Direct 4-byte admissible `f32` upper bound `ub1(from, hub)` indexed by `[in_slot * live_tok_count + live_tok_id[from]]`.
     dense_in_ub1: Vec<f32>,
     /// O(1) HashMap fallback ONLY for non-hub-to-non-hub pairs (`dense_out_slot[u] == MAX && dense_in_slot[v] == MAX`).
     pair_map: FxHashMap<u64, PairSpan>,
     /// Precomputed exact admissible Top-2-witness 2-hop upper bounds for top hub/high-in-degree targets.
     precomputed_ub2: FxHashMap<u32, PrecomputedUb2>,
+    /// Per-block lazily cached exact pure-`f64` base-graph `ub3`/`ub4` reverse bounds (`BaseDeepTargetBounds`),
+    /// stored directly inside `FrozenClosureTable` so every block cutover & `R-22` self-heal rebuild
+    /// starts with a fresh empty cache (zero cross-block or reorg staleness).
+    base_deep_cache: RwLock<FxHashMap<u32, Arc<BaseDeepTargetBounds>>>,
 }
 
 impl FrozenClosureTable {
@@ -652,6 +691,24 @@ impl FrozenClosureTable {
     }
 
     #[inline]
+    pub(crate) fn live_tok_id(&self, tok: u32) -> u32 {
+        self.live_tok_id
+            .get(tok as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn live_tok_count(&self) -> usize {
+        self.live_tok_count
+    }
+
+    #[inline]
+    pub(crate) fn dense_out_hub_count(&self) -> usize {
+        self.dense_out_hub_count
+    }
+
+    #[inline]
     pub(crate) fn token_has_base_out_proto(&self, tok: u32) -> bool {
         self.token_has_out_proto
             .get(tok as usize)
@@ -708,24 +765,26 @@ impl FrozenClosureTable {
         &self.in_pairs[s..e]
     }
 
+    /// Returns direct-indexed dense outgoing row for `from`, indexed by `self.live_tok_id(to)`.
     #[inline]
     pub(crate) fn dense_out_row(&self, from: u32) -> Option<&[u32]> {
         let slot = *self.dense_out_slot.get(from as usize)?;
-        if slot == u8::MAX {
+        if slot == u8::MAX || self.live_tok_count == 0 {
             return None;
         }
-        let start = (slot as usize) * self.tokens_len;
-        Some(&self.dense_out_idx[start..start + self.tokens_len])
+        let start = (slot as usize) * self.live_tok_count;
+        Some(&self.dense_out_idx[start..start + self.live_tok_count])
     }
 
+    /// Returns direct-indexed dense incoming row for `to`, indexed by `self.live_tok_id(from)`.
     #[inline]
     pub(crate) fn dense_in_row(&self, to: u32) -> Option<&[u32]> {
         let slot = *self.dense_in_slot.get(to as usize)?;
-        if slot == u8::MAX {
+        if slot == u8::MAX || self.live_tok_count == 0 {
             return None;
         }
-        let start = (slot as usize) * self.tokens_len;
-        Some(&self.dense_in_idx[start..start + self.tokens_len])
+        let start = (slot as usize) * self.live_tok_count;
+        Some(&self.dense_in_idx[start..start + self.live_tok_count])
     }
 
     #[inline]
@@ -770,11 +829,11 @@ impl FrozenClosureTable {
 
     #[inline]
     pub(crate) fn dense_in_ub1_by_slot(&self, in_slot: u8, from: u32) -> f64 {
-        let f = from as usize;
-        if f >= self.tokens_len {
+        let f_lid = self.live_tok_id(from);
+        if f_lid == u32::MAX {
             return 0.0;
         }
-        self.dense_in_ub1[(in_slot as usize) * self.tokens_len + f] as f64
+        self.dense_in_ub1[(in_slot as usize) * self.live_tok_count + (f_lid as usize)] as f64
     }
 
     #[inline]
@@ -786,7 +845,11 @@ impl FrozenClosureTable {
         }
         let os = self.dense_out_slot[f];
         if os != u8::MAX {
-            let idx = self.dense_out_idx[(os as usize) * self.tokens_len + t];
+            let t_lid = self.live_tok_id[t];
+            if t_lid == u32::MAX {
+                return None;
+            }
+            let idx = self.dense_out_idx[(os as usize) * self.live_tok_count + (t_lid as usize)];
             return if idx != u32::MAX {
                 Some(self.out_pairs[idx as usize].span)
             } else {
@@ -795,7 +858,11 @@ impl FrozenClosureTable {
         }
         let is = self.dense_in_slot[t];
         if is != u8::MAX {
-            let idx = self.dense_in_idx[(is as usize) * self.tokens_len + f];
+            let f_lid = self.live_tok_id[f];
+            if f_lid == u32::MAX {
+                return None;
+            }
+            let idx = self.dense_in_idx[(is as usize) * self.live_tok_count + (f_lid as usize)];
             return if idx != u32::MAX {
                 Some(self.in_pairs[idx as usize].span)
             } else {
@@ -814,8 +881,19 @@ impl FrozenClosureTable {
         }
         let is = self.dense_in_slot[t];
         if is != u8::MAX {
-            return self.dense_in_ub1[(is as usize) * self.tokens_len + f] as f64;
+            let f_lid = self.live_tok_id[f];
+            if f_lid == u32::MAX {
+                return 0.0;
+            }
+            return self.dense_in_ub1[(is as usize) * self.live_tok_count + (f_lid as usize)]
+                as f64;
         }
+        self.pair_span(from, to).map_or(0.0, |sp| sp.ub1_f64)
+    }
+
+    /// Exact pure-`f64` 1-hop base upper bound without `f32` rounding from `dense_in_ub1`.
+    #[inline]
+    pub(crate) fn pair_ub1_exact(&self, from: u32, to: u32) -> f64 {
         self.pair_span(from, to).map_or(0.0, |sp| sp.ub1_f64)
     }
 
@@ -967,6 +1045,11 @@ impl FrozenClosureTable {
                 patched_quotes: owned_patched,
                 token_scale: vec![1.0; tokens_len],
                 live_out_id: vec![u32::MAX; tokens_len],
+                live_out_to_raw: Vec::new(),
+                live_out_to_tok_lid: Vec::new(),
+                live_tok_id: vec![u32::MAX; tokens_len],
+                live_tok_to_raw: Vec::new(),
+                live_tok_count: 0,
                 token_has_out_proto: vec![0u8; tokens_len],
                 proto_out_tokens: Vec::new(),
                 pair_edges: Vec::new(),
@@ -978,6 +1061,7 @@ impl FrozenClosureTable {
                 in_pairs: Vec::new(),
                 max_in_ub1: vec![0.0; tokens_len],
                 total_pair_count: 0,
+                dense_out_hub_count: 0,
                 dense_out_slot: vec![u8::MAX; tokens_len],
                 dense_out_idx: Vec::new(),
                 dense_in_slot: vec![u8::MAX; tokens_len],
@@ -985,6 +1069,7 @@ impl FrozenClosureTable {
                 dense_in_ub1: Vec::new(),
                 pair_map: FxHashMap::default(),
                 precomputed_ub2: FxHashMap::default(),
+                base_deep_cache: RwLock::new(FxHashMap::default()),
             });
         }
 
@@ -1177,6 +1262,7 @@ impl FrozenClosureTable {
         let mut out_pairs: Vec<OutPairEntry> = Vec::with_capacity(total_pairs);
         let mut in_counts: Vec<u32> = vec![0u32; tokens_len];
         let mut live_out_id: Vec<u32> = vec![u32::MAX; tokens_len];
+        let mut live_out_to_raw: Vec<u32> = Vec::with_capacity(non_empty_srcs.len());
         let mut live_out_count = 0usize;
         let mut token_has_out_proto: Vec<u8> = vec![0u8; tokens_len];
         let mut proto_out_tokens: Vec<u32> = Vec::new();
@@ -1192,6 +1278,7 @@ impl FrozenClosureTable {
                     cursor_u += 1;
                 }
                 live_out_id[u] = live_out_count as u32;
+                live_out_to_raw.push(u_u32);
                 live_out_count += 1;
                 if any_proto {
                     token_has_out_proto[u] = 1;
@@ -1395,10 +1482,29 @@ impl FrozenClosureTable {
         let mut max_any_out_ub1: Vec<f64> = vec![0.0_f64; tokens_len];
         let mut max_in_ub1: Vec<f64> = vec![0.0_f64; tokens_len];
 
-        // Build direct-indexed O(1) lookup slot assignments from CSR degrees (known before sort!).
-        let dense_cap = if tokens_len <= 16_384 {
+        // Assign compact `live_tok_id` (`0..live_tok_count`) ONLY to tokens with at least one
+        // active base incoming or outgoing edge (`base_out_deg > 0 || base_in_deg > 0`).
+        // On 80k-token mainnet catalogs with ~44k quoted edges, `live_tok_count ~ 6k–10k`
+        // (8x–13x smaller than `tokens_len`), restoring `dense_cap = 32` & L2-resident deep bounds!
+        let mut live_tok_id: Vec<u32> = vec![u32::MAX; tokens_len];
+        let mut live_tok_to_raw: Vec<u32> = Vec::with_capacity(live_out_count + 256);
+        for t in 0..tokens_len {
+            if out_offsets[t + 1] > out_offsets[t] || in_counts[t] > 0 {
+                live_tok_id[t] = live_tok_to_raw.len() as u32;
+                live_tok_to_raw.push(t as u32);
+            }
+        }
+        let live_tok_count = live_tok_to_raw.len();
+        let live_out_to_tok_lid: Vec<u32> = live_out_to_raw
+            .iter()
+            .map(|&raw| live_tok_id[raw as usize])
+            .collect();
+
+        // Build direct-indexed O(1) lookup slot assignments from CSR degrees, gated on
+        // compact `live_tok_count` (`<= 32_768` -> full 32 hub slots, `<= 65_536` -> 8, `> 65_536` -> 0).
+        let dense_cap = if live_tok_count <= 32_768 {
             DENSE_HUB_INDEX_MAX_SLOTS
-        } else if tokens_len <= 65_536 {
+        } else if live_tok_count <= 65_536 {
             8
         } else {
             0
@@ -1443,9 +1549,10 @@ impl FrozenClosureTable {
             }
         }
 
-        let mut dense_out_idx: Vec<u32> = vec![u32::MAX; dense_out_hubs.len() * tokens_len];
-        let mut dense_in_idx: Vec<u32> = vec![u32::MAX; dense_in_hubs.len() * tokens_len];
-        let mut dense_in_ub1: Vec<f32> = vec![0.0_f32; dense_in_hubs.len() * tokens_len];
+        let dense_out_hub_count = dense_out_hubs.len();
+        let mut dense_out_idx: Vec<u32> = vec![u32::MAX; dense_out_hubs.len() * live_tok_count];
+        let mut dense_in_idx: Vec<u32> = vec![u32::MAX; dense_in_hubs.len() * live_tok_count];
+        let mut dense_in_ub1: Vec<f32> = vec![0.0_f32; dense_in_hubs.len() * live_tok_count];
 
         let pair_map: FxHashMap<u64, PairSpan> = {
             pair_edges.par_chunks_mut(1024).for_each(|chunk| {
@@ -1608,40 +1715,52 @@ impl FrozenClosureTable {
                 },
             );
 
-            // Populate direct-indexed dense hub rows and non-hub `pair_map` tail concurrently!
+            // Populate direct-indexed dense hub rows (compact `live_tok_id` stride) and non-hub `pair_map` tail concurrently!
             let (_, pair_map) = rayon::join(
                 || {
-                    rayon::join(
-                        || {
-                            dense_out_idx
-                                .par_chunks_mut(tokens_len)
-                                .enumerate()
-                                .for_each(|(slot, row)| {
-                                    let u = dense_out_hubs[slot];
-                                    let s = out_offsets[u] as usize;
-                                    let e = out_offsets[u + 1] as usize;
-                                    for pos in s..e {
-                                        row[out_pairs[pos].to as usize] = pos as u32;
-                                    }
-                                });
-                        },
-                        || {
-                            dense_in_idx
-                                .par_chunks_mut(tokens_len)
-                                .zip(dense_in_ub1.par_chunks_mut(tokens_len))
-                                .enumerate()
-                                .for_each(|(slot, (idx_row, ub_row))| {
-                                    let v = dense_in_hubs[slot];
-                                    let s = in_offsets[v] as usize;
-                                    let e = in_offsets[v + 1] as usize;
-                                    for (pos, ent) in in_pairs.iter().enumerate().take(e).skip(s) {
-                                        let f = ent.from as usize;
-                                        idx_row[f] = pos as u32;
-                                        ub_row[f] = to_f32_upper(ent.span.ub1_f64);
-                                    }
-                                });
-                        },
-                    );
+                    if live_tok_count > 0 {
+                        rayon::join(
+                            || {
+                                if !dense_out_idx.is_empty() {
+                                    dense_out_idx
+                                        .par_chunks_mut(live_tok_count)
+                                        .enumerate()
+                                        .for_each(|(slot, row)| {
+                                            let u = dense_out_hubs[slot];
+                                            let s = out_offsets[u] as usize;
+                                            let e = out_offsets[u + 1] as usize;
+                                            for pos in s..e {
+                                                let to_lid = live_tok_id[out_pairs[pos].to as usize];
+                                                debug_assert_ne!(to_lid, u32::MAX);
+                                                row[to_lid as usize] = pos as u32;
+                                            }
+                                        });
+                                }
+                            },
+                            || {
+                                if !dense_in_idx.is_empty() {
+                                    dense_in_idx
+                                        .par_chunks_mut(live_tok_count)
+                                        .zip(dense_in_ub1.par_chunks_mut(live_tok_count))
+                                        .enumerate()
+                                        .for_each(|(slot, (idx_row, ub_row))| {
+                                            let v = dense_in_hubs[slot];
+                                            let s = in_offsets[v] as usize;
+                                            let e = in_offsets[v + 1] as usize;
+                                            for (pos, ent) in
+                                                in_pairs.iter().enumerate().take(e).skip(s)
+                                            {
+                                                let f_lid = live_tok_id[ent.from as usize];
+                                                debug_assert_ne!(f_lid, u32::MAX);
+                                                idx_row[f_lid as usize] = pos as u32;
+                                                ub_row[f_lid as usize] =
+                                                    to_f32_upper(ent.span.ub1_f64);
+                                            }
+                                        });
+                                }
+                            },
+                        );
+                    }
                 },
                 || {
                     let mut pm: FxHashMap<u64, PairSpan> = FxHashMap::with_capacity_and_hasher(
@@ -1899,6 +2018,11 @@ impl FrozenClosureTable {
             patched_quotes: owned_patched,
             token_scale,
             live_out_id,
+            live_out_to_raw,
+            live_out_to_tok_lid,
+            live_tok_id,
+            live_tok_to_raw,
+            live_tok_count,
             token_has_out_proto,
             proto_out_tokens,
             pair_edges,
@@ -1910,6 +2034,7 @@ impl FrozenClosureTable {
             in_pairs,
             max_in_ub1,
             total_pair_count: total_pairs,
+            dense_out_hub_count,
             dense_out_slot,
             dense_out_idx,
             dense_in_slot,
@@ -1917,6 +2042,7 @@ impl FrozenClosureTable {
             dense_in_ub1,
             pair_map,
             precomputed_ub2,
+            base_deep_cache: RwLock::new(FxHashMap::default()),
         })
     }
 
@@ -2538,11 +2664,15 @@ impl<'a> FrameUb2<'a> {
         tok: u32,
     ) -> f64 {
         let mut best = self.get_base_entry(table, tok).best as f64;
-        if !self.ov_patch.is_empty() {
-            if let Some(pe) = self.ov_patch.get(&tok) {
-                let pv = pe.best as f64;
-                if pv > best {
-                    best = pv;
+        if !self.ov_patch_bits.is_empty() {
+            let w = (tok as usize) >> 6;
+            let b = 1u64 << ((tok as usize) & 63);
+            if self.ov_patch_bits.get(w).is_some_and(|&bits| (bits & b) != 0) {
+                if let Some(pe) = self.ov_patch.get(&tok) {
+                    let pv = pe.best as f64;
+                    if pv > best {
+                        best = pv;
+                    }
                 }
             }
         }
@@ -2712,7 +2842,7 @@ impl<'a> FrameUb2<'a> {
                 let m2 = g2.from;
                 let r2 = g2.top_ub_f64;
                 let m2_has_ov_in = in_ov_groups_by_token.contains_key(&m2);
-                if r2 > table.pair_ub1(m2, target_u) {
+                if r2 > table.pair_ub1_exact(m2, target_u) {
                     let in_m2 = table.in_pairs_of(m2);
                     if in_m2.len() <= MEGA_IN_OV_DEG_THRESHOLD {
                         for in_a_m in in_m2 {
@@ -2866,12 +2996,18 @@ impl FrozenClosureTable {
             || self.disabled_slots != other.disabled_slots
             || self.patched_quotes != other.patched_quotes
             || self.live_out_id != other.live_out_id
+            || self.live_out_to_raw != other.live_out_to_raw
+            || self.live_out_to_tok_lid != other.live_out_to_tok_lid
+            || self.live_tok_id != other.live_tok_id
+            || self.live_tok_to_raw != other.live_tok_to_raw
+            || self.live_tok_count != other.live_tok_count
             || self.token_has_out_proto != other.token_has_out_proto
             || self.proto_out_tokens != other.proto_out_tokens
             || self.out_offsets != other.out_offsets
             || self.live_out_ends != other.live_out_ends
             || self.in_offsets != other.in_offsets
             || self.total_pair_count != other.total_pair_count
+            || self.dense_out_hub_count != other.dense_out_hub_count
             || self.dense_out_slot != other.dense_out_slot
             || self.dense_out_idx != other.dense_out_idx
             || self.dense_in_slot != other.dense_in_slot
@@ -3011,13 +3147,659 @@ impl FrozenClosureTable {
     }
 }
 
+/// Per-block immutable pure-`f64` base-graph 3-hop & 4-hop reverse bounds for a single target `u`,
+/// indexed by compact `FrozenClosureTable::live_tok_id` (`0..live_tok_count`, ~6k–10k on mainnet =
+/// ~96–160 KB per target, fitting in L2 cache). Stored directly inside `FrozenClosureTable::base_deep_cache`
+/// so every block cutover & `R-22` self-heal rebuild starts cleanly with an empty cache.
+struct BaseDeepTargetBounds {
+    /// Exact pure-`f64` base 3-hop reverse bound `base_ub3(x -> u)` indexed by `live_tok_id[x]`.
+    base_ub3: Vec<f64>,
+    /// Exact pure-`f64` base 4-hop reverse bound `base_ub4(x -> u)` indexed by `live_tok_id[x]`.
+    base_ub4: Option<Vec<f64>>,
+    max_base_ub3: f64,
+    max_base_ub4: f64,
+}
+
+impl BaseDeepTargetBounds {
+    #[inline]
+    fn ub3_of(&self, table: &FrozenClosureTable, tok: u32) -> f64 {
+        let lid = table.live_tok_id(tok);
+        if lid != u32::MAX {
+            self.base_ub3[lid as usize]
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn ub4_of(&self, table: &FrozenClosureTable, tok: u32) -> f64 {
+        let Some(ref u4) = self.base_ub4 else {
+            return 0.0;
+        };
+        let lid = table.live_tok_id(tok);
+        if lid != u32::MAX {
+            u4[lid as usize]
+        } else {
+            0.0
+        }
+    }
+}
+
+impl FrozenClosureTable {
+    /// Compute exact pure-`f64` `base_ub4` (length `live_tok_count`) by 1-step backward base relaxation
+    /// from `base_ub3`. Returns `None` on cancel/deadline/memory abort.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_base_ub4_from_ub3(
+        &self,
+        base_ub3: &[f64],
+        cancel_flag: Option<&AtomicBool>,
+        deadline_at_ms: f64,
+        deadline_hit_flag: &AtomicBool,
+        clock: Option<&dyn RuntimeClock>,
+        memory_limit_hit_flag: &AtomicBool,
+    ) -> Option<(Vec<f64>, f64)> {
+        let live_n = self.live_tok_count;
+        let mut base_ub4 = vec![0.0_f64; live_n];
+        let mut max_base_ub4 = 0.0_f64;
+        let mut ticks = 0u32;
+        let check_abort = |ticks: &mut u32| -> bool {
+            *ticks = ticks.wrapping_add(1);
+            if (*ticks & 127) != 0 {
+                return false;
+            }
+            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                || deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+            {
+                return true;
+            }
+            if deadline_expired_with_clock(deadline_at_ms, clock) {
+                deadline_hit_flag.store(true, AtomicOrdering::Relaxed);
+                return true;
+            }
+            false
+        };
+        for (m_lid, &r_tail) in base_ub3.iter().enumerate() {
+            if r_tail <= 0.0 {
+                continue;
+            }
+            if check_abort(&mut ticks) {
+                return None;
+            }
+            let m = self.live_tok_to_raw[m_lid];
+            for in_a_m in self.in_pairs_of(m) {
+                if check_abort(&mut ticks) {
+                    return None;
+                }
+                let a_lid = self.live_tok_id[in_a_m.from as usize];
+                debug_assert_ne!(a_lid, u32::MAX);
+                let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                let slot = &mut base_ub4[a_lid as usize];
+                if prod > *slot {
+                    *slot = prod;
+                    if prod > max_base_ub4 {
+                        max_base_ub4 = prod;
+                    }
+                }
+            }
+        }
+        Some((base_ub4, max_base_ub4))
+    }
+
+    /// Lazily build and cache per-block exact pure-`f64` base-graph 3-hop & 4-hop reverse bounds
+    /// (`BaseDeepTargetBounds`) for `target_u` directly inside `self.base_deep_cache`.
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_build_base_deep_bounds(
+        &self,
+        target_u: u32,
+        need_ub4: bool,
+        cancel_flag: Option<&AtomicBool>,
+        deadline_at_ms: f64,
+        deadline_hit_flag: &AtomicBool,
+        clock: Option<&dyn RuntimeClock>,
+        memory_limit_hit_flag: &AtomicBool,
+    ) -> Option<Arc<BaseDeepTargetBounds>> {
+        // Fast lock-free-style read check (~20ns hit on frames 2..120 of the block!).
+        let existing_opt = self
+            .base_deep_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&target_u).cloned());
+        if let Some(ref existing) = existing_opt {
+            if !need_ub4 || existing.base_ub4.is_some() {
+                return Some(Arc::clone(existing));
+            }
+            // Upgrade an existing `ub3`-only entry by computing `base_ub4` once without redoing `base_ub3`.
+            let (u4, max4) = self.compute_base_ub4_from_ub3(
+                &existing.base_ub3,
+                cancel_flag,
+                deadline_at_ms,
+                deadline_hit_flag,
+                clock,
+                memory_limit_hit_flag,
+            )?;
+            let upgraded = Arc::new(BaseDeepTargetBounds {
+                base_ub3: existing.base_ub3.clone(),
+                base_ub4: Some(u4),
+                max_base_ub3: existing.max_base_ub3,
+                max_base_ub4: max4,
+            });
+            if let Ok(mut guard) = self.base_deep_cache.write() {
+                if guard.get(&target_u).is_none_or(|cur| cur.base_ub4.is_none()) {
+                    guard.insert(target_u, Arc::clone(&upgraded));
+                } else if let Some(cur) = guard.get(&target_u) {
+                    return Some(Arc::clone(cur));
+                }
+            }
+            return Some(upgraded);
+        }
+
+        let live_n = self.live_tok_count;
+        if live_n == 0 || (target_u as usize) >= self.tokens_len || self.in_pairs_of(target_u).is_empty()
+        {
+            let empty = Arc::new(BaseDeepTargetBounds {
+                base_ub3: vec![0.0_f64; live_n],
+                base_ub4: need_ub4.then(|| vec![0.0_f64; live_n]),
+                max_base_ub3: 0.0,
+                max_base_ub4: 0.0,
+            });
+            if let Ok(mut guard) = self.base_deep_cache.write() {
+                if guard.len() < BASE_DEEP_CACHE_MAX_ENTRIES || guard.contains_key(&target_u) {
+                    guard.entry(target_u).or_insert_with(|| Arc::clone(&empty));
+                }
+            }
+            return Some(empty);
+        }
+
+        let mut ticks = 0u32;
+        let check_abort = |ticks: &mut u32| -> bool {
+            *ticks = ticks.wrapping_add(1);
+            if (*ticks & 127) != 0 {
+                return false;
+            }
+            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                || deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+            {
+                return true;
+            }
+            if deadline_expired_with_clock(deadline_at_ms, clock) {
+                deadline_hit_flag.store(true, AtomicOrdering::Relaxed);
+                return true;
+            }
+            false
+        };
+        if check_abort(&mut ticks) {
+            return None;
+        }
+
+        let mut base_ub3 = vec![0.0_f64; live_n];
+        let mut max_base_ub3 = 0.0_f64;
+        match self.precomputed_ub2.get(&target_u) {
+            Some(PrecomputedUb2::Dense { entries, .. }) => {
+                for (out_lid, ent) in entries.iter().enumerate() {
+                    let r_tail = ent.best as f64;
+                    if r_tail <= 0.0 {
+                        continue;
+                    }
+                    if check_abort(&mut ticks) {
+                        return None;
+                    }
+                    let m = self.live_out_to_raw[out_lid];
+                    for in_a_m in self.in_pairs_of(m) {
+                        if check_abort(&mut ticks) {
+                            return None;
+                        }
+                        let a_lid = self.live_tok_id[in_a_m.from as usize];
+                        debug_assert_ne!(a_lid, u32::MAX);
+                        let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                        let slot = &mut base_ub3[a_lid as usize];
+                        if prod > *slot {
+                            *slot = prod;
+                            if prod > max_base_ub3 {
+                                max_base_ub3 = prod;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(PrecomputedUb2::Sparse { entries, .. }) => {
+                for (&m, ent) in entries.iter() {
+                    let r_tail = ent.best as f64;
+                    if r_tail <= 0.0 {
+                        continue;
+                    }
+                    if check_abort(&mut ticks) {
+                        return None;
+                    }
+                    for in_a_m in self.in_pairs_of(m) {
+                        if check_abort(&mut ticks) {
+                            return None;
+                        }
+                        let a_lid = self.live_tok_id[in_a_m.from as usize];
+                        debug_assert_ne!(a_lid, u32::MAX);
+                        let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                        let slot = &mut base_ub3[a_lid as usize];
+                        if prod > *slot {
+                            *slot = prod;
+                            if prod > max_base_ub3 {
+                                max_base_ub3 = prod;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                // Non-precomputed target `target_u`: for any precomputed predecessor `m2`
+                // (WETH/USDC/USDT/ETH0/...), relax `base_ub3[x] = max(base_ub2(x -> m2) * r2)`
+                // directly in one O(live_out_count) pass; for small predecessors `m2`, accumulate
+                // exact `small_ub2[m1]` and relax 1 step backward!
+                let mut small_ub2: FxHashMap<u32, f64> = FxHashMap::default();
+                for in_m2_u in self.in_pairs_of(target_u) {
+                    if check_abort(&mut ticks) {
+                        return None;
+                    }
+                    let m2 = in_m2_u.from;
+                    let r2 = in_m2_u.span.ub1_f64;
+                    if r2 <= 0.0 {
+                        continue;
+                    }
+                    if let Some(pre_m2) = self.precomputed_ub2.get(&m2) {
+                        match pre_m2 {
+                            PrecomputedUb2::Dense { entries, .. } => {
+                                for (x_out_lid, ent) in entries.iter().enumerate() {
+                                    let b2 = ent.best as f64;
+                                    if b2 <= 0.0 {
+                                        continue;
+                                    }
+                                    if check_abort(&mut ticks) {
+                                        return None;
+                                    }
+                                    let x_lid = self.live_out_to_tok_lid[x_out_lid];
+                                    debug_assert_ne!(x_lid, u32::MAX);
+                                    let prod = mul_ub_reassoc_admissible(b2, r2);
+                                    let slot = &mut base_ub3[x_lid as usize];
+                                    if prod > *slot {
+                                        *slot = prod;
+                                        if prod > max_base_ub3 {
+                                            max_base_ub3 = prod;
+                                        }
+                                    }
+                                }
+                            }
+                            PrecomputedUb2::Sparse { entries, .. } => {
+                                for (&x, ent) in entries.iter() {
+                                    let b2 = ent.best as f64;
+                                    if b2 <= 0.0 {
+                                        continue;
+                                    }
+                                    if check_abort(&mut ticks) {
+                                        return None;
+                                    }
+                                    let x_lid = self.live_tok_id(x);
+                                    if x_lid != u32::MAX {
+                                        let prod = mul_ub_reassoc_admissible(b2, r2);
+                                        let slot = &mut base_ub3[x_lid as usize];
+                                        if prod > *slot {
+                                            *slot = prod;
+                                            if prod > max_base_ub3 {
+                                                max_base_ub3 = prod;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for in_m1_m2 in self.in_pairs_of(m2) {
+                            if check_abort(&mut ticks) {
+                                return None;
+                            }
+                            let prod = mul_ub_admissible(in_m1_m2.span.ub1_f64, r2);
+                            if prod > 0.0 {
+                                let eff_p = if prod.is_finite() { prod } else { f64::INFINITY };
+                                let e = small_ub2.entry(in_m1_m2.from).or_insert(0.0);
+                                if eff_p > *e {
+                                    *e = eff_p;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (&m1, &r_tail) in &small_ub2 {
+                    if r_tail <= 0.0 {
+                        continue;
+                    }
+                    if check_abort(&mut ticks) {
+                        return None;
+                    }
+                    for in_a_m1 in self.in_pairs_of(m1) {
+                        if check_abort(&mut ticks) {
+                            return None;
+                        }
+                        let a_lid = self.live_tok_id[in_a_m1.from as usize];
+                        debug_assert_ne!(a_lid, u32::MAX);
+                        let prod = mul_ub_admissible(in_a_m1.span.ub1_f64, r_tail);
+                        let slot = &mut base_ub3[a_lid as usize];
+                        if prod > *slot {
+                            *slot = prod;
+                            if prod > max_base_ub3 {
+                                max_base_ub3 = prod;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (base_ub4, max_base_ub4) = if need_ub4 {
+            let (u4, max4) = self.compute_base_ub4_from_ub3(
+                &base_ub3,
+                cancel_flag,
+                deadline_at_ms,
+                deadline_hit_flag,
+                clock,
+                memory_limit_hit_flag,
+            )?;
+            (Some(u4), max4)
+        } else {
+            (None, 0.0)
+        };
+
+        let built = Arc::new(BaseDeepTargetBounds {
+            base_ub3,
+            base_ub4,
+            max_base_ub3,
+            max_base_ub4,
+        });
+        if let Ok(mut guard) = self.base_deep_cache.write() {
+            if let Some(cur) = guard.get(&target_u) {
+                if !need_ub4 || cur.base_ub4.is_some() {
+                    return Some(Arc::clone(cur));
+                }
+                guard.insert(target_u, Arc::clone(&built));
+            } else if guard.len() < BASE_DEEP_CACHE_MAX_ENTRIES {
+                guard.insert(target_u, Arc::clone(&built));
+            }
+        }
+        Some(built)
+    }
+}
+
+struct PooledF64Buf(Vec<f64>);
+
+impl PooledF64Buf {
+    #[inline]
+    fn acquire(n: usize) -> Self {
+        Self(acquire_deep_bounds_f64_buf(n))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        &self.0
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl Drop for PooledF64Buf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        release_deep_bounds_f64_buf(buf);
+    }
+}
+
+/// Strictly admissible monotonic per-frame overlay delta layered over `BaseDeepTargetBounds`.
+/// Uses sparse `FxHashMap` + L1 bitset for O(dirty) overhead on typical frames (skipping 98%+ of
+/// hash probes), and promotes seamlessly to a pooled L2-resident `Vec<f64>` (length `live_tok_count`)
+/// when a mega-hub overlay updates thousands of live tokens (zero hash probes in `dfs_deep_rec`!).
+enum DeltaBounds {
+    Sparse {
+        map: FxHashMap<u32, f64>,
+        bits: Vec<u64>,
+    },
+    Dense {
+        live_vals: PooledF64Buf,
+        ov_only: FxHashMap<u32, f64>,
+    },
+}
+
+impl DeltaBounds {
+    #[inline]
+    fn empty() -> Self {
+        Self::Sparse {
+            map: FxHashMap::default(),
+            bits: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, table: &FrozenClosureTable, base_live: &[f64], tok: u32) -> f64 {
+        match self {
+            DeltaBounds::Sparse { map, bits } => {
+                if !bits.is_empty() {
+                    let w = (tok as usize) >> 6;
+                    let b = 1u64 << ((tok as usize) & 63);
+                    if bits.get(w).is_some_and(|&word| (word & b) != 0) {
+                        if let Some(&v) = map.get(&tok) {
+                            return v;
+                        }
+                    }
+                }
+                let lid = table.live_tok_id(tok);
+                if lid != u32::MAX {
+                    base_live[lid as usize]
+                } else {
+                    0.0
+                }
+            }
+            DeltaBounds::Dense { live_vals, ov_only } => {
+                let lid = table.live_tok_id(tok);
+                if lid != u32::MAX {
+                    live_vals.as_slice()[lid as usize]
+                } else if !ov_only.is_empty() {
+                    ov_only.get(&tok).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn approx_bytes(&self) -> usize {
+        match self {
+            DeltaBounds::Sparse { map, bits } => {
+                map.len().saturating_mul(24).saturating_add(bits.len().saturating_mul(8))
+            }
+            DeltaBounds::Dense { live_vals, ov_only } => live_vals
+                .len()
+                .saturating_mul(8)
+                .saturating_add(ov_only.len().saturating_mul(24)),
+        }
+    }
+}
+
+enum DeltaBuilder {
+    Sparse(FxHashMap<u32, f64>),
+    Dense {
+        live_vals: PooledF64Buf,
+        ov_only: FxHashMap<u32, f64>,
+    },
+}
+
+impl DeltaBuilder {
+    #[inline]
+    fn new() -> Self {
+        Self::Sparse(FxHashMap::default())
+    }
+
+    fn promote_to_dense(&mut self, table: &FrozenClosureTable, base_live: &[f64]) {
+        if matches!(self, DeltaBuilder::Dense { .. }) || base_live.is_empty() {
+            return;
+        }
+        let mut live_vals = PooledF64Buf::acquire(base_live.len());
+        live_vals.as_mut_slice().copy_from_slice(base_live);
+        let mut ov_only: FxHashMap<u32, f64> = FxHashMap::default();
+        if let DeltaBuilder::Sparse(old_map) =
+            std::mem::replace(self, DeltaBuilder::Sparse(FxHashMap::default()))
+        {
+            let slice = live_vals.as_mut_slice();
+            for (tok, val) in old_map {
+                let lid = table.live_tok_id(tok);
+                if lid != u32::MAX {
+                    let slot = &mut slice[lid as usize];
+                    if val > *slot {
+                        *slot = val;
+                    }
+                } else {
+                    ov_only.insert(tok, val);
+                }
+            }
+        }
+        *self = DeltaBuilder::Dense { live_vals, ov_only };
+    }
+
+    /// Updates bound for `tok` with `cand` (pure `f64`). Returns `true` iff `cand` strictly
+    /// exceeded both `base_live[tok]` AND any previously stored value for `tok`.
+    #[inline]
+    fn update(
+        &mut self,
+        table: &FrozenClosureTable,
+        base_live: &[f64],
+        max_val: &mut f64,
+        tok: u32,
+        cand: f64,
+    ) -> bool {
+        if cand <= 0.0 {
+            return false;
+        }
+        let eff_cand = if cand.is_finite() { cand } else { f64::INFINITY };
+        match self {
+            DeltaBuilder::Sparse(map) => {
+                let lid = table.live_tok_id(tok);
+                let base_v = if lid != u32::MAX {
+                    base_live[lid as usize]
+                } else {
+                    0.0
+                };
+                if eff_cand > base_v {
+                    let entry = map.entry(tok).or_insert(base_v);
+                    if eff_cand > *entry {
+                        *entry = eff_cand;
+                        if eff_cand > *max_val {
+                            *max_val = eff_cand;
+                        }
+                        if map.len() >= 512 && !base_live.is_empty() {
+                            self.promote_to_dense(table, base_live);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            DeltaBuilder::Dense { live_vals, ov_only } => {
+                let lid = table.live_tok_id(tok);
+                if lid != u32::MAX {
+                    let slot = &mut live_vals.as_mut_slice()[lid as usize];
+                    if eff_cand > *slot {
+                        *slot = eff_cand;
+                        if eff_cand > *max_val {
+                            *max_val = eff_cand;
+                        }
+                        return true;
+                    }
+                } else {
+                    let entry = ov_only.entry(tok).or_insert(0.0);
+                    if eff_cand > *entry {
+                        *entry = eff_cand;
+                        if eff_cand > *max_val {
+                            *max_val = eff_cand;
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Fast direct update for a known live token index `lid` (`0..live_tok_count`) in Dense mode.
+    #[inline]
+    fn update_dense_lid(&mut self, max_val: &mut f64, lid: usize, cand: f64) {
+        if cand <= 0.0 {
+            return;
+        }
+        let eff_cand = if cand.is_finite() { cand } else { f64::INFINITY };
+        if let DeltaBuilder::Dense { live_vals, .. } = self {
+            let slot = &mut live_vals.as_mut_slice()[lid];
+            if eff_cand > *slot {
+                *slot = eff_cand;
+                if eff_cand > *max_val {
+                    *max_val = eff_cand;
+                }
+            }
+        }
+    }
+
+    /// Returns mutable slice of `live_vals` when already in Dense mode (for zero-overhead inner loops).
+    #[inline]
+    fn dense_slice_mut(&mut self) -> Option<&mut [f64]> {
+        match self {
+            DeltaBuilder::Dense { live_vals, .. } => Some(live_vals.as_mut_slice()),
+            DeltaBuilder::Sparse(_) => None,
+        }
+    }
+
+    fn finish(self) -> DeltaBounds {
+        match self {
+            DeltaBuilder::Sparse(map) => {
+                let bits = if map.is_empty() {
+                    Vec::new()
+                } else {
+                    let max_tok = map.keys().copied().max().unwrap_or(0) as usize;
+                    let mut b = vec![0u64; (max_tok >> 6) + 1];
+                    for &tok in map.keys() {
+                        b[(tok as usize) >> 6] |= 1u64 << ((tok as usize) & 63);
+                    }
+                    b
+                };
+                DeltaBounds::Sparse { map, bits }
+            }
+            DeltaBuilder::Dense { live_vals, ov_only } => {
+                DeltaBounds::Dense { live_vals, ov_only }
+            }
+        }
+    }
+}
+
 /// Optional exact higher-hop reverse bounds (`ub3`, `ub4`) built ONLY when `max_hops >= 5`.
+/// Layers a per-frame strictly admissible monotonic overlay delta (`delta_ub3`, `delta_ub4`) over
+/// the per-block lazily cached pure-`f64` `BaseDeepTargetBounds` inside `FrozenClosureTable`.
 struct DeepTargetBounds {
+    base: Arc<BaseDeepTargetBounds>,
+    delta_ub3: DeltaBounds,
+    delta_ub4: Option<DeltaBounds>,
+    max_ub3: f64,
+    max_ub4: f64,
     // Share only the graph's dense rows between workers. Sparse rows use
     // stack-depth scratch space. Neither path limits the number of edges.
     successors: Vec<[DeepRow; 4]>,
-    ub3: Vec<f64>,
-    ub4: Option<Vec<f64>>,
+    charged_delta_bytes: usize,
 }
 
 const DEEP_BOUNDS_F64_TL_CAP: usize = 8;
@@ -3069,55 +3851,32 @@ fn release_deep_bounds_f64_buf(mut buf: Vec<f64>) {
     }
 }
 
-struct DeepF64BufGuard(Option<Vec<f64>>);
-
-impl DeepF64BufGuard {
-    #[inline]
-    fn new(n: usize) -> Self {
-        Self(Some(acquire_deep_bounds_f64_buf(n)))
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[f64] {
-        self.0.as_deref().unwrap_or(&[])
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [f64] {
-        self.0.as_deref_mut().unwrap_or(&mut [])
-    }
-
-    #[inline]
-    fn into_inner(mut self) -> Vec<f64> {
-        self.0.take().unwrap_or_default()
-    }
-}
-
-impl Drop for DeepF64BufGuard {
-    fn drop(&mut self) {
-        if let Some(buf) = self.0.take() {
-            release_deep_bounds_f64_buf(buf);
-        }
-    }
-}
-
-impl Drop for DeepTargetBounds {
-    fn drop(&mut self) {
-        let ub3 = std::mem::take(&mut self.ub3);
-        release_deep_bounds_f64_buf(ub3);
-        if let Some(ub4) = self.ub4.take() {
-            release_deep_bounds_f64_buf(ub4);
-        }
-    }
-}
-
 impl DeepTargetBounds {
+    #[inline]
+    fn eff_ub3(&self, table: &FrozenClosureTable, tok: u32) -> f64 {
+        self.delta_ub3.get(table, &self.base.base_ub3, tok)
+    }
+
+    #[inline]
+    fn eff_ub4(&self, table: &FrozenClosureTable, tok: u32) -> f64 {
+        let (Some(d4), Some(b4)) = (self.delta_ub4.as_ref(), self.base.base_ub4.as_ref()) else {
+            return 0.0;
+        };
+        d4.get(table, b4, tok)
+    }
+
+    #[inline]
+    fn has_ub4(&self) -> bool {
+        self.delta_ub4.is_some() && self.base.base_ub4.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         table: &FrozenClosureTable,
+        target_u: u32,
         ub2: &FrameUb2<'_>,
         pair_groups: &[OverlayPairGroup],
-        _group_by_pair: &FxHashMap<u64, usize>,
+        group_by_pair: &FxHashMap<u64, usize>,
         in_ov_groups_by_token: &FxHashMap<u32, Vec<usize>>,
         need_ub4: bool,
         cancel_flag: Option<&AtomicBool>,
@@ -3128,26 +3887,13 @@ impl DeepTargetBounds {
         mem_limit: usize,
         memory_limit_hit_flag: &AtomicBool,
     ) -> Option<Self> {
-        let n = table.tokens_len;
-        let ub_bytes = n.saturating_mul(if need_ub4 { 16 } else { 8 });
-        if !try_charge_mem(
-            mem_used,
-            mem_limit,
-            memory_limit_hit_flag,
-            deadline_hit_flag,
-            ub_bytes,
-        ) {
-            return None;
-        }
         let check_abort = |ticks: &mut u32| -> bool {
             *ticks = ticks.wrapping_add(1);
             if (*ticks & 127) != 0 {
                 return false;
             }
-            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
-                return true;
-            }
-            if deadline_hit_flag.load(AtomicOrdering::Relaxed)
+            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                || deadline_hit_flag.load(AtomicOrdering::Relaxed)
                 || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
             {
                 return true;
@@ -3162,8 +3908,485 @@ impl DeepTargetBounds {
         if check_abort(&mut ticks) {
             return None;
         }
-        // Collect exact `(m, ub2(m -> u))` sparse/live active sources in O(|active|) instead of
-        // scanning all `0..tokens_len` (`80k+`) tokens with repeated hash probes!
+
+        // Charge compact working-set bytes upfront (respects tight `memory_limit_bytes` budgets).
+        let live_n = table.live_tok_count;
+        let working_bytes = live_n
+            .saturating_mul(if need_ub4 { 16 } else { 8 })
+            .max(64);
+        if !try_charge_mem(
+            mem_used,
+            mem_limit,
+            memory_limit_hit_flag,
+            deadline_hit_flag,
+            working_bytes,
+        ) {
+            return None;
+        }
+
+        let Some(base) = table.get_or_build_base_deep_bounds(
+            target_u,
+            need_ub4,
+            cancel_flag,
+            deadline_at_ms,
+            deadline_hit_flag,
+            clock,
+            memory_limit_hit_flag,
+        ) else {
+            release_mem(mem_used, working_bytes);
+            return None;
+        };
+
+        // Zero-overlay fast path (BlockScan & base-only frames): `BaseDeepTargetBounds` is ALREADY exact!
+        if pair_groups.is_empty() && ub2.ov_patch.is_empty() {
+            let successors = (0..table.dense_out_hub_count)
+                .map(|_| std::array::from_fn(|_| DeepRow::new()))
+                .collect();
+            return Some(Self {
+                max_ub3: base.max_base_ub3,
+                max_ub4: if need_ub4 { base.max_base_ub4 } else { 0.0 },
+                base,
+                delta_ub3: DeltaBounds::empty(),
+                delta_ub4: need_ub4.then(DeltaBounds::empty),
+                successors,
+                charged_delta_bytes: working_bytes,
+            });
+        }
+
+        let mut max_ub3 = base.max_base_ub3;
+        let mut ub3_builder = DeltaBuilder::new();
+        let mut delta_ub3_for_ub4_step: FxHashMap<u32, f64> = FxHashMap::default();
+        let mut mega_ub4_from_ub3_base: Vec<(u32, f64)> = Vec::new();
+        let mut mega_ub4_from_ub2_base: Vec<(u32, f64)> = Vec::new();
+
+        let ub2_is_precomputed = matches!(
+            ub2.base,
+            BaseUb2Ref::Dense { .. } | BaseUb2Ref::BorrowedSparse(_)
+        );
+
+        let record_for_ub4_step = |step_map: &mut FxHashMap<u32, f64>, tok: u32, cand: f64| {
+            let eff_c = if cand.is_finite() { cand } else { f64::INFINITY };
+            let e = step_map.entry(tok).or_insert(0.0);
+            if eff_c > *e {
+                *e = eff_c;
+            }
+        };
+
+        // ---------------------------------------------------------------------
+        // Delta for `ub3`:
+        //   Rule 1: `ub2.ov_patch` (`a -base-> m1 -...-> target_u`)
+        //   Rule 2: `ub2.mega_in_ov` (precomputed `base_ub2(x -> m2) * r2` + `in_ov[m2]`)
+        //   Rule 3: Hop-1 overlay edges (`g ∈ pair_groups`: `g.top_ub_f64 * ub2.get_any_raw(g.to)`)
+        // ---------------------------------------------------------------------
+
+        // Rule 1: `ub2.ov_patch`
+        for (&m1, pe) in &ub2.ov_patch {
+            if check_abort(&mut ticks) {
+                release_mem(mem_used, working_bytes);
+                return None;
+            }
+            let r_tail = pe.best as f64;
+            if r_tail <= 0.0 {
+                continue;
+            }
+            let base_m1_ub2 = ub2.get_base_entry(table, m1).best as f64;
+            if (ub2_is_precomputed && r_tail <= base_m1_ub2)
+                || (!ub2_is_precomputed
+                    && r_tail.is_finite()
+                    && base_m1_ub2 > 0.0
+                    && (!base_m1_ub2.is_finite() || r_tail < base_m1_ub2 * (1.0 - 1e-6)))
+            {
+                continue;
+            }
+            let in_m1 = table.in_pairs_of(m1);
+            if need_ub4
+                && in_m1.len() > MEGA_IN_OV_DEG_THRESHOLD
+                && table.precomputed_ub2.contains_key(&m1)
+            {
+                ub3_builder.promote_to_dense(table, &base.base_ub3);
+                if let Some(live_slice) = ub3_builder.dense_slice_mut() {
+                    for in_a_m1 in in_m1 {
+                        if check_abort(&mut ticks) {
+                            release_mem(mem_used, working_bytes);
+                            return None;
+                        }
+                        let a_lid = table.live_tok_id[in_a_m1.from as usize];
+                        debug_assert_ne!(a_lid, u32::MAX);
+                        let cand = mul_ub_admissible(in_a_m1.span.ub1_f64, r_tail);
+                        let slot = &mut live_slice[a_lid as usize];
+                        if cand > *slot {
+                            *slot = cand;
+                            if cand > max_ub3 {
+                                max_ub3 = cand;
+                            }
+                        }
+                    }
+                }
+                mega_ub4_from_ub2_base.push((m1, r_tail));
+            } else {
+                for in_a_m1 in in_m1 {
+                    if check_abort(&mut ticks) {
+                        release_mem(mem_used, working_bytes);
+                        return None;
+                    }
+                    let cand = mul_ub_admissible(in_a_m1.span.ub1_f64, r_tail);
+                    if ub3_builder.update(table, &base.base_ub3, &mut max_ub3, in_a_m1.from, cand)
+                        && need_ub4
+                    {
+                        record_for_ub4_step(&mut delta_ub3_for_ub4_step, in_a_m1.from, cand);
+                    }
+                }
+            }
+        }
+
+        // Rule 2: `ub2.mega_in_ov` (CRITICAL SOUNDNESS: relax BOTH base 2-hop into `m2` via
+        // `table.precomputed_ub2[m2]` AND overlay incoming `in_ov_groups_by_token[m2]`!)
+        for &(m2, r2, _, m2_has_ov_in) in &ub2.mega_in_ov {
+            if check_abort(&mut ticks) {
+                release_mem(mem_used, working_bytes);
+                return None;
+            }
+            if r2 <= 0.0 {
+                continue;
+            }
+            let base_r2 = table.pair_ub1_exact(m2, target_u);
+            if r2 > base_r2 {
+                if let Some(pre_m2) = table.precomputed_ub2.get(&m2) {
+                    ub3_builder.promote_to_dense(table, &base.base_ub3);
+                    match pre_m2 {
+                        PrecomputedUb2::Dense { entries, .. } => {
+                            if let Some(live_slice) = ub3_builder.dense_slice_mut() {
+                                let out_to_lid = &table.live_out_to_tok_lid;
+                                for (x_out_lid, ent) in entries.iter().enumerate() {
+                                    let b2 = ent.best as f64;
+                                    if b2 <= 0.0 {
+                                        continue;
+                                    }
+                                    if check_abort(&mut ticks) {
+                                        release_mem(mem_used, working_bytes);
+                                        return None;
+                                    }
+                                    let x_lid = out_to_lid[x_out_lid] as usize;
+                                    let cand = mul_ub_reassoc_admissible(b2, r2);
+                                    let slot = &mut live_slice[x_lid];
+                                    if cand > *slot {
+                                        *slot = cand;
+                                        if cand > max_ub3 {
+                                            max_ub3 = cand;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PrecomputedUb2::Sparse { entries, .. } => {
+                            for (&x, ent) in entries.iter() {
+                                let b2 = ent.best as f64;
+                                if b2 <= 0.0 {
+                                    continue;
+                                }
+                                if check_abort(&mut ticks) {
+                                    release_mem(mem_used, working_bytes);
+                                    return None;
+                                }
+                                let cand = mul_ub_reassoc_admissible(b2, r2);
+                                ub3_builder.update(table, &base.base_ub3, &mut max_ub3, x, cand);
+                            }
+                        }
+                    }
+                    if need_ub4 {
+                        mega_ub4_from_ub3_base.push((m2, r2));
+                    }
+                } else {
+                    // Fallback when a mega-hub `m2` is not in `table.precomputed_ub2`:
+                    // exact 2-step backward relaxation `in_pairs(m2)` + `in_pairs(m1)`.
+                    for in_m1_m2 in table.in_pairs_of(m2) {
+                        if check_abort(&mut ticks) {
+                            release_mem(mem_used, working_bytes);
+                            return None;
+                        }
+                        let r_m1 = mul_ub_admissible(in_m1_m2.span.ub1_f64, r2);
+                        if r_m1 <= 0.0 {
+                            continue;
+                        }
+                        for in_x_m1 in table.in_pairs_of(in_m1_m2.from) {
+                            if check_abort(&mut ticks) {
+                                release_mem(mem_used, working_bytes);
+                                return None;
+                            }
+                            let cand = mul_ub_admissible(in_x_m1.span.ub1_f64, r_m1);
+                            if ub3_builder.update(
+                                table,
+                                &base.base_ub3,
+                                &mut max_ub3,
+                                in_x_m1.from,
+                                cand,
+                            ) && need_ub4
+                            {
+                                record_for_ub4_step(&mut delta_ub3_for_ub4_step, in_x_m1.from, cand);
+                            }
+                        }
+                    }
+                }
+            }
+            if m2_has_ov_in {
+                if let Some(in_gs) = in_ov_groups_by_token.get(&m2) {
+                    for &g_idx in in_gs {
+                        if check_abort(&mut ticks) {
+                            release_mem(mem_used, working_bytes);
+                            return None;
+                        }
+                        let g = &pair_groups[g_idx];
+                        let r_m1 = mul_ub_admissible(g.top_ub_f64, r2);
+                        if r_m1 <= 0.0 {
+                            continue;
+                        }
+                        let in_m1 = table.in_pairs_of(g.from);
+                        if need_ub4
+                            && in_m1.len() > MEGA_IN_OV_DEG_THRESHOLD
+                            && table.precomputed_ub2.contains_key(&g.from)
+                        {
+                            ub3_builder.promote_to_dense(table, &base.base_ub3);
+                            for in_x_m1 in in_m1 {
+                                if check_abort(&mut ticks) {
+                                    release_mem(mem_used, working_bytes);
+                                    return None;
+                                }
+                                let x_lid = table.live_tok_id[in_x_m1.from as usize];
+                                debug_assert_ne!(x_lid, u32::MAX);
+                                let cand = mul_ub_admissible(in_x_m1.span.ub1_f64, r_m1);
+                                ub3_builder.update_dense_lid(&mut max_ub3, x_lid as usize, cand);
+                            }
+                            mega_ub4_from_ub2_base.push((g.from, r_m1));
+                        } else {
+                            for in_x_m1 in in_m1 {
+                                if check_abort(&mut ticks) {
+                                    release_mem(mem_used, working_bytes);
+                                    return None;
+                                }
+                                let cand = mul_ub_admissible(in_x_m1.span.ub1_f64, r_m1);
+                                if ub3_builder.update(
+                                    table,
+                                    &base.base_ub3,
+                                    &mut max_ub3,
+                                    in_x_m1.from,
+                                    cand,
+                                ) && need_ub4
+                                {
+                                    record_for_ub4_step(
+                                        &mut delta_ub3_for_ub4_step,
+                                        in_x_m1.from,
+                                        cand,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rule 3: Overlay edge at hop 1 of `ub3` (`g.from -ov-> g.to -> ... -> target_u`).
+        // Iterates all active `pair_groups` (~30–170 on mainnet) to cover EVERY overlay pair
+        // including rare overlay-only tokens (`live_tok_id == u32::MAX`) and unvalued `+Inf` edges.
+        for g in pair_groups {
+            if check_abort(&mut ticks) {
+                release_mem(mem_used, working_bytes);
+                return None;
+            }
+            if g.top_ub_f64 <= 0.0 {
+                continue;
+            }
+            let tail2 = ub2.get_any_raw(table, pair_groups, group_by_pair, g.to);
+            if tail2 <= 0.0 {
+                continue;
+            }
+            let cand = mul_ub_admissible(g.top_ub_f64, tail2);
+            if ub3_builder.update(table, &base.base_ub3, &mut max_ub3, g.from, cand) && need_ub4 {
+                record_for_ub4_step(&mut delta_ub3_for_ub4_step, g.from, cand);
+            }
+        }
+
+        let delta_ub3 = ub3_builder.finish();
+
+        // ---------------------------------------------------------------------
+        // Delta for `ub4` (ONLY when `need_ub4 == true`):
+        //   Rule 1: `mega_ub4_from_ub3_base` (`base_ub3(x -> m2) * r2`)
+        //   Rule 2: `mega_ub4_from_ub2_base` (`base_ub2(x -> m1) * r_m1`)
+        //   Rule 3: `delta_ub3_for_ub4_step` (`a -base-> m` 1-step relaxation)
+        //   Rule 4: Hop-1 overlay edges (`g ∈ pair_groups`: `g.top_ub_f64 * eff_ub3(g.to)`)
+        // ---------------------------------------------------------------------
+        let (delta_ub4, max_ub4) = if need_ub4 {
+            let base_ub4_slice = base.base_ub4.as_deref().unwrap_or(&[]);
+            let mut max_u4 = base.max_base_ub4;
+            let mut ub4_builder = DeltaBuilder::new();
+
+            if !mega_ub4_from_ub3_base.is_empty() || !mega_ub4_from_ub2_base.is_empty() {
+                ub4_builder.promote_to_dense(table, base_ub4_slice);
+            }
+
+            // Rule 1: `a -base-> x -base-> m1 -base-> m2 -ov-> target_u` = `base_ub3(a -> m2) * r2`
+            for &(m2, r2) in &mega_ub4_from_ub3_base {
+                let Some(base_m2) = table.get_or_build_base_deep_bounds(
+                    m2,
+                    false,
+                    cancel_flag,
+                    deadline_at_ms,
+                    deadline_hit_flag,
+                    clock,
+                    memory_limit_hit_flag,
+                ) else {
+                    release_mem(mem_used, working_bytes);
+                    return None;
+                };
+                if let Some(live_slice) = ub4_builder.dense_slice_mut() {
+                    for (a_lid, &b3_a_m2) in base_m2.base_ub3.iter().enumerate() {
+                        if b3_a_m2 <= 0.0 {
+                            continue;
+                        }
+                        if check_abort(&mut ticks) {
+                            release_mem(mem_used, working_bytes);
+                            return None;
+                        }
+                        let cand = mul_ub_reassoc_admissible(b3_a_m2, r2);
+                        let slot = &mut live_slice[a_lid];
+                        if cand > *slot {
+                            *slot = cand;
+                            if cand > max_u4 {
+                                max_u4 = cand;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rule 2: `b -base-> a -base-> m1 -...-> target_u` = `base_ub2(b -> m1) * r_m1`
+            for &(m1, r_m1) in &mega_ub4_from_ub2_base {
+                if let Some(pre_m1) = table.precomputed_ub2.get(&m1) {
+                    match pre_m1 {
+                        PrecomputedUb2::Dense { entries, .. } => {
+                            if let Some(live_slice) = ub4_builder.dense_slice_mut() {
+                                let out_to_lid = &table.live_out_to_tok_lid;
+                                for (b_out_lid, ent) in entries.iter().enumerate() {
+                                    let b2 = ent.best as f64;
+                                    if b2 <= 0.0 {
+                                        continue;
+                                    }
+                                    if check_abort(&mut ticks) {
+                                        release_mem(mem_used, working_bytes);
+                                        return None;
+                                    }
+                                    let b_lid = out_to_lid[b_out_lid] as usize;
+                                    let cand = mul_ub_reassoc_admissible(b2, r_m1);
+                                    let slot = &mut live_slice[b_lid];
+                                    if cand > *slot {
+                                        *slot = cand;
+                                        if cand > max_u4 {
+                                            max_u4 = cand;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PrecomputedUb2::Sparse { entries, .. } => {
+                            for (&b, ent) in entries.iter() {
+                                let b2 = ent.best as f64;
+                                if b2 <= 0.0 {
+                                    continue;
+                                }
+                                if check_abort(&mut ticks) {
+                                    release_mem(mem_used, working_bytes);
+                                    return None;
+                                }
+                                let cand = mul_ub_reassoc_admissible(b2, r_m1);
+                                ub4_builder.update(table, base_ub4_slice, &mut max_u4, b, cand);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rule 3: 1-step backward base relaxation from non-mega `delta_ub3` keys
+            for (&m, &r_tail) in &delta_ub3_for_ub4_step {
+                if r_tail <= 0.0 {
+                    continue;
+                }
+                if check_abort(&mut ticks) {
+                    release_mem(mem_used, working_bytes);
+                    return None;
+                }
+                for in_a_m in table.in_pairs_of(m) {
+                    if check_abort(&mut ticks) {
+                        release_mem(mem_used, working_bytes);
+                        return None;
+                    }
+                    let cand = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                    ub4_builder.update(table, base_ub4_slice, &mut max_u4, in_a_m.from, cand);
+                }
+            }
+
+            // Rule 4: Overlay edge at hop 1 of `ub4` (`g.from -ov-> g.to -> ... -> target_u`)
+            for g in pair_groups {
+                if check_abort(&mut ticks) {
+                    release_mem(mem_used, working_bytes);
+                    return None;
+                }
+                if g.top_ub_f64 <= 0.0 {
+                    continue;
+                }
+                let tail3 = delta_ub3.get(table, &base.base_ub3, g.to);
+                if tail3 <= 0.0 {
+                    continue;
+                }
+                let cand = mul_ub_admissible(g.top_ub_f64, tail3);
+                ub4_builder.update(table, base_ub4_slice, &mut max_u4, g.from, cand);
+            }
+
+            (Some(ub4_builder.finish()), max_u4)
+        } else {
+            (None, 0.0)
+        };
+
+        let successors = (0..table.dense_out_hub_count)
+            .map(|_| std::array::from_fn(|_| DeepRow::new()))
+            .collect();
+        Some(Self {
+            base,
+            delta_ub3,
+            delta_ub4,
+            max_ub3,
+            max_ub4,
+            successors,
+            charged_delta_bytes: working_bytes,
+        })
+    }
+
+    fn charged_bytes(&self) -> usize {
+        let mut bytes = self.charged_delta_bytes;
+        for rows in &self.successors {
+            for cell in rows {
+                if let Some(boxed) = cell.get() {
+                    bytes = bytes.saturating_add(
+                        boxed
+                            .len()
+                            .saturating_mul(std::mem::size_of::<DeepSuccessor>()),
+                    );
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Test-only uncached brute-force reference `ub3`/`ub4` builder over `0..tokens_len`
+    /// used for exact differential admissibility verification (`eff_ub3 >= ref_ub3`, `eff_ub4 >= ref_ub4`).
+    #[cfg(test)]
+    fn build_uncached_reference(
+        table: &FrozenClosureTable,
+        ub2: &FrameUb2<'_>,
+        pair_groups: &[OverlayPairGroup],
+        in_ov_groups_by_token: &FxHashMap<u32, Vec<usize>>,
+        need_ub4: bool,
+    ) -> (Vec<f64>, Option<Vec<f64>>) {
+        let n = table.tokens_len;
         let mut ub2_map: FxHashMap<u32, f64> = FxHashMap::default();
         let mut insert_ub2 = |tok: u32, val: f64| {
             if val <= 0.0 {
@@ -3179,9 +4402,6 @@ impl DeepTargetBounds {
         match &ub2.base {
             BaseUb2Ref::Dense { entries, .. } => {
                 for t in 0..n {
-                    if check_abort(&mut ticks) {
-                        return None;
-                    }
                     let lid = table.live_out_id[t];
                     if lid != u32::MAX {
                         let v = entries[lid as usize].best as f64;
@@ -3193,25 +4413,16 @@ impl DeepTargetBounds {
             }
             BaseUb2Ref::BorrowedSparse(entries) => {
                 for (&tok, e) in entries.iter() {
-                    if check_abort(&mut ticks) {
-                        return None;
-                    }
                     insert_ub2(tok, e.best as f64);
                 }
             }
             BaseUb2Ref::OwnedSparse(entries) => {
                 for (&tok, e) in entries.iter() {
-                    if check_abort(&mut ticks) {
-                        return None;
-                    }
                     insert_ub2(tok, e.best as f64);
                 }
             }
         }
         for (&tok, e) in &ub2.ov_patch {
-            if check_abort(&mut ticks) {
-                return None;
-            }
             insert_ub2(tok, e.best as f64);
         }
         for &(m2, r2, _, m2_has_ov_in) in &ub2.mega_in_ov {
@@ -3219,17 +4430,11 @@ impl DeepTargetBounds {
                 continue;
             }
             for in_a_m2 in table.in_pairs_of(m2) {
-                if check_abort(&mut ticks) {
-                    return None;
-                }
                 insert_ub2(in_a_m2.from, mul_ub_admissible(in_a_m2.span.ub1_f64, r2));
             }
             if m2_has_ov_in {
                 if let Some(in_gs) = in_ov_groups_by_token.get(&m2) {
                     for &g_idx in in_gs {
-                        if check_abort(&mut ticks) {
-                            return None;
-                        }
                         let g = &pair_groups[g_idx];
                         insert_ub2(g.from, mul_ub_admissible(g.top_ub_f64, r2));
                     }
@@ -3237,24 +4442,42 @@ impl DeepTargetBounds {
             }
         }
 
-        let mut ub3_guard = DeepF64BufGuard::new(n);
-        {
-            let ub3 = ub3_guard.as_mut_slice();
-            for (&m, &r_tail) in &ub2_map {
-                if check_abort(&mut ticks) {
-                    return None;
+        let mut ub3 = vec![0.0_f64; n];
+        for (&m, &r_tail) in &ub2_map {
+            if r_tail <= 0.0 {
+                continue;
+            }
+            for in_a_m in table.in_pairs_of(m) {
+                let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
+                let a = in_a_m.from as usize;
+                if prod > ub3[a] {
+                    ub3[a] = prod;
                 }
+            }
+            if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
+                for &g_idx in in_gs {
+                    let g = &pair_groups[g_idx];
+                    let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
+                    let a = g.from as usize;
+                    if a < n && prod > ub3[a] {
+                        ub3[a] = prod;
+                    }
+                }
+            }
+        }
+
+        let ub4 = if need_ub4 {
+            let mut out4 = vec![0.0_f64; n];
+            for (m_usize, &r_tail) in ub3.iter().enumerate() {
                 if r_tail <= 0.0 {
                     continue;
                 }
+                let m = m_usize as u32;
                 for in_a_m in table.in_pairs_of(m) {
-                    if check_abort(&mut ticks) {
-                        return None;
-                    }
                     let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
                     let a = in_a_m.from as usize;
-                    if prod > ub3[a] {
-                        ub3[a] = prod;
+                    if prod > out4[a] {
+                        out4[a] = prod;
                     }
                 }
                 if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
@@ -3262,76 +4485,17 @@ impl DeepTargetBounds {
                         let g = &pair_groups[g_idx];
                         let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
                         let a = g.from as usize;
-                        if a < n && prod > ub3[a] {
-                            ub3[a] = prod;
-                        }
-                    }
-                }
-            }
-        }
-
-        let ub4 = if need_ub4 {
-            let mut out4_guard = DeepF64BufGuard::new(n);
-            {
-                let ub3_slice = ub3_guard.as_slice();
-                let out4 = out4_guard.as_mut_slice();
-                for (m_usize, &r_tail) in ub3_slice.iter().enumerate() {
-                    if r_tail <= 0.0 {
-                        continue;
-                    }
-                    if check_abort(&mut ticks) {
-                        return None;
-                    }
-                    let m = m_usize as u32;
-                    for in_a_m in table.in_pairs_of(m) {
-                        if check_abort(&mut ticks) {
-                            return None;
-                        }
-                        let prod = mul_ub_admissible(in_a_m.span.ub1_f64, r_tail);
-                        let a = in_a_m.from as usize;
-                        if prod > out4[a] {
+                        if a < n && prod > out4[a] {
                             out4[a] = prod;
                         }
                     }
-                    if let Some(in_gs) = in_ov_groups_by_token.get(&m) {
-                        for &g_idx in in_gs {
-                            let g = &pair_groups[g_idx];
-                            let prod = mul_ub_admissible(g.top_ub_f64, r_tail);
-                            let a = g.from as usize;
-                            if a < n && prod > out4[a] {
-                                out4[a] = prod;
-                            }
-                        }
-                    }
                 }
             }
-            Some(out4_guard.into_inner())
+            Some(out4)
         } else {
             None
         };
-        let ub3 = ub3_guard.into_inner();
-
-        let successors = (0..table.dense_out_idx.len() / n.max(1))
-            .map(|_| std::array::from_fn(|_| DeepRow::new()))
-            .collect();
-        Some(Self { ub3, ub4, successors })
-    }
-
-    fn charged_bytes(&self) -> usize {
-        let mut bytes = self.ub3.len().saturating_mul(8);
-        if let Some(ref u4) = self.ub4 {
-            bytes = bytes.saturating_add(u4.len().saturating_mul(8));
-        }
-        for rows in &self.successors {
-            for cell in rows {
-                if let Some(boxed) = cell.get() {
-                    bytes = bytes.saturating_add(
-                        boxed.len().saturating_mul(std::mem::size_of::<DeepSuccessor>()),
-                    );
-                }
-            }
-        }
-        bytes
+        (ub3, ub4)
     }
 }
 
@@ -3433,6 +4597,16 @@ impl<'a> ClosureQueryCtx<'a> {
     fn token_has_out_proto(&self, tok: u32) -> bool {
         self.table.token_has_base_out_proto(tok)
             || (!self.ov_out_proto_tokens.is_empty() && self.ov_out_proto_tokens.contains(&tok))
+    }
+
+    #[inline]
+    fn token_has_in_proto(&self, tok: u32) -> bool {
+        self.session
+            .token_in_protocol_count()
+            .get(tok as usize)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     #[inline]
@@ -4478,7 +5652,12 @@ impl<'a> LocalClosureCollector<'a> {
                         return;
                     }
                     let m = e.to;
-                    let idx = in_row[m as usize];
+                    let m_lid = ctx.table.live_tok_id(m);
+                    let idx = if m_lid != u32::MAX {
+                        in_row[m_lid as usize]
+                    } else {
+                        u32::MAX
+                    };
                     let m_has_ov2 = dst_has_ov && ctx.has_out_ov(m);
                     if idx == u32::MAX && !m_has_ov2 {
                         continue;
@@ -4605,7 +5784,12 @@ impl<'a> LocalClosureCollector<'a> {
                     return;
                 }
                 let m = e.from;
-                let idx = out_row[m as usize];
+                let m_lid = ctx.table.live_tok_id(m);
+                let idx = if m_lid != u32::MAX {
+                    out_row[m_lid as usize]
+                } else {
+                    u32::MAX
+                };
                 let m_has_ov1 = src_has_ov && ctx.has_in_ov(m);
                 if idx == u32::MAX && !m_has_ov1 {
                     continue;
@@ -5375,90 +6559,47 @@ impl<'a> LocalClosureCollector<'a> {
         let strict_no_repeat = !ctx.allow_repeated_tokens && !ctx.allow_protocol_repeats;
         let proto_no_self = !ctx.allow_repeated_tokens;
         let ub2_u = ctx.ub2_by_target.get(&target_u);
-
-        let next_tail_ub = |nxt: u32| -> f64 {
-            match rem - 1 {
-                1 => ctx.frame_ub1(nxt, target_u),
-                2 => ub2_u.map_or(0.0, |u2| u2.get_any(ctx, nxt)),
-                3 => deep_u.ub3.get(nxt as usize).copied().unwrap_or(0.0),
-                4 => deep_u
-                    .ub4
-                    .as_ref()
-                    .map_or(0.0, |u4| u4.get(nxt as usize).copied().unwrap_or(0.0)),
-                _ => f64::INFINITY,
-            }
-        };
+        let curr_has_out_ov = ctx.has_out_ov(curr);
+        let entering_is_proto = ctx.session.edges()[path_edges[depth - 1] as usize].is_protocol;
+        let shared_forbid_curr_at_rem3 = !ctx.allow_repeated_tokens
+            && (!ctx.allow_protocol_repeats || !ctx.token_has_in_proto(curr));
 
         let Some((row, rest)) = scratch.split_last_mut() else {
             return;
         };
-        let populate = |out: &mut Vec<DeepSuccessor>, shared: bool| -> bool {
-            out.clear();
-            let mut add = |nxt: u32| {
-                let tail_ub = next_tail_ub(nxt);
-                if tail_ub <= 0.0 {
-                    return;
-                }
-                let r1 = ctx.frame_ub1(curr, nxt);
-                if r1 <= 0.0 {
-                    return;
-                }
-                let upper = mul_ub_admissible(r1, tail_ub);
-                if shared || !should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
-                    out.push((nxt, upper, tail_ub));
-                }
-            };
-            let mut pop_ticks = 0u32;
-            for e in ctx.table.live_out_pairs_of(curr) {
-                pop_ticks = pop_ticks.wrapping_add(1);
-                if (pop_ticks & 127) == 0
-                    && (ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
-                        || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
-                        || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
-                {
-                    out.clear();
-                    return false;
-                }
-                add(e.to);
-            }
-            for &m in ctx.out_ov_dead_ends {
-                if ctx.table.pair_span(curr, m).is_some() {
-                    add(m);
-                }
-            }
-            if let Some(groups) = ctx.out_ov_groups_by_token.get(&curr) {
-                for &idx in groups {
-                    add(ctx.pair_groups[idx].to);
-                }
-            }
-            if ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
-                || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
-            {
-                out.clear();
-                return false;
-            }
-            // Duplicate base/overlay pairs have identical frame_ub1 and tail.
-            out.sort_unstable_by(|a, b| cmp_ub_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
-            out.dedup_by_key(|e| e.0);
-            true
-        };
         let slot = ctx.table.dense_out_slot_of(curr) as usize;
-        let cands: &[DeepSuccessor] = match deep_u.successors.get(slot) {
-            Some(rows) => rows[rem - 2].get_or_init(|| {
-                let mut out = Vec::new();
-                if !populate(&mut out, true) {
-                    return Box::default();
-                }
-                let boxed = out.into_boxed_slice();
-                let _ = ctx.charge_mem(boxed.len() * std::mem::size_of::<DeepSuccessor>());
-                boxed
-            }),
+        let (cands, used_shared_row): (&[DeepSuccessor], bool) = match deep_u.successors.get(slot) {
+            Some(rows) => (
+                rows[rem - 2].get_or_init(|| {
+                    let mut out = Vec::new();
+                    if !populate_deep_successors(
+                        ctx, deep_u, curr, target_u, rem, true, 1.0, 0.0, false, &mut out,
+                    ) {
+                        return Box::default();
+                    }
+                    let boxed = out.into_boxed_slice();
+                    let _ = ctx.charge_mem(boxed.len() * std::mem::size_of::<DeepSuccessor>());
+                    boxed
+                }),
+                true,
+            ),
             None => {
-                if !populate(row, false) {
+                if !populate_deep_successors(
+                    ctx,
+                    deep_u,
+                    curr,
+                    target_u,
+                    rem,
+                    false,
+                    prefix_f,
+                    floor_break,
+                    entering_is_proto,
+                    row,
+                ) {
                     self.local_deadline_hit = true;
                     return;
                 }
-                row
+                (row.as_slice(), false)
             }
         };
 
@@ -5487,70 +6628,95 @@ impl<'a> LocalClosureCollector<'a> {
                     continue;
                 }
             }
+            // At `rem == 3` (`rem - 1 == 2`, querying `ub2_u`), when a dense hub's shared row had
+            // to retain `u2.get_any` because the hub has incoming protocol edges (e.g., WETH),
+            // tighten on the consuming side via `u2.get_avoiding(curr)` whenever neither the edge
+            // entering `curr` nor any edge leaving `nxt` is a protocol edge (strictly lossless!).
+            let eff_tail_ub = if rem == 3
+                && used_shared_row
+                && !shared_forbid_curr_at_rem3
+                && !ctx.allow_repeated_tokens
+                && !entering_is_proto
+                && !ctx.token_has_out_proto(nxt)
+            {
+                let t = ub2_u.map_or(0.0, |u2| u2.get_avoiding(ctx, nxt, curr));
+                if t <= 0.0 {
+                    continue;
+                }
+                t
+            } else {
+                tail_ub
+            };
+
             let next_rep = has_token_repeat || path_tokens[..=depth].contains(&nxt);
             let next_funded = already_funded || ctx.funding_set.contains(&nxt);
             path_tokens[depth + 1] = nxt;
 
-            if let Some(&ov_g_idx) = ctx.group_by_pair.get(&pair_key(curr, nxt)) {
-                let g_ov = &ctx.pair_groups[ov_g_idx];
-                if !should_prune(
-                    mul_ub_admissible(mul_ub_admissible(prefix_f, g_ov.top_ub_f64), tail_ub),
-                    cur_floor,
-                ) {
-                    for &ov_pos in &g_ov.edges {
-                        if self.check_deadline() {
-                            return;
+            if curr_has_out_ov && ctx.has_in_ov(nxt) {
+                if let Some(&ov_g_idx) = ctx.group_by_pair.get(&pair_key(curr, nxt)) {
+                    let g_ov = &ctx.pair_groups[ov_g_idx];
+                    if !should_prune(
+                        mul_ub_admissible(
+                            mul_ub_admissible(prefix_f, g_ov.top_ub_f64),
+                            eff_tail_ub,
+                        ),
+                        cur_floor,
+                    ) {
+                        for &ov_pos in &g_ov.edges {
+                            if self.check_deadline() {
+                                return;
+                            }
+                            let ov = &ctx.active_overlays[ov_pos];
+                            let next_f = mul_ub_admissible(prefix_f, ov.quote_ub_f64);
+                            if should_prune(
+                                mul_ub_admissible(next_f, eff_tail_ub),
+                                self.break_floor_for_hops(total_hops),
+                            ) {
+                                break;
+                            }
+                            if !ctx.overlay_allowed_after_root(ov.idx, ov.role, root_ov_idx) {
+                                continue;
+                            }
+                            if edge_conflicts_with_path(
+                                ctx.session,
+                                ov.idx,
+                                ov.pool,
+                                ov.has_extra_resources,
+                                &path_edges[..depth],
+                                &path_pools[..depth],
+                                path_has_extra,
+                                ctx.allow_repeated_pools,
+                            ) {
+                                continue;
+                            }
+                            path_edges[depth] = ov.idx;
+                            path_pools[depth] = ov.pool;
+                            self.dfs_deep_rec(
+                                rest,
+                                deep_u,
+                                nxt,
+                                target_u,
+                                root_ov_idx,
+                                depth + 1,
+                                total_hops,
+                                path_edges,
+                                path_pools,
+                                path_tokens,
+                                path_has_extra || ov.has_extra_resources,
+                                path_role | ov.role,
+                                path_has_proto || ov.is_protocol,
+                                next_rep,
+                                next_funded,
+                                next_f,
+                            );
                         }
-                        let ov = &ctx.active_overlays[ov_pos];
-                        let next_f = mul_ub_admissible(prefix_f, ov.quote_ub_f64);
-                        if should_prune(
-                            mul_ub_admissible(next_f, tail_ub),
-                            self.break_floor_for_hops(total_hops),
-                        ) {
-                            break;
-                        }
-                        if !ctx.overlay_allowed_after_root(ov.idx, ov.role, root_ov_idx) {
-                            continue;
-                        }
-                        if edge_conflicts_with_path(
-                            ctx.session,
-                            ov.idx,
-                            ov.pool,
-                            ov.has_extra_resources,
-                            &path_edges[..depth],
-                            &path_pools[..depth],
-                            path_has_extra,
-                            ctx.allow_repeated_pools,
-                        ) {
-                            continue;
-                        }
-                        path_edges[depth] = ov.idx;
-                        path_pools[depth] = ov.pool;
-                        self.dfs_deep_rec(
-                            rest,
-                            deep_u,
-                            nxt,
-                            target_u,
-                            root_ov_idx,
-                            depth + 1,
-                            total_hops,
-                            path_edges,
-                            path_pools,
-                            path_tokens,
-                            path_has_extra || ov.has_extra_resources,
-                            path_role | ov.role,
-                            path_has_proto || ov.is_protocol,
-                            next_rep,
-                            next_funded,
-                            next_f,
-                        );
                     }
                 }
             }
 
             if let Some(span) = ctx.table.pair_span(curr, nxt) {
                 if !should_prune(
-                    mul_ub_admissible(mul_ub_admissible(prefix_f, span.ub1_f64), tail_ub),
+                    mul_ub_admissible(mul_ub_admissible(prefix_f, span.ub1_f64), eff_tail_ub),
                     self.break_floor_for_hops(total_hops),
                 ) {
                     for be in ctx.table.span_edges(span) {
@@ -5559,7 +6725,7 @@ impl<'a> LocalClosureCollector<'a> {
                         }
                         let next_f = mul_ub_admissible(prefix_f, be.ratio_f64);
                         if should_prune(
-                            mul_ub_admissible(next_f, tail_ub),
+                            mul_ub_admissible(next_f, eff_tail_ub),
                             self.break_floor_for_hops(total_hops),
                         ) {
                             break;
@@ -5604,6 +6770,437 @@ impl<'a> LocalClosureCollector<'a> {
             }
         }
     }
+}
+
+/// Populates sorted descending `(nxt, upper = r1 * tail_ub, tail_ub)` successors for `dfs_deep_rec`
+/// and exact per-root `ub5(v -> u)` computation:
+/// - Passes `e.span.ub1_f64` directly from `live_out_pairs_of(curr)` (ZERO `pair_map` lookups on base edges!).
+/// - At `rem == 2` (`curr -> nxt -> target_u`), scans `min(out_deg(curr), in_deg(target_u))` using
+///   direct-indexed `dense_out_row(curr)` when `in_deg(target_u) < out_deg(curr)` (up to 400x faster!).
+/// - Uses admissible early `break` on descending-sorted CSR edges when `!shared`
+///   (never breaking on `NaN`/`INFINITY`; always visiting overlay edges separately!).
+/// - At `rem == 3` (`rem - 1 == 2`, querying `ub2_u`), uses `u2.get_avoiding(curr)` whenever
+///   `!allow_repeated_tokens && (!allow_protocol_repeats || no_proto_reentry)` (strictly lossless!).
+#[allow(clippy::too_many_arguments)]
+fn populate_deep_successors(
+    ctx: &ClosureQueryCtx<'_>,
+    deep_u: &DeepTargetBounds,
+    curr: u32,
+    target_u: u32,
+    rem: usize,
+    shared: bool,
+    prefix_f: f64,
+    floor_break: f64,
+    entering_is_proto: bool,
+    out: &mut Vec<DeepSuccessor>,
+) -> bool {
+    out.clear();
+    let curr_has_out_ov = ctx.has_out_ov(curr);
+
+    // Fast bidirectional intersection for `rem == 2` (`curr -> nxt -> target_u`):
+    // when `in_deg(target_u) < out_deg(curr)`, scan `in_pairs_of(target_u)` + `in_ov[target_u]`
+    // and probe `(curr, nxt)` via hoisted `dense_out_row(curr)` (1 L2 read!).
+    if rem == 2 {
+        let base_out_len = ctx.table.live_out_pairs_of(curr).len();
+        let base_in_u = ctx.table.in_pairs_of(target_u);
+        if base_in_u.len() < base_out_len {
+            let max_out_curr = ctx.frame_max_any_out_ub1(curr);
+            if max_out_curr <= 0.0 {
+                return true;
+            }
+            let target_has_in_ov = ctx.has_in_ov(target_u);
+            let curr_out_row = ctx.table.dense_out_row(curr);
+            let exact_r1 = |nxt: u32| -> f64 {
+                let base_r1 = if let Some(row) = curr_out_row {
+                    let lid = ctx.table.live_tok_id(nxt);
+                    if lid != u32::MAX {
+                        let idx = row[lid as usize];
+                        if idx != u32::MAX {
+                            ctx.table.out_pairs[idx as usize].span.ub1_f64
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    ctx.table.pair_ub1_exact(curr, nxt)
+                };
+                if curr_has_out_ov && ctx.has_in_ov(nxt) {
+                    if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(curr, nxt)) {
+                        let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                        return if !base_r1.is_finite() || !ov.is_finite() {
+                            f64::INFINITY
+                        } else {
+                            base_r1.max(ov)
+                        };
+                    }
+                }
+                base_r1
+            };
+            let can_early_break =
+                !shared && prefix_f.is_finite() && max_out_curr.is_finite() && floor_break > 0.0;
+            let mut pop_ticks = 0u32;
+            for e in base_in_u {
+                pop_ticks = pop_ticks.wrapping_add(1);
+                if (pop_ticks & 127) == 0
+                    && (ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                        || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                        || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
+                {
+                    out.clear();
+                    return false;
+                }
+                let base_r2 = e.span.ub1_f64;
+                if can_early_break
+                    && base_r2.is_finite()
+                    && should_prune(
+                        mul_ub_admissible(prefix_f, mul_ub_admissible(max_out_curr, base_r2)),
+                        floor_break,
+                    )
+                {
+                    break;
+                }
+                let nxt = e.from;
+                let r1 = exact_r1(nxt);
+                if r1 <= 0.0 {
+                    continue;
+                }
+                let tail_ub = if target_has_in_ov && ctx.has_out_ov(nxt) {
+                    if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(nxt, target_u)) {
+                        let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                        if !base_r2.is_finite() || !ov.is_finite() {
+                            f64::INFINITY
+                        } else {
+                            base_r2.max(ov)
+                        }
+                    } else {
+                        base_r2
+                    }
+                } else {
+                    base_r2
+                };
+                if tail_ub <= 0.0 {
+                    continue;
+                }
+                let upper = mul_ub_admissible(r1, tail_ub);
+                if shared || !should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
+                    out.push((nxt, upper, tail_ub));
+                }
+            }
+            if let Some(in_gs) = ctx.in_ov_groups_by_token.get(&target_u) {
+                for &g_idx in in_gs {
+                    let g = &ctx.pair_groups[g_idx];
+                    let nxt = g.from;
+                    let r1 = exact_r1(nxt);
+                    if r1 <= 0.0 {
+                        continue;
+                    }
+                    let base_r2 = ctx.table.pair_ub1_exact(nxt, target_u);
+                    let ov = g.top_ub_f64;
+                    let tail_ub = if !base_r2.is_finite() || !ov.is_finite() {
+                        f64::INFINITY
+                    } else {
+                        base_r2.max(ov)
+                    };
+                    if tail_ub <= 0.0 {
+                        continue;
+                    }
+                    let upper = mul_ub_admissible(r1, tail_ub);
+                    if shared || !should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
+                        out.push((nxt, upper, tail_ub));
+                    }
+                }
+            }
+            if ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+            {
+                out.clear();
+                return false;
+            }
+            out.sort_unstable_by(|a, b| cmp_ub_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+            out.dedup_by_key(|e| e.0);
+            return true;
+        }
+    }
+
+    let ub2_u = ctx.ub2_by_target.get(&target_u);
+    let shared_forbid_curr_at_rem3 = !ctx.allow_repeated_tokens
+        && (!ctx.allow_protocol_repeats || !ctx.token_has_in_proto(curr));
+
+    let max_tail = match rem - 1 {
+        1 => ctx.frame_max_in_ub1(target_u),
+        2 => ub2_u.map_or(0.0, |u2| {
+            if u2.max_ub2.is_finite() && u2.max_ub2 > 0.0 {
+                // Absorb 1 f32 ULP (`to_f32_upper` on Ub2Entry) with >100x safety margin.
+                mul_ub_admissible(u2.max_ub2, 1.0 + 1e-5)
+            } else {
+                u2.max_ub2
+            }
+        }),
+        3 => deep_u.max_ub3,
+        4 => deep_u.max_ub4,
+        _ => f64::INFINITY,
+    };
+    if max_tail <= 0.0 {
+        return true;
+    }
+
+    let next_tail_ub = |nxt: u32| -> f64 {
+        match rem - 1 {
+            1 => ctx.frame_ub1(nxt, target_u),
+            2 => ub2_u.map_or(0.0, |u2| {
+                let forbid_curr = if shared {
+                    shared_forbid_curr_at_rem3
+                } else {
+                    !ctx.allow_repeated_tokens
+                        && (!ctx.allow_protocol_repeats
+                            || (!entering_is_proto && !ctx.token_has_out_proto(nxt)))
+                };
+                if forbid_curr {
+                    u2.get_avoiding(ctx, nxt, curr)
+                } else {
+                    u2.get_any(ctx, nxt)
+                }
+            }),
+            3 => deep_u.eff_ub3(ctx.table, nxt),
+            4 => deep_u.eff_ub4(ctx.table, nxt),
+            _ => f64::INFINITY,
+        }
+    };
+
+    let mut add = |nxt: u32, r1: f64| {
+        if r1 <= 0.0 {
+            return;
+        }
+        let tail_ub = next_tail_ub(nxt);
+        if tail_ub <= 0.0 {
+            return;
+        }
+        let upper = mul_ub_admissible(r1, tail_ub);
+        if shared || !should_prune(mul_ub_admissible(prefix_f, upper), floor_break) {
+            out.push((nxt, upper, tail_ub));
+        }
+    };
+
+    let can_early_break =
+        !shared && prefix_f.is_finite() && max_tail.is_finite() && floor_break > 0.0;
+    let mut pop_ticks = 0u32;
+    for e in ctx.table.live_out_pairs_of(curr) {
+        pop_ticks = pop_ticks.wrapping_add(1);
+        if (pop_ticks & 127) == 0
+            && (ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
+        {
+            out.clear();
+            return false;
+        }
+        let base_r1 = e.span.ub1_f64;
+        if can_early_break
+            && base_r1.is_finite()
+            && should_prune(
+                mul_ub_admissible(prefix_f, mul_ub_admissible(base_r1, max_tail)),
+                floor_break,
+            )
+        {
+            // Safe admissible early break on descending-sorted base edges; outgoing overlay edges
+            // from `curr` are handled independently in the `out_ov_groups_by_token` loop below.
+            break;
+        }
+        let r1 = if curr_has_out_ov && ctx.has_in_ov(e.to) {
+            if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(curr, e.to)) {
+                let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                if !base_r1.is_finite() || !ov.is_finite() {
+                    f64::INFINITY
+                } else {
+                    base_r1.max(ov)
+                }
+            } else {
+                base_r1
+            }
+        } else {
+            base_r1
+        };
+        add(e.to, r1);
+    }
+    for &m in ctx.out_ov_dead_ends {
+        if let Some(sp) = ctx.table.pair_span(curr, m) {
+            let base_r1 = sp.ub1_f64;
+            let r1 = if curr_has_out_ov && ctx.has_in_ov(m) {
+                if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(curr, m)) {
+                    let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                    if !base_r1.is_finite() || !ov.is_finite() {
+                        f64::INFINITY
+                    } else {
+                        base_r1.max(ov)
+                    }
+                } else {
+                    base_r1
+                }
+            } else {
+                base_r1
+            };
+            add(m, r1);
+        }
+    }
+    if let Some(groups) = ctx.out_ov_groups_by_token.get(&curr) {
+        for &idx in groups {
+            let g = &ctx.pair_groups[idx];
+            let base_r1 = ctx.table.pair_ub1_exact(curr, g.to);
+            let ov = g.top_ub_f64;
+            let r1 = if !base_r1.is_finite() || !ov.is_finite() {
+                f64::INFINITY
+            } else {
+                base_r1.max(ov)
+            };
+            add(g.to, r1);
+        }
+    }
+    if ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
+        || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+        || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+    {
+        out.clear();
+        return false;
+    }
+    // Duplicate base/overlay pairs share bit-identical exact `r1`, `tail_ub`, and `upper`.
+    out.sort_unstable_by(|a, b| cmp_ub_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+    out.dedup_by_key(|e| e.0);
+    true
+}
+
+/// Exact admissible per-root 5-hop tail bound `ub5(v -> target_u) = max_{nxt ∈ out(v)} r1(v, nxt) * eff_ub4(nxt)`.
+/// Reuses (and warms) `deep_u.successors[dense_slot(v)][3]` (`rem = 5`) when `v` is a dense-out hub;
+/// computes zero-allocation direct max with admissible early break when `v` is non-dense.
+fn compute_exact_ub5_tail(
+    ctx: &ClosureQueryCtx<'_>,
+    deep_u: &DeepTargetBounds,
+    v: u32,
+    target_u: u32,
+) -> f64 {
+    if deep_u.max_ub4 <= 0.0 || !deep_u.has_ub4() {
+        return 0.0;
+    }
+    let slot = ctx.table.dense_out_slot_of(v) as usize;
+    if let Some(rows) = deep_u.successors.get(slot) {
+        let cands = rows[3].get_or_init(|| {
+            let mut out = Vec::new();
+            if !populate_deep_successors(
+                ctx, deep_u, v, target_u, 5, true, 1.0, 0.0, false, &mut out,
+            ) {
+                return Box::default();
+            }
+            let boxed = out.into_boxed_slice();
+            let _ = ctx.charge_mem(boxed.len() * std::mem::size_of::<DeepSuccessor>());
+            boxed
+        });
+        return cands.first().map_or(0.0, |c| c.1);
+    }
+
+    let mut best = 0.0_f64;
+    let max_u4 = deep_u.max_ub4;
+    let v_has_out_ov = ctx.has_out_ov(v);
+    let mut ticks = 0u32;
+    for e in ctx.table.live_out_pairs_of(v) {
+        ticks = ticks.wrapping_add(1);
+        if (ticks & 127) == 0
+            && (ctx.deadline_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                || ctx.cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)))
+        {
+            return 0.0;
+        }
+        let base_r1 = e.span.ub1_f64;
+        if best.is_finite()
+            && best > 0.0
+            && base_r1.is_finite()
+            && max_u4.is_finite()
+            && mul_ub_admissible(base_r1, max_u4) <= best
+        {
+            break;
+        }
+        let tail4 = deep_u.eff_ub4(ctx.table, e.to);
+        if tail4 <= 0.0 {
+            continue;
+        }
+        let r1 = if v_has_out_ov && ctx.has_in_ov(e.to) {
+            if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(v, e.to)) {
+                let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                if !base_r1.is_finite() || !ov.is_finite() {
+                    f64::INFINITY
+                } else {
+                    base_r1.max(ov)
+                }
+            } else {
+                base_r1
+            }
+        } else {
+            base_r1
+        };
+        let u = mul_ub_admissible(r1, tail4);
+        if !u.is_finite() {
+            return f64::INFINITY;
+        }
+        if u > best {
+            best = u;
+        }
+    }
+    for &m in ctx.out_ov_dead_ends {
+        if let Some(sp) = ctx.table.pair_span(v, m) {
+            let tail4 = deep_u.eff_ub4(ctx.table, m);
+            if tail4 <= 0.0 {
+                continue;
+            }
+            let base_r1 = sp.ub1_f64;
+            let r1 = if v_has_out_ov && ctx.has_in_ov(m) {
+                if let Some(&g_idx) = ctx.group_by_pair.get(&pair_key(v, m)) {
+                    let ov = ctx.pair_groups[g_idx].top_ub_f64;
+                    if !base_r1.is_finite() || !ov.is_finite() {
+                        f64::INFINITY
+                    } else {
+                        base_r1.max(ov)
+                    }
+                } else {
+                    base_r1
+                }
+            } else {
+                base_r1
+            };
+            let u = mul_ub_admissible(r1, tail4);
+            if !u.is_finite() {
+                return f64::INFINITY;
+            }
+            if u > best {
+                best = u;
+            }
+        }
+    }
+    if let Some(groups) = ctx.out_ov_groups_by_token.get(&v) {
+        for &idx in groups {
+            let g = &ctx.pair_groups[idx];
+            let tail4 = deep_u.eff_ub4(ctx.table, g.to);
+            if tail4 <= 0.0 {
+                continue;
+            }
+            let base_r1 = ctx.table.pair_ub1_exact(v, g.to);
+            let ov = g.top_ub_f64;
+            let r1 = if !base_r1.is_finite() || !ov.is_finite() {
+                f64::INFINITY
+            } else {
+                base_r1.max(ov)
+            };
+            let u = mul_ub_admissible(r1, tail4);
+            if !u.is_finite() {
+                return f64::INFINITY;
+            }
+            if u > best {
+                best = u;
+            }
+        }
+    }
+    best
 }
 
 /// Enumerate all overlay-anchored profitable cycles via Lossless Factored Admissible
@@ -6006,7 +7603,7 @@ fn enumerate_with_frozen_closure_slices_compute(
         if any_proto {
             ov_out_proto_tokens.insert(from);
         }
-        if top_ub_f64 > table.pair_ub1(from, to) {
+        if top_ub_f64 > table.pair_ub1_exact(from, to) {
             improved_ov_groups.push(g_idx);
         }
         if anchor_role_bit == 0 || (any_role_mask & anchor_role_bit) != 0 {
@@ -6894,7 +8491,8 @@ fn enumerate_with_frozen_closure_slices_compute(
         deep_target_order.sort_unstable_by(|a, b| cmp_ub_desc(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
         let ordered_targets: Vec<u32> = deep_target_order.into_iter().map(|(_, u)| u).collect();
 
-        let per_target_bytes = tokens_len
+        let per_target_bytes = table
+            .live_tok_count()
             .saturating_mul(if max_hops >= 6 { 16 } else { 8 })
             .max(1);
         let target_batch_size = ((mem_limit / 4) / per_target_bytes).clamp(1, 32);
@@ -6909,13 +8507,14 @@ fn enumerate_with_frozen_closure_slices_compute(
                 break;
             }
             let built_deep: Vec<(u32, DeepTargetBounds)> =
-                if eff_threads > 1 && target_chunk.len() >= 8 {
+                if eff_threads > 1 && target_chunk.len() >= 4 {
                     target_chunk
                         .par_iter()
                         .filter_map(|&u| {
                             let u2 = ub2_by_target.get(&u)?;
                             let d = DeepTargetBounds::build(
                                 table,
+                                u,
                                 u2,
                                 &pair_groups,
                                 &group_by_pair,
@@ -6939,6 +8538,7 @@ fn enumerate_with_frozen_closure_slices_compute(
                             let u2 = ub2_by_target.get(&u)?;
                             let d = DeepTargetBounds::build(
                                 table,
+                                u,
                                 u2,
                                 &pair_groups,
                                 &group_by_pair,
@@ -6971,29 +8571,115 @@ fn enumerate_with_frozen_closure_slices_compute(
                     .cancel_flag
                     .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
             {
-                let mut max_ub3_by_u: FxHashMap<u32, f64> = FxHashMap::default();
-                let mut max_ub4_by_u: FxHashMap<u32, f64> = FxHashMap::default();
-                for (&u, d) in &batch_deep {
-                    let m3 = d.ub3.iter().copied().fold(0.0_f64, |acc, v| {
-                        if !v.is_finite() {
-                            f64::INFINITY
-                        } else {
-                            acc.max(v)
-                        }
-                    });
-                    max_ub3_by_u.insert(u, m3);
-                    if let Some(ref u4) = d.ub4 {
-                        let m4 = u4.iter().copied().fold(0.0_f64, |acc, v| {
-                            if !v.is_finite() {
-                                f64::INFINITY
-                            } else {
-                                acc.max(v)
+                // Executes a descending exact-UB list of `(task_ub, g_idx, deep_hops)` tasks with
+                // small initial seed batches (`2 -> 4 -> 16`) so the highest-UB roots immediately
+                // merge and tighten `shared_floors[3]` before lower-UB tail tasks execute.
+                let mut run_deep_tasks =
+                    |tasks: &[(f64, usize, usize)],
+                     deadline_hit: &mut bool,
+                     merged_buckets: &mut [FxHashMap<Vec<u32>, KeptCycleEntry>; HOP_BUCKET_COUNT]| {
+                        let mut cursor = 0usize;
+                        while cursor < tasks.len()
+                            && !*deadline_hit
+                            && !overlay
+                                .cancel_flag
+                                .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                        {
+                            let cur_floor =
+                                ctx.float_break_threshold.max(if max_results_cap.is_some() {
+                                    ctx.shared_floor(3) * TOP_K_FLOOR_MARGIN
+                                } else {
+                                    0.0
+                                });
+                            if should_prune(tasks[cursor].0, cur_floor) {
+                                break;
                             }
-                        });
-                        max_ub4_by_u.insert(u, m4);
-                    }
-                }
-                let mut deep_tasks: Vec<(f64, usize, usize)> = Vec::new();
+                            let batch_size = if cursor == 0 {
+                                2
+                            } else if cursor < 6 {
+                                4
+                            } else {
+                                16
+                            };
+                            let end = (cursor + batch_size).min(tasks.len());
+                            let slice = &tasks[cursor..end];
+                            if eff_threads > 1 && slice.len() >= 2 {
+                                let locals: Vec<LocalClosureCollector<'_>> = slice
+                                    .par_iter()
+                                    .fold(
+                                        || LocalClosureCollector::new(&ctx),
+                                        |mut local, &(task_ub, g_idx, h)| {
+                                            if !local.local_deadline_hit
+                                                && !should_prune(
+                                                    task_ub,
+                                                    local.break_floor_for_hops(h),
+                                                )
+                                            {
+                                                if let Some(deep_u) =
+                                                    batch_deep.get(&pair_groups[g_idx].from)
+                                                {
+                                                    local.run_deep_hops_group(g_idx, h, deep_u);
+                                                }
+                                            }
+                                            local
+                                        },
+                                    )
+                                    .collect();
+                                for local in locals {
+                                    merge_collector(
+                                        local,
+                                        &mut total_expanded,
+                                        &mut total_joins,
+                                        deadline_hit,
+                                        merged_buckets,
+                                        &mut merged_keys,
+                                        &mut merged_uncapped,
+                                    );
+                                }
+                            } else {
+                                let mut local_deep = LocalClosureCollector::new(&ctx);
+                                for &(task_ub, g_idx, h) in slice {
+                                    if local_deep.local_deadline_hit {
+                                        break;
+                                    }
+                                    if should_prune(task_ub, local_deep.break_floor_for_hops(h)) {
+                                        break;
+                                    }
+                                    if let Some(deep_u) = batch_deep.get(&pair_groups[g_idx].from)
+                                    {
+                                        local_deep.run_deep_hops_group(g_idx, h, deep_u);
+                                    }
+                                }
+                                merge_collector(
+                                    local_deep,
+                                    &mut total_expanded,
+                                    &mut total_joins,
+                                    deadline_hit,
+                                    merged_buckets,
+                                    &mut merged_keys,
+                                    &mut merged_uncapped,
+                                );
+                            }
+                            if max_results_cap.is_some() {
+                                publish_merged_floor(3, ctx.bucket_cap(3), merged_buckets);
+                            }
+                            cursor = end;
+                        }
+                        if max_results_cap.is_some() {
+                            publish_merged_floor(3, ctx.bucket_cap(3), merged_buckets);
+                        }
+                    };
+
+                // Stage 4A (Fix 3D — 5-Hop First Anti-Starvation Seed):
+                // Score ALL `deep_hops == 5` tasks by exact `eff_ub4(g.to)` and execute the top
+                // seed wave FIRST, calling `publish_merged_floor(3, ...)` BEFORE ANY 6-hop task!
+                // (When `max_hops == 5`, execute ALL `tasks_5` directly.)
+                let cur_floor5 = ctx.float_break_threshold.max(if max_results_cap.is_some() {
+                    ctx.shared_floor(3) * TOP_K_FLOOR_MARGIN
+                } else {
+                    0.0
+                });
+                let mut tasks_5: Vec<(f64, usize, usize)> = Vec::new();
                 for &u in target_chunk {
                     let Some(d) = batch_deep.get(&u) else {
                         continue;
@@ -7001,113 +8687,132 @@ fn enumerate_with_frozen_closure_slices_compute(
                     let Some(g_list) = roots_by_src.get(&u) else {
                         continue;
                     };
-                    for deep_hops in 5..=max_hops {
-                        for &g_idx in g_list {
-                            let g = &pair_groups[g_idx];
-                            let tail_ub = if deep_hops == 5 {
-                                match d.ub4.as_ref().and_then(|u4| u4.get(g.to as usize).copied()) {
-                                    Some(v4) => v4,
-                                    None => {
-                                        let m3 = max_ub3_by_u.get(&u).copied().unwrap_or(0.0);
-                                        mul_ub_admissible(ctx.frame_max_any_out_ub1(g.to), m3)
-                                    }
-                                }
-                            } else {
-                                let m4 = max_ub4_by_u.get(&u).copied().unwrap_or(0.0);
-                                mul_ub_admissible(ctx.frame_max_any_out_ub1(g.to), m4)
-                            };
-                            if tail_ub <= 0.0 {
-                                continue;
-                            }
-                            let task_ub = mul_ub_admissible(g.root_top_ub_f64, tail_ub);
-                            if should_prune(task_ub, ctx.float_break_threshold) {
-                                continue;
-                            }
-                            deep_tasks.push((task_ub, g_idx, deep_hops));
+                    for &g_idx in g_list {
+                        let g = &pair_groups[g_idx];
+                        let tail_ub = if d.has_ub4() {
+                            d.eff_ub4(table, g.to)
+                        } else {
+                            mul_ub_admissible(ctx.frame_max_any_out_ub1(g.to), d.max_ub3)
+                        };
+                        if tail_ub <= 0.0 {
+                            continue;
                         }
+                        let task_ub = mul_ub_admissible(g.root_top_ub_f64, tail_ub);
+                        if should_prune(task_ub, cur_floor5) {
+                            continue;
+                        }
+                        tasks_5.push((task_ub, g_idx, 5));
                     }
                 }
-                deep_tasks.sort_unstable_by(|a, b| {
-                    cmp_ub_desc(a.0, b.0)
-                        .then_with(|| a.2.cmp(&b.2))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
+                tasks_5.sort_unstable_by(|a, b| cmp_ub_desc(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+                let h5_seed_n = if max_hops >= 6 {
+                    tasks_5.len().min(4)
+                } else {
+                    tasks_5.len()
+                };
+                if h5_seed_n > 0 {
+                    run_deep_tasks(&tasks_5[..h5_seed_n], &mut deadline_hit, &mut merged_buckets);
+                }
 
-                let mut cursor = 0usize;
-                while cursor < deep_tasks.len()
+                // Stage 4B (Fix 3D — Exact Per-Root `ub5(g.to -> u)` + Exact-UB Unified Queue):
+                // Compute exact admissible `ub5(g.to -> u)` for `deep_hops == 6` against the
+                // already-tightened `shared_floors[3]` (reusing/warming `deep_u.successors[slot][3]`),
+                // then merge remaining `tasks_5[h5_seed_n..]` + surviving `tasks_6` sorted strictly
+                // descending by exact `task_ub` (`5-hop` tie-breaking before `6-hop`)!
+                // Highest-UB roots (whether 5-hop OR 6-hop) immediately tighten `shared_floors[3]`
+                // in the very first 2-task batch and prune all weaker 5-hop & 6-hop tasks losslessly!
+                if max_hops >= 6
                     && !deadline_hit
+                    && !memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
                     && !overlay
                         .cancel_flag
                         .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
                 {
-                    let cur_floor = ctx.float_break_threshold.max(if max_results_cap.is_some() {
+                    let cur_floor6 = ctx.float_break_threshold.max(if max_results_cap.is_some() {
                         ctx.shared_floor(3) * TOP_K_FLOOR_MARGIN
                     } else {
                         0.0
                     });
-                    if should_prune(deep_tasks[cursor].0, cur_floor) {
-                        break;
+                    let mut raw_6_cands: Vec<(u32, usize)> = Vec::new();
+                    for &u in target_chunk {
+                        let Some(d) = batch_deep.get(&u) else {
+                            continue;
+                        };
+                        if d.max_ub4 <= 0.0 {
+                            continue;
+                        }
+                        let Some(g_list) = roots_by_src.get(&u) else {
+                            continue;
+                        };
+                        for &g_idx in g_list {
+                            let g = &pair_groups[g_idx];
+                            // Fast O(1) pre-screen before computing exact `ub5(g.to -> u)`.
+                            let loose_tail =
+                                mul_ub_admissible(ctx.frame_max_any_out_ub1(g.to), d.max_ub4);
+                            if loose_tail <= 0.0
+                                || should_prune(
+                                    mul_ub_admissible(g.root_top_ub_f64, loose_tail),
+                                    cur_floor6,
+                                )
+                            {
+                                continue;
+                            }
+                            raw_6_cands.push((u, g_idx));
+                        }
                     }
-                    let batch_size = if cursor == 0 { 8 } else { 16 };
-                    let end = (cursor + batch_size).min(deep_tasks.len());
-                    let slice = &deep_tasks[cursor..end];
-                    if eff_threads > 1 && slice.len() >= 2 {
-                        let locals: Vec<LocalClosureCollector<'_>> = slice
-                            .par_iter()
-                            .fold(
-                                || LocalClosureCollector::new(&ctx),
-                                |mut local, &(task_ub, g_idx, h)| {
-                                    if !local.local_deadline_hit
-                                        && !should_prune(task_ub, local.break_floor_for_hops(h))
-                                    {
-                                        if let Some(deep_u) =
-                                            batch_deep.get(&pair_groups[g_idx].from)
-                                        {
-                                            local.run_deep_hops_group(g_idx, h, deep_u);
-                                        }
+
+                    let mut remaining_tasks: Vec<(f64, usize, usize)> =
+                        if eff_threads > 1 && raw_6_cands.len() >= 4 {
+                            raw_6_cands
+                                .par_iter()
+                                .filter_map(|&(u, g_idx)| {
+                                    let d = batch_deep.get(&u)?;
+                                    let g = &pair_groups[g_idx];
+                                    let tail_ub5 = compute_exact_ub5_tail(&ctx, d, g.to, u);
+                                    if tail_ub5 <= 0.0 {
+                                        return None;
                                     }
-                                    local
-                                },
-                            )
-                            .collect();
-                        for local in locals {
-                            merge_collector(
-                                local,
-                                &mut total_expanded,
-                                &mut total_joins,
-                                &mut deadline_hit,
-                                &mut merged_buckets,
-                                &mut merged_keys,
-                                &mut merged_uncapped,
-                            );
-                        }
-                    } else {
-                        let mut local_deep = LocalClosureCollector::new(&ctx);
-                        for &(task_ub, g_idx, h) in slice {
-                            if local_deep.local_deadline_hit {
-                                break;
-                            }
-                            if should_prune(task_ub, local_deep.break_floor_for_hops(h)) {
-                                break;
-                            }
-                            if let Some(deep_u) = batch_deep.get(&pair_groups[g_idx].from) {
-                                local_deep.run_deep_hops_group(g_idx, h, deep_u);
-                            }
-                        }
-                        merge_collector(
-                            local_deep,
-                            &mut total_expanded,
-                            &mut total_joins,
-                            &mut deadline_hit,
-                            &mut merged_buckets,
-                            &mut merged_keys,
-                            &mut merged_uncapped,
-                        );
+                                    let task_ub = mul_ub_admissible(g.root_top_ub_f64, tail_ub5);
+                                    if should_prune(task_ub, cur_floor6) {
+                                        return None;
+                                    }
+                                    Some((task_ub, g_idx, 6))
+                                })
+                                .collect()
+                        } else {
+                            raw_6_cands
+                                .iter()
+                                .filter_map(|&(u, g_idx)| {
+                                    let d = batch_deep.get(&u)?;
+                                    let g = &pair_groups[g_idx];
+                                    let tail_ub5 = compute_exact_ub5_tail(&ctx, d, g.to, u);
+                                    if tail_ub5 <= 0.0 {
+                                        return None;
+                                    }
+                                    let task_ub = mul_ub_admissible(g.root_top_ub_f64, tail_ub5);
+                                    if should_prune(task_ub, cur_floor6) {
+                                        return None;
+                                    }
+                                    Some((task_ub, g_idx, 6))
+                                })
+                                .collect()
+                        };
+                    if deadline_hit_flag.load(AtomicOrdering::Relaxed) {
+                        deadline_hit = true;
                     }
-                    if max_results_cap.is_some() {
-                        publish_merged_floor(3, ctx.bucket_cap(3), &mut merged_buckets);
+                    if !deadline_hit {
+                        for &t5 in &tasks_5[h5_seed_n..] {
+                            if !should_prune(t5.0, cur_floor6) {
+                                remaining_tasks.push(t5);
+                            }
+                        }
+                        remaining_tasks.sort_unstable_by(|a, b| {
+                            cmp_ub_desc(a.0, b.0)
+                                .then_with(|| a.2.cmp(&b.2))
+                                .then_with(|| a.1.cmp(&b.1))
+                        });
+                        run_deep_tasks(&remaining_tasks, &mut deadline_hit, &mut merged_buckets);
                     }
-                    cursor = end;
                 }
             }
 
@@ -7352,13 +9057,9 @@ impl<'a> LocalClosureCollector<'a> {
         }
         let eff_p01 = if exact_only { f64::INFINITY } else { p01 };
         let tail_ub = if total_hops == 5 {
-            deep_u.ub3.get(v as usize).copied().unwrap_or(0.0)
+            deep_u.eff_ub3(ctx.table, v)
         } else {
-            deep_u
-                .ub4
-                .as_ref()
-                .and_then(|u4| u4.get(v as usize).copied())
-                .unwrap_or(0.0)
+            deep_u.eff_ub4(ctx.table, v)
         };
         if tail_ub <= 0.0
             || should_prune(
@@ -7564,13 +9265,9 @@ impl<'a> LocalClosureCollector<'a> {
             return;
         }
         let tail_ub = if total_hops == 5 {
-            deep_u.ub3.get(v as usize).copied().unwrap_or(0.0)
+            deep_u.eff_ub3(ctx.table, v)
         } else {
-            deep_u
-                .ub4
-                .as_ref()
-                .and_then(|u4| u4.get(v as usize).copied())
-                .unwrap_or(0.0)
+            deep_u.eff_ub4(ctx.table, v)
         };
         if tail_ub <= 0.0 {
             return;
@@ -7715,7 +9412,6 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
         return Ok((stats, Vec::new()));
     }
 
-    let tokens_len = table.tokens_len;
     let mem_limit = params.memory_limit_bytes.max(1);
     let mem_used = AtomicUsize::new(0);
     let memory_limit_hit_flag = AtomicBool::new(false);
@@ -8032,7 +9728,8 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                     for (idx, p) in pairs.iter().enumerate() {
                         pairs_by_u.entry(p.u).or_default().push(idx);
                     }
-                    let per_target_bytes = tokens_len
+                    let per_target_bytes = table
+                        .live_tok_count()
                         .saturating_mul(if max_hops >= 6 { 16 } else { 8 })
                         .max(1);
                     let target_batch = ((mem_limit / 4) / per_target_bytes).clamp(1, 32);
@@ -8052,6 +9749,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                             };
                             if let Some(d) = DeepTargetBounds::build(
                                 table,
+                                u,
                                 u2,
                                 &empty_groups,
                                 &empty_group_by_pair,
@@ -8073,23 +9771,22 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                         if deadline_hit_flag.load(AtomicOrdering::Relaxed) {
                             deadline_hit = true;
                         }
-                        if !deadline_hit
-                            && !memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
-                            && !params
-                                .cancel_flag
-                                .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
-                        {
-                            let mut chunk_tasks: Vec<(usize, usize)> = Vec::new();
+                        for deep_h in 5..=max_hops {
+                            if deadline_hit
+                                || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                                || params
+                                    .cancel_flag
+                                    .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                            {
+                                break;
+                            }
+                            let mut chunk_tasks: Vec<usize> = Vec::new();
                             for &u in u_chunk {
                                 if !batch_deep.contains_key(&u) {
                                     continue;
                                 }
                                 if let Some(p_idxs) = pairs_by_u.get(&u) {
-                                    for deep_h in 5..=max_hops {
-                                        for &pi in p_idxs {
-                                            chunk_tasks.push((pi, deep_h));
-                                        }
-                                    }
+                                    chunk_tasks.extend_from_slice(p_idxs);
                                 }
                             }
                             let locals: Vec<LocalClosureCollector<'_>> =
@@ -8098,7 +9795,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                                         .par_iter()
                                         .fold(
                                             || LocalClosureCollector::new(&ctx),
-                                            |mut local, &(pi, deep_h)| {
+                                            |mut local, &pi| {
                                                 if !local.local_deadline_hit {
                                                     let p = &pairs[pi];
                                                     if let Some(deep_u) = batch_deep.get(&p.u) {
@@ -8122,7 +9819,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                                         .collect()
                                 } else {
                                     let mut local = LocalClosureCollector::new(&ctx);
-                                    for &(pi, deep_h) in &chunk_tasks {
+                                    for &pi in &chunk_tasks {
                                         if local.local_deadline_hit {
                                             break;
                                         }
@@ -8359,7 +10056,8 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                     entry.push(idx);
                 }
                 let ctx = build_ctx!(&ub2_by_target);
-                let per_target_bytes = tokens_len
+                let per_target_bytes = table
+                    .live_tok_count()
                     .saturating_mul(if max_hops >= 6 { 16 } else { 8 })
                     .max(1);
                 let target_batch = ((mem_limit / 4) / per_target_bytes).clamp(1, 16);
@@ -8379,6 +10077,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                         };
                         if let Some(d) = DeepTargetBounds::build(
                             table,
+                            u,
                             u2,
                             &empty_groups,
                             &empty_group_by_pair,
@@ -8400,23 +10099,22 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                     if deadline_hit_flag.load(AtomicOrdering::Relaxed) {
                         deadline_hit = true;
                     }
-                    if !deadline_hit
-                        && !memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
-                        && !params
-                            .cancel_flag
-                            .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
-                    {
-                        let mut tasks: Vec<(usize, usize)> = Vec::new();
+                    for deep_h in 5..=max_hops {
+                        if deadline_hit
+                            || memory_limit_hit_flag.load(AtomicOrdering::Relaxed)
+                            || params
+                                .cancel_flag
+                                .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                        {
+                            break;
+                        }
+                        let mut tasks: Vec<usize> = Vec::new();
                         for &u in u_chunk {
                             if !batch_deep.contains_key(&u) {
                                 continue;
                             }
                             if let Some(s_idxs) = batch_by_u.get(&u) {
-                                for deep_h in 5..=max_hops {
-                                    for &si in s_idxs {
-                                        tasks.push((si, deep_h));
-                                    }
-                                }
+                                tasks.extend_from_slice(s_idxs);
                             }
                         }
                         let deep_locals: Vec<LocalClosureCollector<'_>> =
@@ -8425,7 +10123,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                                     .par_iter()
                                     .fold(
                                         || LocalClosureCollector::new(&ctx),
-                                        |mut local, &(si, deep_h)| {
+                                        |mut local, &si| {
                                             if !local.local_deadline_hit {
                                                 let s = &deep_seed_candidates[si];
                                                 if let Some(deep_u) = batch_deep.get(&s.u) {
@@ -8440,7 +10138,7 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute(
                                     .collect()
                             } else {
                                 let mut local = LocalClosureCollector::new(&ctx);
-                                for &(si, deep_h) in &tasks {
+                                for &si in &tasks {
                                     if local.local_deadline_hit {
                                         break;
                                     }
@@ -8657,7 +10355,12 @@ fn prepare_4hop_group(
         let v_out_row = ctx.table.dense_out_row(v);
         let mut try_m1 = |m1: u32| {
             let base_span = if let Some(row) = v_out_row {
-                let idx = row[m1 as usize];
+                let m1_lid = ctx.table.live_tok_id(m1);
+                let idx = if m1_lid != u32::MAX {
+                    row[m1_lid as usize]
+                } else {
+                    u32::MAX
+                };
                 if idx != u32::MAX {
                     Some(ctx.table.out_pairs[idx as usize].span)
                 } else {
@@ -11757,7 +13460,7 @@ mod tests {
         let mem_limit_hit = AtomicBool::new(false);
         let mem_used = AtomicUsize::new(0);
 
-        // Drain pools cleanly and compute cold reference `DeepTargetBounds` for targets 0, 1, 5.
+        // Drain pools cleanly and compute cold reference `DeepTargetBounds` vs uncached brute-force reference.
         DEEP_BOUNDS_F64_POOL.with(|c| c.borrow_mut().clear());
         if let Some(shared) = DEEP_BOUNDS_F64_SHARED_POOL.get() {
             if let Ok(mut g) = shared.lock() {
@@ -11782,8 +13485,17 @@ mod tests {
                 &mem_limit_hit,
             )
             .expect("ub2");
+            let (ref_u3, ref_u4_opt) = DeepTargetBounds::build_uncached_reference(
+                &table,
+                &ub2,
+                &empty_groups,
+                &empty_in_ov,
+                true,
+            );
+            let ref_u4 = ref_u4_opt.expect("ref ub4");
             let d = DeepTargetBounds::build(
                 &table,
+                target,
                 &ub2,
                 &empty_groups,
                 &empty_group_by_pair,
@@ -11798,22 +13510,28 @@ mod tests {
                 &mem_limit_hit,
             )
             .expect("cold deep bounds");
-            let ub3_bits: Vec<u64> = d.ub3.iter().map(|v| v.to_bits()).collect();
-            let ub4_bits: Vec<u64> = d
-                .ub4
-                .as_ref()
-                .expect("ub4 present")
-                .iter()
-                .map(|v| v.to_bits())
-                .collect();
+            let ub3_bits: Vec<u64> = (0..n).map(|t| d.eff_ub3(&table, t as u32).to_bits()).collect();
+            let ub4_bits: Vec<u64> = (0..n).map(|t| d.eff_ub4(&table, t as u32).to_bits()).collect();
+            for t in 0..n {
+                assert!(
+                    d.eff_ub3(&table, t as u32) >= ref_u3[t],
+                    "target {target} tok {t}: eff_ub3 < ref_ub3"
+                );
+                assert!(
+                    d.eff_ub4(&table, t as u32) >= ref_u4[t],
+                    "target {target} tok {t}: eff_ub4 < ref_ub4"
+                );
+            }
             assert!(ub3_bits.iter().any(|&b| b != 0), "expected non-zero ub3 for target {target}");
             assert!(ub4_bits.iter().any(|&b| b != 0), "expected non-zero ub4 for target {target}");
             ref_bounds.push((target, ub3_bits, ub4_bits));
         }
 
         // Poison the thread-local pool with dirty buffers of smaller, exact, and larger lengths
-        // containing NaN, INFINITY, f64::MAX, -0.0, and arbitrary positive floats!
-        let mut big_dirty = vec![f64::NAN; n + 17];
+        // containing NaN, INFINITY, f64::MAX, -0.0, and arbitrary positive floats, and verify
+        // `DeltaBuilder::promote_to_dense` reuses pooled capacity cleanly with bit-identical results!
+        let live_n = table.live_tok_count();
+        let mut big_dirty = vec![f64::NAN; live_n + 17];
         big_dirty[0] = f64::INFINITY;
         big_dirty[1] = -0.0_f64;
         big_dirty[2] = 987_654.321_f64;
@@ -11821,13 +13539,27 @@ mod tests {
         DEEP_BOUNDS_F64_POOL.with(|c| {
             let mut pool = c.borrow_mut();
             pool.clear();
-            pool.push(vec![f64::MAX; n.saturating_sub(3)]);
-            pool.push(vec![-0.0_f64; n]);
+            pool.push(vec![f64::MAX; live_n.saturating_sub(3)]);
+            pool.push(vec![-0.0_f64; live_n]);
             pool.push(big_dirty);
         });
-
-        // Rebuild across multiple rounds so buffers cycle through `Drop` -> `DEEP_BOUNDS_F64_POOL` -> reuse!
         let mut saw_reused_poisoned_cap = false;
+        {
+            let mut db = DeltaBuilder::new();
+            db.promote_to_dense(&table, &vec![0.0; live_n]);
+            if let DeltaBuilder::Dense { ref live_vals, .. } = db {
+                if live_vals.capacity() >= poisoned_cap {
+                    saw_reused_poisoned_cap = true;
+                }
+                assert!(live_vals.as_slice().iter().all(|&v| v == 0.0));
+            }
+        }
+        assert!(
+            saw_reused_poisoned_cap,
+            "expected DeltaBuilder::promote_to_dense to genuinely reuse pooled Vec<f64> capacity"
+        );
+
+        // Rebuild across multiple rounds so cached `BaseDeepTargetBounds` is exercised across frames!
         for _round in 0..3 {
             for (target, ref_ub3, ref_ub4) in &ref_bounds {
                 let ub2 = FrameUb2::build(
@@ -11848,6 +13580,7 @@ mod tests {
                 .expect("ub2");
                 let d = DeepTargetBounds::build(
                     &table,
+                    *target,
                     &ub2,
                     &empty_groups,
                     &empty_group_by_pair,
@@ -11861,38 +13594,21 @@ mod tests {
                     64 * 1024 * 1024,
                     &mem_limit_hit,
                 )
-                .expect("reused deep bounds");
-                if d.ub3.capacity() >= poisoned_cap
-                    || d.ub4
-                        .as_ref()
-                        .is_some_and(|u4| u4.capacity() >= poisoned_cap)
-                {
-                    saw_reused_poisoned_cap = true;
-                }
-                let got_ub3: Vec<u64> = d.ub3.iter().map(|v| v.to_bits()).collect();
-                let got_ub4: Vec<u64> = d
-                    .ub4
-                    .as_ref()
-                    .expect("ub4 present")
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect();
+                .expect("cached deep bounds");
+                let got_ub3: Vec<u64> = (0..n).map(|t| d.eff_ub3(&table, t as u32).to_bits()).collect();
+                let got_ub4: Vec<u64> = (0..n).map(|t| d.eff_ub4(&table, t as u32).to_bits()).collect();
                 assert_eq!(
                     &got_ub3, ref_ub3,
-                    "reused TL buffer ub3 must be 100% bit-identical for target {target}"
+                    "cached base deep bounds ub3 must be 100% bit-identical for target {target}"
                 );
                 assert_eq!(
                     &got_ub4, ref_ub4,
-                    "reused TL buffer ub4 must be 100% bit-identical for target {target}"
+                    "cached base deep bounds ub4 must be 100% bit-identical for target {target}"
                 );
             }
         }
-        assert!(
-            saw_reused_poisoned_cap,
-            "expected DeepTargetBounds::build to genuinely reuse pooled Vec<f64> capacity"
-        );
 
-        // End-to-end 5-hop & 6-hop cycle parity across cold vs warm/reused pools (1 thread & hot_pool_threads)!
+        // End-to-end 5-hop & 6-hop cycle parity across cold vs warm/cached base bounds (1 thread & hot_pool_threads)!
         let run_overlay_threads = |threads: u32| -> Vec<(Vec<usize>, BigUint, BigUint)> {
             let indices = [0u32, 7u32];
             let has_value = [1u8, 1u8];
@@ -11956,5 +13672,649 @@ mod tests {
         let warm_mt = run_overlay_threads(hot_pool_threads() as u32);
         assert_eq!(warm_1t, cold_cycles, "warm 1-thread 5–6 hop cycles must be bit-identical");
         assert_eq!(warm_mt, cold_cycles, "warm multi-thread 5–6 hop cycles must be bit-identical");
+    }
+
+    #[test]
+    fn c8_fix3a_compact_live_tok_id_restores_dense_cap_32_on_70k_catalog() {
+        // 70,000 interned tokens (> 65,536, where old `tokens_len`-indexed code forced `dense_cap = 0`!),
+        // with only 120 live quoted tokens and 34 hubs having out_deg >= 16 and in_deg >= 16.
+        let total_tokens = 70_000usize;
+        let token_names: Vec<String> = (0..total_tokens).map(|i| format!("T{i}")).collect();
+        let token_refs: Vec<&str> = token_names.iter().map(|s| s.as_str()).collect();
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut pool_id = 1u32;
+
+        // 34 hubs (`0..34`) each with 20 outgoing and 20 incoming live edges to spoke tokens `34..120`
+        // plus inter-hub ring links creating profitable 2..=6 hop cycles.
+        for h in 0..34u32 {
+            for k in 0..20u32 {
+                let spoke = 34 + ((h * 3 + k) % 86);
+                edges.push((h, spoke, pool_id, 1_002, 1_000, Some((1_002, 1_000))));
+                pool_id += 1;
+                edges.push((spoke, h, pool_id, 999, 1_000, Some((999, 1_000))));
+                pool_id += 1;
+            }
+            let next_h = (h + 1) % 34;
+            edges.push((h, next_h, pool_id, 1_005, 1_000, Some((1_005, 1_000))));
+            pool_id += 1;
+        }
+        // Add an unquoted standby edge touching high-ID token `69_999` (no base edges for 69_999)
+        let ov_in_edge = edges.len() as u32;
+        edges.push((0, 69_999, pool_id, 1_000, 1_000, None));
+        pool_id += 1;
+        let ov_out_edge = edges.len() as u32;
+        edges.push((69_999, 1, pool_id, 1_000, 1_000, None));
+        pool_id += 1;
+
+        let session = init_session(&edges, &token_refs, pool_id + 1, None);
+        // `ov_in_edge` and `ov_out_edge` have `val == None` (`has_value == 0` in `init_session`),
+        // so token `69_999` has ZERO base edges (`live_tok_id == u32::MAX`)!
+        let hub_list: Vec<u32> = (0..34u32).collect();
+        session
+            .build_frozen_closure_with_hops(&hub_list, true, 5)
+            .unwrap();
+        let table = session.frozen_closure().unwrap();
+
+        assert_eq!(table.tokens_len(), total_tokens);
+        assert!(
+            table.live_tok_count() <= 130,
+            "expected compact live_tok_count <= 130, got {}",
+            table.live_tok_count()
+        );
+        assert_eq!(
+            table.dense_out_hub_count(),
+            DENSE_HUB_INDEX_MAX_SLOTS,
+            "Fix 3A must restore full dense_cap = 32 on 70k-token catalog!"
+        );
+        assert_eq!(table.live_tok_id(69_999), u32::MAX);
+        assert_eq!(table.live_tok_id(50_000), u32::MAX);
+        // Unquoted tokens must cleanly return None / 0.0 with zero OOB panics.
+        assert!(table.pair_span(0, 69_999).is_none());
+        assert!(table.pair_span(69_999, 0).is_none());
+        assert_eq!(table.pair_ub1(0, 69_999), 0.0);
+        assert_eq!(table.pair_ub1(69_999, 0), 0.0);
+        let h0_in_slot = table.dense_in_slot_of(0);
+        assert_ne!(h0_in_slot, u8::MAX);
+        assert_eq!(table.dense_in_ub1_by_slot(h0_in_slot, 69_999), 0.0);
+
+        // Now activate overlay edges through standby token `69_999` (`0 -ov-> 69_999 -ov-> 1 -> 2 -> 3 -> 0`, 5-hop,
+        // and `0 -ov-> 69_999 -ov-> 1 -> 2 -> 3 -> 4 -> 0`, 6-hop) and verify 100% discovery!
+        let (ov_words, ov_offsets) = pack_u32_words(&[
+            (1_050, 1_000, Some((1_050, 1_000))),
+            (1_050, 1_000, Some((1_050, 1_000))),
+        ]);
+        let mut found = Vec::new();
+        session
+            .enumerate_with_frozen_closure_slices(
+                CompactJointOverlaySlices {
+                    indices: &[ov_in_edge, ov_out_edge],
+                    has_value: &[1, 1],
+                    val_float: &[1.05, 1.05],
+                    quote_float: &[1.05, 1.05],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 6.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: false,
+                    max_prefix_drawdown_bps: 500.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: hot_pool_threads() as u32,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    max_results: Some(224),
+                    require_overlay_edge: true,
+                    overlay_role_mask: Some(&[1, 1]),
+                    required_role_mask: 1,
+                    cancel_flag: None,
+                },
+                |path, n, d| {
+                    found.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            found.iter().any(|(p, _, _)| p.len() == 5
+                && p.contains(&(ov_in_edge as usize))
+                && p.contains(&(ov_out_edge as usize))),
+            "5-hop cycle through overlay-only standby token (live_tok_id == MAX) must be found!"
+        );
+        assert!(
+            found.iter().any(|(p, _, _)| p.len() == 6
+                && p.contains(&(ov_in_edge as usize))
+                && p.contains(&(ov_out_edge as usize))),
+            "6-hop cycle through overlay-only standby token (live_tok_id == MAX) must be found!"
+        );
+    }
+
+    #[test]
+    fn c8_fix3c_delta_bounds_admissibility_mega_in_ov_p0_03_unvalued_proto_and_overlay_only() {
+        // Construct a stress graph exercising EVERY critical Fix 3C soundness case simultaneously:
+        // - Mega-hub `M = 1` with `in_deg(M) = 270 > MEGA_IN_OV_DEG_THRESHOLD (256)` so `M -ov-> U`
+        //   enters `ub2.mega_in_ov` AND `M -ov-> X` puts `M` into `ub2.ov_patch`!
+        // - Both precomputed hub target (`U = 0`) AND non-precomputed low-degree target (`U_nonpre = 280`).
+        // - Unvalued P0-03 edge (`has_val == false`, `exact_only == true` / `f64::INFINITY` rate).
+        // - Protocol-repeat edges (`is_protocol == true`) on 5-hop and 6-hop cycles (both entering
+        //   and exiting repeated tokens) to verify Fix 3D `u2.get_avoiding(curr)` is 100% lossless!
+        // - Overlay-only standby token (`T_ov_only = 295`, 0 base edges -> `live_tok_id == u32::MAX`).
+        let num_tokens = 300usize;
+        let token_names: Vec<String> = (0..num_tokens).map(|i| format!("T{i}")).collect();
+        let token_refs: Vec<&str> = token_names.iter().map(|s| s.as_str()).collect();
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut is_proto: Vec<u8> = Vec::new();
+        let mut pool_id = 1u32;
+
+        let mut push_edge = |u: u32, v: u32, n: u32, d: u32, val: Option<(u32, u32)>, proto: bool| -> u32 {
+            let id = edges.len() as u32;
+            edges.push((u, v, pool_id, n, d, val));
+            is_proto.push(u8::from(proto));
+            pool_id += 1;
+            id
+        };
+
+        // 270 base edges into Mega-hub `M = 1` (`in_deg(1) >= 270 > 256`) + chain precursors `k -> k+1`
+        for src in 2u32..272u32 {
+            push_edge(src, 1, 1_000, 1_000, Some((1_000, 1_000)), false);
+            if src < 40 {
+                push_edge(src + 1, src, 1_001, 1_000, Some((1_001, 1_000)), false);
+            }
+        }
+        // Base paths around `U = 0`, `M = 1`, and non-precomputed target `U_np = 280`
+        let e_m_to_u = push_edge(1, 0, 995, 1_000, Some((995, 1_000)), false);
+        let e_m_to_unp = push_edge(1, 280, 990, 1_000, Some((990, 1_000)), false);
+        let e_u_to_10 = push_edge(0, 10, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(10, 11, 1_004, 1_000, Some((1_004, 1_000)), false);
+        push_edge(11, 12, 1_004, 1_000, Some((1_004, 1_000)), false);
+        push_edge(12, 13, 1_004, 1_000, Some((1_004, 1_000)), false);
+        push_edge(13, 1, 1_004, 1_000, Some((1_004, 1_000)), false);
+        // Route for non-precomputed target 280: 280 -> 281 -> 282 -> 283 -> 1 -> 280 (5-hop)
+        // and 280 -> 281 -> 282 -> 283 -> 284 -> 1 -> 280 (6-hop)
+        let e_unp_root = push_edge(280, 281, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(281, 282, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(282, 283, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(283, 1, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(283, 284, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(284, 1, 1_005, 1_000, Some((1_005, 1_000)), false);
+
+        // Overlay on `M = 1 -> 285 -> 0` so `M` enters `ub2.ov_patch` with `in_deg(M) > 256`!
+        let e_m_to_285 = push_edge(1, 285, 900, 1_000, Some((900, 1_000)), false);
+        push_edge(285, 0, 1_005, 1_000, Some((1_005, 1_000)), false);
+        // Overlay incoming into `M` (`286 -ov-> 1`) so `m2_has_ov_in == true`!
+        let e_286_to_m = push_edge(286, 1, 900, 1_000, Some((900, 1_000)), false);
+        push_edge(287, 286, 1_005, 1_000, Some((1_005, 1_000)), false);
+        push_edge(0, 287, 1_005, 1_000, Some((1_005, 1_000)), false);
+
+        // Protocol-repeat 5-hop cycle: 0 -> 20 -proto-> 21 -> 22 -> 21 -> 0 (enters repeated 21 via protocol!)
+        // and 6-hop: 0 -> 23 -> 24 -> 25 -proto-> 24 -> 26 -> 0 (exits 25 via protocol back to 24!)
+        let e_p5_0 = push_edge(0, 20, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p5_1 = push_edge(20, 21, 1_010, 1_000, Some((1_010, 1_000)), true);
+        let e_p5_2 = push_edge(21, 22, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p5_3 = push_edge(22, 21, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p5_4 = push_edge(21, 0, 1_010, 1_000, Some((1_010, 1_000)), false);
+
+        let e_p6_0 = push_edge(0, 23, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p6_1 = push_edge(23, 24, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p6_2 = push_edge(24, 25, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p6_3 = push_edge(25, 24, 1_010, 1_000, Some((1_010, 1_000)), true);
+        let e_p6_4 = push_edge(24, 26, 1_010, 1_000, Some((1_010, 1_000)), false);
+        let e_p6_5 = push_edge(26, 0, 1_010, 1_000, Some((1_010, 1_000)), false);
+
+        // Unvalued P0-03 edges (`has_value == 1`, `has_val == false`) on a 5-hop cycle `0 -> 288 -> 289 -> 290 -> 291 -> 0`
+        let e_unval_0 = push_edge(0, 288, 1_012, 1_000, Some((1_012, 1_000)), false);
+        let e_unval_1 = push_edge(288, 289, 1_012, 1_000, Some((1_012, 1_000)), false);
+        let e_unval_2 = push_edge(289, 290, 1_012, 1_000, Some((1_012, 1_000)), false);
+        let e_unval_3 = push_edge(290, 291, 1_012, 1_000, Some((1_012, 1_000)), false);
+        let e_unval_4 = push_edge(291, 0, 1_012, 1_000, Some((1_012, 1_000)), false);
+
+        // Overlay-only standby token `295` (`val == None` -> `has_value == 0` -> zero base edges!)
+        // in 5-hop `0 -> 295 -> 296 -> 297 -> 1 -> 0`
+        let e_ov_only_in = push_edge(0, 295, 1_000, 1_000, None, false);
+        let e_ov_only_out = push_edge(295, 296, 1_000, 1_000, None, false);
+        push_edge(296, 297, 1_010, 1_000, Some((1_010, 1_000)), false);
+        push_edge(297, 1, 1_010, 1_000, Some((1_010, 1_000)), false);
+
+        let session = init_session(&edges, &token_refs, pool_id + 1, Some(&is_proto));
+        // Precompute ONLY `[0, 1]` as hubs so target `280` is genuinely non-precomputed (`None` arm)!
+        session
+            .build_frozen_closure_with_hops(&[0, 1], true, 5)
+            .unwrap();
+        let table = session.frozen_closure().unwrap();
+        assert_eq!(table.live_tok_id(295), u32::MAX);
+        assert!(table.precomputed_ub2.contains_key(&0));
+        assert!(table.precomputed_ub2.contains_key(&1));
+        assert!(!table.precomputed_ub2.contains_key(&280));
+
+        // Build rich overlay pair groups exercising mega_in_ov (`e_m_to_u`, `e_m_to_unp`), mega ov_patch
+        // (`e_m_to_285`), `m2_has_ov_in` (`e_286_to_m`), overlay-only token (`e_ov_only_in/out`),
+        // and `+Inf` exact_only (`e_unval_1` with `top_ub_f64 = INFINITY`)!
+        let ov_specs: Vec<(u32, u32, f64)> = vec![
+            (1, 0, 1.04),        // mega_in_ov into precomputed target 0
+            (1, 280, 1.04),      // mega_in_ov into non-precomputed target 280
+            (1, 285, 1.08),      // mega hub in ov_patch (1 -> 285 -> 0)
+            (286, 1, 1.06),      // m2_has_ov_in into mega hub 1
+            (0, 295, 1.05),      // into overlay-only token 295
+            (295, 296, 1.05),    // out of overlay-only token 295
+            (288, 289, f64::INFINITY), // P0-03 exact_only / +Inf
+        ];
+        let mut pair_groups = Vec::new();
+        let mut group_by_pair = FxHashMap::default();
+        let mut in_ov_by_tok: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        let mut ov_max_in: FxHashMap<u32, f64> = FxHashMap::default();
+        let mut improved = Vec::new();
+        for (i, &(u, v, raw_r)) in ov_specs.iter().enumerate() {
+            let norm_r = if raw_r.is_finite() {
+                norm_rate(raw_r, table.scale_of(u), table.scale_of(v))
+            } else {
+                f64::INFINITY
+            };
+            pair_groups.push(OverlayPairGroup {
+                from: u,
+                to: v,
+                edges: vec![i],
+                top_ub_f64: norm_r,
+                root_top_ub_f64: norm_r,
+                any_role_mask: 1,
+                any_proto: false,
+            });
+            group_by_pair.insert(pair_key(u, v), i);
+            in_ov_by_tok.entry(v).or_default().push(i);
+            let mi = ov_max_in.entry(v).or_insert(0.0);
+            if !norm_r.is_finite() || norm_r > *mi {
+                *mi = norm_r;
+            }
+            if norm_r > table.pair_ub1_exact(u, v) {
+                improved.push(i);
+            }
+        }
+
+        let deadline_hit = AtomicBool::new(false);
+        let mem_limit_hit = AtomicBool::new(false);
+        let mem_used = AtomicUsize::new(0);
+
+        // Differential admissibility check across BOTH cold cache miss AND warm cache hit for
+        // targets `0` (precomputed hub), `1` (mega-hub), and `280` (non-precomputed target)!
+        for _pass in 0..2 {
+            for &target in &[0u32, 1u32, 280u32] {
+                let ub2 = FrameUb2::build(
+                    &table,
+                    target,
+                    &pair_groups,
+                    &improved,
+                    &in_ov_by_tok,
+                    &ov_max_in,
+                    None,
+                    f64::INFINITY,
+                    &deadline_hit,
+                    None,
+                    &mem_used,
+                    256 * 1024 * 1024,
+                    &mem_limit_hit,
+                )
+                .expect("ub2");
+                if target == 0 || target == 280 {
+                    assert!(
+                        !ub2.mega_in_ov.is_empty(),
+                        "expected mega_in_ov active for target {target}"
+                    );
+                }
+                let (ref_u3, ref_u4_opt) = DeepTargetBounds::build_uncached_reference(
+                    &table,
+                    &ub2,
+                    &pair_groups,
+                    &in_ov_by_tok,
+                    true,
+                );
+                let ref_u4 = ref_u4_opt.expect("ref u4");
+                let delta_d = DeepTargetBounds::build(
+                    &table,
+                    target,
+                    &ub2,
+                    &pair_groups,
+                    &group_by_pair,
+                    &in_ov_by_tok,
+                    true,
+                    None,
+                    f64::INFINITY,
+                    &deadline_hit,
+                    None,
+                    &mem_used,
+                    256 * 1024 * 1024,
+                    &mem_limit_hit,
+                )
+                .expect("delta deep bounds");
+
+                for tok in 0..num_tokens as u32 {
+                    let g3 = delta_d.eff_ub3(&table, tok);
+                    let r3 = ref_u3[tok as usize];
+                    assert!(
+                        g3 >= r3,
+                        "ADMISSIBILITY VIOLATION ub3 target={target} tok={tok}: eff={g3} < ref={r3}"
+                    );
+                    if r3.is_infinite() {
+                        assert!(g3.is_infinite(), "P0-03 +Inf ub3 must be preserved for target={target} tok={tok}");
+                    }
+                    let g4 = delta_d.eff_ub4(&table, tok);
+                    let r4 = ref_u4[tok as usize];
+                    assert!(
+                        g4 >= r4,
+                        "ADMISSIBILITY VIOLATION ub4 target={target} tok={tok}: eff={g4} < ref={r4}"
+                    );
+                    if r4.is_infinite() {
+                        assert!(g4.is_infinite(), "P0-03 +Inf ub4 must be preserved for target={target} tok={tok}");
+                    }
+                    assert!(delta_d.max_ub3 >= g3);
+                    assert!(delta_d.max_ub4 >= g4);
+                }
+            }
+        }
+
+        // Verify R-22 self-heal rebuild starts with a fresh empty `base_deep_cache` (zero staleness)!
+        assert!(
+            !table.base_deep_cache.read().unwrap().is_empty(),
+            "base_deep_cache should be populated"
+        );
+        let mut patched = HashMap::new();
+        patched.insert(e_m_to_u, (BigUint::from(900u32), BigUint::from(1_000u32)));
+        assert!(session.refresh_frozen_closure_with_self_heal(&HashSet::new(), &patched));
+        let healed_table = session.frozen_closure().unwrap();
+        assert!(
+            healed_table.base_deep_cache.read().unwrap().is_empty(),
+            "R-22 self-heal rebuild MUST allocate fresh FrozenClosureTable with empty base_deep_cache"
+        );
+
+        // End-to-end 5-hop & 6-hop lossless enumeration check: verify protocol-repeat 5-hop/6-hop,
+        // mega_in_ov 5-hop/6-hop, overlay-only token 5-hop, and P0-03 unvalued (`has_val == false`) 5-hop ALL survive!
+        let ov_specs_e2e: &[(u32, u32, u32, Option<(u32, u32)>, f64)] = &[
+            (e_m_to_u, 1_040, 1_000, Some((1_040, 1_000)), 1.04),
+            (e_m_to_unp, 1_040, 1_000, Some((1_040, 1_000)), 1.04),
+            (e_m_to_285, 1_080, 1_000, Some((1_080, 1_000)), 1.08),
+            (e_286_to_m, 1_060, 1_000, Some((1_060, 1_000)), 1.06),
+            (e_ov_only_in, 1_050, 1_000, Some((1_050, 1_000)), 1.05),
+            (e_ov_only_out, 1_050, 1_000, Some((1_050, 1_000)), 1.05),
+            (e_p5_0, 1_030, 1_000, Some((1_030, 1_000)), 1.03),
+            (e_p6_0, 1_030, 1_000, Some((1_030, 1_000)), 1.03),
+            // P0-03 unvalued overlay edge (`has_value == 1`, `val == None`, `quote_float == f64::INFINITY` -> exact_only!)
+            (e_unval_0, 1_020, 1_000, None, f64::INFINITY),
+            (e_u_to_10, 1_020, 1_000, Some((1_020, 1_000)), 1.02),
+            (e_unp_root, 1_020, 1_000, Some((1_020, 1_000)), 1.02),
+        ];
+        let ov_indices: Vec<u32> = ov_specs_e2e.iter().map(|x| x.0).collect();
+        let ov_has_val: Vec<u8> = vec![1u8; ov_specs_e2e.len()];
+        let ov_vf: Vec<f64> = ov_specs_e2e
+            .iter()
+            .map(|x| x.3.map_or(0.0, |(n, d)| n as f64 / d as f64))
+            .collect();
+        let ov_qf: Vec<f64> = ov_specs_e2e.iter().map(|x| x.4).collect();
+        let ov_roles: Vec<u8> = vec![1u8; ov_specs_e2e.len()];
+        let ov_word_specs: Vec<_> = ov_specs_e2e.iter().map(|x| (x.1, x.2, x.3)).collect();
+        let (ov_w, ov_o) = pack_u32_words(&ov_word_specs);
+        let run_e2e = |threads: u32| -> Vec<(Vec<usize>, BigUint, BigUint)> {
+            let mut out = Vec::new();
+            session
+                .enumerate_with_frozen_closure_slices(
+                    CompactJointOverlaySlices {
+                        indices: &ov_indices,
+                        has_value: &ov_has_val,
+                        val_float: &ov_vf,
+                        quote_float: &ov_qf,
+                        bigint_words: &ov_w,
+                        bigint_offsets: &ov_o,
+                        signal_buys: &[],
+                        signal_sells: &[],
+                        funding_tokens: &[0, 21, 280],
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 6.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        max_results: None,
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&ov_roles),
+                        required_role_mask: 1,
+                        cancel_flag: None,
+                    },
+                    |path, n, d| {
+                        out.push((path.to_vec(), n.clone(), d.clone()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let found_1t = run_e2e(1);
+        let found_mt = run_e2e(hot_pool_threads() as u32);
+        assert_eq!(found_1t, found_mt, "1-thread vs multi-thread 5–6 hop results must be bit-identical");
+
+        let has_edges = |req: &[u32]| {
+            found_1t.iter().any(|(p, _, _)| {
+                p.len() == req.len() && req.iter().all(|&e| p.contains(&(e as usize)))
+            })
+        };
+        assert!(
+            has_edges(&[e_p5_0, e_p5_1, e_p5_2, e_p5_3, e_p5_4]),
+            "5-hop protocol-repeat cycle (entering repeated token via protocol) must survive!"
+        );
+        assert!(
+            has_edges(&[e_p6_0, e_p6_1, e_p6_2, e_p6_3, e_p6_4, e_p6_5]),
+            "6-hop protocol-repeat cycle (exiting via protocol to repeated token) must survive!"
+        );
+        assert!(
+            has_edges(&[e_unval_0, e_unval_1, e_unval_2, e_unval_3, e_unval_4]),
+            "5-hop P0-03 unvalued cycle must survive!"
+        );
+        assert!(
+            found_1t
+                .iter()
+                .any(|(p, _, _)| p.len() == 5
+                    && p.contains(&(e_ov_only_in as usize))
+                    && p.contains(&(e_ov_only_out as usize))),
+            "5-hop cycle via overlay-only token (live_tok_id == MAX) must survive!"
+        );
+        assert!(
+            found_1t
+                .iter()
+                .any(|(p, _, _)| p.len() == 6 && p.contains(&(e_m_to_unp as usize))),
+            "6-hop cycle via mega_in_ov into non-precomputed target 280 must survive!"
+        );
+    }
+
+    #[test]
+    fn c8_fix3d_5hop_first_and_exact_ub5_bit_identical_against_joint_dfs_oracle() {
+        // Build a graph with:
+        // - Multiple 2..=6 hop cycles of varying spreads (so bucket[3] mixes 5-hop & 6-hop winners!)
+        // - A high-rate dead-end outlier inflating loose `max_out(v) * max_ub4`
+        // - Verify 100% bit-identical parity between `FrozenClosureTable` (Fix 3A–3D) and the exact
+        //   brute-force `joint_dfs` oracle across uncapped AND capped (`max_results = 12, 224`) runs!
+        let tokens = [
+            "T0", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12",
+            "T13", "T14", "T15",
+        ];
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut pool_id = 1u32;
+        let mut add = |u: u32, v: u32, n: u32| -> u32 {
+            let id = edges.len() as u32;
+            edges.push((u, v, pool_id, n, 1_000, Some((n, 1_000))));
+            pool_id += 1;
+            id
+        };
+
+        // 5-hop cycles from 0 -> 1 -> ... -> 0 (multiple pools / spreads)
+        let r5 = add(0, 1, 1_010);
+        add(1, 2, 1_012);
+        add(2, 3, 1_014);
+        add(3, 4, 1_016);
+        add(4, 0, 1_018);
+        add(2, 3, 1_025);
+        add(3, 4, 1_022);
+
+        // 6-hop cycles from 0 -> 5 -> ... -> 0 (one strictly HIGHER spread than best 5-hop, one LOWER)
+        let r6 = add(0, 5, 1_008);
+        add(5, 6, 1_015);
+        add(6, 7, 1_015);
+        add(7, 8, 1_015);
+        add(8, 9, 1_015);
+        add(9, 0, 1_040); // total > 1.11 (strictly beats 5-hop!)
+        add(8, 9, 1_002);
+        add(9, 0, 1_002);
+
+        // High-rate outlier leaving token 5 to dead-end 14 -> 15 (inflates loose `max_out(5) * max_ub4`!)
+        add(5, 14, 9_500);
+        add(14, 15, 1_001);
+
+        // 2, 3, 4-hop cycles sharing token 0 so all 4 hop buckets are populated
+        add(1, 0, 1_020);
+        add(1, 10, 1_015);
+        add(10, 0, 1_015);
+        add(5, 11, 1_012);
+        add(11, 12, 1_012);
+        add(12, 0, 1_012);
+        add(10, 13, 1_005);
+        add(13, 4, 1_005);
+
+        let session = init_session(&edges, &tokens, pool_id + 1, None);
+        session
+            .build_frozen_closure_with_hops(&[0, 1, 5], true, 5)
+            .unwrap();
+
+        let (words, offsets) = pack_u32_words(&[
+            (1_030, 1_000, Some((1_030, 1_000))),
+            (1_030, 1_000, Some((1_030, 1_000))),
+        ]);
+        let run_closure_cap = |cap: Option<u32>, threads: u32| -> Vec<(Vec<usize>, BigUint, BigUint)> {
+            let mut out = Vec::new();
+            session
+                .enumerate_with_frozen_closure_slices(
+                    CompactJointOverlaySlices {
+                        indices: &[r5, r6],
+                        has_value: &[1, 1],
+                        val_float: &[1.03, 1.03],
+                        quote_float: &[1.03, 1.03],
+                        bigint_words: &words,
+                        bigint_offsets: &offsets,
+                        signal_buys: &[],
+                        signal_sells: &[],
+                        funding_tokens: &[0],
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 6.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: false,
+                        max_prefix_drawdown_bps: 500.0,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        max_results: cap,
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&[1, 1]),
+                        required_role_mask: 1,
+                        cancel_flag: None,
+                    },
+                    |path, n, d| {
+                        out.push((path.to_vec(), n.clone(), d.clone()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            out
+        };
+
+        // Compare uncapped Fix 3A–3D against an independent brute-force DFS oracle!
+        let mut adj: HashMap<u32, Vec<(usize, u32, u32, u64, u64, bool)>> = HashMap::new();
+        for (slot, &(u, v, pool, n, d, _)) in edges.iter().enumerate() {
+            let (eff_n, eff_d, is_ov) = if slot == r5 as usize || slot == r6 as usize {
+                (1_030u64, 1_000u64, true)
+            } else {
+                (n as u64, d as u64, false)
+            };
+            adj.entry(u)
+                .or_default()
+                .push((slot, v, pool, eff_n, eff_d, is_ov));
+        }
+        let mut oracle_set: HashSet<Vec<usize>> = HashSet::new();
+        fn dfs_oracle(
+            adj: &HashMap<u32, Vec<(usize, u32, u32, u64, u64, bool)>>,
+            curr: u32,
+            path: &mut Vec<usize>,
+            used_pools: &mut Vec<u32>,
+            used_toks: &mut Vec<u32>,
+            has_ov: bool,
+            num: &BigUint,
+            den: &BigUint,
+            out: &mut HashSet<Vec<usize>>,
+        ) {
+            if path.len() >= 6 {
+                return;
+            }
+            let Some(nexts) = adj.get(&curr) else {
+                return;
+            };
+            for &(slot, nxt, pool, en, ed, is_ov) in nexts {
+                if used_pools.contains(&pool) {
+                    continue;
+                }
+                let n2 = num * en;
+                let d2 = den * ed;
+                let ov2 = has_ov || is_ov;
+                path.push(slot);
+                used_pools.push(pool);
+                if nxt == 0 && path.len() >= 2 {
+                    if ov2 && &n2 * 10_000u32 >= &d2 * 10_010u32 {
+                        out.insert(path.clone());
+                    }
+                } else if !used_toks.contains(&nxt) {
+                    used_toks.push(nxt);
+                    dfs_oracle(adj, nxt, path, used_pools, used_toks, ov2, &n2, &d2, out);
+                    used_toks.pop();
+                }
+                used_pools.pop();
+                path.pop();
+            }
+        }
+        dfs_oracle(
+            &adj,
+            0,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut vec![0u32],
+            false,
+            &BigUint::from(1u32),
+            &BigUint::from(1u32),
+            &mut oracle_set,
+        );
+        let closure_uncapped = run_closure_cap(None, 1);
+        let closure_set: HashSet<Vec<usize>> =
+            closure_uncapped.iter().map(|(p, _, _)| p.clone()).collect();
+        assert_eq!(
+            closure_set, oracle_set,
+            "uncapped Fix 3A–3D 2..=6 hop output must match exact brute-force DFS oracle 100%!"
+        );
+
+        // Verify capped (`Some(12)` & `Some(224)`) includes BOTH 5-hop and strictly better 6-hop
+        // cycles and is 100% bit-identical across 1-thread and multi-thread runs!
+        for cap in [Some(12u32), Some(224u32)] {
+            let c1 = run_closure_cap(cap, 1);
+            let cm = run_closure_cap(cap, hot_pool_threads() as u32);
+            assert_eq!(c1, cm, "capped ({cap:?}) 1-thread vs multi-thread must be bit-identical");
+            assert!(c1.iter().any(|(p, _, _)| p.len() == 5), "must retain 5-hop cycles (cap={cap:?})");
+            assert!(c1.iter().any(|(p, _, _)| p.len() == 6), "must retain top 6-hop cycles (cap={cap:?})");
+        }
     }
 }

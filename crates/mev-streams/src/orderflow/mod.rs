@@ -62,6 +62,7 @@ pub use state_stream::{StateStreamFeedConfig, StateStreamOrderflowFeed, StateStr
 /// Telemetry snapshot for [`UnifiedOrderflowFeed`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnifiedOrderflowMetrics {
+    pub state_stream_emitted: u64,
     pub high_priority_emitted: u64,
     pub best_effort_emitted: u64,
     pub static_queue_emitted: u64,
@@ -87,9 +88,36 @@ impl OrderflowStopHandle {
     }
 }
 
+/// Strict 3-tier R-29 polling priority inside [`UnifiedOrderflowFeed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UnifiedPollTier {
+    /// Tier 0: Builder PropAMM State-Streams (`OrderflowStreamKind::StateStream`).
+    /// Polled FIRST on every tick — NEVER delayed behind `MevShare`, `Servo`, or mempool!
+    StateStream = 0,
+    /// Tier 1: Non-StateStream `HighPriority` streams (`MevShare`, `Servo`).
+    /// Polled only when Tier 0 has no ready frame.
+    HighPriorityNonStateStream = 1,
+    /// Tier 2: `BestEffortMempool` streams (`PublicMempool`, `MevBlocker`, `Claim`).
+    /// Polled only when both Tier 0 and Tier 1 are idle.
+    BestEffort = 2,
+}
+
+fn classify_feed_poll_tier(streams: &[OrderflowStreamKind]) -> UnifiedPollTier {
+    if streams.contains(&OrderflowStreamKind::StateStream) {
+        UnifiedPollTier::StateStream
+    } else if streams
+        .iter()
+        .any(|s| s.hot_pool_tier() == HotPoolTier::HighPriority)
+    {
+        UnifiedPollTier::HighPriorityNonStateStream
+    } else {
+        UnifiedPollTier::BestEffort
+    }
+}
+
 struct ChildFeedEntry {
     feed: Box<dyn OrderflowFeed>,
-    is_high_priority: bool,
+    poll_tier: UnifiedPollTier,
     exhausted: bool,
 }
 
@@ -122,18 +150,22 @@ impl UnifiedOrderflowFeedBuilder {
 
 /// Unified 6-stream + replay orderflow multiplexer implementing `mev_contracts::OrderflowFeed`.
 ///
-/// Enforces R-29 priority scheduling: every `HighPriority` child feed (`StateStream`, `MevShare`,
-/// `Servo`) is polled in fair round-robin order strictly BEFORE any `BestEffortMempool` child feed
-/// (`PublicMempool`, `MevBlocker`, `Claim`), guaranteeing public mempool bursts NEVER starve
-/// high-priority streams!
+/// Enforces strict 3-tier R-29 priority scheduling on every poll tick:
+/// - **Tier 0**: `OrderflowStreamKind::StateStream` (polled FIRST every tick — NEVER delayed
+///   behind `MevShare`, `Servo`, or mempool bursts!);
+/// - **Tier 1**: `MevShare`, `Servo` (polled in fair round-robin only when Tier 0 has no ready frame);
+/// - **Tier 2**: `PublicMempool`, `MevBlocker`, `Claim` (polled in fair round-robin only when both
+///   Tier 0 and Tier 1 are idle).
 pub struct UnifiedOrderflowFeed {
     subscribed: Vec<OrderflowStreamKind>,
     queue: VecDeque<OrderflowEvent>,
     children: Vec<ChildFeedEntry>,
+    ss_cursor: usize,
     hp_cursor: usize,
     be_cursor: usize,
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    state_stream_emitted: AtomicU64,
     high_priority_emitted: AtomicU64,
     best_effort_emitted: AtomicU64,
     static_queue_emitted: AtomicU64,
@@ -158,10 +190,12 @@ impl UnifiedOrderflowFeed {
             ],
             queue: VecDeque::new(),
             children: Vec::new(),
+            ss_cursor: 0,
             hp_cursor: 0,
             be_cursor: 0,
             stopped: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
+            state_stream_emitted: AtomicU64::new(0),
             high_priority_emitted: AtomicU64::new(0),
             best_effort_emitted: AtomicU64::new(0),
             static_queue_emitted: AtomicU64::new(0),
@@ -174,31 +208,32 @@ impl UnifiedOrderflowFeed {
             subscribed,
             queue: events.into(),
             children: Vec::new(),
+            ss_cursor: 0,
             hp_cursor: 0,
             be_cursor: 0,
             stopped: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
+            state_stream_emitted: AtomicU64::new(0),
             high_priority_emitted: AtomicU64::new(0),
             best_effort_emitted: AtomicU64::new(0),
             static_queue_emitted: AtomicU64::new(0),
         }
     }
 
-    /// Multiplexes any subset of live and/or replay [`OrderflowFeed`]s with R-29 priority scheduling.
+    /// Multiplexes any subset of live and/or replay [`OrderflowFeed`]s with strict 3-tier R-29
+    /// priority scheduling (`StateStream > MevShare/Servo > BestEffortMempool`).
     pub fn from_feeds(feeds: Vec<Box<dyn OrderflowFeed>>) -> Self {
         let mut sub_set = BTreeSet::new();
         let mut children = Vec::with_capacity(feeds.len());
         for feed in feeds {
             let streams = feed.subscribed_streams();
-            let is_high_priority = streams
-                .iter()
-                .any(|s| s.hot_pool_tier() == HotPoolTier::HighPriority);
+            let poll_tier = classify_feed_poll_tier(&streams);
             for s in streams {
                 sub_set.insert(s);
             }
             children.push(ChildFeedEntry {
                 feed,
-                is_high_priority,
+                poll_tier,
                 exhausted: false,
             });
         }
@@ -206,10 +241,12 @@ impl UnifiedOrderflowFeed {
             subscribed: sub_set.into_iter().collect(),
             queue: VecDeque::new(),
             children,
+            ss_cursor: 0,
             hp_cursor: 0,
             be_cursor: 0,
             stopped: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
+            state_stream_emitted: AtomicU64::new(0),
             high_priority_emitted: AtomicU64::new(0),
             best_effort_emitted: AtomicU64::new(0),
             static_queue_emitted: AtomicU64::new(0),
@@ -219,9 +256,7 @@ impl UnifiedOrderflowFeed {
     /// Attaches an additional child feed to this multiplexer.
     pub fn add_feed(&mut self, feed: Box<dyn OrderflowFeed>) {
         let streams = feed.subscribed_streams();
-        let is_high_priority = streams
-            .iter()
-            .any(|s| s.hot_pool_tier() == HotPoolTier::HighPriority);
+        let poll_tier = classify_feed_poll_tier(&streams);
         for s in streams {
             if !self.subscribed.contains(&s) {
                 self.subscribed.push(s);
@@ -229,7 +264,7 @@ impl UnifiedOrderflowFeed {
         }
         self.children.push(ChildFeedEntry {
             feed,
-            is_high_priority,
+            poll_tier,
             exhausted: false,
         });
     }
@@ -251,6 +286,7 @@ impl UnifiedOrderflowFeed {
 
     pub fn metrics(&self) -> UnifiedOrderflowMetrics {
         UnifiedOrderflowMetrics {
+            state_stream_emitted: self.state_stream_emitted.load(Ordering::Relaxed),
             high_priority_emitted: self.high_priority_emitted.load(Ordering::Relaxed),
             best_effort_emitted: self.best_effort_emitted.load(Ordering::Relaxed),
             static_queue_emitted: self.static_queue_emitted.load(Ordering::Relaxed),
@@ -288,6 +324,9 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
             }
             if let Some(ev) = self.queue.pop_front() {
                 self.static_queue_emitted.fetch_add(1, Ordering::Relaxed);
+                if ev.stream_kind == OrderflowStreamKind::StateStream {
+                    self.state_stream_emitted.fetch_add(1, Ordering::Relaxed);
+                }
                 if ev.tier == HotPoolTier::HighPriority {
                     self.high_priority_emitted.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -300,10 +339,13 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
             }
 
             // Build active child futures once and poll them inside a single `poll_fn` with strict
-            // R-29 `HighPriority`-first scheduling and fair round-robin within each tier!
-            let mut hp_entries: Vec<(usize, Option<BoxFuture<'_, Option<OrderflowEvent>>>)> =
+            // 3-tier R-29 priority scheduling (`Tier 0 StateStream > Tier 1 MevShare/Servo >
+            // Tier 2 BestEffortMempool`) and fair round-robin within each tier!
+            let mut tier0_entries: Vec<(usize, Option<BoxFuture<'_, Option<OrderflowEvent>>>)> =
                 Vec::new();
-            let mut be_entries: Vec<(usize, Option<BoxFuture<'_, Option<OrderflowEvent>>>)> =
+            let mut tier1_entries: Vec<(usize, Option<BoxFuture<'_, Option<OrderflowEvent>>>)> =
+                Vec::new();
+            let mut tier2_entries: Vec<(usize, Option<BoxFuture<'_, Option<OrderflowEvent>>>)> =
                 Vec::new();
 
             for (idx, child) in self.children.iter_mut().enumerate() {
@@ -311,14 +353,16 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
                     continue;
                 }
                 let fut = child.feed.next_event(clock);
-                if child.is_high_priority {
-                    hp_entries.push((idx, Some(fut)));
-                } else {
-                    be_entries.push((idx, Some(fut)));
+                match child.poll_tier {
+                    UnifiedPollTier::StateStream => tier0_entries.push((idx, Some(fut))),
+                    UnifiedPollTier::HighPriorityNonStateStream => {
+                        tier1_entries.push((idx, Some(fut)))
+                    }
+                    UnifiedPollTier::BestEffort => tier2_entries.push((idx, Some(fut))),
                 }
             }
 
-            if hp_entries.is_empty() && be_entries.is_empty() {
+            if tier0_entries.is_empty() && tier1_entries.is_empty() && tier2_entries.is_empty() {
                 return None;
             }
 
@@ -328,8 +372,10 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
                 stop_notify.notified().await;
             });
             let mut exhausted_indices: Vec<usize> = Vec::new();
+            let ss_start = self.ss_cursor;
             let hp_start = self.hp_cursor;
             let be_start = self.be_cursor;
+            let mut next_ss_cursor = self.ss_cursor;
             let mut next_hp_cursor = self.hp_cursor;
             let mut next_be_cursor = self.be_cursor;
 
@@ -345,17 +391,18 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
 
                 let mut any_pending = false;
 
-                // R-29 Tier 1: Poll ALL HighPriority feeds FIRST in fair round-robin order!
-                let hp_len = hp_entries.len();
-                for step in 0..hp_len {
-                    let pos = (hp_start + step) % hp_len;
-                    let (child_idx, ref mut fut_opt) = hp_entries[pos];
+                // R-29 Tier 0: Poll ALL StateStream feeds FIRST every tick — NEVER delayed behind
+                // MevShare, Servo, or BestEffortMempool!
+                let t0_len = tier0_entries.len();
+                for step in 0..t0_len {
+                    let pos = (ss_start + step) % t0_len;
+                    let (child_idx, ref mut fut_opt) = tier0_entries[pos];
                     let Some(fut) = fut_opt.as_mut() else {
                         continue;
                     };
                     match fut.as_mut().poll(cx) {
                         Poll::Ready(Some(ev)) => {
-                            next_hp_cursor = (pos + 1) % hp_len;
+                            next_ss_cursor = (pos + 1) % t0_len;
                             return Poll::Ready(Some(ev));
                         }
                         Poll::Ready(None) => {
@@ -368,17 +415,42 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
                     }
                 }
 
-                // R-29 Tier 2: Only when NO HighPriority feed had a ready event, poll BestEffort feeds!
-                let be_len = be_entries.len();
-                for step in 0..be_len {
-                    let pos = (be_start + step) % be_len;
-                    let (child_idx, ref mut fut_opt) = be_entries[pos];
+                // R-29 Tier 1: Only when NO Tier 0 StateStream feed had a ready frame, poll
+                // MevShare / Servo feeds in fair round-robin order!
+                let t1_len = tier1_entries.len();
+                for step in 0..t1_len {
+                    let pos = (hp_start + step) % t1_len;
+                    let (child_idx, ref mut fut_opt) = tier1_entries[pos];
                     let Some(fut) = fut_opt.as_mut() else {
                         continue;
                     };
                     match fut.as_mut().poll(cx) {
                         Poll::Ready(Some(ev)) => {
-                            next_be_cursor = (pos + 1) % be_len;
+                            next_hp_cursor = (pos + 1) % t1_len;
+                            return Poll::Ready(Some(ev));
+                        }
+                        Poll::Ready(None) => {
+                            *fut_opt = None;
+                            exhausted_indices.push(child_idx);
+                        }
+                        Poll::Pending => {
+                            any_pending = true;
+                        }
+                    }
+                }
+
+                // R-29 Tier 2: Only when BOTH Tier 0 and Tier 1 are idle, poll BestEffortMempool
+                // feeds (`PublicMempool`, `MevBlocker`, `Claim`) in fair round-robin order!
+                let t2_len = tier2_entries.len();
+                for step in 0..t2_len {
+                    let pos = (be_start + step) % t2_len;
+                    let (child_idx, ref mut fut_opt) = tier2_entries[pos];
+                    let Some(fut) = fut_opt.as_mut() else {
+                        continue;
+                    };
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(Some(ev)) => {
+                            next_be_cursor = (pos + 1) % t2_len;
                             return Poll::Ready(Some(ev));
                         }
                         Poll::Ready(None) => {
@@ -400,9 +472,11 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
             .await;
 
             // Drop all borrowed futures BEFORE updating child metadata / calling stop_all_children.
-            drop(hp_entries);
-            drop(be_entries);
+            drop(tier0_entries);
+            drop(tier1_entries);
+            drop(tier2_entries);
 
+            self.ss_cursor = next_ss_cursor;
             self.hp_cursor = next_hp_cursor;
             self.be_cursor = next_be_cursor;
             for idx in exhausted_indices {
@@ -417,6 +491,9 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
             }
 
             if let Some(ref ev) = result {
+                if ev.stream_kind == OrderflowStreamKind::StateStream {
+                    self.state_stream_emitted.fetch_add(1, Ordering::Relaxed);
+                }
                 if ev.tier == HotPoolTier::HighPriority {
                     self.high_priority_emitted.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -431,5 +508,269 @@ impl OrderflowFeed for UnifiedOrderflowFeed {
         self.stopped.store(true, Ordering::Release);
         self.stop_all_children();
         self.stop_notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, Bytes, B256};
+    use mev_contracts::{OrderflowPayload, StreamFrameSnapshot, VirtualClock};
+    use tokio::sync::mpsc;
+
+    struct ChannelTestFeed {
+        kind: OrderflowStreamKind,
+        rx: mpsc::UnboundedReceiver<OrderflowEvent>,
+        stopped: AtomicBool,
+    }
+
+    impl OrderflowFeed for ChannelTestFeed {
+        fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+            vec![self.kind]
+        }
+
+        fn next_event<'a>(
+            &'a mut self,
+            _clock: &'a dyn RuntimeClock,
+        ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+            Box::pin(async move {
+                if self.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.rx.recv().await
+            })
+        }
+
+        fn stop_ingress(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    fn mk_ss_event(stream: &str, seq: u64, ts: u64) -> OrderflowEvent {
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::StateStream,
+            stream_name: stream.to_string(),
+            tier: HotPoolTier::HighPriority,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(26_720_001),
+            received_at_ms: ts,
+            payload: OrderflowPayload::StateStream(Box::new(StreamFrameSnapshot {
+                stream_name: stream.to_string(),
+                ws_url: format!("wss://{stream}.local/ws"),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(26_720_001),
+                target_slot: Some(1),
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: ts as f64,
+                earliest_expires_at_ms: (ts + 5_000) as f64,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: Vec::new(),
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("0x{:064x}", seq),
+                slot_count: 1,
+                venue_input_digests: None,
+            })),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mk_mev_share_event(seq: u64, ts: u64) -> OrderflowEvent {
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::MevShare,
+            stream_name: "mev-share".to_string(),
+            tier: HotPoolTier::HighPriority,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(26_720_001),
+            received_at_ms: ts,
+            payload: OrderflowPayload::MevShare {
+                hint_hash: B256::repeat_byte((seq & 0xff) as u8),
+                logs_json: "[]".to_string(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mk_servo_event(seq: u64, ts: u64) -> OrderflowEvent {
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::Servo,
+            stream_name: "servo".to_string(),
+            tier: HotPoolTier::HighPriority,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(26_720_001),
+            received_at_ms: ts,
+            payload: OrderflowPayload::Servo {
+                order_id: format!("servo-{seq}"),
+                target_block: 26_720_001,
+                raw_payload: "{}".to_string(),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mk_mempool_event(seq: u64, ts: u64) -> OrderflowEvent {
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::PublicMempool,
+            stream_name: "public-mempool".to_string(),
+            tier: HotPoolTier::BestEffortMempool,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(26_720_001),
+            received_at_ms: ts,
+            payload: OrderflowPayload::PublicMempool {
+                tx_hash: B256::repeat_byte((seq & 0xff) as u8),
+                from: Address::repeat_byte(0x11),
+                to: Some(Address::repeat_byte(0x22)),
+                raw_tx: Bytes::from_static(&[0x02, 0xf8, 0x01]),
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mk_claim_event(seq: u64, ts: u64) -> OrderflowEvent {
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::Claim,
+            stream_name: "claim".to_string(),
+            tier: HotPoolTier::BestEffortMempool,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(26_720_001),
+            received_at_ms: ts,
+            payload: OrderflowPayload::Claim {
+                claim_id: format!("claim-{seq}"),
+                target_contract: Address::repeat_byte(0x33),
+                target_block: 26_720_001,
+            },
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn r29_three_tier_strict_priority_state_stream_beats_mev_share_servo_and_mempool_flood() {
+        let clock = VirtualClock::new(1_798_500_000_000);
+        let (mp_tx, mp_rx) = mpsc::unbounded_channel();
+        let (cl_tx, cl_rx) = mpsc::unbounded_channel();
+        let (ms_tx, ms_rx) = mpsc::unbounded_channel();
+        let (sv_tx, sv_rx) = mpsc::unbounded_channel();
+        let (ss_tx, ss_rx) = mpsc::unbounded_channel();
+
+        // Pre-flood Tier 2 (PublicMempool + Claim) AND Tier 1 (MevShare + Servo) BEFORE Tier 0!
+        for seq in 1..=20u64 {
+            mp_tx.send(mk_mempool_event(seq, 1_798_500_000_000 + seq)).unwrap();
+            cl_tx.send(mk_claim_event(seq, 1_798_500_000_000 + seq)).unwrap();
+        }
+        for seq in 1..=10u64 {
+            ms_tx.send(mk_mev_share_event(seq, 1_798_500_000_000 + seq)).unwrap();
+            sv_tx.send(mk_servo_event(seq, 1_798_500_000_000 + seq)).unwrap();
+        }
+        for seq in 1..=4u64 {
+            ss_tx
+                .send(mk_ss_event(
+                    if seq % 2 == 1 { "bombora" } else { "titan-eu" },
+                    seq,
+                    1_798_500_000_000 + seq,
+                ))
+                .unwrap();
+        }
+
+        // Deliberately register Tier 2 FIRST, Tier 1 SECOND, and Tier 0 (StateStream) LAST!
+        let mut unified = UnifiedOrderflowFeed::from_feeds(vec![
+            Box::new(ChannelTestFeed {
+                kind: OrderflowStreamKind::PublicMempool,
+                rx: mp_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            Box::new(ChannelTestFeed {
+                kind: OrderflowStreamKind::Claim,
+                rx: cl_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            Box::new(ChannelTestFeed {
+                kind: OrderflowStreamKind::MevShare,
+                rx: ms_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            Box::new(ChannelTestFeed {
+                kind: OrderflowStreamKind::Servo,
+                rx: sv_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            Box::new(ChannelTestFeed {
+                kind: OrderflowStreamKind::StateStream,
+                rx: ss_rx,
+                stopped: AtomicBool::new(false),
+            }),
+        ]);
+
+        // 1. ALL 4 Tier 0 StateStream frames MUST come out FIRST — zero delay behind MevShare/Servo!
+        for expected_seq in 1..=4u64 {
+            let ev = unified.next_event(&clock).await.expect("tier 0 event");
+            assert_eq!(
+                ev.stream_kind,
+                OrderflowStreamKind::StateStream,
+                "R-29 Tier 0 violation: expected StateStream seq={expected_seq}, got {:?}",
+                ev.stream_kind
+            );
+            assert_eq!(ev.seq, expected_seq);
+        }
+
+        // 2. While pulling Tier 1 (MevShare/Servo), inject a fresh StateStream frame mid-flood:
+        //    it MUST immediately preempt ALL remaining MevShare/Servo and PublicMempool events!
+        let t1_first = unified.next_event(&clock).await.expect("first tier 1 event");
+        assert!(matches!(
+            t1_first.stream_kind,
+            OrderflowStreamKind::MevShare | OrderflowStreamKind::Servo
+        ));
+
+        ss_tx
+            .send(mk_ss_event("bombora", 99, 1_798_500_000_999))
+            .unwrap();
+        let preempt = unified
+            .next_event(&clock)
+            .await
+            .expect("preempting tier 0 event");
+        assert_eq!(
+            preempt.stream_kind,
+            OrderflowStreamKind::StateStream,
+            "R-29 Tier 0 preemption failed under active MevShare+Servo+Mempool flood!"
+        );
+        assert_eq!(preempt.seq, 99);
+
+        // 3. Remaining 19 Tier 1 events (MevShare + Servo) MUST ALL drain strictly BEFORE ANY Tier 2 event!
+        let mut t1_seen = 1usize;
+        while t1_seen < 20 {
+            let ev = unified.next_event(&clock).await.expect("tier 1 event");
+            assert!(
+                matches!(
+                    ev.stream_kind,
+                    OrderflowStreamKind::MevShare | OrderflowStreamKind::Servo
+                ),
+                "R-29 Tier 1 violation: Tier 2 ({:?}) preempted Tier 1 after {t1_seen} events!",
+                ev.stream_kind
+            );
+            t1_seen += 1;
+        }
+
+        // 4. Only once Tier 0 and Tier 1 are completely idle may Tier 2 (PublicMempool/Claim) emit!
+        let t2_first = unified.next_event(&clock).await.expect("tier 2 event");
+        assert!(matches!(
+            t2_first.stream_kind,
+            OrderflowStreamKind::PublicMempool | OrderflowStreamKind::Claim
+        ));
+
+        let m = unified.metrics();
+        assert_eq!(m.state_stream_emitted, 5);
+        assert_eq!(m.high_priority_emitted, 25);
+        assert_eq!(m.best_effort_emitted, 1);
     }
 }

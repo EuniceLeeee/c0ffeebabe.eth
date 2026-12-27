@@ -363,6 +363,11 @@ impl PendingProfitableFrame {
 
 type FrameKey = (String, u64, u64);
 
+#[inline]
+fn canonical_frame_key(stream_name: &str, connection_epoch: u64, seq: u64) -> FrameKey {
+    (stream_name.trim().to_ascii_lowercase(), connection_epoch, seq)
+}
+
 #[derive(Default)]
 struct LifecycleOwnershipState {
     pending_profitable: HashMap<FrameKey, PendingProfitableFrame>,
@@ -1049,8 +1054,8 @@ impl UnifiedTelemetrySink {
                 pending.log_record.outcome.as_str()
             ));
         }
-        let key: FrameKey = (
-            pending.stream_name.clone(),
+        let key: FrameKey = canonical_frame_key(
+            &pending.stream_name,
             pending.connection_epoch,
             pending.seq,
         );
@@ -1122,7 +1127,7 @@ impl UnifiedTelemetrySink {
             ));
         }
 
-        let key: FrameKey = (rec.stream_name.clone(), rec.connection_epoch, rec.seq);
+        let key: FrameKey = canonical_frame_key(&rec.stream_name, rec.connection_epoch, rec.seq);
         let claimed = {
             let mut guard = self
                 .lifecycle_ownership
@@ -1785,8 +1790,8 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
     /// SOLE authorized writer of profitable terminal `frame_lifecycle` records,
     /// `frame_submitted_mark`, and `S9_SIGN_WIRE` SQLite trace rows (eliminates steal races).
     fn record_wave_disposition(&self, disposition: &WaveDisposition) -> Result<(), String> {
-        let key: FrameKey = (
-            disposition.stream_name.clone(),
+        let key: FrameKey = canonical_frame_key(
+            &disposition.stream_name,
             disposition.connection_epoch,
             disposition.seq,
         );
@@ -2731,5 +2736,258 @@ mod tests {
         let node_zero_clone =
             snapshot_to_core_node_with_timestamps(&base, &safe_url, override_rec, override_exp);
         assert_eq!(node_zero_clone, node_legacy);
+    }
+
+    #[test]
+    fn concurrent_dual_stream_bombora_and_titan_eu_profitable_staging_preserves_both_waves_without_overwrite(
+    ) {
+        use mev_contracts::{WaveChannelKind, WaveDisposition, WaveDispositionKind};
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_dual_stream_telemetry_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let clock = Arc::new(mev_contracts::VirtualClock::new(1_798_300_000_000));
+        let mut cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            contract,
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "run-dual-stream-concurrent".to_string(),
+            1,
+        );
+        cfg.enable_flight_recorder_bin = false;
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(cfg).expect("open full sink"));
+
+        let waves_per_stream = 16u64;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let spawn_stream = |stream: &'static str, trace_base: i64, gross_base: u128| {
+            let sink = Arc::clone(&sink);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                for seq in 1..=waves_per_stream {
+                    let trace_id = trace_base + seq as i64;
+                    let gross = (gross_base + u128::from(seq) * 1_000_000_000_000u128).to_string();
+                    let net = (gross_base / 2 + u128::from(seq) * 500_000_000_000u128).to_string();
+                    let rec_ms = 1_798_300_000_000 + seq * 100;
+                    let log_rec = StateStreamLogRecord {
+                        stream_name: stream.to_string(),
+                        connection_epoch: 1,
+                        target_block: 26_720_001,
+                        seq,
+                        outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+                        venues: 12,
+                        slots: 64,
+                        probed: 40,
+                        cycles: 112,
+                        r2_cap: 0,
+                        r2_ms: 8.5,
+                        enum_ms: 11.2,
+                        r3a_ms: 24.0,
+                        r3a_build_ms: 0.1,
+                        r3a_rust_ms: 24.0,
+                        total_ms: 45.0,
+                        closure_fallback: false,
+                        received_at_ms: rec_ms,
+                        queued_at_ms: rec_ms,
+                        eval_started_at_ms: rec_ms + 1,
+                        first_wave_ready_at_ms: Some(rec_ms + 46),
+                        r2_cache_hit: Some(12),
+                        r2_wit_hit: Some(10),
+                        r2_dirty: Some(40),
+                        r2_loc_hit: None,
+                        r2_loc_ms: None,
+                        r3a_trials: Some(8),
+                        best_gross_wei: Some(gross.clone()),
+                        gas_used: Some(210_000),
+                        reason: None,
+                    };
+                    let shadow = StateStreamShadowRecord {
+                        ts: format_utc_iso8601_ms(rec_ms as i64),
+                        stream_name: stream.to_string(),
+                        snapshot_seq: seq,
+                        disposition: "dry_run_logged".to_string(),
+                        accepted: true,
+                        channel: "dryrun".to_string(),
+                        bundle_mode: "state-stream-atomic".to_string(),
+                        mode: "dry-run".to_string(),
+                        submission_id: format!("sub-{stream}-{seq}"),
+                        arb_tx_hash: format!("0x{:064x}", (trace_id as u64)),
+                        revision: seq,
+                        signal_id: format!("0x{:064x}", (trace_id as u64) + 1_000),
+                        target_block: 26_720_001,
+                        replacement_uuid: format!("state-stream:{stream}:26720001"),
+                        wire_replacement_uuid: format!("wire-{stream}-{seq}"),
+                        wave: 1,
+                        bundle_order: vec![format!("0x{:064x}", (trace_id as u64))],
+                        tx_count: 1,
+                        reverting_tx_hashes: Vec::new(),
+                        builders: vec![stream.to_string()],
+                        profit_token: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2".to_string(),
+                        bribe_mode: "coinbase".to_string(),
+                        amount_in_weth: "1000000000000000000".to_string(),
+                        gross_profit_raw: gross.clone(),
+                        gross_profit_weth: gross.clone(),
+                        base_gas_cost_wei: "1000000000000000".to_string(),
+                        coinbase_bid_wei: "2000000000000000".to_string(),
+                        net_profit_wei: net.clone(),
+                        gas_used: "210000".to_string(),
+                        hops: 2,
+                        edge_ids: vec![format!("e1-{stream}"), format!("e2-{stream}")],
+                        eval_ms: 45.0,
+                    };
+
+                    // Synchronize both threads so `bombora` and `titan-eu` stage the EXACT SAME
+                    // `(connection_epoch=1, seq)` concurrently BEFORE either calls disposition!
+                    barrier.wait();
+                    sink.stage_profitable_frame_for_disposition(PendingProfitableFrame {
+                        trace_id,
+                        stream_name: stream.to_string(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: 26_720_001,
+                        parent_block: 26_720_000,
+                        parent_block_hash: format!("0x{}", "aa".repeat(32)),
+                        is_hot_frame: true,
+                        used_frozen_closure: true,
+                        log_record: log_rec,
+                        recording_facts: RecordedEvaluationFacts {
+                            r2_quotes: Vec::new(),
+                            enum_table: None,
+                            enum_candidates: Vec::new(),
+                            cycle_executions: Vec::new(),
+                            compilation: None,
+                            self_heal: None,
+                        },
+                        callback_emit_to_ts_enter_ms: Some(0),
+                        shadow_record: Some(shadow),
+                    })
+                    .expect("stage profitable frame");
+
+                    // Wait until BOTH streams have staged the same `seq` simultaneously!
+                    barrier.wait();
+                    assert!(
+                        sink.pending_profitable_frame_count() >= 1,
+                        "staged frame disappeared before disposition"
+                    );
+
+                    // Reverse disposition order on odd/even seqs to exercise arbitrary interleaving!
+                    if (seq % 2 == 1 && stream == "bombora")
+                        || (seq % 2 == 0 && stream == "titan-eu")
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+
+                    sink.record_wave_disposition(&WaveDisposition {
+                        stream_name: stream.to_string(),
+                        connection_epoch: 1,
+                        seq,
+                        target_block: 26_720_001,
+                        logical_replacement_uuid: format!("state-stream:{stream}:26720001"),
+                        cancel_gen: 0,
+                        revision: seq,
+                        wave_index: 1,
+                        channel: WaveChannelKind::DryRun,
+                        kind: WaveDispositionKind::DryRunSignedReady,
+                        first_wave_ready_at_ms: Some(rec_ms + 46),
+                        signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(seq as u8)),
+                        submission_id: Some(format!("sub-{stream}-{seq}")),
+                        reason: None,
+                        remote_order_unknown: false,
+                    })
+                    .expect("record wave disposition");
+                    barrier.wait();
+                }
+            })
+        };
+
+        let h1 = spawn_stream("bombora", 1_000, 10_000_000_000_000_000);
+        let h2 = spawn_stream("titan-eu", 2_000, 20_000_000_000_000_000);
+        h1.join().expect("bombora worker");
+        h2.join().expect("titan-eu worker");
+
+        assert_eq!(sink.pending_profitable_frame_count(), 0);
+        assert_eq!(
+            sink.recorded_dispositions().len(),
+            (waves_per_stream * 2) as usize
+        );
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("clean ordered shutdown");
+        assert!(!report.had_gap);
+        assert!(report.flush_errors.is_empty());
+        assert!(report.orderflow_receipt.as_ref().is_some_and(|r| r.clean));
+        verify_run_artifacts_manifest(&dir).expect("manifest verification passes");
+
+        // Verify ALL 32 waves (16 bombora + 16 titan-eu) exist in live.log, shadow.jsonl,
+        // state-stream-frames.jsonl, AND flight-recorder/index.sqlite with exact trace IDs!
+        let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        let bombora_log_lines = live_log
+            .lines()
+            .filter(|l| l.contains("stream=bombora") && l.contains("outcome=profitable_opportunity"))
+            .count();
+        let titan_log_lines = live_log
+            .lines()
+            .filter(|l| l.contains("stream=titan-eu") && l.contains("outcome=profitable_opportunity"))
+            .count();
+        assert_eq!(bombora_log_lines, waves_per_stream as usize);
+        assert_eq!(titan_log_lines, waves_per_stream as usize);
+
+        let shadow_raw =
+            fs::read_to_string(dir.join("state-stream-shadow.jsonl")).expect("read shadow.jsonl");
+        let bombora_shadows = shadow_raw
+            .lines()
+            .filter(|l| l.contains("\"streamName\":\"bombora\""))
+            .count();
+        let titan_shadows = shadow_raw
+            .lines()
+            .filter(|l| l.contains("\"streamName\":\"titan-eu\""))
+            .count();
+        assert_eq!(bombora_shadows, waves_per_stream as usize);
+        assert_eq!(titan_shadows, waves_per_stream as usize);
+
+        let frames_jsonl = fs::read_to_string(dir.join("state-stream-frames.jsonl"))
+            .expect("read state-stream-frames.jsonl");
+        let mut bombora_lc = 0usize;
+        let mut titan_lc = 0usize;
+        let mut bombora_marks = 0usize;
+        let mut titan_marks = 0usize;
+        for line in frames_jsonl.lines() {
+            if line.contains("\"type\":\"frame_lifecycle\"") {
+                if line.contains("\"streamName\":\"bombora\"") {
+                    bombora_lc += 1;
+                } else if line.contains("\"streamName\":\"titan-eu\"") {
+                    titan_lc += 1;
+                }
+            } else if line.contains("\"type\":\"frame_submitted_mark\"") {
+                if line.contains("\"streamName\":\"bombora\"") {
+                    bombora_marks += 1;
+                } else if line.contains("\"streamName\":\"titan-eu\"") {
+                    titan_marks += 1;
+                }
+            }
+        }
+        assert_eq!(bombora_lc, waves_per_stream as usize);
+        assert_eq!(titan_lc, waves_per_stream as usize);
+        assert_eq!(bombora_marks, waves_per_stream as usize);
+        assert_eq!(titan_marks, waves_per_stream as usize);
+
+        // 3 SQLite rows per wave (S4_R2_PROBE + S5_ENUM + S9_SIGN_WIRE) × 32 waves = 96 rows,
+        // 32 distinct trace_ids (1001..=1016 for bombora, 2001..=2016 for titan-eu)!
+        assert_eq!(
+            sink.sqlite().count_events().unwrap(),
+            (waves_per_stream * 2 * 3) as i64
+        );
+        assert_eq!(
+            sink.sqlite().count_distinct_traces().unwrap(),
+            (waves_per_stream * 2) as i64
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

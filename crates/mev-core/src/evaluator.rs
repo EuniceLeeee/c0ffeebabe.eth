@@ -583,6 +583,9 @@ pub struct FrameR2QuoteBundle {
     pub r2_quote_facts: Vec<RecordedR2QuoteFact>,
     pub r2_probed_count: usize,
     pub r2_cap_hits: usize,
+    pub r2_cache_hit: u32,
+    pub r2_wit_hit: u32,
+    pub r2_unwitnessed: u32,
 }
 
 impl Default for FrameR2QuoteBundle {
@@ -604,6 +607,9 @@ impl Default for FrameR2QuoteBundle {
             r2_quote_facts: Vec::new(),
             r2_probed_count: 0,
             r2_cap_hits: 0,
+            r2_cache_hit: 0,
+            r2_wit_hit: 0,
+            r2_unwitnessed: 0,
         }
     }
 }
@@ -3987,8 +3993,6 @@ impl UnifiedOpportunityEvaluator {
             excess_blob_gas: 0,
         };
         let state_diff = parse_canonical_hex_diff(&frame.merged_state_diff);
-        let r2_overrides =
-            merge_r2_overrides_with_state_diff(&self.config.base_r2_overrides, &state_diff);
         let state_diff_digest = frame
             .state_diff_digest
             .trim()
@@ -4011,7 +4015,8 @@ impl UnifiedOpportunityEvaluator {
             state_diff_digest,
             target_edge_ids: &expanded.registered_probe_edge_ids,
             probes: &bundle.registered_probes,
-            base_r2_overrides: &r2_overrides,
+            // Pass base_r2_overrides directly: `R2ProbeExecutor` merges `exec_state_diff` once!
+            base_r2_overrides: &self.config.base_r2_overrides,
             required_code_bundle_ids: &self.config.required_code_bundle_ids,
             default_recorder_code_bundle_id: self.config.default_recorder_code_bundle_id.clone(),
             harness_addresses: &self.config.forbidden_r2_harness_addresses,
@@ -4031,6 +4036,9 @@ impl UnifiedOpportunityEvaluator {
         ) {
             Ok(batch_out) => {
                 out.r2_probed_count = batch_out.dirty_probed as usize;
+                out.r2_cache_hit = batch_out.cache_hits;
+                out.r2_wit_hit = batch_out.witness_hits;
+                out.r2_unwitnessed = batch_out.unwitnessed_edges;
                 out.active_quotes = batch_out.fresh_positive_quotes;
                 for eid in batch_out.failed_edge_ids {
                     out.raw_disabled_edge_ids.insert(eid);
@@ -4322,10 +4330,6 @@ impl UnifiedOpportunityEvaluator {
                     ever_priced_edge_ids: registered_targets.iter().cloned().collect(),
                     suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
                 };
-                let r2_overrides = merge_r2_overrides_with_state_diff(
-                    &self.config.base_r2_overrides,
-                    &effective_state_diff,
-                );
                 let aligned_fee =
                     resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, &synth_frame);
                 let rem_r2_ms = deadline_ms
@@ -4345,7 +4349,8 @@ impl UnifiedOpportunityEvaluator {
                     state_diff_digest: diff_digest,
                     target_edge_ids: &registered_targets,
                     probes: &bundle.registered_probes,
-                    base_r2_overrides: &r2_overrides,
+                    // Pass base_r2_overrides directly: `R2ProbeExecutor` merges `exec_state_diff` once!
+                    base_r2_overrides: &self.config.base_r2_overrides,
                     required_code_bundle_ids: &self.config.required_code_bundle_ids,
                     default_recorder_code_bundle_id: self
                         .config
@@ -4369,6 +4374,9 @@ impl UnifiedOpportunityEvaluator {
                 ) {
                     Ok(batch_out) => {
                         out.r2_probed_count = batch_out.dirty_probed as usize;
+                        out.r2_cache_hit = batch_out.cache_hits;
+                        out.r2_wit_hit = batch_out.witness_hits;
+                        out.r2_unwitnessed = batch_out.unwitnessed_edges;
                         out.active_quotes = batch_out.fresh_positive_quotes;
                         for eid in batch_out.failed_edge_ids {
                             out.raw_disabled_edge_ids.insert(eid);
@@ -4729,6 +4737,8 @@ impl UnifiedOpportunityEvaluator {
         r3a_ms: f64,
         r2_probed_count: usize,
         r2_cap_hits: usize,
+        r2_cache_hit: u32,
+        r2_wit_hit: u32,
         cycles_evaluated: usize,
         r3a_trials: usize,
         recording_facts: RecordedEvaluationFacts,
@@ -4772,8 +4782,8 @@ impl UnifiedOpportunityEvaluator {
             queued_at_ms: received_at_ms,
             eval_started_at_ms,
             first_wave_ready_at_ms: None,
-            r2_cache_hit: Some(0),
-            r2_wit_hit: Some(0),
+            r2_cache_hit: Some(r2_cache_hit),
+            r2_wit_hit: Some(r2_wit_hit),
             r2_dirty: Some(u32::try_from(r2_probed_count).unwrap_or(u32::MAX)),
             r2_loc_hit: None,
             r2_loc_ms: None,
@@ -4900,6 +4910,8 @@ impl UnifiedOpportunityEvaluator {
         r3a_ms: f64,
         r2_probed: usize,
         r2_cap: usize,
+        r2_cache_hit: u32,
+        r2_wit_hit: u32,
         cycles: usize,
         r3a_trials: usize,
         recording_facts: RecordedEvaluationFacts,
@@ -4944,8 +4956,8 @@ impl UnifiedOpportunityEvaluator {
                 queued_at_ms: received_at_ms,
                 eval_started_at_ms,
                 first_wave_ready_at_ms: None,
-                r2_cache_hit: Some(0),
-                r2_wit_hit: Some(0),
+                r2_cache_hit: Some(r2_cache_hit),
+                r2_wit_hit: Some(r2_wit_hit),
                 r2_dirty: Some(u32::try_from(r2_probed).unwrap_or(u32::MAX)),
                 r2_loc_hit: None,
                 r2_loc_ms: None,
@@ -5230,6 +5242,8 @@ impl UnifiedOpportunityEvaluator {
                     .saturating_sub(eval_started_at_ms) as f64,
                 0,
                 0,
+                0,
+                0,
                 claim_outcome.evaluated_candidates.len(),
                 claim_outcome.evaluated_candidates.len(),
                 empty_recording_facts(),
@@ -5403,6 +5417,8 @@ impl UnifiedOpportunityEvaluator {
                             0,
                             0,
                             0,
+                            0,
+                            0,
                             empty_recording_facts(),
                             ctx.clock,
                         );
@@ -5482,6 +5498,8 @@ impl UnifiedOpportunityEvaluator {
                     0.0,
                     0.0,
                     0.0,
+                    0,
+                    0,
                     0,
                     0,
                     0,
@@ -5580,6 +5598,8 @@ impl UnifiedOpportunityEvaluator {
                     0.0,
                     0.0,
                     0.0,
+                    0,
+                    0,
                     0,
                     0,
                     0,
@@ -5868,6 +5888,8 @@ impl UnifiedOpportunityEvaluator {
                     0.0,
                     r2_bundle.r2_probed_count,
                     r2_bundle.r2_cap_hits,
+                    r2_bundle.r2_cache_hit,
+                    r2_bundle.r2_wit_hit,
                     0,
                     0,
                     RecordedEvaluationFacts {
@@ -5995,6 +6017,8 @@ impl UnifiedOpportunityEvaluator {
                     0.0,
                     r2_bundle.r2_probed_count,
                     r2_bundle.r2_cap_hits,
+                    r2_bundle.r2_cache_hit,
+                    r2_bundle.r2_wit_hit,
                     enum_candidate_count,
                     0,
                     RecordedEvaluationFacts {
@@ -6545,6 +6569,8 @@ impl UnifiedOpportunityEvaluator {
                     r3a_ms,
                     r2_bundle.r2_probed_count,
                     r2_bundle.r2_cap_hits,
+                    r2_bundle.r2_cache_hit,
+                    r2_bundle.r2_wit_hit,
                     enum_candidate_count,
                     0,
                     RecordedEvaluationFacts {
@@ -6843,6 +6869,8 @@ impl UnifiedOpportunityEvaluator {
                     r3a_ms,
                     r2_bundle.r2_probed_count,
                     r2_bundle.r2_cap_hits,
+                    r2_bundle.r2_cache_hit,
+                    r2_bundle.r2_wit_hit,
                     enum_candidate_count,
                     total_r3a_trials,
                     recording_facts,
@@ -6935,6 +6963,8 @@ impl UnifiedOpportunityEvaluator {
                 r3a_ms,
                 r2_bundle.r2_probed_count,
                 r2_bundle.r2_cap_hits,
+                r2_bundle.r2_cache_hit,
+                r2_bundle.r2_wit_hit,
                 enum_candidate_count,
                 total_r3a_trials,
                 recording_facts,
@@ -7093,6 +7123,8 @@ impl UnifiedOpportunityEvaluator {
                 r3a_ms,
                 r2_bundle.r2_probed_count,
                 r2_bundle.r2_cap_hits,
+                r2_bundle.r2_cache_hit,
+                r2_bundle.r2_wit_hit,
                 enum_candidate_count,
                 total_r3a_trials,
                 recording_facts,
@@ -8329,8 +8361,9 @@ mod tests {
         // Compile real StartupPrefixBatchProbe spec for `edge_broken` with authenticated
         // `HOP_DIAGNOSTIC_SLOT` key so BotVM v5 emits `RuntimeHopFailed` -> `ConfirmedSelfRevert`!
         let diag_key = B256::repeat_byte(0x42);
+        let diag_key_hex = format!("{diag_key:#x}");
         let hop_diag_slot = U256::from_be_bytes(keccak256(b"BotVM.runtime.hop.diagnostic.key.v1").0);
-        let mut compiled_probe = compile_startup_prefix_batch_probe(
+        let compiled_probe = compile_startup_prefix_batch_probe(
             "edge_broken",
             pool_broken,
             &format!("{pool_broken:#x}"),
@@ -8346,8 +8379,8 @@ mod tests {
             false,
             Some(0),
             vec![format!("{pool_broken:#x}")],
+            Some(diag_key_hex.as_str()),
         )?;
-        compiled_probe.spec.diagnostic_key_hex = Some(format!("{diag_key:#x}"));
         let recorder_addr = compiled_probe.recorder;
 
         let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
@@ -9251,6 +9284,7 @@ mod tests {
             false,
             Some(0),
             vec![format!("{pool_gated:#x}")],
+            None,
         )?;
         let recorder_addr = compiled_probe.recorder;
 
@@ -9810,6 +9844,7 @@ mod tests {
             false,
             Some(0),
             vec![format!("{pool_probed:#x}")],
+            None,
         )?;
         let recorder_addr = compiled_probe.recorder;
 
@@ -11547,6 +11582,7 @@ mod tests {
             false,
             Some(0),
             vec![format!("c62:{pool_a:#x}")],
+            None,
         )?;
 
         let edges = vec![
@@ -11904,6 +11940,8 @@ mod tests {
             67.0,
             90,
             0,
+            0,
+            0,
             10,
             6,
             empty_recording_facts(),
@@ -11927,6 +11965,662 @@ mod tests {
         assert_eq!(
             shadow_json["grossProfitWeth"].as_str(),
             Some("2500000000000000"),
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
+        Ok(())
+    }
+
+    /// Builds EVM bytecode that reads `SLOAD(0)`:
+    /// - If `slot0 == 0`: reverts with custom 4-byte error `0x666a2814` (deterministic revert);
+    /// - If `slot0 != 0`: transfers `amount` of `token` to `msg.sender` and returns cleanly.
+    fn build_slot0_gated_revert_or_payout_code(token: Address, amount: U256) -> Vec<u8> {
+        let mut code = vec![0x60, 0x00, 0x54, 0x15]; // PUSH1 0; SLOAD; ISZERO
+        let j_rev_1 = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 rev_pc; JUMPI
+        // ERC20(token).transfer(msg.sender, amount)
+        code.extend_from_slice(&[0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+        code.extend_from_slice(&[0x33, 0x60, 0x04, 0x52]);
+        code.push(0x7f);
+        code.extend_from_slice(&amount.to_be_bytes::<32>());
+        code.extend_from_slice(&[0x60, 0x24, 0x52]);
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x60, 0x00, 0x60, 0x00]);
+        code.push(0x73);
+        code.extend_from_slice(token.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+        let j_rev_2 = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 rev_pc; JUMPI
+        code.push(0x00); // STOP
+        let rev_pc = code.len() as u16;
+        code.push(0x5b); // JUMPDEST
+        code.extend_from_slice(&[0x63, 0x66, 0x6a, 0x28, 0x14, 0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+        code.extend_from_slice(&[0x60, 0x04, 0x60, 0x00, 0xfd]); // REVERT(0, 4)
+        let be = rev_pc.to_be_bytes();
+        code[j_rev_1 + 1] = be[0];
+        code[j_rev_1 + 2] = be[1];
+        code[j_rev_2 + 1] = be[0];
+        code[j_rev_2 + 2] = be[1];
+        code
+    }
+
+    /// C8 Fix 2A + 2B end-to-end test:
+    /// 1. Deterministic BotVM v5 `StartupPrefixBatchProbe` `RuntimeHopFailed` revert with
+    ///    `HOP_DIAGNOSTIC_SLOT` + `diagnostic_key_hex` enters `NativeWitnessQuoteCache`.
+    /// 2. Next frame with unrelated `stateDiff` change hits `is_witness_hit == true`, logs real
+    ///    `r2CacheHit=1 r2WitHit=1` in `StateStreamLogRecord` (`live.log`) on BOTH non-profitable
+    ///    and profitable paths (no hardcoded `0`!), and preserves complete `touched_accounts` (R-06).
+    /// 3. External WS tampering with `(executor, HOP_DIAGNOSTIC_SLOT)` immediately invalidates the
+    ///    witness AND fails authentication (Astra P0 #1).
+    /// 4. Flipping the witnessed storage slot (`slot0 = 1`) immediately invalidates the negative
+    ///    witness and yields a fresh positive quote!
+    /// 5. `zero_out`, `near_gas_cap`, and `unwitnessed` (`BLOCKHASH`) NEVER enter the negative
+    ///    witness cache or `R2SimRejectCache` (R-05).
+    /// 6. `HOP_DIAGNOSTIC_SLOT` is strictly `r2_only` and 100% absent from `base_r3a_overrides` (R-12).
+    #[test]
+    fn c8_fix2a_2b_authenticated_runtime_hop_failed_negative_witness_cache_and_real_telemetry(
+    ) -> Result<(), String> {
+        let _hot_test_guard = HOT_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let clock = Arc::new(VirtualClock::new(1_798_340_100_000));
+        let (botvm_code, weth_code, botvm_slots) = load_botvm_and_weth_from_sqlite()?;
+
+        let tok_mid = address!("4444444444444444444444444444444444444441");
+        let pool_rev = address!("5000000000000000000000000000000000000011");
+        let pool_zero = address!("5000000000000000000000000000000000000012");
+        let pool_near_gas = address!("5000000000000000000000000000000000000013");
+        let pool_unwitnessed = address!("5000000000000000000000000000000000000014");
+        let unrelated_acct = address!("9999999999999999999999999999999999999999");
+
+        let payout_amt = U256::from(500_000_000_000_000_000u128);
+        let probe_in = U256::from(20_000_000_000_000_000u128);
+        let erc20_code = build_test_erc20_code();
+        let pool_rev_code = build_slot0_gated_revert_or_payout_code(tok_mid, payout_amt);
+        // Reads slot 0 (non-empty witness) then returns cleanly with 0 payout -> ZeroOut!
+        let pool_zero_code = [0x60, 0x00, 0x54, 0x50, 0x00];
+        // Reads slot 0 then loops forever -> exhausts item_gas_cap -> near_gas_cap!
+        let pool_near_gas_code = [0x60, 0x00, 0x54, 0x50, 0x5b, 0x60, 0x04, 0x56];
+        // Reads slot 0 + BLOCKHASH(NUMBER - 1) -> unwitnessed_account_read = true, then reverts!
+        let pool_unwitnessed_code = [
+            0x60, 0x00, 0x54, 0x50, 0x60, 0x01, 0x43, 0x03, 0x40, 0x50, 0x60, 0x00, 0x60, 0x00,
+            0xfd,
+        ];
+
+        // Seed tok_mid balance for pool_rev (in test ERC20, balanceOf[addr] is stored at slot = U256::from_be_slice(addr)).
+        let pool_rev_tok_slot = U256::from_be_slice(pool_rev.as_slice());
+        let weth_exec_slot = weth_balance_slot(BOTVM_EXECUTOR);
+        let revm = seed_memory_revm(
+            SYNTH_PARENT_HASH,
+            26_708_683,
+            &[
+                (BOTVM_EXECUTOR, 1, U256::ZERO, Some(&botvm_code), botvm_slots),
+                (
+                    BOTVM_OWNER,
+                    10,
+                    U256::from(50_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (
+                    WETH_ADDRESS,
+                    1,
+                    U256::from(500_000_000_000_000_000_000u128),
+                    Some(&weth_code),
+                    vec![(weth_exec_slot, U256::from(100_000_000_000_000_000_000u128))],
+                ),
+                (
+                    tok_mid,
+                    1,
+                    U256::ZERO,
+                    Some(&erc20_code),
+                    vec![(pool_rev_tok_slot, U256::from(10_000_000_000_000_000_000u128))],
+                ),
+                (pool_rev, 1, U256::ZERO, Some(&pool_rev_code), Vec::new()),
+                (pool_zero, 1, U256::ZERO, Some(&pool_zero_code), Vec::new()),
+                (pool_near_gas, 1, U256::ZERO, Some(&pool_near_gas_code), Vec::new()),
+                (
+                    pool_unwitnessed,
+                    1,
+                    U256::ZERO,
+                    Some(&pool_unwitnessed_code),
+                    Vec::new(),
+                ),
+            ],
+        )?;
+
+        let owner_batch_code = build_batch_probe_owner_code(BOTVM_EXECUTOR)?;
+        let recorder_code = build_batch_recorder_code(BOTVM_EXECUTOR, BOTVM_OWNER)?;
+        revm.register_code_bundle_inproc(
+            "batch_probe_owner",
+            &format!("0x{}", hex::encode(&owner_batch_code)),
+        )?;
+        revm.register_code_bundle_inproc(
+            "default_recorder",
+            &format!("0x{}", hex::encode(&recorder_code)),
+        )?;
+
+        // Generate real CSPRNG diagnostic key + split R2 vs R3a overrides (`R-12` + Astra P0 #1).
+        let diag_key = crate::r2_overlay::probe_exec::generate_probe_diagnostic_key();
+        assert_ne!(diag_key, B256::ZERO);
+        let diag_key_hex = format!("{diag_key:#x}");
+        let hop_diag_slot = crate::r2_overlay::probe_exec::hop_diagnostic_slot();
+        let hop_diag_slot_u256 = U256::from_be_bytes(hop_diag_slot.0);
+
+        let split = crate::sizing::build_r3a_overrides_r12_clean(
+            BOTVM_OWNER,
+            BOTVM_EXECUTOR,
+            &[BOTVM_OWNER],
+            &[mev_contracts::HotInternalAccountOverrideWire {
+                address: format!("{BOTVM_OWNER:#x}"),
+                balance: Some("10000000000000000000".to_string()),
+                nonce: None,
+                code_hex: None,
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+                is_r2_probe_only: false,
+            }],
+            &[
+                mev_contracts::HotInternalAccountOverrideWire {
+                    address: format!("{BOTVM_OWNER:#x}"),
+                    balance: None,
+                    nonce: None,
+                    code_hex: None,
+                    code_bundle_id: Some("batch_probe_owner".to_string()),
+                    state_clear: false,
+                    state_diff: Vec::new(),
+                    is_r2_probe_only: true,
+                },
+                mev_contracts::HotInternalAccountOverrideWire {
+                    address: format!("{BOTVM_EXECUTOR:#x}"),
+                    balance: None,
+                    nonce: None,
+                    code_hex: None,
+                    code_bundle_id: None,
+                    state_clear: false,
+                    state_diff: vec![(format!("{hop_diag_slot:#x}"), diag_key_hex.clone())],
+                    is_r2_probe_only: true,
+                },
+            ],
+        )?;
+
+        // R-12 STRICT CHECK: `HOP_DIAGNOSTIC_SLOT` MUST be 100% absent from `base_r3a_overrides`!
+        assert!(
+            split
+                .base_r3a_overrides
+                .iter()
+                .all(|ov| ov.address != BOTVM_EXECUTOR
+                    && ov.state_diff.iter().all(|(s, _)| *s != hop_diag_slot_u256)),
+            "R-12 VIOLATION: HOP_DIAGNOSTIC_SLOT leaked into base_r3a_overrides: {:?}",
+            split.base_r3a_overrides
+        );
+        // Astra P0 #1 STRICT CHECK: `executor` in `base_r2_overrides` MUST have ONLY `state_diff`
+        // (zero balance/nonce/code/state_clear so `TrackingDb::has_non_storage_override` is false!).
+        let exec_ov = split
+            .base_r2_overrides
+            .iter()
+            .find(|ov| ov.address == BOTVM_EXECUTOR)
+            .expect("executor override must exist in base_r2_overrides");
+        assert!(
+            exec_ov.balance.is_none()
+                && exec_ov.nonce.is_none()
+                && exec_ov.inline_code.is_none()
+                && exec_ov.code_bundle_id.is_none()
+                && !exec_ov.state_clear,
+            "Astra P0 #1 VIOLATION: executor must have storage-only override in base_r2_overrides"
+        );
+        assert_eq!(
+            exec_ov.state_diff,
+            vec![(hop_diag_slot_u256, U256::from_be_bytes(diag_key.0))]
+        );
+
+        let compile_probe = |eid: &str, pool: Address, slot_idx: u32, gas_cap: u64| -> Result<mev_contracts::PropAmmR2ProbeSpec, String> {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &[0xaa, 0xbb, 0xcc, 0xdd])?;
+            let compiled = compile_startup_prefix_batch_probe(
+                eid,
+                pool,
+                &format!("{pool:#x}"),
+                BOTVM_EXECUTOR,
+                BOTVM_OWNER,
+                probe_in,
+                &[StartupPrefixLegSpec {
+                    token_in: WETH_ADDRESS,
+                    token_out: tok_mid,
+                    program_bytes: b.bytes()?,
+                }],
+                gas_cap,
+                false,
+                Some(slot_idx),
+                vec![format!("{pool:#x}")],
+                Some(diag_key_hex.as_str()),
+            )?;
+            assert_eq!(
+                compiled.spec.diagnostic_key_hex.as_deref(),
+                Some(diag_key_hex.as_str())
+            );
+            Ok(compiled.spec)
+        };
+
+        let probes = vec![
+            compile_probe("edge_rev", pool_rev, 0, 1_500_000)?,
+            compile_probe("edge_zero", pool_zero, 1, 1_500_000)?,
+            compile_probe("edge_near_gas", pool_near_gas, 2, 200_000)?,
+            compile_probe("edge_unwitnessed", pool_unwitnessed, 3, 1_500_000)?,
+        ];
+
+        let topo = StaticTopology::build(
+            1,
+            "c8-fix2a2b-fp",
+            SYNTH_PARENT_HASH,
+            vec![
+                mk_static_edge("edge_rev", pool_rev, WETH_ADDRESS, tok_mid),
+                mk_static_edge("edge_zero", pool_zero, WETH_ADDRESS, tok_mid),
+                mk_static_edge("edge_near_gas", pool_near_gas, WETH_ADDRESS, tok_mid),
+                mk_static_edge("edge_unwitnessed", pool_unwitnessed, WETH_ADDRESS, tok_mid),
+            ],
+        );
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_708_683,
+            block_hash: SYNTH_PARENT_HASH,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_340_090,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_708_683,
+                block_hash: SYNTH_PARENT_HASH,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        let _ = r2_overlay.commit_block_snapshot(
+            Arc::clone(&snap),
+            CommitSnapshotMeta {
+                prop_amm_r2_probes: probes,
+                ..CommitSnapshotMeta::default()
+            },
+        )?;
+        assert_eq!(r2_overlay.registered_probe_count(), 4);
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_eval_c8_fix2a_2b_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "c8-fix2a-2b-test".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
+
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+        let eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                base_r2_overrides: split.base_r2_overrides,
+                base_r3a_overrides: split.base_r3a_overrides,
+                required_code_bundle_ids: split.r3a_required_code_bundle_ids,
+                default_recorder_code_bundle_id: Some(WireBundleId::Text(
+                    "default_recorder".to_string(),
+                )),
+                forbidden_r2_harness_addresses: vec![BOTVM_OWNER],
+                require_trusted_metadata_for_wave: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(addr_index)
+        .with_telemetry_sink(Arc::clone(&sink));
+
+        let wave_sink = RecordingWaveSink::new();
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &wave_sink,
+            telemetry: sink.as_ref(),
+        };
+
+        let mk_frame = |seq: u64, merged_state_diff: BTreeMap<String, BTreeMap<String, String>>| {
+            let now_ms = clock.now_unix_ms() as f64;
+            let digest = parse_canonical_hex_diff(&merged_state_diff).compute_full_digest();
+            StreamFrameSnapshot {
+                stream_name: "bombora".to_string(),
+                ws_url: "wss://bombora.example".to_string(),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(26_708_684),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: now_ms,
+                earliest_expires_at_ms: now_ms + 30_000.0,
+                active_venue_count: 4,
+                venues: Vec::new(),
+                priced_addresses: vec![
+                    format!("{pool_rev:#x}"),
+                    format!("{pool_zero:#x}"),
+                    format!("{pool_near_gas:#x}"),
+                    format!("{pool_unwitnessed:#x}"),
+                ],
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff,
+                state_diff_digest: format!("{digest:#x}"),
+                slot_count: 1,
+                venue_input_digests: None,
+            }
+        };
+
+        let run_ss_frame = |seq: u64,
+                            diff: BTreeMap<String, BTreeMap<String, String>>|
+         -> Result<FrameR2QuoteBundle, String> {
+            let frame = mk_frame(seq, diff);
+            let bundle = r2_overlay.current_committed_bundle();
+            let table = eval.get_or_build_enum_table(&bundle.snapshot)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let r2_res = eval.default_r2_quotes_for_frame(
+                &bundle,
+                &frame,
+                &table,
+                &ctx,
+                clock.now_unix_ms() + 30_000,
+                &cancel,
+            )?;
+            let task = OpportunityTask {
+                task_id: seq,
+                source: OpportunitySource::StateStream,
+                stream_name: "bombora".to_string(),
+                tier: HotPoolTier::HighPriority,
+                block_snapshot: Arc::clone(&bundle.snapshot),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: Some(OrderflowPayload::StateStream(Box::new(frame))),
+                channel_hint: None,
+                target_block: Some(26_708_684),
+                received_at_ms: clock.now_unix_ms(),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            let _ = eval.evaluate_opportunity_task_detailed(&task, &ctx)?;
+            Ok(r2_res)
+        };
+
+        // Frame 1 (cold): all 4 edges execute in REVM (`edge_rev` commits to negative witness cache;
+        // `edge_zero`, `edge_near_gas`, `edge_unwitnessed` NEVER cache per R-05!).
+        let f1_bundle = run_ss_frame(1, BTreeMap::new())?;
+        assert_eq!(f1_bundle.r2_probed_count, 4);
+        assert_eq!(f1_bundle.r2_cache_hit, 0);
+        assert_eq!(f1_bundle.r2_wit_hit, 0);
+        assert_eq!(
+            f1_bundle.r2_unwitnessed, 1,
+            "edge_unwitnessed must be counted in r2_unwitnessed"
+        );
+        assert!(f1_bundle.active_quotes.is_empty());
+        assert_eq!(
+            r2_overlay.probe_executor().unwrap().sim_reject_len(),
+            1,
+            "R-05: ONLY authenticated edge_rev may enter R2SimRejectCache (zero_out, near_gas_cap, unwitnessed excluded!)"
+        );
+
+        // Frame 2 (unrelated account slot changed -> dep_digest differs, witnessed slots unchanged!):
+        // `edge_rev` MUST hit negative witness cache with `is_witness_hit == true` (`r2_wit_hit == 1`),
+        // preserving complete `touched_accounts` (R-06), while R-05 non-cacheable edges STILL re-probe (`r2_probed == 3`)!
+        let mut diff_unrelated = BTreeMap::new();
+        diff_unrelated.insert(
+            format!("{unrelated_acct:#x}"),
+            BTreeMap::from([(format!("{:#x}", B256::ZERO), format!("{:#x}", B256::repeat_byte(0x01)))]),
+        );
+        let f2_frame = mk_frame(2, diff_unrelated);
+        let bundle_now = r2_overlay.current_committed_bundle();
+        let table_now = eval.get_or_build_enum_table(&bundle_now.snapshot)?;
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let f2_r2 = eval.default_r2_quotes_for_frame(
+            &bundle_now,
+            &f2_frame,
+            &table_now,
+            &ctx,
+            clock.now_unix_ms() + 30_000,
+            &no_cancel,
+        )?;
+        assert_eq!(f2_r2.r2_cache_hit, 1, "edge_rev must hit negative witness cache");
+        assert_eq!(
+            f2_r2.r2_wit_hit, 1,
+            "unrelated dep_digest shift must hit via witness_matches_state_diff (is_witness_hit == true)"
+        );
+        assert_eq!(
+            f2_r2.r2_probed_count, 3,
+            "R-05: zero_out, near_gas_cap, unwitnessed must still re-probe dirty"
+        );
+        assert!(
+            f2_r2
+                .touched_accounts_by_edge
+                .get("edge_rev")
+                .is_some_and(|t| t.contains(&pool_rev) && t.contains(&BOTVM_EXECUTOR)),
+            "R-06: negative witness hit MUST preserve complete touched_accounts including pool_rev & executor, got {:?}",
+            f2_r2.touched_accounts_by_edge.get("edge_rev")
+        );
+
+        // Drive Frame 2b (another distinct unrelated slot) through full `evaluate_opportunity_task_detailed`
+        // so `live.log` records the real non-zero `r2CacheHit=1 r2WitHit=1`!
+        let mut diff_unrelated_b = BTreeMap::new();
+        diff_unrelated_b.insert(
+            format!("{unrelated_acct:#x}"),
+            BTreeMap::from([(format!("{:#x}", B256::ZERO), format!("{:#x}", B256::repeat_byte(0x02)))]),
+        );
+        let f2b_frame = mk_frame(20, diff_unrelated_b);
+        let f2b_task = OpportunityTask {
+            task_id: 20,
+            source: OpportunitySource::StateStream,
+            stream_name: "bombora".to_string(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&bundle_now.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(f2b_frame))),
+            channel_hint: None,
+            target_block: Some(26_708_684),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let _ = eval.evaluate_opportunity_task_detailed(&f2b_task, &ctx)?;
+
+        // Frame 3 (Astra P0 #1 tamper): untrusted external WS stateDiff overwrites
+        // `(BOTVM_EXECUTOR, HOP_DIAGNOSTIC_SLOT)` -> MUST immediately invalidate witness AND fail auth!
+        let mut diff_tamper = BTreeMap::new();
+        diff_tamper.insert(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            BTreeMap::from([(
+                format!("{hop_diag_slot:#x}"),
+                format!("{:#x}", B256::repeat_byte(0xde)),
+            )]),
+        );
+        let f3_frame = mk_frame(30, diff_tamper);
+        let f3_r2 = eval.default_r2_quotes_for_frame(
+            &bundle_now,
+            &f3_frame,
+            &table_now,
+            &ctx,
+            clock.now_unix_ms() + 30_000,
+            &no_cancel,
+        )?;
+        assert_eq!(
+            f3_r2.r2_cache_hit, 0,
+            "Astra P0 #1: external WS tampering with HOP_DIAGNOSTIC_SLOT MUST invalidate witness immediately!"
+        );
+        assert_eq!(f3_r2.r2_wit_hit, 0);
+        assert_eq!(f3_r2.r2_probed_count, 4);
+
+        // Re-warm Frame 4a (clean -> caches edge_rev negative witness again), then Frame 4b flips
+        // `pool_rev` slot 0 = 1 -> MUST immediately invalidate negative witness & produce POSITIVE QUOTE!
+        let f4a_frame = mk_frame(40, BTreeMap::new());
+        let _ = eval.default_r2_quotes_for_frame(
+            &bundle_now,
+            &f4a_frame,
+            &table_now,
+            &ctx,
+            clock.now_unix_ms() + 30_000,
+            &no_cancel,
+        )?;
+        let mut diff_flip = BTreeMap::new();
+        diff_flip.insert(
+            format!("{pool_rev:#x}"),
+            BTreeMap::from([(
+                format!("{:#x}", B256::ZERO),
+                format!("{:#x}", B256::from(U256::from(1u64).to_be_bytes::<32>())),
+            )]),
+        );
+        let f4b_frame = mk_frame(41, diff_flip);
+        let f4b_r2 = eval.default_r2_quotes_for_frame(
+            &bundle_now,
+            &f4b_frame,
+            &table_now,
+            &ctx,
+            clock.now_unix_ms() + 30_000,
+            &no_cancel,
+        )?;
+        assert_eq!(
+            f4b_r2.r2_wit_hit, 0,
+            "flipping witnessed slot0 on pool_rev MUST immediately invalidate negative witness!"
+        );
+        assert_eq!(f4b_r2.r2_probed_count, 4);
+        assert!(
+            f4b_r2
+                .active_quotes
+                .iter()
+                .any(|q| q.edge_id == "edge_rev" && q.amount_out == payout_amt),
+            "after slot0=1 flip, edge_rev must return fresh positive quote={payout_amt}, got {:?}",
+            f4b_r2.active_quotes
+        );
+
+        // Also verify Fix 2A profitable path (`submit_and_record_settled_wave`) logs real non-zero
+        // `r2CacheHit=3 r2WitHit=2` in `StateStreamLogRecord` (`live.log`)!
+        let winner = SettledWaveResult {
+            kind: WaveSettlementWinnerKind::SingleCycle,
+            optimal_amount_in_raw: U256::from(5_000_000_000_000_000u64),
+            economics: crate::settlement::SettledWaveEconomics {
+                gross_profit_wei: U256::from(2_500_000_000_000_000u64),
+                base_gas_cost_wei: U256::from(50_000_000_000_000u64),
+                coinbase_bid_wei: U256::from(2_400_000_000_000_000u64),
+                expected_net_profit_wei: U256::from(50_000_000_000_000u64),
+            },
+            wave_candidate: WaveCandidate {
+                stream_name: "bombora".to_string(),
+                connection_epoch: 1,
+                seq: 99,
+                target_block: 26_708_684,
+                parent_block: 26_708_683,
+                head_hash: SYNTH_PARENT_HASH,
+                graph_generation: 1,
+                execution_epoch: 1,
+                logical_replacement_uuid: "state-stream:bombora:26708684".to_string(),
+                cancel_gen: 1,
+                revision: 1,
+                wave_index: 1,
+                edge_ids: vec!["edge_rev".to_string()],
+                executor_address: BOTVM_EXECUTOR,
+                profit_token: WETH_ADDRESS,
+                gross_profit_wei: U256::from(2_500_000_000_000_000u64),
+                net_profit_wei: U256::from(50_000_000_000_000u64),
+                coinbase_bid_wei: U256::from(2_400_000_000_000_000u64),
+                gas_limit: 300_000,
+                max_fee_per_gas_wei: 30_000_000,
+                max_priority_fee_per_gas_wei: 0,
+                nonce: 1,
+                calldata: alloy_primitives::Bytes::from_static(&[0x17, 0x00]),
+                pinned_venue_versions: vec![("quote:0x5000".to_string(), 1)],
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: clock.now_unix_ms() + 30_000,
+                frame_deadline_ms: clock.now_unix_ms() + 30_000,
+                received_at_ms: clock.now_unix_ms(),
+                eval_started_at_ms: clock.now_unix_ms(),
+            },
+            bribe_mode: crate::settlement::BribePaymentMode::CoinbaseTransfer,
+            sweep_mode: None,
+            selected_cycle_indices: vec![0],
+            packed_cycle_count: 1,
+            packed_verification: None,
+            final_sweep_verification: None,
+            on_chain_floor_payout_wei: None,
+            packed_safe_raw_swap_gas: None,
+            secondary_evaporable_refund: None,
+        };
+        let _ = eval.submit_and_record_settled_wave(
+            &ctx,
+            &winner,
+            &SubmissionContext::default(),
+            99,
+            99,
+            26_708_683,
+            SYNTH_PARENT_HASH,
+            "bombora",
+            1,
+            99,
+            4,
+            1,
+            clock.now_unix_ms(),
+            clock.now_unix_ms(),
+            5.0,
+            2.0,
+            10.0,
+            1,
+            0,
+            3,
+            2,
+            1,
+            1,
+            empty_recording_facts(),
+            true,
+            false,
+        )?;
+        let _ = sink.execute_ordered_shutdown(false)?;
+
+        let live_log = std::fs::read_to_string(run_dir.join("live.log"))
+            .map_err(|e| format!("read live.log: {e}"))?;
+        let has_nonprof_wit = live_log.lines().any(|line| {
+            line.contains("seq=20 ")
+                && line.contains("r2CacheHit=1")
+                && line.contains("r2WitHit=1")
+                && line.contains("r2Dirty=3")
+        });
+        assert!(
+            has_nonprof_wit,
+            "Fix 2A: non-profitable StateStreamLogRecord MUST log real r2CacheHit=1 r2WitHit=1 r2Dirty=3; live.log:\n{live_log}"
+        );
+        let has_prof_wit = live_log.lines().any(|line| {
+            line.contains("seq=99 ")
+                && line.contains("r2CacheHit=3")
+                && line.contains("r2WitHit=2")
+                && line.contains("r2Dirty=1")
+        });
+        assert!(
+            has_prof_wit,
+            "Fix 2A: profitable StateStreamLogRecord MUST log real r2CacheHit=3 r2WitHit=2 r2Dirty=1; live.log:\n{live_log}"
         );
         let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())

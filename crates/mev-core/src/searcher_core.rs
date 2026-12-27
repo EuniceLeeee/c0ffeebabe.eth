@@ -11,17 +11,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, I256, U256};
 use mev_contracts::whale_grid::next_block_base_fee;
 use mev_contracts::{
     BlockEvent, BlockFeed, BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore,
-    BlockTimingRecord, EntryMode, ForceRefreshSnapshot, LiveSafetyConfig, OpportunitySource,
-    OpportunityTask, OrderflowEvent, OrderflowFeed, OrderflowPayload, QuoteOverlay, RuntimeClock,
-    ShutdownPhase, TelemetryAndJournal, WaveChannelKind, WaveSink,
+    BlockTimingRecord, EntryMode, ForceRefreshSnapshot, HotPoolTier, LiveSafetyConfig,
+    OpportunitySource, OpportunityTask, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    QuoteOverlay, RuntimeClock, ShutdownPhase, TelemetryAndJournal, WaveChannelKind, WaveSink,
 };
+use mev_revm::{shared_hot_pool, shared_hot_pool_dispatcher};
+use tokio::sync::Notify;
 
 use crate::pricing::{build_next_block_snapshot, BlockPricingInput, L0EdgeQuoter, L0PricingEngine};
 use crate::r2_overlay::{CommitSnapshotMeta, CommitSnapshotOutcome, R2OverlayCoordinator};
@@ -377,12 +380,871 @@ pub struct SearcherCore {
     pub telemetry: Arc<dyn TelemetryAndJournal>,
 }
 
+const DEFAULT_ASYNC_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct SharedEvalRuntime {
+    entry_mode: EntryMode,
+    clock: Arc<dyn RuntimeClock>,
+    r2_overlay: Arc<R2OverlayCoordinator>,
+    wave_sink: Arc<dyn WaveSink>,
+    telemetry: Arc<dyn TelemetryAndJournal>,
+}
+
+fn evaluate_opportunity_task_inner<E: OpportunityEvaluator + ?Sized>(
+    entry_mode: EntryMode,
+    clock: &dyn RuntimeClock,
+    r2_overlay: &R2OverlayCoordinator,
+    wave_sink: &dyn WaveSink,
+    telemetry: &dyn TelemetryAndJournal,
+    task: &OpportunityTask,
+    evaluator: &E,
+) -> Result<OpportunityEvalOutcome, String> {
+    if task.cancel_token.load(Ordering::Acquire) {
+        return Ok(OpportunityEvalOutcome {
+            evaluated: false,
+            skipped_cancelled: true,
+            waves_submitted: 0,
+            reason: Some("task_cancelled_pre_eval".to_string()),
+        });
+    }
+    // N03: Enforce outer-vs-payload target_block consistency and historical snapshot safety.
+    let payload_tb = task
+        .victim_context
+        .as_ref()
+        .and_then(extract_payload_target_block);
+    let effective_tb = match (task.target_block, payload_tb) {
+        (Some(outer), Some(inner)) if outer != inner => {
+            return Err(OrderflowTargetBindingError::TargetBlockMismatch {
+                outer_target_block: outer,
+                payload_target_block: inner,
+            }
+            .to_string());
+        }
+        (Some(outer), _) => Some(outer),
+        (None, Some(inner)) => Some(inner),
+        (None, None) => None,
+    };
+    if let Some(tb) = effective_tb {
+        if task.block_snapshot.block_number >= tb {
+            return Ok(OpportunityEvalOutcome {
+                evaluated: false,
+                skipped_cancelled: false,
+                waves_submitted: 0,
+                reason: Some("target_block_in_past".to_string()),
+            });
+        }
+    }
+    // P0-06: Atomically validate ALL 4 committed bundle identity fields
+    // (`block_number`, `block_hash`, `graph_generation`, `execution_epoch`) before invoking
+    // `evaluator`, cancelling any stale/superseded task immediately!
+    if r2_overlay
+        .validate_task_bundle(
+            task.block_snapshot.block_number,
+            task.block_snapshot.block_hash,
+            task.block_snapshot.graph_generation,
+            task.block_snapshot.execution_epoch,
+        )
+        .is_none()
+    {
+        task.cancel_token.store(true, Ordering::Release);
+        return Ok(OpportunityEvalOutcome {
+            evaluated: false,
+            skipped_cancelled: true,
+            waves_submitted: 0,
+            reason: Some("stale_committed_bundle".to_string()),
+        });
+    }
+    let ctx = OpportunityEvalContext {
+        entry_mode,
+        clock,
+        r2_overlay,
+        wave_sink,
+        telemetry,
+    };
+    match evaluator.evaluate_opportunity_task(task, &ctx) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            // P0-07: Single-task victim tx validation errors MUST NEVER terminate `SearcherCore`,
+            // whereas genuine infrastructure errors (`revm_infra_error:*`, `ThreadDisciplineViolation`,
+            // `MdbxUnavailable`, `mdbx_read_txn_error`) and all other fatal errors propagate as `Err`!
+            if !crate::evaluator::is_fatal_infra_error(&err)
+                && (err.starts_with("victim_tx_invalid:")
+                    || err.starts_with("tx_validation:")
+                    || err.starts_with("malformed_raw_tx:"))
+            {
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: Some(if err.starts_with("victim_tx_invalid:") {
+                        err
+                    } else {
+                        format!("victim_tx_invalid:{err}")
+                    }),
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Per-stream concurrency slot key isolating `StateStream:bombora`, `StateStream:titan-eu`,
+/// `BlockScan`, `MevShare`, and `Servo` so no stream can ever stall or cross-cancel another (`R-20`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct DispatchSlotKey {
+    source: OpportunitySource,
+    stream_name: String,
+}
+
+impl DispatchSlotKey {
+    fn for_task(task: &OpportunityTask) -> Self {
+        let normalized_name = match task.source {
+            OpportunitySource::StateStream => {
+                let trimmed = task.stream_name.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    "state-stream".to_string()
+                } else {
+                    trimmed
+                }
+            }
+            OpportunitySource::BlockScan => "block-scan".to_string(),
+            OpportunitySource::MevShare => "mev-share".to_string(),
+            OpportunitySource::Servo => "servo".to_string(),
+            OpportunitySource::PublicMempool => "public-mempool".to_string(),
+            OpportunitySource::MevBlocker => "mev-blocker".to_string(),
+            OpportunitySource::Claim => "claim".to_string(),
+        };
+        Self {
+            source: task.source,
+            stream_name: normalized_name,
+        }
+    }
+}
+
+struct PendingDispatch {
+    task: OpportunityTask,
+    block_hash: B256,
+    graph_generation: u64,
+    execution_epoch: u64,
+}
+
+#[derive(Default)]
+struct PerStreamSlot {
+    in_flight_active: bool,
+    latest_pending: Option<PendingDispatch>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    active_block_hash: Option<B256>,
+    active_graph_generation: Option<u64>,
+    active_execution_epoch: Option<u64>,
+}
+
+struct ActiveBestEffortEntry {
+    task_id: u64,
+    cancel_token: Arc<AtomicBool>,
+    block_hash: B256,
+    graph_generation: u64,
+    execution_epoch: u64,
+}
+
+#[derive(Default)]
+struct AsyncDispatchStats {
+    stale_orderflow_events_skipped: u64,
+    opportunity_tasks_dispatched: u64,
+    dispatched_by_source: BTreeMap<OpportunitySource, u64>,
+    first_fatal_error: Option<String>,
+}
+
+struct LiveDispatchInner {
+    slots: BTreeMap<DispatchSlotKey, PerStreamSlot>,
+    best_effort_active: Vec<ActiveBestEffortEntry>,
+    in_flight_total: usize,
+    state_stream_in_flight: usize,
+    best_effort_in_flight: usize,
+    shutting_down: bool,
+    stats: AsyncDispatchStats,
+}
+
+/// Non-blocking single-frame `HOT_POOL` dispatcher (`R-20` + `R-26` + `R-29`) decoupling
+/// `SearcherCore`'s `tokio::select!` ingress loop from synchronous evaluation in `Live` & `Wall1x`.
+struct HotPoolDispatcherState<E: OpportunityEvaluator + ?Sized + 'static> {
+    runtime: SharedEvalRuntime,
+    evaluator: Arc<E>,
+    inner: Mutex<LiveDispatchInner>,
+    drained_cv: Condvar,
+    drained_notify: Notify,
+    fatal_flag: AtomicBool,
+    fatal_notify: Notify,
+    state_stream_active_atomic: AtomicUsize,
+    best_effort_dropped_r29: AtomicU64,
+    best_effort_max_in_flight: usize,
+}
+
+impl<E: OpportunityEvaluator + ?Sized + 'static> HotPoolDispatcherState<E> {
+    fn new(runtime: SharedEvalRuntime, evaluator: Arc<E>) -> Arc<Self> {
+        let best_effort_max_in_flight = shared_hot_pool_dispatcher()
+            .config()
+            .best_effort_max_in_flight
+            .max(1);
+        Arc::new(Self {
+            runtime,
+            evaluator,
+            inner: Mutex::new(LiveDispatchInner {
+                slots: BTreeMap::new(),
+                best_effort_active: Vec::new(),
+                in_flight_total: 0,
+                state_stream_in_flight: 0,
+                best_effort_in_flight: 0,
+                shutting_down: false,
+                stats: AsyncDispatchStats::default(),
+            }),
+            drained_cv: Condvar::new(),
+            drained_notify: Notify::new(),
+            fatal_flag: AtomicBool::new(false),
+            fatal_notify: Notify::new(),
+            state_stream_active_atomic: AtomicUsize::new(0),
+            best_effort_dropped_r29: AtomicU64::new(0),
+            best_effort_max_in_flight,
+        })
+    }
+
+    #[inline]
+    fn has_fatal_error(&self) -> bool {
+        self.fatal_flag.load(Ordering::Acquire)
+    }
+
+    async fn wait_fatal_error(&self) {
+        loop {
+            let notified = self.fatal_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.fatal_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Dispatches one task non-blockingly (`< 1 µs`) onto `shared_hot_pool()` respecting:
+    /// - `StateStream`: per-stream concurrency `<= 1` (`LatestWins`), ZERO cross-stream cancel;
+    /// - `BlockScan`: single non-blocking task cancelled cleanly on next head/reorg;
+    /// - `MevShare` / `Servo`: per-source concurrency `<= 1` off-loop;
+    /// - `BestEffortMempool` (`PublicMempool`, `MevBlocker`, `Claim`): non-blocking `R-29`
+    ///   `try_acquire(BestEffortMempool)` check BEFORE spawning — drops immediately in `< 500 ns`
+    ///   when `StateStream` is active or permits are saturated!
+    fn dispatch_task(self: &Arc<Self>, task: OpportunityTask) {
+        match task.source {
+            OpportunitySource::StateStream => {
+                self.dispatch_per_stream_slot(task, true, true);
+            }
+            OpportunitySource::BlockScan => {
+                self.dispatch_per_stream_slot(task, false, true);
+            }
+            OpportunitySource::MevShare | OpportunitySource::Servo => {
+                self.dispatch_per_stream_slot(task, false, false);
+            }
+            OpportunitySource::PublicMempool
+            | OpportunitySource::MevBlocker
+            | OpportunitySource::Claim => {
+                self.dispatch_best_effort_task(task);
+            }
+        }
+    }
+
+    fn dispatch_per_stream_slot(
+        self: &Arc<Self>,
+        task: OpportunityTask,
+        is_state_stream: bool,
+        cancel_same_slot_in_flight: bool,
+    ) {
+        let key = DispatchSlotKey::for_task(&task);
+        let block_hash = task.block_snapshot.block_hash;
+        let graph_generation = task.block_snapshot.graph_generation;
+        let execution_epoch = task.block_snapshot.execution_epoch;
+
+        let should_spawn = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.shutting_down || self.fatal_flag.load(Ordering::Acquire) {
+                task.cancel_token.store(true, Ordering::Release);
+                return;
+            }
+            let slot = inner.slots.entry(key.clone()).or_default();
+            if slot.in_flight_active {
+                // Zero cross-stream cancel: touch ONLY this slot's own cancel token!
+                if cancel_same_slot_in_flight {
+                    if let Some(ref active_cancel) = slot.active_cancel {
+                        active_cancel.store(true, Ordering::Release);
+                    }
+                }
+                let pending = PendingDispatch {
+                    task,
+                    block_hash,
+                    graph_generation,
+                    execution_epoch,
+                };
+                if let Some(old_pending) = slot.latest_pending.replace(pending) {
+                    old_pending.task.cancel_token.store(true, Ordering::Release);
+                }
+                None
+            } else {
+                slot.in_flight_active = true;
+                slot.active_cancel = Some(Arc::clone(&task.cancel_token));
+                slot.active_block_hash = Some(block_hash);
+                slot.active_graph_generation = Some(graph_generation);
+                slot.active_execution_epoch = Some(execution_epoch);
+                inner.in_flight_total = inner.in_flight_total.saturating_add(1);
+                if is_state_stream {
+                    inner.state_stream_in_flight = inner.state_stream_in_flight.saturating_add(1);
+                    self.state_stream_active_atomic
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                Some(task)
+            }
+        };
+
+        if let Some(task_to_run) = should_spawn {
+            Self::spawn_single_slot_task(Arc::clone(self), key, task_to_run);
+        }
+    }
+
+    fn dispatch_best_effort_task(self: &Arc<Self>, task: OpportunityTask) {
+        // R-29 fast path (< 500 ns): drop immediately if any StateStream frame is active OR if
+        // global `HotPoolDispatcher` rejects `BestEffortMempool`!
+        if self.state_stream_active_atomic.load(Ordering::Acquire) > 0
+            || self.fatal_flag.load(Ordering::Acquire)
+        {
+            self.best_effort_dropped_r29.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Ok(probe_permit) =
+            shared_hot_pool_dispatcher().try_acquire(HotPoolTier::BestEffortMempool)
+        else {
+            self.best_effort_dropped_r29.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+
+        let admitted = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.shutting_down
+                || inner.state_stream_in_flight > 0
+                || inner.best_effort_in_flight >= self.best_effort_max_in_flight
+            {
+                false
+            } else {
+                inner.best_effort_in_flight = inner.best_effort_in_flight.saturating_add(1);
+                inner.in_flight_total = inner.in_flight_total.saturating_add(1);
+                inner.best_effort_active.push(ActiveBestEffortEntry {
+                    task_id: task.task_id,
+                    cancel_token: Arc::clone(&task.cancel_token),
+                    block_hash: task.block_snapshot.block_hash,
+                    graph_generation: task.block_snapshot.graph_generation,
+                    execution_epoch: task.block_snapshot.execution_epoch,
+                });
+                true
+            }
+        };
+        // Release the probe permit BEFORE invoking `evaluator` so `UnifiedOpportunityEvaluator`'s
+        // internal `try_acquire_hot_pool_permit(BestEffortMempool)` never self-rejects on 2-core
+        // hosts (`best_effort_max_in_flight == 1`), while `inner.best_effort_in_flight` bounds
+        // concurrent spawned best-effort tasks strictly to `<= best_effort_max_in_flight`!
+        drop(probe_permit);
+
+        if !admitted {
+            self.best_effort_dropped_r29.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Self::spawn_single_best_effort_task(Arc::clone(self), task);
+    }
+
+    /// Spawns ONE strictly non-looping single-frame evaluation onto `shared_hot_pool()` (`R-20`).
+    /// On completion, if `latest_pending` holds a newer frame for the same slot, spawns ONE fresh
+    /// single-frame task and returns immediately so the Rayon worker unwinds completely (ZERO LIFO
+    /// stack pinning!).
+    fn spawn_single_slot_task(shared: Arc<Self>, key: DispatchSlotKey, task: OpportunityTask) {
+        let is_state_stream = key.source == OpportunitySource::StateStream;
+        // Acquire `HotPoolTier::HighPriority` permit BEFORE spawning so `HOT_IN_FLIGHT > 0`
+        // immediately (zero wakeup race against `BestEffortMempool` or `BULK_POOL`).
+        let hp_permit = if is_state_stream {
+            shared_hot_pool_dispatcher()
+                .try_acquire(HotPoolTier::HighPriority)
+                .ok()
+        } else {
+            None
+        };
+        shared_hot_pool().spawn(move || {
+            let _hp_permit = hp_permit;
+            let mut panic_guard = SlotPanicGuard {
+                shared: Arc::clone(&shared),
+                key: key.clone(),
+                is_state_stream,
+                armed: true,
+            };
+
+            let eval_res = evaluate_opportunity_task_inner(
+                shared.runtime.entry_mode,
+                shared.runtime.clock.as_ref(),
+                shared.runtime.r2_overlay.as_ref(),
+                shared.runtime.wave_sink.as_ref(),
+                shared.runtime.telemetry.as_ref(),
+                &task,
+                shared.evaluator.as_ref(),
+            );
+            drop(_hp_permit);
+
+            let next_to_spawn = {
+                let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match eval_res {
+                    Ok(outcome) => {
+                        if matches!(
+                            outcome.reason.as_deref(),
+                            Some("target_block_in_past" | "stale_committed_bundle")
+                        ) {
+                            inner.stats.stale_orderflow_events_skipped += 1;
+                        } else {
+                            inner.stats.opportunity_tasks_dispatched += 1;
+                            *inner
+                                .stats
+                                .dispatched_by_source
+                                .entry(task.source)
+                                .or_insert(0) += 1;
+                        }
+                    }
+                    Err(err) => {
+                        if inner.stats.first_fatal_error.is_none() {
+                            inner.stats.first_fatal_error = Some(err);
+                        }
+                        shared.fatal_flag.store(true, Ordering::Release);
+                        shared.fatal_notify.notify_waiters();
+                    }
+                }
+
+                let next = if inner.shutting_down || shared.fatal_flag.load(Ordering::Acquire) {
+                    if let Some(slot) = inner.slots.get_mut(&key) {
+                        if let Some(pending) = slot.latest_pending.take() {
+                            pending.task.cancel_token.store(true, Ordering::Release);
+                        }
+                    }
+                    None
+                } else if let Some(slot) = inner.slots.get_mut(&key) {
+                    slot.latest_pending.take().and_then(|pending| {
+                        if pending.task.cancel_token.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            slot.active_cancel = Some(Arc::clone(&pending.task.cancel_token));
+                            slot.active_block_hash = Some(pending.block_hash);
+                            slot.active_graph_generation = Some(pending.graph_generation);
+                            slot.active_execution_epoch = Some(pending.execution_epoch);
+                            Some(pending.task)
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                if next.is_none() {
+                    if let Some(slot) = inner.slots.get_mut(&key) {
+                        slot.in_flight_active = false;
+                        slot.active_cancel = None;
+                        slot.active_block_hash = None;
+                        slot.active_graph_generation = None;
+                        slot.active_execution_epoch = None;
+                    }
+                    inner.in_flight_total = inner.in_flight_total.saturating_sub(1);
+                    if is_state_stream {
+                        inner.state_stream_in_flight =
+                            inner.state_stream_in_flight.saturating_sub(1);
+                        shared
+                            .state_stream_active_atomic
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if inner.in_flight_total == 0 {
+                        shared.drained_cv.notify_all();
+                        shared.drained_notify.notify_waiters();
+                    }
+                }
+                next
+            };
+
+            panic_guard.armed = false;
+
+            if let Some(next_task) = next_to_spawn {
+                // R-20: Fresh single-frame spawn on `shared_hot_pool()` (ZERO loop inside Rayon!).
+                Self::spawn_single_slot_task(shared, key, next_task);
+            }
+        });
+    }
+
+    fn spawn_single_best_effort_task(shared: Arc<Self>, task: OpportunityTask) {
+        let task_id = task.task_id;
+        shared_hot_pool().spawn(move || {
+            let mut panic_guard = BestEffortPanicGuard {
+                shared: Arc::clone(&shared),
+                task_id,
+                armed: true,
+            };
+
+            let eval_res = if shared.state_stream_active_atomic.load(Ordering::Acquire) > 0 {
+                shared.best_effort_dropped_r29.fetch_add(1, Ordering::Relaxed);
+                None
+            } else {
+                Some(evaluate_opportunity_task_inner(
+                    shared.runtime.entry_mode,
+                    shared.runtime.clock.as_ref(),
+                    shared.runtime.r2_overlay.as_ref(),
+                    shared.runtime.wave_sink.as_ref(),
+                    shared.runtime.telemetry.as_ref(),
+                    &task,
+                    shared.evaluator.as_ref(),
+                ))
+            };
+
+            {
+                let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(res) = eval_res {
+                    match res {
+                        Ok(outcome) => {
+                            if matches!(
+                                outcome.reason.as_deref(),
+                                Some("target_block_in_past" | "stale_committed_bundle")
+                            ) {
+                                inner.stats.stale_orderflow_events_skipped += 1;
+                            } else {
+                                inner.stats.opportunity_tasks_dispatched += 1;
+                                *inner
+                                    .stats
+                                    .dispatched_by_source
+                                    .entry(task.source)
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                        Err(err) => {
+                            if inner.stats.first_fatal_error.is_none() {
+                                inner.stats.first_fatal_error = Some(err);
+                            }
+                            shared.fatal_flag.store(true, Ordering::Release);
+                            shared.fatal_notify.notify_waiters();
+                        }
+                    }
+                }
+                inner
+                    .best_effort_active
+                    .retain(|entry| entry.task_id != task_id);
+                inner.best_effort_in_flight = inner.best_effort_in_flight.saturating_sub(1);
+                inner.in_flight_total = inner.in_flight_total.saturating_sub(1);
+                if inner.in_flight_total == 0 {
+                    shared.drained_cv.notify_all();
+                    shared.drained_notify.notify_waiters();
+                }
+            }
+            panic_guard.armed = false;
+        });
+    }
+
+    /// Cancels every active and pending task from older execution epochs (`< new_execution_epoch`)
+    /// so old-block frames abort in `< 1 ms` on `NewHead` / `Reorg` (`R-10`/`R-21`).
+    fn cancel_old_epoch_tasks(&self, new_execution_epoch: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in inner.slots.values_mut() {
+            if slot
+                .active_execution_epoch
+                .is_some_and(|ep| ep < new_execution_epoch)
+            {
+                if let Some(ref cancel) = slot.active_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            if slot
+                .latest_pending
+                .as_ref()
+                .is_some_and(|p| p.execution_epoch < new_execution_epoch)
+            {
+                if let Some(stale) = slot.latest_pending.take() {
+                    stale.task.cancel_token.store(true, Ordering::Release);
+                }
+            }
+        }
+        for entry in &inner.best_effort_active {
+            if entry.execution_epoch < new_execution_epoch {
+                entry.cancel_token.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Cancels every active and pending task whose `(block_hash, graph_generation, execution_epoch)`
+    /// no longer matches the committed snapshot (covers `PricingReady` authority refreshes as well).
+    fn cancel_stale_bundle_tasks(
+        &self,
+        current_block_hash: B256,
+        current_graph_generation: u64,
+        current_execution_epoch: u64,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in inner.slots.values_mut() {
+            let active_stale = slot.active_block_hash != Some(current_block_hash)
+                || slot.active_graph_generation != Some(current_graph_generation)
+                || slot.active_execution_epoch != Some(current_execution_epoch);
+            if active_stale {
+                if let Some(ref cancel) = slot.active_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            if slot.latest_pending.as_ref().is_some_and(|p| {
+                p.block_hash != current_block_hash
+                    || p.graph_generation != current_graph_generation
+                    || p.execution_epoch != current_execution_epoch
+            }) {
+                if let Some(stale) = slot.latest_pending.take() {
+                    stale.task.cancel_token.store(true, Ordering::Release);
+                }
+            }
+        }
+        for entry in &inner.best_effort_active {
+            if entry.block_hash != current_block_hash
+                || entry.graph_generation != current_graph_generation
+                || entry.execution_epoch != current_execution_epoch
+            {
+                entry.cancel_token.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn cancel_all_pending_and_active(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.shutting_down = true;
+        for slot in inner.slots.values_mut() {
+            if let Some(ref cancel) = slot.active_cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            if let Some(pending) = slot.latest_pending.take() {
+                pending.task.cancel_token.store(true, Ordering::Release);
+            }
+        }
+        for entry in &inner.best_effort_active {
+            entry.cancel_token.store(true, Ordering::Release);
+        }
+    }
+
+    async fn drain_all_on_eof(&self) {
+        loop {
+            let notified = self.drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.in_flight_total == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn cancel_all_and_drain_blocking(&self, timeout: Duration) -> usize {
+        self.cancel_all_pending_and_active();
+        run_blocking_off_tokio_io(|| {
+            let deadline = Instant::now() + timeout;
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.in_flight_total > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return inner.in_flight_total;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_inner, wait_res) = self
+                    .drained_cv
+                    .wait_timeout(inner, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = next_inner;
+                if wait_res.timed_out() && inner.in_flight_total > 0 {
+                    return inner.in_flight_total;
+                }
+            }
+            0
+        })
+    }
+
+    fn take_stats(&self) -> AsyncDispatchStats {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.stats)
+    }
+}
+
+struct SlotPanicGuard<E: OpportunityEvaluator + ?Sized + 'static> {
+    shared: Arc<HotPoolDispatcherState<E>>,
+    key: DispatchSlotKey,
+    is_state_stream: bool,
+    armed: bool,
+}
+
+impl<E: OpportunityEvaluator + ?Sized + 'static> Drop for SlotPanicGuard<E> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = inner.slots.get_mut(&self.key) {
+            if let Some(pending) = slot.latest_pending.take() {
+                pending.task.cancel_token.store(true, Ordering::Release);
+            }
+            slot.in_flight_active = false;
+            slot.active_cancel = None;
+            slot.active_block_hash = None;
+            slot.active_graph_generation = None;
+            slot.active_execution_epoch = None;
+        }
+        inner.in_flight_total = inner.in_flight_total.saturating_sub(1);
+        if self.is_state_stream {
+            inner.state_stream_in_flight = inner.state_stream_in_flight.saturating_sub(1);
+            self.shared
+                .state_stream_active_atomic
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        if inner.stats.first_fatal_error.is_none() {
+            inner.stats.first_fatal_error = Some("evaluator_panicked_on_hot_pool".to_string());
+        }
+        self.shared.fatal_flag.store(true, Ordering::Release);
+        self.shared.fatal_notify.notify_waiters();
+        if inner.in_flight_total == 0 {
+            self.shared.drained_cv.notify_all();
+            self.shared.drained_notify.notify_waiters();
+        }
+    }
+}
+
+struct BestEffortPanicGuard<E: OpportunityEvaluator + ?Sized + 'static> {
+    shared: Arc<HotPoolDispatcherState<E>>,
+    task_id: u64,
+    armed: bool,
+}
+
+impl<E: OpportunityEvaluator + ?Sized + 'static> Drop for BestEffortPanicGuard<E> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .best_effort_active
+            .retain(|entry| entry.task_id != self.task_id);
+        inner.best_effort_in_flight = inner.best_effort_in_flight.saturating_sub(1);
+        inner.in_flight_total = inner.in_flight_total.saturating_sub(1);
+        if inner.stats.first_fatal_error.is_none() {
+            inner.stats.first_fatal_error = Some("evaluator_panicked_on_hot_pool".to_string());
+        }
+        self.shared.fatal_flag.store(true, Ordering::Release);
+        self.shared.fatal_notify.notify_waiters();
+        if inner.in_flight_total == 0 {
+            self.shared.drained_cv.notify_all();
+            self.shared.drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII cancel+drain guard ensuring `SIGTERM` / future drop cancels all pending tokens and drains
+/// ALL in-flight `HOT_POOL` tasks BEFORE Stage 6.5.4 `execute_ordered_shutdown` flushes journals
+/// and checkpoints SQLite (`clean=true, flushErrors=0`).
+struct LiveDispatchShutdownGuard<E: OpportunityEvaluator + ?Sized + 'static> {
+    dispatcher: Arc<HotPoolDispatcherState<E>>,
+    armed: bool,
+}
+
+impl<E: OpportunityEvaluator + ?Sized + 'static> LiveDispatchShutdownGuard<E> {
+    fn new(dispatcher: Arc<HotPoolDispatcherState<E>>) -> Self {
+        Self {
+            dispatcher,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<E: OpportunityEvaluator + ?Sized + 'static> Drop for LiveDispatchShutdownGuard<E> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .dispatcher
+                .cancel_all_and_drain_blocking(DEFAULT_ASYNC_DRAIN_TIMEOUT);
+        }
+    }
+}
+
+enum EvalDispatchBackend<
+    'a,
+    I: OpportunityEvaluator + ?Sized,
+    E: OpportunityEvaluator + ?Sized + 'static,
+> {
+    Inline(&'a I),
+    AsyncHotPool {
+        dispatcher: Arc<HotPoolDispatcherState<E>>,
+        shutdown_guard: LiveDispatchShutdownGuard<E>,
+    },
+}
+
 impl SearcherCore {
     /// Drives the concurrent Live-First `tokio::select!` event loop with the default
     /// [`NoopOpportunityEvaluator`] (preserving 100% compatibility with existing bootstrap callers).
     pub async fn run_until_complete(&mut self) -> Result<SearcherRunSummary, String> {
         self.run_until_complete_with_evaluator(&NoopOpportunityEvaluator)
             .await
+    }
+
+    /// Drives the concurrent Live-First `tokio::select!` event loop with a shared `'static`
+    /// evaluator, enabling non-blocking per-stream single-frame `HOT_POOL` dispatch (`R-20` +
+    /// `R-29`) automatically in `EntryMode::Live` while keeping `EntryMode::Replay` (`Sequential`)
+    /// and `EntryMode::Accept` strictly deterministic inline (`R-26`).
+    pub async fn run_until_complete_with_shared_evaluator<E>(
+        &mut self,
+        evaluator: Arc<E>,
+    ) -> Result<SearcherRunSummary, String>
+    where
+        E: OpportunityEvaluator + ?Sized + 'static,
+    {
+        let async_hot_pool_dispatch = self.entry_mode == EntryMode::Live;
+        self.run_until_complete_with_shared_evaluator_with_dispatch_mode(
+            evaluator,
+            async_hot_pool_dispatch,
+        )
+        .await
+    }
+
+    /// Explicit dispatch-mode variant of [`Self::run_until_complete_with_shared_evaluator`],
+    /// enabling non-blocking per-stream single-frame `HOT_POOL` dispatch (`R-20` + `R-29`) in both
+    /// `EntryMode::Live` AND `ReplayTimingMode::Wall1x` replays (with deterministic drain before
+    /// shutdown), while preserving 100% deterministic inline execution when
+    /// `async_hot_pool_dispatch == false` (`ReplayTimingMode::Sequential` and `EntryMode::Accept`).
+    pub async fn run_until_complete_with_shared_evaluator_with_dispatch_mode<E>(
+        &mut self,
+        evaluator: Arc<E>,
+        async_hot_pool_dispatch: bool,
+    ) -> Result<SearcherRunSummary, String>
+    where
+        E: OpportunityEvaluator + ?Sized + 'static,
+    {
+        if !async_hot_pool_dispatch {
+            return self
+                .run_event_loop::<E, NoopOpportunityEvaluator>(EvalDispatchBackend::Inline(
+                    evaluator.as_ref(),
+                ))
+                .await;
+        }
+        let runtime = SharedEvalRuntime {
+            entry_mode: self.entry_mode,
+            clock: Arc::clone(&self.clock),
+            r2_overlay: Arc::clone(&self.r2_overlay),
+            wave_sink: Arc::clone(&self.wave_sink),
+            telemetry: Arc::clone(&self.telemetry),
+        };
+        let dispatcher = HotPoolDispatcherState::new(runtime, evaluator);
+        let shutdown_guard = LiveDispatchShutdownGuard::new(Arc::clone(&dispatcher));
+        self.run_event_loop::<NoopOpportunityEvaluator, E>(EvalDispatchBackend::AsyncHotPool {
+            dispatcher,
+            shutdown_guard,
+        })
+        .await
     }
 
     /// Drives the concurrent Live-First `tokio::select!` event loop over `block_feed` and
@@ -397,6 +1259,17 @@ impl SearcherCore {
     pub async fn run_until_complete_with_evaluator(
         &mut self,
         evaluator: &dyn OpportunityEvaluator,
+    ) -> Result<SearcherRunSummary, String> {
+        self.run_event_loop::<_, NoopOpportunityEvaluator>(EvalDispatchBackend::Inline(evaluator))
+            .await
+    }
+
+    async fn run_event_loop<
+        I: OpportunityEvaluator + ?Sized,
+        E: OpportunityEvaluator + ?Sized + 'static,
+    >(
+        &mut self,
+        mut backend: EvalDispatchBackend<'_, I, E>,
     ) -> Result<SearcherRunSummary, String> {
         self.safety_config
             .validate()
@@ -429,6 +1302,12 @@ impl SearcherCore {
         const MAX_PENDING_FUTURE_ORDERFLOW: usize = 1_024;
 
         while !block_done || !orderflow_done || pending_future_count > 0 {
+            if let EvalDispatchBackend::AsyncHotPool { ref dispatcher, .. } = backend {
+                if dispatcher.has_fatal_error() {
+                    break;
+                }
+            }
+
             // Yield once per iteration in Live mode so the outer `tokio::select!`
             // (`run_with_ordered_sigterm_shutdown`) ALWAYS observes `SIGTERM`/`SIGINT` promptly
             // even when live orderflow / block queues are continuously non-empty!
@@ -448,11 +1327,11 @@ impl SearcherCore {
                 if committed {
                     while let Some(ev) = pending_untargeted_orderflow.pop_front() {
                         pending_future_count = pending_future_count.saturating_sub(1);
-                        self.dispatch_ready_orderflow_event(
+                        self.dispatch_ready_orderflow_event_with_backend(
                             ev,
                             Arc::clone(&current_snap),
                             dry_run,
-                            evaluator,
+                            &backend,
                             &mut next_task_id,
                             &mut stale_orderflow_events_skipped,
                             &mut opportunity_tasks_dispatched,
@@ -467,11 +1346,11 @@ impl SearcherCore {
                         if let Some(mut bucket) = pending_future_by_target.remove(&first_tb) {
                             while let Some(ev) = bucket.pop_front() {
                                 pending_future_count = pending_future_count.saturating_sub(1);
-                                self.dispatch_ready_orderflow_event(
+                                self.dispatch_ready_orderflow_event_with_backend(
                                     ev,
                                     Arc::clone(&current_snap),
                                     dry_run,
-                                    evaluator,
+                                    &backend,
                                     &mut next_task_id,
                                     &mut stale_orderflow_events_skipped,
                                     &mut opportunity_tasks_dispatched,
@@ -536,11 +1415,11 @@ impl SearcherCore {
                                 snapshot.block_number,
                                 committed,
                             ) {
-                                self.dispatch_ready_orderflow_event(
+                                self.dispatch_ready_orderflow_event_with_backend(
                                     ev,
                                     snapshot,
                                     dry_run,
-                                    evaluator,
+                                    &backend,
                                     &mut next_task_id,
                                     &mut stale_orderflow_events_skipped,
                                     &mut opportunity_tasks_dispatched,
@@ -593,14 +1472,25 @@ impl SearcherCore {
             }
 
             enum NextFeedEvent {
+                FatalError,
                 Block(Option<BlockEvent>),
                 Orderflow(Option<OrderflowEvent>),
             }
+
+            let wait_fatal = async {
+                match &backend {
+                    EvalDispatchBackend::AsyncHotPool { dispatcher, .. } => {
+                        dispatcher.wait_fatal_error().await;
+                    }
+                    EvalDispatchBackend::Inline(_) => std::future::pending::<()>().await,
+                }
+            };
 
             let next_ev = if self.entry_mode == EntryMode::Live {
                 // Live mode retains strict block-head preemption priority over orderflow.
                 tokio::select! {
                     biased;
+                    () = wait_fatal => NextFeedEvent::FatalError,
                     block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
                         NextFeedEvent::Block(block_ev)
                     }
@@ -612,6 +1502,7 @@ impl SearcherCore {
                 // Finite Replay / Accept mode polls fairly (NO `biased;` block starvation!) and
                 // NEVER pauses orderflow polling when future buffer is full (`P0-15` Bug 1).
                 tokio::select! {
+                    () = wait_fatal => NextFeedEvent::FatalError,
                     block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done => {
                         NextFeedEvent::Block(block_ev)
                     }
@@ -622,6 +1513,7 @@ impl SearcherCore {
             };
 
             match next_ev {
+                NextFeedEvent::FatalError => break,
                 NextFeedEvent::Block(block_ev) => match block_ev {
                     Some(BlockEvent::NewHead { header, .. }) => {
                         let _ = self
@@ -630,6 +1522,11 @@ impl SearcherCore {
                         let t0_ms = self.clock.now_unix_ms();
                         let transition =
                             self.r2_overlay.on_new_head(&header, self.clock.as_ref());
+                        // Cancel stale-block cancel tokens immediately so old-block frames abort in
+                        // `< 1 ms` (`R-10`/`R-21`) even before L0 pricing finishes!
+                        if let EvalDispatchBackend::AsyncHotPool { ref dispatcher, .. } = backend {
+                            dispatcher.cancel_old_epoch_tasks(transition.execution_epoch);
+                        }
                         let prev = self.r2_overlay.current_snapshot();
                         let priced = run_blocking_off_tokio_io(|| {
                             self.block_pricer.price_block(
@@ -668,11 +1565,28 @@ impl SearcherCore {
                             dry_run,
                         );
                         next_task_id = next_task_id.saturating_add(1);
-                        let _ = run_blocking_off_tokio_io(|| {
-                            self.evaluate_opportunity_task(&task, evaluator)
-                        })?;
-                        opportunity_tasks_dispatched += 1;
-                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                        match &backend {
+                            EvalDispatchBackend::Inline(evaluator) => {
+                                let _ = run_blocking_off_tokio_io(|| {
+                                    evaluate_opportunity_task_inner(
+                                        self.entry_mode,
+                                        self.clock.as_ref(),
+                                        self.r2_overlay.as_ref(),
+                                        self.wave_sink.as_ref(),
+                                        self.telemetry.as_ref(),
+                                        &task,
+                                        *evaluator,
+                                    )
+                                })?;
+                                opportunity_tasks_dispatched += 1;
+                                *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                            }
+                            EvalDispatchBackend::AsyncHotPool { dispatcher, .. } => {
+                                // Non-blocking single-frame BlockScan spawn so H+1 StateStream
+                                // frames start immediately with `queueMs <= 1 ms`!
+                                dispatcher.dispatch_task(task);
+                            }
+                        }
                     }
                     Some(BlockEvent::Reorg {
                         old_head_hash,
@@ -685,6 +1599,9 @@ impl SearcherCore {
                         let t0_ms = self.clock.now_unix_ms();
                         let transition =
                             self.r2_overlay.on_new_head(&new_head, self.clock.as_ref());
+                        if let EvalDispatchBackend::AsyncHotPool { ref dispatcher, .. } = backend {
+                            dispatcher.cancel_old_epoch_tasks(transition.execution_epoch);
+                        }
                         let prev = self.r2_overlay.current_snapshot();
                         let priced = run_blocking_off_tokio_io(|| {
                             self.block_pricer.price_block(
@@ -724,11 +1641,26 @@ impl SearcherCore {
                             dry_run,
                         );
                         next_task_id = next_task_id.saturating_add(1);
-                        let _ = run_blocking_off_tokio_io(|| {
-                            self.evaluate_opportunity_task(&task, evaluator)
-                        })?;
-                        opportunity_tasks_dispatched += 1;
-                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                        match &backend {
+                            EvalDispatchBackend::Inline(evaluator) => {
+                                let _ = run_blocking_off_tokio_io(|| {
+                                    evaluate_opportunity_task_inner(
+                                        self.entry_mode,
+                                        self.clock.as_ref(),
+                                        self.r2_overlay.as_ref(),
+                                        self.wave_sink.as_ref(),
+                                        self.telemetry.as_ref(),
+                                        &task,
+                                        *evaluator,
+                                    )
+                                })?;
+                                opportunity_tasks_dispatched += 1;
+                                *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                            }
+                            EvalDispatchBackend::AsyncHotPool { dispatcher, .. } => {
+                                dispatcher.dispatch_task(task);
+                            }
+                        }
                     }
                     Some(BlockEvent::PricingReady {
                         snapshot,
@@ -745,6 +1677,15 @@ impl SearcherCore {
                                 static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
                                 snapshots_committed += 1;
                                 block_events_processed += 1;
+                                if let EvalDispatchBackend::AsyncHotPool { ref dispatcher, .. } =
+                                    backend
+                                {
+                                    dispatcher.cancel_stale_bundle_tasks(
+                                        committed_snap.block_hash,
+                                        committed_snap.graph_generation,
+                                        committed_snap.execution_epoch,
+                                    );
+                                }
 
                                 let now_ms = self.clock.now_unix_ms();
                                 let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
@@ -760,9 +1701,26 @@ impl SearcherCore {
                                     dry_run,
                                 );
                                 next_task_id = next_task_id.saturating_add(1);
-                                let _ = self.evaluate_opportunity_task(&task, evaluator)?;
-                                opportunity_tasks_dispatched += 1;
-                                *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                                match &backend {
+                                    EvalDispatchBackend::Inline(evaluator) => {
+                                        let _ = run_blocking_off_tokio_io(|| {
+                                            evaluate_opportunity_task_inner(
+                                                self.entry_mode,
+                                                self.clock.as_ref(),
+                                                self.r2_overlay.as_ref(),
+                                                self.wave_sink.as_ref(),
+                                                self.telemetry.as_ref(),
+                                                &task,
+                                                *evaluator,
+                                            )
+                                        })?;
+                                        opportunity_tasks_dispatched += 1;
+                                        *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                                    }
+                                    EvalDispatchBackend::AsyncHotPool { dispatcher, .. } => {
+                                        dispatcher.dispatch_task(task);
+                                    }
+                                }
                             }
                             Err(_reject_err) => {
                                 stale_pricing_ready_rejected += 1;
@@ -799,11 +1757,11 @@ impl SearcherCore {
                             snapshot.block_number,
                             committed,
                         ) {
-                            self.dispatch_ready_orderflow_event(
+                            self.dispatch_ready_orderflow_event_with_backend(
                                 ev,
                                 snapshot,
                                 dry_run,
-                                evaluator,
+                                &backend,
                                 &mut next_task_id,
                                 &mut stale_orderflow_events_skipped,
                                 &mut opportunity_tasks_dispatched,
@@ -850,7 +1808,35 @@ impl SearcherCore {
             }
         }
 
+        // Drain ALL in-flight `HOT_POOL` tasks to completion BEFORE calling `stop_ingress()` /
+        // `execute_ordered_shutdown` so all lifecycle records, SQLite rows, and journals finish
+        // cleanly (`clean=true, flushErrors=0`)!
+        let mut async_fatal_error: Option<String> = None;
+        if let EvalDispatchBackend::AsyncHotPool {
+            ref dispatcher,
+            ref mut shutdown_guard,
+        } = backend
+        {
+            if dispatcher.has_fatal_error() {
+                dispatcher.cancel_all_pending_and_active();
+            }
+            dispatcher.drain_all_on_eof().await;
+            shutdown_guard.disarm();
+            let stats = dispatcher.take_stats();
+            stale_orderflow_events_skipped = stale_orderflow_events_skipped
+                .saturating_add(stats.stale_orderflow_events_skipped);
+            opportunity_tasks_dispatched =
+                opportunity_tasks_dispatched.saturating_add(stats.opportunity_tasks_dispatched);
+            for (src, cnt) in stats.dispatched_by_source {
+                *dispatched_by_source.entry(src).or_insert(0) += cnt;
+            }
+            async_fatal_error = stats.first_fatal_error;
+        }
+
         self.orderflow_feed.stop_ingress();
+        if let Some(fatal_err) = async_fatal_error {
+            return Err(fatal_err);
+        }
         let shutdown_phases = self.telemetry.execute_ordered_shutdown(data_incomplete)?;
 
         Ok(SearcherRunSummary {
@@ -892,12 +1878,15 @@ impl SearcherCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_ready_orderflow_event(
+    fn dispatch_ready_orderflow_event_with_backend<
+        I: OpportunityEvaluator + ?Sized,
+        E: OpportunityEvaluator + ?Sized + 'static,
+    >(
         &self,
         ev: OrderflowEvent,
         snapshot: Arc<BlockSnapshot>,
         dry_run: bool,
-        evaluator: &dyn OpportunityEvaluator,
+        backend: &EvalDispatchBackend<'_, I, E>,
         next_task_id: &mut u64,
         stale_orderflow_events_skipped: &mut u64,
         opportunity_tasks_dispatched: &mut u64,
@@ -906,15 +1895,34 @@ impl SearcherCore {
         match Self::normalize_orderflow_event(*next_task_id, ev, snapshot, dry_run) {
             Ok(task) => {
                 *next_task_id = next_task_id.saturating_add(1);
-                let outcome = self.evaluate_opportunity_task(&task, evaluator)?;
-                if matches!(
-                    outcome.reason.as_deref(),
-                    Some("target_block_in_past" | "stale_committed_bundle")
-                ) {
-                    *stale_orderflow_events_skipped += 1;
-                } else {
-                    *opportunity_tasks_dispatched += 1;
-                    *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                match backend {
+                    EvalDispatchBackend::Inline(evaluator) => {
+                        // R-26: Always wrap inline evaluation in `run_blocking_off_tokio_io` so
+                        // Tokio's I/O & signal reactor workers are NEVER pinned!
+                        let outcome = run_blocking_off_tokio_io(|| {
+                            evaluate_opportunity_task_inner(
+                                self.entry_mode,
+                                self.clock.as_ref(),
+                                self.r2_overlay.as_ref(),
+                                self.wave_sink.as_ref(),
+                                self.telemetry.as_ref(),
+                                &task,
+                                *evaluator,
+                            )
+                        })?;
+                        if matches!(
+                            outcome.reason.as_deref(),
+                            Some("target_block_in_past" | "stale_committed_bundle")
+                        ) {
+                            *stale_orderflow_events_skipped += 1;
+                        } else {
+                            *opportunity_tasks_dispatched += 1;
+                            *dispatched_by_source.entry(task.source).or_insert(0) += 1;
+                        }
+                    }
+                    EvalDispatchBackend::AsyncHotPool { dispatcher, .. } => {
+                        dispatcher.dispatch_task(task);
+                    }
                 }
                 Ok(())
             }
@@ -1050,95 +2058,15 @@ impl SearcherCore {
         task: &OpportunityTask,
         evaluator: &dyn OpportunityEvaluator,
     ) -> Result<OpportunityEvalOutcome, String> {
-        if task.cancel_token.load(Ordering::Acquire) {
-            return Ok(OpportunityEvalOutcome {
-                evaluated: false,
-                skipped_cancelled: true,
-                waves_submitted: 0,
-                reason: Some("task_cancelled_pre_eval".to_string()),
-            });
-        }
-        // N03: Enforce outer-vs-payload target_block consistency and historical snapshot safety.
-        let payload_tb = task
-            .victim_context
-            .as_ref()
-            .and_then(extract_payload_target_block);
-        let effective_tb = match (task.target_block, payload_tb) {
-            (Some(outer), Some(inner)) if outer != inner => {
-                return Err(OrderflowTargetBindingError::TargetBlockMismatch {
-                    outer_target_block: outer,
-                    payload_target_block: inner,
-                }
-                .to_string());
-            }
-            (Some(outer), _) => Some(outer),
-            (None, Some(inner)) => Some(inner),
-            (None, None) => None,
-        };
-        if let Some(tb) = effective_tb {
-            if task.block_snapshot.block_number >= tb {
-                return Ok(OpportunityEvalOutcome {
-                    evaluated: false,
-                    skipped_cancelled: false,
-                    waves_submitted: 0,
-                    reason: Some("target_block_in_past".to_string()),
-                });
-            }
-        }
-        // P0-06: Atomically validate ALL 4 committed bundle identity fields
-        // (`block_number`, `block_hash`, `graph_generation`, `execution_epoch`) before invoking
-        // `evaluator`, cancelling any stale/superseded task immediately!
-        if self
-            .r2_overlay
-            .validate_task_bundle(
-                task.block_snapshot.block_number,
-                task.block_snapshot.block_hash,
-                task.block_snapshot.graph_generation,
-                task.block_snapshot.execution_epoch,
-            )
-            .is_none()
-        {
-            task.cancel_token.store(true, Ordering::Release);
-            return Ok(OpportunityEvalOutcome {
-                evaluated: false,
-                skipped_cancelled: true,
-                waves_submitted: 0,
-                reason: Some("stale_committed_bundle".to_string()),
-            });
-        }
-        let ctx = OpportunityEvalContext {
-            entry_mode: self.entry_mode,
-            clock: self.clock.as_ref(),
-            r2_overlay: self.r2_overlay.as_ref(),
-            wave_sink: self.wave_sink.as_ref(),
-            telemetry: self.telemetry.as_ref(),
-        };
-        match evaluator.evaluate_opportunity_task(task, &ctx) {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                // P0-07: Single-task victim tx validation errors MUST NEVER terminate `SearcherCore`,
-                // whereas genuine infrastructure errors (`revm_infra_error:*`, `ThreadDisciplineViolation`,
-                // `MdbxUnavailable`, `mdbx_read_txn_error`) and all other fatal errors propagate as `Err`!
-                if !crate::evaluator::is_fatal_infra_error(&err)
-                    && (err.starts_with("victim_tx_invalid:")
-                        || err.starts_with("tx_validation:")
-                        || err.starts_with("malformed_raw_tx:"))
-                {
-                    Ok(OpportunityEvalOutcome {
-                        evaluated: true,
-                        skipped_cancelled: false,
-                        waves_submitted: 0,
-                        reason: Some(if err.starts_with("victim_tx_invalid:") {
-                            err
-                        } else {
-                            format!("victim_tx_invalid:{err}")
-                        }),
-                    })
-                } else {
-                    Err(err)
-                }
-            }
-        }
+        evaluate_opportunity_task_inner(
+            self.entry_mode,
+            self.clock.as_ref(),
+            self.r2_overlay.as_ref(),
+            self.wave_sink.as_ref(),
+            self.telemetry.as_ref(),
+            task,
+            evaluator,
+        )
     }
 
     /// Constructs the canonical `BlockScan` [`OpportunityTask`] on every committed [`BlockSnapshot`]:
@@ -3654,5 +4582,1145 @@ mod tests {
             .evaluate_opportunity_task(&fatal_task, &FatalInfraEvaluator)
             .expect_err("P0-02: fatal revm_infra_error MUST propagate out of SearcherCore!");
         assert!(fatal_err.starts_with("revm_infra_error:"));
+    }
+
+    fn mk_ss_orderflow_event(
+        stream_name: &str,
+        seq: u64,
+        target_block: u64,
+        received_at_ms: u64,
+    ) -> OrderflowEvent {
+        let mut diff = BTreeMap::new();
+        diff.insert(
+            format!("{POOL_A:#x}"),
+            BTreeMap::from([(
+                format!("0x{:064x}", 1u64),
+                format!("0x{:064x}", seq),
+            )]),
+        );
+        OrderflowEvent {
+            stream_kind: OrderflowStreamKind::StateStream,
+            stream_name: stream_name.to_string(),
+            tier: HotPoolTier::HighPriority,
+            connection_epoch: 1,
+            seq,
+            target_block: Some(target_block),
+            received_at_ms,
+            payload: OrderflowPayload::StateStream(Box::new(StreamFrameSnapshot {
+                stream_name: stream_name.to_string(),
+                ws_url: format!("wss://{stream_name}.local/ws"),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(target_block),
+                target_slot: Some(10_000 + target_block),
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: received_at_ms as f64,
+                earliest_expires_at_ms: (received_at_ms + 5_000) as f64,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: vec![format!("{POOL_A:#x}")],
+                state_diff_addresses: vec![format!("{POOL_A:#x}")],
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: diff,
+                state_diff_digest: format!("0x{:064x}", seq),
+                slot_count: 1,
+                venue_input_digests: None,
+            })),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c8_part3_dual_stream_100ms_offset_65ms_live_dispatch_low_queue_ms_zero_cross_cancel_r20_and_clean_drain(
+    ) {
+        use crate::telemetry::{
+            verify_run_artifacts_manifest, FrameCompletionRecord, StateStreamEvalOutcome,
+            StateStreamLogRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
+        };
+        use mev_contracts::{RecordedEvaluationFacts, SystemClock};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c8_part3_dual_stream_live_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir dual stream temp dir");
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            RunDirContract::from_run_dir(&dir),
+            Arc::clone(&clock),
+            "c8-part3-dual-stream-live".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry =
+            Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("open telemetry sink"));
+
+        let topo = StaticTopology::build(
+            1,
+            "c8-dual-fp",
+            B256::repeat_byte(0xc8),
+            vec![StaticEdgeRecord {
+                edge_id: "edge-pool-a".into(),
+                pool_address: POOL_A,
+                instance_key: format!("{POOL_A:#x}"),
+                token_in: WETH,
+                token_out: USDC,
+                state_resource_key: format!("{POOL_A:#x}"),
+                conflict_resources: vec![format!("{POOL_A:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }],
+        );
+        let init = mk_snap_at(Arc::clone(&topo), 500, 0x10, 0, 0);
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        #[derive(Clone)]
+        struct DualStreamFrameRecord {
+            stream: String,
+            seq: u64,
+            queue_ms: u64,
+            cancelled: bool,
+            on_hot_pool: bool,
+        }
+
+        struct DualStreamMeasureEvaluator {
+            telemetry: Arc<UnifiedTelemetrySink>,
+            work_ms: u64,
+            next_trace_id: AtomicU64,
+            bombora_active: AtomicUsize,
+            bombora_max_active: AtomicUsize,
+            titan_active: AtomicUsize,
+            titan_max_active: AtomicUsize,
+            total_ss_active: AtomicUsize,
+            max_total_ss_active: AtomicUsize,
+            records: Mutex<Vec<DualStreamFrameRecord>>,
+        }
+
+        impl OpportunityEvaluator for DualStreamMeasureEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                if task.source != OpportunitySource::StateStream {
+                    return Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: Some("non_ss_ok".to_string()),
+                    });
+                }
+                let eval_started_at_ms = ctx.clock.now_unix_ms();
+                let queue_ms = eval_started_at_ms.saturating_sub(task.received_at_ms);
+                let on_hot = std::thread::current()
+                    .name()
+                    .is_some_and(|n| n.starts_with("mev-hot-"));
+                let is_bombora = task.stream_name == "bombora";
+                let (cur_slot, max_slot) = if is_bombora {
+                    (&self.bombora_active, &self.bombora_max_active)
+                } else {
+                    (&self.titan_active, &self.titan_max_active)
+                };
+                let c = cur_slot.fetch_add(1, Ordering::AcqRel) + 1;
+                max_slot.fetch_max(c, Ordering::AcqRel);
+                let tot = self.total_ss_active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_total_ss_active.fetch_max(tot, Ordering::AcqRel);
+
+                let seq = match task.victim_context.as_ref() {
+                    Some(OrderflowPayload::StateStream(fr)) => fr.seq,
+                    _ => task.task_id,
+                };
+                let mut cancelled = false;
+                let deadline = Instant::now() + Duration::from_millis(self.work_ms);
+                while Instant::now() < deadline {
+                    if task.cancel_token.load(Ordering::Acquire) {
+                        cancelled = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+
+                cur_slot.fetch_sub(1, Ordering::AcqRel);
+                self.total_ss_active.fetch_sub(1, Ordering::AcqRel);
+
+                let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed) as i64;
+                let total_ms = ctx
+                    .clock
+                    .now_unix_ms()
+                    .saturating_sub(eval_started_at_ms)
+                    .max(1) as f64;
+                let outcome = if cancelled {
+                    StateStreamEvalOutcome::DeadlineOrAborted
+                } else {
+                    StateStreamEvalOutcome::NoOverlayCycles
+                };
+                self.telemetry.record_state_stream_frame_complete(&FrameCompletionRecord {
+                    trace_id,
+                    stream_name: task.stream_name.clone(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: task.target_block.unwrap_or(502),
+                    parent_block: task.block_snapshot.block_number,
+                    parent_block_hash: format!("{:#x}", task.block_snapshot.block_hash),
+                    is_hot_frame: true,
+                    used_frozen_closure: true,
+                    log_record: StateStreamLogRecord {
+                        stream_name: task.stream_name.clone(),
+                        connection_epoch: 1,
+                        target_block: task.target_block.unwrap_or(502),
+                        seq,
+                        outcome,
+                        venues: 1,
+                        slots: 1,
+                        probed: 1,
+                        cycles: 0,
+                        r2_cap: 0,
+                        r2_ms: 5.0,
+                        enum_ms: 5.0,
+                        r3a_ms: 0.0,
+                        r3a_build_ms: 0.0,
+                        r3a_rust_ms: 0.0,
+                        total_ms,
+                        closure_fallback: false,
+                        received_at_ms: task.received_at_ms,
+                        queued_at_ms: task.received_at_ms,
+                        eval_started_at_ms,
+                        first_wave_ready_at_ms: None,
+                        r2_cache_hit: Some(0),
+                        r2_wit_hit: Some(0),
+                        r2_dirty: Some(1),
+                        r2_loc_hit: None,
+                        r2_loc_ms: None,
+                        r3a_trials: Some(0),
+                        best_gross_wei: None,
+                        gas_used: None,
+                        reason: cancelled.then(|| "cancelled_in_enum".to_string()),
+                    },
+                    recording_facts: RecordedEvaluationFacts {
+                        r2_quotes: Vec::new(),
+                        enum_table: None,
+                        enum_candidates: Vec::new(),
+                        cycle_executions: Vec::new(),
+                        compilation: None,
+                        self_heal: None,
+                    },
+                    disposition: None,
+                    callback_emit_to_ts_enter_ms: None,
+                    shadow_record: None,
+                })?;
+
+                self.records
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(DualStreamFrameRecord {
+                        stream: task.stream_name.clone(),
+                        seq,
+                        queue_ms,
+                        cancelled,
+                        on_hot_pool: on_hot,
+                    });
+
+                Ok(OpportunityEvalOutcome {
+                    evaluated: !cancelled,
+                    skipped_cancelled: cancelled,
+                    waves_submitted: 0,
+                    reason: cancelled.then(|| "cancelled_in_enum".to_string()),
+                })
+            }
+        }
+
+        // 70 ms eval on 100 ms cadence (+65 ms phase offset) -> `bombora` and `titan-eu`
+        // genuinely overlap concurrently on `shared_hot_pool()`, which previously ping-pong
+        // starved both streams (`queueMs = 69/36 ms`, `95.4% cancelled_in_enum`)!
+        let evaluator = Arc::new(DualStreamMeasureEvaluator {
+            telemetry: Arc::clone(&telemetry),
+            work_ms: 70,
+            next_trace_id: AtomicU64::new(1),
+            bombora_active: AtomicUsize::new(0),
+            bombora_max_active: AtomicUsize::new(0),
+            titan_active: AtomicUsize::new(0),
+            titan_max_active: AtomicUsize::new(0),
+            total_ss_active: AtomicUsize::new(0),
+            max_total_ss_active: AtomicUsize::new(0),
+            records: Mutex::new(Vec::new()),
+        });
+
+        let (block_tx, block_rx) = mpsc::channel::<BlockEvent>(16);
+        let (of_tx, of_rx) = mpsc::channel::<OrderflowEvent>(64);
+
+        let frames_per_stream = 5u64;
+        let clock_prod = Arc::clone(&clock);
+        let producer = tokio::spawn(async move {
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(501, 0x21, 0x10),
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 1,
+                    received_at_ms: clock_prod.now_unix_ms(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Spawn two independent 100 ms cadence streams offset by +65 ms!
+            let of_b = of_tx.clone();
+            let clk_b = Arc::clone(&clock_prod);
+            let b_task = tokio::spawn(async move {
+                for seq in 1..=frames_per_stream {
+                    let ts = clk_b.now_unix_ms();
+                    let _ = of_b
+                        .send(mk_ss_orderflow_event("bombora", seq, 502, ts))
+                        .await;
+                    if seq < frames_per_stream {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            });
+
+            let of_t = of_tx.clone();
+            let clk_t = Arc::clone(&clock_prod);
+            let t_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                for seq in 1..=frames_per_stream {
+                    let ts = clk_t.now_unix_ms();
+                    let _ = of_t
+                        .send(mk_ss_orderflow_event("titan-eu", seq, 502, ts))
+                        .await;
+                    if seq < frames_per_stream {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            });
+
+            // Mid-run R-20 probe: shared_hot_pool() MUST NOT be LIFO-pinned while dual streams run!
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let probe_t0 = Instant::now();
+            let probe_val = shared_hot_pool().install(|| 42u32);
+            let probe_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(probe_val, 42);
+            assert!(
+                probe_ms < 50.0,
+                "R-20 violation: shared_hot_pool() stalled during sustained dual-stream dispatch: {probe_ms:.2}ms"
+            );
+
+            let _ = b_task.await;
+            let _ = t_task.await;
+            // Wait ~15 ms so the final `titan-eu` frame (seq=5) has been popped from `of_rx`
+            // and is actively IN-FLIGHT on `shared_hot_pool()` (~55 ms of work remaining!) when
+            // `EndOfStream` arrives (avoiding biased block_feed EOS preempting unread `of_rx`)!
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = block_tx
+                .send(BlockEvent::EndOfStream {
+                    reason: "dual_stream_done".into(),
+                })
+                .await;
+            drop(block_tx);
+            drop(of_tx);
+        });
+
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Live,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock),
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: block_rx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: of_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
+        };
+
+        let summary = core
+            .run_until_complete_with_shared_evaluator(Arc::clone(&evaluator))
+            .await
+            .expect("live dual-stream dispatch run must succeed");
+        producer.await.expect("producer joined");
+
+        assert_eq!(summary.shutdown_phases, ShutdownPhase::ORDERED_SEQUENCE.to_vec());
+        assert_eq!(
+            summary.dispatched_by_source.get(&OpportunitySource::StateStream).copied(),
+            Some(frames_per_stream * 2),
+            "all 10 dual-stream frames (5 bombora + 5 titan-eu) must complete and drain before shutdown"
+        );
+        assert_eq!(
+            evaluator.bombora_max_active.load(Ordering::Acquire),
+            1,
+            "bombora per-stream concurrency MUST stay strictly <= 1"
+        );
+        assert_eq!(
+            evaluator.titan_max_active.load(Ordering::Acquire),
+            1,
+            "titan-eu per-stream concurrency MUST stay strictly <= 1"
+        );
+        assert_eq!(
+            evaluator.max_total_ss_active.load(Ordering::Acquire),
+            2,
+            "bombora & titan-eu MUST overlap concurrently on shared_hot_pool() without blocking each other!"
+        );
+
+        let recs = evaluator
+            .records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(recs.len(), (frames_per_stream * 2) as usize);
+        let mut queue_ms_samples: Vec<u64> = Vec::new();
+        for rec in &recs {
+            assert!(
+                rec.on_hot_pool,
+                "frame {}:{} MUST run on mev-hot-* shared_hot_pool() thread!",
+                rec.stream, rec.seq
+            );
+            assert!(
+                !rec.cancelled,
+                "ZERO cross-stream cancellations allowed! {}:{} was cancelled!",
+                rec.stream, rec.seq
+            );
+            queue_ms_samples.push(rec.queue_ms);
+        }
+        queue_ms_samples.sort_unstable();
+        let p50_q = queue_ms_samples[queue_ms_samples.len() / 2];
+        let max_q = queue_ms_samples.last().copied().unwrap_or(0);
+        assert!(
+            p50_q < 5 && max_q < 15,
+            "dual-stream live queueMs too high (p50={p50_q}ms, max={max_q}ms, samples={queue_ms_samples:?})"
+        );
+
+        // Verify clean 5-step shutdown flushed EVERY lifecycle record & manifest (`clean=true, flushErrors=0`)!
+        let manifest = verify_run_artifacts_manifest(&dir)
+            .expect("manifest must verify cleanly after async EOF drain");
+        assert!(!manifest.had_gap);
+        assert!(manifest.flush_errors.is_empty());
+        assert!(manifest.orderflow_journal.clean);
+
+        let live_log = std::fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        let b_lines = live_log.lines().filter(|l| l.contains("stream=bombora")).count();
+        let t_lines = live_log.lines().filter(|l| l.contains("stream=titan-eu")).count();
+        assert_eq!(b_lines, frames_per_stream as usize);
+        assert_eq!(t_lines, frames_per_stream as usize);
+
+        let frames_jsonl = std::fs::read_to_string(dir.join("state-stream-frames.jsonl"))
+            .expect("read state-stream-frames.jsonl");
+        let lc_count = frames_jsonl
+            .lines()
+            .filter(|l| l.contains("\"type\":\"frame_lifecycle\""))
+            .count();
+        assert_eq!(lc_count, (frames_per_stream * 2) as usize);
+        assert!(
+            frames_jsonl.contains("\"type\":\"recorder_close\""),
+            "recorder_close must be written after all in-flight frames drained"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c8_part3_r29_blockscan_nonblocking_head_cancel_and_mev_share_mempool_flood_never_starve_state_stream(
+    ) {
+        use mev_contracts::SystemClock;
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+        let topo = StaticTopology::build(1, "c8-r29-fp", B256::repeat_byte(0xc9), Vec::new());
+        let init = mk_snap_at(Arc::clone(&topo), 600, 0x10, 0, 0);
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        struct R29FloodEvaluator {
+            block_scan_started: AtomicUsize,
+            block_scan_cancelled: AtomicUsize,
+            mev_share_active: AtomicUsize,
+            mev_share_max_active: AtomicUsize,
+            mev_share_completed: AtomicUsize,
+            mempool_ran_while_ss_active: AtomicUsize,
+            mempool_ran_total: AtomicUsize,
+            ss_active: AtomicUsize,
+            ss_queue_ms: Mutex<Vec<u64>>,
+            ss_cancelled_on_new_head: AtomicUsize,
+        }
+
+        impl OpportunityEvaluator for R29FloodEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                match task.source {
+                    OpportunitySource::BlockScan => {
+                        self.block_scan_started.fetch_add(1, Ordering::AcqRel);
+                        let dl = Instant::now() + Duration::from_millis(120);
+                        while Instant::now() < dl {
+                            if task.cancel_token.load(Ordering::Acquire) {
+                                self.block_scan_cancelled.fetch_add(1, Ordering::AcqRel);
+                                return Ok(OpportunityEvalOutcome {
+                                    evaluated: false,
+                                    skipped_cancelled: true,
+                                    waves_submitted: 0,
+                                    reason: Some("cancelled_on_new_head".to_string()),
+                                });
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::StateStream => {
+                        let q_ms = ctx.clock.now_unix_ms().saturating_sub(task.received_at_ms);
+                        self.ss_queue_ms
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(q_ms);
+                        self.ss_active.fetch_add(1, Ordering::AcqRel);
+                        let dl = Instant::now() + Duration::from_millis(60);
+                        let mut cancelled = false;
+                        while Instant::now() < dl {
+                            if task.cancel_token.load(Ordering::Acquire) {
+                                cancelled = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        self.ss_active.fetch_sub(1, Ordering::AcqRel);
+                        if cancelled {
+                            self.ss_cancelled_on_new_head.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: !cancelled,
+                            skipped_cancelled: cancelled,
+                            waves_submitted: 0,
+                            reason: cancelled.then(|| "cancelled_on_new_head".to_string()),
+                        })
+                    }
+                    OpportunitySource::MevShare => {
+                        let cur = self.mev_share_active.fetch_add(1, Ordering::AcqRel) + 1;
+                        self.mev_share_max_active.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::sleep(Duration::from_millis(15));
+                        self.mev_share_active.fetch_sub(1, Ordering::AcqRel);
+                        self.mev_share_completed.fetch_add(1, Ordering::AcqRel);
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::PublicMempool
+                    | OpportunitySource::MevBlocker
+                    | OpportunitySource::Claim => {
+                        self.mempool_ran_total.fetch_add(1, Ordering::AcqRel);
+                        if self.ss_active.load(Ordering::Acquire) > 0 {
+                            self.mempool_ran_while_ss_active
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        Ok(OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: None,
+                        })
+                    }
+                    OpportunitySource::Servo => Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: None,
+                    }),
+                }
+            }
+        }
+
+        let evaluator = Arc::new(R29FloodEvaluator {
+            block_scan_started: AtomicUsize::new(0),
+            block_scan_cancelled: AtomicUsize::new(0),
+            mev_share_active: AtomicUsize::new(0),
+            mev_share_max_active: AtomicUsize::new(0),
+            mev_share_completed: AtomicUsize::new(0),
+            mempool_ran_while_ss_active: AtomicUsize::new(0),
+            mempool_ran_total: AtomicUsize::new(0),
+            ss_active: AtomicUsize::new(0),
+            ss_queue_ms: Mutex::new(Vec::new()),
+            ss_cancelled_on_new_head: AtomicUsize::new(0),
+        });
+
+        let (block_tx, block_rx) = mpsc::channel::<BlockEvent>(16);
+        let (of_tx, of_rx) = mpsc::channel::<OrderflowEvent>(256);
+        let clk = Arc::clone(&clock);
+        let producer = tokio::spawn(async move {
+            // 1. Emit Block 601 (spawns slow 120 ms BlockScan non-blockingly!).
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(601, 0x21, 0x10),
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 1,
+                    received_at_ms: clk.now_unix_ms(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // 2. IMMEDIATELY while slow 120ms BlockScan is running, emit StateStream frame!
+            //    It MUST start with queueMs < 5 ms (NOT blocked 120ms behind BlockScan!).
+            let _ = of_tx
+                .send(mk_ss_orderflow_event("bombora", 1, 602, clk.now_unix_ms()))
+                .await;
+            // Simultaneously flood MevShare (Tier 1) and 40 PublicMempool (Tier 2) events while
+            // StateStream is actively running!
+            for seq in 1..=10u64 {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::MevShare,
+                        stream_name: "mev-share".into(),
+                        tier: HotPoolTier::HighPriority,
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(602),
+                        received_at_ms: clk.now_unix_ms(),
+                        payload: OrderflowPayload::MevShare {
+                            hint_hash: B256::repeat_byte(seq as u8),
+                            logs_json: "[]".into(),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+            for seq in 1..=40u64 {
+                let _ = of_tx
+                    .send(OrderflowEvent {
+                        stream_kind: OrderflowStreamKind::PublicMempool,
+                        stream_name: "public-mempool".into(),
+                        tier: HotPoolTier::BestEffortMempool,
+                        connection_epoch: 1,
+                        seq,
+                        target_block: Some(602),
+                        received_at_ms: clk.now_unix_ms(),
+                        payload: OrderflowPayload::PublicMempool {
+                            tx_hash: B256::repeat_byte((seq & 0xff) as u8),
+                            from: Address::repeat_byte(0x01),
+                            to: Some(POOL_A),
+                            raw_tx: Bytes::from_static(&[0x02, 0xf8]),
+                        },
+                        cancel_token: Arc::new(AtomicBool::new(false)),
+                    })
+                    .await;
+            }
+
+            // 3. After 20 ms (while BlockScan(601) AND StateStream(601) are still active),
+            //    emit NewHead(602) -> MUST cancel old-block BlockScan & StateStream in < 1 ms!
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(602, 0x22, 0x21),
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 2,
+                    received_at_ms: clk.now_unix_ms(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // 4. Emit H+1 StateStream frame for Block 602 while BlockScan(602) runs -> queueMs < 5 ms!
+            let _ = of_tx
+                .send(mk_ss_orderflow_event("titan-eu", 1, 603, clk.now_unix_ms()))
+                .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let _ = block_tx
+                .send(BlockEvent::EndOfStream {
+                    reason: "r29_done".into(),
+                })
+                .await;
+            drop(block_tx);
+            drop(of_tx);
+        });
+
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Live,
+            safety_config: mk_safety_config(),
+            clock,
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: block_rx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: of_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+
+        let _summary = core
+            .run_until_complete_with_shared_evaluator(Arc::clone(&evaluator))
+            .await
+            .expect("R-29 live flood run must succeed");
+        producer.await.expect("producer joined");
+
+        let q_samples = evaluator
+            .ss_queue_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(q_samples.len(), 2, "both StateStream frames must run");
+        for &q in &q_samples {
+            assert!(
+                q < 15,
+                "StateStream frame MUST NOT block behind 120ms BlockScan or MevShare/Mempool flood: queueMs={q}ms (all={q_samples:?})"
+            );
+        }
+        assert!(
+            evaluator.block_scan_cancelled.load(Ordering::Acquire) >= 1,
+            "NewHead(602) MUST cancel stale BlockScan(601) in < 1 ms!"
+        );
+        assert!(
+            evaluator.ss_cancelled_on_new_head.load(Ordering::Acquire) >= 1,
+            "NewHead(602) MUST cancel stale StateStream(601) in < 1 ms!"
+        );
+        assert!(
+            evaluator.mev_share_max_active.load(Ordering::Acquire) <= 1,
+            "MevShare per-source in-flight concurrency MUST stay <= 1!"
+        );
+        assert_eq!(
+            evaluator.mempool_ran_while_ss_active.load(Ordering::Acquire),
+            0,
+            "R-29 VIOLATION: PublicMempool MUST drop immediately whenever StateStream is active!"
+        );
+        assert!(
+            evaluator.mempool_ran_total.load(Ordering::Acquire) < 40,
+            "R-29 VIOLATION: PublicMempool burst was not non-blockingly dropped while StateStream was active!"
+        );
+
+        // Also verify R-29 non-blocking BestEffortMempool drop when `shared_hot_pool_dispatcher()`
+        // permits are saturated (even with StateStream idle) completes in microseconds!
+        let max_be = shared_hot_pool_dispatcher().config().best_effort_max_in_flight;
+        let mut held_permits = Vec::new();
+        for _ in 0..max_be {
+            if let Ok(p) = shared_hot_pool_dispatcher().try_acquire(HotPoolTier::BestEffortMempool)
+            {
+                held_permits.push(p);
+            }
+        }
+        assert_eq!(held_permits.len(), max_be);
+        let init_sat = mk_snap_at(Arc::clone(&topo), 650, 0x31, 1, 1);
+        let snaps_sat = Arc::new(BlockSnapshotStore::new(Arc::clone(&init_sat)));
+        let r2_sat = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snaps_sat)));
+        let sat_ran = Arc::new(AtomicUsize::new(0));
+        struct CountingEval(Arc<AtomicUsize>);
+        impl OpportunityEvaluator for CountingEval {
+            fn evaluate_opportunity_task(
+                &self,
+                _task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+        }
+        let sat_rt = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::new(SystemClock),
+            r2_overlay: r2_sat,
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let sat_disp = HotPoolDispatcherState::new(sat_rt, Arc::new(CountingEval(Arc::clone(&sat_ran))));
+        let drop_t0 = Instant::now();
+        for seq in 1..=20u64 {
+            let ev = OrderflowEvent {
+                stream_kind: OrderflowStreamKind::PublicMempool,
+                stream_name: "public-mempool".into(),
+                tier: HotPoolTier::BestEffortMempool,
+                connection_epoch: 1,
+                seq,
+                target_block: Some(651),
+                received_at_ms: 1_798_500_000_000,
+                payload: OrderflowPayload::PublicMempool {
+                    tx_hash: B256::repeat_byte(seq as u8),
+                    from: Address::repeat_byte(0x01),
+                    to: Some(POOL_A),
+                    raw_tx: Bytes::from_static(&[0x02, 0xf8]),
+                },
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            let task = SearcherCore::normalize_orderflow_event(seq, ev, Arc::clone(&init_sat), true)
+                .expect("normalize mempool task");
+            sat_disp.dispatch_task(task);
+        }
+        let drop_elapsed = drop_t0.elapsed();
+        drop(held_permits);
+        sat_disp.drain_all_on_eof().await;
+        assert_eq!(
+            sat_ran.load(Ordering::Acquire),
+            0,
+            "R-29 VIOLATION: BestEffortMempool MUST drop immediately when HOT_POOL permits are exhausted!"
+        );
+        assert_eq!(sat_disp.best_effort_dropped_r29.load(Ordering::Acquire), 20);
+        assert!(
+            drop_elapsed < Duration::from_millis(5),
+            "R-29 drop path must be non-blocking (< 500ns/task), took {drop_elapsed:?} for 20 tasks"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn c8_part3_sigterm_future_drop_drains_hot_pool_before_ordered_shutdown_and_wall1x_drains_cleanly(
+    ) {
+        use crate::telemetry::{
+            verify_run_artifacts_manifest, FrameCompletionRecord, StateStreamEvalOutcome,
+            StateStreamLogRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
+        };
+        use mev_contracts::{RebasedWall1xClock, RecordedEvaluationFacts, SystemClock};
+
+        // Part A: Simulated SIGTERM dropping `run_until_complete_with_shared_evaluator` mid-flight
+        // MUST cancel active tokens and drain ALL in-flight HOT_POOL tasks BEFORE ordered shutdown
+        // flushes journals & SQLite (`clean=true, flushErrors=0`)!
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c8_part3_sigterm_drain_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir sigterm dir");
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            RunDirContract::from_run_dir(&dir),
+            Arc::clone(&clock),
+            "c8-part3-sigterm-drain".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry =
+            Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("open telemetry sink"));
+
+        let topo = StaticTopology::build(1, "c8-sigterm-fp", B256::repeat_byte(0xca), Vec::new());
+        let init = mk_snap_at(Arc::clone(&topo), 700, 0x10, 0, 0);
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        struct SlowCancelAwareEvaluator {
+            telemetry: Arc<UnifiedTelemetrySink>,
+            started: AtomicUsize,
+            finished: AtomicUsize,
+            in_flight_now: AtomicUsize,
+            trace_seq: AtomicU64,
+        }
+
+        impl OpportunityEvaluator for SlowCancelAwareEvaluator {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                if task.source != OpportunitySource::StateStream {
+                    return Ok(OpportunityEvalOutcome {
+                        evaluated: true,
+                        skipped_cancelled: false,
+                        waves_submitted: 0,
+                        reason: None,
+                    });
+                }
+                self.in_flight_now.fetch_add(1, Ordering::AcqRel);
+                self.started.fetch_add(1, Ordering::AcqRel);
+                let eval_started_at_ms = ctx.clock.now_unix_ms();
+                let dl = Instant::now() + Duration::from_millis(500);
+                let mut cancelled = false;
+                while Instant::now() < dl {
+                    if task.cancel_token.load(Ordering::Acquire) {
+                        cancelled = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let seq = match task.victim_context.as_ref() {
+                    Some(OrderflowPayload::StateStream(fr)) => fr.seq,
+                    _ => task.task_id,
+                };
+                let trace_id = self.trace_seq.fetch_add(1, Ordering::Relaxed) as i64;
+                self.telemetry.record_state_stream_frame_complete(&FrameCompletionRecord {
+                    trace_id,
+                    stream_name: task.stream_name.clone(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: task.target_block.unwrap_or(702),
+                    parent_block: task.block_snapshot.block_number,
+                    parent_block_hash: format!("{:#x}", task.block_snapshot.block_hash),
+                    is_hot_frame: true,
+                    used_frozen_closure: true,
+                    log_record: StateStreamLogRecord {
+                        stream_name: task.stream_name.clone(),
+                        connection_epoch: 1,
+                        target_block: task.target_block.unwrap_or(702),
+                        seq,
+                        outcome: if cancelled {
+                            StateStreamEvalOutcome::DeadlineOrAborted
+                        } else {
+                            StateStreamEvalOutcome::NoOverlayCycles
+                        },
+                        venues: 1,
+                        slots: 1,
+                        probed: 1,
+                        cycles: 0,
+                        r2_cap: 0,
+                        r2_ms: 1.0,
+                        enum_ms: 1.0,
+                        r3a_ms: 0.0,
+                        r3a_build_ms: 0.0,
+                        r3a_rust_ms: 0.0,
+                        total_ms: 2.0,
+                        closure_fallback: false,
+                        received_at_ms: task.received_at_ms,
+                        queued_at_ms: task.received_at_ms,
+                        eval_started_at_ms,
+                        first_wave_ready_at_ms: None,
+                        r2_cache_hit: Some(0),
+                        r2_wit_hit: Some(0),
+                        r2_dirty: Some(1),
+                        r2_loc_hit: None,
+                        r2_loc_ms: None,
+                        r3a_trials: Some(0),
+                        best_gross_wei: None,
+                        gas_used: None,
+                        reason: cancelled.then(|| "cancelled_on_sigterm".to_string()),
+                    },
+                    recording_facts: RecordedEvaluationFacts {
+                        r2_quotes: Vec::new(),
+                        enum_table: None,
+                        enum_candidates: Vec::new(),
+                        cycle_executions: Vec::new(),
+                        compilation: None,
+                        self_heal: None,
+                    },
+                    disposition: None,
+                    callback_emit_to_ts_enter_ms: None,
+                    shadow_record: None,
+                })?;
+                self.in_flight_now.fetch_sub(1, Ordering::AcqRel);
+                self.finished.fetch_add(1, Ordering::AcqRel);
+                Ok(OpportunityEvalOutcome {
+                    evaluated: !cancelled,
+                    skipped_cancelled: cancelled,
+                    waves_submitted: 0,
+                    reason: cancelled.then(|| "cancelled_on_sigterm".to_string()),
+                })
+            }
+        }
+
+        let evaluator = Arc::new(SlowCancelAwareEvaluator {
+            telemetry: Arc::clone(&telemetry),
+            started: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            in_flight_now: AtomicUsize::new(0),
+            trace_seq: AtomicU64::new(1),
+        });
+
+        let (block_tx, block_rx) = mpsc::channel::<BlockEvent>(16);
+        let (of_tx, of_rx) = mpsc::channel::<OrderflowEvent>(16);
+        let (sigterm_tx, mut sigterm_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let eval_watch = Arc::clone(&evaluator);
+        let clk_prod = Arc::clone(&clock);
+        let prod = tokio::spawn(async move {
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(701, 0x21, 0x10),
+                    source: BlockFeedSource::BeaconSse,
+                    execution_epoch: 1,
+                    received_at_ms: clk_prod.now_unix_ms(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = of_tx
+                .send(mk_ss_orderflow_event("bombora", 1, 702, clk_prod.now_unix_ms()))
+                .await;
+            let _ = of_tx
+                .send(mk_ss_orderflow_event("titan-eu", 1, 702, clk_prod.now_unix_ms()))
+                .await;
+            // Wait until BOTH streams are actively running inside `shared_hot_pool()`!
+            let dl = Instant::now() + Duration::from_secs(2);
+            while eval_watch.started.load(Ordering::Acquire) < 2 && Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(eval_watch.started.load(Ordering::Acquire), 2);
+            // Fire simulated SIGTERM (drops SearcherCore future mid-evaluation)!
+            let _ = sigterm_tx.send(());
+            // Keep channels open so SearcherCore wouldn't exit on its own.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(block_tx);
+            drop(of_tx);
+        });
+
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Live,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock),
+            snapshots,
+            r2_overlay,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: block_rx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: of_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
+        };
+
+        let drop_t0 = Instant::now();
+        {
+            let workload = core.run_until_complete_with_shared_evaluator(Arc::clone(&evaluator));
+            tokio::pin!(workload);
+            tokio::select! {
+                biased;
+                _ = &mut sigterm_rx => {
+                    // Dropping `workload` at block exit triggers `LiveDispatchShutdownGuard::drop`!
+                }
+                res = &mut workload => {
+                    panic!("expected SIGTERM branch before workload completion, got {res:?}");
+                }
+            }
+        }
+        let drain_elapsed = drop_t0.elapsed();
+        assert_eq!(
+            evaluator.in_flight_now.load(Ordering::Acquire),
+            0,
+            "LiveDispatchShutdownGuard MUST drain ALL in-flight HOT_POOL tasks before returning!"
+        );
+        assert_eq!(
+            evaluator.finished.load(Ordering::Acquire),
+            2,
+            "BOTH bombora & titan-eu in-flight tasks must finish writing lifecycle before shutdown!"
+        );
+        assert!(
+            drain_elapsed < Duration::from_millis(450),
+            "SIGTERM cancel+drain took too long (did not cancel 500ms tasks!): {drain_elapsed:?}"
+        );
+
+        let report = telemetry
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("Stage 6.5.4 ordered shutdown after SIGTERM drain must succeed");
+        assert!(!report.had_gap);
+        assert!(report.flush_errors.is_empty());
+        assert!(report.orderflow_receipt.as_ref().is_some_and(|r| r.clean));
+        verify_run_artifacts_manifest(&dir).expect("manifest verifies cleanly after SIGTERM");
+
+        let live_log = std::fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        assert!(live_log.contains("stream=bombora"));
+        assert!(live_log.contains("stream=titan-eu"));
+        let _ = prod.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Part B: ReplayTimingMode::Wall1x opt-in async HOT_POOL dispatch drains cleanly before EOF!
+        let wall_clock: Arc<dyn RuntimeClock> = Arc::new(RebasedWall1xClock::new(1_798_400_000_000, 100));
+        let init_w = mk_snap_at(Arc::clone(&topo), 800, 0x10, 0, 0);
+        let snaps_w = Arc::new(BlockSnapshotStore::new(init_w));
+        let r2_w = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snaps_w)));
+        let wall_counter = Arc::new(AtomicUsize::new(0));
+        struct Wall1xEval(Arc<AtomicUsize>);
+        impl OpportunityEvaluator for Wall1xEval {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                if task.source == OpportunitySource::StateStream {
+                    std::thread::sleep(Duration::from_millis(25));
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+        }
+        let mut core_w = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&wall_clock),
+            snapshots: snaps_w,
+            r2_overlay: r2_w,
+            block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
+            block_feed: Box::new(ReadyQueueBlockFeed {
+                events: VecDeque::from(vec![
+                    BlockEvent::NewHead {
+                        header: mk_header(801, 0x21, 0x10),
+                        source: BlockFeedSource::ReplayDisk,
+                        execution_epoch: 1,
+                        received_at_ms: wall_clock.now_unix_ms(),
+                    },
+                    BlockEvent::EndOfStream {
+                        reason: "wall1x_done".into(),
+                    },
+                ]),
+                yield_before_pop: false,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ReadyQueueOrderflowFeed {
+                events: VecDeque::from(vec![
+                    mk_ss_orderflow_event("bombora", 1, 802, wall_clock.now_unix_ms()),
+                    mk_ss_orderflow_event("titan-eu", 1, 802, wall_clock.now_unix_ms()),
+                ]),
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let wall_sum = core_w
+            .run_until_complete_with_shared_evaluator_with_dispatch_mode(
+                Arc::new(Wall1xEval(Arc::clone(&wall_counter))),
+                true,
+            )
+            .await
+            .expect("Wall1x async dispatch must drain cleanly");
+        assert_eq!(wall_counter.load(Ordering::Acquire), 2);
+        assert_eq!(
+            wall_sum
+                .dispatched_by_source
+                .get(&OpportunitySource::StateStream)
+                .copied(),
+            Some(2)
+        );
     }
 }

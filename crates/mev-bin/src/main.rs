@@ -473,6 +473,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     };
 
     let hold_ms = cfg.hold_for_signal_ms;
+    let async_hot_pool_dispatch = cfg.entry_mode == EntryMode::Live
+        || cfg.replay_timing == mev_contracts::ReplayTimingMode::Wall1x;
     let telemetry_hold = Arc::clone(&telemetry);
     let (trigger, core_summary, shutdown_report) = run_with_ordered_sigterm_shutdown(
         Arc::clone(&telemetry),
@@ -483,8 +485,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         },
         async move {
             maybe_hold_for_signal(&telemetry_hold, hold_ms).await?;
-            core.run_until_complete_with_evaluator(evaluator.as_ref())
-                .await
+            core.run_until_complete_with_shared_evaluator_with_dispatch_mode(
+                Arc::clone(&evaluator),
+                async_hot_pool_dispatch,
+            )
+            .await
         },
     )
     .await?;

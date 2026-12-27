@@ -53,6 +53,7 @@ use mev_core::pricing::{
     MdbxSingleLegQuoter, OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture,
     OverlayPublishMode, PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
 };
+use mev_core::r2_overlay::probe_exec::{generate_probe_diagnostic_key, hop_diagnostic_slot};
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, compile_startup_prefix_batch_probe,
     CommitSnapshotMeta, OfflineSqliteStateFixture, ProbeCommitPolicy, QuoteSnapshotRejectReason,
@@ -4492,12 +4493,22 @@ pub struct ProbeRefreshOutcome {
 /// edges, retains dynamically observed live overlay/victim probes (`<= 4,096` FIFO) across
 /// cutovers, and publishes incremental updates via `ProbeCommitPolicy::DeltaPatch` (falling back
 /// to `ProbeCommitPolicy::ReplaceAll` on full cold-start rebuilds)!
+/// Process-scoped cryptographically random non-zero 32-byte diagnostic key for authenticated
+/// BotVM v5 `RuntimeHopFailed` negative witness caching (matching `729c7db1:backrun-victim-runtime.ts:862`).
+static PROCESS_PROBE_DIAGNOSTIC_KEY: OnceLock<B256> = OnceLock::new();
+
+#[inline]
+pub fn process_probe_diagnostic_key() -> B256 {
+    *PROCESS_PROBE_DIAGNOSTIC_KEY.get_or_init(generate_probe_diagnostic_key)
+}
+
 pub struct PropAmmR2ProbeTableManager {
     ready_rt: Arc<LoadedReadyRuntime>,
     leg_session: Arc<ReadySelectorExecutionLegSession>,
     executor_addr: Address,
     owner_addr: Address,
     reference_weth_input: U256,
+    diagnostic_key_hex: Option<String>,
     target_edge_ids: Vec<String>,
     static_target_set: HashSet<String>,
     /// Pre-indexed at startup in ascending `edge_meta` order: `token_out -> [edge_meta idx]`
@@ -4591,6 +4602,7 @@ impl PropAmmR2ProbeTableManager {
             executor_addr,
             owner_addr,
             reference_weth_input,
+            diagnostic_key_hex: Some(format!("{:#x}", process_probe_diagnostic_key())),
             target_edge_ids,
             static_target_set,
             weth_out_edges_by_token,
@@ -4609,6 +4621,12 @@ impl PropAmmR2ProbeTableManager {
             pending_dynamic_removals: BTreeSet::new(),
             has_committed_baseline: false,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_diagnostic_key_hex(mut self, diagnostic_key_hex: Option<String>) -> Self {
+        self.diagnostic_key_hex = diagnostic_key_hex;
+        self
     }
 
     /// Resolves the best 1-hop (`WETH -> token`) prefix edge using the startup-built
@@ -4838,7 +4856,7 @@ impl PropAmmR2ProbeTableManager {
                 gas_limit: gas_cap.saturating_add(500_000),
                 max_probes: subset_edge_ids.len().max(4_096),
                 edge_slot_map: &self.edge_slot_map,
-                diagnostic_key_hex: None,
+                diagnostic_key_hex: self.diagnostic_key_hex.as_deref(),
             },
             |eid| {
                 let meta = self.leg_session.edge_meta(eid)?;
@@ -4974,6 +4992,7 @@ impl PropAmmR2ProbeTableManager {
                     meta.is_standby,
                     self.edge_slot_map.get(eid).copied(),
                     meta.conflict_resources.clone(),
+                    self.diagnostic_key_hex.as_deref(),
                 )?;
                 Ok(Some(CompiledQuoteProbeItem {
                     data_hex: compiled.spec.data_hex,
@@ -7012,6 +7031,8 @@ fn build_production_opportunity_evaluator_with_shared(
     leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
     cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>>,
 ) -> Result<(Arc<UnifiedOpportunityEvaluator>, bool), String> {
+    let probe_diagnostic_key = process_probe_diagnostic_key();
+    let hop_diag_slot = hop_diagnostic_slot();
     let split_overrides = build_r3a_overrides_r12_clean(
         boot.safety_config.owner_address,
         boot.safety_config.executor_address,
@@ -7026,16 +7047,36 @@ fn build_production_opportunity_evaluator_with_shared(
             state_diff: Vec::new(),
             is_r2_probe_only: false,
         }],
-        &[HotInternalAccountOverrideWire {
-            address: format!("{:#x}", boot.safety_config.owner_address),
-            balance: None,
-            nonce: None,
-            code_hex: None,
-            code_bundle_id: Some("batch_probe_owner".to_string()),
-            state_clear: false,
-            state_diff: Vec::new(),
-            is_r2_probe_only: true,
-        }],
+        &[
+            HotInternalAccountOverrideWire {
+                address: format!("{:#x}", boot.safety_config.owner_address),
+                balance: None,
+                nonce: None,
+                code_hex: None,
+                code_bundle_id: Some("batch_probe_owner".to_string()),
+                state_clear: false,
+                state_diff: Vec::new(),
+                is_r2_probe_only: true,
+            },
+            // Authenticated BotVM v5 `RuntimeHopFailed` negative witness caching (Fix 2B / R-12 / Astra P0 #1):
+            // Strictly `r2_only` (stripped 100% from `base_r3a_overrides`), storage-only on `executor_address`
+            // (NO code/balance/nonce/state_clear override -> `TrackingDb::has_non_storage_override` is `false`
+            // and any untrusted external WS `stateDiff` attempting to overwrite `HOP_DIAGNOSTIC_SLOT` immediately
+            // invalidates the witness!).
+            HotInternalAccountOverrideWire {
+                address: format!("{:#x}", boot.safety_config.executor_address),
+                balance: None,
+                nonce: None,
+                code_hex: None,
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: vec![(
+                    format!("{hop_diag_slot:#x}"),
+                    format!("{probe_diagnostic_key:#x}"),
+                )],
+                is_r2_probe_only: true,
+            },
+        ],
     )?;
 
     let funding_tokens = boot
@@ -7099,16 +7140,18 @@ fn build_production_opportunity_evaluator_with_shared(
     }
 
     if !boot.ready_report.topology.edges.is_empty() {
-        let extra_targets = boot
-            .ready_report
-            .loaded_runtime
-            .as_ref()
-            .map(|rt| &rt.topology.verified_call_targets);
-        let addr_index = StateStreamAddressIndex::from_static_topology(
-            Arc::clone(&boot.ready_report.topology),
-            BTreeSet::new(),
-            extra_targets,
-        );
+        let addr_index = if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_ref() {
+            StateStreamAddressIndex::from_ready_bundle(
+                &ready_rt.topology,
+                Some(&ready_rt.touch_index),
+            )
+        } else {
+            StateStreamAddressIndex::from_static_topology(
+                Arc::clone(&boot.ready_report.topology),
+                BTreeSet::new(),
+                None,
+            )
+        };
         evaluator = evaluator.with_address_index(Arc::new(addr_index));
     }
 
@@ -10943,5 +10986,378 @@ mod tests {
             !raw_req_lower.contains("gzip"),
             "loopback eth_getLogs MUST NOT advertise or send gzip, got:\n{raw_req_lower}"
         );
+    }
+
+    #[test]
+    fn c8_fix2b_2c_diagnostic_key_r12_clean_dynamic_probes_and_from_ready_bundle_managers() {
+        let venues_dir = selector_native_venues_dir();
+        if !venues_dir.is_dir() {
+            return;
+        }
+        let key1 = process_probe_diagnostic_key();
+        let key2 = process_probe_diagnostic_key();
+        assert_ne!(key1, B256::ZERO, "probe diagnostic key must be non-zero");
+        assert_eq!(key1, key2, "process probe diagnostic key must be process-scoped stable");
+        let expected_key_hex = format!("{key1:#x}");
+        let expected_slot = hop_diagnostic_slot();
+        let expected_slot_u256 = U256::from_be_bytes(expected_slot.0);
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let prop_pool: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("prop_pool");
+        let dyn_pool: Address = "0x3333333333333333333333333333333333333333"
+            .parse()
+            .expect("dyn_pool");
+        let univ4_pm: Address = "0x000000000004444c5dc75cb358380d2e3de08a90"
+            .parse()
+            .expect("univ4_pm");
+
+        let prop_eid = "edge:propamm:0x9908fc8b:weth-usdc".to_string();
+        let dyn_eid = "edge:dynamic:0x9908fc8b:weth-usdc".to_string();
+        let v4_eid = "edge:univ4:singleton:weth-usdc".to_string();
+
+        let static_topology = StaticTopology::build(
+            1,
+            "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167",
+            B256::repeat_byte(0x42),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: prop_eid.clone(),
+                    pool_address: prop_pool,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("0x9908fc8b:{prop_pool:#x}:{weth:#x}:{usdc:#x}"),
+                    state_resource_key: format!("{prop_pool:#x}"),
+                    conflict_resources: vec![format!("{prop_pool:#x}")],
+                    is_standby: true,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".to_string(),
+                    protocol_action: None,
+                    edge_kind: "swap".to_string(),
+                },
+                StaticEdgeRecord {
+                    edge_id: dyn_eid.clone(),
+                    pool_address: dyn_pool,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("0x9908fc8b:{dyn_pool:#x}:{weth:#x}:{usdc:#x}"),
+                    state_resource_key: format!("{dyn_pool:#x}"),
+                    conflict_resources: vec![format!("{dyn_pool:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".to_string(),
+                    protocol_action: None,
+                    edge_kind: "swap".to_string(),
+                },
+                StaticEdgeRecord {
+                    edge_id: v4_eid.clone(),
+                    pool_address: univ4_pm,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("univ4:{univ4_pm:#x}:poolid1"),
+                    state_resource_key: format!("{univ4_pm:#x}:poolid1"),
+                    conflict_resources: vec![format!("{univ4_pm:#x}:poolid1")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".to_string(),
+                    protocol_action: None,
+                    edge_kind: "swap".to_string(),
+                },
+            ],
+        );
+
+        let mk_meta = |eid: &str, pool: Address, is_standby: bool, pool_id: Option<String>| {
+            ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: "0x9908fc8b".to_string(),
+                adapter_id: "selector-native-0x9908fc8b".to_string(),
+                pool_address: pool,
+                pool_id,
+                pool_namespace: None,
+                token_in: weth,
+                token_out: usdc,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: format!("0x9908fc8b:{pool:#x}:{weth:#x}:{usdc:#x}"),
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{usdc:#x}")),
+                    ("descriptor.token1".to_string(), format!("{weth:#x}")),
+                ],
+            }
+        };
+
+        let edge_meta = vec![
+            mk_meta(&prop_eid, prop_pool, true, None),
+            mk_meta(&dyn_eid, dyn_pool, false, None),
+            mk_meta(
+                &v4_eid,
+                univ4_pm,
+                false,
+                Some("0x1111111111111111111111111111111111111111111111111111111111111111".into()),
+            ),
+        ];
+
+        let base_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let ready_bundle = ReadyTopologyBundle {
+            static_topology: Arc::clone(&static_topology),
+            edge_meta,
+            standby_edge_keys: BTreeSet::from([prop_eid.clone()]),
+            standby_edges_by_pool: BTreeMap::from([(prop_pool, vec![prop_eid.clone()])]),
+            verified_call_targets: BTreeMap::from([
+                (dyn_pool, vec![dyn_eid.clone()]),
+                (univ4_pm, vec![v4_eid.clone()]),
+            ]),
+            ..base_rt.topology.clone()
+        };
+        let ready_rt = Arc::new(LoadedReadyRuntime {
+            topology: ready_bundle,
+            catalog: base_rt.catalog.clone(),
+            touched_scopes: base_rt.touched_scopes.clone(),
+            touch_index: base_rt.touch_index.clone(),
+            verified_release_file_count: 1,
+            load_elapsed_ms: 1,
+        });
+
+        // 1. Verify `StateStreamAddressIndex::from_ready_bundle` populates `fallback_only_managers`
+        //    cleanly for singleton managers (UniV4 PoolManager) while keeping normal pools indexed!
+        let addr_index = StateStreamAddressIndex::from_ready_bundle(
+            &ready_rt.topology,
+            Some(&ready_rt.touch_index),
+        );
+        assert!(
+            addr_index.is_fallback_only_manager(univ4_pm),
+            "Fix 2C: from_ready_bundle MUST populate fallback_only_managers for pool_id singleton managers"
+        );
+        assert!(
+            addr_index.edges_for_priced_address(univ4_pm).is_empty(),
+            "fallback_only singleton manager must be excluded from raw priced expansion"
+        );
+        assert!(
+            addr_index.edges_for_state_diff_address(univ4_pm).is_empty(),
+            "fallback_only singleton manager must be excluded from raw stateDiff expansion"
+        );
+        assert!(
+            addr_index
+                .edges_for_priced_address(prop_pool)
+                .contains(&prop_eid),
+            "standby PropAMM pool must remain indexed in priced map"
+        );
+        assert!(
+            addr_index
+                .edges_for_state_diff_address(dyn_pool)
+                .contains(&dyn_eid),
+            "normal verified_call_targets pool must remain indexed in stateDiff map"
+        );
+
+        // 2. Verify BOTH startup-compiled (`build_initial_specs`) AND C6.2 cold-compiled dynamic
+        //    (`compile_and_record_dynamic_probes`) probes receive `diagnostic_key_hex`!
+        let selector_catalog = Arc::new(
+            SelectorNativeCatalog::load_from_dir(&venues_dir).expect("load SelectorNativeCatalog"),
+        );
+        let exec_addr: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner_addr: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) = build_backrun_route_compiler_from_ready(
+            exec_addr,
+            owner_addr,
+            None,
+            selector_catalog,
+            &ready_rt,
+            64,
+        );
+        let snap = BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_708_683,
+            block_hash: B256::repeat_byte(0x42),
+            parent_hash: B256::repeat_byte(0x41),
+            timestamp_sec: 1_798_340_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology,
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        };
+
+        let mut mgr = PropAmmR2ProbeTableManager::new(
+            Arc::clone(&ready_rt),
+            Arc::clone(&leg_session),
+            exec_addr,
+            owner_addr,
+            U256::from(20_000_000_000_000_000u128),
+        );
+        let (startup_specs, _) = mgr.build_initial_specs(&snap);
+        assert!(
+            !startup_specs.is_empty(),
+            "startup probe compilation must produce standby PropAMM spec"
+        );
+        for spec in &startup_specs {
+            assert_eq!(
+                spec.diagnostic_key_hex.as_deref(),
+                Some(expected_key_hex.as_str()),
+                "Fix 2B: startup probe {} must carry process diagnostic_key_hex",
+                spec.edge_id
+            );
+        }
+
+        let (dyn_specs, _) =
+            mgr.compile_and_record_dynamic_probes(std::slice::from_ref(&dyn_eid), &snap, true);
+        assert_eq!(dyn_specs.len(), 1, "C6.2 dynamic probe must compile");
+        assert_eq!(
+            dyn_specs[0].diagnostic_key_hex.as_deref(),
+            Some(expected_key_hex.as_str()),
+            "Fix 2B: C6.2 cold-compiled dynamic probe must carry process diagnostic_key_hex"
+        );
+
+        // 3. Verify `build_production_opportunity_evaluator_with_shared` injects
+        //    `(HOP_DIAGNOSTIC_SLOT, process_probe_diagnostic_key)` strictly into `base_r2_overrides`
+        //    (storage-only, Astra P0 #1 clean!) and strips it 100% from `base_r3a_overrides` (R-12)!
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_boot_c8_fix2b_2c_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let cli = Cli::parse_from([
+            "mev-searcher",
+            "replay",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--from-block",
+            "26708683",
+            "--to-block",
+            "26708683",
+        ]);
+        let Command::Replay(args) = cli.command else {
+            unreachable!()
+        };
+        let cfg = resolve_replay_config(&args, &MapEnv::default()).expect("resolve replay cfg");
+        let clock: Arc<dyn RuntimeClock> = Arc::new(mev_contracts::VirtualClock::new(1_798_340_000_000));
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "boot-c8-test".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::new(snap)));
+        let mut safety_config = cfg.safety_config.clone();
+        safety_config.executor_address = exec_addr;
+        safety_config.owner_address = owner_addr;
+        let boot = BootstrappedRuntime {
+            entry_mode: EntryMode::Replay,
+            run_id: "boot-c8-test".to_string(),
+            chain_id: 1,
+            safety_config,
+            ready_report: ReadyBootstrapReport {
+                topology: Arc::clone(&ready_rt.topology.static_topology),
+                loaded_runtime: Some(Arc::clone(&ready_rt)),
+                identity: JournalRunIdentity {
+                    release_commit: "c8-test".to_string(),
+                    runtime_input_edge_sha256: format!(
+                        "{:#x}",
+                        ready_rt.topology.runtime_input_edge_sha256
+                    ),
+                    l1_family_fingerprint: ready_rt.topology.l1_family_fingerprint.clone(),
+                    l0_pricing_kernel_id: ready_rt.topology.continuation_identity.clone(),
+                    botvm_address: format!("{exec_addr:#x}"),
+                    botvm_code_hash: format!("{:#x}", B256::repeat_byte(0x01)),
+                },
+                package_root: None,
+                expected_edge_rows: 3,
+                admitted_edge_count: 3,
+                standby_edge_count: 1,
+                verified_call_target_count: 2,
+                funding_token_count: 2,
+                claim_rows: 0,
+                anchor_block: 26_708_683,
+                cutoff_hash: B256::repeat_byte(0x42),
+                active_selectors: vec!["0x9908fc8b".to_string()],
+                verified_files: Vec::new(),
+                verified_release_file_count: 1,
+                ready_load_elapsed_ms: 1,
+            },
+            selector_report: SelectorVmBootstrapReport {
+                family_count: 1,
+                catalog_family_count: 1,
+                folding_wrapper_targets: 0,
+                folding_stateless_routers: 0,
+                registry_fingerprint_sha256: "0".repeat(64),
+                l1_family_fingerprint: ready_rt.topology.l1_family_fingerprint.clone(),
+                catalog: None,
+                folding_policy: None,
+            },
+            snapshots,
+            telemetry: Arc::clone(&telemetry),
+            clock,
+        };
+        let shared_revm = SharedRevmBundle {
+            revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("revm")),
+            executor_code_hex: None,
+            has_mdbx: false,
+            sqlite_fixture_path: None,
+        };
+        let (evaluator, _) = build_production_opportunity_evaluator_with_shared(
+            &cfg,
+            &boot,
+            &shared_revm,
+            None,
+            None,
+            None,
+        )
+        .expect("build evaluator");
+
+        let eval_cfg = evaluator.config();
+        let exec_r2 = eval_cfg
+            .base_r2_overrides
+            .iter()
+            .find(|ov| ov.address == exec_addr)
+            .expect("Fix 2B: executor HOP_DIAGNOSTIC_SLOT override must exist in base_r2_overrides");
+        assert!(
+            exec_r2.balance.is_none()
+                && exec_r2.nonce.is_none()
+                && exec_r2.inline_code.is_none()
+                && exec_r2.code_bundle_id.is_none()
+                && !exec_r2.state_clear,
+            "Astra P0 #1 VIOLATION: executor must have storage-only override in base_r2_overrides"
+        );
+        assert_eq!(
+            exec_r2.state_diff,
+            vec![(expected_slot_u256, U256::from_be_bytes(key1.0))]
+        );
+        assert!(
+            eval_cfg
+                .base_r3a_overrides
+                .iter()
+                .all(|ov| ov.address != exec_addr
+                    && ov.state_diff.iter().all(|(s, _)| *s != expected_slot_u256)),
+            "R-12 VIOLATION: HOP_DIAGNOSTIC_SLOT must be 100% absent from base_r3a_overrides"
+        );
+
+        let _ = telemetry.execute_ordered_shutdown(false);
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 }

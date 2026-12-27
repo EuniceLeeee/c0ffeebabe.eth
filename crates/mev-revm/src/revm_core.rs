@@ -8918,12 +8918,84 @@ impl RevmCoreInner {
         };
         let threads_used = req.max_threads.unwrap_or(pool_cap).clamp(1, pool_cap);
 
+        struct DirtyWorkerState<'a> {
+            batch_tx_res: std::result::Result<Option<MdbxBatchTx<'a>>, StateDbError>,
+            /// Per-worker read-through cache for edges sharing `&shared_l0` (`prep.extra_l0.is_none()`),
+            /// sitting strictly BELOW `TrackingDb` and ABOVE `StateDbView` (which binds `StateDb`'s
+            /// block-scoped `Arc<BlockReadCache>` in `DirectMdbxTip` mode).
+            shared_accounts: RefCell<HashMap<Address, Option<AccountInfo>>>,
+            shared_storages: RefCell<HashMap<(Address, U256), U256>>,
+            shared_bytecodes: RefCell<HashMap<B256, Bytecode>>,
+            shared_block_hashes: RefCell<HashMap<u64, B256>>,
+        }
+
+        struct BlockCachedDirtyView<'a> {
+            inner: StateDbView<'a>,
+            accounts: &'a RefCell<HashMap<Address, Option<AccountInfo>>>,
+            storages: &'a RefCell<HashMap<(Address, U256), U256>>,
+            bytecodes: &'a RefCell<HashMap<B256, Bytecode>>,
+            block_hashes: &'a RefCell<HashMap<u64, B256>>,
+        }
+
+        impl<'a> DatabaseRef for BlockCachedDirtyView<'a> {
+            type Error = StateDbError;
+
+            #[inline]
+            fn basic_ref(
+                &self,
+                address: Address,
+            ) -> std::result::Result<Option<AccountInfo>, Self::Error> {
+                if let Some(hit) = self.accounts.borrow().get(&address) {
+                    return Ok(hit.clone());
+                }
+                let val = self.inner.basic_ref(address)?;
+                self.accounts.borrow_mut().insert(address, val.clone());
+                Ok(val)
+            }
+
+            #[inline]
+            fn code_by_hash_ref(
+                &self,
+                code_hash: B256,
+            ) -> std::result::Result<Bytecode, Self::Error> {
+                if let Some(hit) = self.bytecodes.borrow().get(&code_hash) {
+                    return Ok(hit.clone());
+                }
+                let val = self.inner.code_by_hash_ref(code_hash)?;
+                self.bytecodes.borrow_mut().insert(code_hash, val.clone());
+                Ok(val)
+            }
+
+            #[inline]
+            fn storage_ref(
+                &self,
+                address: Address,
+                index: U256,
+            ) -> std::result::Result<U256, Self::Error> {
+                if let Some(&hit) = self.storages.borrow().get(&(address, index)) {
+                    return Ok(hit);
+                }
+                let val = self.inner.storage_ref(address, index)?;
+                self.storages.borrow_mut().insert((address, index), val);
+                Ok(val)
+            }
+
+            #[inline]
+            fn block_hash_ref(&self, number: u64) -> std::result::Result<B256, Self::Error> {
+                if let Some(&hit) = self.block_hashes.borrow().get(&number) {
+                    return Ok(hit);
+                }
+                let val = self.inner.block_hash_ref(number)?;
+                self.block_hashes.borrow_mut().insert(number, val);
+                Ok(val)
+            }
+        }
+
         let skip_witness = req.skip_witness;
         let concurrent_mutation = AtomicBool::new(false);
         let fatal_infra = FatalInfraTracker::new();
-        let run_edge = |batch_tx_res: &std::result::Result<Option<MdbxBatchTx<'_>>, StateDbError>,
-                        edge_idx: usize|
-         -> DirtyEdgeDetailedOutcome {
+        let run_edge = |worker: &DirtyWorkerState<'_>, edge_idx: usize| -> DirtyEdgeDetailedOutcome {
+            let batch_tx_res = &worker.batch_tx_res;
             #[cfg(test)]
             if edge_idx == 0 {
                 let name = std::thread::current().name().unwrap_or("").to_string();
@@ -8978,49 +9050,100 @@ impl RevmCoreInner {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return fail_outcome("timeout".to_string());
             }
-            let base_l0 = prep.extra_l0.as_ref().unwrap_or(&shared_l0);
-            let view = state_db.view_with_verified_mode_and_tx(
-                parent_hash,
-                mode.clone(),
-                base_l0,
-                batch_tx,
-            );
-
+            // Attach `BlockCachedDirtyView` (backed by `StateDb`'s block-scoped `Arc<BlockReadCache>`
+            // inside `StateDbView`) strictly BELOW `TrackingDb` for `&shared_l0` edges so `TrackingDb`
+            // still intercepts 100% of `basic_ref`, `code_by_hash_ref`, `storage_ref`, and
+            // `block_hash_ref` calls — guaranteeing 100% bit-identical `witnessed_slots` &
+            // `touched_accounts` while avoiding redundant MDBX / lock lookups on shared base accounts!
             // When `skip_witness == true` (e.g., 328k cold-start probes), execute directly
-            // against `CacheDB::new(view)` WITHOUT `TrackingDb` and fail-closed with
-            // `unwitnessed_account_read = true`, `witnessed_slots = []`!
-            let (exec_res, recorded_opt) = if skip_witness {
-                let mut db = CacheDB::new(view);
-                let res = execute_dirty_edge_tx(
-                    &mut db,
-                    prep.recorder_code.as_ref(),
-                    edge,
-                    prep.gas_price,
-                    chain_id,
-                    &block_env,
-                    profile,
+            // without `TrackingDb` and fail-closed with `unwitnessed_account_read = true`.
+            let (exec_res, recorded_opt) = if let Some(extra_l0) = prep.extra_l0.as_ref() {
+                let view = state_db.view_with_verified_mode_and_tx(
+                    parent_hash,
+                    mode.clone(),
+                    extra_l0,
+                    batch_tx,
                 );
-                (res, None)
+                if skip_witness {
+                    let mut db = CacheDB::new(view);
+                    let res = execute_dirty_edge_tx(
+                        &mut db,
+                        prep.recorder_code.as_ref(),
+                        edge,
+                        prep.gas_price,
+                        chain_id,
+                        &block_env,
+                        profile,
+                    );
+                    (res, None)
+                } else {
+                    let tracking = TrackingDb::new(
+                        view,
+                        extra_l0,
+                        edge.from,
+                        edge.recorder,
+                        batch_harness_addrs,
+                    );
+                    let mut db = CacheDB::new(tracking);
+                    let res = execute_dirty_edge_tx(
+                        &mut db,
+                        prep.recorder_code.as_ref(),
+                        edge,
+                        prep.gas_price,
+                        chain_id,
+                        &block_env,
+                        profile,
+                    );
+                    let rec = db.db.take_recorded();
+                    (res, Some(rec))
+                }
             } else {
-                let tracking = TrackingDb::new(
-                    view,
-                    base_l0,
-                    edge.from,
-                    edge.recorder,
-                    batch_harness_addrs,
+                let view = state_db.view_with_verified_mode_and_tx(
+                    parent_hash,
+                    mode.clone(),
+                    &shared_l0,
+                    batch_tx,
                 );
-                let mut db = CacheDB::new(tracking);
-                let res = execute_dirty_edge_tx(
-                    &mut db,
-                    prep.recorder_code.as_ref(),
-                    edge,
-                    prep.gas_price,
-                    chain_id,
-                    &block_env,
-                    profile,
-                );
-                let rec = db.db.take_recorded();
-                (res, Some(rec))
+                let cached_view = BlockCachedDirtyView {
+                    inner: view,
+                    accounts: &worker.shared_accounts,
+                    storages: &worker.shared_storages,
+                    bytecodes: &worker.shared_bytecodes,
+                    block_hashes: &worker.shared_block_hashes,
+                };
+                if skip_witness {
+                    let mut db = CacheDB::new(cached_view);
+                    let res = execute_dirty_edge_tx(
+                        &mut db,
+                        prep.recorder_code.as_ref(),
+                        edge,
+                        prep.gas_price,
+                        chain_id,
+                        &block_env,
+                        profile,
+                    );
+                    (res, None)
+                } else {
+                    let tracking = TrackingDb::new(
+                        cached_view,
+                        &shared_l0,
+                        edge.from,
+                        edge.recorder,
+                        batch_harness_addrs,
+                    );
+                    let mut db = CacheDB::new(tracking);
+                    let res = execute_dirty_edge_tx(
+                        &mut db,
+                        prep.recorder_code.as_ref(),
+                        edge,
+                        prep.gas_price,
+                        chain_id,
+                        &block_env,
+                        profile,
+                    );
+                    let rec = db.db.take_recorded();
+                    (res, Some(rec))
+                }
             };
 
             match exec_res {
@@ -9168,13 +9291,20 @@ impl RevmCoreInner {
             }
         };
 
+        let init_worker = || DirtyWorkerState {
+            batch_tx_res: state_db.open_batch_tx(&mode),
+            shared_accounts: RefCell::new(HashMap::with_capacity(64)),
+            shared_storages: RefCell::new(HashMap::with_capacity(128)),
+            shared_bytecodes: RefCell::new(HashMap::with_capacity(32)),
+            shared_block_hashes: RefCell::new(HashMap::with_capacity(4)),
+        };
         let results: Vec<DirtyEdgeDetailedOutcome> = if is_bulk {
             run_bulk_parallel_with_init(
                 shared_bulk_pool(),
                 prepared.len(),
                 threads_used,
                 deadline,
-                || state_db.open_batch_tx(&mode),
+                init_worker,
                 run_edge,
             )
         } else {
@@ -9182,7 +9312,7 @@ impl RevmCoreInner {
                 shared_hot_pool(),
                 prepared.len(),
                 threads_used,
-                || state_db.open_batch_tx(&mode),
+                init_worker,
                 run_edge,
             )
         };
@@ -18432,5 +18562,302 @@ mod tests {
             .get(expected_hash)
             .expect("inline_code must be inserted into process-wide ImmutableBytecodeCache");
         assert_eq!(cached.original_bytes().as_ref(), inline_code.as_slice());
+    }
+
+    #[test]
+    fn c8_block_read_cache_below_tracking_db_bit_identical_witness_and_touched_accounts() {
+        let dir = make_temp_mdbx("c8_block_cache_below_tracking");
+        let tip_block = 26_719_300u64;
+        let tip_hash = B256::repeat_byte(0x7c);
+        let owner = Address::repeat_byte(0x11);
+        let pool = Address::repeat_byte(0x77);
+        let revert_pool = Address::repeat_byte(0x78);
+        let feeder = Address::repeat_byte(0x88);
+
+        let feeder_code = feeder_contract_bytecode();
+        let feeder_ch = keccak256(&feeder_code);
+        let pool_code = tracking_test_contract_bytecode(feeder);
+        let pool_ch = keccak256(&pool_code);
+        // Reads slot 0 (witnessed!) then deterministically reverts with 0xdead.
+        let revert_pool_code = vec![
+            0x60, 0x00, 0x54, 0x50, 0x61, 0xde, 0xad, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x1e,
+            0xfd,
+        ];
+        let revert_pool_ch = keccak256(&revert_pool_code);
+
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_ha = tx
+                .create_db(Some("HashedAccounts"), DatabaseFlags::empty())
+                .unwrap();
+            let db_hs = tx
+                .create_db(Some("HashedStorages"), DatabaseFlags::DUP_SORT)
+                .unwrap();
+            let db_bc = tx
+                .create_db(Some("Bytecodes"), DatabaseFlags::empty())
+                .unwrap();
+            let db_hn = tx
+                .create_db(Some("HeaderNumbers"), DatabaseFlags::empty())
+                .unwrap();
+            let db_cs = tx
+                .create_db(Some("ChainState"), DatabaseFlags::empty())
+                .unwrap();
+            let db_sc = tx
+                .create_db(Some("StageCheckpoints"), DatabaseFlags::empty())
+                .unwrap();
+
+            for (addr, nonce, balance, code_hash) in [
+                (
+                    owner,
+                    1u64,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    KECCAK_EMPTY,
+                ),
+                (pool, 1u64, U256::ZERO, pool_ch),
+                (revert_pool, 1u64, U256::ZERO, revert_pool_ch),
+                (feeder, 1u64, U256::ZERO, feeder_ch),
+            ] {
+                tx.put(
+                    db_ha,
+                    keccak256(addr.as_slice()).as_slice(),
+                    &encode_compact_account(&RethAccount {
+                        nonce,
+                        balance,
+                        code_hash,
+                    }),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+            }
+            for (addr, slot, val) in [
+                (pool, U256::from(0u64), U256::from(100u64)),
+                (pool, U256::from(42u64), U256::from(200u64)),
+                (revert_pool, U256::from(0u64), U256::from(77u64)),
+                (feeder, U256::from(7u64), U256::from(1234u64)),
+            ] {
+                tx.put(
+                    db_hs,
+                    keccak256(addr.as_slice()).as_slice(),
+                    &encode_compact_storage_entry(
+                        &keccak256(slot.to_be_bytes::<32>()).0,
+                        val,
+                    ),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+            }
+            tx.put(
+                db_bc,
+                pool_ch.as_slice(),
+                &encode_compact_bytecode(&pool_code),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.put(
+                db_bc,
+                revert_pool_ch.as_slice(),
+                &encode_compact_bytecode(&revert_pool_code),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.put(
+                db_bc,
+                feeder_ch.as_slice(),
+                &encode_compact_bytecode(&feeder_code),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.put(
+                db_hn,
+                tip_hash.as_slice(),
+                &tip_block.to_le_bytes(),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.put(db_cs, &[1u8], &tip_block.to_le_bytes(), WriteFlags::empty())
+                .unwrap();
+            let bn_be = tip_block.to_be_bytes();
+            let nz = bn_be.iter().position(|&b| b != 0).unwrap();
+            let mut fin = vec![(8 - nz) as u8];
+            fin.extend_from_slice(&bn_be[nz..]);
+            tx.put(db_sc, b"Finish", &fin, WriteFlags::empty()).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let state_db = Arc::new(
+            StateDb::open_mdbx(&dir, MdbxOpenMode::ReadOnlyMmap, StateDbConfig::default()).unwrap(),
+        );
+        state_db.set_block_head(tip_block, tip_hash, &[]);
+        state_db.register_canonical_block_hash(tip_block, tip_hash);
+        let core = RevmCoreInner::new(Arc::clone(&state_db), 2).unwrap();
+
+        let target_env = WireTargetEnv {
+            number: tip_block + 1,
+            timestamp: 1_798_000_000,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let mk_edge =
+            |id: &str, to: Address, mode_byte: u8, extra_overrides: Vec<WireMdbxAccountOverride>| {
+                WireMdbxDirtyEdgeInput {
+                    id: Some(id.to_string()),
+                    from: owner,
+                    to,
+                    data: Bytes::from(vec![mode_byte]),
+                    value: U256::ZERO,
+                    gas_limit: 500_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides,
+                }
+            };
+
+        // Mix positive, deterministic revert, BLOCKHASH fail-closed, and per-edge extra_overrides
+        // on the SAME worker thread (`max_threads = 1`) AND across threads (`max_threads = 2`)!
+        let edges = vec![
+            mk_edge("pos-1", pool, 0, Vec::new()),
+            mk_edge("pos-2-cached", pool, 0, Vec::new()),
+            mk_edge("rev-1", revert_pool, 0, Vec::new()),
+            mk_edge("rev-2-cached", revert_pool, 0, Vec::new()),
+            mk_edge("bh-fail-closed", pool, 2, Vec::new()),
+            mk_edge(
+                "extra-override-isolated",
+                pool,
+                0,
+                vec![WireMdbxAccountOverride {
+                    address: pool,
+                    balance: None,
+                    nonce: None,
+                    inline_code: None,
+                    code_bundle_id: None,
+                    state_clear: false,
+                    state_diff: vec![(U256::from(0u64), U256::from(9_000u64))],
+                }],
+            ),
+            mk_edge("pos-3-after-extra", pool, 0, Vec::new()),
+        ];
+
+        let req_1t = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: target_env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: Vec::new(),
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: edges.clone(),
+            max_threads: Some(1),
+            deadline_ms_from_now: None,
+            skip_witness: false,
+            touched_accounts_aware: true,
+        };
+
+        let resp_cold = core.run_dirty_edges_inproc(&req_1t, true).unwrap();
+        assert!(resp_cold.ok, "cold dirty batch failed: {:?}", resp_cold.fallback_reason);
+        assert_eq!(resp_cold.results.len(), edges.len());
+
+        // BlockReadCache MUST be populated on DirectMdbxTip after cold batch!
+        let brc = state_db
+            .active_block_read_cache()
+            .expect("DirectMdbxTip must populate StateDb BlockReadCache");
+        assert_eq!(brc.block_hash(), tip_hash);
+        assert!(brc.account_len() >= 2 && brc.storage_len() >= 3);
+
+        // Warm batch across 2 threads MUST incur ZERO additional MDBX L2 reads!
+        let mut req_2t = req_1t.clone();
+        req_2t.max_threads = Some(2);
+        let resp_warm = core.run_dirty_edges_inproc(&req_2t, true).unwrap();
+        assert!(resp_warm.ok);
+        assert_eq!(
+            resp_warm.l2_mdbx_reads, 0,
+            "warm batch on same block_hash must serve 100% from BlockReadCache + BlockCachedDirtyView with 0 extra MDBX reads"
+        );
+
+        // Direct uncached `TrackingDb::new(StateDbView)` baseline over a fresh StateDb on the same MDBX!
+        let ref_state_db = Arc::new(
+            StateDb::open_mdbx(&dir, MdbxOpenMode::ReadOnlyMmap, StateDbConfig::default()).unwrap(),
+        );
+        ref_state_db.set_block_head(tip_block, tip_hash, &[]);
+        ref_state_db.register_canonical_block_hash(tip_block, tip_hash);
+        let (block_env, profile) = build_block_env_wire(&target_env, None).unwrap();
+        let ref_mode = ref_state_db.verify_tip_for_parent(tip_hash).unwrap();
+        let empty_bundles = HashMap::new();
+
+        for (idx, edge) in edges.iter().enumerate() {
+            let mut l0 = L0Overlay::new();
+            let mut missing = Vec::new();
+            apply_wire_overrides_to_l0(&mut l0, &edge.extra_overrides, &empty_bundles, &mut missing)
+                .unwrap();
+            let view = ref_state_db.view_with_verified_mode(tip_hash, ref_mode.clone(), &l0);
+            let harness = [owner];
+            let tracking = TrackingDb::new(view, &l0, edge.from, edge.recorder, &harness);
+            let mut db = CacheDB::new(tracking);
+            let res = execute_dirty_edge_tx(
+                &mut db,
+                None,
+                edge,
+                1_000_000_000,
+                1,
+                &block_env,
+                profile,
+            )
+            .unwrap();
+            let rec = db.db.take_recorded();
+
+            for (label, batch_resp) in [("cold_1t", &resp_cold), ("warm_2t", &resp_warm)] {
+                let actual = &batch_resp.results[idx];
+                assert!(actual.wire.ok, "{label} edge {idx} ok");
+                match &res.result {
+                    ExecutionResult::Success { output, .. } => {
+                        assert!(actual.wire.status_ok, "{label} edge {idx} status_ok");
+                        assert_eq!(
+                            actual.wire.return_data,
+                            output.data().clone(),
+                            "{label} edge {idx} return_data (amount_out) must be 100% bit-identical"
+                        );
+                        assert_eq!(actual.wire.gas_used, res.result.tx_gas_used());
+                        assert_eq!(actual.wire.unwitnessed_account_read, rec.unwitnessed_account_read);
+                        assert_eq!(actual.wire.witnessed_slots, rec.witnessed_slots);
+                        assert_eq!(actual.touched_accounts, rec.touched_accounts);
+                    }
+                    ExecutionResult::Revert { output, .. } => {
+                        assert!(!actual.wire.status_ok, "{label} edge {idx} revert status");
+                        assert_eq!(actual.wire.return_data, output.clone());
+                        assert_eq!(actual.wire.gas_used, res.result.tx_gas_used());
+                        assert_eq!(actual.wire.unwitnessed_account_read, rec.unwitnessed_account_read);
+                        assert_eq!(actual.wire.witnessed_slots, rec.witnessed_slots);
+                        assert_eq!(actual.touched_accounts, rec.touched_accounts);
+                    }
+                    other => panic!("unexpected result {other:?}"),
+                }
+            }
+        }
+
+        // Verify exact semantics of special edges:
+        // - pos-1 & pos-2 & pos-3 return identical amount_out (slot0=100 + slot42=200 + feeder.slot7=1234 = 1534),
+        //   while extra-override-isolated returns 9000 + 200 + 1234 = 10434 (zero cache leak!).
+        let expected_base = U256::from(1534u64).to_be_bytes::<32>();
+        let expected_extra = U256::from(10_434u64).to_be_bytes::<32>();
+        assert_eq!(resp_cold.results[0].wire.return_data.as_ref(), &expected_base);
+        assert_eq!(resp_cold.results[1].wire.return_data.as_ref(), &expected_base);
+        assert_eq!(resp_cold.results[5].wire.return_data.as_ref(), &expected_extra);
+        assert_eq!(resp_cold.results[6].wire.return_data.as_ref(), &expected_base);
+        // - rev-1 & rev-2 are both revert_witness_eligible with non-empty slots & touched_accounts!
+        assert!(resp_cold.results[2].revert_witness_eligible);
+        assert!(resp_cold.results[3].revert_witness_eligible);
+        assert!(!resp_cold.results[3].wire.witnessed_slots.is_empty());
+        // - bh-fail-closed MUST still fail closed (`unwitnessed_account_read == true`)!
+        assert!(resp_cold.results[4].wire.unwitnessed_account_read);
+        assert!(resp_warm.results[4].wire.unwitnessed_account_read);
+        assert!(resp_cold.results[4].wire.witnessed_slots.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

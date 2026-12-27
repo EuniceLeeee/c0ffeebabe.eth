@@ -1195,6 +1195,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
             meta.is_standby,
             None,
             meta.conflict_resources.clone(),
+            None,
         )?;
         seed_addresses.push(meta.pool_address);
         seed_addresses.push(meta.token_out);
@@ -3592,4 +3593,197 @@ fn r23_stale_tip_classified_as_preempted_never_r2_infra_error() {
     assert_eq!(outcome_err, "r2_infra_error");
     assert_eq!(stall_err, StallCode::OtherRpcError);
     assert_ne!(outcome, "r2_infra_error");
+}
+
+/// C8 Fix 2B test:
+/// - `hop_diagnostic_slot()` matches `keccak256("BotVM.runtime.hop.diagnostic.key.v1")` and
+///   `generate_probe_diagnostic_key()` returns distinct non-zero 32-byte CSPRNG keys.
+/// - `R2ProbeExecutor` stores per-stream `Arc<Mutex<NativeWitnessQuoteCache>>` so concurrent
+///   `bombora` and `titan-eu` batches isolate witnesses (`R-04`) without cross-stream lock sharing.
+/// - Outer EVM `Halt` (`0xfe` INVALID) NEVER enters negative witness cache or `R2SimRejectCache` (`R-05`).
+#[test]
+fn c8_fix2b_per_stream_witness_caches_and_r05_halt_isolation() -> Result<(), String> {
+    let expected_slot = alloy_primitives::keccak256(b"BotVM.runtime.hop.diagnostic.key.v1");
+    assert_eq!(
+        mev_core::r2_overlay::probe_exec::hop_diagnostic_slot(),
+        expected_slot
+    );
+    let k1 = mev_core::r2_overlay::probe_exec::generate_probe_diagnostic_key();
+    let k2 = mev_core::r2_overlay::probe_exec::generate_probe_diagnostic_key();
+    assert_ne!(k1, B256::ZERO);
+    assert_ne!(k2, B256::ZERO);
+    assert_ne!(k1, k2, "CSPRNG probe diagnostic keys must be distinct");
+
+    let clock = Arc::new(VirtualClock::new(1_798_340_200_000));
+    let parent_hash = b256!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+    let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let bombora_fee = parse_address_strict(DEFAULT_BOMBORA_FEE_RECIPIENT)
+        .expect("parse bombora fee recipient");
+    let titan_fee =
+        parse_address_strict(DEFAULT_TITAN_FEE_RECIPIENT).expect("parse titan fee recipient");
+    let pool_halt = address!("5000000000000000000000000000000000000099");
+    let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+
+    // Seed an account whose bytecode immediately executes `INVALID` (0xfe) -> `ExecutionResult::Halt`.
+    let halt_code = vec![0x60, 0x00, 0x54, 0x50, 0xfe]; // SLOAD(0); POP; INVALID
+    let halt_hash = alloy_primitives::keccak256(&halt_code);
+    let compact = mev_revm::state_db::encode_compact_bytecode(&halt_code);
+    let bc = mev_revm::state_db::decode_compact_bytecode(&compact)
+        .map_err(|e| format!("decode_compact_bytecode: {e}"))?;
+    let owner_acct = mev_revm::state_db::RethAccount {
+        nonce: 1,
+        balance: U256::from(10_000_000_000_000_000_000u128),
+        code_hash: alloy_primitives::KECCAK256_EMPTY,
+    };
+    let halt_acct = mev_revm::state_db::RethAccount {
+        nonce: 1,
+        balance: U256::ZERO,
+        code_hash: halt_hash,
+    };
+    revm.state_db().seed_verified_block_state(
+        26_708_683,
+        parent_hash,
+        vec![
+            (owner, Some(owner_acct.to_account_info())),
+            (pool_halt, Some(halt_acct.to_account_info())),
+        ],
+        vec![((pool_halt, U256::ZERO), U256::from(1u64))],
+        vec![(halt_hash, bc)],
+        &[(26_708_683, parent_hash)],
+    );
+
+    let halt_spec = PropAmmR2ProbeSpec {
+        edge_id: "edge-halt-r05".to_string(),
+        protocol: ProbeProtocol::StartupPrefixBatchProbe,
+        from: format!("{owner:#x}"),
+        to: format!("{pool_halt:#x}"),
+        data_hex: "0xba7c0000".to_string(),
+        gas_limit: 500_000,
+        amount_in_raw: "10000000000000000".to_string(),
+        pool_address: format!("{pool_halt:#x}"),
+        instance_key: format!("{pool_halt:#x}"),
+        token_in: format!("{WETH_ADDRESS:#x}"),
+        token_out: format!("{usdc:#x}"),
+        recorder_address: None,
+        diagnostic_key_hex: Some(format!("{k1:#x}")),
+        diagnostic_flow_hashes: Vec::new(),
+        is_standby: false,
+        slot_index: Some(0),
+        conflict_resources: vec![format!("{pool_halt:#x}")],
+    };
+    let mut probes = HashMap::new();
+    probes.insert(
+        "edge-halt-r05".to_string(),
+        RegisteredProbeEntry::from_spec(&halt_spec)?,
+    );
+
+    let executor = Arc::new(R2ProbeExecutor::new(Arc::clone(&revm)));
+    let overlay_store = Arc::new(GuardedOverlayStore::new());
+    let ownership = mev_contracts::FrameEdgeOwnership {
+        venue_keys_by_edge: BTreeMap::new(),
+        priced_edge_ids: BTreeSet::from(["edge-halt-r05".to_string()]),
+        diff_only_edge_ids: Vec::new(),
+        ever_priced_edge_ids: BTreeSet::from(["edge-halt-r05".to_string()]),
+        suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+    };
+    let target_ids = vec!["edge-halt-r05".to_string()];
+    let diff = CanonicalStateDiff::default();
+    let target_env = WireTargetEnv {
+        number: 26_708_684,
+        timestamp: 1_798_340_212,
+        gas_limit: 36_000_000,
+        base_fee_per_gas: 10_000_000_000,
+        fee_recipient: bombora_fee,
+        prevrandao: None,
+        excess_blob_gas: 0,
+    };
+
+    // Execute concurrently across BOTH `bombora` and `titan-eu` streams (two consecutive frames each):
+    // 1. Proves per-stream `Arc<Mutex<NativeWitnessQuoteCache>>` handles concurrent cross-stream calls;
+    // 2. Proves EVM `Halt` (0xfe) NEVER enters negative witness cache (`cache_hits == 0` on Frame 2!)
+    //    or `R2SimRejectCache` (`sim_reject_len() == 0`, R-05)!
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (stream_name, fee_addr) in [("bombora", bombora_fee), ("titan-eu", titan_fee)] {
+        let ex = Arc::clone(&executor);
+        let os = Arc::clone(&overlay_store);
+        let b = Arc::clone(&barrier);
+        let probes_c = probes.clone();
+        let own_c = ownership.clone();
+        let ids_c = target_ids.clone();
+        let diff_c = diff.clone();
+        let mut env_c = target_env.clone();
+        env_c.fee_recipient = fee_addr;
+        let clk = Arc::clone(&clock);
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            b.wait();
+            let cancel = AtomicBool::new(false);
+            for seq in 1..=2u64 {
+                let snap = StreamFrameSnapshot {
+                    stream_name: stream_name.to_string(),
+                    ws_url: format!("wss://{stream_name}.example"),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: Some(26_708_684),
+                    target_slot: None,
+                    fee_recipient: Some(format!("{fee_addr:#x}")),
+                    has_trusted_metadata: true,
+                    received_at_ms: clk.now_unix_ms() as f64,
+                    earliest_expires_at_ms: (clk.now_unix_ms() + 30_000) as f64,
+                    active_venue_count: 1,
+                    venues: Vec::new(),
+                    priced_addresses: vec![format!("{pool_halt:#x}")],
+                    state_diff_addresses: Vec::new(),
+                    withdrawn_addresses: Vec::new(),
+                    conflicting_addresses: Vec::new(),
+                    merged_state_diff: BTreeMap::new(),
+                    state_diff_digest: format!("{:#x}", B256::ZERO),
+                    slot_count: 0,
+                    venue_input_digests: None,
+                };
+                let req = R2ProbeBatchRequest {
+                    chain_id: 1,
+                    parent_hash,
+                    graph_generation: 1,
+                    block_scope_digest: parent_hash,
+                    target_env: env_c.clone(),
+                    owner_address: owner,
+                    fee_recipient: FeeRecipientSpec::Address(fee_addr),
+                    snapshot: &snap,
+                    ownership: &own_c,
+                    exec_state_diff: &diff_c,
+                    state_diff_digest: B256::ZERO,
+                    target_edge_ids: &ids_c,
+                    probes: &probes_c,
+                    base_r2_overrides: &[],
+                    required_code_bundle_ids: &[],
+                    default_recorder_code_bundle_id: None,
+                    harness_addresses: &[owner],
+                    deadline_ms_from_now: None,
+                    is_replay: true,
+                };
+                let out = ex
+                    .execute_batch_on_hot_pool(&req, os.inner_store(), &cancel, || true, clk.as_ref())
+                    .map_err(|e| format!("{stream_name} seq={seq} err: {e:?}"))?;
+                assert_eq!(
+                    out.cache_hits, 0,
+                    "R-05 VIOLATION: EVM Halt must NEVER enter negative witness cache ({stream_name} seq={seq})"
+                );
+                assert_eq!(out.witness_hits, 0);
+                assert_eq!(out.dirty_probed, 1);
+                assert!(out.failed_edge_ids.contains("edge-halt-r05"));
+            }
+            Ok(())
+        }));
+    }
+    for h in handles {
+        h.join().expect("stream thread must not panic")?;
+    }
+    assert_eq!(
+        executor.sim_reject_len(),
+        0,
+        "R-05 VIOLATION: EVM Halt must NEVER enter R2SimRejectCache"
+    );
+    Ok(())
 }

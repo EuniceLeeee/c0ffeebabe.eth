@@ -1341,6 +1341,7 @@ impl FrameR2QuoteProvider for RecordedFrameR2Provider {
             r2_quote_facts: Vec::new(),
             r2_probed_count: pos.len() + failed.len(),
             r2_cap_hits: 0,
+            ..FrameR2QuoteBundle::default()
         })
     }
 }

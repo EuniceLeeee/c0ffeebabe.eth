@@ -71,6 +71,28 @@ pub const BATCH_PROBE_RUN_BATCH_SELECTOR: [u8; 4] = [0xba, 0x7c, 0x00, 0x00];
 /// `BotVM::execute(bytes)` selector (`0x09c5eabe`).
 pub const BOTVM_EXECUTE_SELECTOR: [u8; 4] = [0x09, 0xc5, 0xea, 0xbe];
 
+/// BotVM v5 runtime hop diagnostic key storage slot:
+/// `keccak256("BotVM.runtime.hop.diagnostic.key.v1")` (matches `729c7db1:backrun-victim-runtime.ts:862`).
+#[inline]
+pub fn hop_diagnostic_slot() -> B256 {
+    keccak256(b"BotVM.runtime.hop.diagnostic.key.v1")
+}
+
+/// Generates one cryptographically random non-zero 32-byte diagnostic key per process for
+/// authenticated BotVM v5 `RuntimeHopFailed` negative witness caching (OS CSPRNG via `uuid::Uuid::new_v4()`,
+/// mixed with `keccak256` for full uniform 256-bit entropy with zero new dependencies).
+pub fn generate_probe_diagnostic_key() -> B256 {
+    loop {
+        let mut entropy = [0u8; 32];
+        entropy[0..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        entropy[16..32].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let key = keccak256(entropy);
+        if key != B256::ZERO {
+            return key;
+        }
+    }
+}
+
 /// WETH `deposit()` selector (`0xd0e30db0`).
 const WETH_DEPOSIT_SELECTOR: [u8; 4] = [0xd0, 0xe3, 0x0d, 0xb0];
 
@@ -734,6 +756,7 @@ pub fn compile_startup_prefix_batch_probe(
     is_standby: bool,
     slot_index: Option<u32>,
     conflict_resources: Vec<String>,
+    diagnostic_key_hex: Option<&str>,
 ) -> Result<CompiledStartupPrefixProbe, String> {
     if legs.is_empty() || amount_in.is_zero() {
         return Err("startup prefix probe requires non-empty legs and positive amount".into());
@@ -860,7 +883,7 @@ pub fn compile_startup_prefix_batch_probe(
         token_in: format!("{:#x}", last_leg.token_in),
         token_out: format!("{:#x}", last_leg.token_out),
         recorder_address: Some(format!("{recorder:#x}")),
-        diagnostic_key_hex: None,
+        diagnostic_key_hex: diagnostic_key_hex.map(str::to_string),
         diagnostic_flow_hashes: diagnostic_flow_hashes
             .iter()
             .map(|h| format!("{h:#x}"))
@@ -1111,7 +1134,10 @@ pub struct R2ProbeBatchError {
 /// Stateful R2 probe executor owning `NativeWitnessQuoteCache` (per stream) and `R2SimRejectCache`.
 pub struct R2ProbeExecutor {
     revm_core: Arc<RevmCoreInner>,
-    witness_caches: Mutex<HashMap<String, NativeWitnessQuoteCache>>,
+    /// Per-stream `Arc<Mutex<NativeWitnessQuoteCache>>` so concurrent streams (`bombora` vs
+    /// `titan-eu`) acquire the outer map lock ONLY for an O(1) lookup/clone and NEVER hold a
+    /// cross-stream lock across witness lookups or commits!
+    witness_caches: Mutex<HashMap<String, Arc<Mutex<NativeWitnessQuoteCache>>>>,
     sim_reject_cache: Mutex<R2SimRejectCache>,
 }
 
@@ -1122,6 +1148,21 @@ impl R2ProbeExecutor {
             witness_caches: Mutex::new(HashMap::new()),
             sim_reject_cache: Mutex::new(R2SimRejectCache::default()),
         }
+    }
+
+    #[inline]
+    fn stream_witness_cache(
+        &self,
+        stream_lower: &str,
+        stream_name: &str,
+    ) -> Arc<Mutex<NativeWitnessQuoteCache>> {
+        let mut caches = lock_unpoisoned(&self.witness_caches);
+        if let Some(existing) = caches.get(stream_lower) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Mutex::new(NativeWitnessQuoteCache::new(stream_name)));
+        caches.insert(stream_lower.to_string(), Arc::clone(&created));
+        created
     }
 
     #[inline]
@@ -1345,11 +1386,9 @@ impl R2ProbeExecutor {
         let mut unwitnessed_edges = 0u32;
         let mut dirty_batch: Vec<(String, B256, &RegisteredProbeEntry)> = Vec::new();
 
+        let stream_wcache = self.stream_witness_cache(&stream_lower, &req.snapshot.stream_name);
         {
-            let mut caches = lock_unpoisoned(&self.witness_caches);
-            let wcache = caches
-                .entry(stream_lower.clone())
-                .or_insert_with(|| NativeWitnessQuoteCache::new(&req.snapshot.stream_name));
+            let mut wcache = lock_unpoisoned(&stream_wcache);
             wcache.sync_scope(overlay_store, req.block_scope_digest);
 
             for eid in req.target_edge_ids {
@@ -1588,10 +1627,7 @@ impl R2ProbeExecutor {
 
             let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
             {
-                let mut caches = lock_unpoisoned(&self.witness_caches);
-                let wcache = caches
-                    .entry(stream_lower)
-                    .or_insert_with(|| NativeWitnessQuoteCache::new(&req.snapshot.stream_name));
+                let mut wcache = lock_unpoisoned(&stream_wcache);
                 wcache.sync_scope(overlay_store, req.block_scope_digest);
 
                 for ((eid, dep_digest, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
@@ -1602,7 +1638,7 @@ impl R2ProbeExecutor {
                         det,
                         req.exec_state_diff,
                         req.fee_recipient,
-                        wcache,
+                        &mut wcache,
                         &mut fresh_positive_quotes,
                         &mut failed_edge_ids,
                         &mut touched_accounts_by_edge,
