@@ -32,8 +32,9 @@ use mev_contracts::{
     QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink, R2ProbeRegistrationAudit,
     RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RunDirContract,
     RuntimeClock, ShardedQuoteMap, SignedWavePayload, SqlTraceEventRow, StateStreamEndpointConfig,
-    StaticTopology, TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind,
-    WaveDisposition, WaveSink,
+    StaticTopology, SubmissionContext, TelemetryAndJournal, TokenMarkRate, WaveCandidate,
+    WaveChannelKind, WaveDisposition, WaveDispositionKind, WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT,
+    DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
@@ -90,7 +91,11 @@ use mev_streams::orderflow::{
     StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
     DEFAULT_MEV_BLOCKER_WS_URL, DEFAULT_MEV_SHARE_SSE_URL, DEFAULT_SERVO_WS_URL,
 };
-use mev_streams::ws_stream::GuardedOverlayQuoteVersionSyncSink;
+use mev_streams::state_stream_codec::{
+    derive_stream_name, DEFAULT_BUILDER_STATE_STREAM_URL, DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+    DEFAULT_TITAN_EU_STATE_STREAM_URL,
+};
+use mev_streams::ws_stream::{scrub_ws_url, GuardedOverlayQuoteVersionSyncSink};
 use mev_submitter::safety::{
     assert_canonical_coinbase_tipper_deployed, assert_pending_bounded_live_session,
     canonical_coinbase_tipper_codehash, validate_live_envelope, BoundedLiveSessionBounds,
@@ -1804,6 +1809,144 @@ fn parse_env_eth_wei_optional(env: &dyn EnvSource, var: &str) -> Result<Option<U
     Ok(Some(val))
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DryRunWaveAccounting {
+    total_attempts: u64,
+    signed_ready_waves: u64,
+    rejected_waves: u64,
+    total_gross_wei: U256,
+    total_net_wei: U256,
+    total_bid_wei: U256,
+}
+
+/// Wraps [`DryRunWaveSink`] to accumulate live/replay dry-run wave counts and total
+/// `dryRunGrossWei`, `dryRunNetWei`, and `dryRunBidWei`, emitting a clean
+/// `[searcher/dry-run-summary]` line into `live.log` on drop (prior to Stage 6.5.4 Step 2-5
+/// flush & manifest sealing).
+struct AccountingDryRunWaveSink {
+    inner: DryRunWaveSink,
+    telemetry: Arc<UnifiedTelemetrySink>,
+    entry_mode: EntryMode,
+    accounting: Mutex<DryRunWaveAccounting>,
+}
+
+impl AccountingDryRunWaveSink {
+    fn new(
+        inner: DryRunWaveSink,
+        telemetry: Arc<UnifiedTelemetrySink>,
+        entry_mode: EntryMode,
+    ) -> Self {
+        Self {
+            inner,
+            telemetry,
+            entry_mode,
+            accounting: Mutex::new(DryRunWaveAccounting::default()),
+        }
+    }
+
+    fn record_disposition(&self, candidate: &WaveCandidate, disp: &WaveDisposition) {
+        let mut acc = self.accounting.lock().unwrap_or_else(|p| p.into_inner());
+        acc.total_attempts = acc.total_attempts.saturating_add(1);
+        if disp.kind == WaveDispositionKind::DryRunSignedReady {
+            acc.signed_ready_waves = acc.signed_ready_waves.saturating_add(1);
+            acc.total_gross_wei = acc
+                .total_gross_wei
+                .saturating_add(candidate.gross_profit_wei);
+            acc.total_net_wei = acc.total_net_wei.saturating_add(candidate.net_profit_wei);
+            acc.total_bid_wei = acc
+                .total_bid_wei
+                .saturating_add(candidate.coinbase_bid_wei);
+        } else {
+            acc.rejected_waves = acc.rejected_waves.saturating_add(1);
+        }
+    }
+}
+
+impl Drop for AccountingDryRunWaveSink {
+    fn drop(&mut self) {
+        if !self.telemetry.shutdown_coordinator().completed_phases().is_empty() {
+            return;
+        }
+        let acc = self
+            .accounting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let _ = self.telemetry.emit_live_log_line(&format!(
+            "[searcher/dry-run-summary] mode={:?} dryRunWaves={} dryRunAttempts={} dryRunRejected={} dryRunGrossWei={} dryRunNetWei={} dryRunBidWei={}",
+            self.entry_mode,
+            acc.signed_ready_waves,
+            acc.total_attempts,
+            acc.rejected_waves,
+            acc.total_gross_wei,
+            acc.total_net_wei,
+            acc.total_bid_wei,
+        ));
+    }
+}
+
+impl WaveSink for AccountingDryRunWaveSink {
+    fn channel_kind(&self) -> WaveChannelKind {
+        self.inner.channel_kind()
+    }
+
+    fn validate_quote_dependencies(
+        &self,
+        req: &QuoteDependencyCheckRequest,
+    ) -> QuoteDependencyCheckResult {
+        self.inner.validate_quote_dependencies(req)
+    }
+
+    fn sign_wave(
+        &self,
+        candidate: &WaveCandidate,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SignedWavePayload, String> {
+        self.inner.sign_wave(candidate, clock)
+    }
+
+    fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
+        let disp = self.inner.submit_wave(candidate, clock);
+        self.record_disposition(candidate, &disp);
+        disp
+    }
+
+    fn submit_wave_with_context(
+        &self,
+        candidate: &WaveCandidate,
+        ctx: &SubmissionContext,
+        clock: &dyn RuntimeClock,
+    ) -> WaveDisposition {
+        let disp = self.inner.submit_wave_with_context(candidate, ctx, clock);
+        self.record_disposition(candidate, &disp);
+        disp
+    }
+
+    fn revoke_or_replace(
+        &self,
+        req: &RevokeOrReplaceRequest,
+        clock: &dyn RuntimeClock,
+    ) -> Result<RevokeOrReplaceOutcome, String> {
+        self.inner.revoke_or_replace(req, clock)
+    }
+
+    fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
+        self.inner.sync_onchain_nonce(onchain_pending_nonce)
+    }
+
+    fn allocate_nonce_for_candidate(&self, candidate: &WaveCandidate) -> Result<u64, String> {
+        self.inner.allocate_nonce_for_candidate(candidate)
+    }
+
+    fn on_tx_confirmed(&self, nonce: u64) {
+        self.inner.on_tx_confirmed(nonce);
+    }
+
+    fn on_tx_dropped(&self, nonce: u64) {
+        self.inner.on_tx_dropped(nonce);
+    }
+}
+
 /// Single Wave R4 production `WaveSink` builder constructing:
 /// - [`DryRunWaveSink`] for `live --dry-run`, `replay`, and `accept` (real `fast_sign` EIP-1559
 ///   signing + live `< 1 µs` `QuoteDependencyValidator` against `r2_overlay.overlay_store()`);
@@ -1843,15 +1986,18 @@ pub fn build_production_wave_sink_with_env(
     }
 
     if cfg.dry_run && !cfg.broadcast_enabled {
+        let inner_dry = DryRunWaveSink::new(
+            boot.chain_id,
+            DRY_RUN_SIGNING_TEST_KEY,
+            boot.safety_config.clone(),
+        )
+        .with_quote_validator(validator);
         return Ok(BuiltWaveSink {
-            sink: Arc::new(
-                DryRunWaveSink::new(
-                    boot.chain_id,
-                    DRY_RUN_SIGNING_TEST_KEY,
-                    boot.safety_config.clone(),
-                )
-                .with_quote_validator(validator),
-            ),
+            sink: Arc::new(AccountingDryRunWaveSink::new(
+                inner_dry,
+                Arc::clone(&boot.telemetry),
+                cfg.entry_mode,
+            )),
             wired_channels: vec![WaveChannelKind::DryRun],
             synced_onchain_nonce: None,
             bounded_session_bounds: None,
@@ -2163,10 +2309,7 @@ pub fn build_production_wave_sink_with_env(
                     &url,
                     false,
                 )?;
-                let api_key = env
-                    .get("MEV_BLOCKER_API_KEY")
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty());
+                let api_key = resolve_env_mev_blocker_key(env).map(|(k, _)| k);
                 routes.push(ChannelRouteConfig::mev_blocker(
                     url,
                     api_key,
@@ -2385,27 +2528,283 @@ fn resolve_replay_orderflow_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> 
     None
 }
 
-fn parse_env_state_stream_endpoints() -> Vec<StateStreamEndpointConfig> {
-    let mut endpoints = Vec::new();
-    for (name, var) in [
-        ("bombora", "BOMBORA_STATE_STREAM_WS_URL"),
-        ("titan-eu", "TITAN_STATE_STREAM_WS_URL"),
-    ] {
-        if let Ok(url) = std::env::var(var) {
-            let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                endpoints.push(StateStreamEndpointConfig {
-                    stream_name: name.to_string(),
-                    ws_url: trimmed.to_string(),
-                    ws_headers: BTreeMap::new(),
-                    fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
-                    venue_ttl_ms: 1_500,
-                    strict_wire_protocol: true,
-                });
+fn is_precompile_or_zero_address(addr: Address) -> bool {
+    addr.as_slice()[..19].iter().all(|&b| b == 0)
+}
+
+fn parse_env_state_stream_fee_recipient_override(
+    env: &dyn EnvSource,
+) -> Result<Option<FeeRecipientSpec>, String> {
+    let Some(raw) = env.get("SEARCHER_STATE_STREAM_FEE_RECIPIENT") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "none" | "off" | "0" | "false"
+    ) {
+        return Ok(Some(FeeRecipientSpec::Disabled));
+    }
+    let addr = trimmed
+        .parse::<Address>()
+        .map_err(|_| "invalid SEARCHER_STATE_STREAM_FEE_RECIPIENT address".to_string())?;
+    if is_precompile_or_zero_address(addr) {
+        return Err(
+            "invalid SEARCHER_STATE_STREAM_FEE_RECIPIENT: zero or precompile address forbidden"
+                .to_string(),
+        );
+    }
+    Ok(Some(FeeRecipientSpec::Address(addr)))
+}
+
+fn resolve_canonical_state_stream_fee_recipient_spec(
+    base_name: &str,
+    override_spec: Option<FeeRecipientSpec>,
+) -> FeeRecipientSpec {
+    if let Some(spec) = override_spec {
+        return spec;
+    }
+    let lower = base_name.trim().to_ascii_lowercase();
+    if lower == "bombora" || lower.starts_with("bombora-") || lower.starts_with("bombora_") {
+        if let Ok(addr) = DEFAULT_BOMBORA_FEE_RECIPIENT.parse::<Address>() {
+            return FeeRecipientSpec::Address(addr);
+        }
+    }
+    if lower == "titan" || lower.starts_with("titan-") || lower.starts_with("titan_") {
+        if let Ok(addr) = DEFAULT_TITAN_FEE_RECIPIENT.parse::<Address>() {
+            return FeeRecipientSpec::Address(addr);
+        }
+    }
+    FeeRecipientSpec::DefaultCoinbase
+}
+
+fn has_ws_scheme(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("ws://") || lower.starts_with("wss://")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StateStreamEnvResolution {
+    Endpoints(Vec<StateStreamEndpointConfig>),
+    DisabledByEnv(&'static str),
+    SkippedOfflineFixture,
+}
+
+fn resolve_state_stream_endpoints_from_env(
+    env: &dyn EnvSource,
+    is_offline_fixture: bool,
+) -> Result<StateStreamEnvResolution, String> {
+    let venue_ttl_ms = match env.get("SEARCHER_STATE_STREAM_VENUE_TTL_MS") {
+        Some(raw) if !raw.trim().is_empty() => {
+            let v = raw.trim().parse::<u64>().map_err(|_| {
+                "invalid SEARCHER_STATE_STREAM_VENUE_TTL_MS (expected positive integer)".to_string()
+            })?;
+            if v == 0 {
+                return Err(
+                    "invalid SEARCHER_STATE_STREAM_VENUE_TTL_MS (must be > 0)".to_string()
+                );
+            }
+            v
+        }
+        _ => DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+    };
+    let fee_recipient_override = parse_env_state_stream_fee_recipient_override(env)?;
+    let bombora_api_key = env
+        .get("SEARCHER_BOMBORA_STATE_STREAM_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let titan_api_key = env
+        .get("SEARCHER_TITAN_STATE_STREAM_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let primary_list: Option<(&'static str, String)> = env
+        .get("SEARCHER_BUILDER_STATE_STREAM_URLS")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| ("SEARCHER_BUILDER_STATE_STREAM_URLS", s))
+        .or_else(|| {
+            env.get("SEARCHER_BUILDER_STATE_STREAM_URL")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| ("SEARCHER_BUILDER_STATE_STREAM_URL", s))
+        });
+
+    let mut raw_entries: Vec<(String, String)> = Vec::new();
+    if let Some((source_var, raw_list)) = primary_list {
+        let tokens: Vec<&str> = raw_list
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() == 1
+            && (tokens[0].eq_ignore_ascii_case("none") || tokens[0].eq_ignore_ascii_case("off"))
+        {
+            return Ok(StateStreamEnvResolution::DisabledByEnv(source_var));
+        }
+        let mut seen_urls_lower: HashSet<String> = HashSet::new();
+        for tok in tokens {
+            if tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("off") {
+                return Err(format!(
+                    "invalid state-stream token in {source_var}: 'none'/'off' cannot be combined with URLs"
+                ));
+            }
+            let (explicit_name, url) = if tok.eq_ignore_ascii_case("bombora") {
+                (Some("bombora"), DEFAULT_BUILDER_STATE_STREAM_URL.to_string())
+            } else if tok.eq_ignore_ascii_case("titan-eu") || tok.eq_ignore_ascii_case("titan_eu") {
+                (
+                    Some("titan-eu"),
+                    DEFAULT_TITAN_EU_STATE_STREAM_URL.to_string(),
+                )
+            } else {
+                (None, tok.to_string())
+            };
+            if !has_ws_scheme(&url) {
+                return Err(format!(
+                    "invalid state-stream WebSocket URL in {source_var} (expected ws:// or wss://)"
+                ));
+            }
+            if !seen_urls_lower.insert(url.to_ascii_lowercase()) {
+                return Err(format!(
+                    "duplicate state-stream WebSocket URL in {source_var}: {}",
+                    scrub_ws_url(&url)
+                ));
+            }
+            let base_name = explicit_name
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_stream_name(&url));
+            raw_entries.push((base_name, url));
+        }
+    }
+
+    if raw_entries.is_empty() {
+        // Legacy fallback env vars (`BOMBORA_STATE_STREAM_WS_URL` / `TITAN_STATE_STREAM_WS_URL`)
+        for (name, var) in [
+            ("bombora", "BOMBORA_STATE_STREAM_WS_URL"),
+            ("titan-eu", "TITAN_STATE_STREAM_WS_URL"),
+        ] {
+            if let Some(url) = env.get(var) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    if !has_ws_scheme(trimmed) {
+                        return Err(format!(
+                            "invalid state-stream WebSocket URL in {var} (expected ws:// or wss://)"
+                        ));
+                    }
+                    raw_entries.push((name.to_string(), trimmed.to_string()));
+                }
             }
         }
     }
-    endpoints
+
+    if raw_entries.is_empty() {
+        if is_offline_fixture {
+            return Ok(StateStreamEnvResolution::SkippedOfflineFixture);
+        }
+        // Production baseline `729c7db1`: `builder-state-stream` has `credentialEnvKey: null` and
+        // defaults to BOTH official PropAMM endpoints (`bombora` + `titan-eu`).
+        raw_entries.push((
+            "bombora".to_string(),
+            DEFAULT_BUILDER_STATE_STREAM_URL.to_string(),
+        ));
+        raw_entries.push((
+            "titan-eu".to_string(),
+            DEFAULT_TITAN_EU_STATE_STREAM_URL.to_string(),
+        ));
+    }
+
+    let mut used_stream_names: HashSet<String> = HashSet::new();
+    let mut endpoints = Vec::with_capacity(raw_entries.len());
+    for (base_name, ws_url) in raw_entries {
+        let mut stream_name = base_name.clone();
+        let mut suffix = 2u32;
+        while used_stream_names.contains(&stream_name) {
+            stream_name = format!("{base_name}-{suffix}");
+            suffix += 1;
+        }
+        used_stream_names.insert(stream_name.clone());
+
+        let mut ws_headers = BTreeMap::new();
+        let base_lower = base_name.to_ascii_lowercase();
+        let api_key = if base_lower == "bombora" || base_lower.starts_with("bombora-") {
+            bombora_api_key.as_ref()
+        } else if base_lower.starts_with("titan") {
+            titan_api_key.as_ref()
+        } else {
+            None
+        };
+        if let Some(key) = api_key {
+            ws_headers.insert("Authorization".to_string(), key.clone());
+        }
+
+        let fee_recipient_spec =
+            resolve_canonical_state_stream_fee_recipient_spec(&base_name, fee_recipient_override);
+        endpoints.push(StateStreamEndpointConfig {
+            stream_name,
+            ws_url,
+            ws_headers,
+            fee_recipient_spec,
+            venue_ttl_ms,
+            strict_wire_protocol: true,
+        });
+    }
+
+    Ok(StateStreamEnvResolution::Endpoints(endpoints))
+}
+
+#[allow(dead_code)]
+fn parse_env_state_stream_endpoints_with_env(
+    env: &dyn EnvSource,
+) -> Result<Vec<StateStreamEndpointConfig>, String> {
+    match resolve_state_stream_endpoints_from_env(env, false)? {
+        StateStreamEnvResolution::Endpoints(eps) => Ok(eps),
+        StateStreamEnvResolution::DisabledByEnv(_)
+        | StateStreamEnvResolution::SkippedOfflineFixture => Ok(Vec::new()),
+    }
+}
+
+fn normalize_mev_blocker_api_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !body.is_empty() && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return format!("0x{body}");
+        }
+    } else if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("0x{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+/// Resolves the MEV-Blocker API key from `MEV_BLOCKER_KEY` (production alias from
+/// `scripts/orderflow-source-catalog.mjs`) or `MEV_BLOCKER_API_KEY` (fallback), preferring
+/// `MEV_BLOCKER_KEY` when non-empty and normalizing optional `0x` hex prefixes cleanly.
+fn resolve_env_mev_blocker_key(env: &dyn EnvSource) -> Option<(String, &'static str)> {
+    for var in ["MEV_BLOCKER_KEY", "MEV_BLOCKER_API_KEY"] {
+        if let Some(raw) = env.get(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some((normalize_mev_blocker_api_key(trimmed), var));
+            }
+        }
+    }
+    None
+}
+
+fn orderflow_stream_diag_label(kind: OrderflowStreamKind) -> &'static str {
+    match kind {
+        OrderflowStreamKind::StateStream => "StateStream",
+        OrderflowStreamKind::PublicMempool => "PublicMempool",
+        OrderflowStreamKind::MevBlocker => "MevBlocker",
+        OrderflowStreamKind::Servo => "Servo",
+        OrderflowStreamKind::MevShare => "MevShare",
+        OrderflowStreamKind::Claim => "Claim",
+    }
 }
 
 /// Single Wave R4 production `OrderflowFeed` builder covering ALL 6 live Tokio streams
@@ -2425,6 +2824,17 @@ pub fn build_production_orderflow_feed_with_r2(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
     r2_overlay: Option<Arc<R2OverlayCoordinator>>,
+) -> Result<Box<dyn OrderflowFeed>, String> {
+    build_production_orderflow_feed_with_r2_and_env(cfg, boot, r2_overlay, &ProcessEnv)
+}
+
+/// Environment-injected variant of [`build_production_orderflow_feed_with_r2`] supporting
+/// deterministic unit testing without mutating global process environment variables.
+pub fn build_production_orderflow_feed_with_r2_and_env(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    r2_overlay: Option<Arc<R2OverlayCoordinator>>,
+    env: &dyn EnvSource,
 ) -> Result<Box<dyn OrderflowFeed>, String> {
     let base_feed: Box<dyn OrderflowFeed> = match cfg.entry_mode {
         EntryMode::Accept => Box::new(UnifiedOrderflowFeed::from_events(Vec::new(), Vec::new())),
@@ -2450,37 +2860,67 @@ pub fn build_production_orderflow_feed_with_r2(
         }
         EntryMode::Live => {
             let mut builder = UnifiedOrderflowFeed::builder();
+            let mut wired_streams: Vec<String> = Vec::new();
+            let mut skipped_streams: Vec<String> = Vec::new();
+            let is_offline_fixture = cfg.package_b_state_fixture.is_some()
+                || env
+                    .get("SEARCHER_LIVE_FIXTURE_DIR")
+                    .is_some_and(|v| !v.trim().is_empty());
+
             for stream in &cfg.enabled_streams {
                 match stream {
                     OrderflowStreamKind::StateStream => {
-                        let endpoints = parse_env_state_stream_endpoints();
-                        if !endpoints.is_empty() {
-                            let mut ss_cfg = StateStreamFeedConfig {
-                                endpoints,
-                                protected_addresses: boot
-                                    .safety_config
-                                    .protected_addresses
-                                    .iter()
-                                    .map(|a| format!("{a:#x}"))
-                                    .collect(),
-                                require_trusted_metadata_for_wave: boot
-                                    .safety_config
-                                    .require_trusted_metadata_for_wave,
-                                ..StateStreamFeedConfig::default()
-                            };
-                            // P0-09: Attach `GuardedOverlayQuoteVersionSyncSink` directly onto
-                            // `StateStreamFeedConfig` so WS connect/disconnect/reconnect epoch
-                            // bumps, keepalives, withdrawals, and frames mutate THE SINGLE
-                            // authoritative `r2_overlay.overlay_store()` synchronously BEFORE
-                            // frame dispatch!
-                            if let Some(ref r2) = r2_overlay {
-                                ss_cfg = ss_cfg.with_version_sync_sink(Arc::new(
-                                    GuardedOverlayQuoteVersionSyncSink::new(r2.overlay_store_arc()),
-                                )
-                                    as Arc<dyn QuoteVersionSyncSink>);
+                        match resolve_state_stream_endpoints_from_env(env, is_offline_fixture)? {
+                            StateStreamEnvResolution::DisabledByEnv(var) => {
+                                skipped_streams.push(format!("StateStream(disabled:{var})"));
                             }
-                            let feed = StateStreamOrderflowFeed::new(ss_cfg, Arc::clone(&boot.clock))?;
-                            builder = builder.add_feed(Box::new(feed));
+                            StateStreamEnvResolution::SkippedOfflineFixture => {
+                                skipped_streams
+                                    .push("StateStream(skipped:offline_fixture)".to_string());
+                            }
+                            StateStreamEnvResolution::Endpoints(endpoints) => {
+                                if endpoints.is_empty() {
+                                    skipped_streams.push("StateStream(no_endpoints)".to_string());
+                                } else {
+                                    let stream_labels: Vec<String> = endpoints
+                                        .iter()
+                                        .map(|ep| ep.stream_name.clone())
+                                        .collect();
+                                    let mut ss_cfg = StateStreamFeedConfig {
+                                        endpoints,
+                                        protected_addresses: boot
+                                            .safety_config
+                                            .protected_addresses
+                                            .iter()
+                                            .map(|a| format!("{a:#x}"))
+                                            .collect(),
+                                        require_trusted_metadata_for_wave: boot
+                                            .safety_config
+                                            .require_trusted_metadata_for_wave,
+                                        ..StateStreamFeedConfig::default()
+                                    };
+                                    // P0-09: Attach `GuardedOverlayQuoteVersionSyncSink` directly onto
+                                    // `StateStreamFeedConfig` so WS connect/disconnect/reconnect epoch
+                                    // bumps, keepalives, withdrawals, and frames mutate THE SINGLE
+                                    // authoritative `r2_overlay.overlay_store()` synchronously BEFORE
+                                    // frame dispatch!
+                                    if let Some(ref r2) = r2_overlay {
+                                        ss_cfg = ss_cfg.with_version_sync_sink(Arc::new(
+                                            GuardedOverlayQuoteVersionSyncSink::new(
+                                                r2.overlay_store_arc(),
+                                            ),
+                                        )
+                                            as Arc<dyn QuoteVersionSyncSink>);
+                                    }
+                                    let feed = StateStreamOrderflowFeed::new(
+                                        ss_cfg,
+                                        Arc::clone(&boot.clock),
+                                    )?;
+                                    builder = builder.add_feed(Box::new(feed));
+                                    wired_streams
+                                        .push(format!("StateStream[{}]", stream_labels.join(",")));
+                                }
+                            }
                         }
                     }
                     OrderflowStreamKind::PublicMempool => {
@@ -2494,47 +2934,67 @@ pub fn build_production_orderflow_feed_with_r2(
                                 Arc::clone(&boot.clock),
                             )?;
                             builder = builder.add_feed(Box::new(feed));
+                            wired_streams.push("PublicMempool".to_string());
+                        } else {
+                            skipped_streams
+                                .push("PublicMempool(missing:SEARCHER_LIVE_WS_URL)".to_string());
                         }
                     }
                     OrderflowStreamKind::MevBlocker => {
-                        if let Ok(api_key) = std::env::var("MEV_BLOCKER_API_KEY") {
-                            let trimmed = api_key.trim();
-                            if !trimmed.is_empty() {
-                                let url = std::env::var("MEV_BLOCKER_WS_URL")
-                                    .unwrap_or_else(|_| DEFAULT_MEV_BLOCKER_WS_URL.to_string());
-                                let feed = MevBlockerOrderflowFeed::new(
-                                    MevBlockerFeedConfig {
-                                        endpoint_url: url,
-                                        api_key: trimmed.to_string(),
-                                        ..MevBlockerFeedConfig::default()
-                                    },
-                                    Arc::clone(&boot.clock),
-                                )?;
-                                builder = builder.add_feed(Box::new(feed));
-                            }
+                        if let Some((api_key, _source_var)) = resolve_env_mev_blocker_key(env) {
+                            let url = env
+                                .get("MEV_BLOCKER_WS_URL")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| DEFAULT_MEV_BLOCKER_WS_URL.to_string());
+                            let feed = MevBlockerOrderflowFeed::new(
+                                MevBlockerFeedConfig {
+                                    endpoint_url: url,
+                                    api_key,
+                                    ..MevBlockerFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )?;
+                            builder = builder.add_feed(Box::new(feed));
+                            wired_streams.push("MevBlocker".to_string());
+                        } else {
+                            skipped_streams.push(
+                                "MevBlocker(missing:MEV_BLOCKER_KEY|MEV_BLOCKER_API_KEY)"
+                                    .to_string(),
+                            );
                         }
                     }
                     OrderflowStreamKind::Servo => {
-                        if let Ok(api_key) = std::env::var("SERVO_API_KEY") {
-                            let trimmed = api_key.trim();
-                            if !trimmed.is_empty() {
-                                let url = std::env::var("SERVO_WS_URL")
-                                    .unwrap_or_else(|_| DEFAULT_SERVO_WS_URL.to_string());
-                                let feed = ServoOrderflowFeed::new(
-                                    ServoFeedConfig {
-                                        ws_url: url,
-                                        api_key: trimmed.to_string(),
-                                        ..ServoFeedConfig::default()
-                                    },
-                                    Arc::clone(&boot.clock),
-                                )?;
-                                builder = builder.add_feed(Box::new(feed));
-                            }
+                        if let Some(api_key) = env
+                            .get("SERVO_API_KEY")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let url = env
+                                .get("SERVO_WS_URL")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| DEFAULT_SERVO_WS_URL.to_string());
+                            let feed = ServoOrderflowFeed::new(
+                                ServoFeedConfig {
+                                    ws_url: url,
+                                    api_key,
+                                    ..ServoFeedConfig::default()
+                                },
+                                Arc::clone(&boot.clock),
+                            )?;
+                            builder = builder.add_feed(Box::new(feed));
+                            wired_streams.push("Servo".to_string());
+                        } else {
+                            skipped_streams.push("Servo(missing:SERVO_API_KEY)".to_string());
                         }
                     }
                     OrderflowStreamKind::MevShare => {
-                        let url = std::env::var("MEV_SHARE_SSE_URL")
-                            .unwrap_or_else(|_| DEFAULT_MEV_SHARE_SSE_URL.to_string());
+                        let url = env
+                            .get("MEV_SHARE_SSE_URL")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| DEFAULT_MEV_SHARE_SSE_URL.to_string());
                         let feed = MevShareOrderflowFeed::new(
                             MevShareFeedConfig {
                                 sse_url: url,
@@ -2543,6 +3003,7 @@ pub fn build_production_orderflow_feed_with_r2(
                             Arc::clone(&boot.clock),
                         )?;
                         builder = builder.add_feed(Box::new(feed));
+                        wired_streams.push("MevShare".to_string());
                     }
                     OrderflowStreamKind::Claim => {
                         let feed = if let Some(ctb) = boot
@@ -2571,9 +3032,42 @@ pub fn build_production_orderflow_feed_with_r2(
                             )
                         };
                         builder = builder.add_feed(Box::new(feed));
+                        wired_streams.push("Claim".to_string());
                     }
                 }
             }
+
+            for kind in [
+                OrderflowStreamKind::StateStream,
+                OrderflowStreamKind::PublicMempool,
+                OrderflowStreamKind::MevBlocker,
+                OrderflowStreamKind::Servo,
+                OrderflowStreamKind::MevShare,
+                OrderflowStreamKind::Claim,
+            ] {
+                if !cfg.enabled_streams.contains(&kind) {
+                    skipped_streams.push(format!(
+                        "{}(disabled:--streams)",
+                        orderflow_stream_diag_label(kind)
+                    ));
+                }
+            }
+
+            let wired_str = if wired_streams.is_empty() {
+                "none".to_string()
+            } else {
+                wired_streams.join(",")
+            };
+            let skipped_str = if skipped_streams.is_empty() {
+                "none".to_string()
+            } else {
+                skipped_streams.join(",")
+            };
+            // Diagnostic startup summary: strictly stream labels + env var names, ZERO secrets!
+            let _ = boot.telemetry.emit_live_log_line(&format!(
+                "[searcher/orderflow-wired] mode={:?} wired=[{}] skipped=[{}]",
+                cfg.entry_mode, wired_str, skipped_str
+            ));
             Box::new(builder.build())
         }
     };
@@ -5992,7 +6486,7 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::env_config::{resolve_live_config, resolve_replay_config, MapEnv};
     use clap::Parser;
-    use mev_contracts::{OpportunitySource, StaticEdgeRecord, WaveDispositionKind};
+    use mev_contracts::{OpportunitySource, StaticEdgeRecord};
     use mev_core::evaluator::UnifiedEvalRecord;
     use mev_core::ready::{
         ActivationDocument, ClaimInstanceRow, ReadyTopologyBundle, SelectorFamilyCatalog,
@@ -8477,6 +8971,469 @@ mod tests {
                 Ok(_) => panic!("P0-12: corrupted bounded-session-state.json must fail closed"),
             };
         assert!(err_corrupt.contains("corrupted"), "err={err_corrupt}");
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn state_stream_env_defaults_dual_bombora_titan_eu_with_canonical_fee_recipients_and_auth_headers()
+    {
+        let bombora_addr: Address = DEFAULT_BOMBORA_FEE_RECIPIENT.parse().expect("bombora addr");
+        let titan_addr: Address = DEFAULT_TITAN_FEE_RECIPIENT.parse().expect("titan addr");
+
+        // 1. Default (no URL env vars): BOTH official endpoints + canonical R-11 fee recipients + no headers
+        let eps = parse_env_state_stream_endpoints_with_env(&MapEnv::default())
+            .expect("default dual endpoints");
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].stream_name, "bombora");
+        assert_eq!(eps[0].ws_url, DEFAULT_BUILDER_STATE_STREAM_URL);
+        assert_eq!(
+            eps[0].fee_recipient_spec,
+            FeeRecipientSpec::Address(bombora_addr)
+        );
+        assert!(eps[0].ws_headers.is_empty());
+        assert_eq!(eps[0].venue_ttl_ms, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
+        assert!(eps[0].strict_wire_protocol);
+
+        assert_eq!(eps[1].stream_name, "titan-eu");
+        assert_eq!(eps[1].ws_url, DEFAULT_TITAN_EU_STATE_STREAM_URL);
+        assert_eq!(
+            eps[1].fee_recipient_spec,
+            FeeRecipientSpec::Address(titan_addr)
+        );
+        assert!(eps[1].ws_headers.is_empty());
+        assert_eq!(eps[1].venue_ttl_ms, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
+        assert!(eps[1].strict_wire_protocol);
+
+        // 2. Optional Bombora + Titan API keys attach `Authorization` headers to matching streams
+        let auth_env = MapEnv::default()
+            .with("SEARCHER_BOMBORA_STATE_STREAM_API_KEY", "bombora-secret-tok-1")
+            .with("SEARCHER_TITAN_STATE_STREAM_API_KEY", "titan-secret-tok-2");
+        let auth_eps = parse_env_state_stream_endpoints_with_env(&auth_env)
+            .expect("default dual endpoints with auth");
+        assert_eq!(auth_eps.len(), 2);
+        assert_eq!(
+            auth_eps[0].ws_headers.get("Authorization").map(String::as_str),
+            Some("bombora-secret-tok-1")
+        );
+        assert_eq!(
+            auth_eps[1].ws_headers.get("Authorization").map(String::as_str),
+            Some("titan-secret-tok-2")
+        );
+
+        // 3. Explicit fee recipient override (`none` -> Disabled, valid address -> Address, zero -> Err)
+        let disabled_fee = parse_env_state_stream_endpoints_with_env(
+            &MapEnv::default().with("SEARCHER_STATE_STREAM_FEE_RECIPIENT", "none"),
+        )
+        .expect("disabled fee recipient");
+        assert_eq!(disabled_fee[0].fee_recipient_spec, FeeRecipientSpec::Disabled);
+        assert_eq!(disabled_fee[1].fee_recipient_spec, FeeRecipientSpec::Disabled);
+
+        let custom_fee_str = "0x3333333333333333333333333333333333333333";
+        let custom_fee: Address = custom_fee_str.parse().expect("custom fee");
+        let explicit_fee = parse_env_state_stream_endpoints_with_env(
+            &MapEnv::default().with("SEARCHER_STATE_STREAM_FEE_RECIPIENT", custom_fee_str),
+        )
+        .expect("explicit fee recipient");
+        assert_eq!(
+            explicit_fee[0].fee_recipient_spec,
+            FeeRecipientSpec::Address(custom_fee)
+        );
+        assert!(parse_env_state_stream_endpoints_with_env(
+            &MapEnv::default().with(
+                "SEARCHER_STATE_STREAM_FEE_RECIPIENT",
+                "0x0000000000000000000000000000000000000000",
+            ),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn state_stream_env_supports_aliases_explicit_urls_legacy_vars_and_off_opt_out() {
+        let bombora_addr: Address = DEFAULT_BOMBORA_FEE_RECIPIENT.parse().expect("bombora addr");
+        let titan_addr: Address = DEFAULT_TITAN_FEE_RECIPIENT.parse().expect("titan addr");
+
+        // 1. Comma-separated aliases `"bombora, titan-eu"`
+        let alias_env = MapEnv::default()
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "bombora, titan-eu")
+            .with("SEARCHER_TITAN_STATE_STREAM_API_KEY", "titan-k");
+        let eps = parse_env_state_stream_endpoints_with_env(&alias_env).expect("aliases");
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].stream_name, "bombora");
+        assert_eq!(eps[0].ws_url, DEFAULT_BUILDER_STATE_STREAM_URL);
+        assert_eq!(eps[0].fee_recipient_spec, FeeRecipientSpec::Address(bombora_addr));
+        assert!(eps[0].ws_headers.is_empty());
+        assert_eq!(eps[1].stream_name, "titan-eu");
+        assert_eq!(eps[1].ws_url, DEFAULT_TITAN_EU_STATE_STREAM_URL);
+        assert_eq!(eps[1].fee_recipient_spec, FeeRecipientSpec::Address(titan_addr));
+        assert_eq!(
+            eps[1].ws_headers.get("Authorization").map(String::as_str),
+            Some("titan-k")
+        );
+
+        // 2. Explicit URLs including Titan-US + custom stream via singular `SEARCHER_BUILDER_STATE_STREAM_URL`
+        let explicit_env = MapEnv::default()
+            .with(
+                "SEARCHER_BUILDER_STATE_STREAM_URL",
+                "wss://us.data.titanbuilder.xyz/ws/pamm_quote_stream_v2, ws://127.0.0.1:18546/ws",
+            )
+            .with("SEARCHER_TITAN_STATE_STREAM_API_KEY", "titan-us-auth");
+        let exp = parse_env_state_stream_endpoints_with_env(&explicit_env).expect("explicit urls");
+        assert_eq!(exp.len(), 2);
+        assert_eq!(exp[0].stream_name, "titan-us");
+        assert_eq!(
+            exp[0].ws_url,
+            "wss://us.data.titanbuilder.xyz/ws/pamm_quote_stream_v2"
+        );
+        assert_eq!(
+            exp[0].fee_recipient_spec,
+            FeeRecipientSpec::Address(titan_addr)
+        );
+        assert_eq!(
+            exp[0].ws_headers.get("Authorization").map(String::as_str),
+            Some("titan-us-auth")
+        );
+        assert_eq!(exp[1].stream_name, "127.0.0.1");
+        assert_eq!(exp[1].ws_url, "ws://127.0.0.1:18546/ws");
+        assert_eq!(exp[1].fee_recipient_spec, FeeRecipientSpec::DefaultCoinbase);
+        assert!(exp[1].ws_headers.is_empty());
+
+        // 3. Explicit `"off"` and `"none"` opt-out
+        for opt_out in ["off", "OFF", "none", "None"] {
+            let off_env = MapEnv::default().with("SEARCHER_BUILDER_STATE_STREAM_URLS", opt_out);
+            let res = resolve_state_stream_endpoints_from_env(&off_env, false).expect("off res");
+            assert_eq!(
+                res,
+                StateStreamEnvResolution::DisabledByEnv("SEARCHER_BUILDER_STATE_STREAM_URLS")
+            );
+            assert!(parse_env_state_stream_endpoints_with_env(&off_env)
+                .expect("off vec")
+                .is_empty());
+        }
+
+        // 4. Offline fixture guard prevents dialing public internet WS URLs when no URL env is set
+        assert_eq!(
+            resolve_state_stream_endpoints_from_env(&MapEnv::default(), true)
+                .expect("offline fixture"),
+            StateStreamEnvResolution::SkippedOfflineFixture
+        );
+
+        // 5. Legacy `BOMBORA_STATE_STREAM_WS_URL` / `TITAN_STATE_STREAM_WS_URL` fallback
+        let legacy_env = MapEnv::default()
+            .with("BOMBORA_STATE_STREAM_WS_URL", "ws://127.0.0.1:19001/ws")
+            .with("SEARCHER_BOMBORA_STATE_STREAM_API_KEY", "legacy-b-key");
+        let legacy_eps = parse_env_state_stream_endpoints_with_env(&legacy_env).expect("legacy");
+        assert_eq!(legacy_eps.len(), 1);
+        assert_eq!(legacy_eps[0].stream_name, "bombora");
+        assert_eq!(legacy_eps[0].ws_url, "ws://127.0.0.1:19001/ws");
+        assert_eq!(
+            legacy_eps[0].fee_recipient_spec,
+            FeeRecipientSpec::Address(bombora_addr)
+        );
+        assert_eq!(
+            legacy_eps[0]
+                .ws_headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("legacy-b-key")
+        );
+
+        // 6. Fail-closed on duplicate URLs and non-WS schemes (without echoing query secrets!)
+        let dup_env = MapEnv::default().with(
+            "SEARCHER_BUILDER_STATE_STREAM_URLS",
+            format!("bombora, {DEFAULT_BUILDER_STATE_STREAM_URL}"),
+        );
+        assert!(parse_env_state_stream_endpoints_with_env(&dup_env).is_err());
+
+        let bad_scheme_env = MapEnv::default().with(
+            "SEARCHER_BUILDER_STATE_STREAM_URLS",
+            "https://evil.example/ws?secret=DO_NOT_ECHO_ME",
+        );
+        let bad_err = parse_env_state_stream_endpoints_with_env(&bad_scheme_env)
+            .expect_err("https must fail closed");
+        assert!(!bad_err.contains("DO_NOT_ECHO_ME"));
+    }
+
+    #[test]
+    fn mev_blocker_key_alias_normalization_and_orderflow_startup_log_zero_secret_leak() {
+        let hex_body = "ab".repeat(32); // 64 hex chars (no 0x prefix)
+        let hex_prefixed = format!("0x{hex_body}");
+        let hex_upper_prefix = format!("0X{hex_body}");
+        let fallback_hex = "cd".repeat(32);
+        let fallback_prefixed = format!("0x{fallback_hex}");
+
+        // 1. `MEV_BLOCKER_KEY` normalization (bare hex -> 0x..., 0X... -> 0x..., prefers over MEV_BLOCKER_API_KEY)
+        assert_eq!(
+            resolve_env_mev_blocker_key(&MapEnv::default().with("MEV_BLOCKER_KEY", &hex_body)),
+            Some((hex_prefixed.clone(), "MEV_BLOCKER_KEY"))
+        );
+        assert_eq!(
+            resolve_env_mev_blocker_key(
+                &MapEnv::default().with("MEV_BLOCKER_KEY", &hex_upper_prefix)
+            ),
+            Some((hex_prefixed.clone(), "MEV_BLOCKER_KEY"))
+        );
+        assert_eq!(
+            resolve_env_mev_blocker_key(
+                &MapEnv::default()
+                    .with("MEV_BLOCKER_KEY", &hex_body)
+                    .with("MEV_BLOCKER_API_KEY", &fallback_hex)
+            ),
+            Some((hex_prefixed.clone(), "MEV_BLOCKER_KEY"))
+        );
+        // Fallback to `MEV_BLOCKER_API_KEY` when `MEV_BLOCKER_KEY` is unset or whitespace
+        assert_eq!(
+            resolve_env_mev_blocker_key(
+                &MapEnv::default()
+                    .with("MEV_BLOCKER_KEY", "   ")
+                    .with("MEV_BLOCKER_API_KEY", &fallback_hex)
+            ),
+            Some((fallback_prefixed, "MEV_BLOCKER_API_KEY"))
+        );
+        assert_eq!(resolve_env_mev_blocker_key(&MapEnv::default()), None);
+
+        // 2. End-to-end live orderflow feed wiring + `[searcher/orderflow-wired]` log + ZERO secret leak
+        let run_dir = make_unique_temp_dir("orderflow_wired_zero_secret");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--dry-run",
+            "--no-fresh-prices",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parse live args");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let venues_dir = selector_native_venues_dir();
+        let ready_provider = SyntheticReadyProvider {
+            runtime: build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir),
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+
+        let bombora_secret = "SECRET_BOMBORA_AUTH_998877";
+        let titan_secret = "SECRET_TITAN_AUTH_665544";
+        let url_query_secret = "SECRET_URL_QUERY_332211";
+        let mev_blocker_secret = "de".repeat(32);
+        let servo_secret = "11111111-2222-3333-4444-555555555555";
+
+        // Case A: Full 6-stream wiring with `MEV_BLOCKER_KEY`, `SERVO_API_KEY`, and state-stream secrets
+        let full_env = MapEnv::default()
+            .with(
+                "SEARCHER_BUILDER_STATE_STREAM_URLS",
+                format!(
+                    "{DEFAULT_BUILDER_STATE_STREAM_URL}?token={url_query_secret}, titan-eu"
+                ),
+            )
+            .with("SEARCHER_BOMBORA_STATE_STREAM_API_KEY", bombora_secret)
+            .with("SEARCHER_TITAN_STATE_STREAM_API_KEY", titan_secret)
+            .with("MEV_BLOCKER_KEY", &mev_blocker_secret)
+            .with("SERVO_API_KEY", servo_secret);
+
+        let full_feed = build_production_orderflow_feed_with_r2_and_env(
+            &cfg,
+            &boot,
+            Some(Arc::clone(&r2)),
+            &full_env,
+        )
+        .expect("build full 6-stream live feed");
+        let subscribed = full_feed.subscribed_streams();
+        for expected in [
+            OrderflowStreamKind::StateStream,
+            OrderflowStreamKind::PublicMempool,
+            OrderflowStreamKind::MevBlocker,
+            OrderflowStreamKind::Servo,
+            OrderflowStreamKind::MevShare,
+            OrderflowStreamKind::Claim,
+        ] {
+            assert!(
+                subscribed.contains(&expected),
+                "expected {expected:?} in subscribed_streams={subscribed:?}"
+            );
+        }
+
+        // Case B: Missing optional creds + `SEARCHER_BUILDER_STATE_STREAM_URLS=off`
+        let partial_env = MapEnv::default()
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "off")
+            .with("MEV_BLOCKER_API_KEY", &fallback_hex);
+        let partial_feed = build_production_orderflow_feed_with_r2_and_env(
+            &cfg,
+            &boot,
+            Some(Arc::clone(&r2)),
+            &partial_env,
+        )
+        .expect("build partial live feed");
+        let partial_subs = partial_feed.subscribed_streams();
+        assert!(!partial_subs.contains(&OrderflowStreamKind::StateStream));
+        assert!(partial_subs.contains(&OrderflowStreamKind::MevBlocker));
+        assert!(!partial_subs.contains(&OrderflowStreamKind::Servo));
+
+        // Case C: Default dual state-stream with neither MEV_BLOCKER nor SERVO keys set
+        let minimal_feed = build_production_orderflow_feed_with_r2_and_env(
+            &cfg,
+            &boot,
+            Some(Arc::clone(&r2)),
+            &MapEnv::default(),
+        )
+        .expect("build default live feed");
+        let minimal_subs = minimal_feed.subscribed_streams();
+        assert!(minimal_subs.contains(&OrderflowStreamKind::StateStream));
+        assert!(!minimal_subs.contains(&OrderflowStreamKind::MevBlocker));
+        assert!(!minimal_subs.contains(&OrderflowStreamKind::Servo));
+
+        let live_log = fs::read_to_string(run_dir.join("live.log")).expect("read live.log");
+        assert!(
+            live_log.contains(
+                "[searcher/orderflow-wired] mode=Live wired=[StateStream[bombora,titan-eu],PublicMempool,MevBlocker,Servo,MevShare,Claim] skipped=[none]"
+            ),
+            "missing full wired line in live.log:\n{live_log}"
+        );
+        assert!(
+            live_log.contains("StateStream(disabled:SEARCHER_BUILDER_STATE_STREAM_URLS)")
+                && live_log.contains("Servo(missing:SERVO_API_KEY)"),
+            "missing partial skipped reasons in live.log:\n{live_log}"
+        );
+        assert!(
+            live_log.contains("MevBlocker(missing:MEV_BLOCKER_KEY|MEV_BLOCKER_API_KEY)"),
+            "missing mev-blocker skipped reason in live.log:\n{live_log}"
+        );
+
+        // Hard zero-secret-leak assertion across the entire `live.log`!
+        for secret in [
+            bombora_secret,
+            titan_secret,
+            url_query_secret,
+            mev_blocker_secret.as_str(),
+            fallback_hex.as_str(),
+            servo_secret,
+        ] {
+            assert!(
+                !live_log.contains(secret),
+                "SECRET LEAK DETECTED in live.log: found '{secret}'"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn accounting_dry_run_wave_sink_emits_gross_net_bid_summary_on_drop() {
+        let run_dir = make_unique_temp_dir("dry_run_summary_log");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--dry-run",
+            "--no-fresh-prices",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parse live args");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let venues_dir = selector_native_venues_dir();
+        let ready_provider = SyntheticReadyProvider {
+            runtime: build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir),
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+        r2.commit_block_snapshot(boot.snapshots.load(), CommitSnapshotMeta::default())
+            .expect("commit snapshot for dry-run validator");
+
+        {
+            let built = build_production_wave_sink_with_env(
+                &cfg,
+                &boot,
+                Arc::clone(&r2),
+                &MapEnv::default(),
+            )
+            .expect("dry-run wave sink");
+            let now = boot.clock.now_unix_ms();
+            let valid_candidate = WaveCandidate {
+                stream_name: "public-mempool".to_string(),
+                connection_epoch: 1,
+                seq: 1,
+                target_block: 26_708_684,
+                parent_block: 26_708_683,
+                head_hash: boot.ready_report.cutoff_hash,
+                graph_generation: 0,
+                execution_epoch: 0,
+                logical_replacement_uuid: "dry-sum-1".to_string(),
+                cancel_gen: 0,
+                revision: 1,
+                wave_index: 0,
+                edge_ids: vec!["edge-1".to_string()],
+                executor_address: boot.safety_config.executor_address,
+                profit_token: WETH_ADDRESS,
+                gross_profit_wei: U256::from(50_000_000_000_000_000u128),
+                net_profit_wei: U256::from(5_000_000_000_000_000u128),
+                coinbase_bid_wei: U256::from(44_000_000_000_000_000u128),
+                gas_limit: 250_000,
+                max_fee_per_gas_wei: 20_000_000_000,
+                max_priority_fee_per_gas_wei: 1_000_000_000,
+                nonce: 0,
+                calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                pinned_venue_versions: Vec::new(),
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: now.saturating_add(10_000),
+                frame_deadline_ms: now.saturating_add(10_000),
+                received_at_ms: now,
+                eval_started_at_ms: now,
+            };
+            let disp_ok = built.sink.submit_wave(&valid_candidate, boot.clock.as_ref());
+            assert_eq!(disp_ok.kind, WaveDispositionKind::DryRunSignedReady);
+
+            // Second wave rejected by expired deadline -> counted in attempts & rejected, NOT totals
+            let mut expired_candidate = valid_candidate;
+            expired_candidate.seq = 2;
+            expired_candidate.logical_replacement_uuid = "dry-sum-2".to_string();
+            expired_candidate.frame_deadline_ms = now.saturating_sub(1);
+            let disp_rej = built
+                .sink
+                .submit_wave(&expired_candidate, boot.clock.as_ref());
+            assert_eq!(disp_rej.kind, WaveDispositionKind::RejectedStaleQuote);
+        }
+
+        let live_log = fs::read_to_string(run_dir.join("live.log")).expect("read live.log");
+        assert!(
+            live_log.contains(
+                "[searcher/dry-run-summary] mode=Live dryRunWaves=1 dryRunAttempts=2 dryRunRejected=1 dryRunGrossWei=50000000000000000 dryRunNetWei=5000000000000000 dryRunBidWei=44000000000000000"
+            ),
+            "expected dry-run summary line in live.log:\n{live_log}"
+        );
+
+        // Verify post-shutdown Drop guard never mutates live.log after ordered shutdown seals manifest
+        let late_sink =
+            build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &MapEnv::default())
+                .expect("late dry-run sink");
+        boot.telemetry
+            .execute_ordered_shutdown(false)
+            .expect("ordered shutdown");
+        let len_after_shutdown = fs::metadata(run_dir.join("live.log"))
+            .expect("meta")
+            .len();
+        drop(late_sink);
+        let len_after_late_drop = fs::metadata(run_dir.join("live.log"))
+            .expect("meta")
+            .len();
+        assert_eq!(
+            len_after_shutdown, len_after_late_drop,
+            "AccountingDryRunWaveSink::drop must never mutate live.log after shutdown seals manifest"
+        );
 
         let _ = fs::remove_dir_all(&run_dir);
     }
