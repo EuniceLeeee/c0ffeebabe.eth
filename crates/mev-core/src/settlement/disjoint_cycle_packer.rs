@@ -10,6 +10,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+pub use mev_graph_enum::econ_rules::{
+    FlashloanBorrowUsage, PackCompatibilityLedger, PropAmmLegUsage, MAX_SHARED_PROP_AMM_PACK,
+};
+
 use super::coinbase_bribe::{
     BOTVM_PROFIT_DELTA_GUARD_OPCODE, DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, WETH_ADDR_BYTES,
     WETH_ADDRESS_HEX, WETH_ADDRESS_LOWER, WethSweepEncodingMode, bigint_to_be_fixed,
@@ -72,7 +76,15 @@ pub fn is_multi_cycle_packing_enabled(raw: Option<&str>) -> Result<bool, String>
 pub struct PackableCycleCandidate {
     pub cycle_index: i64,
     pub edge_ids: Vec<String>,
+    /// Public (non-PropAMM) write-conflict resources (incl. Curve `extraResourcePools` & shared
+    /// vaults, strictly excluding read-only `edgeRec.resources`).
     pub conflict_resources: Vec<String>,
+    /// Directed PropAMM leg usages (`U2`: up to [`MAX_SHARED_PROP_AMM_PACK`] = 3 cycles may share
+    /// the same PropAMM pool ONLY in the exact same `(pool_key, token_in -> token_out)` direction
+    /// under mutually disjoint public pools).
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
+    /// Optional flashloan borrow usage for cumulative shared flashloan borrow-cap checks (`U2`).
+    pub flashloan_borrow: Option<FlashloanBorrowUsage>,
     pub profit_token: String,
     pub amount_in_weth: BigInt,
     pub gross_profit_weth: BigInt,
@@ -234,7 +246,7 @@ pub fn select_disjoint_weth_cycles(
         if !cand.profit_token.eq_ignore_ascii_case(WETH_ADDRESS_LOWER)
             || cand.gross_profit_weth <= zero
             || cand.est_net_wei <= zero
-            || cand.conflict_resources.is_empty()
+            || (cand.conflict_resources.is_empty() && cand.prop_amm_legs.is_empty())
         {
             continue;
         }
@@ -288,14 +300,26 @@ pub fn select_disjoint_weth_cycles(
         return None;
     }
 
-    let mut selected = vec![primary.clone()];
-    let mut claimed_resources = primary.conflict_resources.clone();
+    let mut ledger = PackCompatibilityLedger::new();
+    if !ledger.try_admit(
+        &primary.conflict_resources,
+        &primary.prop_amm_legs,
+        primary.flashloan_borrow.as_ref(),
+    ) {
+        return None;
+    }
+
+    let mut selected = vec![primary];
 
     for cand in sorted.into_iter().skip(1) {
         if selected.len() >= MAX_PACKED_DISJOINT_CYCLES {
             break;
         }
-        if state_resource_sets_overlap(&claimed_resources, &cand.conflict_resources) {
+        if !ledger.can_admit(
+            &cand.conflict_resources,
+            &cand.prop_amm_legs,
+            cand.flashloan_borrow.as_ref(),
+        ) {
             continue;
         }
         let cand_inner_gas = estimate_candidate_inner_gas(
@@ -307,7 +331,13 @@ pub fn select_disjoint_weth_cycles(
         if cand_inner_gas <= zero || (&total_inner_gas + &cand_inner_gas) > max_total {
             continue;
         }
-        claimed_resources.extend(cand.conflict_resources.iter().cloned());
+        if !ledger.try_admit(
+            &cand.conflict_resources,
+            &cand.prop_amm_legs,
+            cand.flashloan_borrow.as_ref(),
+        ) {
+            continue;
+        }
         total_inner_gas += cand_inner_gas;
         selected.push(cand);
     }
@@ -420,6 +450,49 @@ pub struct EvaluatedPackedMultiCycleResult {
     pub safe_packed_raw_swap_gas: BigInt,
     pub secondary_evaporable_refund: BigInt,
     pub resolved_pre_refund_inner_gas: BigInt,
+}
+
+pub fn passes_gate2_pre_revm_lower_bound(
+    payload: &PackedMultiCyclePayload,
+    next_base_fee: &BigInt,
+    min_net_profit_wei: &BigInt,
+) -> bool {
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
+    if next_base_fee <= &zero {
+        return false;
+    }
+    let (Some(primary), Some(first_child)) = (payload.selected.first(), payload.children.first())
+    else {
+        return false;
+    };
+    let packed_intrinsic = BigInt::from(compute_tx_intrinsic_gas(
+        &payload.packed_execute_calldata_hex,
+    ));
+    let per_disp = BigInt::from(PER_SUBSCRIPT_DISPATCH_OVERHEAD);
+    let primary_peak_inner = &first_child.estimated_inner_gas + &per_disp;
+    let secondary_caps_sum = payload
+        .children
+        .iter()
+        .skip(1)
+        .fold(zero.clone(), |acc, ch| {
+            acc + BigInt::from(ch.gas_limit) + &per_disp
+        });
+    let post_hook = BigInt::from(WORST_CASE_0X17_POST_HOOK_GAS);
+    let worst_oog_by_caps =
+        &packed_intrinsic + &primary_peak_inner + &secondary_caps_sum + &post_hook;
+    let oog_safe_total_floor_lower =
+        (&worst_oog_by_caps * BigInt::from(10u8) + BigInt::from(12u8)) / BigInt::from(13u8);
+    let min_worst_primary_alone_gas =
+        &oog_safe_total_floor_lower + &payload.secondary_extra_oog_burn;
+    let eff_min_net = if min_net_profit_wei > &zero {
+        min_net_profit_wei.clone()
+    } else {
+        one.clone()
+    };
+    let min_primary_required_gross =
+        &min_worst_primary_alone_gas * next_base_fee + &eff_min_net + &one;
+    primary.gross_profit_weth >= min_primary_required_gross
 }
 
 pub fn evaluate_packed_multi_cycle_settlement(
@@ -630,6 +703,8 @@ mod tests {
             cycle_index: 0,
             edge_ids: vec!["e1".into(), "e2".into()],
             conflict_resources: vec!["pool:a".into()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             profit_token: WETH_ADDRESS_HEX.into(),
             amount_in_weth: BigInt::from(10u64).pow(18),
             gross_profit_weth: BigInt::from(500_000_000_000_000u64),
@@ -643,6 +718,8 @@ mod tests {
             cycle_index: 1,
             edge_ids: vec!["e3".into(), "e4".into()],
             conflict_resources: vec!["pool:b".into()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             profit_token: WETH_ADDRESS_HEX.into(),
             amount_in_weth: BigInt::from(10u64).pow(18),
             gross_profit_weth: BigInt::from(350_000_000_000_000u64),
@@ -657,5 +734,97 @@ mod tests {
         let payload = build_packed_multi_cycle_payload(&sel, true).expect("packed 0x16");
         assert_eq!(payload.packed_script[0], BOTVM_PROFIT_DELTA_GUARD_OPCODE);
         assert_eq!(payload.packed_script[33], BOTVM_TRY_SUBSCRIPT_OPCODE);
+    }
+
+    #[test]
+    fn u2_shared_prop_amm_direction_cap3_public_conflict_and_flashloan_cap() {
+        use alloy_primitives::{address, U256};
+
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let cd = build_raw_execute_calldata_hex(&[0x04, 0x05]);
+
+        let prop_fwd = PropAmmLegUsage {
+            pool_key: "prop:metric-1".into(),
+            token_in: usdc,
+            token_out: weth,
+            write_conflict_resources: vec!["prop:metric-1".into(), "vault:metric-1".into()],
+        };
+        let prop_rev = PropAmmLegUsage {
+            pool_key: "prop:metric-1".into(),
+            token_in: weth,
+            token_out: usdc,
+            write_conflict_resources: vec!["prop:metric-1".into(), "vault:metric-1".into()],
+        };
+
+        let mk = |idx: i64,
+                  pub_res: &[&str],
+                  prop_legs: Vec<PropAmmLegUsage>,
+                  fl_borrow: Option<FlashloanBorrowUsage>,
+                  gross_eth_milli: u64| PackableCycleCandidate {
+            cycle_index: idx,
+            edge_ids: vec![format!("pub-{idx}"), "prop-leg".into()],
+            conflict_resources: pub_res.iter().map(|s| (*s).to_string()).collect(),
+            prop_amm_legs: prop_legs,
+            flashloan_borrow: fl_borrow,
+            profit_token: WETH_ADDRESS_HEX.into(),
+            amount_in_weth: BigInt::from(10u64).pow(18),
+            gross_profit_weth: BigInt::from(gross_eth_milli) * BigInt::from(10u64).pow(15),
+            est_net_wei: BigInt::from(gross_eth_milli.saturating_sub(2))
+                * BigInt::from(10u64).pow(15),
+            gas_used: BigInt::from(180_000u64),
+            pre_refund_inner_gas_used: Some(BigInt::from(160_000u64)),
+            standalone_tx_gas_measured: Some(true),
+            execute_calldata_hex: cd.clone(),
+        };
+
+        // 3 same-direction PropAMM cycles pack cleanly; 4th cycle, opposite direction, and shared public pool rejected!
+        let cands = vec![
+            mk(0, &["univ3:a"], vec![prop_fwd.clone()], None, 50),
+            mk(1, &["univ3:a"], vec![prop_fwd.clone()], None, 48), // shared public pool -> reject
+            mk(2, &["univ4:b"], vec![prop_rev], None, 47),         // opposite PropAMM dir -> reject
+            mk(3, &["univ4:b"], vec![prop_fwd.clone()], None, 40), // 2nd same-dir -> accept
+            mk(4, &["sushi:c"], vec![prop_fwd.clone()], None, 35), // 3rd same-dir -> accept
+            mk(5, &["curve:d"], vec![prop_fwd.clone()], None, 30), // 4th same-dir -> reject (>3)
+        ];
+        let sel = select_disjoint_weth_cycles(true, true, true, &cands, Some(0))
+            .expect("3-cycle same-dir PropAMM pack");
+        let idxs: Vec<i64> = sel.iter().map(|c| c.cycle_index).collect();
+        assert_eq!(idxs, vec![0, 3, 4]);
+        assert_eq!(sel.len(), MAX_SHARED_PROP_AMM_PACK);
+
+        // Cumulative shared flashloan borrow cap: 60 + 40 = 100 PASS; + 10 = 110 > 100 REJECT!
+        let eth = U256::from(1_000_000_000_000_000_000u128);
+        let cap = U256::from(100u128) * eth;
+        let fl = |amt: u128| {
+            Some(FlashloanBorrowUsage {
+                provider_key: "morpho-flash:morpho-v1".into(),
+                borrow_token: weth,
+                borrow_amount_in: U256::from(amt) * eth,
+                available_borrow_cap: Some(cap),
+            })
+        };
+        let fl_cands = vec![
+            mk(0, &["univ3:a"], vec![prop_fwd.clone()], fl(60), 50),
+            mk(1, &["univ4:b"], vec![prop_fwd.clone()], fl(40), 40),
+            mk(2, &["sushi:c"], vec![prop_fwd], fl(10), 35), // 60+40+10 = 110 > 100 -> reject!
+        ];
+        let sel_fl = select_disjoint_weth_cycles(true, true, true, &fl_cands, Some(0))
+            .expect("2-cycle within cap");
+        let fl_idxs: Vec<i64> = sel_fl.iter().map(|c| c.cycle_index).collect();
+        assert_eq!(fl_idxs, vec![0, 1]);
+
+        // Gate 2 pre-REVM lower bound must pass at 10 gwei (ample primary profit) and reject at 300 gwei!
+        let payload = build_packed_multi_cycle_payload(&sel_fl, true).expect("payload");
+        assert!(passes_gate2_pre_revm_lower_bound(
+            &payload,
+            &BigInt::from(10_000_000_000u64),
+            &BigInt::from(1_000_000_000_000u64),
+        ));
+        assert!(!passes_gate2_pre_revm_lower_bound(
+            &payload,
+            &BigInt::from(300_000_000_000u64),
+            &BigInt::from(1_000_000_000_000u64),
+        ));
     }
 }

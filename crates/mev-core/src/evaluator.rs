@@ -50,7 +50,7 @@ use mev_contracts::{
     RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
     SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
 };
-use mev_graph_enum::econ_rules::{collect_cycle_conflict_resources, EdgeQuote};
+use mev_graph_enum::econ_rules::{collect_cycle_pack_resources, EdgeQuote};
 use mev_graph_enum::{
     FrameOverlayInput, UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery,
     UnifiedEnumTable, UnifiedSeatSelectionRequest, UnifiedSeatSelector, DEFAULT_UNIFIED_MAX_HOPS,
@@ -102,7 +102,7 @@ use crate::searcher_core::{
 use crate::settlement::{
     bigint_to_u256_checked, resolve_wave_dependencies_from_frame, u256_to_bigint,
     SettlementAndPacker, SettlementConfig, SettlementExecutionContext, SettledWaveResult,
-    WaveDependencyVersions,
+    WaveDependencyVersions, WaveSettlementWinnerKind,
 };
 use crate::sizing::{
     evaluate_claim_opportunity_verified, extract_revm_actual_claimed_delta,
@@ -3116,6 +3116,7 @@ pub struct UnifiedEvaluatorMetrics {
     pub total_tasks: AtomicU64,
     pub cancelled_tasks: AtomicU64,
     pub waves_submitted: AtomicU64,
+    pub packed_waves: AtomicU64,
     pub records: Mutex<Vec<UnifiedEvalRecord>>,
     signed_tx_hashes_by_task_id: Mutex<HashMap<u64, B256>>,
     onchain_win_receipts_by_task_id: Mutex<HashMap<u64, OnchainWinReceiptProof>>,
@@ -4786,6 +4787,9 @@ impl UnifiedOpportunityEvaluator {
         // 3. Record terminal disposition via `TelemetryAndJournal::record_wave_disposition`.
         ctx.telemetry.record_wave_disposition(&disp)?;
         self.metrics.waves_submitted.fetch_add(1, Ordering::Relaxed);
+        if winner.kind == WaveSettlementWinnerKind::PackedMultiCycle0x16 {
+            self.metrics.packed_waves.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(disp)
     }
 
@@ -6078,6 +6082,92 @@ impl UnifiedOpportunityEvaluator {
             select_best_profit_tail_edge_u256(candidates).map(str::to_string)
         };
 
+        // U2: Identify genuine State-Stream PropAMM overlay edges accurately from typed frame
+        // venue/priced metadata (`frame.priced_addresses`, `frame.venues`, `ownership`, and
+        // `StaticEdgeRecord::is_standby` per R-13). Public pools (UniV2/V3/V4, Curve, Balancer,
+        // protocol edges, fallback-only singletons, and non-State-Stream victim backrun pools) are
+        // NEVER classified as PropAMM!
+        let priced_pool_addrs: HashSet<Address> = if let Some(frame) = frame_opt {
+            let is_fallback_mgr = |addr: Address| -> bool {
+                self.address_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.is_fallback_only_manager(addr))
+            };
+            let mut set = HashSet::with_capacity(
+                frame.priced_addresses.len() + frame.venues.len().saturating_mul(2),
+            );
+            for raw in &frame.priced_addresses {
+                if let Some(addr) = parse_address_strict(raw) {
+                    if !is_excluded_expansion_address(addr) && !is_fallback_mgr(addr) {
+                        set.insert(addr);
+                    }
+                }
+            }
+            for v in &frame.venues {
+                if let Some(addr) = v.quote_address.as_deref().and_then(parse_address_strict) {
+                    if !is_excluded_expansion_address(addr) && !is_fallback_mgr(addr) {
+                        set.insert(addr);
+                    }
+                }
+                for raw in &v.priced_addresses {
+                    if let Some(addr) = parse_address_strict(raw) {
+                        if !is_excluded_expansion_address(addr) && !is_fallback_mgr(addr) {
+                            set.insert(addr);
+                        }
+                    }
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
+        let collect_seat_pack_resources =
+            |seat_edges: &[String], tail_edge: Option<&str>| {
+                let mut all_edges = Vec::with_capacity(seat_edges.len() + usize::from(tail_edge.is_some()));
+                all_edges.extend(seat_edges.iter().cloned());
+                if let Some(tail) = tail_edge {
+                    all_edges.push(tail.to_string());
+                }
+                let mut prop_amm_edge_ids = HashSet::new();
+                if frame_opt.is_some() {
+                    let is_fallback_mgr = |addr: Address| -> bool {
+                        self.address_index
+                            .as_ref()
+                            .is_some_and(|idx| idx.is_fallback_only_manager(addr))
+                    };
+                    for eid in &all_edges {
+                        let Some(&eidx) =
+                            bundle.snapshot.static_topology.edge_index_by_id.get(eid)
+                        else {
+                            continue;
+                        };
+                        let rec = &bundle.snapshot.static_topology.edges[eidx];
+                        if rec.is_protocol
+                            || is_excluded_expansion_address(rec.pool_address)
+                            || is_fallback_mgr(rec.pool_address)
+                        {
+                            continue;
+                        }
+                        let is_venue_priced = r2_bundle
+                            .ownership
+                            .venue_keys_by_edge
+                            .contains_key(eid)
+                            && r2_bundle.ownership.priced_edge_ids.contains(eid);
+                        if rec.is_standby
+                            || priced_pool_addrs.contains(&rec.pool_address)
+                            || is_venue_priced
+                        {
+                            prop_amm_edge_ids.insert(eid.clone());
+                        }
+                    }
+                }
+                collect_cycle_pack_resources(
+                    &all_edges,
+                    table.topology_index(),
+                    &prop_amm_edge_ids,
+                )
+            };
+
         let mut dep_reject_reason: Option<&'static str> = None;
         for (seat_idx, seat) in selected_seats.iter().enumerate() {
             if task.cancel_token.load(Ordering::Acquire) {
@@ -6099,9 +6189,12 @@ impl UnifiedOpportunityEvaluator {
                     let Some((cached_tpl, seat_custom_coarse_u256)) = hit else {
                         continue;
                     };
-                    let (mut conflict_resources, extra_conflict_resources) =
-                        collect_cycle_conflict_resources(&seat.edge_ids, table.topology_index());
-                    conflict_resources.extend(extra_conflict_resources);
+                    let pack_res = collect_seat_pack_resources(
+                        &seat.edge_ids,
+                        cached_tpl.tail_conversion_edge_id.as_deref(),
+                    );
+                    let conflict_resources = pack_res.all_public_conflict_resources();
+                    let prop_amm_legs = pack_res.prop_amm_legs;
                     let dependencies = if let Some(frame) = frame_opt {
                         match self.resolve_state_stream_seat_dependencies(
                             &bundle,
@@ -6125,6 +6218,7 @@ impl UnifiedOpportunityEvaluator {
                         cycle_index: seat_idx as u32,
                         source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
                         conflict_resources,
+                        prop_amm_legs,
                         dependencies,
                         pre_balance_slot,
                         gas_limit: Some(self.config.default_gas_limit),
@@ -6282,9 +6376,12 @@ impl UnifiedOpportunityEvaluator {
                 }
             }
 
-            let (mut conflict_resources, extra_conflict_resources) =
-                collect_cycle_conflict_resources(&seat.edge_ids, table.topology_index());
-            conflict_resources.extend(extra_conflict_resources);
+            let pack_res = collect_seat_pack_resources(
+                &seat.edge_ids,
+                cached_tpl.tail_conversion_edge_id.as_deref(),
+            );
+            let conflict_resources = pack_res.all_public_conflict_resources();
+            let prop_amm_legs = pack_res.prop_amm_legs;
             let dependencies = if let Some(frame) = frame_opt {
                 match self.resolve_state_stream_seat_dependencies(
                     &bundle,
@@ -6309,6 +6406,7 @@ impl UnifiedOpportunityEvaluator {
                 cycle_index: seat_idx as u32,
                 source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
                 conflict_resources,
+                prop_amm_legs,
                 dependencies,
                 pre_balance_slot,
                 gas_limit: Some(self.config.default_gas_limit),
