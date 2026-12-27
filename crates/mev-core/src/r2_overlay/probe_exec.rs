@@ -1131,6 +1131,114 @@ pub struct R2ProbeBatchError {
     pub message: String,
 }
 
+#[derive(Default)]
+struct ScopedSimRejectStore {
+    cache: R2SimRejectCache,
+    head_hash: B256,
+    graph_generation: u64,
+    initialized: bool,
+    /// Explicit pool-wide rejected `instance_key`s indexed by `execution_dependency_digest`
+    /// strictly within `(head_hash, graph_generation)` (`P1-04` + `C10 P1-1`).
+    /// Never populated by single-direction reverts!
+    pool_wide_by_digest: HashMap<B256, HashSet<String>>,
+}
+
+impl ScopedSimRejectStore {
+    fn advance_scope(&mut self, head_hash: B256, graph_generation: u64) {
+        if !self.initialized
+            || self.head_hash != head_hash
+            || self.graph_generation != graph_generation
+        {
+            self.pool_wide_by_digest.clear();
+            self.head_hash = head_hash;
+            self.graph_generation = graph_generation;
+            self.initialized = true;
+        }
+        self.cache.advance_scope(head_hash, graph_generation);
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.pool_wide_by_digest.clear();
+        self.initialized = false;
+        self.head_hash = B256::ZERO;
+        self.graph_generation = 0;
+    }
+
+    fn record_direction_if_eligible(
+        &mut self,
+        head_hash: B256,
+        graph_generation: u64,
+        edge_id: &str,
+        execution_dependency_digest: B256,
+        fact: &ExecFact,
+        now_ms: u64,
+    ) -> bool {
+        let key = direction_reject_key(edge_id, execution_dependency_digest);
+        let admitted = self
+            .cache
+            .record_if_eligible(head_hash, graph_generation, key, fact, now_ms);
+        if admitted && !self.initialized {
+            self.initialized = true;
+            self.head_hash = head_hash;
+            self.graph_generation = graph_generation;
+        }
+        admitted
+    }
+
+    fn record_pool_wide_if_eligible(
+        &mut self,
+        head_hash: B256,
+        graph_generation: u64,
+        instance_key: &str,
+        execution_dependency_digest: B256,
+        fact: &ExecFact,
+        now_ms: u64,
+    ) -> bool {
+        let key = pool_wide_reject_key(instance_key, execution_dependency_digest);
+        let admitted = self
+            .cache
+            .record_if_eligible(head_hash, graph_generation, key, fact, now_ms);
+        if admitted {
+            if !self.initialized {
+                self.initialized = true;
+                self.head_hash = head_hash;
+                self.graph_generation = graph_generation;
+            }
+            self.pool_wide_by_digest
+                .entry(execution_dependency_digest)
+                .or_default()
+                .insert(instance_key.to_string());
+        }
+        admitted
+    }
+
+    fn rejected_pool_instance_keys_for_scope(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        execution_dependency_digest: B256,
+    ) -> HashSet<String> {
+        if !self.initialized
+            || self.head_hash != head_hash
+            || self.graph_generation != graph_generation
+        {
+            return HashSet::new();
+        }
+        let Some(candidates) = self.pool_wide_by_digest.get(&execution_dependency_digest) else {
+            return HashSet::new();
+        };
+        let mut out = HashSet::with_capacity(candidates.len());
+        for ik in candidates {
+            let key = pool_wide_reject_key(ik, execution_dependency_digest);
+            if self.cache.contains(head_hash, graph_generation, &key) {
+                out.insert(ik.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Stateful R2 probe executor owning `NativeWitnessQuoteCache` (per stream) and `R2SimRejectCache`.
 pub struct R2ProbeExecutor {
     revm_core: Arc<RevmCoreInner>,
@@ -1138,7 +1246,7 @@ pub struct R2ProbeExecutor {
     /// `titan-eu`) acquire the outer map lock ONLY for an O(1) lookup/clone and NEVER hold a
     /// cross-stream lock across witness lookups or commits!
     witness_caches: Mutex<HashMap<String, Arc<Mutex<NativeWitnessQuoteCache>>>>,
-    sim_reject_cache: Mutex<R2SimRejectCache>,
+    sim_reject_cache: Mutex<ScopedSimRejectStore>,
 }
 
 impl R2ProbeExecutor {
@@ -1146,7 +1254,7 @@ impl R2ProbeExecutor {
         Self {
             revm_core,
             witness_caches: Mutex::new(HashMap::new()),
-            sim_reject_cache: Mutex::new(R2SimRejectCache::default()),
+            sim_reject_cache: Mutex::new(ScopedSimRejectStore::default()),
         }
     }
 
@@ -1193,12 +1301,12 @@ impl R2ProbeExecutor {
     ) -> bool {
         let dir_key = direction_reject_key(edge_id, execution_dependency_digest);
         let guard = lock_unpoisoned(&self.sim_reject_cache);
-        if guard.contains(head_hash, graph_generation, &dir_key) {
+        if guard.cache.contains(head_hash, graph_generation, &dir_key) {
             return true;
         }
         if let Some(ik) = instance_key {
             let pool_key = pool_wide_reject_key(ik, execution_dependency_digest);
-            if guard.contains(head_hash, graph_generation, &pool_key) {
+            if guard.cache.contains(head_hash, graph_generation, &pool_key) {
                 return true;
             }
         }
@@ -1215,11 +1323,32 @@ impl R2ProbeExecutor {
         execution_dependency_digest: B256,
     ) -> bool {
         let key = pool_wide_reject_key(instance_key, execution_dependency_digest);
-        lock_unpoisoned(&self.sim_reject_cache).contains(head_hash, graph_generation, &key)
+        lock_unpoisoned(&self.sim_reject_cache)
+            .cache
+            .contains(head_hash, graph_generation, &key)
+    }
+
+    /// Returns ONLY explicit pool-wide rejected `instance_key`s matching
+    /// `(head_hash, graph_generation, execution_dependency_digest)` (`C10 P1-1`).
+    ///
+    /// Strictly preserves `P1-04` direction isolation: single-direction reverts recorded via
+    /// [`Self::record_direction_reject_if_eligible`] or R2 probe execution NEVER appear in the
+    /// returned set!
+    pub fn rejected_pool_instance_keys_for_scope(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        execution_dependency_digest: B256,
+    ) -> HashSet<String> {
+        lock_unpoisoned(&self.sim_reject_cache).rejected_pool_instance_keys_for_scope(
+            head_hash,
+            graph_generation,
+            execution_dependency_digest,
+        )
     }
 
     pub fn sim_reject_len(&self) -> usize {
-        lock_unpoisoned(&self.sim_reject_cache).len()
+        lock_unpoisoned(&self.sim_reject_cache).cache.len()
     }
 
     /// Records a direction-scoped rejection strictly bound to `(edge_id, execution_dependency_digest,
@@ -1236,11 +1365,11 @@ impl R2ProbeExecutor {
         clock: &dyn RuntimeClock,
     ) -> bool {
         let now_ms = clock.now_unix_ms();
-        let key = direction_reject_key(edge_id, execution_dependency_digest);
-        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+        lock_unpoisoned(&self.sim_reject_cache).record_direction_if_eligible(
             head_hash,
             graph_generation,
-            key,
+            edge_id,
+            execution_dependency_digest,
             fact,
             now_ms,
         )
@@ -1258,11 +1387,11 @@ impl R2ProbeExecutor {
         clock: &dyn RuntimeClock,
     ) -> bool {
         let now_ms = clock.now_unix_ms();
-        let key = pool_wide_reject_key(instance_key, execution_dependency_digest);
-        lock_unpoisoned(&self.sim_reject_cache).record_if_eligible(
+        lock_unpoisoned(&self.sim_reject_cache).record_pool_wide_if_eligible(
             head_hash,
             graph_generation,
-            key,
+            instance_key,
+            execution_dependency_digest,
             fact,
             now_ms,
         )
@@ -1657,10 +1786,11 @@ impl R2ProbeExecutor {
                 for (edge_id, dep_digest, fact) in reject_candidates {
                     // P1-04: key strictly by failing direction (`edge_id`) + execution dependency digest,
                     // NEVER by whole-pool `instance_key`!
-                    let _ = rej.record_if_eligible(
+                    let _ = rej.record_direction_if_eligible(
                         req.parent_hash,
                         req.graph_generation,
-                        direction_reject_key(&edge_id, dep_digest),
+                        &edge_id,
+                        dep_digest,
                         &fact,
                         now_ms,
                     );
@@ -2592,5 +2722,133 @@ mod tests {
             "expected hot_pool_rejected for BestEffortMempool, got {}",
             err.message
         );
+    }
+
+    #[test]
+    fn c10_p1_1_rejected_pool_instance_keys_for_scope_isolates_direction_rejects_and_scopes() {
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("init revm"),
+        );
+        let exec = R2ProbeExecutor::new(revm);
+        let clock = VirtualClock::new(1_798_200_600_000);
+
+        let h1 = B256::repeat_byte(0xa1);
+        let h2 = B256::repeat_byte(0xa2);
+        let d1 = B256::repeat_byte(0xd1);
+        let d2 = B256::repeat_byte(0xd2);
+
+        let eligible_revert = ExecFact::VerifiedRevert {
+            reason: "INSUFFICIENT_LIQUIDITY".into(),
+            witness_eligible: true,
+            touched_accounts: vec![Address::repeat_byte(0x11)],
+            witnessed_slots: vec![(Address::repeat_byte(0x11), B256::repeat_byte(0x01))],
+        };
+        let ineligible_zero = ExecFact::NonPositiveGross {
+            gross_profit_wei: U256::ZERO,
+            amount_in_wei: U256::from(1_000u64),
+            gas_used: 40_000,
+            zero_out: true,
+        };
+
+        exec.advance_block_scope(h1, 7);
+
+        // 1. Direction-scoped revert on edge A->B MUST NOT appear in pool-wide reader (`P1-04`).
+        assert!(exec.record_direction_reject_if_eligible(
+            h1,
+            7,
+            "edge:pool_dir_only:a->b",
+            d1,
+            &eligible_revert,
+            &clock,
+        ));
+        assert!(exec.is_direction_rejected(
+            h1,
+            7,
+            "edge:pool_dir_only:a->b",
+            Some("pool:dir_only"),
+            d1,
+        ));
+        assert!(!exec.is_direction_rejected(
+            h1,
+            7,
+            "edge:pool_dir_only:b->a",
+            Some("pool:dir_only"),
+            d1,
+        ));
+        assert!(
+            exec.rejected_pool_instance_keys_for_scope(h1, 7, d1)
+                .is_empty(),
+            "P1-04 VIOLATION: direction-scoped revert must NEVER leak into rejected_pool_instance_keys_for_scope"
+        );
+
+        // 2. R-05 ineligible fact (`ZeroOut`) MUST NOT enter pool-wide reader.
+        assert!(!exec.record_pool_wide_reject_if_eligible(
+            h1,
+            7,
+            "pool:zero_out_only",
+            d1,
+            &ineligible_zero,
+            &clock,
+        ));
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h1, 7, d1)
+            .is_empty());
+
+        // 3. Explicit pool-wide rejects appear ONLY for exact matching `(head_hash, graph_generation, dep_digest)`.
+        assert!(exec.record_pool_wide_reject_if_eligible(
+            h1,
+            7,
+            "0x9908fc8b:0x1111",
+            d1,
+            &eligible_revert,
+            &clock,
+        ));
+        assert!(exec.record_pool_wide_reject_if_eligible(
+            h1,
+            7,
+            "0x9908fc8b:0x2222",
+            d1,
+            &eligible_revert,
+            &clock,
+        ));
+        assert!(exec.record_pool_wide_reject_if_eligible(
+            h1,
+            7,
+            "0x9908fc8b:0x3333",
+            d2,
+            &eligible_revert,
+            &clock,
+        ));
+
+        assert_eq!(
+            exec.rejected_pool_instance_keys_for_scope(h1, 7, d1),
+            HashSet::from([
+                "0x9908fc8b:0x1111".to_string(),
+                "0x9908fc8b:0x2222".to_string(),
+            ])
+        );
+        assert_eq!(
+            exec.rejected_pool_instance_keys_for_scope(h1, 7, d2),
+            HashSet::from(["0x9908fc8b:0x3333".to_string()])
+        );
+        // Mismatched head_hash, graph_generation, or dep_digest MUST return empty!
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h2, 7, d1)
+            .is_empty());
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h1, 8, d1)
+            .is_empty());
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h1, 7, B256::repeat_byte(0xff))
+            .is_empty());
+
+        // 4. Advancing scope clears old pool-wide entries immediately.
+        exec.advance_block_scope(h2, 8);
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h1, 7, d1)
+            .is_empty());
+        assert!(exec
+            .rejected_pool_instance_keys_for_scope(h2, 8, d1)
+            .is_empty());
     }
 }

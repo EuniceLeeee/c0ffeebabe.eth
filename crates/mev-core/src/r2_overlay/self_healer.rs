@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard};
 
 use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
-    ForceRefreshSnapshot, PriorBlockSelfHealSummary, RefreshedBaseQuoteEntry,
+    BlockSnapshot, ForceRefreshSnapshot, PriorBlockSelfHealSummary, RefreshedBaseQuoteEntry,
     SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
 };
 use mev_graph_enum::deadline_grid_abi::{decode_solidity_revert_bytes, SolidityRevertDecoded};
@@ -48,6 +48,13 @@ pub const DEFAULT_SELF_HEAL_DRIFT_BPS: u64 = 10;
 pub const DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT: u32 = 5;
 /// Default minimum spread (bps) for self-heal prioritization.
 pub const DEFAULT_SELF_HEAL_MIN_SPREAD_BPS: f64 = 10.0;
+/// Maximum concurrent truly-detached `BULK_POOL` self-heal jobs allowed per self-heal epoch.
+/// Prevents duplicate all-revert frames on hot threads from piling up redundant jobs on `BULK_POOL`.
+pub const DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH: usize = 2;
+
+/// Optional callback invoked on `BULK_POOL` when detached self-heal detects edges missing
+/// preregistered R2 probe specs (e.g., forwarding to `cold_probe_compiler.enqueue_missing_probes`).
+pub type MissingProbesCallback = Arc<dyn Fn(Arc<BlockSnapshot>, Vec<String>) + Send + Sync>;
 
 /// Bounded yield passes on `BULK_POOL` when `HOT_IN_FLIGHT > 0` before refreshing closure bounds.
 const MAX_BULK_HOT_YIELD_SPINS: usize = 16;
@@ -573,10 +580,36 @@ fn is_revm_infra_reason(reason: &str) -> bool {
         || lower.contains("state unavailable")
 }
 
+#[derive(Default)]
+struct DetachedSelfHealRuntimeState {
+    in_flight_by_epoch: HashMap<u64, usize>,
+    last_infra_error: Option<(u64, String)>,
+}
+
+/// RAII guard decrementing the per-epoch detached self-heal in-flight count on exit/panic.
+pub(crate) struct DetachedSelfHealInFlightGuard {
+    detached_runtime: Arc<Mutex<DetachedSelfHealRuntimeState>>,
+    epoch: u64,
+}
+
+impl Drop for DetachedSelfHealInFlightGuard {
+    fn drop(&mut self) {
+        let mut g = lock_unpoisoned(&self.detached_runtime);
+        if let Some(cnt) = g.in_flight_by_epoch.get_mut(&self.epoch) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                g.in_flight_by_epoch.remove(&self.epoch);
+            }
+        }
+    }
+}
+
 /// Pure-Rust Stage 2B.4 detached single-leg self-heal coordinator wrapping [`SingleLegSelfHealer`].
+#[derive(Clone)]
 pub struct DetachedSelfHealCoordinator {
     healer: Arc<SingleLegSelfHealer>,
     drift_threshold_bps: u64,
+    detached_runtime: Arc<Mutex<DetachedSelfHealRuntimeState>>,
 }
 
 impl DetachedSelfHealCoordinator {
@@ -584,6 +617,7 @@ impl DetachedSelfHealCoordinator {
         Self {
             healer,
             drift_threshold_bps: drift_threshold_bps.max(1),
+            detached_runtime: Arc::new(Mutex::new(DetachedSelfHealRuntimeState::default())),
         }
     }
 
@@ -595,7 +629,64 @@ impl DetachedSelfHealCoordinator {
                 DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT,
             )),
             drift_threshold_bps: DEFAULT_SELF_HEAL_DRIFT_BPS,
+            detached_runtime: Arc::new(Mutex::new(DetachedSelfHealRuntimeState::default())),
         }
+    }
+
+    /// Number of currently running detached `BULK_POOL` self-heal jobs for `epoch`.
+    #[inline]
+    pub fn detached_in_flight_for_epoch(&self, epoch: u64) -> usize {
+        lock_unpoisoned(&self.detached_runtime)
+            .in_flight_by_epoch
+            .get(&epoch)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the most recent fatal infrastructure error observed on a detached `BULK_POOL`
+    /// self-heal job `(self_heal_epoch, error_message)`, if any.
+    #[inline]
+    pub fn last_detached_infra_error(&self) -> Option<(u64, String)> {
+        lock_unpoisoned(&self.detached_runtime)
+            .last_infra_error
+            .clone()
+    }
+
+    /// Takes and clears the most recent fatal infrastructure error observed on a detached
+    /// `BULK_POOL` self-heal job, if any.
+    #[inline]
+    pub fn take_last_detached_infra_error(&self) -> Option<(u64, String)> {
+        lock_unpoisoned(&self.detached_runtime)
+            .last_infra_error
+            .take()
+    }
+
+    pub(crate) fn try_acquire_detached_slot(
+        &self,
+        expected_epoch: u64,
+        max_in_flight: usize,
+    ) -> Option<DetachedSelfHealInFlightGuard> {
+        let cap = max_in_flight.max(1);
+        let mut g = lock_unpoisoned(&self.detached_runtime);
+        let cur = g
+            .in_flight_by_epoch
+            .get(&expected_epoch)
+            .copied()
+            .unwrap_or(0);
+        if cur >= cap {
+            return None;
+        }
+        g.in_flight_by_epoch
+            .insert(expected_epoch, cur.saturating_add(1));
+        Some(DetachedSelfHealInFlightGuard {
+            detached_runtime: Arc::clone(&self.detached_runtime),
+            epoch: expected_epoch,
+        })
+    }
+
+    pub(crate) fn record_detached_infra_error(&self, epoch: u64, error: String) {
+        let mut g = lock_unpoisoned(&self.detached_runtime);
+        g.last_infra_error = Some((epoch, error));
     }
 
     #[inline]
@@ -680,6 +771,89 @@ impl DetachedSelfHealCoordinator {
             joint_session,
             edge_slot_map,
         )
+    }
+
+    /// TRUE non-blocking detached self-heal launcher (`C10` Rebuttal 1):
+    ///
+    /// Immediately acquires a bounded per-epoch concurrency slot (`<= 2` active jobs per epoch),
+    /// spawns the entire MDBX/REVM reprobe + `apply_probe_outcome` + `refresh_unified_enum_table_bounds`
+    /// pipeline onto `shared_bulk_pool().spawn(move || ...)`, and returns `()` to the calling
+    /// `mev-hot-*` thread in `< 10 µs` with ZERO blocking!
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_verify_suspected_edges_detached_for_unified_table(
+        &self,
+        snapshot: Arc<BlockSnapshot>,
+        registered_probes: Arc<HashMap<String, Arc<RegisteredProbeEntry>>>,
+        revm_core: Arc<RevmCoreInner>,
+        unified_table: Arc<UnifiedEnumTable>,
+        chain_id: u64,
+        target_env: WireTargetEnv,
+        owner_address: Address,
+        suspected_edge_ids: BTreeSet<String>,
+        base_r2_overrides: Vec<WireMdbxAccountOverride>,
+        required_code_bundle_ids: Vec<WireBundleId>,
+        default_recorder_code_bundle_id: Option<WireBundleId>,
+        harness_addresses: Vec<Address>,
+        drift_threshold_bps: u64,
+        on_missing_probes: Option<MissingProbesCallback>,
+    ) {
+        if suspected_edge_ids.is_empty() {
+            return;
+        }
+        let expected_epoch = self.current_epoch();
+        let Some(in_flight_guard) = self.try_acquire_detached_slot(
+            expected_epoch,
+            DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH,
+        ) else {
+            return;
+        };
+        let coordinator = self.clone();
+        shared_bulk_pool().spawn(move || {
+            let _in_flight_guard = in_flight_guard;
+            if coordinator.current_epoch() != expected_epoch {
+                return;
+            }
+            let input = DetachedSelfHealVerifyInput {
+                chain_id,
+                parent_hash: snapshot.block_hash,
+                target_env,
+                owner_address,
+                expected_self_heal_epoch: expected_epoch,
+                suspected_edge_ids: &suspected_edge_ids,
+                single_leg_probes: registered_probes.as_ref(),
+                base_quotes: unified_table.base_quotes(),
+                base_r2_overrides: &base_r2_overrides,
+                required_code_bundle_ids: &required_code_bundle_ids,
+                default_recorder_code_bundle_id,
+                harness_addresses: &harness_addresses,
+                drift_threshold_bps: drift_threshold_bps.max(1),
+            };
+            match coordinator.verify_suspected_edges_detached_for_unified_table(
+                revm_core.as_ref(),
+                &input,
+                unified_table.as_ref(),
+            ) {
+                Ok(report) => {
+                    if !report.missing_probe_edge_ids.is_empty()
+                        && coordinator.current_epoch() == expected_epoch
+                    {
+                        if let Some(cb) = on_missing_probes {
+                            cb(snapshot, report.missing_probe_edge_ids);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if coordinator.current_epoch() != expected_epoch
+                        || err.starts_with("stale_tip:")
+                    {
+                        return;
+                    }
+                    if err.starts_with("revm_infra_error:") || is_revm_infra_reason(&err) {
+                        coordinator.record_detached_infra_error(expected_epoch, err);
+                    }
+                }
+            }
+        });
     }
 
     /// `P0-06` unified variant: runs detached single-leg verification strictly on `BULK_POOL` and,

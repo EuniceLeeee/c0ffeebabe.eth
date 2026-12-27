@@ -33,16 +33,16 @@ pub mod probe_exec;
 pub mod quote_versions;
 pub mod self_healer;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use alloy_primitives::{Address, B256, U256};
 use arc_swap::ArcSwap;
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeOwnershipTracker, ForceRefreshSnapshot,
-    PriorBlockSelfHealSummary, PropAmmR2ProbeSpec, R2ProbeRegistrationAudit,
-    RefreshedBaseQuoteEntry, RuntimeClock, StreamFrameSnapshot,
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeOwnershipTracker,
+    ForceRefreshSnapshot, OpportunityTask, PriorBlockSelfHealSummary, PropAmmR2ProbeSpec,
+    R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry, RuntimeClock, StreamFrameSnapshot,
 };
 use mev_graph_enum::joint_dfs::JointDfsSessionHandle;
 use mev_graph_enum::unified::UnifiedEnumTable;
@@ -78,8 +78,9 @@ pub use quote_versions::{
 };
 pub use self_healer::{
     compute_quote_deviation_bps, ClosureBoundRefreshOutcome, DetachedSelfHealCoordinator,
-    DetachedSelfHealReport, DetachedSelfHealVerifyInput, SingleLegProbeOutcome,
-    SingleLegSelfHealer, DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT, DEFAULT_SELF_HEAL_DRIFT_BPS,
+    DetachedSelfHealReport, DetachedSelfHealVerifyInput, MissingProbesCallback,
+    SingleLegProbeOutcome, SingleLegSelfHealer, DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT,
+    DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH, DEFAULT_SELF_HEAL_DRIFT_BPS,
     DEFAULT_SELF_HEAL_MIN_SPREAD_BPS, FORCE_REFRESH_LIST_CAP, SELF_HEAL_FORCE_REFRESH_CAP,
 };
 
@@ -194,12 +195,53 @@ struct HeadTransitionGuard {
     pending_head: Option<(u64, B256)>,
 }
 
+/// Lock-free prebuilt [`UnifiedEnumTable`] co-published atomically alongside
+/// [`CommittedBlockBundle`] (`C10 P0-3`), scope-pinned to all 4 bundle identity fields
+/// `(block_number, block_hash, graph_generation, execution_epoch)`.
+struct PrebuiltBundleEnumTable {
+    block_number: u64,
+    block_hash: B256,
+    graph_generation: u64,
+    execution_epoch: u64,
+    table: Arc<UnifiedEnumTable>,
+}
+
+const TASK_ENQUEUE_STAMP_CAP: usize = 4_096;
+
+#[derive(Default)]
+struct TaskEnqueueStampStore {
+    by_task_id: HashMap<u64, u64>,
+    order: VecDeque<u64>,
+}
+
+impl TaskEnqueueStampStore {
+    fn record(&mut self, task_id: u64, enqueued_at_ms: u64) {
+        if let Some(existing) = self.by_task_id.get_mut(&task_id) {
+            *existing = enqueued_at_ms;
+            return;
+        }
+        while self.by_task_id.len() >= TASK_ENQUEUE_STAMP_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.by_task_id.remove(&oldest);
+        }
+        self.order.push_back(task_id);
+        self.by_task_id.insert(task_id, enqueued_at_ms);
+    }
+
+    fn get(&self, task_id: u64) -> Option<u64> {
+        self.by_task_id.get(&task_id).copied()
+    }
+}
+
 /// Pure-Rust Stage 2B State-Stream R2 Overlay Coordinator over lock-free
 /// `ArcSwap<CommittedBlockBundle>` (`P0-10`).
 ///
 /// Zero 7-level `RwLock` deadlock surface (ADR-006 / R-18):
 /// - Hot readers load the atomic [`CommittedBlockBundle`] (`current_committed_bundle`,
-///   `current_snapshot`, `load_registered_probes`) completely lock-free via `ArcSwap::load_full()`.
+///   `current_snapshot`, `load_registered_probes`, `prebuilt_enum_table_for_bundle`) completely
+///   lock-free via `ArcSwap::load_full()`.
 /// - `on_new_head`, `commit_block_snapshot`, and `register_probes` serialize bundle transitions
 ///   under a single independent transition guard that NEVER nests with hot-reader locks!
 pub struct R2OverlayCoordinator {
@@ -211,6 +253,12 @@ pub struct R2OverlayCoordinator {
     active_cancels: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
     /// Single atomic lock-free publication bundle `(snapshot, registered_probes, execution_epoch)` (`P0-10`).
     committed_bundle: ArcSwap<CommittedBlockBundle>,
+    /// Lock-free prebuilt `UnifiedEnumTable` co-published atomically BEFORE `committed_bundle`
+    /// (`C10 P0-3`), preserved across cold probe updates (`register_probes_for_block`).
+    prebuilt_enum_table: ArcSwap<Option<PrebuiltBundleEnumTable>>,
+    /// Bounded ring/map recording real `enqueued_at_ms` per `task_id` stamped by `SearcherCore`
+    /// so evaluators observe true hot-pool queue latency separately from wire `received_at_ms`.
+    task_enqueue_stamps: Mutex<TaskEnqueueStampStore>,
     /// Per-stream `EdgeOwnershipTracker` for P0-06 / R-13 `suppressed_ever_priced_diff_edge_ids`.
     ownership_trackers: Mutex<HashMap<String, EdgeOwnershipTracker>>,
     /// Stage 2B.2 R2 probe executor (`HOT_POOL` `HighPriority` + witness/reject caches).
@@ -269,6 +317,8 @@ impl R2OverlayCoordinator {
             next_cancel_id: AtomicU64::new(1),
             active_cancels: Mutex::new(Vec::new()),
             committed_bundle,
+            prebuilt_enum_table: ArcSwap::from_pointee(None),
+            task_enqueue_stamps: Mutex::new(TaskEnqueueStampStore::default()),
             ownership_trackers: Mutex::new(HashMap::new()),
             probe_executor: revm_core.map(R2ProbeExecutor::new),
             overlay_store: Arc::new(overlay_store),
@@ -281,6 +331,55 @@ impl R2OverlayCoordinator {
     #[inline]
     pub fn current_committed_bundle(&self) -> Arc<CommittedBlockBundle> {
         self.committed_bundle.load_full()
+    }
+
+    /// Lock-free O(1) lookup of the prebuilt [`UnifiedEnumTable`] co-published atomically alongside
+    /// `bundle` (`C10 P0-3`), returning `Some(Arc<UnifiedEnumTable>)` ONLY when all 4 identity
+    /// fields `(block_number, block_hash, graph_generation, execution_epoch)` match `bundle`!
+    #[inline]
+    pub fn prebuilt_enum_table_for_bundle(
+        &self,
+        bundle: &CommittedBlockBundle,
+    ) -> Option<Arc<UnifiedEnumTable>> {
+        let guard = self.prebuilt_enum_table.load();
+        let entry = guard.as_ref().as_ref()?;
+        if entry.block_number == bundle.snapshot.block_number
+            && entry.block_hash == bundle.snapshot.block_hash
+            && entry.graph_generation == bundle.snapshot.graph_generation
+            && entry.execution_epoch == bundle.execution_epoch
+        {
+            Some(Arc::clone(&entry.table))
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free convenience lookup returning the prebuilt [`UnifiedEnumTable`] for the currently
+    /// committed bundle, if one was co-published.
+    #[inline]
+    pub fn current_prebuilt_enum_table(&self) -> Option<Arc<UnifiedEnumTable>> {
+        let bundle = self.current_committed_bundle();
+        self.prebuilt_enum_table_for_bundle(&bundle)
+    }
+
+    /// Records the real `enqueued_at_ms` timestamp for `task_id` when `SearcherCore` buffers or
+    /// dispatches an [`OpportunityTask`] (bounded FIFO ring of 4,096 entries).
+    pub fn record_task_enqueued_at_ms(&self, task_id: u64, enqueued_at_ms: u64) {
+        lock_unpoisoned(&self.task_enqueue_stamps).record(task_id, enqueued_at_ms);
+    }
+
+    /// Looks up the real `enqueued_at_ms` timestamp recorded for `task_id`, if present.
+    #[inline]
+    pub fn task_enqueued_at_ms(&self, task_id: u64) -> Option<u64> {
+        lock_unpoisoned(&self.task_enqueue_stamps).get(task_id)
+    }
+
+    /// Returns the real `enqueued_at_ms` timestamp recorded for `task.task_id`, falling back to
+    /// `task.received_at_ms` when no explicit dispatch timestamp was recorded.
+    #[inline]
+    pub fn effective_task_enqueued_at_ms(&self, task: &OpportunityTask) -> u64 {
+        self.task_enqueued_at_ms(task.task_id)
+            .unwrap_or(task.received_at_ms)
     }
 
     /// Lock-free hot-path load of the active canonical `Arc<BlockSnapshot>` from the atomic bundle.
@@ -301,6 +400,7 @@ impl R2OverlayCoordinator {
             next.graph_generation,
             next.execution_epoch,
         );
+        self.prebuilt_enum_table.store(Arc::new(None));
         self.committed_bundle.store(Arc::new(CommittedBlockBundle {
             snapshot: Arc::clone(&next),
             registered_probes: Arc::clone(&prev_bundle.registered_probes),
@@ -394,6 +494,7 @@ impl R2OverlayCoordinator {
             let next = g.current_epoch.saturating_add(1).max(1);
             g.current_epoch = next;
             g.pending_head = Some((head.number, head.hash));
+            self.prebuilt_enum_table.store(Arc::new(None));
             self.context_committed.store(false, Ordering::Release);
             self.current_execution_epoch.store(next, Ordering::Release);
             next
@@ -441,6 +542,22 @@ impl R2OverlayCoordinator {
         &self,
         next_snapshot: Arc<BlockSnapshot>,
         meta: CommitSnapshotMeta,
+    ) -> Result<CommitSnapshotOutcome, String> {
+        self.commit_block_snapshot_with_enum_table(next_snapshot, meta, None)
+    }
+
+    /// Atomic block transition Phase 2 with optional prebuilt `Arc<UnifiedEnumTable>` (`C10 P0-3`).
+    ///
+    /// Co-publishes `enum_table` atomically inside `transition_guard` right BEFORE storing
+    /// `CommittedBlockBundle` so every hot reader loading the committed bundle sees its matching
+    /// prebuilt `UnifiedEnumTable` immediately via [`Self::prebuilt_enum_table_for_bundle`] with
+    /// ZERO Rayon `Condvar::wait` cutover collision! Stale/invalid commits return `Err` with zero
+    /// side effects on `prebuilt_enum_table` or `committed_bundle`.
+    pub fn commit_block_snapshot_with_enum_table(
+        &self,
+        next_snapshot: Arc<BlockSnapshot>,
+        meta: CommitSnapshotMeta,
+        enum_table: Option<Arc<UnifiedEnumTable>>,
     ) -> Result<CommitSnapshotOutcome, String> {
         // Step 1 (`P0-10`): Parse and construct candidate probe map completely lock-free BEFORE
         // acquiring `transition_guard`, producing ZERO shared-state writes.
@@ -623,6 +740,18 @@ impl R2OverlayCoordinator {
                     }
                 }
             };
+
+            // Publish prebuilt `UnifiedEnumTable` BEFORE `committed_bundle` inside `transition_guard`
+            // so any hot reader seeing the new `CommittedBlockBundle` immediately observes its
+            // scope-pinned prebuilt table lock-free (`C10 P0-3`), preserved across cold probe updates!
+            let next_prebuilt = enum_table.map(|table| PrebuiltBundleEnumTable {
+                block_number: next_snapshot.block_number,
+                block_hash: next_snapshot.block_hash,
+                graph_generation: next_snapshot.graph_generation,
+                execution_epoch: next_epoch,
+                table,
+            });
+            self.prebuilt_enum_table.store(Arc::new(next_prebuilt));
 
             // Single atomic lock-free ArcSwap::store publishing snapshot + probes + epoch together (`P0-10`)!
             self.committed_bundle.store(Arc::new(CommittedBlockBundle {
@@ -961,6 +1090,48 @@ impl R2OverlayCoordinator {
         };
         self.self_healer
             .verify_suspected_edges_detached_for_unified_table(revm_core, &input, unified_table)
+    }
+
+    /// TRUE non-blocking detached single-leg self-heal (`C10` Rebuttal 1):
+    ///
+    /// Immediately spawns the entire MDBX/REVM reprobe + `apply_probe_outcome` +
+    /// `refresh_unified_enum_table_bounds` pipeline onto `shared_bulk_pool().spawn(move || ...)`
+    /// and returns `()` to the calling `mev-hot-*` thread in `< 10 µs` (ZERO blocking on hot
+    /// threads, bounded to `<= 2` concurrent jobs per self-heal epoch!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_detached_self_heal_for_table(
+        &self,
+        bundle: Arc<CommittedBlockBundle>,
+        revm_core: Arc<RevmCoreInner>,
+        unified_table: Arc<UnifiedEnumTable>,
+        chain_id: u64,
+        target_env: WireTargetEnv,
+        owner_address: Address,
+        suspected_edge_ids: BTreeSet<String>,
+        base_r2_overrides: Vec<WireMdbxAccountOverride>,
+        required_code_bundle_ids: Vec<WireBundleId>,
+        default_recorder_code_bundle_id: Option<WireBundleId>,
+        harness_addresses: Vec<Address>,
+        drift_threshold_bps: u64,
+        on_missing_probes: Option<MissingProbesCallback>,
+    ) {
+        self.self_healer
+            .spawn_verify_suspected_edges_detached_for_unified_table(
+                Arc::clone(&bundle.snapshot),
+                Arc::clone(&bundle.registered_probes),
+                revm_core,
+                unified_table,
+                chain_id,
+                target_env,
+                owner_address,
+                suspected_edge_ids,
+                base_r2_overrides,
+                required_code_bundle_ids,
+                default_recorder_code_bundle_id,
+                harness_addresses,
+                drift_threshold_bps,
+                on_missing_probes,
+            );
     }
 
     /// Stage 2B.4 R-22 read-lock `FrozenClosureTable` bound-refresh hook.
@@ -1393,5 +1564,527 @@ mod tests {
         assert_eq!(audit_reorg.succeeded_edges, 1);
         assert!(coord.load_registered_probes().contains_key("edge:cold-reorg"));
         assert!(!coord.load_registered_probes().contains_key("edge:cold-stale"));
+    }
+
+    #[test]
+    fn c10_prebuilt_enum_table_atomic_publish_preserved_across_cold_probes_and_cleared_on_new_head()
+    {
+        use crate::ready::WETH_ADDRESS;
+        use mev_contracts::{EdgeQuoteEntry, StaticEdgeRecord};
+
+        let tok_usdc = alloy_primitives::address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_a = Address::repeat_byte(0x11);
+        let pool_b = Address::repeat_byte(0x22);
+        let topo = StaticTopology::build(
+            1,
+            "c10-prebuilt-enum",
+            B256::repeat_byte(0x66),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "e1".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("v2:{pool_a:#x}"),
+                    token_in: WETH_ADDRESS,
+                    token_out: tok_usdc,
+                    state_resource_key: format!("{pool_a:#x}"),
+                    conflict_resources: vec![format!("{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "e2".into(),
+                    pool_address: pool_b,
+                    instance_key: format!("v2:{pool_b:#x}"),
+                    token_in: tok_usdc,
+                    token_out: WETH_ADDRESS,
+                    state_resource_key: format!("{pool_b:#x}"),
+                    conflict_resources: vec![format!("{pool_b:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+        let clock = mev_contracts::VirtualClock::new(1_798_300_000_000);
+        let h100 = B256::repeat_byte(0x10);
+        let h101 = B256::repeat_byte(0x11);
+        let h102 = B256::repeat_byte(0x12);
+
+        let init = make_test_snap(&topo, 1, 1, 100, h100, B256::ZERO);
+        let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(init)));
+        assert!(coord.current_prebuilt_enum_table().is_none());
+
+        // Block 101 cutover with prebuilt UnifiedEnumTable.
+        let hdr101 = BlockHeaderSummary {
+            number: 101,
+            hash: h101,
+            parent_hash: h100,
+            timestamp_sec: 1_798_300_012,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let tr101 = coord.on_new_head(&hdr101, &clock);
+        let mut quotes101 = ShardedQuoteMap::new();
+        quotes101.insert(
+            "e1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+                amount_out_raw: U256::from(2_000_000_000u64),
+            },
+        );
+        quotes101.insert(
+            "e2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(2_000_000_000u64),
+                amount_out_raw: U256::from(1_050_000_000_000_000_000u128),
+            },
+        );
+        let snap101 = Arc::new(BlockSnapshot {
+            execution_epoch: tr101.execution_epoch,
+            graph_generation: 2,
+            block_number: 101,
+            block_hash: h101,
+            parent_hash: h100,
+            timestamp_sec: 1_798_300_012,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 101,
+                block_hash: h101,
+                quotes: quotes101,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let prebuilt101 = Arc::new(
+            UnifiedEnumTable::from_block_snapshot(&snap101, WETH_ADDRESS, true)
+                .expect("prebuilt table"),
+        );
+
+        // Failed stale commit must NOT publish or overwrite `prebuilt_enum_table`.
+        let stale_snap = make_test_snap(&topo, 1, 2, 101, h101, h100);
+        assert!(coord
+            .commit_block_snapshot_with_enum_table(
+                stale_snap,
+                CommitSnapshotMeta::default(),
+                Some(Arc::clone(&prebuilt101)),
+            )
+            .is_err());
+        assert!(coord.current_prebuilt_enum_table().is_none());
+
+        coord
+            .commit_block_snapshot_with_enum_table(
+                snap101,
+                CommitSnapshotMeta::default(),
+                Some(Arc::clone(&prebuilt101)),
+            )
+            .expect("commit 101 with prebuilt enum table");
+
+        let bundle101 = coord.current_committed_bundle();
+        let loaded = coord
+            .prebuilt_enum_table_for_bundle(&bundle101)
+            .expect("prebuilt enum table must be present after commit");
+        assert!(Arc::ptr_eq(&prebuilt101, &loaded));
+
+        // Cold probe updates (`register_probes_for_block` and `register_probes`) MUST preserve prebuilt table!
+        let p_cold = make_test_probe_spec("edge:cold-keep-table", 0x09, 20_000_000_000_000_000);
+        assert!(coord
+            .register_probes_for_block(h101, std::slice::from_ref(&p_cold))
+            .is_some());
+        let bundle101_after_cold = coord.current_committed_bundle();
+        let loaded_after_cold = coord
+            .prebuilt_enum_table_for_bundle(&bundle101_after_cold)
+            .expect("register_probes_for_block MUST preserve prebuilt enum_table");
+        assert!(Arc::ptr_eq(&prebuilt101, &loaded_after_cold));
+
+        let p_cold2 = make_test_probe_spec("edge:cold-keep-table-2", 0x0a, 20_000_000_000_000_000);
+        let _ = coord.register_probes(std::slice::from_ref(&p_cold2));
+        let bundle101_after_reg = coord.current_committed_bundle();
+        let loaded_after_reg = coord
+            .prebuilt_enum_table_for_bundle(&bundle101_after_reg)
+            .expect("register_probes MUST preserve prebuilt enum_table");
+        assert!(Arc::ptr_eq(&prebuilt101, &loaded_after_reg));
+
+        // `on_new_head(102)` MUST clear stale prebuilt enum table immediately!
+        let hdr102 = BlockHeaderSummary {
+            number: 102,
+            hash: h102,
+            parent_hash: h101,
+            timestamp_sec: 1_798_300_024,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let _ = coord.on_new_head(&hdr102, &clock);
+        assert!(coord.prebuilt_enum_table_for_bundle(&bundle101).is_none());
+        assert!(coord.current_prebuilt_enum_table().is_none());
+    }
+
+    #[test]
+    fn c10_spawn_detached_self_heal_returns_immediately_and_updates_healer_and_table_on_bulk_pool()
+    {
+        use crate::ready::WETH_ADDRESS;
+        use mev_contracts::{EdgeQuoteEntry, StaticEdgeRecord};
+        use std::time::{Duration, Instant};
+
+        let tok_usdc = alloy_primitives::address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let owner = Address::repeat_byte(0xee);
+        let executor = Address::repeat_byte(0xcc);
+        let pool_rev = Address::repeat_byte(0x41);
+        let pool_ok = Address::repeat_byte(0x42);
+
+        let owner_code =
+            build_batch_probe_owner_code(executor).expect("compile batch probe owner code");
+        let diag_key = [0x42u8; 32];
+        let flow_seed = B256::repeat_byte(0x11);
+        let flow_hop0 = B256::repeat_byte(0x22);
+        let pool_rev_arr: [u8; 20] = pool_rev.0 .0;
+        let auth_revert_payload =
+            mev_revm::r2_receipt_decode::encode_authenticated_runtime_hop_failed(
+                &diag_key,
+                U256::ZERO,
+                &pool_rev_arr,
+                &flow_hop0.0,
+                &[0xde, 0xad, 0xbe, 0xef],
+            );
+        // Executor bytecode: accept plain ETH funding (`CALLDATASIZE == 0 -> STOP`), and on any
+        // BotVM calldata (`CALLDATASIZE > 0`) CODECOPY the authenticated RuntimeHopFailed payload
+        // from offset 21 (`0x15`) into memory[0..len] and REVERT(0, len).
+        let payload_len = u16::try_from(auth_revert_payload.len()).expect("u16 len");
+        let mut exec_revert_code: Vec<u8> = vec![
+            0x36,
+            0x60,
+            0x05,
+            0x57,
+            0x00,
+            0x5b,
+            0x61,
+            (payload_len >> 8) as u8,
+            (payload_len & 0xff) as u8,
+            0x61,
+            0x00,
+            0x15,
+            0x60,
+            0x00,
+            0x39,
+            0x61,
+            (payload_len >> 8) as u8,
+            (payload_len & 0xff) as u8,
+            0x60,
+            0x00,
+            0xfd,
+        ];
+        exec_revert_code.extend_from_slice(&auth_revert_payload);
+        let owner_revert_harness = owner_code;
+
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("init memory revm"),
+        );
+        let h200 = B256::repeat_byte(0x20);
+        let topo = StaticTopology::build(
+            1,
+            "c10-spawn-self-heal",
+            B256::repeat_byte(0x77),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "edge:rev".into(),
+                    pool_address: pool_rev,
+                    instance_key: format!("v2:{pool_rev:#x}"),
+                    token_in: WETH_ADDRESS,
+                    token_out: tok_usdc,
+                    state_resource_key: format!("{pool_rev:#x}"),
+                    conflict_resources: vec![format!("{pool_rev:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "edge:ok".into(),
+                    pool_address: pool_ok,
+                    instance_key: format!("v2:{pool_ok:#x}"),
+                    token_in: tok_usdc,
+                    token_out: WETH_ADDRESS,
+                    state_resource_key: format!("{pool_ok:#x}"),
+                    conflict_resources: vec![format!("{pool_ok:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            "edge:rev".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+                amount_out_raw: U256::from(2_500_000_000u64),
+            },
+        );
+        quotes.insert(
+            "edge:ok".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(2_500_000_000u64),
+                amount_out_raw: U256::from(1_200_000_000_000_000_000u128),
+            },
+        );
+
+        let snap200 = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 200,
+            block_hash: h200,
+            parent_hash: B256::repeat_byte(0x1f),
+            timestamp_sec: 1_798_300_200,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 200,
+                block_hash: h200,
+                quotes,
+                ..QuoteOverlay::default()
+            }),
+        });
+        revm.state_db().seed_verified_block_state(
+            200,
+            h200,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+        );
+
+        let coord = R2OverlayCoordinator::with_revm(
+            Arc::new(BlockSnapshotStore::new(Arc::clone(&snap200))),
+            Arc::clone(&revm),
+        );
+        // Commit block 200 so `self_heal_epoch >= 1` and register single-leg probe for `edge:rev`.
+        let batch_cd = encode_startup_batch_single_item(
+            U256::from(100_000_000_000_000_000u128),
+            1_000_000,
+            &build_botvm_execute_calldata(&[0x01, 0x00]),
+        );
+        let probe_spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:rev".into(),
+            protocol: mev_contracts::ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: format!("0x{}", alloy_primitives::hex::encode(&batch_cd)),
+            gas_limit: 3_000_000,
+            amount_in_raw: "100000000000000000".into(),
+            pool_address: format!("{pool_rev:#x}"),
+            instance_key: format!("v2:{pool_rev:#x}"),
+            token_in: format!("{WETH_ADDRESS:#x}"),
+            token_out: format!("{tok_usdc:#x}"),
+            recorder_address: Some(format!("{:#x}", Address::repeat_byte(0xdd))),
+            diagnostic_key_hex: Some(format!("{:#x}", B256::from(diag_key))),
+            diagnostic_flow_hashes: vec![format!("{flow_seed:#x}"), format!("{flow_hop0:#x}")],
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: vec![format!("{pool_rev:#x}")],
+        };
+        coord
+            .commit_block_snapshot(
+                Arc::clone(&snap200),
+                CommitSnapshotMeta {
+                    prop_amm_r2_probes: vec![probe_spec],
+                    probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                    ..CommitSnapshotMeta::default()
+                },
+            )
+            .expect("commit 200");
+
+        let table = Arc::new(
+            UnifiedEnumTable::from_block_snapshot(&snap200, WETH_ADDRESS, true)
+                .expect("build table"),
+        );
+        let closure_before = table.ensure_closure(true).expect("initial closure");
+        let bundle = coord.current_committed_bundle();
+        let sh_epoch = coord.current_self_heal_epoch();
+        assert!(sh_epoch >= 1);
+
+        let missing_seen = Arc::new(Mutex::new(Vec::<(u64, Vec<String>)>::new()));
+        let missing_cb_ref = Arc::clone(&missing_seen);
+        let on_missing: MissingProbesCallback = Arc::new(move |snap, missing| {
+            lock_unpoisoned(&missing_cb_ref).push((snap.block_number, missing));
+        });
+
+        let base_r2_overrides = vec![
+            WireMdbxAccountOverride {
+                address: owner,
+                balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+                nonce: Some(1),
+                inline_code: Some(owner_revert_harness),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+            },
+            WireMdbxAccountOverride {
+                address: executor,
+                balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+                nonce: Some(1),
+                inline_code: Some(exec_revert_code),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+            },
+        ];
+
+        let target_env = WireTargetEnv {
+            number: 201,
+            timestamp: 1_798_300_212,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: Address::repeat_byte(0x99),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let suspected = BTreeSet::from(["edge:rev".to_string(), "edge:missing-probe".to_string()]);
+
+        // Must return IMMEDIATELY (< 10 ms) on the calling thread without blocking on BULK_POOL!
+        let t0 = Instant::now();
+        coord.spawn_detached_self_heal_for_table(
+            Arc::clone(&bundle),
+            Arc::clone(&revm),
+            Arc::clone(&table),
+            1,
+            target_env,
+            owner,
+            suspected,
+            base_r2_overrides,
+            Vec::new(),
+            None,
+            Vec::new(),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            Some(on_missing),
+        );
+        let return_elapsed = t0.elapsed();
+        assert!(
+            return_elapsed < Duration::from_millis(10),
+            "spawn_detached_self_heal_for_table MUST return immediately (< 10ms), took {return_elapsed:?}"
+        );
+
+        // Wait for the spawned BULK_POOL job to finish updating `self_healer` and invoking `on_missing_probes`.
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let disabled = coord.self_healer().current_disabled_edges(sh_epoch);
+            let missing_ready = !lock_unpoisoned(&missing_seen).is_empty();
+            let in_flight = coord.self_healer().detached_in_flight_for_epoch(sh_epoch);
+            if disabled.contains("edge:rev") && missing_ready && in_flight == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            coord
+                .self_healer()
+                .current_disabled_edges(sh_epoch)
+                .contains("edge:rev"),
+            "detached BULK_POOL self-heal must disable confirmed reverting leg `edge:rev`"
+        );
+        assert!(
+            coord
+                .self_healer()
+                .force_refresh_snapshot()
+                .edge_ids
+                .contains(&"edge:rev".to_string()),
+            "confirmed reverting leg `edge:rev` must enter bounded cross-block force_refresh_keys"
+        );
+        let missing_recorded = lock_unpoisoned(&missing_seen).clone();
+        assert_eq!(
+            missing_recorded,
+            vec![(200, vec!["edge:missing-probe".to_string()])],
+            "on_missing_probes callback must fire on BULK_POOL with exact missing edge IDs"
+        );
+        assert_eq!(coord.self_healer().detached_in_flight_for_epoch(sh_epoch), 0);
+        let closure_after = table.ensure_closure(true).expect("post-heal closure");
+        assert!(
+            !Arc::ptr_eq(&closure_before, &closure_after),
+            "detached BULK_POOL self-heal must atomically refresh UnifiedEnumTable FrozenClosureTable bounds!"
+        );
+
+        // Bounded concurrency guard: acquiring 2 slots for `sh_epoch` blocks a 3rd slot until drop!
+        let g1 = coord
+            .self_healer()
+            .try_acquire_detached_slot(sh_epoch, DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH)
+            .expect("slot 1");
+        let g2 = coord
+            .self_healer()
+            .try_acquire_detached_slot(sh_epoch, DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH)
+            .expect("slot 2");
+        assert!(coord
+            .self_healer()
+            .try_acquire_detached_slot(sh_epoch, DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH)
+            .is_none());
+        assert_eq!(coord.self_healer().detached_in_flight_for_epoch(sh_epoch), 2);
+        drop(g1);
+        assert_eq!(coord.self_healer().detached_in_flight_for_epoch(sh_epoch), 1);
+        drop(g2);
+        assert_eq!(coord.self_healer().detached_in_flight_for_epoch(sh_epoch), 0);
+    }
+
+    #[test]
+    fn c10_task_enqueued_at_ms_ring_and_fallback() {
+        let topo = StaticTopology::build(1, "c10-enqueue-ms", B256::repeat_byte(0x88), Vec::new());
+        let snap = make_test_snap(&topo, 1, 1, 100, B256::repeat_byte(0x10), B256::ZERO);
+        let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(Arc::clone(&snap))));
+
+        let mk_task = |id: u64, recv: u64| OpportunityTask {
+            task_id: id,
+            source: mev_contracts::OpportunitySource::StateStream,
+            stream_name: "bombora".into(),
+            tier: mev_contracts::HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(101),
+            received_at_ms: recv,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let t1 = mk_task(1, 1_000);
+        assert_eq!(coord.effective_task_enqueued_at_ms(&t1), 1_000);
+        coord.record_task_enqueued_at_ms(1, 1_250);
+        assert_eq!(coord.task_enqueued_at_ms(1), Some(1_250));
+        assert_eq!(coord.effective_task_enqueued_at_ms(&t1), 1_250);
+
+        // Verify bounded FIFO eviction past TASK_ENQUEUE_STAMP_CAP (4,096).
+        for id in 2..=(TASK_ENQUEUE_STAMP_CAP as u64 + 10) {
+            coord.record_task_enqueued_at_ms(id, 2_000 + id);
+        }
+        assert!(coord.task_enqueued_at_ms(1).is_none());
+        assert_eq!(
+            coord.task_enqueued_at_ms(TASK_ENQUEUE_STAMP_CAP as u64 + 10),
+            Some(2_000 + TASK_ENQUEUE_STAMP_CAP as u64 + 10)
+        );
     }
 }

@@ -3225,6 +3225,7 @@ struct InFlightBaseDeepState {
 }
 
 struct InFlightBaseDeep {
+    completed: AtomicBool,
     state: Mutex<InFlightBaseDeepState>,
     cvar: Condvar,
 }
@@ -3232,6 +3233,7 @@ struct InFlightBaseDeep {
 impl InFlightBaseDeep {
     fn new() -> Self {
         Self {
+            completed: AtomicBool::new(false),
             state: Mutex::new(InFlightBaseDeepState {
                 done: false,
                 result: None,
@@ -3282,6 +3284,7 @@ impl<'a> InFlightBaseDeepGuard<'a> {
                 .unwrap_or_else(|e| e.into_inner());
             st.result = self.result.take();
             st.done = true;
+            self.flight.completed.store(true, AtomicOrdering::Release);
         }
         self.flight.cvar.notify_all();
     }
@@ -3654,27 +3657,86 @@ impl FrozenClosureTable {
                 }
             };
 
-            // Follower path: wait for the leader's result; if our own cancel/deadline trips while
-            // waiting, return `None` cleanly without aborting the leader.
+            // Follower path: wait for the leader's result; if our own cancel/deadline/memory
+            // limit trips while waiting, return `None` cleanly without aborting the leader.
+            // When executing inside a Rayon worker thread, cooperatively yield via
+            // `rayon::yield_now()` instead of parking directly on the OS condvar so concurrent
+            // streams on a 4-thread `HOT_POOL` never starve active `par_iter` / `join` tasks
+            // (`C10 P0-3`).
             if let Some(flight) = flight_to_wait {
-                let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if caller_aborted() {
-                        return None;
-                    }
-                    if st.done {
-                        if let Some(res) = st.result.as_ref() {
-                            return Some(Arc::clone(res));
+                if rayon::current_thread_index().is_some() {
+                    loop {
+                        if caller_aborted() {
+                            return None;
                         }
-                        // Leader aborted or panicked without publishing; retry outer loop so a
-                        // surviving follower cleanly takes over leadership.
-                        break;
+                        if flight.completed.load(AtomicOrdering::Acquire) {
+                            let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.done {
+                                if let Some(res) = st.result.as_ref() {
+                                    return Some(Arc::clone(res));
+                                }
+                                // Leader aborted or panicked without publishing; retry outer loop
+                                // so a surviving follower cleanly takes over leadership.
+                                break;
+                            }
+                        }
+                        match rayon::yield_now() {
+                            Some(rayon::Yield::Executed) => {
+                                // Helped steal & execute a Rayon task; loop immediately to
+                                // re-check abort/completion and continue helping if more work is
+                                // queued.
+                                continue;
+                            }
+                            Some(rayon::Yield::Idle) | None => {
+                                // No Rayon work currently available to steal; re-check abort and
+                                // completion under `flight.state` before sleeping briefly on the
+                                // condvar so no completion wakeup can be missed.
+                                let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if caller_aborted() {
+                                    return None;
+                                }
+                                if st.done {
+                                    if let Some(res) = st.result.as_ref() {
+                                        return Some(Arc::clone(res));
+                                    }
+                                    break;
+                                }
+                                let (next_st, _) = flight
+                                    .cvar
+                                    .wait_timeout(st, Duration::from_micros(200))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if caller_aborted() {
+                                    return None;
+                                }
+                                if next_st.done {
+                                    if let Some(res) = next_st.result.as_ref() {
+                                        return Some(Arc::clone(res));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    let (next_st, _) = flight
-                        .cvar
-                        .wait_timeout(st, Duration::from_micros(200))
-                        .unwrap_or_else(|e| e.into_inner());
-                    st = next_st;
+                } else {
+                    let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if caller_aborted() {
+                            return None;
+                        }
+                        if st.done {
+                            if let Some(res) = st.result.as_ref() {
+                                return Some(Arc::clone(res));
+                            }
+                            // Leader aborted or panicked without publishing; retry outer loop so a
+                            // surviving follower cleanly takes over leadership.
+                            break;
+                        }
+                        let (next_st, _) = flight
+                            .cvar
+                            .wait_timeout(st, Duration::from_micros(200))
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next_st;
+                    }
                 }
                 continue;
             }

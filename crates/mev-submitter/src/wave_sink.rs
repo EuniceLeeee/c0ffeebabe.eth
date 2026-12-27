@@ -64,6 +64,65 @@ pub const DEFAULT_STATE_STREAM_HTTP_TIMEOUT_MS: u64 = 350;
 /// Default bounded in-flight capacity for non-blocking `mev-submitter-io` wave dispatch (`P1-03`).
 pub const DEFAULT_ASYNC_DISPATCH_CAPACITY: usize = 64;
 
+type AsyncFinalizeHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Tracks spawned in-flight HTTP dispatch tasks on `mev-submitter-io` so shutdown can drain
+/// cleanly with zero lost-wakeup races.
+struct InFlightHttpTracker {
+    count: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl InFlightHttpTracker {
+    fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> InFlightHttpGuard {
+        let mut g = lock_unpoisoned(&self.count);
+        *g = g.saturating_add(1);
+        drop(g);
+        InFlightHttpGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn count(&self) -> usize {
+        *lock_unpoisoned(&self.count)
+    }
+
+    fn drain(&self, timeout: Duration) -> bool {
+        let g = lock_unpoisoned(&self.count);
+        if *g == 0 {
+            return true;
+        }
+        let (guard, _) = self
+            .cvar
+            .wait_timeout_while(g, timeout, |c| *c > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard == 0
+    }
+}
+
+struct InFlightHttpGuard {
+    tracker: Arc<InFlightHttpTracker>,
+}
+
+impl Drop for InFlightHttpGuard {
+    fn drop(&mut self) {
+        let mut g = lock_unpoisoned(&self.tracker.count);
+        *g = g.saturating_sub(1);
+        let drained = *g == 0;
+        drop(g);
+        if drained {
+            self.tracker.cvar.notify_all();
+        }
+    }
+}
+
 #[inline]
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1029,13 +1088,16 @@ pub struct LiveMultiChannelWaveSink {
     /// Per-`logical_replacement_uuid` immutable [`SubmissionContext`] preserved from Wave 1 so
     /// Wave 2 replacements and cancellations inherit exact victim txs, victim hashes, and target
     /// channels (`P0-14`).
-    submission_contexts: Mutex<BTreeMap<String, SubmissionContext>>,
+    submission_contexts: Arc<Mutex<BTreeMap<String, SubmissionContext>>>,
     quote_validator: Arc<dyn QuoteDependencyValidator>,
     safety_state: Mutex<LiveSafetyRuntimeState>,
     spend_budget: Mutex<Option<SessionSpendBudget>>,
     followup: Option<Arc<SubmissionFollowup>>,
-    order_state: Mutex<SubmitterOrderState>,
+    order_state: Arc<Mutex<SubmitterOrderState>>,
     async_dispatch_semaphore: Arc<Semaphore>,
+    nonblocking_http_dispatch: bool,
+    on_async_finalize: Option<AsyncFinalizeHook>,
+    in_flight_http: Arc<InFlightHttpTracker>,
     next_rpc_id: AtomicU64,
 }
 
@@ -1072,13 +1134,16 @@ impl LiveMultiChannelWaveSink {
             state_stream_atomic_mode: true,
             victim_tx_hashes: Mutex::new(Vec::new()),
             victim_raw_tx: Mutex::new(None),
-            submission_contexts: Mutex::new(BTreeMap::new()),
+            submission_contexts: Arc::new(Mutex::new(BTreeMap::new())),
             quote_validator: Arc::new(TimeBoundsQuoteValidator),
             safety_state: Mutex::new(initial_state),
             spend_budget: Mutex::new(None),
             followup: None,
-            order_state: Mutex::new(SubmitterOrderState::new()),
+            order_state: Arc::new(Mutex::new(SubmitterOrderState::new())),
             async_dispatch_semaphore: Arc::new(Semaphore::new(DEFAULT_ASYNC_DISPATCH_CAPACITY)),
+            nonblocking_http_dispatch: false,
+            on_async_finalize: None,
+            in_flight_http: Arc::new(InFlightHttpTracker::new()),
             next_rpc_id: AtomicU64::new(1),
         })
     }
@@ -1147,6 +1212,48 @@ impl LiveMultiChannelWaveSink {
     pub fn with_async_dispatch_capacity(mut self, capacity: usize) -> Self {
         self.async_dispatch_semaphore = Arc::new(Semaphore::new(capacity.max(1)));
         self
+    }
+
+    /// Enables or disables opt-in non-blocking HTTP dispatch inside [`Self::submit_wave_with_context`].
+    ///
+    /// Default is `false` so existing synchronous callers/tests preserve deterministic blocking
+    /// semantics. When `true`, `prepare_wave_for_dispatch` + `build_channel_requests_for_routes`
+    /// complete synchronously on the calling thread (`< 100 µs`), while pure network HTTP dispatch,
+    /// `finalize_dispatch_outcomes`, and any registered [`Self::with_async_finalize_hook`] execute
+    /// off-thread on `mev-submitter-io`.
+    pub fn with_nonblocking_http_dispatch(mut self, enabled: bool) -> Self {
+        self.nonblocking_http_dispatch = enabled;
+        if enabled {
+            // Pre-initialize the dedicated `mev-submitter-io` runtime off the hot path.
+            let _ = submitter_io_handle();
+        }
+        self
+    }
+
+    /// Returns `true` when [`Self::submit_wave_with_context`] dispatches HTTP off-thread.
+    pub fn is_nonblocking_http_dispatch(&self) -> bool {
+        self.nonblocking_http_dispatch
+    }
+
+    /// Registers a callback invoked on `mev-submitter-io` immediately after async HTTP
+    /// `finalize_dispatch_outcomes` settles (e.g., to persist updated bounded-session spend state).
+    pub fn with_async_finalize_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_async_finalize = Some(hook);
+        self
+    }
+
+    /// Returns the number of spawned in-flight HTTP dispatch tasks currently running on
+    /// `mev-submitter-io`.
+    pub fn in_flight_http_count(&self) -> usize {
+        self.in_flight_http.count()
+    }
+
+    /// Waits up to `timeout` for all spawned in-flight non-blocking HTTP submissions (including
+    /// `finalize_dispatch_outcomes` and any `on_async_finalize` hook) to finish.
+    ///
+    /// Returns `true` if all in-flight tasks drained before `timeout` elapsed, `false` otherwise.
+    pub fn drain_in_flight_submissions(&self, timeout: Duration) -> bool {
+        self.in_flight_http.drain(timeout)
     }
 
     pub fn with_signer_private_key(mut self, pk_hex: impl Into<String>) -> Self {
@@ -2203,162 +2310,18 @@ impl LiveMultiChannelWaveSink {
     fn finalize_dispatch_outcomes(
         &self,
         candidate: &WaveCandidate,
-        mut prep: PreparedLiveWave,
+        prep: PreparedLiveWave,
         outcomes: &[EndpointDispatchOutcome],
         clock: &dyn RuntimeClock,
     ) -> WaveDisposition {
-        let any_accepted = outcomes.iter().any(|o| o.accepted);
-        let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
-        let first_bundle_hash = outcomes.iter().find_map(|o| o.bundle_hash.clone());
-        let first_error = outcomes.iter().find_map(|o| o.error.clone());
-        let reported_channel = outcomes
-            .iter()
-            .find(|o| o.accepted)
-            .map(|o| o.channel)
-            .unwrap_or(prep.primary_channel);
-        let now_ms = clock.now_unix_ms();
-        let worst_gas = U256::from(candidate.gas_limit)
-            .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
-
-        if any_accepted {
-            // Permanently commit atomic spend budget reservation on acceptance (`P0-12`)!
-            if let Some(res) = prep.spend_reservation.take() {
-                res.commit();
-            }
-            {
-                let mut st = lock_unpoisoned(&self.order_state);
-                st.record_confirmed_submission(
-                    candidate,
-                    prep.wire_uuid.clone(),
-                    prep.cancel_gen,
-                    prep.revision,
-                    prep.signed.nonce,
-                    prep.signed.tx_hash,
-                    reported_channel,
-                );
-                if any_unknown {
-                    // R-15 / P1-05: Preserve remote_order_unknown when another lane is post-send unknown!
-                    st.record_remote_order_unknown(
-                        candidate,
-                        prep.wire_uuid.clone(),
-                        prep.cancel_gen,
-                        prep.revision,
-                        prep.signed.nonce,
-                        prep.signed.tx_hash,
-                        reported_channel,
-                    );
-                }
-            }
-            // P0-14: Persist original SubmissionContext per logical_replacement_uuid so Wave 2
-            // replacements and cancellations inherit exact target channels & victim txs/hashes!
-            lock_unpoisoned(&self.submission_contexts).insert(
-                candidate.logical_replacement_uuid.clone(),
-                prep.submission_context.clone(),
-            );
-            if let Some(ref f) = self.followup {
-                f.record_committed_spend(worst_gas, now_ms);
-                f.register_submission(TrackedSubmission {
-                    tx_hash: prep.signed.tx_hash,
-                    target_block: candidate.target_block,
-                    logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
-                    channel: reported_channel,
-                    expected_net_profit_wei: candidate.net_profit_wei,
-                    worst_gas_cost_wei: worst_gas,
-                    submitted_at_ms: now_ms,
-                    settled: false,
-                });
-            }
-            return self.make_disposition(
-                candidate,
-                reported_channel,
-                prep.cancel_gen,
-                prep.revision,
-                WaveDispositionKind::Submitted,
-                Some(prep.signed.first_wave_ready_at_ms),
-                Some(prep.signed.tx_hash),
-                Some(first_bundle_hash.unwrap_or_else(|| prep.submission_id.clone())),
-                if any_unknown {
-                    Some("partial_endpoint_post_send_unknown_remote_order_unknown".to_string())
-                } else {
-                    None
-                },
-                any_unknown,
-            );
-        }
-
-        if any_unknown {
-            // P1-05 / R-15 / P0-12 CRITICAL INVARIANT:
-            // ANY post-send ambiguous error (timeout, body read error, post-send connection reset,
-            // partial read, HTTP 5xx, HTTP 408, unconfirmed 2xx) MUST:
-            // - return `WaveDispositionKind::RemoteOrderUnknown` with `remote_order_unknown = true`;
-            // - NEVER refund the atomic spend budget reservation (`commit()`);
-            // - NEVER roll back `active_submitted` or release the allocated nonce;
-            // - STILL register submission in `SubmissionFollowup`!
-            if let Some(res) = prep.spend_reservation.take() {
-                res.commit();
-            }
-            {
-                let mut st = lock_unpoisoned(&self.order_state);
-                st.record_remote_order_unknown(
-                    candidate,
-                    prep.wire_uuid.clone(),
-                    prep.cancel_gen,
-                    prep.revision,
-                    prep.signed.nonce,
-                    prep.signed.tx_hash,
-                    reported_channel,
-                );
-            }
-            lock_unpoisoned(&self.submission_contexts).insert(
-                candidate.logical_replacement_uuid.clone(),
-                prep.submission_context.clone(),
-            );
-            if let Some(ref f) = self.followup {
-                f.record_committed_spend(worst_gas, now_ms);
-                f.register_submission(TrackedSubmission {
-                    tx_hash: prep.signed.tx_hash,
-                    target_block: candidate.target_block,
-                    logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
-                    channel: reported_channel,
-                    expected_net_profit_wei: candidate.net_profit_wei,
-                    worst_gas_cost_wei: worst_gas,
-                    submitted_at_ms: now_ms,
-                    settled: false,
-                });
-            }
-            return self.make_disposition(
-                candidate,
-                reported_channel,
-                prep.cancel_gen,
-                prep.revision,
-                WaveDispositionKind::RemoteOrderUnknown,
-                Some(prep.signed.first_wave_ready_at_ms),
-                Some(prep.signed.tx_hash),
-                Some(prep.submission_id.clone()),
-                first_error.or_else(|| Some("post_send_ambiguous_remote_order_unknown".to_string())),
-                true,
-            );
-        }
-
-        // Definite pre-send / HTTP 4xx / JSON-RPC rejection across ALL endpoints:
-        // Refund atomic spend budget reservation (`P0-12`), release nonce if not held by an active
-        // order (`P0-13`), and preserve any prior confirmed Wave 1 active order untouched!
-        if let Some(res) = prep.spend_reservation.take() {
-            res.refund_definite_rejection();
-        }
-        lock_unpoisoned(&self.order_state).on_tx_dropped(prep.signer_addr, prep.signed.nonce);
-
-        self.make_disposition(
+        finalize_dispatch_outcomes_shared(
+            &self.order_state,
+            &self.submission_contexts,
+            self.followup.as_deref(),
             candidate,
-            reported_channel,
-            prep.cancel_gen,
-            prep.revision,
-            WaveDispositionKind::ChannelError,
-            Some(prep.signed.first_wave_ready_at_ms),
-            Some(prep.signed.tx_hash),
-            Some(prep.submission_id.clone()),
-            first_error.or_else(|| Some("all_channel_endpoints_rejected".to_string())),
-            false,
+            prep,
+            outcomes,
+            clock.now_unix_ms(),
         )
     }
 
@@ -2379,23 +2342,18 @@ impl LiveMultiChannelWaveSink {
         reason: Option<String>,
         remote_order_unknown: bool,
     ) -> WaveDisposition {
-        WaveDisposition {
-            stream_name: candidate.stream_name.clone(),
-            connection_epoch: candidate.connection_epoch,
-            seq: candidate.seq,
-            target_block: candidate.target_block,
-            logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+        make_wave_disposition(
+            candidate,
+            channel,
             cancel_gen,
             revision,
-            wave_index: candidate.wave_index,
-            channel,
             kind,
             first_wave_ready_at_ms,
             signed_tx_hash,
             submission_id,
             reason,
             remote_order_unknown,
-        }
+        )
     }
 
     /// Async wave submission entry point with default `SubmissionContext` (zero thread blocking).
@@ -2511,11 +2469,16 @@ impl LiveMultiChannelWaveSink {
         let slot = PendingSubmissionSlot::new();
         let slot_bg = Arc::clone(&slot);
         let sink = Arc::clone(self);
+        let in_flight_guard = self.in_flight_http.enter();
         handle.spawn(async move {
+            let _in_flight_guard = in_flight_guard;
             let _permit = permit;
             let disp = sink
                 .submit_wave_with_context_async(&candidate, &ctx, clock.as_ref())
                 .await;
+            if let Some(ref hook) = sink.on_async_finalize {
+                hook();
+            }
             slot_bg.complete(Ok(disp));
         });
         Ok(PendingWaveSubmission { slot })
@@ -2818,13 +2781,153 @@ impl LiveMultiChannelWaveSink {
         self.finalize_cancel_outcomes(req, &outcomes)
     }
 
-    /// Synchronous multi-channel submission entry point with explicit [`SubmissionContext`] (`P0-14`).
+    fn submit_wave_with_context_nonblocking_http(
+        &self,
+        candidate: &WaveCandidate,
+        ctx: &SubmissionContext,
+        clock: &dyn RuntimeClock,
+    ) -> WaveDisposition {
+        let Ok(permit) = Arc::clone(&self.async_dispatch_semaphore).try_acquire_owned() else {
+            return self.make_disposition(
+                candidate,
+                self.channel,
+                candidate.cancel_gen,
+                candidate.revision,
+                WaveDispositionKind::ChannelError,
+                None,
+                None,
+                None,
+                Some("submitter_io_queue_full".to_string()),
+                false,
+            );
+        };
+        let handle = match submitter_io_handle() {
+            Ok(h) => h,
+            Err(err) => {
+                drop(permit);
+                return self.make_disposition(
+                    candidate,
+                    self.channel,
+                    candidate.cancel_gen,
+                    candidate.revision,
+                    WaveDispositionKind::ChannelError,
+                    None,
+                    None,
+                    None,
+                    Some(err),
+                    false,
+                );
+            }
+        };
+
+        let mut prep = match self.prepare_wave_for_dispatch(candidate, ctx, clock) {
+            Ok(p) => p,
+            Err(disp) => {
+                drop(permit);
+                return *disp;
+            }
+        };
+        let signed_raw_hex = format!("0x{}", hex::encode(&prep.signed.raw_tx));
+        let reqs = match self.build_channel_requests_for_routes(
+            &prep.routes,
+            ctx,
+            &signed_raw_hex,
+            candidate.target_block,
+            &candidate.logical_replacement_uuid,
+            prep.cancel_gen,
+            &prep.flashbots_auth_signer,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(res) = prep.spend_reservation.take() {
+                    res.refund_definite_rejection();
+                }
+                lock_unpoisoned(&self.order_state)
+                    .on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+                drop(permit);
+                return self.make_disposition(
+                    candidate,
+                    prep.primary_channel,
+                    prep.cancel_gen,
+                    prep.revision,
+                    WaveDispositionKind::ChannelError,
+                    Some(prep.signed.first_wave_ready_at_ms),
+                    Some(prep.signed.tx_hash),
+                    Some(prep.submission_id),
+                    Some(scrub_secret(&err, Some(&prep.private_key_hex))),
+                    false,
+                );
+            }
+        };
+
+        let immediate_disp = self.make_disposition(
+            candidate,
+            prep.primary_channel,
+            prep.cancel_gen,
+            prep.revision,
+            WaveDispositionKind::Submitted,
+            Some(prep.signed.first_wave_ready_at_ms),
+            Some(prep.signed.tx_hash),
+            Some(prep.submission_id.clone()),
+            None,
+            false,
+        );
+
+        // Preserve SubmissionContext synchronously so concurrent Wave 2 replacements or
+        // inspection immediately observe target channels & victim txs while HTTP is in flight.
+        // `finalize_dispatch_outcomes_shared` removes it on definite rejection if no active order
+        // exists for this `logical_replacement_uuid`.
+        lock_unpoisoned(&self.submission_contexts).insert(
+            candidate.logical_replacement_uuid.clone(),
+            prep.submission_context.clone(),
+        );
+
+        let client = self.http_client.clone();
+        let mut secrets = self.collect_api_key_secrets(&prep.routes);
+        secrets.push(prep.private_key_hex.clone());
+        let order_state = Arc::clone(&self.order_state);
+        let submission_contexts = Arc::clone(&self.submission_contexts);
+        let followup = self.followup.clone();
+        let on_async_finalize = self.on_async_finalize.clone();
+        let candidate_owned = candidate.clone();
+        let dispatch_started_ms = clock.now_unix_ms();
+        let in_flight_guard = self.in_flight_http.enter();
+
+        handle.spawn(async move {
+            let _in_flight_guard = in_flight_guard;
+            let _permit = permit;
+            let outcomes = dispatch_http_requests(client, reqs, secrets).await;
+            let _disp = finalize_dispatch_outcomes_shared(
+                &order_state,
+                &submission_contexts,
+                followup.as_deref(),
+                &candidate_owned,
+                prep,
+                &outcomes,
+                dispatch_started_ms,
+            );
+            if let Some(hook) = on_async_finalize {
+                hook();
+            }
+        });
+
+        immediate_disp
+    }
+
+    /// Multi-channel submission entry point with explicit [`SubmissionContext`] (`P0-14`).
+    ///
+    /// When [`Self::with_nonblocking_http_dispatch`] is enabled, prepares and signs synchronously
+    /// (`< 100 µs`) and spawns ONLY the HTTP relay dispatch + outcome finalization onto
+    /// `mev-submitter-io`, returning immediately without blocking the caller thread.
     pub fn submit_wave_with_context(
         &self,
         candidate: &WaveCandidate,
         ctx: &SubmissionContext,
         clock: &dyn RuntimeClock,
     ) -> WaveDisposition {
+        if self.nonblocking_http_dispatch {
+            return self.submit_wave_with_context_nonblocking_http(candidate, ctx, clock);
+        }
         let mut prep = match self.prepare_wave_for_dispatch(candidate, ctx, clock) {
             Ok(p) => p,
             Err(disp) => return *disp,
@@ -3064,6 +3167,211 @@ struct PreparedLiveWave {
     spend_reservation: Option<SpendReservationGuard>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs WaveDisposition fields explicitly"
+)]
+fn make_wave_disposition(
+    candidate: &WaveCandidate,
+    channel: WaveChannelKind,
+    cancel_gen: u32,
+    revision: u64,
+    kind: WaveDispositionKind,
+    first_wave_ready_at_ms: Option<u64>,
+    signed_tx_hash: Option<B256>,
+    submission_id: Option<String>,
+    reason: Option<String>,
+    remote_order_unknown: bool,
+) -> WaveDisposition {
+    WaveDisposition {
+        stream_name: candidate.stream_name.clone(),
+        connection_epoch: candidate.connection_epoch,
+        seq: candidate.seq,
+        target_block: candidate.target_block,
+        logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+        cancel_gen,
+        revision,
+        wave_index: candidate.wave_index,
+        channel,
+        kind,
+        first_wave_ready_at_ms,
+        signed_tx_hash,
+        submission_id,
+        reason,
+        remote_order_unknown,
+    }
+}
+
+fn finalize_dispatch_outcomes_shared(
+    order_state: &Mutex<SubmitterOrderState>,
+    submission_contexts: &Mutex<BTreeMap<String, SubmissionContext>>,
+    followup: Option<&SubmissionFollowup>,
+    candidate: &WaveCandidate,
+    mut prep: PreparedLiveWave,
+    outcomes: &[EndpointDispatchOutcome],
+    now_ms: u64,
+) -> WaveDisposition {
+    let any_accepted = outcomes.iter().any(|o| o.accepted);
+    let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
+    let first_bundle_hash = outcomes.iter().find_map(|o| o.bundle_hash.clone());
+    let first_error = outcomes.iter().find_map(|o| o.error.clone());
+    let reported_channel = outcomes
+        .iter()
+        .find(|o| o.accepted)
+        .map(|o| o.channel)
+        .unwrap_or(prep.primary_channel);
+    let worst_gas = U256::from(candidate.gas_limit)
+        .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
+
+    if any_accepted {
+        // Permanently commit atomic spend budget reservation on acceptance (`P0-12`)!
+        if let Some(res) = prep.spend_reservation.take() {
+            res.commit();
+        }
+        {
+            let mut st = lock_unpoisoned(order_state);
+            st.record_confirmed_submission(
+                candidate,
+                prep.wire_uuid.clone(),
+                prep.cancel_gen,
+                prep.revision,
+                prep.signed.nonce,
+                prep.signed.tx_hash,
+                reported_channel,
+            );
+            if any_unknown {
+                // R-15 / P1-05: Preserve remote_order_unknown when another lane is post-send unknown!
+                st.record_remote_order_unknown(
+                    candidate,
+                    prep.wire_uuid.clone(),
+                    prep.cancel_gen,
+                    prep.revision,
+                    prep.signed.nonce,
+                    prep.signed.tx_hash,
+                    reported_channel,
+                );
+            }
+        }
+        // P0-14: Persist original SubmissionContext per logical_replacement_uuid so Wave 2
+        // replacements and cancellations inherit exact target channels & victim txs/hashes!
+        lock_unpoisoned(submission_contexts).insert(
+            candidate.logical_replacement_uuid.clone(),
+            prep.submission_context.clone(),
+        );
+        if let Some(f) = followup {
+            f.record_committed_spend(worst_gas, now_ms);
+            f.register_submission(TrackedSubmission {
+                tx_hash: prep.signed.tx_hash,
+                target_block: candidate.target_block,
+                logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+                channel: reported_channel,
+                expected_net_profit_wei: candidate.net_profit_wei,
+                worst_gas_cost_wei: worst_gas,
+                submitted_at_ms: now_ms,
+                settled: false,
+            });
+        }
+        return make_wave_disposition(
+            candidate,
+            reported_channel,
+            prep.cancel_gen,
+            prep.revision,
+            WaveDispositionKind::Submitted,
+            Some(prep.signed.first_wave_ready_at_ms),
+            Some(prep.signed.tx_hash),
+            Some(first_bundle_hash.unwrap_or_else(|| prep.submission_id.clone())),
+            if any_unknown {
+                Some("partial_endpoint_post_send_unknown_remote_order_unknown".to_string())
+            } else {
+                None
+            },
+            any_unknown,
+        );
+    }
+
+    if any_unknown {
+        // P1-05 / R-15 / P0-12 CRITICAL INVARIANT:
+        // ANY post-send ambiguous error (timeout, body read error, post-send connection reset,
+        // partial read, HTTP 5xx, HTTP 408, unconfirmed 2xx) MUST:
+        // - return `WaveDispositionKind::RemoteOrderUnknown` with `remote_order_unknown = true`;
+        // - NEVER refund the atomic spend budget reservation (`commit()`);
+        // - NEVER roll back `active_submitted` or release the allocated nonce;
+        // - STILL register submission in `SubmissionFollowup`!
+        if let Some(res) = prep.spend_reservation.take() {
+            res.commit();
+        }
+        {
+            let mut st = lock_unpoisoned(order_state);
+            st.record_remote_order_unknown(
+                candidate,
+                prep.wire_uuid.clone(),
+                prep.cancel_gen,
+                prep.revision,
+                prep.signed.nonce,
+                prep.signed.tx_hash,
+                reported_channel,
+            );
+        }
+        lock_unpoisoned(submission_contexts).insert(
+            candidate.logical_replacement_uuid.clone(),
+            prep.submission_context.clone(),
+        );
+        if let Some(f) = followup {
+            f.record_committed_spend(worst_gas, now_ms);
+            f.register_submission(TrackedSubmission {
+                tx_hash: prep.signed.tx_hash,
+                target_block: candidate.target_block,
+                logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+                channel: reported_channel,
+                expected_net_profit_wei: candidate.net_profit_wei,
+                worst_gas_cost_wei: worst_gas,
+                submitted_at_ms: now_ms,
+                settled: false,
+            });
+        }
+        return make_wave_disposition(
+            candidate,
+            reported_channel,
+            prep.cancel_gen,
+            prep.revision,
+            WaveDispositionKind::RemoteOrderUnknown,
+            Some(prep.signed.first_wave_ready_at_ms),
+            Some(prep.signed.tx_hash),
+            Some(prep.submission_id.clone()),
+            first_error.or_else(|| Some("post_send_ambiguous_remote_order_unknown".to_string())),
+            true,
+        );
+    }
+
+    // Definite pre-send / HTTP 4xx / JSON-RPC rejection across ALL endpoints:
+    // Refund atomic spend budget reservation (`P0-12`), release nonce if not held by an active
+    // order (`P0-13`), and preserve any prior confirmed Wave 1 active order untouched!
+    if let Some(res) = prep.spend_reservation.take() {
+        res.refund_definite_rejection();
+    }
+    let still_active = {
+        let mut st = lock_unpoisoned(order_state);
+        st.on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+        st.active_order(&candidate.logical_replacement_uuid).is_some()
+    };
+    if !still_active {
+        lock_unpoisoned(submission_contexts).remove(&candidate.logical_replacement_uuid);
+    }
+
+    make_wave_disposition(
+        candidate,
+        reported_channel,
+        prep.cancel_gen,
+        prep.revision,
+        WaveDispositionKind::ChannelError,
+        Some(prep.signed.first_wave_ready_at_ms),
+        Some(prep.signed.tx_hash),
+        Some(prep.submission_id.clone()),
+        first_error.or_else(|| Some("all_channel_endpoints_rejected".to_string())),
+        false,
+    )
+}
+
 struct ChannelHttpRequest {
     channel: WaveChannelKind,
     endpoint_name: String,
@@ -3276,6 +3584,8 @@ async fn dispatch_http_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Instant;
     use alloy_primitives::Bytes;
     use mev_contracts::VirtualClock;
 
@@ -3430,6 +3740,574 @@ mod tests {
         assert_eq!(
             sink.stored_submission_context(&cand1.logical_replacement_uuid),
             None
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DelayedRelayResponse {
+        Accept200,
+        Reject400,
+        ServerError503,
+    }
+
+    struct DelayedMockRelay {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DelayedMockRelay {
+        fn start(delay: Duration, response: DelayedRelayResponse) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind delayed mock relay");
+            let addr = listener.local_addr().expect("local_addr");
+            listener.set_nonblocking(true).expect("set_nonblocking");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_bg = Arc::clone(&requests);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let reqs_w = Arc::clone(&requests_bg);
+                            let stop_w = Arc::clone(&stop_bg);
+                            workers.push(std::thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = Vec::new();
+                                let mut chunk = [0u8; 4096];
+                                let mut header_end = None;
+                                let mut content_len = 0usize;
+                                loop {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            buf.extend_from_slice(&chunk[..n]);
+                                            if header_end.is_none() {
+                                                if let Some(pos) =
+                                                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                                {
+                                                    header_end = Some(pos + 4);
+                                                    let hdr_str =
+                                                        String::from_utf8_lossy(&buf[..pos]);
+                                                    for line in hdr_str.lines().skip(1) {
+                                                        if let Some((k, v)) = line.split_once(':') {
+                                                            if k.trim().eq_ignore_ascii_case(
+                                                                "content-length",
+                                                            ) {
+                                                                content_len = v
+                                                                    .trim()
+                                                                    .parse::<usize>()
+                                                                    .unwrap_or(0);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(hend) = header_end {
+                                                if buf.len() >= hend + content_len {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let body_slice = header_end
+                                    .map(|h| &buf[h..buf.len().min(h + content_len)])
+                                    .unwrap_or(&[]);
+                                let body = String::from_utf8_lossy(body_slice).into_owned();
+                                let req_id = serde_json::from_str::<serde_json::Value>(&body)
+                                    .ok()
+                                    .and_then(|v| v.get("id").and_then(serde_json::Value::as_i64))
+                                    .unwrap_or(1);
+                                lock_unpoisoned(&reqs_w).push(body);
+
+                                // Interruptible delay so Drop joins quickly if a client times out.
+                                let started = std::time::Instant::now();
+                                while started.elapsed() < delay && !stop_w.load(Ordering::Acquire) {
+                                    let rem = delay.saturating_sub(started.elapsed());
+                                    std::thread::sleep(rem.min(Duration::from_millis(10)));
+                                }
+                                if stop_w.load(Ordering::Acquire) {
+                                    return;
+                                }
+
+                                let (status_line, resp_body) = match response {
+                                    DelayedRelayResponse::Accept200 => (
+                                        "HTTP/1.1 200 OK",
+                                        serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "bundleHash": "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+                                            }
+                                        })
+                                        .to_string(),
+                                    ),
+                                    DelayedRelayResponse::Reject400 => (
+                                        "HTTP/1.1 400 Bad Request",
+                                        serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "definite_bundle_rejection"
+                                            }
+                                        })
+                                        .to_string(),
+                                    ),
+                                    DelayedRelayResponse::ServerError503 => (
+                                        "HTTP/1.1 503 Service Unavailable",
+                                        serde_json::json!({
+                                            "error": "relay_temporarily_overloaded"
+                                        })
+                                        .to_string(),
+                                    ),
+                                };
+                                let http = format!(
+                                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                let _ = stream.write_all(http.as_bytes());
+                                let _ = stream.flush();
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}"),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            lock_unpoisoned(&self.requests).len()
+        }
+    }
+
+    impl Drop for DelayedMockRelay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn build_live_nonblocking_test_sink(
+        relay_url: String,
+        now_ms: u64,
+        target_block: u64,
+        synced_nonce: u64,
+        initial_remaining_wei: U256,
+        http_timeout_ms: u64,
+        hook_counter: Arc<AtomicUsize>,
+    ) -> (LiveMultiChannelWaveSink, Arc<SubmissionFollowup>) {
+        use crate::followup::CircuitBreakerConfig;
+        use crate::safety::{
+            canonical_coinbase_tipper_codehash, BoundedLiveSessionBounds,
+            BoundedLiveSessionMarker, AUTHORIZED_MAX_WALLET_WEI, COINBASE_TIPPER_RUNTIME_BYTES,
+        };
+
+        let owner = derive_signer_address(TEST_ANVIL_PK_0).expect("derive owner");
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(200_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: false,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-c10-nonblocking-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+        let safety_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: owner_balance,
+            max_wallet_wei: Some(AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(BoundedLiveSessionMarker {
+                session_id: "sess-c10-nb".to_string(),
+                max_blocks: 10,
+                max_spend_wei: U256::from(100_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 600_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(BoundedLiveSessionBounds {
+                first_target_block: target_block,
+                last_target_block: target_block + 9,
+                cumulative_spent_wei: U256::ZERO,
+            }),
+            coinbase_tipper_bytecode: COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(initial_remaining_wei),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+        let followup = Arc::new(SubmissionFollowup::new(
+            CircuitBreakerConfig::default(),
+            Some(owner_balance),
+        ));
+        let sink = LiveMultiChannelWaveSink::new(
+            WaveChannelKind::BuilderBundle,
+            relay_url.clone(),
+            safety_cfg,
+        )
+        .expect("build live sink")
+        .with_builder_endpoints(vec![BuilderEndpointConfig::flashbots(relay_url)])
+        .with_signer_private_key(TEST_ANVIL_PK_0)
+        .with_allow_localhost_for_tests(true)
+        .with_http_timeout_ms(http_timeout_ms)
+        .expect("set http timeout")
+        .with_followup(Arc::clone(&followup))
+        .with_safety_state(safety_state)
+        .with_nonblocking_http_dispatch(true)
+        .with_async_finalize_hook(Arc::new(move || {
+            hook_counter.fetch_add(1, Ordering::AcqRel);
+        }));
+        sink.sync_onchain_nonce(synced_nonce).expect("sync nonce");
+        (sink, followup)
+    }
+
+    #[test]
+    fn c10_nonblocking_http_dispatch_returns_immediately_and_finalizes_submitted_outcome() {
+        let now_ms = 1_798_001_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let cand = sample_candidate("c10:nb:submitted:w1", 101, now_ms);
+        let worst_gas = U256::from(cand.gas_limit)
+            .saturating_mul(U256::from(cand.max_fee_per_gas_wei));
+        let initial_remaining = U256::from(50_000_000_000_000_000u128);
+        let relay = DelayedMockRelay::start(
+            Duration::from_millis(300),
+            DelayedRelayResponse::Accept200,
+        );
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let (sink, followup) = build_live_nonblocking_test_sink(
+            relay.url.clone(),
+            now_ms,
+            cand.target_block,
+            7,
+            initial_remaining,
+            5_000,
+            Arc::clone(&hook_calls),
+        );
+        assert!(sink.is_nonblocking_http_dispatch());
+
+        let ctx = SubmissionContext {
+            victim_raw_txs: vec![Bytes::from_static(&[0x02, 0xf8, 0x05, 0x11, 0x22])],
+            victim_tx_hashes: Vec::new(),
+            target_channels: vec![WaveChannelKind::BuilderBundle],
+            requires_victim_context: true,
+        };
+
+        let started = Instant::now();
+        let disp = sink.submit_wave_with_context(&cand, &ctx, &clock);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "C10 non-blocking submit_wave_with_context must return < 30ms against 300ms relay (took {:?})",
+            elapsed
+        );
+        assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+        assert_eq!(disp.first_wave_ready_at_ms, Some(now_ms));
+        assert!(disp.signed_tx_hash.is_some());
+        assert!(disp.submission_id.is_some());
+        assert_eq!(sink.in_flight_http_count(), 1);
+        assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+
+        let budget = sink.spend_budget().expect("spend budget");
+        assert_eq!(budget.reserved_wei(), worst_gas);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+
+        assert!(
+            sink.drain_in_flight_submissions(Duration::from_secs(5)),
+            "drain_in_flight_submissions must complete cleanly"
+        );
+        assert_eq!(sink.in_flight_http_count(), 0);
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+        assert_eq!(relay.request_count(), 1);
+
+        let active = sink
+            .active_order(&cand.logical_replacement_uuid)
+            .expect("accepted wave must be recorded in active_orders");
+        assert!(!active.remote_order_unknown);
+        assert_eq!(active.nonce, 7);
+        assert_eq!(Some(active.signed_tx_hash), disp.signed_tx_hash);
+        assert_eq!(
+            sink.stored_submission_context(&cand.logical_replacement_uuid),
+            Some(ctx)
+        );
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.committed_wei(), worst_gas);
+        assert_eq!(budget.remaining_wei(), initial_remaining - worst_gas);
+        assert_eq!(followup.snapshot().total_submitted, 1);
+        assert_eq!(followup.cumulative_committed_spend_wei(), worst_gas);
+    }
+
+    #[test]
+    fn c10_nonblocking_http_dispatch_finalizes_definite_rejection_and_refunds_budget_and_nonce() {
+        let now_ms = 1_798_002_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let cand = sample_candidate("c10:nb:reject400:w1", 201, now_ms);
+        let initial_remaining = U256::from(50_000_000_000_000_000u128);
+        let relay = DelayedMockRelay::start(
+            Duration::from_millis(150),
+            DelayedRelayResponse::Reject400,
+        );
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let (sink, followup) = build_live_nonblocking_test_sink(
+            relay.url.clone(),
+            now_ms,
+            cand.target_block,
+            11,
+            initial_remaining,
+            5_000,
+            Arc::clone(&hook_calls),
+        );
+
+        let started = Instant::now();
+        let disp = sink.submit_wave_with_context(&cand, &SubmissionContext::default(), &clock);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "non-blocking dispatch must return < 30ms (took {:?})",
+            elapsed
+        );
+        assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+        assert!(disp.signed_tx_hash.is_some());
+        assert_eq!(disp.first_wave_ready_at_ms, Some(now_ms));
+
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+        assert_eq!(relay.request_count(), 1);
+        assert!(
+            sink.active_order(&cand.logical_replacement_uuid).is_none(),
+            "definite HTTP 400 rejection must NOT record an active order"
+        );
+        assert!(
+            sink.stored_submission_context(&cand.logical_replacement_uuid)
+                .is_none(),
+            "definite HTTP 400 rejection with no prior active order must clear stored context"
+        );
+
+        let budget = sink.spend_budget().expect("spend budget");
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(
+            budget.remaining_wei(),
+            initial_remaining,
+            "definite HTTP 400 rejection must refund atomic spend budget"
+        );
+        assert_eq!(followup.snapshot().total_submitted, 0);
+
+        // Nonce 11 must have been released via `on_tx_dropped` for safe reuse.
+        let next_cand = sample_candidate("c10:nb:reject400:next", 202, now_ms);
+        let reused = sink
+            .allocate_nonce_for_candidate(&next_cand)
+            .expect("allocate nonce after definite rejection");
+        assert_eq!(reused, 11, "dropped nonce 11 must be reclaimed on definite 400");
+    }
+
+    #[test]
+    fn c10_nonblocking_http_dispatch_finalizes_timeout_and_5xx_as_remote_order_unknown() {
+        let now_ms = 1_798_003_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+
+        // Subcase A: HTTP timeout after dispatch -> RemoteOrderUnknown, budget committed, nonce preserved.
+        {
+            let cand = sample_candidate("c10:nb:timeout:w1", 301, now_ms);
+            let worst_gas = U256::from(cand.gas_limit)
+                .saturating_mul(U256::from(cand.max_fee_per_gas_wei));
+            let initial_remaining = U256::from(50_000_000_000_000_000u128);
+            let relay = DelayedMockRelay::start(
+                Duration::from_millis(400),
+                DelayedRelayResponse::Accept200,
+            );
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let (sink, followup) = build_live_nonblocking_test_sink(
+                relay.url.clone(),
+                now_ms,
+                cand.target_block,
+                20,
+                initial_remaining,
+                120,
+                Arc::clone(&hook_calls),
+            );
+
+            let started = Instant::now();
+            let disp = sink.submit_wave_with_context(&cand, &SubmissionContext::default(), &clock);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(30),
+                "timeout case must return < 30ms (took {:?})",
+                elapsed
+            );
+            assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+            assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+            assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+
+            let active = sink
+                .active_order(&cand.logical_replacement_uuid)
+                .expect("HTTP timeout MUST retain active order as RemoteOrderUnknown");
+            assert!(active.remote_order_unknown);
+            assert_eq!(active.nonce, 20);
+            let budget = sink.spend_budget().expect("budget");
+            assert_eq!(budget.committed_wei(), worst_gas);
+            assert_eq!(budget.reserved_wei(), U256::ZERO);
+            assert_eq!(followup.snapshot().total_submitted, 1);
+
+            let next_cand = sample_candidate("c10:nb:timeout:next", 302, now_ms);
+            assert_eq!(
+                sink.allocate_nonce_for_candidate(&next_cand)
+                    .expect("next nonce"),
+                21,
+                "nonce 20 MUST NOT be recycled on RemoteOrderUnknown timeout"
+            );
+        }
+
+        // Subcase B: HTTP 503 after dispatch -> RemoteOrderUnknown, budget committed, nonce preserved.
+        {
+            let cand = sample_candidate("c10:nb:http503:w1", 303, now_ms);
+            let worst_gas = U256::from(cand.gas_limit)
+                .saturating_mul(U256::from(cand.max_fee_per_gas_wei));
+            let initial_remaining = U256::from(50_000_000_000_000_000u128);
+            let relay = DelayedMockRelay::start(
+                Duration::from_millis(120),
+                DelayedRelayResponse::ServerError503,
+            );
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let (sink, followup) = build_live_nonblocking_test_sink(
+                relay.url.clone(),
+                now_ms,
+                cand.target_block,
+                30,
+                initial_remaining,
+                5_000,
+                Arc::clone(&hook_calls),
+            );
+
+            let started = Instant::now();
+            let disp = sink.submit_wave_with_context(&cand, &SubmissionContext::default(), &clock);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(30),
+                "503 case must return < 30ms (took {:?})",
+                elapsed
+            );
+            assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+            assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+            assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+
+            let active = sink
+                .active_order(&cand.logical_replacement_uuid)
+                .expect("HTTP 503 MUST retain active order as RemoteOrderUnknown");
+            assert!(active.remote_order_unknown);
+            assert_eq!(active.nonce, 30);
+            let budget = sink.spend_budget().expect("budget");
+            assert_eq!(budget.committed_wei(), worst_gas);
+            assert_eq!(budget.reserved_wei(), U256::ZERO);
+            assert_eq!(followup.snapshot().total_submitted, 1);
+
+            let next_cand = sample_candidate("c10:nb:http503:next", 304, now_ms);
+            assert_eq!(
+                sink.allocate_nonce_for_candidate(&next_cand)
+                    .expect("next nonce"),
+                31,
+                "nonce 30 MUST NOT be recycled on RemoteOrderUnknown 503"
+            );
+        }
+    }
+
+    #[test]
+    fn c10_nonblocking_http_dispatch_queue_saturation_and_sync_fail_closed() {
+        let now_ms = 1_798_004_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let cand1 = sample_candidate("c10:nb:cap:w1", 401, now_ms);
+        let cand2 = sample_candidate("c10:nb:cap:w2", 402, now_ms);
+        let cand3 = sample_candidate("c10:nb:cap:w3", 403, now_ms);
+        let initial_remaining = U256::from(50_000_000_000_000_000u128);
+        let relay = DelayedMockRelay::start(
+            Duration::from_millis(250),
+            DelayedRelayResponse::Accept200,
+        );
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            relay.url.clone(),
+            now_ms,
+            cand1.target_block,
+            40,
+            initial_remaining,
+            5_000,
+            Arc::clone(&hook_calls),
+        );
+        let sink = sink.with_async_dispatch_capacity(1);
+
+        // 1. Stale quote fails synchronously before spawning HTTP and does not consume permit.
+        let mut stale = cand1.clone();
+        stale.quote_expiry_ms = now_ms;
+        let stale_disp = sink.submit_wave_with_context(&stale, &SubmissionContext::default(), &clock);
+        assert_eq!(stale_disp.kind, WaveDispositionKind::RejectedStaleQuote);
+        assert_eq!(sink.in_flight_http_count(), 0);
+
+        // 2. First live wave acquires the single permit and returns < 30ms.
+        let t0 = Instant::now();
+        let d1 = sink.submit_wave_with_context(&cand1, &SubmissionContext::default(), &clock);
+        assert!(t0.elapsed() < Duration::from_millis(30));
+        assert_eq!(d1.kind, WaveDispositionKind::Submitted);
+        assert_eq!(sink.in_flight_http_count(), 1);
+
+        // 3. Second concurrent wave fails closed synchronously with `submitter_io_queue_full`!
+        let d2 = sink.submit_wave_with_context(&cand2, &SubmissionContext::default(), &clock);
+        assert_eq!(d2.kind, WaveDispositionKind::ChannelError);
+        assert_eq!(d2.reason.as_deref(), Some("submitter_io_queue_full"));
+        assert!(d2.signed_tx_hash.is_none());
+
+        // 4. After drain releases the permit, wave 3 dispatches cleanly with nonce 41 (no gap from d2).
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+
+        let d3 = sink.submit_wave_with_context(&cand3, &SubmissionContext::default(), &clock);
+        assert_eq!(d3.kind, WaveDispositionKind::Submitted);
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            sink.active_order(&cand3.logical_replacement_uuid)
+                .expect("cand3 active")
+                .nonce,
+            41
         );
     }
 }

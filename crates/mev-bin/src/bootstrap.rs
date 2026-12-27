@@ -105,7 +105,7 @@ use mev_submitter::safety::{
     assert_canonical_coinbase_tipper_deployed, assert_pending_bounded_live_session,
     canonical_coinbase_tipper_codehash, validate_live_envelope, BoundedLiveSessionBounds,
     BoundedLiveSessionMarker, LiveBroadcastSafetyInput, LiveSafetyRuntimeState,
-    AUTHORIZED_MAX_WALLET_WEI,
+    SessionSpendBudget, AUTHORIZED_MAX_WALLET_WEI,
 };
 use mev_submitter::{
     assert_channel_endpoint_allowed, derive_signer_address, BuilderEndpointConfig,
@@ -1474,26 +1474,24 @@ pub fn load_or_init_bounded_session_state(
     })
 }
 
-/// Wraps [`LiveMultiChannelWaveSink`] to mirror live `SessionSpendBudget` commits/reservations
-/// back into `bounded-session-state.json` (mode `0600`) after every submission and on drop (`P0-12`).
-struct PersistingBoundedSessionWaveSink {
-    inner: LiveMultiChannelWaveSink,
+struct BoundedSessionSpendPersister {
+    budget: Option<SessionSpendBudget>,
     state_path: PathBuf,
     session_id: String,
     initial_bounds: BoundedLiveSessionBounds,
     last_persisted_spent_wei: Mutex<U256>,
 }
 
-impl PersistingBoundedSessionWaveSink {
+impl BoundedSessionSpendPersister {
     fn new(
-        inner: LiveMultiChannelWaveSink,
+        budget: Option<SessionSpendBudget>,
         state_path: PathBuf,
         session_id: String,
         initial_bounds: BoundedLiveSessionBounds,
     ) -> Self {
         let initial_spent = initial_bounds.cumulative_spent_wei;
         Self {
-            inner,
+            budget,
             state_path,
             session_id,
             initial_bounds,
@@ -1501,10 +1499,14 @@ impl PersistingBoundedSessionWaveSink {
         }
     }
 
-    fn sync_spend_state(&self) {
-        let Some(budget) = self.inner.spend_budget() else {
+    fn sync_spend_state_with_budget(&self, budget: Option<&SessionSpendBudget>) {
+        let Some(budget) = budget.or(self.budget.as_ref()) else {
             return;
         };
+        let mut last = self
+            .last_persisted_spent_wei
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // Fail-closed accounting: include both committed and in-flight reserved spend so an
         // abrupt restart NEVER under-counts cumulative spend.
         let total_spent = self
@@ -1512,10 +1514,6 @@ impl PersistingBoundedSessionWaveSink {
             .cumulative_spent_wei
             .saturating_add(budget.committed_wei())
             .saturating_add(budget.reserved_wei());
-        let mut last = self
-            .last_persisted_spent_wei
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         if total_spent > *last {
             let state = PersistedBoundedSessionState {
                 session_id: self.session_id.clone(),
@@ -1528,10 +1526,52 @@ impl PersistingBoundedSessionWaveSink {
             }
         }
     }
+
+    fn sync_spend_state(&self) {
+        self.sync_spend_state_with_budget(None);
+    }
+}
+
+/// Wraps [`LiveMultiChannelWaveSink`] to mirror live `SessionSpendBudget` commits/reservations
+/// back into `bounded-session-state.json` (mode `0600`) after every submission, on async HTTP
+/// finalization (`mev-submitter-io`), and on drop after draining in-flight HTTP tasks (`P0-12`).
+struct PersistingBoundedSessionWaveSink {
+    inner: LiveMultiChannelWaveSink,
+    persister: Arc<BoundedSessionSpendPersister>,
+}
+
+impl PersistingBoundedSessionWaveSink {
+    fn new(
+        inner: LiveMultiChannelWaveSink,
+        state_path: PathBuf,
+        session_id: String,
+        initial_bounds: BoundedLiveSessionBounds,
+    ) -> Self {
+        let persister = Arc::new(BoundedSessionSpendPersister::new(
+            inner.spend_budget(),
+            state_path,
+            session_id,
+            initial_bounds,
+        ));
+        let hook_persister = Arc::clone(&persister);
+        let inner = inner.with_async_finalize_hook(Arc::new(move || {
+            hook_persister.sync_spend_state();
+        }));
+        Self { inner, persister }
+    }
+
+    fn sync_spend_state(&self) {
+        let live_budget = self.inner.spend_budget();
+        self.persister
+            .sync_spend_state_with_budget(live_budget.as_ref());
+    }
 }
 
 impl Drop for PersistingBoundedSessionWaveSink {
     fn drop(&mut self) {
+        let _ = self
+            .inner
+            .drain_in_flight_submissions(Duration::from_secs(5));
         self.sync_spend_state();
     }
 }
@@ -1567,7 +1607,9 @@ impl WaveSink for PersistingBoundedSessionWaveSink {
         clock: &dyn RuntimeClock,
     ) -> WaveDisposition {
         let disp = self.inner.submit_wave_with_context(candidate, ctx, clock);
-        self.sync_spend_state();
+        if !self.inner.is_nonblocking_http_dispatch() {
+            self.sync_spend_state();
+        }
         disp
     }
 
@@ -2362,7 +2404,8 @@ pub fn build_production_wave_sink_with_env(
         .with_signer_private_key(signer_pk)
         .with_quote_validator(validator)
         .with_safety_state(safety_state)
-        .with_followup(followup);
+        .with_followup(followup)
+        .with_nonblocking_http_dispatch(true);
     sink.sync_onchain_nonce(pending_nonce)?;
 
     let wired_channels = sink.enabled_channels();
@@ -11780,6 +11823,410 @@ mod tests {
             .expect("allocate next nonce after confirm");
         assert_eq!(next_nonce, 8);
         dyn_sink.on_tx_dropped(8);
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c10_persisting_bounded_session_wave_sink_nonblocking_returns_fast_preserves_context_and_persists_on_drain(
+    ) {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        #[derive(Clone)]
+        struct SlowCapturedRequest {
+            headers: BTreeMap<String, String>,
+            body: String,
+        }
+
+        struct SlowCaptureMockRelay {
+            url: String,
+            captured: Arc<Mutex<Vec<SlowCapturedRequest>>>,
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl SlowCaptureMockRelay {
+            fn start(delay: Duration) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock relay");
+                let addr = listener.local_addr().expect("local_addr");
+                listener.set_nonblocking(true).expect("set_nonblocking");
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                let captured_bg = Arc::clone(&captured);
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+
+                let handle = std::thread::spawn(move || {
+                    let mut workers = Vec::new();
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let cap_w = Arc::clone(&captured_bg);
+                                let stop_w = Arc::clone(&stop_bg);
+                                workers.push(std::thread::spawn(move || {
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut buf = Vec::new();
+                                    let mut chunk = [0u8; 4096];
+                                    let mut header_end = None;
+                                    let mut content_len = 0usize;
+                                    let mut headers = BTreeMap::new();
+                                    loop {
+                                        match stream.read(&mut chunk) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                buf.extend_from_slice(&chunk[..n]);
+                                                if header_end.is_none() {
+                                                    if let Some(pos) =
+                                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                                    {
+                                                        header_end = Some(pos + 4);
+                                                        let hdr_str =
+                                                            String::from_utf8_lossy(&buf[..pos]);
+                                                        for line in hdr_str.lines().skip(1) {
+                                                            if let Some((k, v)) =
+                                                                line.split_once(':')
+                                                            {
+                                                                let kl =
+                                                                    k.trim().to_ascii_lowercase();
+                                                                let vt = v.trim().to_string();
+                                                                if kl == "content-length" {
+                                                                    content_len = vt
+                                                                        .parse::<usize>()
+                                                                        .unwrap_or(0);
+                                                                }
+                                                                headers.insert(kl, vt);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(hend) = header_end {
+                                                    if buf.len() >= hend + content_len {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    let body_slice = header_end
+                                        .map(|h| &buf[h..buf.len().min(h + content_len)])
+                                        .unwrap_or(&[]);
+                                    let body = String::from_utf8_lossy(body_slice).into_owned();
+                                    let req_id = serde_json::from_str::<Value>(&body)
+                                        .ok()
+                                        .and_then(|v| v.get("id").and_then(Value::as_i64))
+                                        .unwrap_or(1);
+                                    cap_w
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .push(SlowCapturedRequest { headers, body });
+
+                                    let started = Instant::now();
+                                    while started.elapsed() < delay
+                                        && !stop_w.load(Ordering::Acquire)
+                                    {
+                                        let rem = delay.saturating_sub(started.elapsed());
+                                        std::thread::sleep(rem.min(Duration::from_millis(10)));
+                                    }
+                                    if stop_w.load(Ordering::Acquire) {
+                                        return;
+                                    }
+
+                                    let resp_body = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {
+                                            "bundleHash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+                                        }
+                                    })
+                                    .to_string();
+                                    let http = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        resp_body.len(),
+                                        resp_body
+                                    );
+                                    let _ = stream.write_all(http.as_bytes());
+                                    let _ = stream.flush();
+                                }));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                });
+
+                Self {
+                    url: format!("http://{addr}"),
+                    captured,
+                    stop,
+                    handle: Some(handle),
+                }
+            }
+
+            fn requests(&self) -> Vec<SlowCapturedRequest> {
+                self.captured
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            }
+        }
+
+        impl Drop for SlowCaptureMockRelay {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let owner = derive_signer_address(anvil0_pk).expect("derive owner");
+        let now_ms = 1_798_005_500_000u64;
+        let target_block = 26_708_720u64;
+        let clock = mev_contracts::VirtualClock::new(now_ms);
+
+        let relay_delay = Duration::from_millis(250);
+        let builder_srv = SlowCaptureMockRelay::start(relay_delay);
+        let mev_share_srv = SlowCaptureMockRelay::start(relay_delay);
+        let mev_blocker_srv = SlowCaptureMockRelay::start(Duration::from_millis(10));
+
+        let run_dir = make_unique_temp_dir("c10_persisting_nonblocking");
+        let state_path = bounded_session_state_path(&run_dir);
+        let initial_bounds = BoundedLiveSessionBounds {
+            first_target_block: target_block,
+            last_target_block: target_block + 9,
+            cumulative_spent_wei: U256::from(1_000_000_000_000_000u128),
+        };
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-c10-nb".to_string(),
+                start_block: initial_bounds.first_target_block,
+                end_block: initial_bounds.last_target_block,
+                cumulative_spent_wei: initial_bounds.cumulative_spent_wei.to_string(),
+            },
+        )
+        .expect("init persisted session state");
+
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(200_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: false,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: run_dir.to_string_lossy().into_owned(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let safety_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: owner_balance,
+            max_wallet_wei: Some(AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(BoundedLiveSessionMarker {
+                session_id: "sess-c10-nb".to_string(),
+                max_blocks: 10,
+                max_spend_wei: U256::from(100_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 600_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(initial_bounds.clone()),
+            coinbase_tipper_bytecode: mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(U256::from(99_000_000_000_000_000u128)),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+
+        let routes = vec![
+            ChannelRouteConfig::builder_bundle(vec![BuilderEndpointConfig::flashbots(
+                builder_srv.url.clone(),
+            )]),
+            ChannelRouteConfig::mev_share(mev_share_srv.url.clone()),
+            ChannelRouteConfig::mev_blocker(
+                mev_blocker_srv.url.clone(),
+                None,
+                MevBlockerWireMode::SendBundle,
+            ),
+        ];
+
+        let inner = LiveMultiChannelWaveSink::new_multi_channel(routes, safety_cfg.clone())
+            .expect("construct multi-channel live sink")
+            .with_signer_private_key(anvil0_pk)
+            .with_allow_localhost_for_tests(true)
+            .with_followup(Arc::new(SubmissionFollowup::new(
+                CircuitBreakerConfig::default(),
+                Some(owner_balance),
+            )))
+            .with_safety_state(safety_state)
+            .with_nonblocking_http_dispatch(true);
+        inner.sync_onchain_nonce(7).expect("sync nonce");
+
+        let persisting = PersistingBoundedSessionWaveSink::new(
+            inner,
+            state_path.clone(),
+            "sess-c10-nb".to_string(),
+            initial_bounds.clone(),
+        );
+
+        let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc, 0xdd]);
+        let victim_raw_hex = format!("0x{}", hex::encode(&victim_raw));
+        let victim_hash = B256::repeat_byte(0xef);
+        let victim_hash_hex = format!("{victim_hash:#x}");
+        let explicit_ctx = SubmissionContext {
+            victim_raw_txs: vec![victim_raw],
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
+            requires_victim_context: true,
+        };
+
+        let cand1 = WaveCandidate {
+            stream_name: "mev-share".to_string(),
+            connection_epoch: 1,
+            seq: 101,
+            target_block,
+            parent_block: target_block - 1,
+            head_hash: B256::repeat_byte(0x55),
+            graph_generation: 1,
+            execution_epoch: 1,
+            logical_replacement_uuid: "c10:persisting:nb:w1".to_string(),
+            cancel_gen: 0,
+            revision: 1,
+            wave_index: 0,
+            edge_ids: vec!["e1".to_string(), "e2".to_string()],
+            executor_address: safety_cfg.executor_address,
+            profit_token: WETH_ADDRESS,
+            gross_profit_wei: U256::from(20_000_000_000_000_000u128),
+            net_profit_wei: U256::from(5_000_000_000_000_000u128),
+            coinbase_bid_wei: U256::from(14_000_000_000_000_000u128),
+            gas_limit: 250_000,
+            max_fee_per_gas_wei: 20_000_000_000,
+            max_priority_fee_per_gas_wei: 1_000_000_000,
+            nonce: 0,
+            calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            pinned_venue_versions: Vec::new(),
+            shared_state_versions: Vec::new(),
+            quote_expiry_ms: now_ms + 10_000,
+            frame_deadline_ms: now_ms + 10_000,
+            received_at_ms: now_ms,
+            eval_started_at_ms: now_ms,
+        };
+        let worst_gas_per_wave = U256::from(cand1.gas_limit)
+            .saturating_mul(U256::from(cand1.max_fee_per_gas_wei));
+
+        // 1. Wave 1 returns < 30ms through `&dyn WaveSink` against 250ms mock relays!
+        {
+            let dyn_sink: &dyn WaveSink = &persisting;
+            let started = Instant::now();
+            let disp1 = dyn_sink.submit_wave_with_context(&cand1, &explicit_ctx, &clock);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(30),
+                "C10: non-blocking PersistingBoundedSessionWaveSink must return < 30ms against 250ms relay (took {:?})",
+                elapsed
+            );
+            assert_eq!(disp1.kind, WaveDispositionKind::Submitted);
+            assert_eq!(disp1.first_wave_ready_at_ms, Some(now_ms));
+            assert!(disp1.signed_tx_hash.is_some());
+            assert!(disp1.submission_id.is_some());
+            assert_eq!(persisting.inner.in_flight_http_count(), 1);
+            assert_eq!(
+                persisting
+                    .inner
+                    .stored_submission_context(&cand1.logical_replacement_uuid),
+                Some(explicit_ctx.clone())
+            );
+        }
+
+        // 2. After explicit drain, `on_async_finalize` has persisted updated spend state!
+        assert!(
+            persisting
+                .inner
+                .drain_in_flight_submissions(Duration::from_secs(5)),
+            "drain_in_flight_submissions must wait for 250ms relays"
+        );
+        let b_reqs = builder_srv.requests();
+        let ms_reqs = mev_share_srv.requests();
+        assert_eq!(b_reqs.len(), 1);
+        assert_eq!(ms_reqs.len(), 1);
+        assert!(mev_blocker_srv.requests().is_empty());
+        assert!(b_reqs[0].body.contains(&victim_raw_hex));
+        assert!(
+            ms_reqs[0].body.contains(&victim_hash_hex)
+                && ms_reqs[0].headers.contains_key("x-flashbots-signature")
+        );
+        assert_eq!(
+            persisting
+                .inner
+                .stored_submission_context(&cand1.logical_replacement_uuid),
+            Some(explicit_ctx.clone())
+        );
+
+        let persisted_after_w1: PersistedBoundedSessionState = serde_json::from_str(
+            &fs::read_to_string(&state_path).expect("read state after w1 drain"),
+        )
+        .expect("parse state after w1");
+        let spent_after_w1 =
+            U256::from_str_radix(&persisted_after_w1.cumulative_spent_wei, 10).expect("u256");
+        assert_eq!(
+            spent_after_w1,
+            initial_bounds.cumulative_spent_wei + worst_gas_per_wave,
+            "on_async_finalize must persist exact committed spend after wave 1 settles"
+        );
+
+        // 3. Wave 2 returns < 30ms; dropping `persisting` drains cleanly and persists final spend!
+        let mut cand2 = cand1.clone();
+        cand2.seq = 102;
+        cand2.logical_replacement_uuid = "c10:persisting:nb:w2".to_string();
+        {
+            let dyn_sink: &dyn WaveSink = &persisting;
+            let started = Instant::now();
+            let disp2 = dyn_sink.submit_wave_with_context(&cand2, &explicit_ctx, &clock);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(30),
+                "wave 2 must also return < 30ms (took {:?})",
+                elapsed
+            );
+            assert_eq!(disp2.kind, WaveDispositionKind::Submitted);
+        }
+        drop(persisting);
+
+        assert_eq!(builder_srv.requests().len(), 2);
+        assert_eq!(mev_share_srv.requests().len(), 2);
+        let persisted_final: PersistedBoundedSessionState = serde_json::from_str(
+            &fs::read_to_string(&state_path).expect("read final state after Drop"),
+        )
+        .expect("parse final state");
+        let spent_final =
+            U256::from_str_radix(&persisted_final.cumulative_spent_wei, 10).expect("u256");
+        assert_eq!(
+            spent_final,
+            initial_bounds.cumulative_spent_wei + worst_gas_per_wave + worst_gas_per_wave,
+            "PersistingBoundedSessionWaveSink::Drop must drain in-flight HTTP and persist final spend"
+        );
 
         let _ = fs::remove_dir_all(&run_dir);
     }
