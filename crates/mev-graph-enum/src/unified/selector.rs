@@ -1,6 +1,7 @@
-//! Stage 4 Unified 28-Seat Selector (`UnifiedSeatSelector`) with R-24 dual-sided min-depth
-//! capacity valuation, independent 4-hop bucket ranking, reject-cache filtering, and post-dedup
-//! Seat #1 incumbent preservation.
+//! Stage 4 Unified 28-Seat Selector (`UnifiedSeatSelector`) under `D1-F` (Capacity & Depth
+//! Zero-Influence Invariant): pure-spread ranking, independent 4-hop bucket ranking, pure-spread
+//! short-hop protection floors, reject-cache filtering, and post-dedup Seat #1 incumbent
+//! preservation (ZERO single-sided/two-sided capacity or `depth_score` ranking!).
 //!
 //! `#![forbid(unsafe_code)]`; ZERO runtime `.unwrap()`/`.expect()`.
 
@@ -10,9 +11,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alloy_primitives::{Address, U256};
 use mev_contracts::recording_facts::RecordedEnumCandidateFact;
+use num_bigint::BigUint;
 
 use crate::closure::{
-    canonical_cycle_route_key, select_r3a_seats, R3aFilterReason, R3aSeatCandidateInput,
+    canonical_cycle_route_key, default_pure_three_hop_floor, default_pure_two_hop_floor,
+    select_r3a_seats_with_pure_hop_floors, R3aFilterReason, R3aSeatCandidateInput,
     R3aSeatSelectionConfig,
 };
 pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
@@ -80,8 +83,9 @@ pub struct UnifiedSeatSelectionRequest<'a> {
     pub distinct_scan_cap: usize,
     pub multi_cycle_packing_enabled: bool,
     pub requested_fine_top_k: Option<usize>,
-    /// Retained for source compatibility; R-24 two-sided `min(in_weth, out_weth) * min(depth_score)`
-    /// capacity valuation is ALWAYS enforced unconditionally inside `econ_rules::prepare_r3a_seat_selection` (`D3`).
+    /// Retired under `D1-F` (replaces `R-24`): retained solely for struct/source compatibility
+    /// and unconditionally ignored — has **ZERO effect** on candidate filtering, tie-breaking,
+    /// seat admission, or ordering.
     pub use_two_sided_capacity: bool,
 }
 
@@ -111,10 +115,27 @@ impl UnifiedSeatSelectionResult {
 pub struct UnifiedSeatSelector;
 
 impl UnifiedSeatSelector {
-    /// Buckets enumerated cycles (independent 4-hop bucket), scores capacities with R-24
-    /// two-sided min-depth valuation, preserves/synthesizes Seat #1 incumbents post-dedup,
-    /// and selects up to `max_cycles` (28) R3a seats.
+    /// Buckets enumerated cycles (independent 4-hop bucket), preserves/synthesizes Seat #1
+    /// incumbents post-dedup, and selects up to `max_cycles` (28) R3a seats strictly by pure
+    /// spread + pure short-hop floors under `D1-F` (ZERO capacity or depth ranking!).
     pub fn select(req: &UnifiedSeatSelectionRequest<'_>) -> UnifiedSeatSelectionResult {
+        Self::select_with_pure_hop_floors(
+            req,
+            default_pure_two_hop_floor(req.max_cycles),
+            default_pure_three_hop_floor(req.max_cycles),
+        )
+    }
+
+    /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
+    /// pure-hop floors (ZERO capacity/depth influence; used for deterministic A/B verification).
+    pub fn select_with_pure_hop_floors(
+        req: &UnifiedSeatSelectionRequest<'_>,
+        two_hop_floor: usize,
+        three_hop_floor: usize,
+    ) -> UnifiedSeatSelectionResult {
+        // D1-F: retired compatibility flag unconditionally ignored (ZERO effect).
+        let _ = req.use_two_sided_capacity;
+
         let raw_cycles: Vec<EnumeratedCycleCandidate> = req
             .cycles
             .iter()
@@ -127,28 +148,13 @@ impl UnifiedSeatSelector {
         };
         let ranked_candidates = bucket_and_rank_enumerated_cycles(raw_cycles, scan_cap);
 
-        let merged_marks_owned;
-        let seat_marks: &BTreeMap<Address, TokenMarkRate> = if req.extra_marks.is_empty() {
-            req.token_marks
-        } else {
-            let mut merged = req.token_marks.clone();
-            for (&addr, rate) in req.extra_marks {
-                merged.entry(addr).or_insert_with(|| rate.clone());
-            }
-            merged_marks_owned = merged;
-            &merged_marks_owned
-        };
-
-        // `prepare_r3a_seat_selection` unconditionally enforces mandatory R-24 two-sided
-        // min-depth capacity valuation (`D3`) on both ranked candidates and synthesized incumbents.
-        let _ = req.use_two_sided_capacity;
         let prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
             ranked_candidates: &ranked_candidates,
             pre_filter_reasons: &[],
             index: req.index,
             active_quotes: req.active_quotes,
             base_quotes: req.base_quotes,
-            token_marks: seat_marks,
+            token_marks: req.token_marks,
             weth_address: req.weth_address,
             disabled_edge_ids: req.disabled_edge_ids,
             rejected_pool_instance_keys: req.rejected_pool_instance_keys,
@@ -160,6 +166,7 @@ impl UnifiedSeatSelector {
             requested_fine_top_k: req.requested_fine_top_k,
         });
 
+        let zero_cap = BigUint::from(0u32);
         let seat_inputs: Vec<R3aSeatCandidateInput> = prep
             .candidates
             .iter()
@@ -167,7 +174,7 @@ impl UnifiedSeatSelector {
                 edge_ids: c.edge_ids.clone(),
                 pool_set_key: c.pool_set_key.clone(),
                 spread_bps: c.spread_bps,
-                capacity_weth: c.capacity_weth.clone(),
+                capacity_weth: zero_cap.clone(),
                 pre_filter_reason: c.pre_filter_reason.map(to_closure_filter_reason),
             })
             .collect();
@@ -178,18 +185,20 @@ impl UnifiedSeatSelector {
                 edge_ids: c.edge_ids.clone(),
                 pool_set_key: c.pool_set_key.clone(),
                 spread_bps: c.spread_bps,
-                capacity_weth: c.capacity_weth.clone(),
+                capacity_weth: zero_cap.clone(),
                 pre_filter_reason: None,
             });
-        let seat_out = select_r3a_seats(
+        let seat_out = select_r3a_seats_with_pure_hop_floors(
             &seat_inputs,
             &R3aSeatSelectionConfig {
                 max_cycles: prep.max_cycles,
                 distinct_scan_cap: prep.distinct_scan_cap,
-                has_capacity: prep.has_capacity,
+                has_capacity: false,
                 incumbent_route_keys: prep.incumbent_route_keys.clone(),
                 synthesized_incumbent: synth,
             },
+            two_hop_floor,
+            three_hop_floor,
         );
         let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
             .filter_reasons
@@ -225,131 +234,165 @@ impl UnifiedSeatSelector {
 mod tests {
     use super::*;
     use crate::econ_rules::EdgeTopologyRecord;
-    use crate::unified::table::u256_to_biguint;
-    use num_bigint::BigUint;
 
     #[test]
-    fn r24_two_sided_capacity_zeroes_marked_sub_wei_dust_legs_never_falls_back_to_deep_side() {
+    fn d1_f_selector_ignores_use_two_sided_capacity_depth_score_and_marks() {
         let weth = Address::repeat_byte(0xc0);
-        let tok_marked_dust = Address::repeat_byte(0xd1);
-        let tok_marked_dust_2 = Address::repeat_byte(0xd2);
-        let tok_unmarked = Address::repeat_byte(0xe1);
+        let tok_a = Address::repeat_byte(0xd1);
+        let tok_b = Address::repeat_byte(0xd2);
 
-        // Mark rate: 1 unit of dust token = 1 / 1_000_000 WETH wei, so amt=100 floor-converts to Some(0)!
-        let tiny_mark = TokenMarkRate {
-            num: BigUint::from(1u64),
-            den: BigUint::from(1_000_000u64),
+        let build_index = |d1: Option<f64>, d2: Option<f64>| {
+            EdgeTopologyIndex::from_records(vec![
+                EdgeTopologyRecord {
+                    edge_id: "e1_a".into(),
+                    instance_key: "pool-1".into(),
+                    token_in: weth,
+                    token_out: tok_a,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec!["pool-1".into()],
+                    conflict_resources: vec!["pool-1".into()],
+                    depth_score: d1,
+                },
+                EdgeTopologyRecord {
+                    edge_id: "e1_b".into(),
+                    instance_key: "pool-2".into(),
+                    token_in: tok_a,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec!["pool-2".into()],
+                    conflict_resources: vec!["pool-2".into()],
+                    depth_score: d1,
+                },
+                EdgeTopologyRecord {
+                    edge_id: "e2_a".into(),
+                    instance_key: "pool-3".into(),
+                    token_in: weth,
+                    token_out: tok_b,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec!["pool-3".into()],
+                    conflict_resources: vec!["pool-3".into()],
+                    depth_score: d2,
+                },
+                EdgeTopologyRecord {
+                    edge_id: "e2_b".into(),
+                    instance_key: "pool-4".into(),
+                    token_in: tok_b,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec!["pool-4".into()],
+                    conflict_resources: vec!["pool-4".into()],
+                    depth_score: d2,
+                },
+            ])
         };
-        let mut marks = BTreeMap::new();
-        marks.insert(tok_marked_dust, tiny_mark.clone());
-        marks.insert(tok_marked_dust_2, tiny_mark);
 
-        let edges = vec![
-            EdgeTopologyRecord {
-                edge_id: "leg-in-deep-out-dust".to_string(),
-                instance_key: "pool-1".to_string(),
-                token_in: weth,
-                token_out: tok_marked_dust,
-                conversion: true,
-                leaves_standing_position: false,
-                resources: vec!["pool-1".to_string()],
-                conflict_resources: vec!["pool-1".to_string()],
-                depth_score: Some(10.0),
+        let cycles = vec![
+            UnifiedEnumCycle {
+                edge_slots: vec![0, 1],
+                edge_ids: vec!["e1_a".into(), "e1_b".into()],
+                hops: 2,
+                spread_num: BigUint::from(105u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 500.0,
             },
-            EdgeTopologyRecord {
-                edge_id: "leg-both-marked-dust".to_string(),
-                instance_key: "pool-2".to_string(),
-                token_in: tok_marked_dust,
-                token_out: tok_marked_dust_2,
-                conversion: true,
-                leaves_standing_position: false,
-                resources: vec!["pool-2".to_string()],
-                conflict_resources: vec!["pool-2".to_string()],
-                depth_score: Some(10.0),
-            },
-            EdgeTopologyRecord {
-                edge_id: "leg-deep-healthy".to_string(),
-                instance_key: "pool-3".to_string(),
-                token_in: weth,
-                token_out: tok_unmarked,
-                conversion: true,
-                leaves_standing_position: false,
-                resources: vec!["pool-3".to_string()],
-                conflict_resources: vec!["pool-3".to_string()],
-                depth_score: Some(5.0),
-            },
-            EdgeTopologyRecord {
-                edge_id: "leg-both-unmarked".to_string(),
-                instance_key: "pool-4".to_string(),
-                token_in: tok_unmarked,
-                token_out: Address::repeat_byte(0xe2),
-                conversion: true,
-                leaves_standing_position: false,
-                resources: vec!["pool-4".to_string()],
-                conflict_resources: vec!["pool-4".to_string()],
-                depth_score: None,
+            UnifiedEnumCycle {
+                edge_slots: vec![2, 3],
+                edge_ids: vec!["e2_a".into(), "e2_b".into()],
+                hops: 2,
+                spread_num: BigUint::from(102u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 200.0,
             },
         ];
-        let index = EdgeTopologyIndex::from_records(edges);
-
-        let deep_weth = U256::from(10_000_000_000_000_000_000u128); // 10 WETH
-        let sub_wei_dust_amt = U256::from(100u64); // 100 * 1 / 1_000_000 == 0 wei (marked Some(0))
 
         let mut quotes = HashMap::new();
-        quotes.insert("leg-in-deep-out-dust".to_string(), (deep_weth, sub_wei_dust_amt));
+        quotes.insert("e1_a".into(), (U256::from(100u64), U256::from(105u64)));
+        quotes.insert("e1_b".into(), (U256::from(105u64), U256::from(105u64)));
         quotes.insert(
-            "leg-both-marked-dust".to_string(),
-            (sub_wei_dust_amt, sub_wei_dust_amt),
+            "e2_a".into(),
+            (
+                U256::from(100_000_000_000_000_000_000u128),
+                U256::from(102_000_000_000_000_000_000u128),
+            ),
         );
-        quotes.insert("leg-deep-healthy".to_string(), (deep_weth, deep_weth));
-        quotes.insert("leg-both-unmarked".to_string(), (deep_weth, deep_weth));
-        let empty_base = HashMap::new();
+        quotes.insert(
+            "e2_b".into(),
+            (
+                U256::from(102_000_000_000_000_000_000u128),
+                U256::from(102_000_000_000_000_000_000u128),
+            ),
+        );
 
-        // Case 1: marked out_weth == Some(0) with deep in_weth -> MUST return 0, NOT fall back to 10 WETH!
-        let cap1 = estimate_cycle_two_sided_capacity_weth(
-            &["leg-in-deep-out-dust".to_string()],
-            &index,
-            &quotes,
-            &empty_base,
-            &marks,
-            weth,
-        );
+        let idx_a = build_index(None, Some(f64::MAX));
+        let idx_b = build_index(Some(f64::MAX), Some(f64::NAN));
+        let mut marks = BTreeMap::new();
+        marks.insert(weth, TokenMarkRate::one());
+        marks.insert(tok_a, TokenMarkRate::one());
+        marks.insert(tok_b, TokenMarkRate::one());
+        let empty_marks = BTreeMap::new();
+
+        // Retired helper always returns 0.
         assert_eq!(
-            cap1,
-            BigUint::from(0u32),
-            "marked sub-wei dust out_weth=Some(0) must cap cycle capacity at 0"
+            estimate_cycle_two_sided_capacity_weth(
+                &["e2_a".into(), "e2_b".into()],
+                &idx_a,
+                &quotes,
+                &HashMap::new(),
+                &marks,
+                weth,
+            ),
+            BigUint::from(0u32)
         );
 
-        // Case 2: marked Some(0)/Some(0) dust leg alongside deep healthy leg -> MUST return 0!
-        let cap2 = estimate_cycle_two_sided_capacity_weth(
-            &[
-                "leg-deep-healthy".to_string(),
-                "leg-both-marked-dust".to_string(),
-            ],
-            &index,
-            &quotes,
-            &empty_base,
-            &marks,
-            weth,
-        );
+        let res_a = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_a,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: 1,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: true,
+        });
+        let res_b = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_b,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &empty_marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: 1,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        });
+
+        // Higher-spread cycle wins Seat #1 regardless of 1e18x larger quote/depth on cycle 2!
+        assert_eq!(res_a.finalized.selected_seats.len(), 1);
         assert_eq!(
-            cap2,
-            BigUint::from(0u32),
-            "marked Some(0)/Some(0) dust leg must NOT be skipped to inherit deep leg's capacity"
+            res_a.finalized.selected_seats[0].edge_ids,
+            vec!["e1_a".to_string(), "e1_b".to_string()]
         );
-
-        // Case 3: genuinely unmarked None/None leg paired with marked deep leg -> skips None leg, keeps 10 WETH * 5!
-        let cap3 = estimate_cycle_two_sided_capacity_weth(
-            &[
-                "leg-deep-healthy".to_string(),
-                "leg-both-unmarked".to_string(),
-            ],
-            &index,
-            &quotes,
-            &empty_base,
-            &marks,
-            weth,
-        );
-        assert_eq!(cap3, u256_to_biguint(deep_weth) * BigUint::from(5u64));
+        assert_eq!(res_a.ranked_candidates, res_b.ranked_candidates);
+        assert_eq!(res_a.finalized, res_b.finalized);
+        assert_eq!(res_a.recorded_facts, res_b.recorded_facts);
     }
 }

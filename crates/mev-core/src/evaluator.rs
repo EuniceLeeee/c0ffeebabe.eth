@@ -5,7 +5,7 @@
 //! - **`BlockScan`, `StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`**:
 //!   `CommittedBlockBundle` (single lock-free `ArcSwap` view) -> `UnifiedEnumTable` ->
 //!   `UnifiedSeedPlanner` (`seeds.rs`) -> `UnifiedEnumKernel` (`closure.rs`) ->
-//!   `UnifiedSeatSelector` (`selector.rs`, Option A R-24 `224 -> 112 -> 28`) ->
+//!   `UnifiedSeatSelector` (`selector.rs`, D1-F pure-spread `224 -> 112 -> 28`) ->
 //!   `BackrunRouteCompiler` + `CycleTemplateCache` (25-thread Single-Flight, 6D invalidation) ->
 //!   `SizingEngine` (`sizing::r3a`: 6-pt coarse + 4-pt fine + `>64 WETH` whale) ->
 //!   `SettlementAndPacker` (`settlement`: `0x16` + REVM verify + `0x17` + Gate 2) ->
@@ -3554,7 +3554,7 @@ pub fn measure_wide_cap_2000_recall_for_target_route(
         distinct_scan_cap: 112,
         multi_cycle_packing_enabled: true,
         requested_fine_top_k: None,
-        use_two_sided_capacity: true,
+        use_two_sided_capacity: false, // D1-F: retired no-op (capacity & depth ranking removed)
     });
 
     let mut rank_in_112: Option<u32> = None;
@@ -5816,7 +5816,7 @@ impl UnifiedOpportunityEvaluator {
             ));
         }
 
-        // Step 4: Unified 28-seat selection (`UnifiedSeatSelector::select`, Option A R-24 `224 -> 112 -> 28`)!
+        // Step 4: Unified 28-seat selection (`UnifiedSeatSelector::select`, D1-F pure-spread `224 -> 112 -> 28`)!
         let empty_marks = BTreeMap::new();
         let empty_rejected = HashSet::new();
         let mut touched_instance_keys = HashSet::new();
@@ -5841,7 +5841,7 @@ impl UnifiedOpportunityEvaluator {
             distinct_scan_cap: self.config.scan_cap,
             multi_cycle_packing_enabled: self.config.multi_cycle_packing_enabled,
             requested_fine_top_k: None,
-            use_two_sided_capacity: true,
+            use_two_sided_capacity: false, // D1-F: retired no-op (capacity & depth ranking removed)
         });
 
         let selected_seats = &seat_res.finalized.selected_seats;

@@ -10,8 +10,8 @@
 //!   final-hop closure pruning (`final_hop_unclosed_pruned`), per-thread reusable
 //!   [`UnifiedWorkerState`], R-21 `< 1 ms` `cancel_flag` abort, R-02 `OwnedSparse` long-tail
 //!   coverage, R-04 4-hop ERC-4626 `allow_protocol_repeats`, and ADR-008 injected `RuntimeClock`;
-//! - [`UnifiedSeatSelector`]: 28-seat R3a selection with R-24 two-sided min-depth capacity
-//!   ranking and post-dedup Seat #1 incumbent preservation.
+//! - [`UnifiedSeatSelector`]: 28-seat R3a selection under `D1-F` pure-spread ranking + pure
+//!   short-hop floors + post-dedup Seat #1 incumbent preservation (ZERO capacity/depth ranking).
 
 #![forbid(unsafe_code)]
 
@@ -590,9 +590,9 @@ mod tests {
     }
 
     #[test]
-    fn r24_two_sided_capacity_penalizes_dust_zombie_pools_and_pins_incumbent() {
+    fn d1_f_pure_spread_selector_ignores_capacity_and_pins_incumbent() {
         let mut base_quotes = HashMap::new();
-        // Real deep pool cycle: 1 WETH <-> 1.01 WETH-equiv, depth 5000
+        // Cycle A: 1 WETH <-> 1.005 WETH-equiv, depth 5000
         base_quotes.insert(
             "deep-1".into(),
             (
@@ -607,7 +607,7 @@ mod tests {
                 U256::from(1_005_000_000_000_000_000u128),
             ),
         );
-        // Dust zombie output pool: probed with 1 WETH in, returns only 100 wei out!
+        // Cycle B: arbitrary tiny/huge raw quote amounts
         base_quotes.insert(
             "zombie-out-1".into(),
             (U256::from(1_000_000_000_000_000_000u128), U256::from(100u64)),
@@ -662,25 +662,17 @@ mod tests {
         })
         .expect("build");
 
-        let cap_deep = estimate_cycle_two_sided_capacity_weth(
-            &["deep-1".into(), "deep-2".into()],
-            table.topology_index(),
-            &HashMap::new(),
-            table.base_quotes(),
-            table.base_marks(),
-            WETH,
-        );
-        let cap_zombie = estimate_cycle_two_sided_capacity_weth(
-            &["zombie-out-1".into(), "zombie-out-2".into()],
-            table.topology_index(),
-            &HashMap::new(),
-            table.base_quotes(),
-            table.base_marks(),
-            WETH,
-        );
-        assert!(
-            cap_deep > &cap_zombie * BigUint::from(1_000_000_000u64),
-            "R-24: deep pool capacity ({cap_deep}) must strictly crush dust-output zombie ({cap_zombie})"
+        // D1-F: retired capacity helper unconditionally returns 0.
+        assert_eq!(
+            estimate_cycle_two_sided_capacity_weth(
+                &["deep-1".into(), "deep-2".into()],
+                table.topology_index(),
+                &HashMap::new(),
+                table.base_quotes(),
+                table.base_marks(),
+                WETH,
+            ),
+            BigUint::from(0u32)
         );
 
         // Verify Seat #1 incumbent synthesis & pinning when incumbent is absent from enumerated list
@@ -709,7 +701,7 @@ mod tests {
             distinct_scan_cap: 112,
             multi_cycle_packing_enabled: true,
             requested_fine_top_k: Some(3),
-            use_two_sided_capacity: true,
+            use_two_sided_capacity: false,
         });
         assert_eq!(sel.finalized.fine_top_k, 28);
         assert_eq!(sel.finalized.incumbent_seat_index, Some(0));
@@ -1569,7 +1561,7 @@ mod tests {
             distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
             multi_cycle_packing_enabled: true,
             requested_fine_top_k: Some(DEFAULT_UNIFIED_MAX_SEATS),
-            use_two_sided_capacity: true,
+            use_two_sided_capacity: false,
         });
         assert_eq!(sel.finalized.selected_seats.len(), DEFAULT_UNIFIED_MAX_SEATS);
 
@@ -2104,18 +2096,16 @@ mod tests {
         assert!(ov_deny.cycles.is_empty());
     }
 
-    /// `D3` Regression Test: `econ_rules::prepare_r3a_seat_selection` unconditionally enforces
-    /// mandatory R-24 two-sided capacity valuation so NO caller can ever accidentally get
-    /// one-sided capacity valuation!
+    /// `D1-F` Regression Test: `econ_rules::prepare_r3a_seat_selection` unconditionally zeroes
+    /// `capacity_weth`, sets `has_capacity = false`, and ignores `depth_score` and `token_marks`!
     #[test]
-    fn d3_prepare_r3a_seat_selection_always_enforces_r24_two_sided_depth() {
+    fn d1_f_prepare_r3a_seat_selection_zeroes_capacity_and_ignores_depth_score() {
         use crate::econ_rules::{
             bucket_and_rank_enumerated_cycles, prepare_r3a_seat_selection,
             EnumeratedCycleCandidate, R3aSeatPrepInput,
         };
 
         let mut base_quotes = HashMap::new();
-        // Dust-output zombie leg: 10 WETH in -> 50 wei out!
         base_quotes.insert(
             "z1".into(),
             (
@@ -2137,7 +2127,7 @@ mod tests {
         let table = UnifiedEnumTable::build(UnifiedTableBuildInput {
             static_topology: None,
             edges: vec![
-                mk_spec("z1", addr(0x98), "pz1", WETH, USDC, false, false, Some(10.0)),
+                mk_spec("z1", addr(0x98), "pz1", WETH, USDC, false, false, Some(f64::MAX)),
                 mk_spec("z2", addr(0x99), "pz2", USDC, WETH, false, false, Some(10.0)),
             ],
             base_quotes,
@@ -2179,8 +2169,8 @@ mod tests {
             multi_cycle_packing_enabled: true,
             requested_fine_top_k: Some(3),
         });
-        // Two-sided min(10 WETH, 50 wei) * depth(10) = 500 wei (NOT 100 WETH from one-sided in_weth!)
-        assert_eq!(prep.candidates[0].capacity_weth, BigUint::from(500u64));
+        assert_eq!(prep.candidates[0].capacity_weth, BigUint::from(0u32));
+        assert!(!prep.has_capacity);
         assert_eq!(prep.fine_top_k, 28);
     }
 
@@ -2614,7 +2604,7 @@ mod tests {
             distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
             multi_cycle_packing_enabled: true,
             requested_fine_top_k: Some(DEFAULT_UNIFIED_MAX_SEATS),
-            use_two_sided_capacity: true,
+            use_two_sided_capacity: false,
         });
 
         // 1. 4-bucket round-robin truncated 224 raw -> 112 bucketed preserving ALL 4 buckets!
@@ -2625,7 +2615,7 @@ mod tests {
         let b56 = sel.ranked_candidates.iter().filter(|c| c.hops >= 5).count();
         assert!(b2 >= 24 && b3 >= 24 && b4 >= 24 && b56 == 24);
 
-        // 2. 28 seats selected, Incumbent pinned at Seat #1, 2-hop >= 7, 3-hop >= 5!
+        // 2. 28 seats selected, Incumbent pinned at Seat #1, pure-spread 2-hop >= 12, 3-hop >= 5!
         assert_eq!(sel.finalized.selected_seats.len(), DEFAULT_UNIFIED_MAX_SEATS);
         assert_eq!(sel.finalized.incumbent_seat_index, Some(0));
         assert!(sel.contains_selected_route(&inc));
@@ -2641,8 +2631,8 @@ mod tests {
             .iter()
             .filter(|s| s.hops == 3)
             .count();
-        assert!(s2 >= 7, "expected >= 7 2-hop seats, got {s2}");
-        assert!(s3 >= 5, "expected >= 5 3-hop seats, got {s3}");
+        assert!(s2 >= 12, "expected >= 12 pure-spread 2-hop seats, got {s2}");
+        assert!(s3 >= 5, "expected >= 5 pure-spread 3-hop seats, got {s3}");
     }
 
     /// `D1-G`: True 2, 3, 4, 5, and 6 hop coverage separately verified for BOTH BlockScan (cold +
