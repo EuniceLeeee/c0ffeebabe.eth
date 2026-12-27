@@ -20,6 +20,12 @@
 
 #![forbid(unsafe_code)]
 
+/// Match production `mev-searcher` (`crates/mev-bin/src/main.rs`, ADR-005) unconditional
+/// `mimalloc` allocator so Release Gate A/B Wall1x measures the real production allocator
+/// rather than glibc malloc arena contention on 8-thread `HOT_POOL` REVM bursts.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};

@@ -22,7 +22,7 @@
 
 #![allow(dead_code, clippy::type_complexity, clippy::needless_range_loop, clippy::collapsible_if, clippy::unnecessary_map_or, clippy::needless_lifetimes, clippy::needless_return, clippy::explicit_counter_loop, clippy::doc_overindented_list_items, clippy::doc_lazy_continuation, clippy::derivable_impls, clippy::needless_borrows_for_generic_args)]
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -2920,6 +2920,10 @@ pub struct StateDb {
     unwind_chain: RwLock<HistoricalUnwindChain>,
     /// Content-addressed immutable bytecode cache (keyed by keccak256 code_hash, never stale!).
     bytecodes: RwLock<PersistentBytecodeCache>,
+    /// Bounded sliding window (max 512 blocks) of verified canonical `block_number -> block_hash`
+    /// entries supporting EVM `BLOCKHASH(n)` on Reth 2.12.1+ V2 nodes where `CanonicalHeaders`
+    /// lives in `static_files/` rather than MDBX.
+    canonical_block_hashes: RwLock<BTreeMap<u64, B256>>,
     pub metrics: StateDbMetrics,
 }
 
@@ -2945,6 +2949,7 @@ impl StateDb {
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             bytecodes: RwLock::new(PersistentBytecodeCache::default()),
+            canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics,
         })
     }
@@ -2960,7 +2965,46 @@ impl StateDb {
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             bytecodes: RwLock::new(PersistentBytecodeCache::default()),
+            canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics: StateDbMetrics::default(),
+        }
+    }
+
+    /// Registers a verified canonical `(block_number, block_hash)` mapping into the bounded
+    /// 512-block `BLOCKHASH` cache (used on Reth 2.12.1+ V2 static-file header nodes).
+    pub fn register_canonical_block_hash(&self, number: u64, hash: B256) {
+        if hash == B256::ZERO {
+            return;
+        }
+        let mut map = self
+            .canonical_block_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(number, hash);
+        while map.len() > 512 {
+            let Some(&oldest) = map.keys().next() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    /// Registers a batch of verified canonical `(block_number, block_hash)` mappings.
+    pub fn register_canonical_block_hashes(&self, entries: impl IntoIterator<Item = (u64, B256)>) {
+        let mut map = self
+            .canonical_block_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (number, hash) in entries {
+            if hash != B256::ZERO {
+                map.insert(number, hash);
+            }
+        }
+        while map.len() > 512 {
+            let Some(&oldest) = map.keys().next() else {
+                break;
+            };
+            map.remove(&oldest);
         }
     }
 
@@ -3797,6 +3841,44 @@ impl StateDb {
         })
     }
 
+    /// Build a `StateDbView` pinned to the latest live persisted Reth MDBX tip `meta_txnid`
+    /// (enforcing `MdbxThreadPolicy::StrictPoolOnly` and `!state_masking_active`).
+    ///
+    /// Intended strictly for multi-second initial cold-start L0 pricing (`--fresh-prices`) across
+    /// ~178k edges so a 12-second Ethereum slot rollover mid-scan does not fail with `StaleTip`.
+    /// Per-block pricing and hot-path R2/R3a MUST ALWAYS use [`Self::view`] pinned to exact `parent_hash`.
+    pub fn view_latest_persisted_mdbx_tip<'a>(
+        &'a self,
+        l0: &'a L0Overlay,
+    ) -> Result<StateDbView<'a>, StateDbError> {
+        let mdbx = self
+            .mdbx
+            .as_ref()
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no mdbx backend".into()))?;
+        let status = mdbx.inspect_tip()?;
+        if status.state_masking_active {
+            return Err(StateDbError::StateMaskingActive {
+                finish_block: status.persisted_block,
+                unmasked_block: status.unmasked_block,
+            });
+        }
+        if status.persisted_block == 0 {
+            return Err(StateDbError::MdbxUnavailable(
+                "mdbx persisted_block == 0".into(),
+            ));
+        }
+        Ok(StateDbView {
+            db: self,
+            l0,
+            parent_hash: status.tip_block_hash.unwrap_or(B256::ZERO),
+            mode: VerifiedReadMode::DirectMdbxTip {
+                mdbx_persisted_block: status.persisted_block,
+                meta_txnid: status.meta_txnid,
+            },
+            batch_tx: None,
+        })
+    }
+
     /// Build a view with an already-verified mode (used by parallel rayon workers in the same batch).
     #[inline]
     pub fn view_with_verified_mode<'a>(
@@ -4176,6 +4258,30 @@ impl StateDb {
             if let Some(h) = mdbx.canonical_header_hash_at_txnid(number, mode.pinned_txnid())? {
                 self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
                 return Ok(h);
+            }
+        }
+        // Reth 2.12.1+ V2 static-file headers: `CanonicalHeaders` is empty in MDBX, so fall back
+        // to the bounded verified canonical block-hash window (strictly bounded by the verified
+        // view height so future block hashes are never exposed!).
+        let max_allowed_block = match mode {
+            VerifiedReadMode::DirectMdbxTip {
+                mdbx_persisted_block,
+                ..
+            } => Some(*mdbx_persisted_block),
+            VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } => Some(overlay.head_block_number),
+            VerifiedReadMode::MdbxWithUnwind { overlay, .. } => Some(overlay.target_block_number),
+            VerifiedReadMode::VerifiedSeedOnly => None,
+        };
+        if let Some(max_blk) = max_allowed_block {
+            if number <= max_blk {
+                let map = self
+                    .canonical_block_hashes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(&h) = map.get(&number) {
+                    self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(h);
+                }
             }
         }
         Err(StateDbError::MissingBlockHash(number))
@@ -5600,5 +5706,39 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_r5_canonical_block_hash_window_resolves_reth_v2_and_bounds_future_blocks() {
+        let db = StateDb::new_memory_only(StateDbConfig::default());
+        let h100 = B256::repeat_byte(0xa0);
+        let h101 = B256::repeat_byte(0xa1);
+        let h102 = B256::repeat_byte(0xa2);
+        db.register_canonical_block_hashes([(100, h100), (101, h101), (102, h102)]);
+
+        // DirectMdbxTip pinned at 101 resolves <= 101 and refuses future 102!
+        let l0 = L0Overlay::new();
+        let tip_view = db.view_with_verified_mode(
+            h101,
+            VerifiedReadMode::DirectMdbxTip {
+                mdbx_persisted_block: 101,
+                meta_txnid: 7,
+            },
+            &l0,
+        );
+        assert_eq!(tip_view.block_hash_ref(100).unwrap(), h100);
+        assert_eq!(tip_view.block_hash_ref(101).unwrap(), h101);
+        assert!(matches!(
+            tip_view.block_hash_ref(102),
+            Err(StateDbError::MissingBlockHash(102))
+        ));
+
+        // VerifiedSeedOnly MUST remain strictly fail-closed (never consults canonical_block_hashes).
+        db.set_block_head(101, h101, &[]);
+        let seed_view = db.view_with_verified_mode(h101, VerifiedReadMode::VerifiedSeedOnly, &l0);
+        assert!(matches!(
+            seed_view.block_hash_ref(100),
+            Err(StateDbError::MissingBlockHash(100))
+        ));
     }
 }

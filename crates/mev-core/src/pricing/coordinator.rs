@@ -26,6 +26,7 @@ use mev_contracts::{
 use mev_revm::{exec_facts::ExecFact, is_hot_in_flight, shared_bulk_pool, yield_if_hot_in_flight};
 use mev_selector_vm::runtime::RevmBlockContext;
 use num_bigint::BigInt;
+use rayon::prelude::*;
 
 use super::effective_mid::{
     BlockSourceAnchor, CANONICAL_MAINNET_WETH_ADDR, DEFAULT_EFFECTIVE_WETH_INPUT_WEI,
@@ -282,27 +283,48 @@ pub fn admit_l0_probe_outcome(res: &EdgeProbeResult) -> L0ProbeAdmission {
 }
 
 #[inline]
-fn is_fatal_l0_infra_error(msg: &str) -> bool {
+pub(crate) fn is_fatal_l0_infra_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("mdbx")
+    // Per-token non-standard ERC-20 slot discovery misses (e.g., rebasing stETH/aTokens or
+    // non-ERC20 contracts) fail only that single edge (never admitted), NEVER abort the full
+    // 178k-edge cold start!
+    if lower.contains("slot_not_found") || lower.contains("balance_slot_discovery") {
+        return false;
+    }
+    let has_hard_infra_marker = lower.contains("mdbx")
         || lower.contains("thread_policy")
         || lower.contains("thread policy")
         || lower.contains("mdbxthreadpolicy")
         || lower.contains("strictpoolonly")
-        || lower.contains("infra_error")
-        || lower.contains("infra error")
-        || lower.contains("infra")
         || lower.contains("state_db")
         || lower.contains("statedb")
         || lower.contains("read_txn")
         || lower.contains("stale_tip")
         || lower.contains("stale tip")
         || lower.contains("concurrent_mutation")
-        || lower.contains("revm")
+        || lower.contains("concurrentmutation")
+        || lower.contains("seqlock")
         || lower.contains("sqlite")
         || lower.contains("database")
         || lower.contains("tip_status")
-        || lower.contains("fatal")
+        || lower.contains("fatal");
+    if has_hard_infra_marker {
+        return true;
+    }
+    // Per-token `IndeterminateBalanceRead` caused by contract `VerifiedRevert`/`Halt`/short
+    // return data (without any hard DB/MDBX/InfraError marker) fails only that individual edge
+    // per P1-01 without aborting the entire cold start.
+    if lower.contains("indeterminatebalanceread")
+        && !lower.contains("infraerror")
+        && !lower.contains("infra_error")
+    {
+        return false;
+    }
+    lower.contains("infra_error")
+        || lower.contains("infra error")
+        || lower.contains("infraerror")
+        || lower.contains("infra")
+        || lower.contains("revm")
 }
 
 /// Summary returned by [`L0PricingEngine::run_cold_start_multi_hop_pricing`] (`P0-01`).
@@ -1044,7 +1066,7 @@ impl L0PricingEngine {
                 if self.config.offload_to_bulk_pool {
                     shared_bulk_pool().install(|| {
                         probe_requests
-                            .into_iter()
+                            .into_par_iter()
                             .map(|req| {
                                 if is_hot_in_flight() {
                                     yield_if_hot_in_flight();
@@ -1944,6 +1966,149 @@ impl L0PricingEngine {
         Ok(results)
     }
 
+    /// Applies a contiguous multi-block live catch-up chain (`chain_headers = [H+1, ..., H+k]`)
+    /// in a single incremental pass anchored at the final live MDBX tip `H+k` using
+    /// `union_final_input` (whose `touch_set` MUST be the union of blockHash-pinned logs across
+    /// ALL blocks `H+1..=H+k`).
+    ///
+    /// Strictly pre-validates parent-hash continuity (`P0-08`) across BOTH `chain_headers[0]`
+    /// against engine history AND every consecutive pair `chain_headers[i-1] -> chain_headers[i]`,
+    /// plus exact header equality `union_final_input.header == *chain_headers.last()`, BEFORE
+    /// mutating any engine state. Eliminates impossible historical-block MDBX queries on live
+    /// `--minimal` Reth nodes while repricing 100% of touched edges across all skipped blocks!
+    pub fn apply_live_union_catchup_block<Q: L0EdgeQuoter>(
+        &mut self,
+        chain_headers: &[BlockHeaderSummary],
+        union_final_input: &BlockPricingInput,
+        quoter: &Q,
+        clock: &dyn RuntimeClock,
+    ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), L0PricingApplyError> {
+        let Some(first_hdr) = chain_headers.first() else {
+            return Err(L0PricingApplyError::Other(
+                "apply_live_union_catchup_block requires non-empty chain_headers".to_string(),
+            ));
+        };
+        let Some(final_hdr) = chain_headers.last() else {
+            return Err(L0PricingApplyError::Other(
+                "apply_live_union_catchup_block requires non-empty chain_headers".to_string(),
+            ));
+        };
+        if union_final_input.header.number != final_hdr.number
+            || union_final_input.header.hash != final_hdr.hash
+            || union_final_input.header.parent_hash != final_hdr.parent_hash
+        {
+            return Err(L0PricingApplyError::needs_rebaseline(
+                union_final_input.header.number,
+                union_final_input.header.parent_hash,
+                final_hdr.number,
+                final_hdr.hash,
+                self.base_anchor_number,
+                self.base_anchor_hash,
+                "union_final_input header does not match last header in chain_headers".to_string(),
+            ));
+        }
+
+        // Single-block chain: delegate directly to normal O(dirty) incremental update!
+        if chain_headers.len() == 1 {
+            return self.apply_block_update_checked(union_final_input, quoter, clock);
+        }
+
+        // Pre-flight check 1: first block connects strictly to a known ancestor in history.
+        let rewind_depth = self.can_apply_incrementally(first_hdr)?;
+
+        // Pre-flight check 2: every consecutive pair forms a strict parent-hash chain.
+        for pair in chain_headers.windows(2) {
+            let prev = &pair[0];
+            let next = &pair[1];
+            if prev.number.checked_add(1) != Some(next.number) || next.parent_hash != prev.hash {
+                return Err(L0PricingApplyError::needs_rebaseline(
+                    next.number,
+                    next.parent_hash,
+                    prev.number,
+                    prev.hash,
+                    self.base_anchor_number,
+                    self.base_anchor_hash,
+                    format!(
+                        "discontinuous live union catch-up sequence: block {} ({:#x}) cannot follow block {} ({:#x})",
+                        next.number, next.parent_hash, prev.number, prev.hash
+                    ),
+                ));
+            }
+        }
+
+        // Unwind any orphaned blocks back to `first_hdr.parent_hash`, collecting invalidated edges
+        // into the unioned catchup touch set so they are repriced at `final_hdr`.
+        let mut reorg_invalidated_edges = BTreeSet::new();
+        let mut dirty_pairs: HashSet<(Address, Address)> = HashSet::new();
+        for _ in 0..rewind_depth {
+            let Some(orphaned) = self.history.pop_back() else {
+                return Err(L0PricingApplyError::needs_rebaseline(
+                    first_hdr.number,
+                    first_hdr.parent_hash,
+                    self.current_block_number,
+                    self.current_block_hash,
+                    self.base_anchor_number,
+                    self.base_anchor_hash,
+                    "reorg history exhausted before reaching verified parent".to_string(),
+                ));
+            };
+            for (eid, prev_opt) in orphaned.prev_rows.into_iter().rev() {
+                match prev_opt {
+                    Some(prev_row) => {
+                        self.rows.insert(eid.clone(), prev_row);
+                    }
+                    None => {
+                        self.rows.remove(&eid);
+                    }
+                }
+                self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+            }
+            for (eid, was_disabled) in orphaned.prev_disabled.into_iter().rev() {
+                if was_disabled {
+                    self.disabled_edge_ids.insert(eid.clone());
+                } else {
+                    self.disabled_edge_ids.remove(&eid);
+                }
+                self.sync_rate_index_for_edge(&eid, &mut dirty_pairs);
+            }
+            for (eid, was_run_disabled) in orphaned.prev_run_disabled.into_iter().rev() {
+                if was_run_disabled {
+                    self.run_disabled_edge_ids.insert(eid);
+                } else {
+                    self.run_disabled_edge_ids.remove(&eid);
+                }
+            }
+            self.active_quotes = orphaned.prev_quotes;
+            self.token_to_weth_ratios = orphaned.prev_token_to_weth_ratios;
+            self.current_block_number = orphaned.prev_block_number;
+            self.current_block_hash = orphaned.parent_hash;
+            reorg_invalidated_edges.extend(orphaned.dirty_edge_ids_applied);
+        }
+        self.flush_dirty_pairs(&dirty_pairs);
+
+        // Advance logical anchor strictly along the verified `chain_headers` prefix to
+        // `chain_headers[len - 2]` (clearing pre-gap LIFO history because intermediate blocks
+        // were coalesced into `union_final_input`), then execute ONE clean incremental update at
+        // `final_hdr` with all `reorg_invalidated_edges` included!
+        let penult = &chain_headers[chain_headers.len() - 2];
+        self.history.clear();
+        self.base_anchor_number = penult.number;
+        self.base_anchor_hash = penult.hash;
+        self.current_block_number = penult.number;
+        self.current_block_hash = penult.hash;
+
+        if reorg_invalidated_edges.is_empty() {
+            self.apply_block_update_checked(union_final_input, quoter, clock)
+        } else {
+            let mut merged_input = union_final_input.clone();
+            merged_input
+                .touch_set
+                .direct_public_legs
+                .extend(reorg_invalidated_edges);
+            self.apply_block_update_checked(&merged_input, quoter, clock)
+        }
+    }
+
     /// Executes an incremental L0 pricing update for canonical block `input.header`, returning a
     /// structured [`L0PricingApplyError`] on parent-hash discontinuity (`P0-08`).
     pub fn apply_block_update_checked<Q: L0EdgeQuoter>(
@@ -2118,7 +2283,7 @@ impl L0PricingEngine {
             if self.config.offload_to_bulk_pool && !probe_requests.is_empty() {
                 shared_bulk_pool().install(|| {
                     probe_requests
-                        .into_iter()
+                        .into_par_iter()
                         .map(|req| {
                             if is_hot_in_flight() {
                                 yield_if_hot_in_flight();
@@ -2812,5 +2977,161 @@ mod tests {
                 .map(|q| q.amount_out_raw),
             Some(U256::from(1_000u64))
         );
+    }
+
+    #[test]
+    fn wave_r5_live_union_catchup_enforces_chain_and_reprices_unioned_touches() {
+        let topo = StaticTopology::build(
+            1,
+            "wave-r5-union-catchup",
+            B256::repeat_byte(0x21),
+            vec![
+                mk_edge("weth-usdt", POOL_1, WETH, USDT),
+                mk_edge("usdt-x", POOL_2, USDT, TOKEN_X),
+            ],
+        );
+        let init_snap = mk_empty_snapshot(Arc::clone(&topo), 100, B256::repeat_byte(0x10));
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..L0PricingConfig::default()
+            },
+            "cont-wave-r5-union".to_string(),
+            B256::repeat_byte(0xbd),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let clock = VirtualClock::new(1_798_200_500_000);
+
+        let mk_hdr = |num: u64, h: u8, p: u8| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(h),
+            parent_hash: B256::repeat_byte(p),
+            timestamp_sec: 1_798_200_000 + num * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(num),
+        };
+        let q_tip = FnQuoter(|req: &EdgeProbeRequest| {
+            let out = if req.edge_id == "weth-usdt" {
+                U256::from(5_000u64)
+            } else {
+                U256::from(7_000u64)
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        });
+
+        // Broken parent chain MUST fail closed with NeedsFullRebaseline and leave state at 100.
+        let broken_chain = vec![mk_hdr(101, 0x11, 0x10), mk_hdr(102, 0x12, 0x99)];
+        let broken_input = BlockPricingInput {
+            header: broken_chain[1].clone(),
+            next_base_fee_wei: 10_000_000_000,
+            touch_set: BlockTouchSet {
+                direct_public_legs: BTreeSet::from(["weth-usdt".to_string()]),
+                ..BlockTouchSet::default()
+            },
+            force_refresh_keys: Vec::new(),
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        };
+        assert!(matches!(
+            engine.apply_live_union_catchup_block(&broken_chain, &broken_input, &q_tip, &clock),
+            Err(L0PricingApplyError::NeedsFullRebaseline(_))
+        ));
+        assert_eq!(engine.current_snapshot().block_number, 100);
+
+        // Contiguous 3-block chain [101, 102, 103] unioning touches from 101 ("weth-usdt")
+        // and 103 ("usdt-x") MUST advance cleanly to 103 and reprice both edges at tip 103!
+        let good_chain = vec![
+            mk_hdr(101, 0x11, 0x10),
+            mk_hdr(102, 0x12, 0x11),
+            mk_hdr(103, 0x13, 0x12),
+        ];
+        let mut union_touch = BlockTouchSet {
+            direct_public_legs: BTreeSet::from(["weth-usdt".to_string()]),
+            ..BlockTouchSet::default()
+        };
+        union_touch.extend_from(&BlockTouchSet {
+            direct_public_legs: BTreeSet::from(["usdt-x".to_string()]),
+            ..BlockTouchSet::default()
+        });
+        let union_input = BlockPricingInput {
+            header: good_chain[2].clone(),
+            next_base_fee_wei: 10_000_000_000,
+            touch_set: union_touch,
+            force_refresh_keys: Vec::new(),
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        };
+        let (outcome, snap) = engine
+            .apply_live_union_catchup_block(&good_chain, &union_input, &q_tip, &clock)
+            .expect("contiguous live union catchup must succeed");
+        assert_eq!(outcome.block_number, 103);
+        assert_eq!(outcome.repriced_edge_count, 2);
+        assert_eq!(snap.block_number, 103);
+        assert_eq!(snap.block_hash, B256::repeat_byte(0x13));
+        assert_eq!(
+            snap.quote_overlay
+                .quotes
+                .get("weth-usdt")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(5_000u64))
+        );
+        assert_eq!(
+            snap.quote_overlay
+                .quotes
+                .get("usdt-x")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(7_000u64))
+        );
+
+        // Next direct child 104 MUST apply incrementally on top of 103!
+        let next_104 = BlockPricingInput {
+            header: mk_hdr(104, 0x14, 0x13),
+            next_base_fee_wei: 10_000_000_000,
+            touch_set: BlockTouchSet::default(),
+            force_refresh_keys: Vec::new(),
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        };
+        let (_, snap104) = engine
+            .apply_block_update_checked(&next_104, &q_tip, &clock)
+            .expect("block 104 must apply directly after union catchup to 103");
+        assert_eq!(snap104.block_number, 104);
+    }
+
+    #[test]
+    fn wave_r5_fatal_infra_classifier_separates_per_token_errors_from_db_errors() {
+        // Real infra/MDBX/thread errors MUST stay fatal!
+        assert!(is_fatal_l0_infra_error("MdbxThreadPolicy::StrictPoolOnly violation"));
+        assert!(is_fatal_l0_infra_error("mdbx state error: reader unavailable"));
+        assert!(is_fatal_l0_infra_error(
+            "revm execution error: IndeterminateBalanceRead(pre_out): balanceOf failed: InfraError { stage: \"revm_tx\", code: \"EVM_ERROR\", message: \"Database(ConcurrentMutation(...))\" }"
+        ));
+        // Per-token non-standard ERC-20 errors MUST remain per-edge non-fatal!
+        assert!(!is_fatal_l0_infra_error(
+            "indeterminate quote infra error on e1: InfraError { stage: \"balance_slot_discovery\", code: \"SLOT_NOT_FOUND\", message: \"could not discover balanceOf slot\" }"
+        ));
+        assert!(!is_fatal_l0_infra_error(
+            "revm execution error: IndeterminateBalanceRead(pre_out): balanceOf(0x1) on 0x2 failed: VerifiedRevert { reason: \"\" }"
+        ));
+        // Transient seqlock detector checks
+        assert!(super::super::state_backend::is_transient_mdbx_seqlock_error(
+            "Database(ConcurrentMutation(\"seqlock retries exhausted during concurrent Reth MDBX write\"))"
+        ));
+        assert!(super::super::state_backend::is_transient_mdbx_seqlock_error(
+            "mdbx txnid advanced during verified batch execution: expected=1, observed=2"
+        ));
+        assert!(!super::super::state_backend::is_transient_mdbx_seqlock_error(
+            "VerifiedRevert { reason: \"INSUFFICIENT_OUTPUT_AMOUNT\" }"
+        ));
     }
 }

@@ -1926,4 +1926,189 @@ impl TouchIndex {
         res.passive_state_resource_keys = passive_state_resource_keys;
         res
     }
+
+    /// Production canonical L0 per-block log matcher mirroring `blockscan-touched-state.ts:1090-1148`:
+    /// - Runs exact `observe_sql(TouchObservation::Log(view))` + `claim_index` over every log;
+    /// - Maps ERC-20 `Transfer(from, to, value)` endpoints (`block_transfer_endpoints`) ONLY to
+    ///   single-pool / unscoped-manager recipients (direct token donations to pools), NEVER passing
+    ///   ERC-20 token emitter addresses (`WETH`/`USDC`/`USDT`) through `is_asset_scoped` (which
+    ///   would spuriously dirty ~58,000 unrelated pools on every Ethereum block!);
+    /// - Applies full `passive_edges_and_state_keys` strictly to caller-supplied
+    ///   `passive_block_addresses` (consensus `miner` / `withdrawals` / non-trace activity,
+    ///   matching TS `pinned.passiveTouchedAddresses`).
+    pub fn match_block_logs_canonical_l0(
+        &self,
+        logs: &[RawEthLog],
+        passive_block_addresses: Option<&[Address]>,
+    ) -> BlockTouchMatchResult {
+        let mut res = BlockTouchMatchResult::default();
+        let mut donation_endpoints: HashSet<Address> = HashSet::with_capacity(logs.len().min(4096));
+
+        for log in logs {
+            let view = log.as_view();
+            let (ep_arr, ep_cnt) = block_transfer_endpoints(view.topics);
+            for &ep in &ep_arr[..ep_cnt] {
+                donation_endpoints.insert(ep);
+            }
+
+            let obs = TouchObservation::Log(view);
+            let hit = self.observe_sql(obs);
+            for p in hit.direct_pools {
+                res.direct_pools.insert(p);
+            }
+            for lid in hit.direct_leg_ids {
+                res.direct_public_legs.insert(lid);
+            }
+            for m in hit.fallback_managers {
+                res.fallback_managers.insert(m);
+            }
+            for lid in hit.fallback_leg_ids {
+                res.fallback_legs.insert(lid);
+            }
+            for lid in hit.invalidated_leg_ids {
+                res.invalidated_legs.insert(lid);
+            }
+            for m in hit.invalidated_managers {
+                res.invalidated_managers.insert(m);
+            }
+
+            if let Some(ci) = &self.claim_index {
+                ci.observe_into(obs, &mut res.claim_touched);
+            }
+        }
+
+        // Direct ERC-20 donation to a single-pool address (no Swap/Sync emitted): dirty ONLY
+        // single-pool edges for that recipient address (never asset-scoped token fanout!).
+        for &ep in &donation_endpoints {
+            let mut matched_single = false;
+            if let Some(slice_idxs) = self.primary_dispatcher.slices_by_addr.get(&ep) {
+                for &idx in slice_idxs {
+                    let index = &self.primary_dispatcher.slices[idx].index;
+                    if let Some(single) = index.for_single_pool(ep) {
+                        if !single.is_empty() && !(index.published_pool_resources && index.is_manager(ep)) {
+                            matched_single = true;
+                            for lid in single.leg_ids.iter() {
+                                res.direct_public_legs.insert(lid.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.extra_manager_addrs.contains(&ep) {
+                if let Some(extra_disp) = &self.extra_dispatcher {
+                    if let Some(slice_idxs) = extra_disp.slices_by_addr.get(&ep) {
+                        for &idx in slice_idxs {
+                            let index = &extra_disp.slices[idx].index;
+                            if let Some(single) = index.for_single_pool(ep) {
+                                if !single.is_empty()
+                                    && !(index.published_pool_resources && index.is_manager(ep))
+                                {
+                                    matched_single = true;
+                                    for lid in single.leg_ids.iter() {
+                                        res.direct_public_legs.insert(lid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_single {
+                res.direct_pools.insert(DirectPoolHit {
+                    pool_address: ep,
+                    pool_id: None,
+                });
+            }
+        }
+
+        if let Some(passive_addrs) = passive_block_addresses {
+            if !passive_addrs.is_empty() {
+                let (passive_edge_ids, passive_state_resource_keys) =
+                    self.passive_edges_and_state_keys(passive_addrs);
+                res.passive_state_keys = passive_edge_ids.clone();
+                res.passive_edge_ids = passive_edge_ids;
+                res.passive_state_resource_keys = passive_state_resource_keys;
+            }
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod canonical_l0_touch_tests {
+    use super::*;
+    use alloy_primitives::{address, b256, Bytes};
+
+    #[test]
+    fn wave_r5_canonical_l0_log_matcher_avoids_erc20_token_asset_fanout_while_catching_donations() {
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let donated_pool = address!("b4e16d0168e52d35cacd2c6185b44281ec28c9dc");
+        let unrelated_weth_pool = address!("0d4a11d5eeaac28ec3f61d100daf4d40471f1852");
+        let eoa_sender = address!("1111111111111111111111111111111111111111");
+
+        let idx = PoolLegRefreshIndex::build_published(&[
+            PoolLegBinding {
+                pool_address: donated_pool,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: "donated-pool-leg".to_string(),
+                state_key: format!("1:{donated_pool:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::AssetScopedPool],
+                    assets: vec![weth],
+                }),
+            },
+            PoolLegBinding {
+                pool_address: unrelated_weth_pool,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: "unrelated-weth-leg".to_string(),
+                state_key: format!("1:{unrelated_weth_pool:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::AssetScopedPool],
+                    assets: vec![weth],
+                }),
+            },
+        ])
+        .expect("build PoolLegRefreshIndex");
+        let empty_scopes = Arc::new(CompiledPoolLogScopes::default());
+        let touch_idx = TouchIndex::from_dispatchers(
+            ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "test".into(),
+                index: idx,
+                pool_log_scopes: Arc::clone(&empty_scopes),
+            }]),
+            None,
+            empty_scopes,
+        );
+
+        // ERC-20 WETH Transfer(eoa_sender -> donated_pool, value)
+        let transfer_topic =
+            b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+        let mut from_topic = [0u8; 32];
+        from_topic[12..32].copy_from_slice(eoa_sender.as_slice());
+        let mut to_topic = [0u8; 32];
+        to_topic[12..32].copy_from_slice(donated_pool.as_slice());
+        let log = RawEthLog {
+            address: weth,
+            topics: vec![transfer_topic, B256::from(from_topic), B256::from(to_topic)],
+            data: Bytes::from(vec![0u8; 32]),
+        };
+
+        let matched = touch_idx.match_block_logs_canonical_l0(&[log], None);
+        assert!(
+            matched.direct_public_legs.contains("donated-pool-leg"),
+            "direct ERC-20 donation to donated_pool must mark donated-pool-leg dirty"
+        );
+        assert!(
+            !matched.direct_public_legs.contains("unrelated-weth-leg")
+                && !matched.passive_edge_ids.contains("unrelated-weth-leg"),
+            "WETH Transfer log emitter must NOT spuriously dirty unrelated WETH pools"
+        );
+        assert!(matched.passive_edge_ids.is_empty());
+
+        // Explicit passive block addresses (e.g. consensus withdrawal / rebase) still expand properly!
+        let passive_res = touch_idx.match_block_logs_canonical_l0(&[], Some(&[unrelated_weth_pool]));
+        assert!(passive_res.passive_edge_ids.contains("unrelated-weth-leg"));
+    }
 }

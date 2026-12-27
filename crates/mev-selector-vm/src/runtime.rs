@@ -671,6 +671,40 @@ where
     DB: DatabaseRef,
     DB::Error: std::fmt::Debug,
 {
+    quote_single_leg_botvm_revm_with_slot(
+        db,
+        block,
+        executor,
+        token_in,
+        token_out,
+        amount_in,
+        subscript_calldata,
+        gas_limit,
+        clock,
+        None,
+    )
+}
+
+/// Variant of [`quote_single_leg_botvm_revm`] accepting an optional pre-discovered immutable
+/// `(slot_addr, slot_key)` backing `token_in.balanceOf(executor)` so hot/cold-start quoting
+/// avoids repeating 2-5 REVM slot-discovery probes per edge for WETH/USDC/USDT/etc.
+#[allow(clippy::too_many_arguments)]
+pub fn quote_single_leg_botvm_revm_with_slot<DB>(
+    db: &DB,
+    block: &RevmBlockContext,
+    executor: Address,
+    token_in: Address,
+    token_out: Address,
+    amount_in: U256,
+    subscript_calldata: &[u8],
+    gas_limit: Option<u64>,
+    clock: &dyn RuntimeClock,
+    prediscovered_token_in_slot: Option<(Address, U256)>,
+) -> Result<SingleLegQuoteOutcome, String>
+where
+    DB: DatabaseRef,
+    DB::Error: std::fmt::Debug,
+{
     let executed_at_ms = clock.now_unix_ms();
     let gas_cap = gas_limit.unwrap_or(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP);
     let mut overlay = CacheDB::new(db);
@@ -700,8 +734,8 @@ where
         let seeded = info.balance;
         overlay.insert_account_info(executor, info);
         seeded
-    } else if let Some((slot_addr, slot_key)) =
-        discover_erc20_balance_slot(db, block, token_in, executor, clock)
+    } else if let Some((slot_addr, slot_key)) = prediscovered_token_in_slot
+        .or_else(|| discover_erc20_balance_slot(db, block, token_in, executor, clock))
     {
         let cur_bal = read_erc20_balance_revm(db, block, token_in, executor, clock)
             .map_err(|e| format!("IndeterminateBalanceRead(pre_in): {e}"))?;

@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -2658,74 +2658,201 @@ fn validate_readable_mdbx_path(path: &Path) -> Result<PathBuf, String> {
     Ok(dir_path)
 }
 
-/// Opens Reth MDBX, verifies initial tip readability, and reads deployed executor bytecode
-/// strictly inside `mev_revm::shared_bulk_pool().install(...)` so Tokio main NEVER opens an
-/// MDBX RO txn on a Tokio thread (`P0-02` / R-29 `StrictPoolOnly`).
+/// Resolves and cryptographically verifies the persisted Reth MDBX tip header, supporting BOTH:
+/// - Legacy Reth V1 MDBX (`CanonicalHeaders` table populated in MDBX); and
+/// - Reth 2.12.1+ V2 static-file headers (`CanonicalHeaders` empty in MDBX, `HeaderNumbers`
+///   populated in MDBX -> queries local loopback `eth_getBlockByNumber(tip, false)` and proves
+///   `reader.verify_hash_matches_tip(&tip, rpc_hdr.hash)` inside `shared_bulk_pool()`!).
+fn resolve_verified_mdbx_tip_header(
+    state_db: &Arc<StateDb>,
+    rpc_url: Option<&str>,
+    fallback_ts_sec: u64,
+) -> Result<BlockHeaderSummary, String> {
+    let loopback_rpc = match rpc_url {
+        Some(url) if !url.trim().is_empty() && assert_loopback_l0_rpc_url(url).is_ok() => {
+            Some(GzipJsonRpcClient::new(
+                url.to_string(),
+                GzipRpcConfig::default(),
+                None,
+            )?)
+        }
+        _ => None,
+    };
+
+    let mut last_err = String::new();
+    for attempt in 0..4usize {
+        let db_clone = Arc::clone(state_db);
+        let (tip_status, v1_hash_opt) = shared_bulk_pool().install(
+            move || -> Result<(mev_revm::state_db::MdbxTipStatus, Option<B256>), String> {
+                assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
+                    format!("MDBX tip resolution thread-policy violation (P0-02/R-29): {e}")
+                })?;
+                let tip = db_clone
+                    .tip_status()
+                    .map_err(|e| format!("mdbx tip_status error: {e}"))?
+                    .ok_or_else(|| "mdbx tip_status unavailable".to_string())?;
+                if tip.persisted_block == 0 {
+                    return Err("mdbx tip_status persisted_block == 0".to_string());
+                }
+                let reader = db_clone
+                    .mdbx_reader()
+                    .ok_or_else(|| "mdbx reader unavailable".to_string())?;
+                let v1_hash = if let Some(h) = tip.tip_block_hash {
+                    Some(h)
+                } else {
+                    reader
+                        .canonical_header_hash(tip.persisted_block)
+                        .map_err(|e| format!("mdbx canonical_header_hash error: {e}"))?
+                };
+                Ok((tip, v1_hash))
+            },
+        )?;
+
+        if let Some(hash) = v1_hash_opt {
+            if let Some(ref rpc) = loopback_rpc {
+                if let Ok(hdr) = fetch_block_header_by_hash_loopback_rpc(rpc, hash) {
+                    return Ok(hdr);
+                }
+            }
+            return Ok(BlockHeaderSummary {
+                number: tip_status.persisted_block,
+                hash,
+                parent_hash: B256::ZERO,
+                timestamp_sec: fallback_ts_sec,
+                base_fee_per_gas_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                slot: None,
+            });
+        }
+
+        // Reth 2.12.1+ V2 static-file headers: `CanonicalHeaders` is empty in MDBX while
+        // `HeaderNumbers[hash] -> block_number` IS populated. Fetch the header for
+        // `tip_status.persisted_block` over local loopback Reth RPC (0 Alchemy CU) and verify
+        // cryptographically against MDBX `HeaderNumbers`!
+        let Some(ref rpc) = loopback_rpc else {
+            return Err(format!(
+                "mdbx startup missing canonical header hash for persisted tip block {} (Reth V2 static-file headers require loopback --rpc-url for HeaderNumbers tip verification)",
+                tip_status.persisted_block
+            ));
+        };
+        let hdr = fetch_block_header_by_number_loopback_rpc(rpc, tip_status.persisted_block)?;
+        let db_verify = Arc::clone(state_db);
+        let tip_for_verify = tip_status.clone();
+        let rpc_hash = hdr.hash;
+        let verified = shared_bulk_pool().install(move || -> Result<bool, String> {
+            assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
+                format!("MDBX tip verification thread-policy violation (P0-02/R-29): {e}")
+            })?;
+            let reader = db_verify
+                .mdbx_reader()
+                .ok_or_else(|| "mdbx reader unavailable for tip verification".to_string())?;
+            if reader
+                .verify_hash_matches_tip(&tip_for_verify, rpc_hash)
+                .map_err(|e| format!("mdbx verify_hash_matches_tip error: {e}"))?
+            {
+                return Ok(true);
+            }
+            // Also accept if Reth persisted the same hash in `HeaderNumbers` and just committed
+            // a newer block during the sub-millisecond loopback RPC call.
+            Ok(reader
+                .block_number_by_hash(rpc_hash)
+                .map_err(|e| format!("mdbx block_number_by_hash error: {e}"))?
+                == Some(tip_for_verify.persisted_block))
+        })?;
+        if verified {
+            return Ok(hdr);
+        }
+        last_err = format!(
+            "loopback RPC header hash {rpc_hash:#x} for block {} did not match MDBX HeaderNumbers at attempt {}",
+            tip_status.persisted_block,
+            attempt + 1
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    Err(format!(
+        "mdbx startup failed to verify Reth V2 persisted tip header after retries: {last_err}"
+    ))
+}
+
+/// Opens Reth MDBX, verifies initial tip readability (supporting both Reth V1 `CanonicalHeaders`
+/// and Reth V2 `static_files` + `HeaderNumbers`), and reads deployed executor bytecode strictly
+/// inside `mev_revm::shared_bulk_pool().install(...)` so Tokio main NEVER opens an MDBX RO txn
+/// on a Tokio thread (`P0-02` / R-29 `StrictPoolOnly`).
 fn open_mdbx_startup_on_bulk_pool(
     mdbx_dir: PathBuf,
     executor_addr: Address,
+    rpc_url: Option<&str>,
 ) -> Result<(Arc<StateDb>, Option<String>), String> {
-    shared_bulk_pool().install(move || -> Result<(Arc<StateDb>, Option<String>), String> {
-        assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
-            format!("MDBX startup thread-policy violation (P0-02/R-29): {e}")
-        })?;
-        let state_db = Arc::new(
-            StateDb::open_mdbx(
-                &mdbx_dir,
-                MdbxOpenMode::Auto,
-                StateDbConfig {
-                    thread_policy: MdbxThreadPolicy::StrictPoolOnly,
-                    ..StateDbConfig::default()
-                },
-            )
-            .map_err(|e| format!("open mdbx '{}': {e}", mdbx_dir.display()))?,
-        );
-        if !state_db.has_mdbx() {
-            return Err(format!(
-                "open mdbx '{}' returned StateDb with has_mdbx=false",
-                mdbx_dir.display()
-            ));
-        }
-        let tip = state_db
-            .tip_status()
-            .map_err(|e| format!("mdbx startup tip_status '{}': {e}", mdbx_dir.display()))?
-            .ok_or_else(|| {
+    let (state_db, executor_code_hex) = shared_bulk_pool().install(
+        move || -> Result<(Arc<StateDb>, Option<String>), String> {
+            assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
+                format!("MDBX startup thread-policy violation (P0-02/R-29): {e}")
+            })?;
+            let state_db = Arc::new(
+                StateDb::open_mdbx(
+                    &mdbx_dir,
+                    MdbxOpenMode::Auto,
+                    StateDbConfig {
+                        thread_policy: MdbxThreadPolicy::StrictPoolOnly,
+                        ..StateDbConfig::default()
+                    },
+                )
+                .map_err(|e| format!("open mdbx '{}': {e}", mdbx_dir.display()))?,
+            );
+            if !state_db.has_mdbx() {
+                return Err(format!(
+                    "open mdbx '{}' returned StateDb with has_mdbx=false",
+                    mdbx_dir.display()
+                ));
+            }
+            let tip = state_db
+                .tip_status()
+                .map_err(|e| format!("mdbx startup tip_status '{}': {e}", mdbx_dir.display()))?
+                .ok_or_else(|| {
+                    format!(
+                        "mdbx startup tip_status unavailable for '{}'",
+                        mdbx_dir.display()
+                    )
+                })?;
+            if tip.persisted_block == 0 {
+                return Err(format!(
+                    "mdbx startup tip_status persisted_block == 0 for '{}'",
+                    mdbx_dir.display()
+                ));
+            }
+            let reader = state_db.mdbx_reader().ok_or_else(|| {
                 format!(
-                    "mdbx startup tip_status unavailable for '{}'",
+                    "mdbx startup reader unavailable for '{}'",
                     mdbx_dir.display()
                 )
             })?;
-        if tip.persisted_block == 0 {
-            return Err(format!(
-                "mdbx startup tip_status persisted_block == 0 for '{}'",
-                mdbx_dir.display()
-            ));
+            let executor_code_hex = reader
+                .read_account_unchecked(executor_addr)
+                .ok()
+                .flatten()
+                .and_then(|acct| reader.read_raw_bytecode_by_hash(acct.code_hash).ok().flatten())
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| format!("0x{}", hex::encode(&raw)));
+            Ok((state_db, executor_code_hex))
+        },
+    )?;
+    let verified_tip = resolve_verified_mdbx_tip_header(&state_db, rpc_url, 0)?;
+    state_db.register_canonical_block_hash(verified_tip.number, verified_tip.hash);
+    if verified_tip.number > 0 && verified_tip.parent_hash != B256::ZERO {
+        state_db.register_canonical_block_hash(verified_tip.number - 1, verified_tip.parent_hash);
+    }
+    if let Some(url) = rpc_url {
+        if !url.trim().is_empty() && assert_loopback_l0_rpc_url(url).is_ok() {
+            if let Ok(recent_hashes) =
+                prefetch_recent_canonical_block_hashes_loopback_rpc(url, verified_tip.number, 256)
+            {
+                state_db.register_canonical_block_hashes(recent_hashes);
+            }
         }
-        let reader = state_db.mdbx_reader().ok_or_else(|| {
-            format!(
-                "mdbx startup reader unavailable for '{}'",
-                mdbx_dir.display()
-            )
-        })?;
-        let _tip_hash = reader
-            .canonical_header_hash(tip.persisted_block)
-            .map_err(|e| format!("mdbx startup canonical_header_hash '{}': {e}", mdbx_dir.display()))?
-            .ok_or_else(|| {
-                format!(
-                    "mdbx startup missing canonical header hash for persisted tip block {} in '{}'",
-                    tip.persisted_block,
-                    mdbx_dir.display()
-                )
-            })?;
-        let executor_code_hex = reader
-            .read_account_unchecked(executor_addr)
-            .ok()
-            .flatten()
-            .and_then(|acct| reader.read_raw_bytecode_by_hash(acct.code_hash).ok().flatten())
-            .filter(|raw| !raw.is_empty())
-            .map(|raw| format!("0x{}", hex::encode(&raw)));
-        Ok((state_db, executor_code_hex))
-    })
+    }
+    Ok((state_db, executor_code_hex))
 }
 
 /// Builds ONE shared [`Arc<RevmCoreInner>`] (opening local Reth MDBX strictly inside
@@ -2751,7 +2878,8 @@ pub fn build_shared_revm_core(
         let mdbx_dir = validate_readable_mdbx_path(mdbx_path).map_err(|e| {
             format!("live --fresh-prices fail-closed (P0-01): {e}")
         })?;
-        let (state_db, mdbx_exec_code) = open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr)?;
+        let (state_db, mdbx_exec_code) =
+            open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr, cfg.rpc_url.as_deref())?;
         (
             Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
             true,
@@ -2761,7 +2889,7 @@ pub fn build_shared_revm_core(
         if mdbx_path.exists() {
             let mdbx_dir = validate_readable_mdbx_path(mdbx_path)?;
             let (state_db, mdbx_exec_code) =
-                open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr)?;
+                open_mdbx_startup_on_bulk_pool(mdbx_dir, executor_addr, cfg.rpc_url.as_deref())?;
             (
                 Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
                 true,
@@ -3169,6 +3297,7 @@ pub struct ProductionL0EdgeQuoter {
     active_block_ctx: RwLock<RevmBlockContext>,
     leg_program_cache: RwLock<HashMap<String, Vec<u8>>>,
     pool_state_cache: Arc<PoolStateCache>,
+    cold_start_tip_following: AtomicBool,
 }
 
 impl ProductionL0EdgeQuoter {
@@ -3183,6 +3312,7 @@ impl ProductionL0EdgeQuoter {
         executor: Address,
         owner: Address,
         initial_block_ctx: RevmBlockContext,
+        pool_state_cache: Arc<PoolStateCache>,
     ) -> Self {
         let sqlite_fixture = sqlite_fixture_path
             .and_then(|p| PricingOfflineSqliteStateFixture::open_readonly(p).ok());
@@ -3214,7 +3344,8 @@ impl ProductionL0EdgeQuoter {
             owner,
             active_block_ctx: RwLock::new(initial_block_ctx),
             leg_program_cache: RwLock::new(HashMap::new()),
-            pool_state_cache: Arc::new(PoolStateCache::new(B256::ZERO, 4_096)),
+            pool_state_cache,
+            cold_start_tip_following: AtomicBool::new(false),
         }
     }
 
@@ -3275,12 +3406,17 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let mut backend = LiveMdbxStateBackend::new(
+                Arc::clone(self.revm_core.state_db()),
+                req.block_number,
+                req.block_hash,
+            )
+            .with_pool_state_cache(Arc::clone(&self.pool_state_cache));
+            if self.cold_start_tip_following.load(Ordering::Relaxed) {
+                backend = backend.with_cold_start_tip_following();
+            }
             let quoter = MdbxSingleLegQuoter {
-                backend: LiveMdbxStateBackend::new(
-                    Arc::clone(self.revm_core.state_db()),
-                    req.block_number,
-                    req.block_hash,
-                ),
+                backend,
                 block_ctx,
                 executor: self.executor,
                 gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
@@ -3317,11 +3453,17 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
 /// Extension hook for quoters that track active block execution headers.
 pub trait HeaderAwareL0EdgeQuoter: L0EdgeQuoter {
     fn set_active_header(&self, _header: &BlockHeaderSummary) {}
+    fn set_cold_start_tip_following(&self, _enabled: bool) {}
 }
 
 impl HeaderAwareL0EdgeQuoter for ProductionL0EdgeQuoter {
     fn set_active_header(&self, header: &BlockHeaderSummary) {
         ProductionL0EdgeQuoter::set_active_header(self, header);
+    }
+
+    fn set_cold_start_tip_following(&self, enabled: bool) {
+        self.cold_start_tip_following
+            .store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -3425,13 +3567,33 @@ pub fn fetch_block_logs_loopback_rpc(
     })
     .to_string();
 
-    let resp_text =
-        execute_loopback_rpc_json(client, "eth_getLogs", &body, Duration::from_secs(2))?;
-    let doc: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| format!("parse eth_getLogs JSON response: {e}"))?;
-    if let Some(err) = doc.get("error") {
-        return Err(format!("eth_getLogs RPC error: {err}"));
+    let mut last_not_found_err: Option<String> = None;
+    let mut doc_opt: Option<Value> = None;
+    for attempt in 0..8usize {
+        let resp_text =
+            execute_loopback_rpc_json(client, "eth_getLogs", &body, Duration::from_secs(2))?;
+        let doc: Value = serde_json::from_str(&resp_text)
+            .map_err(|e| format!("parse eth_getLogs JSON response: {e}"))?;
+        if let Some(err) = doc.get("error") {
+            let err_s = err.to_string();
+            let err_lower = err_s.to_ascii_lowercase();
+            let is_transient_not_found = attempt < 7
+                && (err_lower.contains("unknown block")
+                    || err_lower.contains("block not found")
+                    || err_lower.contains("header not found"));
+            if is_transient_not_found {
+                last_not_found_err = Some(format!("eth_getLogs RPC error: {err}"));
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            return Err(format!("eth_getLogs RPC error: {err}"));
+        }
+        doc_opt = Some(doc);
+        break;
     }
+    let doc = doc_opt.ok_or_else(|| {
+        last_not_found_err.unwrap_or_else(|| "eth_getLogs failed after retries".to_string())
+    })?;
     let arr = doc
         .get("result")
         .and_then(Value::as_array)
@@ -3574,6 +3736,137 @@ fn fetch_block_header_by_hash_loopback_rpc(
         gas_used,
         slot: None,
     })
+}
+
+/// Fetches a canonical block header by exact `block_number` (`eth_getBlockByNumber(hex, false)`)
+/// from a verified local loopback Reth endpoint (0 Alchemy CU; used for Reth 2.12.1 V2 static-file
+/// header resolution verified against MDBX `HeaderNumbers`).
+fn fetch_block_header_by_number_loopback_rpc(
+    client: &GzipJsonRpcClient,
+    expected_number: u64,
+) -> Result<BlockHeaderSummary, String> {
+    assert_loopback_l0_rpc_url(client.url())?;
+    let val = rpc_loopback_call_result(
+        client,
+        "eth_getBlockByNumber",
+        serde_json::json!([format!("0x{expected_number:x}"), false]),
+    )?;
+    if val.is_null() {
+        return Err(format!(
+            "eth_getBlockByNumber returned null for block {expected_number}"
+        ));
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "eth_getBlockByNumber result is not an object".to_string())?;
+    let hash_str = obj
+        .get("hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "eth_getBlockByNumber missing hash".to_string())?;
+    let actual_hash = parse_b256_strict("block.hash", hash_str)?;
+    let parent_str = obj
+        .get("parentHash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "eth_getBlockByNumber missing parentHash".to_string())?;
+    let parent_hash = parse_b256_strict("block.parentHash", parent_str)?;
+    let number = parse_rpc_hex_u64(
+        obj.get("number")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eth_getBlockByNumber missing number".to_string())?,
+        "block.number",
+    )?;
+    if number != expected_number {
+        return Err(format!(
+            "eth_getBlockByNumber number mismatch: expected={expected_number} actual={number}"
+        ));
+    }
+    let timestamp_sec = parse_rpc_hex_u64(
+        obj.get("timestamp")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eth_getBlockByNumber missing timestamp".to_string())?,
+        "block.timestamp",
+    )?;
+    let gas_limit = parse_rpc_hex_u64(
+        obj.get("gasLimit")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eth_getBlockByNumber missing gasLimit".to_string())?,
+        "block.gasLimit",
+    )?;
+    let gas_used = parse_rpc_hex_u64(
+        obj.get("gasUsed")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eth_getBlockByNumber missing gasUsed".to_string())?,
+        "block.gasUsed",
+    )?;
+    let base_fee_per_gas_wei = match obj.get("baseFeePerGas").and_then(Value::as_str) {
+        Some(raw) => parse_rpc_hex_u128(raw, "block.baseFeePerGas")?,
+        None => 0,
+    };
+    Ok(BlockHeaderSummary {
+        number,
+        hash: actual_hash,
+        parent_hash,
+        timestamp_sec,
+        base_fee_per_gas_wei,
+        gas_limit,
+        gas_used,
+        slot: None,
+    })
+}
+
+/// Batch-prefetches the recent `window + 1` canonical `(block_number, block_hash)` pairs
+/// (`tip_block.saturating_sub(window)..=tip_block`) over local loopback Reth RPC (`0` Alchemy CU)
+/// to populate `StateDb::register_canonical_block_hashes` for EVM `BLOCKHASH(n)` on Reth 2.12.1+
+/// V2 nodes whose `CanonicalHeaders` live in `static_files/`.
+fn prefetch_recent_canonical_block_hashes_loopback_rpc(
+    rpc_url: &str,
+    tip_block: u64,
+    window: u64,
+) -> Result<Vec<(u64, B256)>, String> {
+    assert_loopback_l0_rpc_url(rpc_url)?;
+    let client = GzipJsonRpcClient::new(rpc_url.to_string(), GzipRpcConfig::default(), None)?;
+    let start_block = tip_block.saturating_sub(window);
+    let numbers: Vec<u64> = (start_block..=tip_block).collect();
+    let mut out = Vec::with_capacity(numbers.len());
+
+    for chunk in numbers.chunks(128) {
+        let reqs: Vec<Value> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, &num)| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "eth_getBlockByNumber",
+                    "params": [format!("0x{num:x}"), false]
+                })
+            })
+            .collect();
+        let body = serde_json::to_string(&reqs)
+            .map_err(|e| format!("serialize eth_getBlockByNumber batch: {e}"))?;
+        let resp_text =
+            execute_loopback_rpc_json(&client, "eth_getBlockByNumber", &body, Duration::from_secs(3))?;
+        let arr: Vec<Value> = serde_json::from_str(&resp_text)
+            .map_err(|e| format!("parse eth_getBlockByNumber batch response: {e}"))?;
+        for item in arr {
+            let Some(res_obj) = item.get("result").and_then(Value::as_object) else {
+                continue;
+            };
+            let (Some(num_hex), Some(hash_hex)) = (
+                res_obj.get("number").and_then(Value::as_str),
+                res_obj.get("hash").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if let (Ok(num), Ok(hash)) = (
+                parse_rpc_hex_u64(num_hex, "batch.block.number"),
+                parse_b256_strict("batch.block.hash", hash_hex),
+            ) {
+                out.push((num, hash));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Shared canonical L0 quote-admission decision matching `L0PricingEngine` (`coordinator.rs:1481-1489`,
@@ -4009,6 +4302,7 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     l0_config: L0PricingConfig,
     ready_runtime: Option<Arc<LoadedReadyRuntime>>,
     live_loopback_rpc: Option<GzipJsonRpcClient>,
+    live_mdbx_state_db: Option<Arc<StateDb>>,
     replay_logs_by_block: BTreeMap<u64, Vec<RawEthLog>>,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     probe_manager: Option<PropAmmR2ProbeTableManager>,
@@ -4019,6 +4313,42 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
     /// Returns the frozen `reference_weth_input` (`0.02 WETH`) configured on this pricer.
     pub fn reference_weth_input(&self) -> U256 {
         self.l0_config.reference_weth_input
+    }
+
+    /// Bounded live wait (`<= 2.5s`, 15ms poll strictly inside `shared_bulk_pool()`) so that when
+    /// Nimbus Beacon SSE beats local Reth's MDBX commit by `50-300ms`, we wait cleanly for Reth
+    /// (`--engine.persistence-threshold 0`) to persist `header.hash` before reading MDBX!
+    fn wait_for_live_mdbx_tip_if_needed(&self, header: &BlockHeaderSummary) {
+        if self.entry_mode != EntryMode::Live {
+            return;
+        }
+        let Some(ref db) = self.live_mdbx_state_db else {
+            return;
+        };
+        if !db.has_mdbx() {
+            return;
+        }
+        let target_hash = header.hash;
+        let target_num = header.number;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(2_500) {
+            let db_c = Arc::clone(db);
+            let ready = shared_bulk_pool().install(move || {
+                if db_c.verify_tip_for_parent(target_hash).is_ok() {
+                    return true;
+                }
+                if let Ok(Some(st)) = db_c.tip_status() {
+                    if st.persisted_block > target_num {
+                        return true;
+                    }
+                }
+                false
+            });
+            if ready {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     /// Fetches and matches block logs strictly pinned to `header.hash` (`P0-04`), failing closed
@@ -4047,7 +4377,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
                             header.number, header.hash
                         )
                     })?;
-                    let matched = rt.touch_index.match_block_logs(&raw_logs, None);
+                    let matched = rt.touch_index.match_block_logs_canonical_l0(&raw_logs, None);
                     let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
                     touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
                 }
@@ -4057,7 +4387,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
                     self.replay_logs_by_block.get(&header.number),
                     &self.ready_runtime,
                 ) {
-                    let matched = rt.touch_index.match_block_logs(raw_logs, None);
+                    let matched = rt.touch_index.match_block_logs_canonical_l0(raw_logs, None);
                     let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
                     touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
                 }
@@ -4192,14 +4522,23 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         rebaseline_reason: &str,
     ) -> Result<HeadPricingResult, String> {
         self.inner.quoter.set_active_header(req.header);
+        let enable_tip_follow =
+            self.entry_mode == EntryMode::Live && self.live_mdbx_state_db.is_some();
+        if enable_tip_follow {
+            self.inner.quoter.set_cold_start_tip_following(true);
+        }
         let next_base_fee_wei = compute_next_base_fee_from_header(req.header);
-        let (cold, rebuilt_snap) = self.inner.engine.run_cold_start_multi_hop_pricing(
+        let cold_res = self.inner.engine.run_cold_start_multi_hop_pricing(
             req.header,
             next_base_fee_wei,
             &self.inner.quoter,
             clock,
             COLD_START_FORWARD_MAX_HOPS,
-        )?;
+        );
+        if enable_tip_follow {
+            self.inner.quoter.set_cold_start_tip_following(false);
+        }
+        let (cold, rebuilt_snap) = cold_res?;
         let repriced_edge_count = cold.admitted_quote_count;
         let aligned_snap = if rebuilt_snap.execution_epoch == req.execution_epoch {
             rebuilt_snap
@@ -4298,12 +4637,56 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         req: &HeadPricingRequest<'_>,
         clock: &dyn RuntimeClock,
     ) -> Result<HeadPricingResult, String> {
+        self.wait_for_live_mdbx_tip_if_needed(req.header);
+        if let Some(ref db) = self.live_mdbx_state_db {
+            db.register_canonical_block_hash(req.header.number, req.header.hash);
+            if req.header.number > 0 && req.header.parent_hash != B256::ZERO {
+                db.register_canonical_block_hash(req.header.number - 1, req.header.parent_hash);
+            }
+        }
+
+        // Idempotent fast-path when the engine is ALREADY anchored at the exact same canonical
+        // `(block_number, block_hash)` (e.g. first live head event matches cold-start tip hash):
+        // zero stale quotes, zero redundant cold-start rebuild!
+        let cur_engine_snap = self.inner.engine.current_snapshot();
+        if req.header.hash != B256::ZERO
+            && cur_engine_snap.block_number == req.header.number
+            && cur_engine_snap.block_hash == req.header.hash
+        {
+            let aligned_snap = if cur_engine_snap.execution_epoch == req.execution_epoch {
+                cur_engine_snap
+            } else {
+                Arc::new(BlockSnapshot {
+                    execution_epoch: req.execution_epoch,
+                    graph_generation: cur_engine_snap.graph_generation,
+                    block_number: cur_engine_snap.block_number,
+                    block_hash: cur_engine_snap.block_hash,
+                    parent_hash: cur_engine_snap.parent_hash,
+                    timestamp_sec: cur_engine_snap.timestamp_sec,
+                    base_fee_per_gas_wei: cur_engine_snap.base_fee_per_gas_wei,
+                    next_base_fee_wei: cur_engine_snap.next_base_fee_wei,
+                    gas_limit: cur_engine_snap.gas_limit,
+                    gas_used: cur_engine_snap.gas_used,
+                    static_topology: Arc::clone(&cur_engine_snap.static_topology),
+                    quote_overlay: Arc::clone(&cur_engine_snap.quote_overlay),
+                })
+            };
+            let commit_meta = self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), false);
+            return Ok(HeadPricingResult {
+                next_snapshot: aligned_snap,
+                commit_meta,
+                repriced_edge_count: 0,
+            });
+        }
+
         // P0-03: Check parent-hash continuity BEFORE mutating state.
         // If `NeedsFullRebaseline` (reorg or skipped height `H -> H+2`):
         //   1. First attempt exact historical snapshot restore via
         //      `L0PricingEngine::restore_snapshot_for_parent(req.header.parent_hash)` (zero stale copy);
         //   2. Otherwise attempt sequential catch-up (`<= MAX_L0_CATCHUP_BLOCKS`) fetching canonical
-        //      missing headers & blockHash-pinned logs from loopback Reth RPC;
+        //      missing headers & blockHash-pinned logs from loopback Reth RPC (coalescing touched
+        //      edges into a single tip-pinned update on live `--minimal` MDBX so historical states
+        //      are never required);
         //   3. If parent history cannot be restored or gap exceeds catch-up bound, perform a
         //      TRUE full fresh cold-start rebuild via `run_cold_start_multi_hop_pricing` at
         //      `req.header` (NEVER stamp a new block hash onto stale old quotes!).
@@ -4322,6 +4705,84 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
             } else {
                 if let Some(catchup_headers) = self.resolve_contiguous_catchup_headers(req.header)? {
                     let total_blocks = catchup_headers.len();
+                    if self.entry_mode == EntryMode::Live
+                        && self.live_mdbx_state_db.is_some()
+                        && total_blocks >= 2
+                    {
+                        if let Some(ref db) = self.live_mdbx_state_db {
+                            for hdr in &catchup_headers {
+                                db.register_canonical_block_hash(hdr.number, hdr.hash);
+                                if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
+                                    db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
+                                }
+                            }
+                        }
+                        let mut union_touch = BlockTouchSet::default();
+                        let mut union_overrides = BTreeMap::new();
+                        for hdr in &catchup_headers {
+                            let (ts, ov) = self.build_touch_set_for_header(hdr)?;
+                            union_touch.extend_from(&ts);
+                            union_overrides.extend(ov);
+                        }
+                        let final_hdr = catchup_headers
+                            .last()
+                            .ok_or_else(|| "empty catchup_headers".to_string())?;
+                        let union_input = BlockPricingInput {
+                            header: final_hdr.clone(),
+                            next_base_fee_wei: compute_next_base_fee_from_header(final_hdr),
+                            touch_set: union_touch,
+                            force_refresh_keys: req.force_refresh_keys.edge_ids.clone(),
+                            disabled_edge_ids: BTreeSet::new(),
+                            amount_in_overrides: union_overrides,
+                        };
+                        self.inner.quoter.set_active_header(final_hdr);
+                        let (outcome, final_engine_snap) = self
+                            .inner
+                            .engine
+                            .apply_live_union_catchup_block(
+                                &catchup_headers,
+                                &union_input,
+                                &self.inner.quoter,
+                                clock,
+                            )
+                            .map_err(|e| format!("live union L0 catch-up failed: {e}"))?;
+                        self.inner.last_continuation_identity_unchanged &=
+                            outcome.continuation_identity_unchanged;
+                        let total_repriced = outcome.repriced_edge_count;
+                        self.inner.total_repriced_edges = self
+                            .inner
+                            .total_repriced_edges
+                            .saturating_add(total_repriced);
+                        let aligned_snap = Arc::new(BlockSnapshot {
+                            execution_epoch: req.execution_epoch,
+                            graph_generation: final_engine_snap.graph_generation,
+                            block_number: final_engine_snap.block_number,
+                            block_hash: final_engine_snap.block_hash,
+                            parent_hash: final_engine_snap.parent_hash,
+                            timestamp_sec: final_engine_snap.timestamp_sec,
+                            base_fee_per_gas_wei: final_engine_snap.base_fee_per_gas_wei,
+                            next_base_fee_wei: final_engine_snap.next_base_fee_wei,
+                            gas_limit: final_engine_snap.gas_limit,
+                            gas_used: final_engine_snap.gas_used,
+                            static_topology: Arc::clone(&final_engine_snap.static_topology),
+                            quote_overlay: Arc::clone(&final_engine_snap.quote_overlay),
+                        });
+                        let commit_meta =
+                            self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), true);
+                        let _ = self.telemetry.emit_live_log_line(&format!(
+                            "[searcher/l0-catchup] mode=live-union restored {} block(s) through block={} hash={:#x} repricedEdges={}",
+                            total_blocks,
+                            aligned_snap.block_number,
+                            aligned_snap.block_hash,
+                            total_repriced
+                        ));
+                        return Ok(HeadPricingResult {
+                            next_snapshot: aligned_snap,
+                            commit_meta,
+                            repriced_edge_count: total_repriced,
+                        });
+                    }
+
                     let mut inputs = Vec::with_capacity(total_blocks);
                     for (idx, hdr) in catchup_headers.iter().enumerate() {
                         let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(hdr)?;
@@ -4411,6 +4872,13 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         // and apply incremental L0 update.
         self.inner.quoter.set_active_header(req.header);
         let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(req.header)?;
+        let touch_diag = (
+            touch_set.direct_pools.len(),
+            touch_set.direct_public_legs.len(),
+            touch_set.fallback_managers.len(),
+            touch_set.passive_edge_ids.len(),
+            touch_set.passive_state_resource_keys.len(),
+        );
         self.inner.amount_in_overrides = amount_in_overrides;
         self.inner
             .touch_sets_by_block
@@ -4420,6 +4888,19 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         self.inner.touch_sets_by_block.remove(&req.header.number);
         self.inner.amount_in_overrides.clear();
         let mut res = priced_res?;
+
+        if self.entry_mode == EntryMode::Live {
+            let _ = self.telemetry.emit_live_log_line(&format!(
+                "[searcher/l0-block-priced] block={} repricedEdges={} directPools={} directLegs={} fallbackMgrs={} passiveEdges={} passiveStateKeys={}",
+                req.header.number,
+                res.repriced_edge_count,
+                touch_diag.0,
+                touch_diag.1,
+                touch_diag.2,
+                touch_diag.3,
+                touch_diag.4,
+            ));
+        }
 
         // P0-05: Atomically publish refreshed & pruned PropAMM R2 probe table (`ReplaceAll`).
         res.commit_meta = self.build_commit_meta_for_snapshot(res.next_snapshot.as_ref(), false);
@@ -4432,6 +4913,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
 struct ColdStartSeedOutcome {
     initial_quotes_loaded: usize,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
+    pool_state_cache: Arc<PoolStateCache>,
 }
 
 fn build_overlay_ratios_from_engine(
@@ -4596,6 +5078,7 @@ fn seed_initial_quote_overlay(
             return Ok(ColdStartSeedOutcome {
                 initial_quotes_loaded: loaded_count,
                 replay_deltas_by_block,
+                pool_state_cache: Arc::new(PoolStateCache::new(B256::ZERO, 16_384)),
             });
         }
     }
@@ -4618,37 +5101,31 @@ fn seed_initial_quote_overlay(
                 .to_string()
         })?;
         let state_db = Arc::clone(shared_revm.revm_core.state_db());
-        let tip_info = shared_bulk_pool().install(move || -> Result<(u64, B256), String> {
-            let status = state_db
-                .tip_status()
-                .map_err(|e| format!("mdbx tip_status error: {e}"))?
-                .ok_or_else(|| "mdbx tip_status unavailable for cold start".to_string())?;
-            let hash = state_db
-                .mdbx_reader()
-                .ok_or_else(|| "mdbx reader unavailable for cold start".to_string())?
-                .canonical_header_hash(status.persisted_block)
-                .map_err(|e| format!("mdbx canonical_header_hash error: {e}"))?
-                .ok_or_else(|| {
-                    format!(
-                        "mdbx missing canonical header hash for tip block {}",
-                        status.persisted_block
-                    )
-                })?;
-            Ok((status.persisted_block, hash))
-        })?;
-        let (tip_block, tip_hash) = tip_info;
-
         let now_ms = boot.clock.now_unix_ms();
-        let ts_sec = now_ms / 1_000;
+        let fallback_ts_sec = now_ms / 1_000;
+        let tip_hdr =
+            resolve_verified_mdbx_tip_header(&state_db, cfg.rpc_url.as_deref(), fallback_ts_sec)?;
+        state_db.register_canonical_block_hash(tip_hdr.number, tip_hdr.hash);
+        if tip_hdr.number > 0 && tip_hdr.parent_hash != B256::ZERO {
+            state_db.register_canonical_block_hash(tip_hdr.number - 1, tip_hdr.parent_hash);
+        }
+        let tip_block = tip_hdr.number;
+        let tip_hash = tip_hdr.hash;
+        let ts_sec = if tip_hdr.timestamp_sec > 0 {
+            tip_hdr.timestamp_sec
+        } else {
+            fallback_ts_sec
+        };
         let block_ctx = RevmBlockContext {
             number: tip_block,
             timestamp: ts_sec,
-            gas_limit: 36_000_000,
-            basefee: 10_000_000_000,
+            gas_limit: tip_hdr.gas_limit.max(30_000_000),
+            basefee: u64::try_from(tip_hdr.base_fee_per_gas_wei).unwrap_or(10_000_000_000),
             coinbase: Address::ZERO,
             prevrandao: B256::ZERO,
             spec_id: RevmBlockContext::mainnet_spec_for_timestamp(ts_sec),
         };
+        let shared_pool_cache = Arc::new(PoolStateCache::new(B256::ZERO, 16_384));
         let leg_cache: RwLock<HashMap<String, Vec<u8>>> = RwLock::new(HashMap::new());
         let meta_by_id: HashMap<String, ReadyEdgeMeta> = ready_rt
             .topology
@@ -4661,7 +5138,9 @@ fn seed_initial_quote_overlay(
                 Arc::clone(shared_revm.revm_core.state_db()),
                 tip_block,
                 tip_hash,
-            ),
+            )
+            .with_cold_start_tip_following()
+            .with_pool_state_cache(Arc::clone(&shared_pool_cache)),
             block_ctx,
             executor: boot.safety_config.executor_address,
             gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
@@ -4680,6 +5159,7 @@ fn seed_initial_quote_overlay(
             },
         };
 
+        let cold_t0_ms = boot.clock.now_unix_ms();
         let cold = run_cold_start_forward_propagation_pricing(
             &topo,
             tip_block,
@@ -4692,6 +5172,7 @@ fn seed_initial_quote_overlay(
             boot.clock.as_ref(),
             COLD_START_FORWARD_MAX_HOPS,
         )?;
+        let cold_elapsed_ms = boot.clock.now_unix_ms().saturating_sub(cold_t0_ms);
         let loaded_count = cold.quote_map.len();
         let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
         if has_non_standby && loaded_count == 0 {
@@ -4700,17 +5181,18 @@ fn seed_initial_quote_overlay(
             ));
         }
         let cur = boot.snapshots.load();
-        let final_snap = Arc::new(BlockSnapshot {
+        let next_base_fee = compute_next_base_fee_from_header(&tip_hdr);
+        let start_snap = Arc::new(BlockSnapshot {
             execution_epoch: cur.execution_epoch,
             graph_generation: cur.graph_generation.saturating_add(1),
             block_number: tip_block,
             block_hash: tip_hash,
-            parent_hash: cur.parent_hash,
+            parent_hash: tip_hdr.parent_hash,
             timestamp_sec: ts_sec,
-            base_fee_per_gas_wei: cur.base_fee_per_gas_wei,
-            next_base_fee_wei: cur.next_base_fee_wei,
-            gas_limit: cur.gas_limit,
-            gas_used: cur.gas_used,
+            base_fee_per_gas_wei: tip_hdr.base_fee_per_gas_wei,
+            next_base_fee_wei: next_base_fee,
+            gas_limit: tip_hdr.gas_limit.max(30_000_000),
+            gas_used: tip_hdr.gas_used,
             static_topology: Arc::clone(&topo),
             quote_overlay: Arc::new(QuoteOverlay {
                 block_number: tip_block,
@@ -4723,25 +5205,170 @@ fn seed_initial_quote_overlay(
                 force_refresh_edge_ids: BTreeSet::new(),
             }),
         });
-        let _ = boot.snapshots.publish(final_snap);
         let _ = boot.telemetry.emit_live_log_line(&format!(
-            "[searcher/l0-cold-start] source=fresh-prices-mdbx block={} hash={:#x} quotedEdges={} hops={} propagatedTokens={} refWethWei={}",
+            "[searcher/l0-cold-start] source=fresh-prices-mdbx block={} hash={:#x} quotedEdges={} hops={} propagatedTokens={} refWethWei={} elapsedMs={}",
             tip_block,
             tip_hash,
             loaded_count,
             cold.hops_executed,
             cold.propagated_token_count,
-            l0_cfg.reference_weth_input
+            l0_cfg.reference_weth_input,
+            cold_elapsed_ms
         ));
+
+        // Post-cold-start live-tip convergence: during the ~15-40s full-graph cold start, live
+        // Ethereum mainnet advances by ~1-4 blocks. Walk the canonical chain from `start_tip` to
+        // Reth's current persisted MDBX tip, union blockHash-pinned `eth_getLogs` touches across
+        // those elapsed blocks, and reprice ONLY that small union once at `end_tip_hdr` (< 1s)
+        // so `boot.snapshots` starts anchored cleanly at the LIVE persisted tip!
+        let mut final_snap = start_snap;
+        if let Some(rpc_url) = cfg.rpc_url.as_deref() {
+            if assert_loopback_l0_rpc_url(rpc_url).is_ok() {
+                let rpc = GzipJsonRpcClient::new(rpc_url.to_string(), GzipRpcConfig::default(), None)?;
+                let mut catchup_engine = L0PricingEngine::new(
+                    l0_cfg.clone(),
+                    cont_identity.clone(),
+                    persisted_fp,
+                    Arc::clone(&final_snap),
+                    pricing_state_keys.clone(),
+                );
+                let mut cur_hdr = tip_hdr.clone();
+                for _pass in 0..3usize {
+                    let end_tip_hdr = resolve_verified_mdbx_tip_header(
+                        &state_db,
+                        Some(rpc_url),
+                        boot.clock.now_unix_ms() / 1_000,
+                    )?;
+                    if end_tip_hdr.number <= cur_hdr.number {
+                        break;
+                    }
+                    let delta_blocks = end_tip_hdr.number.saturating_sub(cur_hdr.number);
+                    if delta_blocks as usize > MAX_L0_CATCHUP_BLOCKS {
+                        break;
+                    }
+                    let cu_t0 = boot.clock.now_unix_ms();
+                    let mut rev_chain: Vec<BlockHeaderSummary> = Vec::with_capacity(delta_blocks as usize);
+                    let mut cursor = end_tip_hdr.clone();
+                    rev_chain.push(cursor.clone());
+                    let mut chain_ok = true;
+                    while cursor.number > cur_hdr.number + 1 {
+                        match fetch_block_header_by_hash_loopback_rpc(&rpc, cursor.parent_hash) {
+                            Ok(parent) if parent.number + 1 == cursor.number => {
+                                rev_chain.push(parent.clone());
+                                cursor = parent;
+                            }
+                            _ => {
+                                chain_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !chain_ok {
+                        break;
+                    }
+                    rev_chain.reverse();
+                    if rev_chain.first().map(|h| h.parent_hash) != Some(cur_hdr.hash) {
+                        break;
+                    }
+                    let mut union_touch = BlockTouchSet::default();
+                    for hdr in &rev_chain {
+                        state_db.register_canonical_block_hash(hdr.number, hdr.hash);
+                        if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
+                            state_db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
+                        }
+                        let raw_logs = fetch_block_logs_loopback_rpc(&rpc, hdr.hash)?;
+                        let matched = ready_rt.touch_index.match_block_logs_canonical_l0(&raw_logs, None);
+                        let claim_targets =
+                            extract_claim_target_addresses(&matched.claim_touched, ready_rt);
+                        union_touch.extend_from(&BlockTouchSet::from_match_result(
+                            &matched,
+                            claim_targets,
+                        ));
+                    }
+                    let end_ts = if end_tip_hdr.timestamp_sec > 0 {
+                        end_tip_hdr.timestamp_sec
+                    } else {
+                        boot.clock.now_unix_ms() / 1_000
+                    };
+                    let end_ctx = RevmBlockContext {
+                        number: end_tip_hdr.number,
+                        timestamp: end_ts,
+                        gas_limit: end_tip_hdr.gas_limit.max(30_000_000),
+                        basefee: u64::try_from(end_tip_hdr.base_fee_per_gas_wei)
+                            .unwrap_or(10_000_000_000),
+                        coinbase: Address::ZERO,
+                        prevrandao: B256::ZERO,
+                        spec_id: RevmBlockContext::mainnet_spec_for_timestamp(end_ts),
+                    };
+                    let catchup_quoter = MdbxSingleLegQuoter {
+                        backend: LiveMdbxStateBackend::new(
+                            Arc::clone(shared_revm.revm_core.state_db()),
+                            end_tip_hdr.number,
+                            end_tip_hdr.hash,
+                        )
+                        .with_cold_start_tip_following()
+                        .with_pool_state_cache(Arc::clone(&shared_pool_cache)),
+                        block_ctx: end_ctx,
+                        executor: boot.safety_config.executor_address,
+                        gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
+                        build_calldata: |r| {
+                            let meta = meta_by_id
+                                .get(&r.edge_id)
+                                .ok_or_else(|| format!("missing edge meta {}", r.edge_id))?;
+                            compile_edge_subscript_calldata(
+                                catalog,
+                                meta,
+                                &ready_rt.topology.program_bindings,
+                                &leg_cache,
+                                boot.safety_config.executor_address,
+                                r,
+                            )
+                        },
+                    };
+                    let union_input = BlockPricingInput {
+                        header: end_tip_hdr.clone(),
+                        next_base_fee_wei: compute_next_base_fee_from_header(&end_tip_hdr),
+                        touch_set: union_touch,
+                        force_refresh_keys: Vec::new(),
+                        disabled_edge_ids: BTreeSet::new(),
+                        amount_in_overrides: BTreeMap::new(),
+                    };
+                    let (cu_outcome, next_snap) = catchup_engine
+                        .apply_live_union_catchup_block(
+                            &rev_chain,
+                            &union_input,
+                            &catchup_quoter,
+                            boot.clock.as_ref(),
+                        )
+                        .map_err(|e| format!("post-cold-start live catch-up failed: {e}"))?;
+                    let cu_elapsed_ms = boot.clock.now_unix_ms().saturating_sub(cu_t0);
+                    let _ = boot.telemetry.emit_live_log_line(&format!(
+                        "[searcher/l0-cold-start-catchup] fromBlock={} toBlock={} deltaBlocks={} repricedEdges={} elapsedMs={}",
+                        cur_hdr.number,
+                        end_tip_hdr.number,
+                        delta_blocks,
+                        cu_outcome.repriced_edge_count,
+                        cu_elapsed_ms
+                    ));
+                    final_snap = next_snap;
+                    cur_hdr = end_tip_hdr;
+                }
+            }
+        }
+
+        let final_quoted = final_snap.quote_overlay.quotes.len();
+        let _ = boot.snapshots.publish(final_snap);
         return Ok(ColdStartSeedOutcome {
-            initial_quotes_loaded: loaded_count,
+            initial_quotes_loaded: final_quoted,
             replay_deltas_by_block: BTreeMap::new(),
+            pool_state_cache: shared_pool_cache,
         });
     }
 
     Ok(ColdStartSeedOutcome {
         initial_quotes_loaded: boot.snapshots.load().quote_overlay.quotes.len(),
         replay_deltas_by_block: BTreeMap::new(),
+        pool_state_cache: Arc::new(PoolStateCache::new(B256::ZERO, 16_384)),
     })
 }
 
@@ -4756,6 +5383,7 @@ fn build_production_block_pricer(
     l0_cfg: L0PricingConfig,
     pricing_state_keys: BTreeMap<String, String>,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
+    pool_state_cache: Arc<PoolStateCache>,
     probe_manager: Option<PropAmmR2ProbeTableManager>,
 ) -> Result<Box<dyn BlockHeadPricer>, String> {
     let has_topology = !boot.ready_report.topology.edges.is_empty();
@@ -4827,6 +5455,7 @@ fn build_production_block_pricer(
         boot.safety_config.executor_address,
         boot.safety_config.owner_address,
         initial_block_ctx,
+        pool_state_cache,
     );
     let inner = L0EngineBlockPricer::new(engine, quoter);
 
@@ -4836,6 +5465,9 @@ fn build_production_block_pricer(
         l0_config: l0_cfg,
         ready_runtime: boot.ready_report.loaded_runtime.clone(),
         live_loopback_rpc,
+        live_mdbx_state_db: shared_revm
+            .has_mdbx
+            .then(|| Arc::clone(shared_revm.revm_core.state_db())),
         replay_logs_by_block,
         replay_deltas_by_block,
         probe_manager,
@@ -5074,6 +5706,14 @@ fn build_production_opportunity_evaluator_with_shared(
         // `boot.safety_config.min_owner_eth_balance_wei` stays strictly the minimum balance floor!
         wallet_balance_wei: None,
         funding_tokens,
+        // Live mode retains strictly 1 active 178k-edge `UnifiedEnumTable` (~530 MB), dropping the
+        // previous block's table BEFORE allocating the next block so steady-state RAM stays flat
+        // well under `MemoryMax=24G` across 103+ / infinite mainnet blocks.
+        max_cached_enum_tables: if cfg.entry_mode == EntryMode::Live {
+            1
+        } else {
+            2
+        },
         ..UnifiedEvaluatorConfig::default()
     };
 
@@ -5298,6 +5938,7 @@ pub fn build_production_runtime_components(
         l0_cfg.clone(),
         pricing_state_keys,
         seed_outcome.replay_deltas_by_block,
+        seed_outcome.pool_state_cache,
         probe_manager,
     )?;
 
@@ -6682,6 +7323,7 @@ mod tests {
                 GzipJsonRpcClient::new(mock_rpc.url.clone(), GzipRpcConfig::default(), None)
                     .expect("rpc"),
             ),
+            live_mdbx_state_db: None,
             replay_logs_by_block: BTreeMap::new(),
             replay_deltas_by_block: BTreeMap::new(),
             probe_manager: None,

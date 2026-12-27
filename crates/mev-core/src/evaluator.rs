@@ -2984,7 +2984,9 @@ impl Default for UnifiedEvaluatorConfig {
             wallet_balance_wei: None,
             funding_tokens: vec![WETH_ADDRESS],
             emit_l08_priced_addresses: false,
-            max_cached_enum_tables: 32,
+            // Bound `UnifiedEnumTable` cache strictly to 2 blocks (current + 1 reorg parent)
+            // instead of 32 (~530 MB each on 178k-edge mainnet topology -> 17+ GiB OOM!).
+            max_cached_enum_tables: 2,
             max_self_heal_suspected_edges_per_frame: 16,
         }
     }
@@ -3837,6 +3839,36 @@ impl UnifiedOpportunityEvaluator {
                 return Ok(Arc::clone(tbl));
             }
         }
+        // Evict stale block tables BEFORE allocating the next ~530 MB `UnifiedEnumTable` so
+        // peak memory never stacks dead historical graphs across live blocks (`MemoryMax=24G`)!
+        let cap = self.config.max_cached_enum_tables.max(1);
+        {
+            let mut guard = self
+                .enum_table_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            while guard.len() >= cap {
+                let oldest_key = guard
+                    .keys()
+                    .min_by_key(|&&(blk, _, gen)| (blk, gen))
+                    .copied();
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
+        // Prune stale `block_hash` entries from `seat_template_cache` on block cutover so
+        // compiled seat templates never accumulate unboundedly across live blocks.
+        {
+            let mut sc = self
+                .seat_template_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            sc.retain(|(bh, _), _| *bh == snapshot.block_hash);
+        }
+
         let built = Arc::new(UnifiedEnumTable::from_block_snapshot(
             snapshot,
             self.config.weth_address,
@@ -3846,8 +3878,16 @@ impl UnifiedOpportunityEvaluator {
             .enum_table_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= self.config.max_cached_enum_tables.max(1) {
-            guard.clear();
+        while guard.len() >= cap {
+            let oldest_key = guard
+                .keys()
+                .min_by_key(|&&(blk, _, gen)| (blk, gen))
+                .copied();
+            if let Some(k) = oldest_key {
+                guard.remove(&k);
+            } else {
+                break;
+            }
         }
         guard.insert(key, Arc::clone(&built));
         Ok(built)
@@ -11079,6 +11119,70 @@ mod tests {
             outcome.reason
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn wave_r5_enum_table_and_seat_template_caches_stay_strictly_bounded_across_blocks()
+    -> Result<(), String> {
+        let default_cfg = UnifiedEvaluatorConfig::default();
+        assert_eq!(default_cfg.max_cached_enum_tables, 2);
+
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(2)?);
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                max_cached_enum_tables: 1,
+                ..default_cfg
+            },
+            revm,
+            None,
+            None,
+            None,
+        );
+        let topo = StaticTopology::build(1, "wave-r5-mem-cap", B256::repeat_byte(0x41), Vec::new());
+
+        for blk in 100u64..105 {
+            let bh = B256::repeat_byte(blk as u8);
+            let snap = BlockSnapshot {
+                execution_epoch: blk,
+                graph_generation: blk,
+                block_number: blk,
+                block_hash: bh,
+                parent_hash: B256::repeat_byte((blk - 1) as u8),
+                timestamp_sec: 1_798_200_000 + blk * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: blk,
+                    block_hash: bh,
+                    ..QuoteOverlay::default()
+                }),
+            };
+            // Seed a dummy seat_template_cache entry for the PREVIOUS block hash
+            evaluator
+                .seat_template_cache
+                .write()
+                .unwrap()
+                .insert((B256::repeat_byte((blk - 1) as u8), vec!["e1".to_string()]), None);
+            let _tbl = evaluator.get_or_build_enum_table(&snap)?;
+            assert_eq!(
+                evaluator.enum_table_cache.lock().unwrap().len(),
+                1,
+                "enum_table_cache must stay strictly bounded to max_cached_enum_tables=1"
+            );
+            assert!(
+                evaluator
+                    .seat_template_cache
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .all(|(k_bh, _)| *k_bh == bh),
+                "stale block_hash entries must be pruned from seat_template_cache on block cutover"
+            );
+        }
         Ok(())
     }
 }

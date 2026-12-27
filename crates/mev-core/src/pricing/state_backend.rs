@@ -40,7 +40,8 @@ use mev_revm::{
 };
 use mev_selector_vm::declarative_execution::{fast_balance_of_calldata, hex_to_bytes_strict};
 use mev_selector_vm::runtime::{
-    RevmBlockContext, SingleLegQuoteOutcome, quote_single_leg_botvm_revm,
+    RevmBlockContext, SingleLegQuoteOutcome, discover_erc20_balance_slot,
+    quote_single_leg_botvm_revm, quote_single_leg_botvm_revm_with_slot, read_erc20_balance_revm,
 };
 
 // ─── Unified Backend Error & State Provider Trait ──────────────────────────
@@ -1075,6 +1076,17 @@ impl PinnedRevmExecutor {
 
 // ─── Live Pinned Reth MDBX Backend (R-29 + R-03 Enforced) ──────────────────
 
+/// Returns `true` when an MDBX/REVM error reflects a transient `ReadOnlyMmap` seqlock
+/// collision during a live concurrent Reth block commit (safe to retry cleanly on a fresh view).
+pub fn is_transient_mdbx_seqlock_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("concurrentmutation")
+        || lower.contains("concurrent_mutation")
+        || lower.contains("seqlock")
+        || lower.contains("mdbx txnid advanced")
+        || lower.contains("no steady mdbx meta page")
+}
+
 /// Live pinned Reth MDBX state backend strictly enforcing R-29 fixed-thread-slot discipline:
 /// MDBX RO transactions are permitted ONLY inside `mev-hot-*` (`HOT_POOL`) and `mev-bulk-*`
 /// (`BULK_POOL`) worker threads; Tokio/Journal/SQLite threads are rejected fail-closed!
@@ -1084,6 +1096,8 @@ pub struct LiveMdbxStateBackend {
     pinned_block_number: u64,
     pinned_block_hash: B256,
     thread_policy: MdbxThreadPolicy,
+    cold_start_tip_following: bool,
+    pool_state_cache: Option<Arc<PoolStateCache>>,
 }
 
 impl LiveMdbxStateBackend {
@@ -1097,7 +1111,24 @@ impl LiveMdbxStateBackend {
             pinned_block_number,
             pinned_block_hash,
             thread_policy: MdbxThreadPolicy::StrictPoolOnly,
+            cold_start_tip_following: false,
+            pool_state_cache: None,
         }
+    }
+
+    /// Opts into reading the latest persisted MDBX tip `meta_txnid` strictly for multi-second
+    /// initial cold-start L0 pricing (`--fresh-prices`) across ~178k edges so a live 12s slot
+    /// rollover mid-scan does not abort with `StaleTip`.
+    pub fn with_cold_start_tip_following(mut self) -> Self {
+        self.cold_start_tip_following = true;
+        self
+    }
+
+    /// Attaches a shared [`PoolStateCache`] so immutable `(token, executor)` ERC-20 balance slots
+    /// are discovered once and reused across cold-start and per-block quoting.
+    pub fn with_pool_state_cache(mut self, cache: Arc<PoolStateCache>) -> Self {
+        self.pool_state_cache = Some(cache);
+        self
     }
 
     pub fn pinned_block_number(&self) -> u64 {
@@ -1115,6 +1146,14 @@ impl LiveMdbxStateBackend {
         R: Send,
         F: FnOnce(&Self) -> Result<R, PricingStateError> + Send,
     {
+        // Fast path when already executing on an allowed `mev-bulk-*` / `mev-hot-*` Rayon worker
+        // (avoids 178k redundant `shared_bulk_pool().install` bounces during parallel cold-start!).
+        if assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok() {
+            if is_hot_in_flight() {
+                yield_if_hot_in_flight();
+            }
+            return work(self);
+        }
         let backend = self.clone();
         shared_bulk_pool().install(move || {
             if is_hot_in_flight() {
@@ -1139,7 +1178,8 @@ impl LiveMdbxStateBackend {
     }
 
     /// Executes a single-leg BotVM `execSubscript` quote directly against pinned `StateDbView`
-    /// strictly inside `shared_bulk_pool()` (R-29 + R-03).
+    /// strictly inside `shared_bulk_pool()` (R-29 + R-03), cleanly retrying transient lock-free
+    /// `ReadOnlyMmap` seqlock collisions during live concurrent Reth block commits.
     #[allow(clippy::too_many_arguments)]
     pub fn quote_single_leg_botvm(
         &self,
@@ -1152,19 +1192,111 @@ impl LiveMdbxStateBackend {
         gas_limit: Option<u64>,
         clock: &(dyn RuntimeClock + Sync),
     ) -> Result<SingleLegQuoteOutcome, PricingStateError> {
+        const MAX_SEQLOCK_QUOTE_ATTEMPTS: usize = 8;
         let block = block_ctx.clone();
         let calldata = subscript_calldata.to_vec();
         self.run_on_bulk_pool(|be| {
-            let l0 = L0Overlay::new();
-            let view = be
-                .state_db
-                .view(be.pinned_block_hash, &l0)
-                .map_err(PricingStateError::from)?;
-            quote_single_leg_botvm_revm(
-                &view, &block, executor, token_in, token_out, amount_in, &calldata, gas_limit,
-                clock,
-            )
-            .map_err(PricingStateError::RevmExecution)
+            let mut last_err: Option<PricingStateError> = None;
+            for attempt in 0..MAX_SEQLOCK_QUOTE_ATTEMPTS {
+                let l0 = L0Overlay::new();
+                let view_res = if be.cold_start_tip_following {
+                    be.state_db
+                        .view_latest_persisted_mdbx_tip(&l0)
+                        .map_err(PricingStateError::from)
+                } else {
+                    be.state_db
+                        .view(be.pinned_block_hash, &l0)
+                        .map_err(PricingStateError::from)
+                };
+                let view = match view_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
+                            && is_transient_mdbx_seqlock_error(&e.to_string())
+                        {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                15 * (attempt as u64 + 1),
+                            ));
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                };
+
+                // Look up or discover immutable `(token_in, executor)` balance slot without
+                // ever caching a negative result (protects against transient seqlock races).
+                let known_slot = if token_in == Address::ZERO {
+                    None
+                } else if let Some(cached) = be
+                    .pool_state_cache
+                    .as_ref()
+                    .and_then(|c| c.get_balance_slot(token_in, executor))
+                {
+                    Some(cached)
+                } else if let Some(discovered) =
+                    discover_erc20_balance_slot(&view, &block, token_in, executor, clock)
+                {
+                    if let Some(ref cache) = be.pool_state_cache {
+                        cache.insert_balance_slot(token_in, executor, discovered);
+                    }
+                    Some(discovered)
+                } else {
+                    // Distinguish transient seqlock collision from genuine non-standard token:
+                    // if reading `balanceOf` itself fails with ConcurrentMutation, retry cleanly!
+                    if let Err(bal_err) =
+                        read_erc20_balance_revm(&view, &block, token_in, executor, clock)
+                    {
+                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
+                            && is_transient_mdbx_seqlock_error(&bal_err)
+                        {
+                            last_err = Some(PricingStateError::RevmExecution(bal_err));
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                15 * (attempt as u64 + 1),
+                            ));
+                            continue;
+                        }
+                    }
+                    None
+                };
+
+                match quote_single_leg_botvm_revm_with_slot(
+                    &view, &block, executor, token_in, token_out, amount_in, &calldata, gas_limit,
+                    clock, known_slot,
+                ) {
+                    Ok(outcome) => {
+                        let is_seqlock_infra = matches!(
+                            &outcome.exec_fact,
+                            ExecFact::InfraError { message, .. }
+                                if is_transient_mdbx_seqlock_error(message)
+                        );
+                        if is_seqlock_infra && attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                15 * (attempt as u64 + 1),
+                            ));
+                            continue;
+                        }
+                        return Ok(outcome);
+                    }
+                    Err(err_msg) => {
+                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
+                            && is_transient_mdbx_seqlock_error(&err_msg)
+                        {
+                            last_err = Some(PricingStateError::RevmExecution(err_msg));
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                15 * (attempt as u64 + 1),
+                            ));
+                            continue;
+                        }
+                        return Err(PricingStateError::RevmExecution(err_msg));
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                PricingStateError::Mdbx(
+                    "seqlock retries exhausted during concurrent Reth MDBX write".to_string(),
+                )
+            }))
         })
     }
 

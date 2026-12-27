@@ -324,6 +324,19 @@ impl OpportunityEvaluator for NoopOpportunityEvaluator {
     }
 }
 
+/// Runs synchronous CPU/REVM work inside `tokio::task::block_in_place` when executing on a
+/// multi-threaded Tokio worker so Tokio's signal reactor (`SIGTERM`/`SIGINT`) and live WS/SSE
+/// I/O tasks are NEVER starved during block pricing or opportunity evaluation.
+#[inline]
+fn run_blocking_off_tokio_io<R, F: FnOnce() -> R>(f: F) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Summary returned by a bounded `SearcherCore` harness run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearcherRunSummary {
@@ -416,6 +429,13 @@ impl SearcherCore {
         const MAX_PENDING_FUTURE_ORDERFLOW: usize = 1_024;
 
         while !block_done || !orderflow_done || pending_future_count > 0 {
+            // Yield once per iteration in Live mode so the outer `tokio::select!`
+            // (`run_with_ordered_sigterm_shutdown`) ALWAYS observes `SIGTERM`/`SIGINT` promptly
+            // even when live orderflow / block queues are continuously non-empty!
+            if self.entry_mode == EntryMode::Live {
+                tokio::task::yield_now().await;
+            }
+
             // P0-15: Drain ALL buffered future orderflow events whose target block is genuinely
             // valid for the current committed snapshot (`<= current_block + 1`) strictly BEFORE
             // advancing to the next block. NEVER unlock `target_block > current_block + 1` on EOS!
@@ -611,17 +631,19 @@ impl SearcherCore {
                         let transition =
                             self.r2_overlay.on_new_head(&header, self.clock.as_ref());
                         let prev = self.r2_overlay.current_snapshot();
-                        let priced = self.block_pricer.price_block(
-                            &HeadPricingRequest {
-                                prev_snapshot: &prev,
-                                header: &header,
-                                execution_epoch: transition.execution_epoch,
-                                is_reorg: false,
-                                replaced_hash: None,
-                                force_refresh_keys: &transition.force_refresh_keys,
-                            },
-                            self.clock.as_ref(),
-                        )?;
+                        let priced = run_blocking_off_tokio_io(|| {
+                            self.block_pricer.price_block(
+                                &HeadPricingRequest {
+                                    prev_snapshot: &prev,
+                                    header: &header,
+                                    execution_epoch: transition.execution_epoch,
+                                    is_reorg: false,
+                                    replaced_hash: None,
+                                    force_refresh_keys: &transition.force_refresh_keys,
+                                },
+                                self.clock.as_ref(),
+                            )
+                        })?;
                         let committed_snap = Arc::clone(&priced.next_snapshot);
                         let commit = self
                             .r2_overlay
@@ -646,7 +668,9 @@ impl SearcherCore {
                             dry_run,
                         );
                         next_task_id = next_task_id.saturating_add(1);
-                        let _ = self.evaluate_opportunity_task(&task, evaluator)?;
+                        let _ = run_blocking_off_tokio_io(|| {
+                            self.evaluate_opportunity_task(&task, evaluator)
+                        })?;
                         opportunity_tasks_dispatched += 1;
                         *dispatched_by_source.entry(task.source).or_insert(0) += 1;
                     }
@@ -662,17 +686,19 @@ impl SearcherCore {
                         let transition =
                             self.r2_overlay.on_new_head(&new_head, self.clock.as_ref());
                         let prev = self.r2_overlay.current_snapshot();
-                        let priced = self.block_pricer.price_block(
-                            &HeadPricingRequest {
-                                prev_snapshot: &prev,
-                                header: &new_head,
-                                execution_epoch: transition.execution_epoch,
-                                is_reorg: true,
-                                replaced_hash: Some(old_head_hash),
-                                force_refresh_keys: &transition.force_refresh_keys,
-                            },
-                            self.clock.as_ref(),
-                        )?;
+                        let priced = run_blocking_off_tokio_io(|| {
+                            self.block_pricer.price_block(
+                                &HeadPricingRequest {
+                                    prev_snapshot: &prev,
+                                    header: &new_head,
+                                    execution_epoch: transition.execution_epoch,
+                                    is_reorg: true,
+                                    replaced_hash: Some(old_head_hash),
+                                    force_refresh_keys: &transition.force_refresh_keys,
+                                },
+                                self.clock.as_ref(),
+                            )
+                        })?;
                         let committed_snap = Arc::clone(&priced.next_snapshot);
                         let commit = self
                             .r2_overlay
@@ -698,7 +724,9 @@ impl SearcherCore {
                             dry_run,
                         );
                         next_task_id = next_task_id.saturating_add(1);
-                        let _ = self.evaluate_opportunity_task(&task, evaluator)?;
+                        let _ = run_blocking_off_tokio_io(|| {
+                            self.evaluate_opportunity_task(&task, evaluator)
+                        })?;
                         opportunity_tasks_dispatched += 1;
                         *dispatched_by_source.entry(task.source).or_insert(0) += 1;
                     }
