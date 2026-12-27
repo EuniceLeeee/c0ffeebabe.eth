@@ -11,17 +11,18 @@ pub mod victim_tx;
 
 pub use mev_contracts::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use revm_core::{
-    dispatch_on_hot_pool, hot_pool_threads, is_hot_in_flight, shared_bulk_pool, shared_hot_pool,
-    shared_hot_pool_dispatcher, try_acquire_hot_pool_permit, yield_if_hot_in_flight,
-    HotInFlightGuard, HotPoolDispatcher, HotPoolPermit, RevmCoreInner, BULK_POOL_THREADS,
-    HOT_POOL_THREADS,
+    bulk_pool_threads, dispatch_on_hot_pool, hot_pool_threads, is_hot_in_flight, shared_bulk_pool,
+    shared_hot_pool, shared_hot_pool_dispatcher, try_acquire_hot_pool_permit,
+    yield_if_hot_in_flight, HotInFlightGuard, HotPoolDispatcher, HotPoolPermit, RevmCoreInner,
+    BULK_POOL_THREADS, HOT_POOL_THREADS,
 };
 pub use revm_types::{
-    WireVictimCallInput, WireVictimSimKind, WireVictimTxLog, WireVictimTxSimOutcome,
-    WireVictimTxSimReq,
+    WireEthBalanceSnapshot, WireFinalTxVerifyResp, WireVictimCallInput, WireVictimSimKind,
+    WireVictimTxLog, WireVictimTxSimOutcome, WireVictimTxSimReq,
 };
 pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{
-    assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
-    StateDbError, StrictSeededStateDbView,
+    assert_mdbx_ro_thread_allowed, global_immutable_bytecode_cache, BlockReadCache,
+    ImmutableBytecodeCache, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig, StateDbError,
+    StrictSeededStateDbView,
 };

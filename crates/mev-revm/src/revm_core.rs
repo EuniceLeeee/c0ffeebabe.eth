@@ -51,12 +51,13 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(test)]
 use crate::state_db::{MdbxOpenMode, StateDbConfig};
 use crate::state_db::{
-    BlockPrestateUnwind, L0Overlay, MdbxBatchTx, PreAccountPatch, StateDb, StateDbError,
-    StateDbView, VerifiedReadMode,
+    global_immutable_bytecode_cache, BlockPrestateUnwind, L0Overlay, MdbxBatchTx, PreAccountPatch,
+    StateDb, StateDbError, StateDbView, VerifiedReadMode,
 };
 use crate::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use crate::revm_types::{
-    self, WireBundleId, WireCallOutcome, WireEnvelopeOutcome, WireMdbxAccountOverride,
+    self, WireBundleId, WireCallOutcome, WireEnvelopeOutcome, WireEthBalanceSnapshot,
+    WireFinalTxVerifyResp, WireMdbxAccountOverride,
     WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeOutcome, WireMdbxDirtyEdgeReq, WireMdbxDirtyEdgeResp,
     WireMdbxR2CallInput, WireMdbxR2EnvelopeInput, WireMdbxR2EnvelopeOutcome, WireMdbxR2Req,
     WireMdbxR2Resp, WireMdbxR3aBestSummary, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
@@ -79,6 +80,7 @@ const BULK_YIELD_CHUNK_SIZE: usize = 4;
 const BULK_PAUSE_SLICE: Duration = Duration::from_millis(5);
 
 static RESOLVED_HOT_POOL_THREADS: OnceLock<usize> = OnceLock::new();
+static RESOLVED_BULK_POOL_THREADS: OnceLock<usize> = OnceLock::new();
 
 /// Resolves the unified hot-pool worker count (`mev-hot-*`), cached once per process:
 /// - `SEARCHER_HOT_POOL_THREADS` env override (`1..=64`) if valid;
@@ -104,6 +106,33 @@ pub fn hot_pool_threads() -> usize {
     })
 }
 
+#[inline]
+fn resolve_bulk_pool_threads_from(env_override: Option<&str>, avail_cpus: usize) -> usize {
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.clamp(1, 32);
+        }
+    }
+    (avail_cpus / 2).clamp(2, 16)
+}
+
+/// Resolves the unified bulk-pool worker count (`mev-bulk-*`), cached once per process (Item #9):
+/// - `SEARCHER_BULK_POOL_THREADS` env override clamped to `1..=32` if valid;
+/// - otherwise `(avail / 2).clamp(2, 16)`.
+///
+/// Background bulk workers still park cleanly on `HOT_IDLE_CV` whenever `HOT_IN_FLIGHT > 0`.
+pub fn bulk_pool_threads() -> usize {
+    *RESOLVED_BULK_POOL_THREADS.get_or_init(|| {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(BULK_POOL_THREADS);
+        resolve_bulk_pool_threads_from(
+            std::env::var("SEARCHER_BULK_POOL_THREADS").ok().as_deref(),
+            avail,
+        )
+    })
+}
+
 static HOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static BULK_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static HOT_IDLE_CV: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
@@ -112,6 +141,8 @@ static SHARED_BULK_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 #[cfg(test)]
 static LAST_DIRTY_EDGE_WORKER_THREAD: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(test)]
+static LAST_BULK_DIRTY_EDGE_WORKER_THREAD: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(test)]
 static LAST_DIRTY_EDGE_HOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
@@ -210,7 +241,7 @@ pub fn shared_hot_pool() -> &'static rayon::ThreadPool {
 pub fn shared_bulk_pool() -> &'static rayon::ThreadPool {
     SHARED_BULK_POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(BULK_POOL_THREADS)
+            .num_threads(bulk_pool_threads())
             .thread_name(|i| format!("mev-bulk-{i}"))
             .build()
             .expect("failed to build shared bulk rayon pool")
@@ -1016,11 +1047,14 @@ fn parse_u128_qty(value: &str) -> Result<u128> {
     u128::try_from(v).map_err(|_| err_msg(format!("u128 overflow: {value}")))
 }
 
+fn build_bytecode_with_hash(bytes: &[u8]) -> Result<(B256, Bytecode)> {
+    global_immutable_bytecode_cache()
+        .get_or_build_raw(bytes)
+        .map_err(|e| err_msg(format!("invalid bytecode: {e}")))
+}
+
 fn build_bytecode(bytes: Vec<u8>) -> Result<Bytecode> {
-    let bc = Bytecode::new_raw_checked(Bytes::from(bytes))
-        .map_err(|e| err_msg(format!("invalid bytecode: {e}")))?;
-    let _ = bc.hash_slow();
-    Ok(bc)
+    build_bytecode_with_hash(&bytes).map(|(_, bc)| bc)
 }
 
 #[inline]
@@ -1873,15 +1907,14 @@ fn apply_wire_overrides_to_l0(
         if let Some(ref bid) = ov.code_bundle_id {
             let norm = bid.normalized_string();
             if let Some((h, bc)) = code_bundles.get(&norm) {
-                entry.code = Some(bc.clone());
+                entry.set_code(bc.clone(), *h);
                 l0.codes_by_hash.insert(*h, bc.clone());
             } else {
                 missing_bundles.push(norm);
             }
         } else if let Some(ref code_bytes) = ov.inline_code {
-            let bc = build_bytecode(code_bytes.clone())?;
-            let h = bc.hash_slow();
-            entry.code = Some(bc.clone());
+            let (h, bc) = build_bytecode_with_hash(code_bytes)?;
+            entry.set_code(bc.clone(), h);
             l0.codes_by_hash.insert(h, bc);
         }
         for &(slot, val) in &ov.state_diff {
@@ -2047,16 +2080,15 @@ fn apply_overrides_to_l0(
         if let Some(ref bid) = ov.code_bundle_id {
             let norm = bid.trim().to_ascii_lowercase();
             if let Some((h, bc)) = code_bundles.get(&norm) {
-                entry.code = Some(bc.clone());
+                entry.set_code(bc.clone(), *h);
                 l0.codes_by_hash.insert(*h, bc.clone());
             } else {
                 missing_bundles.push(norm);
             }
         } else if let Some(ref code_hex) = ov.code {
             let bytes = parse_hex_bytes(code_hex)?;
-            let bc = build_bytecode(bytes)?;
-            let h = bc.hash_slow();
-            entry.code = Some(bc.clone());
+            let (h, bc) = build_bytecode_with_hash(&bytes)?;
+            entry.set_code(bc.clone(), h);
             l0.codes_by_hash.insert(h, bc);
         }
         for (slot_hex, val_hex) in &ov.state_diff {
@@ -3159,7 +3191,7 @@ where
     if len == 0 {
         return Vec::new();
     }
-    let workers = max_workers.clamp(1, BULK_POOL_THREADS).min(len);
+    let workers = max_workers.clamp(1, bulk_pool_threads()).min(len);
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<T>>> = (0..len).map(|_| Mutex::new(None)).collect();
     pool.install(|| {
@@ -3590,7 +3622,7 @@ pub struct RevmCoreInner {
 impl RevmCoreInner {
     fn new(state_db: Arc<StateDb>, max_threads: usize) -> Result<Self> {
         let hot_threads = max_threads.clamp(1, hot_pool_threads());
-        let bulk_threads = max_threads.clamp(1, BULK_POOL_THREADS);
+        let bulk_threads = max_threads.clamp(1, bulk_pool_threads());
         // Ensure the unified process-wide 4+2 thread pools are initialized once and shared
         // across Closure + MDBX (never spawning duplicate `mdbx-hot-*` / `mdbx-bulk-*` pools!).
         let _ = shared_hot_pool();
@@ -4623,46 +4655,162 @@ impl RevmCoreInner {
         gas_limit: u64,
         gas_price: u128,
     ) -> WireMdbxR3aTrialOutcome {
+        Self::run_single_r3a_trial_on_db_with_eth(
+            read_db,
+            precomputed_pre_balance,
+            chain_id,
+            block_env,
+            profile,
+            deadline,
+            concurrent_mutation,
+            cancel_flag,
+            fatal_infra,
+            amount,
+            profit_token,
+            executor,
+            owner,
+            pre_balance_slot,
+            calldata,
+            value,
+            gas_limit,
+            gas_price,
+            false,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_r3a_trial_on_db_with_eth<DB: DatabaseRef<Error = StateDbError>>(
+        read_db: DB,
+        precomputed_pre_balance: Option<U256>,
+        chain_id: u64,
+        block_env: &BlockEnv,
+        profile: MainnetProfile,
+        deadline: Option<Instant>,
+        concurrent_mutation: &AtomicBool,
+        cancel_flag: Option<&AtomicBool>,
+        fatal_infra: &FatalInfraTracker,
+        amount: &WireR3aAmount,
+        profit_token: Address,
+        executor: Address,
+        owner: Address,
+        pre_balance_slot: Option<U256>,
+        calldata: &Bytes,
+        value: U256,
+        gas_limit: u64,
+        gas_price: u128,
+        capture_eth_balances: bool,
+    ) -> (WireMdbxR3aTrialOutcome, Option<WireEthBalanceSnapshot>) {
         if is_cancelled(cancel_flag) {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: false,
-                not_run: true,
-                evm_error: Some("cancelled".to_string()),
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    not_run: true,
+                    evm_error: Some("cancelled".to_string()),
+                    exec: None,
+                },
+                None,
+            );
         }
         if fatal_infra.is_triggered() {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: false,
-                not_run: true,
-                evm_error: Some("mdbx_infra_error".to_string()),
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    not_run: true,
+                    evm_error: Some("mdbx_infra_error".to_string()),
+                    exec: None,
+                },
+                None,
+            );
         }
         if concurrent_mutation.load(Ordering::Relaxed) {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: false,
-                not_run: true,
-                evm_error: Some("concurrent_mdbx_commit".to_string()),
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    not_run: true,
+                    evm_error: Some("concurrent_mdbx_commit".to_string()),
+                    exec: None,
+                },
+                None,
+            );
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: true,
-                not_run: true,
-                evm_error: None,
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: true,
+                    not_run: true,
+                    evm_error: None,
+                    exec: None,
+                },
+                None,
+            );
         }
+
+        // Item #5: When verifying final swept tx, capture pre-tx native ETH balances of `(owner, executor)`
+        // directly from `read_db.basic_ref` BEFORE constructing `CacheDB` / calling `evm.transact`
+        // (honoring `L0Overlay` overrides over MDBX, 100% identical to `resolve_pre_eth_balance_for_verify`).
+        let pre_eth_pair: Option<(U256, U256)> = if capture_eth_balances {
+            let pre_owner = match read_db.basic_ref(owner) {
+                Ok(Some(info)) => info.balance,
+                Ok(None) => U256::ZERO,
+                Err(err) => {
+                    if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                        concurrent_mutation.store(true, Ordering::Relaxed);
+                    } else {
+                        fatal_infra.record_state_db_err(&err);
+                    }
+                    return (
+                        WireMdbxR3aTrialOutcome {
+                            amount: amount.clone(),
+                            ok: false,
+                            timed_out: false,
+                            not_run: true,
+                            evm_error: Some(format_state_db_err(&err)),
+                            exec: None,
+                        },
+                        None,
+                    );
+                }
+            };
+            let pre_exec = if executor == owner {
+                pre_owner
+            } else {
+                match read_db.basic_ref(executor) {
+                    Ok(Some(info)) => info.balance,
+                    Ok(None) => U256::ZERO,
+                    Err(err) => {
+                        if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                            concurrent_mutation.store(true, Ordering::Relaxed);
+                        } else {
+                            fatal_infra.record_state_db_err(&err);
+                        }
+                        return (
+                            WireMdbxR3aTrialOutcome {
+                                amount: amount.clone(),
+                                ok: false,
+                                timed_out: false,
+                                not_run: true,
+                                evm_error: Some(format_state_db_err(&err)),
+                                exec: None,
+                            },
+                            None,
+                        );
+                    }
+                }
+            };
+            Some((pre_owner, pre_exec))
+        } else {
+            None
+        };
+
         let mut db = CacheDB::new(read_db);
 
         let pre_balance = match precomputed_pre_balance {
@@ -4684,30 +4832,36 @@ impl RevmCoreInner {
                     } else if let Some(msg) = err.fatal_infra() {
                         fatal_infra.record_msg(msg.to_string());
                     }
-                    return WireMdbxR3aTrialOutcome {
-                        amount: amount.clone(),
-                        ok: false,
-                        timed_out: false,
-                        not_run: true,
-                        evm_error: Some(ensure_non_empty_reason(
-                            "balance_read_error",
-                            err.into_message(),
-                        )),
-                        exec: None,
-                    };
+                    return (
+                        WireMdbxR3aTrialOutcome {
+                            amount: amount.clone(),
+                            ok: false,
+                            timed_out: false,
+                            not_run: true,
+                            evm_error: Some(ensure_non_empty_reason(
+                                "balance_read_error",
+                                err.into_message(),
+                            )),
+                            exec: None,
+                        },
+                        None,
+                    );
                 }
             },
         };
 
         if is_cancelled(cancel_flag) {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: false,
-                not_run: true,
-                evm_error: Some("cancelled".to_string()),
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    not_run: true,
+                    evm_error: Some("cancelled".to_string()),
+                    exec: None,
+                },
+                None,
+            );
         }
 
         let intrinsic_gas = tx_intrinsic_gas(calldata.as_ref());
@@ -4748,14 +4902,17 @@ impl RevmCoreInner {
         };
 
         if cancelled_during_exec {
-            return WireMdbxR3aTrialOutcome {
-                amount: amount.clone(),
-                ok: false,
-                timed_out: false,
-                not_run: true,
-                evm_error: Some("cancelled".to_string()),
-                exec: None,
-            };
+            return (
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    not_run: true,
+                    evm_error: Some("cancelled".to_string()),
+                    exec: None,
+                },
+                None,
+            );
         }
 
         match tx_res {
@@ -4771,6 +4928,26 @@ impl RevmCoreInner {
                 match &res_and_state.result {
                     ExecutionResult::Success { output, .. } => {
                         let ret_bytes = output.data().clone();
+                        // Item #5: Extract post-tx native ETH balances BEFORE any `db.commit`
+                        // consumes `res_and_state.state` (critical for non-WETH / `pre_balance_slot = None`!).
+                        let eth_snapshot = pre_eth_pair.map(|(pre_owner_eth, pre_exec_eth)| {
+                            let post_owner_eth = match res_and_state.state.get(&owner) {
+                                Some(acc) if acc.is_selfdestructed() => U256::ZERO,
+                                Some(acc) => acc.info.balance,
+                                None => pre_owner_eth,
+                            };
+                            let post_exec_eth = match res_and_state.state.get(&executor) {
+                                Some(acc) if acc.is_selfdestructed() => U256::ZERO,
+                                Some(acc) => acc.info.balance,
+                                None => pre_exec_eth,
+                            };
+                            WireEthBalanceSnapshot {
+                                pre_owner_eth,
+                                post_owner_eth,
+                                pre_exec_eth,
+                                post_exec_eth,
+                            }
+                        });
                         let post_res = if let Some(slot) = pre_balance_slot {
                             // Direct O(1) slot extraction from post-tx state diff (zero `db.commit`).
                             let bal = match res_and_state.state.get(&profit_token) {
@@ -4813,24 +4990,27 @@ impl RevmCoreInner {
                                     } else {
                                         (true, pre_balance - post_balance)
                                     };
-                                WireMdbxR3aTrialOutcome {
-                                    amount: amount.clone(),
-                                    ok: true,
-                                    timed_out: false,
-                                    not_run: false,
-                                    evm_error: None,
-                                    exec: Some(WireR3aExecFields {
-                                        status_ok: true,
-                                        gas_used,
-                                        pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                        pre_balance,
-                                        post_balance,
-                                        gross_profit_negative,
-                                        gross_profit_abs,
-                                        return_data: ret_bytes,
-                                        error: None,
-                                    }),
-                                }
+                                (
+                                    WireMdbxR3aTrialOutcome {
+                                        amount: amount.clone(),
+                                        ok: true,
+                                        timed_out: false,
+                                        not_run: false,
+                                        evm_error: None,
+                                        exec: Some(WireR3aExecFields {
+                                            status_ok: true,
+                                            gas_used,
+                                            pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                            pre_balance,
+                                            post_balance,
+                                            gross_profit_negative,
+                                            gross_profit_abs,
+                                            return_data: ret_bytes,
+                                            error: None,
+                                        }),
+                                    },
+                                    eth_snapshot,
+                                )
                             }
                             Err(err) => {
                                 if err.is_concurrent_mutation() {
@@ -4838,56 +5018,65 @@ impl RevmCoreInner {
                                 } else if let Some(msg) = err.fatal_infra() {
                                     fatal_infra.record_msg(msg.to_string());
                                 }
-                                WireMdbxR3aTrialOutcome {
-                                    amount: amount.clone(),
-                                    ok: false,
-                                    timed_out: false,
-                                    not_run: false,
-                                    evm_error: Some(ensure_non_empty_reason(
-                                        "balance_read_error",
-                                        err.into_message(),
-                                    )),
-                                    exec: None,
-                                }
+                                (
+                                    WireMdbxR3aTrialOutcome {
+                                        amount: amount.clone(),
+                                        ok: false,
+                                        timed_out: false,
+                                        not_run: false,
+                                        evm_error: Some(ensure_non_empty_reason(
+                                            "balance_read_error",
+                                            err.into_message(),
+                                        )),
+                                        exec: None,
+                                    },
+                                    None,
+                                )
                             }
                         }
                     }
-                    ExecutionResult::Revert { output, .. } => WireMdbxR3aTrialOutcome {
-                        amount: amount.clone(),
-                        ok: true,
-                        timed_out: false,
-                        not_run: false,
-                        evm_error: None,
-                        exec: Some(WireR3aExecFields {
-                            status_ok: false,
-                            gas_used,
-                            pre_refund_inner_gas_used: Some(pre_refund_inner),
-                            pre_balance,
-                            post_balance: pre_balance,
-                            gross_profit_negative: false,
-                            gross_profit_abs: U256::ZERO,
-                            return_data: output.clone(),
-                            error: Some("revert".to_string()),
-                        }),
-                    },
-                    ExecutionResult::Halt { reason, .. } => WireMdbxR3aTrialOutcome {
-                        amount: amount.clone(),
-                        ok: true,
-                        timed_out: false,
-                        not_run: false,
-                        evm_error: None,
-                        exec: Some(WireR3aExecFields {
-                            status_ok: false,
-                            gas_used,
-                            pre_refund_inner_gas_used: Some(pre_refund_inner),
-                            pre_balance,
-                            post_balance: pre_balance,
-                            gross_profit_negative: false,
-                            gross_profit_abs: U256::ZERO,
-                            return_data: Bytes::new(),
-                            error: Some(format!("halt: {reason:?}")),
-                        }),
-                    },
+                    ExecutionResult::Revert { output, .. } => (
+                        WireMdbxR3aTrialOutcome {
+                            amount: amount.clone(),
+                            ok: true,
+                            timed_out: false,
+                            not_run: false,
+                            evm_error: None,
+                            exec: Some(WireR3aExecFields {
+                                status_ok: false,
+                                gas_used,
+                                pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                pre_balance,
+                                post_balance: pre_balance,
+                                gross_profit_negative: false,
+                                gross_profit_abs: U256::ZERO,
+                                return_data: output.clone(),
+                                error: Some("revert".to_string()),
+                            }),
+                        },
+                        None,
+                    ),
+                    ExecutionResult::Halt { reason, .. } => (
+                        WireMdbxR3aTrialOutcome {
+                            amount: amount.clone(),
+                            ok: true,
+                            timed_out: false,
+                            not_run: false,
+                            evm_error: None,
+                            exec: Some(WireR3aExecFields {
+                                status_ok: false,
+                                gas_used,
+                                pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                pre_balance,
+                                post_balance: pre_balance,
+                                gross_profit_negative: false,
+                                gross_profit_abs: U256::ZERO,
+                                return_data: Bytes::new(),
+                                error: Some(format!("halt: {reason:?}")),
+                            }),
+                        },
+                        None,
+                    ),
                 }
             }
             Err(err) => {
@@ -4896,14 +5085,17 @@ impl RevmCoreInner {
                 } else if let EVMError::Database(ref db_err) = err {
                     fatal_infra.record_state_db_err(db_err);
                 }
-                WireMdbxR3aTrialOutcome {
-                    amount: amount.clone(),
-                    ok: false,
-                    timed_out: false,
-                    not_run: false,
-                    evm_error: Some(format_evm_err(&err)),
-                    exec: None,
-                }
+                (
+                    WireMdbxR3aTrialOutcome {
+                        amount: amount.clone(),
+                        ok: false,
+                        timed_out: false,
+                        not_run: false,
+                        evm_error: Some(format_evm_err(&err)),
+                        exec: None,
+                    },
+                    None,
+                )
             }
         }
     }
@@ -4948,17 +5140,31 @@ impl RevmCoreInner {
         cancel_flag: Option<&AtomicBool>,
         started: Instant,
     ) -> Result<WireMdbxR3aResp> {
+        self.execute_r3a_sizing_single_stage_inner_opt_eth(req, cancel_flag, started, false)
+            .map(|r| r.r3a)
+    }
+
+    fn execute_r3a_sizing_single_stage_inner_opt_eth(
+        &self,
+        req: &WireMdbxR3aReq,
+        cancel_flag: Option<&AtomicBool>,
+        started: Instant,
+        capture_eth_balances: bool,
+    ) -> Result<WireFinalTxVerifyResp> {
         if is_cancelled(cancel_flag) {
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             });
         }
         let parent_hash = req.parent_hash;
@@ -4975,16 +5181,19 @@ impl RevmCoreInner {
             }
             Err(e) => {
                 let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
-                return Ok(WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: stale_tip.unwrap_or(false),
-                    state_masking_active: state_masking_active.unwrap_or(false),
-                    cancelled: false,
-                    fallback_reason: Some(reason),
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: 0,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                return Ok(WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: stale_tip.unwrap_or(false),
+                        state_masking_active: state_masking_active.unwrap_or(false),
+                        cancelled: false,
+                        fallback_reason: Some(reason),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: 0,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 });
             }
         };
@@ -5107,16 +5316,19 @@ impl RevmCoreInner {
         if !missing_bundles.is_empty() {
             missing_bundles.sort();
             missing_bundles.dedup();
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: Some("missing_code_bundle".to_string()),
-                missing_code_bundle_ids: missing_bundles,
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: Some("missing_code_bundle".to_string()),
+                    missing_code_bundle_ids: missing_bundles,
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             });
         }
 
@@ -5127,16 +5339,19 @@ impl RevmCoreInner {
                 .l2_mdbx_reads
                 .load(Ordering::Relaxed)
                 .saturating_sub(l2_before);
-            WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             }
         };
 
@@ -5152,6 +5367,142 @@ impl RevmCoreInner {
             .clamp(1, self.max_threads);
         let concurrent_mutation = AtomicBool::new(false);
         let fatal_infra = FatalInfraTracker::new();
+
+        // Item #5 fused fast path: single-trial final-tx verification opens ONE MDBX batch txn
+        // and runs ONE REVM execution capturing both token profit and `(owner, executor)` ETH balances.
+        if capture_eth_balances && flat_trials.len() == 1 {
+            let tr = &flat_trials[0];
+            let batch_tx = match state_db.open_batch_tx(&mode) {
+                Ok(opt) => opt,
+                Err(StateDbError::ConcurrentMutation(_)) => {
+                    concurrent_mutation.store(true, Ordering::Relaxed);
+                    None
+                }
+                Err(err) => {
+                    fatal_infra.record_state_db_err(&err);
+                    None
+                }
+            };
+            if let Some(fatal_err) = fatal_infra.take_error() {
+                return Err(fatal_err);
+            }
+            if concurrent_mutation.load(Ordering::Relaxed) {
+                let l2_reads = self
+                    .state_db
+                    .metrics
+                    .l2_mdbx_reads
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(l2_before);
+                return Ok(WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: true,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
+                });
+            }
+            let base_l0 = cycle_l0s[tr.cycle_idx].as_ref().unwrap_or(&shared_l0);
+            let view = state_db.view_with_verified_mode_and_tx(
+                parent_hash,
+                mode.clone(),
+                base_l0,
+                batch_tx.as_ref(),
+            );
+            let (out, eth_balances) = Self::run_single_r3a_trial_on_db_with_eth(
+                view,
+                None,
+                chain_id,
+                &block_env,
+                profile,
+                deadline,
+                &concurrent_mutation,
+                cancel_flag,
+                &fatal_infra,
+                &tr.amount,
+                tr.profit_token,
+                tr.executor,
+                tr.owner,
+                tr.pre_balance_slot,
+                &tr.calldata,
+                tr.value,
+                tr.gas_limit,
+                tr.gas_price,
+                true,
+            );
+            let l2_reads = self
+                .state_db
+                .metrics
+                .l2_mdbx_reads
+                .load(Ordering::Relaxed)
+                .saturating_sub(l2_before);
+            if is_cancelled(cancel_flag) {
+                return Ok(make_cancelled_resp());
+            }
+            if let Some(fatal_err) = fatal_infra.take_error() {
+                return Err(fatal_err);
+            }
+            if concurrent_mutation.load(Ordering::Relaxed) {
+                return Ok(WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: true,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
+                });
+            }
+            let mut grouped: Vec<Vec<Option<WireMdbxR3aTrialOutcome>>> = trial_counts
+                .iter()
+                .map(|&n| vec![None; n])
+                .collect();
+            grouped[tr.cycle_idx][tr.trial_idx] = Some(out);
+            let cycles: Vec<WireMdbxR3aCycleOutcome> = req
+                .cycles
+                .iter()
+                .enumerate()
+                .map(|(idx, cyc)| {
+                    let trials: Vec<WireMdbxR3aTrialOutcome> = grouped[idx]
+                        .drain(..)
+                        .map(|opt| opt.expect("missing r3a trial slot"))
+                        .collect();
+                    let cyc_ok = trials.iter().all(|t| t.ok);
+                    WireMdbxR3aCycleOutcome {
+                        id: cyc.id.clone(),
+                        ok: cyc_ok,
+                        trials,
+                        two_stage: None,
+                    }
+                })
+                .collect();
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: true,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: None,
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles,
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances,
+            });
+        }
+
         let cycle_has_trials: Vec<bool> = trial_counts.iter().map(|&n| n > 0).collect();
         let precomputed_pre_balances = precompute_shared_pre_balances(
             &state_db,
@@ -5177,16 +5528,19 @@ impl RevmCoreInner {
                 .l2_mdbx_reads
                 .load(Ordering::Relaxed)
                 .saturating_sub(l2_before);
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: true,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: true,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             });
         }
         let Some(flat_outcomes): Option<Vec<(usize, usize, WireMdbxR3aTrialOutcome)>> =
@@ -5286,16 +5640,19 @@ impl RevmCoreInner {
             return Err(fatal_err);
         }
         if concurrent_mutation.load(Ordering::Relaxed) {
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: true,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: true,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             });
         }
 
@@ -5325,16 +5682,19 @@ impl RevmCoreInner {
             })
             .collect();
 
-        Ok(WireMdbxR3aResp {
-            ok: true,
-            stale_tip: false,
-            state_masking_active: false,
-            cancelled: false,
-            fallback_reason: None,
-            missing_code_bundle_ids: Vec::new(),
-            cycles,
-            l2_mdbx_reads: l2_reads,
-            exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+        Ok(WireFinalTxVerifyResp {
+            r3a: WireMdbxR3aResp {
+                ok: true,
+                stale_tip: false,
+                state_masking_active: false,
+                cancelled: false,
+                fallback_reason: None,
+                missing_code_bundle_ids: Vec::new(),
+                cycles,
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            },
+            eth_balances: None,
         })
     }
 
@@ -8567,10 +8927,17 @@ impl RevmCoreInner {
             #[cfg(test)]
             if edge_idx == 0 {
                 let name = std::thread::current().name().unwrap_or("").to_string();
-                let cell = LAST_DIRTY_EDGE_WORKER_THREAD.get_or_init(|| Mutex::new(String::new()));
-                *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
-                LAST_DIRTY_EDGE_HOT_IN_FLIGHT
-                    .store(HOT_IN_FLIGHT.load(Ordering::Acquire), Ordering::Release);
+                if is_bulk {
+                    let cell = LAST_BULK_DIRTY_EDGE_WORKER_THREAD
+                        .get_or_init(|| Mutex::new(String::new()));
+                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                } else {
+                    let cell =
+                        LAST_DIRTY_EDGE_WORKER_THREAD.get_or_init(|| Mutex::new(String::new()));
+                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                    LAST_DIRTY_EDGE_HOT_IN_FLIGHT
+                        .store(HOT_IN_FLIGHT.load(Ordering::Acquire), Ordering::Release);
+                }
             }
             let prep = &prepared[edge_idx];
             let edge = prep.edge;
@@ -8899,8 +9266,8 @@ impl RevmCoreInner {
         code_bytes: &[u8],
     ) -> std::result::Result<B256, String> {
         let norm = bundle_id.trim().to_ascii_lowercase();
-        let bc = build_bytecode(code_bytes.to_vec())?;
-        let h = self.state_db.cache_bytecode(bc.clone());
+        let (h, bc) = build_bytecode_with_hash(code_bytes)?;
+        self.state_db.cache_bytecode_with_hash(h, bc.clone());
         let mut bundles = self
             .code_bundles
             .write()
@@ -9491,13 +9858,44 @@ impl RevmCoreInner {
         self.execute_r3a_sizing_core_with_cancel(req, cancel_flag)
     }
 
+    /// Executes a single-tx final verification strictly inside `shared_hot_pool()` (`mev-hot-*`)
+    /// using the exact `run_single_r3a_trial_on_db` path while ALSO capturing exact pre/post
+    /// `(owner, executor)` native ETH balances from that SAME execution (Item #5).
+    pub fn run_final_tx_verify_inproc_with_cancel(
+        &self,
+        req: &WireMdbxR3aReq,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> std::result::Result<WireFinalTxVerifyResp, String> {
+        let started = Instant::now();
+        if is_cancelled(cancel_flag) {
+            return Ok(WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
+            });
+        }
+        let _hot_guard = HotInFlightGuard::enter();
+        run_on_hot_pool(|| {
+            self.execute_r3a_sizing_single_stage_inner_opt_eth(req, cancel_flag, started, true)
+        })
+    }
+
     pub fn run_single_leg_reprobe_bulk(
         &self,
         req: &WireMdbxDirtyEdgeReq,
     ) -> std::result::Result<DirtyEdgeDetailedResp, String> {
         let mut bulk_req = req.clone();
         bulk_req.skip_witness = true;
-        bulk_req.max_threads = Some(BULK_POOL_THREADS);
+        bulk_req.max_threads = Some(bulk_pool_threads());
         self.price_dirty_edges_parallel_detailed(&bulk_req, false)
     }
 
@@ -14758,8 +15156,8 @@ mod tests {
     fn a16_per_cycle_r3a_parity_vs_legacy_and_pool_budget_yielding() {
         // 1. Verify 4-core co-hosted thread pool budgets & atomic HOT_IN_FLIGHT RAII nesting
         //    (delta-safe under parallel cargo test threads).
-        assert_eq!(shared_hot_pool().current_num_threads(), HOT_POOL_THREADS);
-        assert_eq!(shared_bulk_pool().current_num_threads(), BULK_POOL_THREADS);
+        assert_eq!(shared_hot_pool().current_num_threads(), hot_pool_threads());
+        assert_eq!(shared_bulk_pool().current_num_threads(), bulk_pool_threads());
         assert_eq!(HOT_POOL_THREADS, 4);
         assert_eq!(BULK_POOL_THREADS, 2);
         {
@@ -15425,10 +15823,10 @@ mod tests {
         );
 
         let core = RevmCoreInner::new(state_db, 8).unwrap();
-        assert_eq!(core.hot_threads, HOT_POOL_THREADS);
-        assert_eq!(core.bulk_threads, BULK_POOL_THREADS);
-        assert_eq!(shared_hot_pool().current_num_threads(), 4);
-        assert_eq!(shared_bulk_pool().current_num_threads(), 2);
+        assert_eq!(core.hot_threads, 8usize.clamp(1, hot_pool_threads()));
+        assert_eq!(core.bulk_threads, 8usize.clamp(1, bulk_pool_threads()));
+        assert_eq!(shared_hot_pool().current_num_threads(), hot_pool_threads());
+        assert_eq!(shared_bulk_pool().current_num_threads(), bulk_pool_threads());
 
         // Verify Closure and MDBX use the exact same unified `mev-hot-*` pool (never `mdbx-hot-*`)
         let closure_hot_thread = shared_hot_pool().install(|| {
@@ -15508,7 +15906,7 @@ mod tests {
             "live 80-edge batch must hold HotInFlightGuard"
         );
 
-        // 2. Background `skip_witness: true` batch MUST route to unified `shared_bulk_pool()` (`mev-bulk-*`, 2 threads)!
+        // 2. Background `skip_witness: true` batch MUST route to unified `shared_bulk_pool()` (`mev-bulk-*`, clamped to dynamic `bulk_pool_threads()`)!
         let bulk_req = WireMdbxDirtyEdgeReq {
             skip_witness: true,
             max_threads: Some(6),
@@ -15518,10 +15916,11 @@ mod tests {
         assert!(bulk_resp.ok);
         assert_eq!(bulk_resp.results.len(), 80);
         assert_eq!(
-            bulk_resp.threads_used as usize, BULK_POOL_THREADS,
-            "skip_witness bulk batch must clamp to BULK_POOL_THREADS=2"
+            bulk_resp.threads_used as usize,
+            6usize.clamp(1, core.bulk_threads),
+            "skip_witness bulk batch must clamp to dynamic bulk_pool_threads()"
         );
-        let bulk_worker = LAST_DIRTY_EDGE_WORKER_THREAD
+        let bulk_worker = LAST_BULK_DIRTY_EDGE_WORKER_THREAD
             .get()
             .unwrap()
             .lock()
@@ -17977,5 +18376,61 @@ mod tests {
                 cancel_latency
             );
         }
+    }
+
+    #[test]
+    fn u3_item9_dynamic_bulk_pool_threads_and_item3_inline_code_cache() {
+        // 1. Dynamic bulk_pool_threads() sizing rules (Item #9):
+        //    env override clamped 1..=32, else (avail / 2).clamp(2, 16).
+        assert_eq!(resolve_bulk_pool_threads_from(None, 1), 2);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 2), 2);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 4), 2);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 8), 4);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 16), 8);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 32), 16);
+        assert_eq!(resolve_bulk_pool_threads_from(None, 64), 16);
+        assert_eq!(resolve_bulk_pool_threads_from(Some("0"), 16), 1);
+        assert_eq!(resolve_bulk_pool_threads_from(Some("1"), 16), 1);
+        assert_eq!(resolve_bulk_pool_threads_from(Some("12"), 16), 12);
+        assert_eq!(resolve_bulk_pool_threads_from(Some("99"), 16), 32);
+        assert_eq!(resolve_bulk_pool_threads_from(Some("invalid"), 16), 8);
+
+        assert!((1..=32).contains(&bulk_pool_threads()));
+        assert_eq!(shared_bulk_pool().current_num_threads(), bulk_pool_threads());
+
+        // 2. Item #3: `apply_wire_overrides_to_l0` caches `inline_code` in `ImmutableBytecodeCache`
+        //    by `keccak256(code_bytes)` AND pre-populates `L0AccountOverride.code_hash`.
+        let mut inline_code = vec![0x7f];
+        inline_code.extend_from_slice(b"u3_item3_inline_override_marker!");
+        inline_code.extend_from_slice(&[0x50, 0x00]);
+        let expected_hash = alloy_primitives::keccak256(&inline_code);
+        let target = Address::repeat_byte(0x9a);
+
+        let mut l0 = L0Overlay::new();
+        let bundles = HashMap::new();
+        let mut missing = Vec::new();
+        apply_wire_overrides_to_l0(
+            &mut l0,
+            &[WireMdbxAccountOverride {
+                address: target,
+                balance: Some(U256::from(777u64)),
+                nonce: Some(3),
+                inline_code: Some(inline_code.clone()),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+            }],
+            &bundles,
+            &mut missing,
+        )
+        .expect("apply_wire_overrides_to_l0 succeeds");
+        assert!(missing.is_empty());
+        let ov = l0.accounts.get(&target).expect("override entry");
+        assert_eq!(ov.code_hash, Some(expected_hash));
+        assert_eq!(ov.resolved_code_hash(), Some(expected_hash));
+        let cached = global_immutable_bytecode_cache()
+            .get(expected_hash)
+            .expect("inline_code must be inserted into process-wide ImmutableBytecodeCache");
+        assert_eq!(cached.original_bytes().as_ref(), inline_code.as_slice());
     }
 }

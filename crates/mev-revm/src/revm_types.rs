@@ -771,6 +771,25 @@ pub struct WireMdbxR3aResp {
     pub exec_ms: f64,
 }
 
+/// Exact native ETH balances of `(owner, executor)` captured directly from a single final-tx
+/// REVM execution (pre-tx via `read_db.basic_ref` honoring `L0Overlay`, post-tx via
+/// `res_and_state.state` before `db.commit`), eliminating duplicate REVM verification runs (Item #5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WireEthBalanceSnapshot {
+    pub pre_owner_eth: U256,
+    pub post_owner_eth: U256,
+    pub pre_exec_eth: U256,
+    pub post_exec_eth: U256,
+}
+
+/// Fused single-execution final-tx verification response carrying both `WireMdbxR3aResp` and the
+/// exact `(owner, executor)` pre/post native ETH balances from that same REVM execution (Item #5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireFinalTxVerifyResp {
+    pub r3a: WireMdbxR3aResp,
+    pub eth_balances: Option<WireEthBalanceSnapshot>,
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2 R1 In-Process Victim Transaction Simulation Types
 // ---------------------------------------------------------------------------
