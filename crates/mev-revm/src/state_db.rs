@@ -1176,7 +1176,41 @@ impl MmapMdbxReader {
         Err(StateDbError::ConcurrentMutation("btree_last max depth exceeded".into()))
     }
 
+    /// Extract entry `idx` from a DupSort leaf page (`P_LEAF` or `P_DUPFIX`) with full bounds checks.
+    #[inline]
+    fn dupsort_leaf_entry<'a>(
+        p: &'a [u8],
+        flags: u16,
+        dupfix_ksize: u16,
+        idx: usize,
+    ) -> Result<&'a [u8], StateDbError> {
+        if (flags & P_DUPFIX) != 0 {
+            let ksize = dupfix_ksize as usize;
+            if ksize == 0 {
+                return Err(StateDbError::ConcurrentMutation(
+                    "zero dupfix_ksize".into(),
+                ));
+            }
+            let s = PAGEHDRSZ + idx * ksize;
+            p.get(s..s + ksize)
+                .ok_or_else(|| StateDbError::ConcurrentMutation("dupfix slice OOB".into()))
+        } else if (flags & P_LEAF) != 0 {
+            let (_, _, k, _) = Self::node_at(p, idx)?;
+            Ok(k)
+        } else {
+            Err(StateDbError::ConcurrentMutation(format!(
+                "unexpected sub-tree leaf page flags=0x{flags:04x}"
+            )))
+        }
+    }
+
     /// Lookup a DupSort value starting with `subkey_prefix` (32 bytes for Reth storage tables).
+    ///
+    /// Implements exact `libmdbx` `MDBX_GET_BOTH_RANGE` lower-bound semantics:
+    /// finds the smallest entry `E >= subkey_prefix` in total lexicographic order across the
+    /// DupSort sub-B-tree (including across adjacent leaf boundaries when a stale branch separator
+    /// shares the 32-byte `subkey_prefix` with an updated smaller compact value stored at the tail
+    /// of `child[i - 1]`), and returns `Some(E)` iff `E.starts_with(subkey_prefix)`.
     fn dupsort_get_prefix<'a>(
         data: &'a [u8],
         ps: usize,
@@ -1199,6 +1233,11 @@ impl MmapMdbxReader {
             if sub.root == INVALID_PGNO {
                 return Ok(None);
             }
+            // Stack of `(branch_page_slice, chosen_child_idx, branch_nkeys)` for exact
+            // `MDBX_GET_BOTH_RANGE` next-leaf advancement when a leaf search lands at `lo == nkeys`.
+            let mut branch_stack: [(&'a [u8], usize, usize); MAX_BTREE_DEPTH] =
+                [(&[], 0, 0); MAX_BTREE_DEPTH];
+            let mut stack_len = 0usize;
             let mut pg = sub.root;
             for _depth in 0..MAX_BTREE_DEPTH {
                 let p = Self::get_page(data, ps, pg)?;
@@ -1211,38 +1250,45 @@ impl MmapMdbxReader {
                     if nkeys == 0 {
                         return Err(StateDbError::ConcurrentMutation("empty sub-tree branch".into()));
                     }
+                    // C6.3: Compare FULL branch separator key `k` lexicographically against
+                    // `subkey_prefix` (NEVER truncate `k` to 32 bytes!). In libmdbx DupSort
+                    // sub-B-trees, a branch separator `S_i = [32B slot_hash][1..32B old_val]` is
+                    // strictly `> subkey_prefix` (32B). When a slot is later updated to a
+                    // lexicographically smaller compact value (`new_val < old_val`), libmdbx
+                    // places `[slot_hash || new_val]` at the tail of `child[i - 1]` without
+                    // rewriting `S_i`. Descending into `child[i - 1]` first finds `new_val <
+                    // old_val` directly; if all entries in `child[i - 1]` are `< subkey_prefix`
+                    // (`lo == nkeys`), we step right to `child[i]`'s leftmost leaf (`leaf[0]`).
                     let mut lo = 1usize;
                     let mut hi = nkeys;
                     while lo < hi {
                         let mid = (lo + hi) / 2;
                         let (_, _, k, _) = Self::node_at(p, mid)?;
-                        // DupSort branch separator keys are `[32B slot_hash][1..32B compact_val]`;
-                        // compare only the 32B subkey prefix so an exact-prefix separator descends
-                        // into child `mid` rather than falling into `mid - 1`.
-                        let k_cmp = &k[..k.len().min(subkey_prefix.len())];
-                        if k_cmp <= subkey_prefix.as_slice() {
+                        if k <= subkey_prefix.as_slice() {
                             lo = mid + 1;
                         } else {
                             hi = mid;
                         }
                     }
-                    let (child, _, _, _) = Self::node_at(p, lo - 1)?;
+                    let chosen = lo - 1;
+                    if stack_len >= MAX_BTREE_DEPTH {
+                        return Err(StateDbError::ConcurrentMutation(
+                            "sub-tree branch stack overflow".into(),
+                        ));
+                    }
+                    branch_stack[stack_len] = (p, chosen, nkeys);
+                    stack_len += 1;
+                    let (child, _, _, _) = Self::node_at(p, chosen)?;
                     pg = child;
-                } else if (flags & P_DUPFIX) != 0 {
-                    let ksize = dupfix_ksize as usize;
-                    if ksize == 0 {
-                        return Err(StateDbError::ConcurrentMutation("zero dupfix_ksize".into()));
-                    }
-                    // Per libmdbx mdbx.c, mp_lower increments by sizeof(indx_t) == 2 per key on P_DUPFIX too.
+                } else if (flags & (P_DUPFIX | P_LEAF)) != 0 {
+                    // Per libmdbx mdbx.c, mp_lower increments by sizeof(indx_t) == 2 per key on
+                    // both P_LEAF and P_DUPFIX pages.
                     let nkeys = (lower as usize) >> 1;
                     let mut lo = 0usize;
                     let mut hi = nkeys;
                     while lo < hi {
                         let mid = (lo + hi) / 2;
-                        let s = PAGEHDRSZ + mid * ksize;
-                        let k = p.get(s..s + ksize).ok_or_else(|| {
-                            StateDbError::ConcurrentMutation("dupfix slice OOB".into())
-                        })?;
+                        let k = Self::dupsort_leaf_entry(p, flags, dupfix_ksize, mid)?;
                         if k < subkey_prefix.as_slice() {
                             lo = mid + 1;
                         } else {
@@ -1250,35 +1296,66 @@ impl MmapMdbxReader {
                         }
                     }
                     if lo < nkeys {
-                        let s = PAGEHDRSZ + lo * ksize;
-                        let k = p.get(s..s + ksize).ok_or_else(|| {
-                            StateDbError::ConcurrentMutation("dupfix match OOB".into())
-                        })?;
+                        let k = Self::dupsort_leaf_entry(p, flags, dupfix_ksize, lo)?;
                         if k.starts_with(subkey_prefix) {
                             return Ok(Some(k));
                         }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                } else if (flags & P_LEAF) != 0 {
-                    let nkeys = (lower as usize) >> 1;
-                    let mut lo = 0usize;
-                    let mut hi = nkeys;
-                    while lo < hi {
-                        let mid = (lo + hi) / 2;
-                        let (_, _, k, _) = Self::node_at(p, mid)?;
-                        if k < subkey_prefix.as_slice() {
-                            lo = mid + 1;
+                    // `lo == nkeys`: every entry in this leaf is strictly `< subkey_prefix`.
+                    // Exact `MDBX_GET_BOTH_RANGE` advances to the immediately following leaf
+                    // via the recorded branch stack and checks its first entry `leaf[0]`.
+                    let mut next_pg_opt: Option<u32> = None;
+                    while stack_len > 0 {
+                        stack_len -= 1;
+                        let (bp, chosen, bnkeys) = branch_stack[stack_len];
+                        if chosen + 1 < bnkeys {
+                            let (right_child, _, _, _) = Self::node_at(bp, chosen + 1)?;
+                            next_pg_opt = Some(right_child);
+                            break;
+                        }
+                    }
+                    let Some(mut right_pg) = next_pg_opt else {
+                        return Ok(None);
+                    };
+                    for _step in 0..MAX_BTREE_DEPTH {
+                        let rp = Self::get_page(data, ps, right_pg)?;
+                        let (r_txnid, r_dupfix, r_flags, r_lower, _, r_pgno) =
+                            Self::parse_page_hdr(rp)?;
+                        if r_pgno != right_pg || r_txnid > max_txnid {
+                            return Err(StateDbError::ConcurrentMutation(
+                                "sub-tree next-leaf pgno/txnid mismatch".into(),
+                            ));
+                        }
+                        let r_nkeys = (r_lower as usize) >> 1;
+                        if (r_flags & P_BRANCH) != 0 {
+                            if r_nkeys == 0 {
+                                return Err(StateDbError::ConcurrentMutation(
+                                    "empty sub-tree right branch".into(),
+                                ));
+                            }
+                            let (leftmost, _, _, _) = Self::node_at(rp, 0)?;
+                            right_pg = leftmost;
+                        } else if (r_flags & (P_DUPFIX | P_LEAF)) != 0 {
+                            if r_nkeys == 0 {
+                                return Err(StateDbError::ConcurrentMutation(
+                                    "empty sub-tree next leaf".into(),
+                                ));
+                            }
+                            let k0 = Self::dupsort_leaf_entry(rp, r_flags, r_dupfix, 0)?;
+                            if k0.starts_with(subkey_prefix) {
+                                return Ok(Some(k0));
+                            }
+                            return Ok(None);
                         } else {
-                            hi = mid;
+                            return Err(StateDbError::ConcurrentMutation(format!(
+                                "unexpected sub-tree next-leaf page flags=0x{r_flags:04x}"
+                            )));
                         }
                     }
-                    if lo < nkeys {
-                        let (_, _, k, _) = Self::node_at(p, lo)?;
-                        if k.starts_with(subkey_prefix) {
-                            return Ok(Some(k));
-                        }
-                    }
-                    return Ok(None);
+                    return Err(StateDbError::ConcurrentMutation(
+                        "sub-tree next-leaf max depth exceeded".into(),
+                    ));
                 } else {
                     return Err(StateDbError::ConcurrentMutation(format!(
                         "unexpected sub-tree page flags=0x{flags:04x}"
@@ -1289,57 +1366,30 @@ impl MmapMdbxReader {
         } else {
             // Inline P_SUBP sub-page inside the main leaf node value (no independent page txnid).
             let (_, dupfix_ksize, flags, lower, _, _) = Self::parse_page_hdr(val)?;
-            if (flags & P_DUPFIX) != 0 {
-                let ksize = dupfix_ksize as usize;
-                if ksize == 0 {
-                    return Err(StateDbError::ConcurrentMutation("zero subpage dupfix_ksize".into()));
-                }
-                let nkeys = (lower as usize) >> 1;
-                let mut lo = 0usize;
-                let mut hi = nkeys;
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let s = PAGEHDRSZ + mid * ksize;
-                    let k = val.get(s..s + ksize).ok_or_else(|| {
-                        StateDbError::ConcurrentMutation("subpage dupfix OOB".into())
-                    })?;
-                    if k < subkey_prefix.as_slice() {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo < nkeys {
-                    let s = PAGEHDRSZ + lo * ksize;
-                    let k = val.get(s..s + ksize).ok_or_else(|| {
-                        StateDbError::ConcurrentMutation("subpage dupfix match OOB".into())
-                    })?;
-                    if k.starts_with(subkey_prefix) {
-                        return Ok(Some(k));
-                    }
-                }
-                return Ok(None);
-            } else {
-                let nkeys = (lower as usize) >> 1;
-                let mut lo = 0usize;
-                let mut hi = nkeys;
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let (_, _, k, _) = Self::node_at(val, mid)?;
-                    if k < subkey_prefix.as_slice() {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo < nkeys {
-                    let (_, _, k, _) = Self::node_at(val, lo)?;
-                    if k.starts_with(subkey_prefix) {
-                        return Ok(Some(k));
-                    }
-                }
-                return Ok(None);
+            if (flags & (P_DUPFIX | P_LEAF)) == 0 || (flags & P_BRANCH) != 0 {
+                return Err(StateDbError::ConcurrentMutation(format!(
+                    "unexpected inline subpage flags=0x{flags:04x}"
+                )));
             }
+            let nkeys = (lower as usize) >> 1;
+            let mut lo = 0usize;
+            let mut hi = nkeys;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let k = Self::dupsort_leaf_entry(val, flags, dupfix_ksize, mid)?;
+                if k < subkey_prefix.as_slice() {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < nkeys {
+                let k = Self::dupsort_leaf_entry(val, flags, dupfix_ksize, lo)?;
+                if k.starts_with(subkey_prefix) {
+                    return Ok(Some(k));
+                }
+            }
+            Ok(None)
         }
     }
 
@@ -4800,6 +4850,204 @@ pub(crate) mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C6.3 P0 regression test: reproduces the exact live mainnet Balancer V2 Vault `staBAL3`
+    /// `HashedStorages` DupSort sub-B-tree failure mode (`pg=59957856` stale branch separator
+    /// `[32B slot_hash || 0xcedc0200...]` while updated live entry `[32B slot_hash || 0x0197b2bb...]`
+    /// resides at `child[mid - 1]`'s tail leaf `pg=29619191 leaf[29]`), plus depth>=3 next-leaf
+    /// step-right (`lo == nkeys` -> `child[mid]` `leaf[0]`) and deleted/absent slot checks.
+    #[test]
+    fn c63_dupsort_stale_branch_separator_smaller_value_and_next_leaf_step() {
+        let dir = temp_dir("c63_dupsort_stale_sep");
+        let tip_block = 26_718_972u64;
+        let tip_hash = B256::repeat_byte(0xc6);
+        let vault = Address::repeat_byte(0xba);
+        let total_slots: u64 = 3_600; // ~230 KB -> guarantees depth >= 3 DupSort sub-B-tree!
+
+        // Initial 31-byte compact values starting with `0xce` (matching Balancer V2 `0xcedc0200...`).
+        let make_high_val = |i: u64| -> U256 {
+            let mut b = [0u8; 32];
+            b[1] = 0xce;
+            b[2] = 0xdc;
+            b[3] = 0x02;
+            b[24..32].copy_from_slice(&(i + 1).to_be_bytes());
+            U256::from_be_bytes(b)
+        };
+        // Updated 32-byte compact values starting with `0x01` (`0x0197b2bb... < 0xcedc0200...`!).
+        let make_smaller_prefix_val = |i: u64| -> U256 {
+            let mut b = [0u8; 32];
+            b[0] = 0x01;
+            b[1] = 0x97;
+            b[2] = 0xb2;
+            b[3] = 0xbb;
+            b[24..32].copy_from_slice(&(0x1efddc962u64 + i).to_be_bytes());
+            U256::from_be_bytes(b)
+        };
+        // Updated 32-byte compact values starting with `0xff` (`0xff... > 0xce...`).
+        let make_larger_prefix_val = |i: u64| -> U256 {
+            let mut b = [0u8; 32];
+            b[0] = 0xff;
+            b[1] = 0xee;
+            b[24..32].copy_from_slice(&(i + 77).to_be_bytes());
+            U256::from_be_bytes(b)
+        };
+
+        let mut initial_storages = Vec::with_capacity(total_slots as usize);
+        let mut expected: HashMap<u64, U256> = HashMap::with_capacity(total_slots as usize);
+        for i in 0..total_slots {
+            let v = make_high_val(i);
+            initial_storages.push((vault, U256::from(i), v));
+            expected.insert(i, v);
+        }
+        build_synthetic_reth_v2_mdbx(
+            &dir,
+            tip_block,
+            tip_hash,
+            false,
+            &[(
+                vault,
+                RethAccount {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    code_hash: KECCAK_EMPTY,
+                },
+            )],
+            &initial_storages,
+            &[],
+        );
+
+        // Second RW commit: delete old `[slot_hash || 0xce...]` and insert updated values so
+        // libmdbx keeps stale `0xce...` branch separators while relocating `0x01...` entries into
+        // `child[i - 1]`'s tail leaf and keeping `0xff...` / unchanged entries in `child[i]`.
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_hs = tx.open_db(Some("HashedStorages")).unwrap();
+            let addr_h = keccak256(vault.as_slice());
+            for i in 0..total_slots {
+                let slot_h = keccak256(U256::from(i).to_be_bytes::<32>()).0;
+                let old_entry = encode_compact_storage_entry(&slot_h, make_high_val(i));
+                match i % 4 {
+                    0 => {
+                        // Smaller leading byte (`0x01 < 0xce`): moves left of stale separator!
+                        let new_v = make_smaller_prefix_val(i);
+                        let new_entry = encode_compact_storage_entry(&slot_h, new_v);
+                        let _ = tx.del(db_hs, addr_h.as_slice(), Some(&old_entry)).unwrap();
+                        tx.put(db_hs, addr_h.as_slice(), &new_entry, WriteFlags::empty())
+                            .unwrap();
+                        expected.insert(i, new_v);
+                    }
+                    1 => {
+                        // Larger leading byte (`0xff > 0xce`): stays in right child `leaf[0]`!
+                        let new_v = make_larger_prefix_val(i);
+                        let new_entry = encode_compact_storage_entry(&slot_h, new_v);
+                        let _ = tx.del(db_hs, addr_h.as_slice(), Some(&old_entry)).unwrap();
+                        tx.put(db_hs, addr_h.as_slice(), &new_entry, WriteFlags::empty())
+                            .unwrap();
+                        expected.insert(i, new_v);
+                    }
+                    2 => {
+                        // Unchanged (`0xce...`): exercises exact-separator boundary too.
+                    }
+                    _ => {
+                        // Delete ~1/8 of slots (`i % 8 == 3`) to verify deleted/absent -> ZERO.
+                        if i % 8 == 3 {
+                            let _ = tx.del(db_hs, addr_h.as_slice(), Some(&old_entry)).unwrap();
+                            expected.insert(i, U256::ZERO);
+                        }
+                    }
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        // Verify the synthetic DB actually contains a multi-level (`depth >= 2`) DupSort sub-B-tree
+        // with at least one real stale `0xce...` branch separator whose live entry moved to `0x01...`!
+        let mmap_reader = MmapMdbxReader::open(&dir, Arc::new(AtomicU64::new(0))).unwrap();
+        let (_, (max_depth, stale_left_hits, next_leaf_hits)) = mmap_reader
+            .with_snapshot(|data, meta| {
+                let hs = MmapMdbxReader::lookup_table(data, meta, "HashedStorages")?.unwrap();
+                let addr_h = keccak256(vault.as_slice());
+                let (v_val, v_flags) =
+                    MmapMdbxReader::btree_get(data, meta.pagesize, meta.txnid, hs.root, addr_h.as_slice())?
+                        .unwrap();
+                assert_ne!(v_flags & (N_DUP | N_TREE), 0, "expected N_DUP | N_TREE sub-tree");
+                let sub = TreeInfo::parse(v_val)?;
+                let mut max_d = 0usize;
+                let mut stale_left = 0usize;
+                let mut right_sep = 0usize;
+                // Walk all branch pages in sub-tree to count separator keys matching updated slots.
+                let mut stack = vec![(sub.root, 0usize)];
+                while let Some((pg, d)) = stack.pop() {
+                    max_d = max_d.max(d);
+                    let p = MmapMdbxReader::get_page(data, meta.pagesize, pg)?;
+                    let (_, _, flags, lower, _, _) = MmapMdbxReader::parse_page_hdr(p)?;
+                    if (flags & P_BRANCH) != 0 {
+                        let nkeys = (lower as usize) >> 1;
+                        for idx in 0..nkeys {
+                            let (child, _, sep_k, _) = MmapMdbxReader::node_at(p, idx)?;
+                            if idx > 0 && sep_k.len() >= 33 && sep_k[32] == 0xce {
+                                let subk: [u8; 32] = sep_k[..32].try_into().unwrap();
+                                if let Some(found) = MmapMdbxReader::dupsort_get_prefix(
+                                    data,
+                                    meta.pagesize,
+                                    meta.txnid,
+                                    hs.root,
+                                    addr_h.as_slice(),
+                                    &subk,
+                                )? {
+                                    if found.len() >= 33 && found[32] == 0x01 {
+                                        stale_left += 1;
+                                    } else if found.len() >= 33 && found[32] >= 0xce {
+                                        right_sep += 1;
+                                    }
+                                }
+                            }
+                            stack.push((child, d + 1));
+                        }
+                    }
+                }
+                Ok((max_d, stale_left, right_sep))
+            })
+            .unwrap();
+        assert!(
+            max_depth >= 2,
+            "expected multi-level DupSort sub-B-tree (depth >= 2), got depth={max_depth}"
+        );
+        assert!(
+            stale_left_hits >= 1,
+            "expected >=1 stale 0xce branch separator relocated to 0x01 in child[i-1], got {stale_left_hits}"
+        );
+        assert!(
+            next_leaf_hits >= 1,
+            "expected >=1 separator entry staying in child[i] leaf[0] (next-leaf step), got {next_leaf_hits}"
+        );
+
+        // Assert 100% bit-exact parity across ReadOnlyMmap (both direct & batch_tx) AND CooperativeLibMdbx!
+        let db_mmap = StateDb::open_mdbx(&dir, MdbxOpenMode::ReadOnlyMmap, StateDbConfig::default()).unwrap();
+        let db_coop = StateDb::open_mdbx(&dir, MdbxOpenMode::CooperativeLibMdbx, StateDbConfig::default()).unwrap();
+        let l0 = L0Overlay::new();
+        let view_mmap = db_mmap.view(tip_hash, &l0).unwrap();
+        let view_coop = db_coop.view(tip_hash, &l0).unwrap();
+        let btx_mmap = db_mmap.mdbx_reader().unwrap().open_batch_tx(None).unwrap();
+        for i in 0..total_slots {
+            let exp = expected[&i];
+            let got_mmap = view_mmap.storage_ref(vault, U256::from(i)).unwrap();
+            let got_btx = btx_mmap.read_storage(vault, U256::from(i)).unwrap();
+            let got_coop = view_coop.storage_ref(vault, U256::from(i)).unwrap();
+            assert_eq!(got_coop, exp, "coop mismatch at slot {i}");
+            assert_eq!(got_mmap, exp, "ReadOnlyMmap mismatch at slot {i}");
+            assert_eq!(got_btx, exp, "ReadOnlyMmap batch_tx mismatch at slot {i}");
+        }
+        // Absent slots beyond total_slots must all return ZERO on both backends.
+        for i in total_slots..(total_slots + 100) {
+            assert_eq!(view_mmap.storage_ref(vault, U256::from(i)).unwrap(), U256::ZERO);
+            assert_eq!(btx_mmap.read_storage(vault, U256::from(i)).unwrap(), U256::ZERO);
+            assert_eq!(view_coop.storage_ref(vault, U256::from(i)).unwrap(), U256::ZERO);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

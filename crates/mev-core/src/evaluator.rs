@@ -4841,7 +4841,7 @@ impl UnifiedOpportunityEvaluator {
                     builders: vec![stream_name.to_string()],
                     profit_token: format!("{:#x}", winner.wave_candidate.profit_token),
                     bribe_mode: format!("{:?}", winner.bribe_mode).to_ascii_lowercase(),
-                    amount_in_weth: winner.economics.gross_profit_wei.to_string(),
+                    amount_in_weth: winner.optimal_amount_in_raw.to_string(),
                     gross_profit_raw: winner.wave_candidate.gross_profit_wei.to_string(),
                     gross_profit_weth: winner.wave_candidate.gross_profit_wei.to_string(),
                     base_gas_cost_wei: winner.economics.base_gas_cost_wei.to_string(),
@@ -11765,6 +11765,170 @@ mod tests {
             calls[0].1,
             "State-Stream missing probe enqueue must allow disabled overlay edges"
         );
+        Ok(())
+    }
+
+    /// C6.3 P2 regression test: verifies `StateStreamShadowRecord::amount_in_weth` records
+    /// `winner.optimal_amount_in_raw` rather than erroneously duplicating `gross_profit_wei`.
+    #[test]
+    fn c63_shadow_record_logs_optimal_amount_in_raw_not_gross_profit() -> Result<(), String> {
+        let clock = Arc::new(VirtualClock::new(1_798_340_042_000));
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_eval_c63_shadow_amt_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "c63-shadow-amt-test".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
+
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(2)?);
+        let topo = StaticTopology::build(1, "c63-shadow-fp", B256::repeat_byte(0x95), Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_718_818,
+            block_hash: B256::repeat_byte(0x95),
+            parent_hash: B256::repeat_byte(0x94),
+            timestamp_sec: 1_798_340_040,
+            base_fee_per_gas_wei: 30_000_000,
+            next_base_fee_wei: 30_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let store = Arc::new(BlockSnapshotStore::new(snap));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(store, Arc::clone(&revm)));
+        let eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                require_trusted_metadata_for_wave: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_telemetry_sink(Arc::clone(&sink));
+
+        let wave_sink = RecordingWaveSink::new();
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &wave_sink,
+            telemetry: sink.as_ref(),
+        };
+
+        let optimal_in = U256::from(5_000_000_000_000_000u64); // 0.005 WETH
+        let gross_profit = U256::from(2_500_000_000_000_000u64); // 0.0025 WETH (distinct!)
+        let base_gas = U256::from(50_000_000_000_000u64);
+        let bid = U256::from(2_400_000_000_000_000u64);
+        let net = U256::from(50_000_000_000_000u64);
+        let winner = SettledWaveResult {
+            kind: crate::settlement::WaveSettlementWinnerKind::SingleCycle,
+            economics: crate::settlement::SettledWaveEconomics {
+                gross_profit_wei: gross_profit,
+                base_gas_cost_wei: base_gas,
+                coinbase_bid_wei: bid,
+                expected_net_profit_wei: net,
+            },
+            optimal_amount_in_raw: optimal_in,
+            wave_candidate: WaveCandidate {
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 2456,
+                target_block: 26_718_819,
+                parent_block: 26_718_818,
+                head_hash: B256::repeat_byte(0x95),
+                graph_generation: 1,
+                execution_epoch: 1,
+                logical_replacement_uuid: "state-stream:titan-eu:26718819".to_string(),
+                cancel_gen: 1,
+                revision: 16,
+                wave_index: 1,
+                edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
+                executor_address: BOTVM_EXECUTOR,
+                profit_token: WETH_ADDRESS,
+                gross_profit_wei: gross_profit,
+                net_profit_wei: net,
+                coinbase_bid_wei: bid,
+                gas_limit: 420_000,
+                max_fee_per_gas_wei: 30_000_000,
+                max_priority_fee_per_gas_wei: 0,
+                nonce: 7,
+                calldata: alloy_primitives::Bytes::from_static(&[0x17, 0x00]),
+                pinned_venue_versions: vec![("quote:0x1111".to_string(), 1)],
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: 1_798_340_045_000,
+                frame_deadline_ms: 1_798_340_045_000,
+                received_at_ms: 1_798_340_041_917,
+                eval_started_at_ms: 1_798_340_041_920,
+            },
+            bribe_mode: crate::settlement::BribePaymentMode::CoinbaseTransfer,
+            sweep_mode: None,
+            selected_cycle_indices: vec![0],
+            packed_cycle_count: 1,
+            packed_verification: None,
+            final_sweep_verification: None,
+            on_chain_floor_payout_wei: None,
+            packed_safe_raw_swap_gas: None,
+            secondary_evaporable_refund: None,
+        };
+        let sub_ctx = SubmissionContext::default();
+        let _disp = eval.submit_and_record_settled_wave(
+            &ctx,
+            &winner,
+            &sub_ctx,
+            1,
+            1,
+            26_718_818,
+            B256::repeat_byte(0x95),
+            "titan-eu",
+            1,
+            2456,
+            14,
+            149,
+            1_798_340_041_917,
+            1_798_340_041_920,
+            23.0,
+            150.0,
+            67.0,
+            90,
+            0,
+            10,
+            6,
+            empty_recording_facts(),
+            true,
+            false,
+        )?;
+        let _ = sink.execute_ordered_shutdown(false)?;
+        let shadow_txt = std::fs::read_to_string(run_dir.join("state-stream-shadow.jsonl"))
+            .map_err(|e| format!("read shadow jsonl: {e}"))?;
+        let shadow_line = shadow_txt
+            .lines()
+            .next()
+            .ok_or("expected 1 shadow record line")?;
+        let shadow_json: serde_json::Value =
+            serde_json::from_str(shadow_line).map_err(|e| format!("parse shadow: {e}"))?;
+        assert_eq!(
+            shadow_json["amountInWeth"].as_str(),
+            Some("5000000000000000"),
+            "C6.3: shadow amountInWeth MUST equal optimal_amount_in_raw, not gross_profit_wei"
+        );
+        assert_eq!(
+            shadow_json["grossProfitWeth"].as_str(),
+            Some("2500000000000000"),
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
     }
 }

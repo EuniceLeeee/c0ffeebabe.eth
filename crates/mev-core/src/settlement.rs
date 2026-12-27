@@ -430,6 +430,9 @@ pub enum WaveSettlementWinnerKind {
 pub struct SettledWaveResult {
     pub kind: WaveSettlementWinnerKind,
     pub economics: SettledWaveEconomics,
+    /// Winning input size in raw flash/input units (`cand.amount_in_raw` for single-cycle waves,
+    /// `packed_res.payload.total_amount_in_weth` for packed `0x16` multi-cycle waves).
+    pub optimal_amount_in_raw: U256,
     pub wave_candidate: WaveCandidate,
     pub bribe_mode: BribePaymentMode,
     pub sweep_mode: Option<WethSweepEncodingMode>,
@@ -1759,9 +1762,13 @@ impl SettlementAndPacker {
                     };
 
                     accepted_pack = trial_selected;
+                    let packed_amount_in_raw =
+                        bigint_to_u256_checked(&packed_res.payload.total_amount_in_weth)
+                            .unwrap_or(primary_cand.amount_in_raw);
                     best_packed_winner = Some(SettledWaveResult {
                         kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
                         economics,
+                        optimal_amount_in_raw: packed_amount_in_raw,
                         wave_candidate,
                         bribe_mode: packed_res.decision.bribe_mode,
                         sweep_mode: Some(packed_res.sweep_mode),
@@ -1895,6 +1902,7 @@ impl SettlementAndPacker {
                 winner: Some(SettledWaveResult {
                     kind: WaveSettlementWinnerKind::SingleCycle,
                     economics: single_economics,
+                    optimal_amount_in_raw: cand.amount_in_raw,
                     wave_candidate,
                     bribe_mode: settled_single.decision.bribe_mode,
                     sweep_mode: settled_single.sweep_mode,
