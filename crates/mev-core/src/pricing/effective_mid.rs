@@ -14,7 +14,11 @@ use indexmap::IndexMap;
 use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_EFFECTIVE_WETH_INPUT_WEI: u128 = 2_000_000_000_000_000;
+/// Frozen production default L0 reference WETH input: `0.02 WETH` (`20_000_000_000_000_000` wei).
+/// Matches Stage 0 golden baseline `729c7db1` so no caller can silently drift 10x to `0.002 WETH`.
+pub const DEFAULT_EFFECTIVE_WETH_INPUT_WEI: u128 = 20_000_000_000_000_000;
+/// Canonical alias for [`DEFAULT_EFFECTIVE_WETH_INPUT_WEI`] (`0.02 WETH`).
+pub const DEFAULT_REFERENCE_WETH_INPUT_WEI: u128 = DEFAULT_EFFECTIVE_WETH_INPUT_WEI;
 pub const DEFAULT_EFFECTIVE_INPUT_PATH_HOPS: u64 = 4;
 const MAX_SAFE_INTEGER_F64: f64 = ((1u64 << 53) - 1) as f64;
 pub const CANONICAL_MAINNET_WETH_ADDR: Address = Address::new([

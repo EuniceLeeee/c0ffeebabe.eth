@@ -50,6 +50,7 @@ pub use coordinator::{
 pub use effective_mid::{
     BlockSourceAnchor, CANONICAL_MAINNET_WETH_ADDR, CanonicalSource,
     DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, DEFAULT_EFFECTIVE_WETH_INPUT_WEI,
+    DEFAULT_REFERENCE_WETH_INPUT_WEI,
     EffectiveExecutionVerification, EffectiveMidRow, EffectiveMidStatus, PairStatRow,
     PairStatsSummary, PathStep, RateEdgeSpec, RawTokenRate, bigint_to_u256,
     canonical_mainnet_weth, compare_rates, decimal_str_to_ratio, effective_input_path_hops,
