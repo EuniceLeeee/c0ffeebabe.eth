@@ -47,8 +47,10 @@ pub use coinbase_bribe::{
     OptimalWethSweepCalldata, WethSweepEncodingMode,
 };
 pub use disjoint_cycle_packer::{
-    EvaluatePackedMultiCycleInput, EvaluatedPackedMultiCycleResult, MultiCyclePackingMode,
-    PackableCycleCandidate, PackedMultiCyclePayload, MAX_PACKED_DISJOINT_CYCLES,
+    EvaluatePackedMultiCycleInput, EvaluatedPackedMultiCycleResult, FlashloanBorrowUsage,
+    MultiCyclePackingMode, PackCompatibilityLedger, PackableCycleCandidate,
+    PackedMultiCyclePayload, PropAmmLegUsage, MAX_PACKED_DISJOINT_CYCLES,
+    MAX_SHARED_PROP_AMM_PACK,
 };
 pub use execution_settlement::{
     ExecutionPayment, ExecutionPaymentInput, MultiCycleSurvivalConstraint,
@@ -171,6 +173,43 @@ impl WaveDependencyVersions {
         }
     }
 
+    /// Fail-closed exact deterministic union across one or more cycles (`P0-02`, `R-07`, `R-08`).
+    ///
+    /// Preserves `0` sentinels on untouched shared-state addresses and returns `None` if two
+    /// cycles pin conflicting versions for the same venue key or shared-state address.
+    pub fn try_union_all<'a, I>(items: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = &'a Self>,
+    {
+        let mut pinned_venue_versions = BTreeMap::<String, u64>::new();
+        let mut shared_state_versions = BTreeMap::<String, u64>::new();
+        for dep in items {
+            for (vk, &ver) in &dep.pinned_venue_versions {
+                match pinned_venue_versions.get(vk) {
+                    Some(&prev) if prev != ver => return None,
+                    Some(_) => {}
+                    None => {
+                        pinned_venue_versions.insert(vk.clone(), ver);
+                    }
+                }
+            }
+            for (addr, &ver) in &dep.shared_state_versions {
+                let norm = addr.trim().to_ascii_lowercase();
+                match shared_state_versions.get(&norm) {
+                    Some(&prev) if prev != ver => return None,
+                    Some(_) => {}
+                    None => {
+                        shared_state_versions.insert(norm, ver);
+                    }
+                }
+            }
+        }
+        Some(Self {
+            pinned_venue_versions,
+            shared_state_versions,
+        })
+    }
+
     /// Converts to canonical sorted `(pinned_venue_versions, shared_state_versions)` vectors for
     /// [`WaveCandidate`].
     pub fn to_sorted_vecs(&self) -> WaveDependencyVersionVecs {
@@ -291,8 +330,15 @@ pub struct SettlementCandidateInput {
     pub pre_weth_balance: Option<U256>,
     pub pre_balance_slot: Option<U256>,
     pub execute_calldata_hex: String,
-    /// Complete normalized conflict resource keys (`primary_pools ∪ extra_resource_pools`).
+    /// Complete normalized non-PropAMM write-conflict resource keys (`primary_pools ∪
+    /// extra_resource_pools`, incl. Curve `extraResourcePools` & shared vaults, excluding
+    /// read-only `edgeRec.resources`).
     pub conflict_resources: Vec<String>,
+    /// Directed PropAMM leg usages (`U2`: up to `MAX_SHARED_PROP_AMM_PACK = 3` same-direction
+    /// cycles may share the same PropAMM pool under mutually disjoint public pools).
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
+    /// Optional flashloan borrow usage for cumulative shared flashloan borrow-cap checks (`U2`).
+    pub flashloan_borrow: Option<FlashloanBorrowUsage>,
     /// Per-candidate pinned venue & shared-state version dependencies (`R-07`, `R-08`).
     pub dependencies: WaveDependencyVersions,
 }
@@ -1390,6 +1436,8 @@ impl SettlementAndPacker {
                         standalone_tx_gas_measured: Some(c.standalone_tx_gas_measured),
                         amount_in_weth: u256_to_bigint(c.amount_in_raw),
                         conflict_resources: c.conflict_resources.clone(),
+                        prop_amm_legs: c.prop_amm_legs.clone(),
+                        flashloan_borrow: c.flashloan_borrow.clone(),
                     })
                 })
                 .collect();
@@ -1413,329 +1461,335 @@ impl SettlementAndPacker {
 
             if selected.len() >= 2 {
                 packed_attempted = true;
-                match disjoint_cycle_packer::build_packed_multi_cycle_payload(
-                    &selected,
-                    self.config.use_raw_entry,
-                ) {
-                    Err(e) => {
-                        packed_rejected_reason = Some(format!("pack_payload_error: {e}"));
+                let mut accepted_pack: Vec<PackableCycleCandidate> = vec![selected[0].clone()];
+                let mut best_packed_winner: Option<SettledWaveResult> = None;
+                let mut last_reject_reason: Option<String> = None;
+
+                for next_cand in selected.iter().skip(1) {
+                    if ctx.is_cancelled_or_expired(clock) {
+                        return Ok(WaveSettlementOutcome {
+                            winner: None,
+                            cancelled: true,
+                            rejected_reason: Some("cancelled_or_deadline_expired".to_string()),
+                            packed_attempted: true,
+                            packed_revm_verified,
+                            packed_rejected_reason: Some(
+                                "cancelled_before_pack_step".to_string(),
+                            ),
+                        });
                     }
-                    Ok(payload) => {
-                        let sim_result = match revm_core {
-                            Some(revm) => {
-                                match self.verify_calldata_on_revm(
-                                    revm,
-                                    ctx,
-                                    &payload.packed_execute_calldata_hex,
-                                    primary_cand.profit_token,
-                                    primary_cand.pre_balance_slot,
-                                    self.config.verification_gas_limit,
-                                    clock,
-                                ) {
-                                    Ok(res) => Some(res),
-                                    Err(e) => {
-                                        if e == "cancelled_or_deadline_expired" {
-                                            return Ok(WaveSettlementOutcome {
-                                                winner: None,
-                                                cancelled: true,
-                                                rejected_reason: Some(e),
-                                                packed_attempted: true,
-                                                packed_revm_verified: false,
-                                                packed_rejected_reason: Some(
-                                                    "cancelled_during_revm_verify".to_string(),
-                                                ),
-                                            });
-                                        }
-                                        packed_rejected_reason =
-                                            Some(format!("revm_verify_error: {e}"));
-                                        None
+                    let mut trial_selected = Vec::with_capacity(accepted_pack.len() + 1);
+                    trial_selected.extend(accepted_pack.iter().cloned());
+                    trial_selected.push(next_cand.clone());
+
+                    let payload = match disjoint_cycle_packer::build_packed_multi_cycle_payload(
+                        &trial_selected,
+                        self.config.use_raw_entry,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            last_reject_reason = Some(format!("pack_payload_error: {e}"));
+                            continue;
+                        }
+                    };
+
+                    // Exact mathematical necessary condition for Gate 2 primary standalone survival:
+                    // avoids burning REVM verification latency on packs that are mathematically
+                    // guaranteed to fail Gate 2 regardless of REVM's realized gas (ZERO relaxation!).
+                    if !disjoint_cycle_packer::passes_gate2_pre_revm_lower_bound(
+                        &payload,
+                        &base_fee_bi,
+                        &u256_to_bigint(self.config.min_net_profit_wei),
+                    ) {
+                        last_reject_reason = Some("packed_failed_gate2_precheck".to_string());
+                        continue;
+                    }
+
+                    let sim_result = match revm_core {
+                        Some(revm) => {
+                            match self.verify_calldata_on_revm(
+                                revm,
+                                ctx,
+                                &payload.packed_execute_calldata_hex,
+                                primary_cand.profit_token,
+                                primary_cand.pre_balance_slot,
+                                self.config.verification_gas_limit,
+                                clock,
+                            ) {
+                                Ok(res) => Some(res),
+                                Err(e) => {
+                                    if e == "cancelled_or_deadline_expired" {
+                                        return Ok(WaveSettlementOutcome {
+                                            winner: None,
+                                            cancelled: true,
+                                            rejected_reason: Some(e),
+                                            packed_attempted: true,
+                                            packed_revm_verified,
+                                            packed_rejected_reason: Some(
+                                                "cancelled_during_revm_verify".to_string(),
+                                            ),
+                                        });
                                     }
-                                }
-                            }
-                            None => {
-                                if self.config.require_revm_verification_for_packed {
-                                    packed_rejected_reason =
-                                        Some("revm_backend_unavailable_for_packed".to_string());
+                                    last_reject_reason = Some(format!("revm_verify_error: {e}"));
                                     None
-                                } else {
-                                    let sum_gross: U256 = selected
-                                        .iter()
-                                        .filter_map(|s| {
-                                            bigint_to_u256_checked(&s.gross_profit_weth)
-                                        })
-                                        .fold(U256::ZERO, U256::saturating_add);
-                                    let sum_gas: u64 = selected
-                                        .iter()
-                                        .filter_map(|s| bigint_to_u64_checked(&s.gas_used))
-                                        .fold(0u64, u64::saturating_add);
-                                    let pre_bal =
-                                        primary_cand.pre_weth_balance.unwrap_or(U256::ZERO);
-                                    Some(PackedBundleVerificationResult {
-                                        ok: !sum_gross.is_zero(),
-                                        stale_tip: false,
-                                        gross_profit_wei: sum_gross,
-                                        pre_balance: pre_bal,
-                                        post_balance: pre_bal.saturating_add(sum_gross),
-                                        gas_used: sum_gas,
-                                        pre_refund_inner_gas_used: None,
-                                        evm_error: None,
-                                    })
-                                }
-                            }
-                        };
-
-                        if let Some(ver) = sim_result {
-                            if !ver.ok || ver.gross_profit_wei.is_zero() {
-                                packed_rejected_reason = Some(
-                                    ver.evm_error
-                                        .clone()
-                                        .unwrap_or_else(|| "packed_revm_failed".to_string()),
-                                );
-                            } else {
-                                packed_revm_verified = revm_core.is_some();
-                                let eval_inp = EvaluatePackedMultiCycleInput {
-                                    payload,
-                                    packed_gross_weth: u256_to_bigint(ver.gross_profit_wei),
-                                    packed_billed_tx_gas: BigInt::from(ver.gas_used),
-                                    packed_pre_refund_inner_gas: ver
-                                        .pre_refund_inner_gas_used
-                                        .map(BigInt::from),
-                                    pre_weth_balance: Some(u256_to_bigint(ver.pre_balance)),
-                                    primary_single_bid_wei: primary_settled
-                                        .decision
-                                        .coinbase_bid_wei
-                                        .clone(),
-                                    primary_single_net_wei: primary_settled
-                                        .decision
-                                        .expected_net_profit_wei
-                                        .clone(),
-                                    next_base_fee: BigInt::from(ctx.next_base_fee_wei),
-                                    min_net_profit_wei: u256_to_bigint(
-                                        self.config.min_net_profit_wei,
-                                    ),
-                                    bribe_bps: BigInt::from(self.config.bribe_bps),
-                                    wallet_balance: wallet_balance
-                                        .clone()
-                                        .unwrap_or_else(|| BigInt::from(0u8)),
-                                    wallet_floor_wei: self
-                                        .config
-                                        .wallet_floor_wei
-                                        .map(u256_to_bigint),
-                                    executor_address: format!("{:#x}", ctx.executor_address),
-                                    owner_address: format!("{:#x}", ctx.owner_address),
-                                    native_sweep_supported: self.config.native_sweep_supported,
-                                    fast_v3_sweep_supported: self.config.fast_v3_sweep_supported,
-                                    use_raw_entry: Some(self.config.use_raw_entry),
-                                    primary_single_input: Some(primary_settled.weth_input.clone()),
-                                };
-
-                                match disjoint_cycle_packer::evaluate_packed_multi_cycle_settlement(
-                                    &eval_inp,
-                                )? {
-                                    None => {
-                                        packed_rejected_reason = Some(
-                                            "packed_failed_gate1_gate2_or_gate3".to_string(),
-                                        );
-                                    }
-                                    Some(packed_res) => {
-                                        // P1-08: Fail-closed narrowing BEFORE final REVM verification!
-                                        match (
-                                            narrow_settlement_decision_economics(
-                                                &packed_res.decision,
-                                                ctx.next_base_fee_wei,
-                                            ),
-                                            bigint_to_u64_checked(
-                                                &packed_res.resolved_pre_refund_inner_gas,
-                                            ),
-                                        ) {
-                                            (Some(narrowed), Some(resolved_inner)) => {
-                                                // P0-11: Mandatory final REVM verification on EXACT
-                                                // final `0x17` calldata, EXACT `gas_limit` (with
-                                                // bounded wallet-checked headroom escalation if
-                                                // inner `gasleft()` checks revert at 1.3x), and
-                                                // EXACT `max_fee_per_gas_wei` + post-exec net profit!
-                                                let (final_ver, measured_packed_net, resolved_packed_gl) =
-                                                    match self.verify_final_tx_with_gas_limit_headroom(
-                                                        revm_core,
-                                                        ctx,
-                                                        &packed_res.sweep_calldata_hex,
-                                                        primary_cand.profit_token,
-                                                        primary_cand.pre_balance_slot,
-                                                        Some(packed_res.sweep_mode),
-                                                        narrowed.gas_limit,
-                                                        narrowed.max_fee_per_gas_wei,
-                                                        narrowed.max_priority_fee_per_gas_wei,
-                                                        wallet_balance.as_ref(),
-                                                        clock,
-                                                    ) {
-                                                        Ok(Ok((v_opt, net_opt, gl))) => {
-                                                            (v_opt, net_opt, gl)
-                                                        }
-                                                        Ok(Err(err_reason)) => {
-                                                            packed_rejected_reason =
-                                                                Some(err_reason);
-                                                            (None, None, narrowed.gas_limit)
-                                                        }
-                                                        Err(e)
-                                                            if e
-                                                                == "cancelled_or_deadline_expired" =>
-                                                        {
-                                                            return Ok(WaveSettlementOutcome {
-                                                                winner: None,
-                                                                cancelled: true,
-                                                                rejected_reason: Some(e),
-                                                                packed_attempted: true,
-                                                                packed_revm_verified,
-                                                                packed_rejected_reason: Some(
-                                                                    "cancelled_during_final_verify"
-                                                                        .to_string(),
-                                                                ),
-                                                            });
-                                                        }
-                                                        Err(e) => return Err(e),
-                                                    };
-
-                                                if packed_rejected_reason.is_none() {
-                                                    let selected_indices: Vec<usize> = packed_res
-                                                        .payload
-                                                        .selected
-                                                        .iter()
-                                                        .filter_map(|s| {
-                                                            usize::try_from(s.cycle_index).ok()
-                                                        })
-                                                        .filter(|&i| i < candidates.len())
-                                                        .collect();
-                                                    let selected_cycle_indices: Vec<u32> =
-                                                        selected_indices
-                                                            .iter()
-                                                            .map(|&i| candidates[i].cycle_index)
-                                                            .collect();
-                                                    let deps_union =
-                                                        WaveDependencyVersions::union_all(
-                                                            selected_indices.iter().map(|&i| {
-                                                                &candidates[i].dependencies
-                                                            }),
-                                                        );
-                                                    let (
-                                                        pinned_venue_versions,
-                                                        shared_state_versions,
-                                                    ) = deps_union.to_sorted_vecs();
-                                                    let calldata = decode_hex_calldata(
-                                                        &packed_res.sweep_calldata_hex,
-                                                    )?;
-                                                    let on_chain_floor_payout_wei =
-                                                        evaluate_0x17_floor_payout(
-                                                            Some(&packed_res.weth_payment),
-                                                            ver.gross_profit_wei,
-                                                            resolved_inner,
-                                                            ctx.next_base_fee_wei,
-                                                        );
-
-                                                    let verified_net_wei = measured_packed_net
-                                                        .map(|m| {
-                                                            narrowed.expected_net_profit_wei.min(m)
-                                                        })
-                                                        .unwrap_or(
-                                                            narrowed.expected_net_profit_wei,
-                                                        );
-                                                    let economics = SettledWaveEconomics {
-                                                        gross_profit_wei: ver.gross_profit_wei,
-                                                        base_gas_cost_wei: narrowed
-                                                            .base_gas_cost_wei,
-                                                        coinbase_bid_wei: narrowed.coinbase_bid_wei,
-                                                        expected_net_profit_wei: verified_net_wei,
-                                                    };
-                                                    let wave_candidate = WaveCandidate {
-                                                        stream_name: ctx.stream_name.clone(),
-                                                        connection_epoch: ctx.connection_epoch,
-                                                        seq: ctx.seq,
-                                                        target_block: ctx.target_block,
-                                                        parent_block: ctx.parent_block,
-                                                        head_hash: ctx.head_hash,
-                                                        graph_generation: ctx.graph_generation,
-                                                        execution_epoch: ctx.execution_epoch,
-                                                        logical_replacement_uuid: ctx
-                                                            .logical_replacement_uuid
-                                                            .clone(),
-                                                        cancel_gen: ctx.cancel_gen,
-                                                        revision: ctx.revision,
-                                                        wave_index: ctx.wave_index,
-                                                        edge_ids: packed_res
-                                                            .payload
-                                                            .merged_edge_ids
-                                                            .clone(),
-                                                        executor_address: ctx.executor_address,
-                                                        profit_token: primary_cand.profit_token,
-                                                        gross_profit_wei: economics
-                                                            .gross_profit_wei,
-                                                        net_profit_wei: economics
-                                                            .expected_net_profit_wei,
-                                                        coinbase_bid_wei: economics
-                                                            .coinbase_bid_wei,
-                                                        gas_limit: resolved_packed_gl,
-                                                        max_fee_per_gas_wei: narrowed
-                                                            .max_fee_per_gas_wei,
-                                                        max_priority_fee_per_gas_wei: narrowed
-                                                            .max_priority_fee_per_gas_wei,
-                                                        nonce: ctx.nonce,
-                                                        calldata,
-                                                        pinned_venue_versions,
-                                                        shared_state_versions,
-                                                        quote_expiry_ms: ctx.quote_expiry_ms,
-                                                        frame_deadline_ms: ctx.frame_deadline_ms,
-                                                        received_at_ms: ctx.received_at_ms,
-                                                        eval_started_at_ms: ctx.eval_started_at_ms,
-                                                    };
-
-                                                    return Ok(WaveSettlementOutcome {
-                                                        winner: Some(SettledWaveResult {
-                                                            kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
-                                                            economics,
-                                                            wave_candidate,
-                                                            bribe_mode: packed_res
-                                                                .decision
-                                                                .bribe_mode,
-                                                            sweep_mode: Some(packed_res.sweep_mode),
-                                                            selected_cycle_indices,
-                                                            packed_cycle_count: packed_res
-                                                                .payload
-                                                                .selected
-                                                                .len(),
-                                                            packed_verification: Some(ver),
-                                                            final_sweep_verification: final_ver,
-                                                            on_chain_floor_payout_wei,
-                                                            packed_safe_raw_swap_gas:
-                                                                bigint_to_u64_checked(
-                                                                    &packed_res
-                                                                        .safe_packed_raw_swap_gas,
-                                                                ),
-                                                            secondary_evaporable_refund:
-                                                                bigint_to_u64_checked(
-                                                                    &packed_res
-                                                                        .secondary_evaporable_refund,
-                                                                ),
-                                                        }),
-                                                        cancelled: false,
-                                                        rejected_reason: None,
-                                                        packed_attempted: true,
-                                                        packed_revm_verified,
-                                                        packed_rejected_reason: None,
-                                                    });
-                                                }
-                                            }
-                                            _ => {
-                                                packed_rejected_reason = Some(
-                                                    "packed_economic_narrowing_overflow"
-                                                        .to_string(),
-                                                );
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
+                        None => {
+                            if self.config.require_revm_verification_for_packed {
+                                last_reject_reason =
+                                    Some("revm_backend_unavailable_for_packed".to_string());
+                                None
+                            } else {
+                                let sum_gross: U256 = trial_selected
+                                    .iter()
+                                    .filter_map(|s| bigint_to_u256_checked(&s.gross_profit_weth))
+                                    .fold(U256::ZERO, U256::saturating_add);
+                                let sum_gas: u64 = trial_selected
+                                    .iter()
+                                    .filter_map(|s| bigint_to_u64_checked(&s.gas_used))
+                                    .fold(0u64, u64::saturating_add);
+                                let pre_bal = primary_cand.pre_weth_balance.unwrap_or(U256::ZERO);
+                                Some(PackedBundleVerificationResult {
+                                    ok: !sum_gross.is_zero(),
+                                    stale_tip: false,
+                                    gross_profit_wei: sum_gross,
+                                    pre_balance: pre_bal,
+                                    post_balance: pre_bal.saturating_add(sum_gross),
+                                    gas_used: sum_gas,
+                                    pre_refund_inner_gas_used: None,
+                                    evm_error: None,
+                                })
+                            }
+                        }
+                    };
+
+                    let Some(ver) = sim_result else {
+                        if revm_core.is_none() && self.config.require_revm_verification_for_packed {
+                            break;
+                        }
+                        continue;
+                    };
+                    if ver.stale_tip {
+                        last_reject_reason = Some("stale_tip".to_string());
+                        break;
                     }
+                    if !ver.ok || ver.gross_profit_wei.is_zero() {
+                        last_reject_reason = Some(
+                            ver.evm_error
+                                .clone()
+                                .unwrap_or_else(|| "packed_revm_failed".to_string()),
+                        );
+                        continue;
+                    }
+
+                    packed_revm_verified = packed_revm_verified || revm_core.is_some();
+                    let eval_inp = EvaluatePackedMultiCycleInput {
+                        payload,
+                        packed_gross_weth: u256_to_bigint(ver.gross_profit_wei),
+                        packed_billed_tx_gas: BigInt::from(ver.gas_used),
+                        packed_pre_refund_inner_gas: ver
+                            .pre_refund_inner_gas_used
+                            .map(BigInt::from),
+                        pre_weth_balance: Some(u256_to_bigint(ver.pre_balance)),
+                        primary_single_bid_wei: primary_settled.decision.coinbase_bid_wei.clone(),
+                        primary_single_net_wei: primary_settled
+                            .decision
+                            .expected_net_profit_wei
+                            .clone(),
+                        next_base_fee: BigInt::from(ctx.next_base_fee_wei),
+                        min_net_profit_wei: u256_to_bigint(self.config.min_net_profit_wei),
+                        bribe_bps: BigInt::from(self.config.bribe_bps),
+                        wallet_balance: wallet_balance
+                            .clone()
+                            .unwrap_or_else(|| BigInt::from(0u8)),
+                        wallet_floor_wei: self.config.wallet_floor_wei.map(u256_to_bigint),
+                        executor_address: format!("{:#x}", ctx.executor_address),
+                        owner_address: format!("{:#x}", ctx.owner_address),
+                        native_sweep_supported: self.config.native_sweep_supported,
+                        fast_v3_sweep_supported: self.config.fast_v3_sweep_supported,
+                        use_raw_entry: Some(self.config.use_raw_entry),
+                        primary_single_input: Some(primary_settled.weth_input.clone()),
+                    };
+
+                    let Some(packed_res) =
+                        disjoint_cycle_packer::evaluate_packed_multi_cycle_settlement(&eval_inp)?
+                    else {
+                        last_reject_reason = Some("packed_failed_gate1_gate2_or_gate3".to_string());
+                        continue;
+                    };
+
+                    // P1-08: Fail-closed narrowing BEFORE final REVM verification!
+                    let (Some(narrowed), Some(resolved_inner)) = (
+                        narrow_settlement_decision_economics(
+                            &packed_res.decision,
+                            ctx.next_base_fee_wei,
+                        ),
+                        bigint_to_u64_checked(&packed_res.resolved_pre_refund_inner_gas),
+                    ) else {
+                        last_reject_reason = Some("packed_economic_narrowing_overflow".to_string());
+                        continue;
+                    };
+
+                    // P0-02: Fail-closed exact union of `(pinned_venue_versions, shared_state_versions)`
+                    // strictly over `trial_selected` BEFORE final REVM verification.
+                    let selected_indices: Vec<usize> = packed_res
+                        .payload
+                        .selected
+                        .iter()
+                        .filter_map(|s| usize::try_from(s.cycle_index).ok())
+                        .filter(|&i| i < candidates.len())
+                        .collect();
+                    if selected_indices.len() != trial_selected.len() {
+                        last_reject_reason = Some("packed_selected_index_mismatch".to_string());
+                        continue;
+                    }
+                    let Some(deps_union) = WaveDependencyVersions::try_union_all(
+                        selected_indices.iter().map(|&i| &candidates[i].dependencies),
+                    ) else {
+                        last_reject_reason = Some("packed_quote_version_conflict".to_string());
+                        continue;
+                    };
+
+                    // P0-11: Mandatory final REVM verification on EXACT final `0x17` calldata,
+                    // EXACT `gas_limit`, and EXACT `max_fee_per_gas_wei` + post-exec net profit!
+                    let (final_ver, measured_packed_net, resolved_packed_gl) = match self
+                        .verify_final_tx_with_gas_limit_headroom(
+                            revm_core,
+                            ctx,
+                            &packed_res.sweep_calldata_hex,
+                            primary_cand.profit_token,
+                            primary_cand.pre_balance_slot,
+                            Some(packed_res.sweep_mode),
+                            narrowed.gas_limit,
+                            narrowed.max_fee_per_gas_wei,
+                            narrowed.max_priority_fee_per_gas_wei,
+                            wallet_balance.as_ref(),
+                            clock,
+                        ) {
+                        Ok(Ok(triple)) => triple,
+                        Ok(Err(err_reason)) => {
+                            last_reject_reason = Some(err_reason);
+                            continue;
+                        }
+                        Err(e) if e == "cancelled_or_deadline_expired" => {
+                            return Ok(WaveSettlementOutcome {
+                                winner: None,
+                                cancelled: true,
+                                rejected_reason: Some(e),
+                                packed_attempted: true,
+                                packed_revm_verified,
+                                packed_rejected_reason: Some(
+                                    "cancelled_during_final_verify".to_string(),
+                                ),
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let verified_net_wei = measured_packed_net
+                        .map(|m| narrowed.expected_net_profit_wei.min(m))
+                        .unwrap_or(narrowed.expected_net_profit_wei);
+
+                    // U2 Guard 3: ONLY accept/replace if actual REVM-verified gross/bid/net
+                    // strictly dominate BOTH primary single-cycle AND any prior accepted prefix!
+                    let beats_primary = ver.gross_profit_wei
+                        > primary_settled.economics.gross_profit_wei
+                        && narrowed.coinbase_bid_wei > primary_settled.economics.coinbase_bid_wei
+                        && verified_net_wei >= primary_settled.economics.expected_net_profit_wei;
+                    let beats_prev = best_packed_winner.as_ref().is_none_or(|prev| {
+                        ver.gross_profit_wei > prev.economics.gross_profit_wei
+                            && narrowed.coinbase_bid_wei > prev.economics.coinbase_bid_wei
+                            && verified_net_wei >= prev.economics.expected_net_profit_wei
+                    });
+                    if !beats_primary || !beats_prev {
+                        last_reject_reason = Some("packed_revm_net_or_bid_no_improvement".to_string());
+                        continue;
+                    }
+
+                    let selected_cycle_indices: Vec<u32> = selected_indices
+                        .iter()
+                        .map(|&i| candidates[i].cycle_index)
+                        .collect();
+                    let (pinned_venue_versions, shared_state_versions) =
+                        deps_union.to_sorted_vecs();
+                    let calldata = decode_hex_calldata(&packed_res.sweep_calldata_hex)?;
+                    let on_chain_floor_payout_wei = evaluate_0x17_floor_payout(
+                        Some(&packed_res.weth_payment),
+                        ver.gross_profit_wei,
+                        resolved_inner,
+                        ctx.next_base_fee_wei,
+                    );
+                    let economics = SettledWaveEconomics {
+                        gross_profit_wei: ver.gross_profit_wei,
+                        base_gas_cost_wei: narrowed.base_gas_cost_wei,
+                        coinbase_bid_wei: narrowed.coinbase_bid_wei,
+                        expected_net_profit_wei: verified_net_wei,
+                    };
+                    let wave_candidate = WaveCandidate {
+                        stream_name: ctx.stream_name.clone(),
+                        connection_epoch: ctx.connection_epoch,
+                        seq: ctx.seq,
+                        target_block: ctx.target_block,
+                        parent_block: ctx.parent_block,
+                        head_hash: ctx.head_hash,
+                        graph_generation: ctx.graph_generation,
+                        execution_epoch: ctx.execution_epoch,
+                        logical_replacement_uuid: ctx.logical_replacement_uuid.clone(),
+                        cancel_gen: ctx.cancel_gen,
+                        revision: ctx.revision,
+                        wave_index: ctx.wave_index,
+                        edge_ids: packed_res.payload.merged_edge_ids.clone(),
+                        executor_address: ctx.executor_address,
+                        profit_token: primary_cand.profit_token,
+                        gross_profit_wei: economics.gross_profit_wei,
+                        net_profit_wei: economics.expected_net_profit_wei,
+                        coinbase_bid_wei: economics.coinbase_bid_wei,
+                        gas_limit: resolved_packed_gl,
+                        max_fee_per_gas_wei: narrowed.max_fee_per_gas_wei,
+                        max_priority_fee_per_gas_wei: narrowed.max_priority_fee_per_gas_wei,
+                        nonce: ctx.nonce,
+                        calldata,
+                        pinned_venue_versions,
+                        shared_state_versions,
+                        quote_expiry_ms: ctx.quote_expiry_ms,
+                        frame_deadline_ms: ctx.frame_deadline_ms,
+                        received_at_ms: ctx.received_at_ms,
+                        eval_started_at_ms: ctx.eval_started_at_ms,
+                    };
+
+                    accepted_pack = trial_selected;
+                    best_packed_winner = Some(SettledWaveResult {
+                        kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
+                        economics,
+                        wave_candidate,
+                        bribe_mode: packed_res.decision.bribe_mode,
+                        sweep_mode: Some(packed_res.sweep_mode),
+                        selected_cycle_indices,
+                        packed_cycle_count: packed_res.payload.selected.len(),
+                        packed_verification: Some(ver),
+                        final_sweep_verification: final_ver,
+                        on_chain_floor_payout_wei,
+                        packed_safe_raw_swap_gas: bigint_to_u64_checked(
+                            &packed_res.safe_packed_raw_swap_gas,
+                        ),
+                        secondary_evaporable_refund: bigint_to_u64_checked(
+                            &packed_res.secondary_evaporable_refund,
+                        ),
+                    });
                 }
+
+                if let Some(winner) = best_packed_winner {
+                    return Ok(WaveSettlementOutcome {
+                        winner: Some(winner),
+                        cancelled: false,
+                        rejected_reason: None,
+                        packed_attempted: true,
+                        packed_revm_verified,
+                        packed_rejected_reason: None,
+                    });
+                }
+                packed_rejected_reason = last_reject_reason;
             }
         }
 
@@ -1985,6 +2039,8 @@ mod tests {
             pre_balance_slot: None,
             execute_calldata_hex: raw_cd.clone(),
             conflict_resources: vec!["pool:1".to_string()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: WaveDependencyVersions::default(),
         };
 
@@ -2203,6 +2259,8 @@ mod tests {
             pre_balance_slot: Some(U256::from(1u64)),
             execute_calldata_hex: raw_cd,
             conflict_resources: vec!["pool:ig".to_string()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: WaveDependencyVersions::default(),
         };
 
@@ -2284,6 +2342,8 @@ mod tests {
             pre_balance_slot: Some(U256::from(1u64)),
             execute_calldata_hex: raw_cd.clone(),
             conflict_resources: vec!["pool:weth".to_string()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: WaveDependencyVersions::default(),
         };
         let weth_ver_check = packer_weth_0x17
@@ -2368,6 +2428,8 @@ mod tests {
             pre_balance_slot: Some(U256::from(2u64)),
             execute_calldata_hex: raw_cd.clone(),
             conflict_resources: vec!["pool:nonweth".to_string()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: WaveDependencyVersions::default(),
         };
         let non_weth_ver_check = packer_non_weth_marked

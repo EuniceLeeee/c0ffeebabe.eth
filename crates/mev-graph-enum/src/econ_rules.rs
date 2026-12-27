@@ -37,6 +37,10 @@ pub const COMPACT_FINE_TOP_K: usize = 3;
 /// Maximum disjoint cycles packed into one `0x16 TRY_SUBSCRIPT` payload (`disjoint-cycle-packer.ts:L31`).
 pub const MAX_PACKED_DISJOINT_CYCLES: usize = 4;
 
+/// Maximum cycles in one `0x16 TRY_SUBSCRIPT` pack allowed to share the same PropAMM pool
+/// in the exact same `(prop_amm_pool_key, token_in -> token_out)` direction (`U2`).
+pub const MAX_SHARED_PROP_AMM_PACK: usize = 3;
+
 /// Maximum total estimated inner gas across packed cycles (`disjoint-cycle-packer.ts:L32`).
 pub const MAX_PACKED_TOTAL_INNER_GAS: u64 = 8_000_000;
 
@@ -1603,15 +1607,283 @@ impl QuoteDependencyVersions {
     }
 }
 
-/// Candidate WETH cycle eligible for `0x16 TRY_SUBSCRIPT` multi-cycle packing (`P0-B2`, `P0-C5`, `P0-02`).
+/// Directed PropAMM pool usage within a packable cycle candidate (`U2`).
+///
+/// Under mutually disjoint public pools and non-PropAMM write-conflict resources, up to
+/// [`MAX_SHARED_PROP_AMM_PACK`] (3) cycles may share the same `pool_key` ONLY when they traverse
+/// it in the **exact same** `(token_in, token_out)` direction.
+///
+/// `write_conflict_resources` records write-conflicting resources owned by this PropAMM leg
+/// (`edge.conflict_resources`, strictly excluding read-only `edge.resources`). Cycles sharing
+/// the **same** `pool_key` in the **same** direction share those leg-local write resources cleanly;
+/// any **different** PropAMM pool or **public** leg colliding on a shared vault/extra resource is
+/// strictly rejected!
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PropAmmLegUsage {
+    pub pool_key: String,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub write_conflict_resources: Vec<String>,
+}
+
+/// Flashloan provider/pool borrow metadata for cumulative shared borrow-cap enforcement (`U2`).
+///
+/// Keyed by `(provider_key.trim().to_ascii_lowercase(), borrow_token)`: across all cycles packed
+/// into a single `0x16` wave, cumulative `sum(borrow_amount_in)` MUST NOT exceed the effective
+/// available flashloan cap (`min` of declared `available_borrow_cap` values for that key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashloanBorrowUsage {
+    pub provider_key: String,
+    pub borrow_token: Address,
+    pub borrow_amount_in: U256,
+    pub available_borrow_cap: Option<U256>,
+}
+
+/// Partitioned write-conflict resources and directed PropAMM legs extracted for a cycle (`U2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CyclePackResources {
+    /// Primary physical pool keys (`instance_key`) of non-PropAMM (public) legs.
+    pub primary_public_pools: Vec<String>,
+    /// Extra write-conflicting resources (`conflict_resources`, e.g. Curve `extraResourcePools`,
+    /// shared vaults) of non-PropAMM legs — strictly excluding read-only `edgeRec.resources`.
+    pub extra_public_conflict_resources: Vec<String>,
+    /// Directed PropAMM legs eligible for same-direction sequential sharing (`<= 3` cycles).
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
+}
+
+impl CyclePackResources {
+    /// Returns the deduplicated, sorted non-PropAMM write-conflict resource list.
+    pub fn all_public_conflict_resources(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for p in &self.primary_public_pools {
+            if !p.is_empty() {
+                set.insert(p.clone());
+            }
+        }
+        for ep in &self.extra_public_conflict_resources {
+            if !ep.is_empty() {
+                set.insert(ep.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// Stateful compatibility ledger enforcing all U2 `0x16` multi-cycle packing invariants:
+/// 1. Mutually disjoint public pools & non-PropAMM write-conflict resources (incl. Curve
+///    `extraResourcePools` & shared vaults);
+/// 2. Same-direction shared PropAMM sequential packing (`<= MAX_SHARED_PROP_AMM_PACK = 3` cycles
+///    per PropAMM pool), STRICTLY forbidding opposite-direction use and `>= 4` cycles;
+/// 3. Zero cross-pool write-resource collisions (public vs PropAMM or PropAMM A vs PropAMM B
+///    sharing a vault / Curve basepool);
+/// 4. Cumulative shared flashloan borrow cap per `(provider_key, borrow_token)`:
+///    `sum(borrow_amount_in) <= min(available_borrow_cap)` (fail-closed on overflow or cap `0`).
+#[derive(Debug, Clone, Default)]
+pub struct PackCompatibilityLedger {
+    claimed_public: HashSet<String>,
+    claimed_prop_amm: HashMap<String, (Address, Address, usize)>,
+    prop_amm_resource_owners: HashMap<String, HashSet<String>>,
+    flashloan_borrowed: HashMap<(String, Address), (U256, Option<U256>)>,
+}
+
+type ValidatedPropAmmLegs<'a> = (
+    HashMap<&'a str, (Address, Address)>,
+    HashMap<&'a str, BTreeSet<&'a str>>,
+);
+
+impl PackCompatibilityLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn validate_and_collect_prop_legs<'a>(
+        prop_amm_legs: &'a [PropAmmLegUsage],
+    ) -> Option<ValidatedPropAmmLegs<'a>> {
+        let mut cand_prop_dirs: HashMap<&'a str, (Address, Address)> =
+            HashMap::with_capacity(prop_amm_legs.len());
+        let mut cand_prop_wrs: HashMap<&'a str, BTreeSet<&'a str>> =
+            HashMap::with_capacity(prop_amm_legs.len());
+        for leg in prop_amm_legs {
+            if leg.pool_key.is_empty() || leg.token_in == leg.token_out {
+                return None;
+            }
+            if let Some(&(prev_in, prev_out)) = cand_prop_dirs.get(leg.pool_key.as_str()) {
+                if prev_in != leg.token_in || prev_out != leg.token_out {
+                    return None;
+                }
+            } else {
+                cand_prop_dirs.insert(leg.pool_key.as_str(), (leg.token_in, leg.token_out));
+            }
+            let wr_set = cand_prop_wrs.entry(leg.pool_key.as_str()).or_default();
+            wr_set.insert(leg.pool_key.as_str());
+            for wr in &leg.write_conflict_resources {
+                if !wr.is_empty() {
+                    wr_set.insert(wr.as_str());
+                }
+            }
+        }
+        Some((cand_prop_dirs, cand_prop_wrs))
+    }
+
+    /// Returns `true` iff a cycle with `(public_conflict_resources, prop_amm_legs, flashloan)`
+    /// can be safely admitted into the current pack without violating any U2 invariant.
+    pub fn can_admit(
+        &self,
+        public_conflict_resources: &[String],
+        prop_amm_legs: &[PropAmmLegUsage],
+        flashloan: Option<&FlashloanBorrowUsage>,
+    ) -> bool {
+        let has_public = public_conflict_resources.iter().any(|r| !r.is_empty());
+        if !has_public && prop_amm_legs.is_empty() {
+            return false;
+        }
+        let Some((cand_prop_dirs, cand_prop_wrs)) = Self::validate_and_collect_prop_legs(prop_amm_legs)
+        else {
+            return false;
+        };
+
+        for r in public_conflict_resources {
+            if r.is_empty() {
+                continue;
+            }
+            if self.claimed_public.contains(r.as_str())
+                || self.claimed_prop_amm.contains_key(r.as_str())
+                || self.prop_amm_resource_owners.contains_key(r.as_str())
+            {
+                return false;
+            }
+        }
+
+        for (&pk, &(t_in, t_out)) in &cand_prop_dirs {
+            if self.claimed_public.contains(pk) {
+                return false;
+            }
+            if let Some(&(prev_in, prev_out, count)) = self.claimed_prop_amm.get(pk) {
+                if prev_in != t_in || prev_out != t_out {
+                    return false;
+                }
+                if count >= MAX_SHARED_PROP_AMM_PACK {
+                    return false;
+                }
+            }
+            if let Some(wr_set) = cand_prop_wrs.get(pk) {
+                for &wr in wr_set {
+                    if self.claimed_public.contains(wr) {
+                        return false;
+                    }
+                    if let Some(owners) = self.prop_amm_resource_owners.get(wr) {
+                        if owners.iter().any(|o| o.as_str() != pk) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(fl) = flashloan {
+            let prov = fl.provider_key.trim();
+            if !prov.is_empty() {
+                let key = (prov.to_ascii_lowercase(), fl.borrow_token);
+                let (prev_sum, prev_cap) = self
+                    .flashloan_borrowed
+                    .get(&key)
+                    .copied()
+                    .unwrap_or((U256::ZERO, None));
+                let Some(next_sum) = prev_sum.checked_add(fl.borrow_amount_in) else {
+                    return false;
+                };
+                let effective_cap = match (prev_cap, fl.available_borrow_cap) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                if let Some(cap) = effective_cap {
+                    if next_sum > cap {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Atomically checks [`Self::can_admit`] and, if allowed, commits this cycle's resources,
+    /// PropAMM directions/counts, and cumulative flashloan borrow usage into the ledger.
+    pub fn try_admit(
+        &mut self,
+        public_conflict_resources: &[String],
+        prop_amm_legs: &[PropAmmLegUsage],
+        flashloan: Option<&FlashloanBorrowUsage>,
+    ) -> bool {
+        if !self.can_admit(public_conflict_resources, prop_amm_legs, flashloan) {
+            return false;
+        }
+        let Some((cand_prop_dirs, cand_prop_wrs)) = Self::validate_and_collect_prop_legs(prop_amm_legs)
+        else {
+            return false;
+        };
+
+        for r in public_conflict_resources {
+            if !r.is_empty() {
+                self.claimed_public.insert(r.clone());
+            }
+        }
+        for (&pk, &(t_in, t_out)) in &cand_prop_dirs {
+            self.claimed_prop_amm
+                .entry(pk.to_string())
+                .and_modify(|(_, _, count)| *count += 1)
+                .or_insert((t_in, t_out, 1));
+            self.prop_amm_resource_owners
+                .entry(pk.to_string())
+                .or_default()
+                .insert(pk.to_string());
+            if let Some(wr_set) = cand_prop_wrs.get(pk) {
+                for &wr in wr_set {
+                    self.prop_amm_resource_owners
+                        .entry(wr.to_string())
+                        .or_default()
+                        .insert(pk.to_string());
+                }
+            }
+        }
+        if let Some(fl) = flashloan {
+            let prov = fl.provider_key.trim();
+            if !prov.is_empty() {
+                let key = (prov.to_ascii_lowercase(), fl.borrow_token);
+                let (prev_sum, prev_cap) = self
+                    .flashloan_borrowed
+                    .get(&key)
+                    .copied()
+                    .unwrap_or((U256::ZERO, None));
+                if let Some(next_sum) = prev_sum.checked_add(fl.borrow_amount_in) {
+                    let effective_cap = match (prev_cap, fl.available_borrow_cap) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    self.flashloan_borrowed.insert(key, (next_sum, effective_cap));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Candidate WETH cycle eligible for `0x16 TRY_SUBSCRIPT` multi-cycle packing (`P0-B2`, `P0-C5`, `P0-02`, `U2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackableCycleCandidate {
     pub cycle_index: usize,
     pub edge_ids: Vec<String>,
-    /// Primary pool keys (`instance_key`s of edges in this cycle).
+    /// Primary non-PropAMM (public) pool keys (`instance_key`s of public edges in this cycle).
     pub primary_pools: Vec<String>,
-    /// Additional conflict resources (e.g. Curve `extraResourcePools`, underlying basepools, shared vaults).
+    /// Additional write-conflict resources (e.g. Curve `extraResourcePools`, underlying basepools, shared vaults).
     pub extra_resource_pools: Vec<String>,
+    /// Directed PropAMM leg usages (`<= MAX_SHARED_PROP_AMM_PACK = 3` same-direction sharing under
+    /// mutually disjoint public pools).
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
+    /// Optional flashloan borrow usage for cumulative shared flashloan borrow-cap checks (`U2`).
+    pub flashloan_borrow: Option<FlashloanBorrowUsage>,
     pub profit_token: Address,
     pub amount_in_weth: U256,
     pub gross_profit_weth: U256,
@@ -1628,7 +1900,8 @@ pub struct PackableCycleCandidate {
 }
 
 impl PackableCycleCandidate {
-    /// Collects the complete normalized conflict resource set (`primary_pools ∪ extra_resource_pools`).
+    /// Collects the complete normalized non-PropAMM write-conflict resource set
+    /// (`primary_pools ∪ extra_resource_pools`).
     pub fn all_conflict_resources(&self) -> BTreeSet<String> {
         let mut set = BTreeSet::new();
         for p in &self.primary_pools {
@@ -1643,10 +1916,17 @@ impl PackableCycleCandidate {
         }
         set
     }
+
+    /// Returns `true` if this candidate carries at least one public write-conflict resource or PropAMM leg.
+    #[inline]
+    pub fn has_any_conflict_resource(&self) -> bool {
+        !self.all_conflict_resources().is_empty() || !self.prop_amm_legs.is_empty()
+    }
 }
 
-/// Collects the complete conflict resource set (`instance_key ∪ resources ∪ conflict_resources`)
-/// for a cycle's edges (including any tail conversion edge), matching `victim-evaluator.ts:L4829-L4839`.
+/// Collects true write-conflicting resources (`instance_key` + `conflict_resources`, preserving
+/// Curve `extraResourcePools` & shared vaults) while **dropping** read-only passive/oracle
+/// `edgeRec.resources` so read-only resources never falsely block `0x16` multi-cycle packing (`U2`).
 pub fn collect_cycle_conflict_resources(
     edge_ids: &[String],
     index: &EdgeTopologyIndex,
@@ -1655,14 +1935,14 @@ pub fn collect_cycle_conflict_resources(
     let mut extra = BTreeSet::new();
     for eid in edge_ids {
         if let Some(rec) = index.get_edge(eid) {
-            primary.insert(rec.instance_key.clone());
-            for r in &rec.resources {
-                if r != &rec.instance_key {
-                    extra.insert(r.clone());
-                }
-            }
+            let primary_key = if !rec.instance_key.is_empty() {
+                rec.instance_key.as_str()
+            } else {
+                eid.as_str()
+            };
+            primary.insert(primary_key.to_string());
             for cr in &rec.conflict_resources {
-                if cr != &rec.instance_key {
+                if !cr.is_empty() && cr.as_str() != primary_key {
                     extra.insert(cr.clone());
                 }
             }
@@ -1673,26 +1953,88 @@ pub fn collect_cycle_conflict_resources(
     (primary.into_iter().collect(), extra.into_iter().collect())
 }
 
-/// Returns `true` iff two packable cycles share ANY pool or Curve `extraResourcePools` resource (`P0-C5`).
+/// Collects partitioned U2 packing resources for a cycle's edges (including any tail conversion
+/// edge):
+/// - Non-PropAMM (public) legs contribute `instance_key` + write-conflicting `conflict_resources`
+///   (preserving Curve `extraResourcePools` & shared vaults, strictly excluding read-only
+///   `edgeRec.resources`);
+/// - PropAMM legs (identified accurately by `prop_amm_edge_ids`) contribute directed
+///   [`PropAmmLegUsage`] entries `(pool_key, token_in -> token_out, write_conflict_resources)` so
+///   up to [`MAX_SHARED_PROP_AMM_PACK`] (3) same-direction cycles may pack sequentially under
+///   mutually disjoint public pools.
+pub fn collect_cycle_pack_resources(
+    edge_ids: &[String],
+    index: &EdgeTopologyIndex,
+    prop_amm_edge_ids: &HashSet<String>,
+) -> CyclePackResources {
+    let mut primary_public = BTreeSet::new();
+    let mut extra_public = BTreeSet::new();
+    let mut prop_amm_legs = Vec::new();
+    let mut seen_prop_legs = BTreeSet::new();
+
+    for eid in edge_ids {
+        let Some(rec) = index.get_edge(eid) else {
+            primary_public.insert(eid.clone());
+            continue;
+        };
+        let is_prop_amm = prop_amm_edge_ids.contains(eid)
+            && !rec.instance_key.is_empty()
+            && rec.token_in != rec.token_out;
+        if is_prop_amm {
+            let mut wr_set = BTreeSet::new();
+            wr_set.insert(rec.instance_key.clone());
+            for cr in &rec.conflict_resources {
+                if !cr.is_empty() {
+                    wr_set.insert(cr.clone());
+                }
+            }
+            let leg = PropAmmLegUsage {
+                pool_key: rec.instance_key.clone(),
+                token_in: rec.token_in,
+                token_out: rec.token_out,
+                write_conflict_resources: wr_set.into_iter().collect(),
+            };
+            if seen_prop_legs.insert(leg.clone()) {
+                prop_amm_legs.push(leg);
+            }
+        } else {
+            let primary_key = if !rec.instance_key.is_empty() {
+                rec.instance_key.as_str()
+            } else {
+                eid.as_str()
+            };
+            primary_public.insert(primary_key.to_string());
+            for cr in &rec.conflict_resources {
+                if !cr.is_empty() && cr.as_str() != primary_key {
+                    extra_public.insert(cr.clone());
+                }
+            }
+        }
+    }
+
+    prop_amm_legs.sort();
+    CyclePackResources {
+        primary_public_pools: primary_public.into_iter().collect(),
+        extra_public_conflict_resources: extra_public.into_iter().collect(),
+        prop_amm_legs,
+    }
+}
+
+/// Returns `true` iff two packable cycles conflict under U2 packing rules (sharing ANY public
+/// pool, Curve `extraResourcePools`, shared vault, opposite-direction PropAMM, or exceeding
+/// cumulative shared flashloan borrow cap; returns `false` for disjoint cycles OR same-direction
+/// shared PropAMM cycles with mutually disjoint public pools).
 pub fn cycles_share_conflict_resource(
     a: &PackableCycleCandidate,
     b: &PackableCycleCandidate,
 ) -> bool {
-    let a_res = a.all_conflict_resources();
-    if a_res.is_empty() {
+    let a_pub: Vec<String> = a.all_conflict_resources().into_iter().collect();
+    let b_pub: Vec<String> = b.all_conflict_resources().into_iter().collect();
+    let mut ledger = PackCompatibilityLedger::new();
+    if !ledger.try_admit(&a_pub, &a.prop_amm_legs, a.flashloan_borrow.as_ref()) {
         return true;
     }
-    for p in &b.primary_pools {
-        if a_res.contains(p) {
-            return true;
-        }
-    }
-    for ep in &b.extra_resource_pools {
-        if a_res.contains(ep) {
-            return true;
-        }
-    }
-    false
+    !ledger.can_admit(&b_pub, &b.prop_amm_legs, b.flashloan_borrow.as_ref())
 }
 
 /// Exact Ethereum tx intrinsic gas (`21_000 + 4 * zero_bytes + 16 * nonzero_bytes`).
@@ -1848,10 +2190,13 @@ fn finalize_selected_pack(selected: Vec<PackableCycleCandidate>) -> Option<Selec
     })
 }
 
-/// Greedy disjoint multi-cycle selection (`A+B`, `A+B+C`, up to `max_packed_cycles`) enforcing:
+/// Greedy multi-cycle selection (`A+B`, `A+B+C`, up to `max_packed_cycles`) enforcing (`U2`):
 /// - `multi_cycle_packing_enabled && v5_dynamic_sweep && v4_try_subscripts`
-/// - WETH profit token, strictly positive gross & estNet, non-empty conflict resources
-/// - Disjoint primary pools AND Curve `extraResourcePools` (`P0-C5`)
+/// - WETH profit token, strictly positive gross & estNet, non-empty write-conflict/PropAMM resources
+/// - Mutually disjoint public pools AND Curve `extraResourcePools` / shared vaults (`P0-C5`)
+/// - Same-direction shared PropAMM sequential packing up to [`MAX_SHARED_PROP_AMM_PACK`] (= 3) cycles,
+///   strictly forbidding opposite-direction use and `>= 4` cycles sharing the same PropAMM
+/// - Cumulative shared flashloan borrow cap per `(provider_key, borrow_token)`
 /// - Bounded total inner gas (`<= max_total_inner_gas`)
 /// - Compatible union of `(pinned_venue_versions, shared_state_versions)` (`P0-02`)
 pub fn select_disjoint_weth_cycles_for_packing(
@@ -1873,7 +2218,7 @@ pub fn select_disjoint_weth_cycles_for_packing(
         if cand.profit_token != cfg.weth_address
             || cand.gross_profit_weth.is_zero()
             || cand.est_net_wei.is_zero()
-            || cand.all_conflict_resources().is_empty()
+            || !cand.has_any_conflict_resource()
         {
             continue;
         }
@@ -1925,8 +2270,17 @@ pub fn select_disjoint_weth_cycles_for_packing(
         return None;
     }
 
+    let mut ledger = PackCompatibilityLedger::new();
+    let primary_pub: Vec<String> = primary.all_conflict_resources().into_iter().collect();
+    if !ledger.try_admit(
+        &primary_pub,
+        &primary.prop_amm_legs,
+        primary.flashloan_borrow.as_ref(),
+    ) {
+        return None;
+    }
+
     let mut selected: Vec<PackableCycleCandidate> = vec![primary.clone()];
-    let mut claimed_resources: BTreeSet<String> = primary.all_conflict_resources();
     let mut merged_deps = primary.quote_dependencies.clone();
 
     let max_cycles = cfg.max_packed_cycles.min(MAX_PACKED_DISJOINT_CYCLES);
@@ -1934,8 +2288,12 @@ pub fn select_disjoint_weth_cycles_for_packing(
         if selected.len() >= max_cycles {
             break;
         }
-        let cand_res = cand.all_conflict_resources();
-        if cand_res.iter().any(|r| claimed_resources.contains(r)) {
+        let cand_pub: Vec<String> = cand.all_conflict_resources().into_iter().collect();
+        if !ledger.can_admit(
+            &cand_pub,
+            &cand.prop_amm_legs,
+            cand.flashloan_borrow.as_ref(),
+        ) {
             continue;
         }
         let cand_inner_gas = estimate_candidate_inner_gas(cand);
@@ -1950,8 +2308,14 @@ pub fn select_disjoint_weth_cycles_for_packing(
         else {
             continue;
         };
+        if !ledger.try_admit(
+            &cand_pub,
+            &cand.prop_amm_legs,
+            cand.flashloan_borrow.as_ref(),
+        ) {
+            continue;
+        }
         selected.push(cand.clone());
-        claimed_resources.extend(cand_res);
         total_inner_gas = total_inner_gas.saturating_add(cand_inner_gas);
         merged_deps = next_deps;
     }
@@ -2767,6 +3131,8 @@ mod tests {
                 edge_ids: edges.into_iter().map(str::to_string).collect(),
                 primary_pools: primary_pools.into_iter().map(str::to_string).collect(),
                 extra_resource_pools: extra_pools.into_iter().map(str::to_string).collect(),
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
                 profit_token: weth(),
                 amount_in_weth: one_eth,
                 gross_profit_weth: U256::from(gross_finney * 1_000_000_000_000_000u128),
@@ -3241,5 +3607,319 @@ mod tests {
         assert!(prep_invalid.incumbent_explicitly_invalidated);
         assert!(prep_invalid.synthesized_incumbent.is_none());
         assert!(prep_invalid.incumbent_route_keys.is_empty());
+    }
+
+    #[test]
+    fn u2_drop_readonly_resources_shared_prop_amm_cap3_opposite_public_flashloan_gate2_and_p0_02() {
+        assert_eq!(MAX_SHARED_PROP_AMM_PACK, 3);
+
+        // 1. Read-only `edgeRec.resources` (e.g. shared oracle) do NOT falsely block packing,
+        //    while write `conflict_resources` & Curve `extraResourcePools` DO block!
+        let index = EdgeTopologyIndex::from_records(vec![
+            mk_edge(
+                "pub_a_readonly",
+                "pool_pub_a",
+                weth(),
+                usdc(),
+                vec!["pool_pub_a", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_a"],
+                None,
+            ),
+            mk_edge(
+                "pub_b_readonly",
+                "pool_pub_b",
+                weth(),
+                usdc(),
+                vec!["pool_pub_b", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_b"],
+                None,
+            ),
+            mk_edge(
+                "pub_c_readonly",
+                "pool_pub_c",
+                weth(),
+                usdc(),
+                vec!["pool_pub_c", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_c"],
+                None,
+            ),
+            mk_edge(
+                "pub_d_readonly",
+                "pool_pub_d",
+                weth(),
+                usdc(),
+                vec!["pool_pub_d", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_d"],
+                None,
+            ),
+            mk_edge(
+                "curve_meta_leg",
+                "curve_meta",
+                weth(),
+                usdc(),
+                vec!["curve_meta", "execution-resource:shared-readonly-oracle"],
+                vec!["curve_meta", "curve_3pool_extra"],
+                None,
+            ),
+            mk_edge(
+                "curve_3pool_leg",
+                "curve_3pool_extra",
+                usdc(),
+                weth(),
+                vec!["curve_3pool_extra"],
+                vec!["curve_3pool_extra"],
+                None,
+            ),
+            // PropAMM pool P in forward direction (USDC -> WETH) with its own vault + read-only oracle
+            mk_edge(
+                "prop_p_fwd",
+                "prop_amm_p",
+                usdc(),
+                weth(),
+                vec!["prop_amm_p", "execution-resource:shared-readonly-oracle"],
+                vec!["prop_amm_p", "vault_prop_p"],
+                None,
+            ),
+            // PropAMM pool P in OPPOSITE direction (WETH -> USDC)
+            mk_edge(
+                "prop_p_rev",
+                "prop_amm_p",
+                weth(),
+                usdc(),
+                vec!["prop_amm_p"],
+                vec!["prop_amm_p", "vault_prop_p"],
+                None,
+            ),
+            // Second DIFFERENT PropAMM Q sharing `vault_prop_p` -> cross-pool shared vault conflict!
+            mk_edge(
+                "prop_q_shared_vault",
+                "prop_amm_q",
+                usdc(),
+                weth(),
+                vec!["prop_amm_q"],
+                vec!["prop_amm_q", "vault_prop_p"],
+                None,
+            ),
+        ]);
+
+        let (p_a, e_a) = collect_cycle_conflict_resources(&["pub_a_readonly".into()], &index);
+        let (p_b, e_b) = collect_cycle_conflict_resources(&["pub_b_readonly".into()], &index);
+        assert_eq!(p_a, vec!["pool_pub_a"]);
+        assert!(
+            e_a.is_empty(),
+            "read-only edgeRec.resources MUST NOT leak into conflict resources: {e_a:?}"
+        );
+        assert_eq!(p_b, vec!["pool_pub_b"]);
+        assert!(e_b.is_empty());
+
+        let (p_cm, e_cm) = collect_cycle_conflict_resources(&["curve_meta_leg".into()], &index);
+        assert_eq!(p_cm, vec!["curve_meta"]);
+        assert_eq!(
+            e_cm,
+            vec!["curve_3pool_extra"],
+            "Curve extraResourcePools MUST remain strictly preserved"
+        );
+
+        let prop_set = HashSet::from([
+            "prop_p_fwd".to_string(),
+            "prop_p_rev".to_string(),
+            "prop_q_shared_vault".to_string(),
+        ]);
+
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let mk_from_edges = |idx: usize,
+                             edges: Vec<&str>,
+                             gross_finney: u128,
+                             net_finney: u128,
+                             venue: (&str, u64),
+                             shared: (Address, u64),
+                             flashloan: Option<FlashloanBorrowUsage>| {
+            let eids: Vec<String> = edges.into_iter().map(str::to_string).collect();
+            let pack_res = collect_cycle_pack_resources(&eids, &index, &prop_set);
+            let mut deps = QuoteDependencyVersions::default();
+            deps.pinned_venue_versions.insert(venue.0.to_string(), venue.1);
+            deps.shared_state_versions.insert(shared.0, shared.1);
+            PackableCycleCandidate {
+                cycle_index: idx,
+                edge_ids: eids,
+                primary_pools: pack_res.primary_public_pools,
+                extra_resource_pools: pack_res.extra_public_conflict_resources,
+                prop_amm_legs: pack_res.prop_amm_legs,
+                flashloan_borrow: flashloan,
+                profit_token: weth(),
+                amount_in_weth: one_eth,
+                gross_profit_weth: U256::from(gross_finney * 1_000_000_000_000_000u128),
+                est_net_wei: U256::from(net_finney * 1_000_000_000_000_000u128),
+                gas_used: 180_000,
+                pre_refund_inner_gas_used: Some(150_000),
+                standalone_tx_gas_measured: true,
+                calldata_zero_bytes: 64,
+                calldata_nonzero_bytes: 128,
+                quote_dependencies: deps,
+            }
+        };
+
+        let cfg = MultiCyclePackConfig::production_default(true, true, true, weth(), Some(0));
+
+        // 2. Same-direction shared PropAMM: 3 cycles pack cleanly, 4th cycle on SAME PropAMM
+        //    rejected, opposite-direction rejected, shared public pool rejected, shared vault across
+        //    different PropAMM rejected, Curve extraResourcePools rejected!
+        let c1 = mk_from_edges(
+            0,
+            vec!["pub_a_readonly", "prop_p_fwd"],
+            50,
+            45,
+            ("venue-p", 7),
+            (addr(0x61), 10),
+            None,
+        );
+        // Same public pool `pub_a_readonly` + same PropAMM -> MUST BE REJECTED!
+        let c_shared_pub = mk_from_edges(
+            1,
+            vec!["pub_a_readonly", "prop_p_fwd"],
+            48,
+            44,
+            ("venue-bad-pub", 99),
+            (addr(0x69), 99),
+            None,
+        );
+        // Opposite direction on same PropAMM (`prop_p_rev`) + disjoint public pool -> MUST BE REJECTED!
+        let c_opp_dir = mk_from_edges(
+            2,
+            vec!["pub_b_readonly", "prop_p_rev"],
+            47,
+            43,
+            ("venue-bad-opp", 99),
+            (addr(0x6a), 99),
+            None,
+        );
+        // Different PropAMM Q sharing `vault_prop_p` -> MUST BE REJECTED!
+        let c_shared_vault = mk_from_edges(
+            3,
+            vec!["pub_b_readonly", "prop_q_shared_vault"],
+            46,
+            42,
+            ("venue-bad-vault", 99),
+            (addr(0x6b), 99),
+            None,
+        );
+        // 2nd valid same-direction PropAMM cycle (disjoint public `pub_b_readonly`) -> ACCEPTED!
+        let c2 = mk_from_edges(
+            4,
+            vec!["pub_b_readonly", "prop_p_fwd"],
+            40,
+            36,
+            ("venue-p", 7),
+            (addr(0x62), 20),
+            None,
+        );
+        // 3rd valid same-direction PropAMM cycle (disjoint public `pub_c_readonly`) -> ACCEPTED!
+        let c3 = mk_from_edges(
+            5,
+            vec!["pub_c_readonly", "prop_p_fwd"],
+            35,
+            31,
+            ("venue-p", 7),
+            (addr(0x63), 0), // 0-sentinel preserved!
+            None,
+        );
+        // 4th same-direction PropAMM cycle (disjoint public `pub_d_readonly`) -> REJECTED (> 3)!
+        let c4_over_prop_cap = mk_from_edges(
+            6,
+            vec!["pub_d_readonly", "prop_p_fwd"],
+            30,
+            26,
+            ("venue-bad-4th", 99),
+            (addr(0x64), 40),
+            None,
+        );
+
+        assert!(cycles_share_conflict_resource(&c1, &c_shared_pub));
+        assert!(cycles_share_conflict_resource(&c1, &c_opp_dir));
+        assert!(cycles_share_conflict_resource(&c1, &c_shared_vault));
+        assert!(!cycles_share_conflict_resource(&c1, &c2));
+
+        let sel3 = select_disjoint_weth_cycles_for_packing(
+            &cfg,
+            &[
+                c1.clone(),
+                c_shared_pub,
+                c_opp_dir,
+                c_shared_vault,
+                c2.clone(),
+                c3.clone(),
+                c4_over_prop_cap.clone(),
+            ],
+        )
+        .expect("3-cycle same-direction PropAMM pack must succeed");
+        let sel_ids: Vec<usize> = sel3.selected.iter().map(|c| c.cycle_index).collect();
+        assert_eq!(
+            sel_ids,
+            vec![0, 4, 5],
+            "must select exactly 3 same-direction PropAMM cycles and reject shared-public, opposite-dir, shared-vault, and 4th cycle!"
+        );
+        assert_eq!(
+            sel3.merged_quote_dependencies.pinned_venue_versions,
+            BTreeMap::from([("venue-p".to_string(), 7)])
+        );
+        assert_eq!(
+            sel3.merged_quote_dependencies.shared_state_versions,
+            BTreeMap::from([(addr(0x61), 10), (addr(0x62), 20), (addr(0x63), 0)])
+        );
+
+        // 3. Cumulative shared flashloan borrow cap:
+        //    Morpho WETH cap = 100 WETH -> C1 (60) + C2 (35) = 95 <= 100 PASS; C3 (20) -> 115 > 100 REJECT!
+        //    Distinct provider (Balancer 80 WETH) -> PASS!
+        let cap_100 = U256::from(100u128) * one_eth;
+        let fl_morpho = |amt_eth: u128| {
+            Some(FlashloanBorrowUsage {
+                provider_key: "morpho-flash:morpho-v1".to_string(),
+                borrow_token: weth(),
+                borrow_amount_in: U256::from(amt_eth) * one_eth,
+                available_borrow_cap: Some(cap_100),
+            })
+        };
+        let fl_balancer = Some(FlashloanBorrowUsage {
+            provider_key: "balancer-flash:balancer-v2".to_string(),
+            borrow_token: weth(),
+            borrow_amount_in: U256::from(80u128) * one_eth,
+            available_borrow_cap: Some(cap_100),
+        });
+        let f1 = mk_from_edges(0, vec!["pub_a_readonly", "prop_p_fwd"], 50, 45, ("v1", 1), (addr(0x71), 1), fl_morpho(60));
+        let f2 = mk_from_edges(1, vec!["pub_b_readonly", "prop_p_fwd"], 40, 36, ("v2", 2), (addr(0x72), 2), fl_morpho(35));
+        let f3_over = mk_from_edges(2, vec!["pub_c_readonly", "prop_p_fwd"], 35, 31, ("v3", 3), (addr(0x73), 3), fl_morpho(20));
+        let f4_balancer = mk_from_edges(3, vec!["curve_meta_leg"], 25, 21, ("v4", 4), (addr(0x74), 4), fl_balancer);
+        let f5_curve_conflict = mk_from_edges(4, vec!["curve_3pool_leg"], 24, 20, ("v5", 5), (addr(0x75), 5), None);
+
+        let sel_fl = select_disjoint_weth_cycles_for_packing(
+            &cfg,
+            &[f1, f2, f3_over, f4_balancer, f5_curve_conflict],
+        )
+        .expect("flashloan cap pack");
+        let fl_ids: Vec<usize> = sel_fl.selected.iter().map(|c| c.cycle_index).collect();
+        assert_eq!(
+            fl_ids,
+            vec![0, 1, 3],
+            "must admit f1(60)+f2(35)<=100 Morpho, reject f3(20->115>100), admit distinct-provider f4, and reject Curve extraResourcePools conflict f5!"
+        );
+
+        // 4. Gate 2 worst-case gas survival guard rejects unsafe pack at high base fee!
+        let high_bf_eval = PackedSimulationEvaluation {
+            packed_gross_weth: U256::from(125_000_000_000_000_000u128),
+            packed_billed_tx_gas: 480_000,
+            packed_pre_refund_inner_gas: Some(450_000),
+            packed_calldata_zero_bytes: 120,
+            packed_calldata_nonzero_bytes: 360,
+            packed_coinbase_bid_wei: U256::from(90_000_000_000_000_000u128),
+            packed_expected_net_wei: U256::from(10_000_000_000_000_000u128),
+            primary_single_bid_wei: U256::from(30_000_000_000_000_000u128),
+            primary_single_net_wei: U256::from(5_000_000_000_000_000u128),
+            next_base_fee_wei: U256::from(200_000_000_000u64), // 200 gwei -> primary 0.05 ETH cannot cover worst-case 3-cycle gas!
+            min_net_profit_wei: U256::from(1_000_000_000_000_000u64),
+        };
+        assert!(
+            evaluate_packed_pareto_and_survival(&sel3, &high_bf_eval).is_none(),
+            "Gate 2 MUST reject unsafe packed bundle when primary cannot survive worst-case packed gas"
+        );
     }
 }

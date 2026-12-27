@@ -567,6 +567,8 @@ pub fn evaluate_claim_opportunity(
                 pre_balance_slot: pre_slot,
                 execute_calldata_hex: built.calldata.clone(),
                 conflict_resources,
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
                 dependencies: input.dependencies.clone(),
             });
         }

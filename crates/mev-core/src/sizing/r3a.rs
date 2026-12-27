@@ -35,6 +35,7 @@ use mev_contracts::{
 };
 use mev_graph_enum::econ_rules::{
     collect_cycle_conflict_resources, resolve_r3a_fine_top_k, EdgeTopologyIndex,
+    FlashloanBorrowUsage, PackCompatibilityLedger, PropAmmLegUsage,
 };
 use mev_revm::exec_facts::CanonicalStateDiff;
 use mev_revm::revm_core::RevmCoreInner;
@@ -224,10 +225,14 @@ pub enum SizingCycleSource {
 pub struct SizingCycleInput {
     pub cycle_index: u32,
     pub source: SizingCycleSource,
-    /// Conflict resource keys (`primary_pools ∪ extra_resource_pools`). When empty and an
-    /// `EdgeTopologyIndex` is provided on `SizingRequest`, populated automatically via
-    /// `mev_graph_enum::econ_rules::collect_cycle_conflict_resources`.
+    /// Non-PropAMM write-conflict resource keys (`primary_pools ∪ extra_resource_pools`,
+    /// strictly excluding read-only `edgeRec.resources`). When both `conflict_resources` and
+    /// `prop_amm_legs` are empty and an `EdgeTopologyIndex` is provided on `SizingRequest`,
+    /// populated automatically via `mev_graph_enum::econ_rules::collect_cycle_conflict_resources`.
     pub conflict_resources: Vec<String>,
+    /// Directed PropAMM leg usages (`U2`: enables same-direction `<= 3` shared PropAMM packing
+    /// and conflict-aware fine-search partner selection under mutually disjoint public pools).
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
     pub dependencies: WaveDependencyVersions,
     pub pre_balance_slot: Option<U256>,
     pub gas_limit: Option<u64>,
@@ -733,14 +738,16 @@ pub fn select_parabolic_guided_probes_u256(
 pub struct FineSelectionCandidate {
     pub index: usize,
     pub conflict_resources: Vec<String>,
+    pub prop_amm_legs: Vec<PropAmmLegUsage>,
 }
 
-/// Lossless conflict-aware fine-search selector (`0x16` multi-cycle pack preserving):
+/// Lossless conflict-aware fine-search selector (`0x16` multi-cycle pack preserving, U2-aware):
 /// - Resolves `fine_top_k` via `mev_graph_enum::econ_rules::resolve_r3a_fine_top_k`;
-/// - When `fine_top_k <= 3` or no candidate carries conflict metadata, selects `..fine_top_k`;
+/// - When `fine_top_k <= 3` or no candidate carries conflict/PropAMM metadata, selects `..fine_top_k`;
 /// - Otherwise ALWAYS selects overall Top 3 candidates (`rank < 3`), PLUS greedily selects up to
-///   3 pairwise conflict-disjoint pack partners for Rank #1 (and up to 3 for Rank #2 if its
-///   conflict resource set differs from Rank #1) within `rank < fine_top_k`!
+///   3 pack-compatible partners for Rank #1 (and up to 3 for Rank #2 if its conflict/PropAMM
+///   signature differs from Rank #1) within `rank < fine_top_k` using [`PackCompatibilityLedger`]
+///   (mutually disjoint public pools + up to `MAX_SHARED_PROP_AMM_PACK = 3` same-direction PropAMM)!
 pub fn select_conflict_aware_fine_candidates(
     sorted_candidates: &[FineSelectionCandidate],
     multi_cycle_packing_enabled: bool,
@@ -752,7 +759,9 @@ pub fn select_conflict_aware_fine_candidates(
     }
     let pool_cap = fine_top_k.min(sorted_candidates.len());
     let top_slice = &sorted_candidates[..pool_cap];
-    let has_conflict_meta = top_slice.iter().any(|c| !c.conflict_resources.is_empty());
+    let has_conflict_meta = top_slice
+        .iter()
+        .any(|c| !c.conflict_resources.is_empty() || !c.prop_amm_legs.is_empty());
     if fine_top_k <= 3 || !has_conflict_meta {
         return (fine_top_k, top_slice.iter().map(|c| c.index).collect());
     }
@@ -770,25 +779,18 @@ pub fn select_conflict_aware_fine_candidates(
     }
 
     let mut add_pack_partners = |anchor_pos: usize| {
-        let mut used: HashSet<&str> = top_slice[anchor_pos]
-            .conflict_resources
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let mut ledger = PackCompatibilityLedger::new();
+        let anchor = &top_slice[anchor_pos];
+        if !ledger.try_admit(&anchor.conflict_resources, &anchor.prop_amm_legs, None) {
+            return;
+        }
         let mut partners_added = 0usize;
         for (pos, cand) in top_slice.iter().enumerate() {
             if pos == anchor_pos {
                 continue;
             }
-            if cand
-                .conflict_resources
-                .iter()
-                .any(|r| used.contains(r.as_str()))
-            {
+            if !ledger.try_admit(&cand.conflict_resources, &cand.prop_amm_legs, None) {
                 continue;
-            }
-            for r in &cand.conflict_resources {
-                used.insert(r.as_str());
             }
             push_unique(cand.index);
             partners_added += 1;
@@ -810,7 +812,7 @@ pub fn select_conflict_aware_fine_candidates(
             .iter()
             .map(String::as_str)
             .collect();
-        if r1_set != r2_set {
+        if r1_set != r2_set || top_slice[0].prop_amm_legs != top_slice[1].prop_amm_legs {
             add_pack_partners(1);
         }
     }
@@ -863,6 +865,21 @@ pub fn build_coarse_amounts_for_cycle(
 // Internal Prepared Cycle Representation & Helpers
 // ============================================================================
 
+fn format_funding_provider_key(funding_source: &str, funding_id: Option<&str>) -> Option<String> {
+    let src = funding_source.trim();
+    if src.is_empty() {
+        return None;
+    }
+    match funding_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Some(format!(
+            "{}:{}",
+            src.to_ascii_lowercase(),
+            id.to_ascii_lowercase()
+        )),
+        None => Some(src.to_ascii_lowercase()),
+    }
+}
+
 struct PreparedSizingCycle {
     cycle_index: u32,
     edge_ids: Vec<String>,
@@ -870,6 +887,10 @@ struct PreparedSizingCycle {
     profit_to_weth_num: Option<BigUint>,
     profit_to_weth_den: Option<BigUint>,
     conflict_resources: Vec<String>,
+    prop_amm_legs: Vec<PropAmmLegUsage>,
+    flashloan_provider_key: Option<String>,
+    flash_token: Address,
+    max_flash_amount: Option<U256>,
     dependencies: WaveDependencyVersions,
     pre_balance_slot: Option<U256>,
     gas_limit: u64,
@@ -1304,10 +1325,11 @@ impl SizingEngine {
                 ));
             }
             let mut conflict_resources = cyc.conflict_resources.clone();
+            let prop_amm_legs = cyc.prop_amm_legs.clone();
             match &cyc.source {
                 SizingCycleSource::CachedTemplate(tpl) => {
                     template_cache_hits += 1;
-                    if conflict_resources.is_empty() {
+                    if conflict_resources.is_empty() && prop_amm_legs.is_empty() {
                         if let Some(idx) = topology_index {
                             let mut all_edges = tpl.rotated_edge_ids.clone();
                             if let Some(ref tail) = tpl.tail_conversion_edge_id {
@@ -1331,6 +1353,14 @@ impl SizingEngine {
                         profit_to_weth_num: tpl.profit_to_weth_num.clone(),
                         profit_to_weth_den: tpl.profit_to_weth_den.clone(),
                         conflict_resources,
+                        prop_amm_legs,
+                        flashloan_provider_key: format_funding_provider_key(
+                            &tpl.key.funding_source,
+                            tpl.key.funding_id.as_deref(),
+                        ),
+                        flash_token: tpl.flash_token,
+                        max_flash_amount: (!tpl.max_flash_amount.is_zero())
+                            .then_some(tpl.max_flash_amount),
                         dependencies: cyc.dependencies.clone(),
                         pre_balance_slot: cyc.pre_balance_slot.or(tpl.pre_balance_slot),
                         gas_limit: cyc.gas_limit.unwrap_or(self.config.default_gas_limit),
@@ -1430,7 +1460,7 @@ impl SizingEngine {
                     let Some(tpl) = resolved else {
                         continue;
                     };
-                    if conflict_resources.is_empty() {
+                    if conflict_resources.is_empty() && prop_amm_legs.is_empty() {
                         if let Some(idx) = topology_index {
                             let mut all_edges = tpl.rotated_edge_ids.clone();
                             if let Some(ref tail) = tpl.tail_conversion_edge_id {
@@ -1454,6 +1484,14 @@ impl SizingEngine {
                         profit_to_weth_num: tpl.profit_to_weth_num.clone(),
                         profit_to_weth_den: tpl.profit_to_weth_den.clone(),
                         conflict_resources,
+                        prop_amm_legs,
+                        flashloan_provider_key: format_funding_provider_key(
+                            &tpl.key.funding_source,
+                            tpl.key.funding_id.as_deref(),
+                        ),
+                        flash_token: tpl.flash_token,
+                        max_flash_amount: (!tpl.max_flash_amount.is_zero())
+                            .then_some(tpl.max_flash_amount),
                         dependencies: cyc.dependencies.clone(),
                         pre_balance_slot: cyc.pre_balance_slot.or(tpl.pre_balance_slot),
                         gas_limit: cyc.gas_limit.unwrap_or(self.config.default_gas_limit),
@@ -1480,7 +1518,7 @@ impl SizingEngine {
                     if trials.is_empty() {
                         continue;
                     }
-                    if conflict_resources.is_empty() {
+                    if conflict_resources.is_empty() && prop_amm_legs.is_empty() {
                         if let Some(idx) = topology_index {
                             let (p, e) = collect_cycle_conflict_resources(edge_ids, idx);
                             conflict_resources = p.into_iter().chain(e).collect();
@@ -1494,6 +1532,10 @@ impl SizingEngine {
                         profit_to_weth_num: profit_to_weth_num.clone(),
                         profit_to_weth_den: profit_to_weth_den.clone(),
                         conflict_resources,
+                        prop_amm_legs,
+                        flashloan_provider_key: None,
+                        flash_token: *profit_token,
+                        max_flash_amount: None,
                         dependencies: cyc.dependencies.clone(),
                         pre_balance_slot: cyc.pre_balance_slot,
                         gas_limit: cyc.gas_limit.unwrap_or(self.config.default_gas_limit),
@@ -1763,6 +1805,7 @@ impl SizingEngine {
             .map(|&(idx, _, _)| FineSelectionCandidate {
                 index: idx,
                 conflict_resources: prepared[idx].conflict_resources.clone(),
+                prop_amm_legs: prepared[idx].prop_amm_legs.clone(),
             })
             .collect();
 
@@ -2230,6 +2273,15 @@ impl SizingEngine {
                         pre_balance_slot: p.pre_balance_slot,
                         execute_calldata_hex: cd.clone(),
                         conflict_resources: p.conflict_resources.clone(),
+                        prop_amm_legs: p.prop_amm_legs.clone(),
+                        flashloan_borrow: p.flashloan_provider_key.as_ref().map(|provider_key| {
+                            FlashloanBorrowUsage {
+                                provider_key: provider_key.clone(),
+                                borrow_token: p.flash_token,
+                                borrow_amount_in: b.amount_in_raw,
+                                available_borrow_cap: p.max_flash_amount,
+                            }
+                        }),
                         dependencies: p.dependencies.clone(),
                     })
                 });

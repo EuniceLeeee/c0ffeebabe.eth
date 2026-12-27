@@ -72,8 +72,8 @@ use mev_core::sizing::{
     COARSE_WETH_AMOUNTS_WEI,
 };
 use mev_graph_enum::econ_rules::{
-    collect_cycle_conflict_resources, resolve_r3a_fine_top_k, EdgeTopologyIndex,
-    EdgeTopologyRecord,
+    collect_cycle_conflict_resources, collect_cycle_pack_resources, resolve_r3a_fine_top_k,
+    EdgeTopologyIndex, EdgeTopologyRecord, FlashloanBorrowUsage, MAX_SHARED_PROP_AMM_PACK,
 };
 use mev_revm::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
@@ -1024,6 +1024,8 @@ fn fact_gate_1_all_3_rust_anything_pure_cores_0_wei_parity_and_zero_json() -> Re
         cycle_index: idx,
         edge_ids: vec![format!("e-{idx}-1"), format!("e-{idx}-2")],
         conflict_resources: res.iter().map(|s| s.to_string()).collect(),
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
         profit_token: WETH_ADDRESS_HEX.into(),
         amount_in_weth: BigInt::from(1_000_000_000_000_000_000u128),
         gross_profit_weth: BigInt::from(gross),
@@ -1392,6 +1394,7 @@ fn fact_gate_2_stage0_offline_sqlite_0_wei_revm_parity_and_settlement() -> Resul
                 cycle_index: 0,
                 source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
                 conflict_resources: vec!["pool:stage0".into()],
+                prop_amm_legs: Vec::new(),
                 dependencies: WaveDependencyVersions::default(),
                 pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
                 gas_limit: Some(5_000_000),
@@ -1620,6 +1623,8 @@ fn fact_gate_3_0x16_packing_revm_whole_bundle_verify_gate2_and_dep_union() -> Re
             pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
             execute_calldata_hex: cd_a_hex.clone(),
             conflict_resources: vec![format!("{MOCK_POOL_A:#x}")],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: deps_a.clone(),
         },
         // Conflicting cycle sharing Pool A (must be excluded from pack!)
@@ -1637,6 +1642,8 @@ fn fact_gate_3_0x16_packing_revm_whole_bundle_verify_gate2_and_dep_union() -> Re
             pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
             execute_calldata_hex: cd_a_hex,
             conflict_resources: vec![format!("{MOCK_POOL_A:#x}")],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: deps_a,
         },
         // Disjoint Cycle B on Pool B (must pack with Cycle A into 0x16 TRY_SUBSCRIPT!)
@@ -1654,6 +1661,8 @@ fn fact_gate_3_0x16_packing_revm_whole_bundle_verify_gate2_and_dep_union() -> Re
             pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
             execute_calldata_hex: cd_b_hex,
             conflict_resources: vec![format!("{MOCK_POOL_B:#x}")],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
             dependencies: deps_b,
         },
     ];
@@ -1826,6 +1835,7 @@ fn fact_gate_4_whale_extrapolation_conflict_fine_all_modes_and_single_flight() -
                 cycle_index: 7,
                 source: SizingCycleSource::CachedTemplate(Box::new(cached_whale_tpl.clone())),
                 conflict_resources: vec![format!("{MOCK_POOL_WHALE:#x}")],
+                prop_amm_legs: Vec::new(),
                 dependencies: WaveDependencyVersions::default(),
                 pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
                 gas_limit: Some(1_000_000),
@@ -1903,6 +1913,7 @@ fn fact_gate_4_whale_extrapolation_conflict_fine_all_modes_and_single_flight() -
         ranked.push(FineSelectionCandidate {
             index: i,
             conflict_resources: p.into_iter().chain(e).collect(),
+            prop_amm_legs: Vec::new(),
         });
     }
     for i in 0..3 {
@@ -1910,6 +1921,7 @@ fn fact_gate_4_whale_extrapolation_conflict_fine_all_modes_and_single_flight() -
         ranked.push(FineSelectionCandidate {
             index: 10 + i,
             conflict_resources: p.into_iter().chain(e).collect(),
+            prop_amm_legs: Vec::new(),
         });
     }
     let (fine_k, picked) = select_conflict_aware_fine_candidates(&ranked, true, None);
@@ -2134,6 +2146,7 @@ fn fact_gate_5_r12_zero_harness_leak_and_r21_sub_millisecond_cancel() -> Result<
                 trials: vec![(U256::from(10_000_000_000_000_000u64), Bytes::from_static(&[0x06, 0x1c, 0xf1, 0x94]))],
             },
             conflict_resources: vec![format!("pool:{i}")],
+            prop_amm_legs: Vec::new(),
             dependencies: WaveDependencyVersions::default(),
             pre_balance_slot: None,
             gas_limit: Some(500_000),
@@ -2705,6 +2718,381 @@ fn fact_gate_6_claim_sizing_unity_block_snapshot_p0_19_compile_plan_and_settle(
     assert_eq!(
         claim_winner.wave_candidate.pinned_venue_versions,
         vec![("claim-venue".to_string(), 3)]
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Fact-Gate 8 (U2): `0x16` Multi-Cycle Packing Upgrade — Real BotVM v5 REVM E2E
+// ============================================================================
+
+#[test]
+fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Result<(), String> {
+    assert_eq!(MAX_SHARED_PROP_AMM_PACK, 3);
+    let clock = VirtualClock::new(1_798_217_700_000);
+
+    // 4 disjoint public pools + 1 shared PropAMM pool + Curve metapool/3pool + shared read-only oracle
+    let mock_pub_1: Address = address!("1111111111111111111111111111111111110101");
+    let mock_pub_2: Address = address!("1111111111111111111111111111111111110102");
+    let mock_pub_3: Address = address!("1111111111111111111111111111111111110103");
+    let mock_pub_4: Address = address!("1111111111111111111111111111111111110104");
+    let mock_prop_p: Address = address!("2222222222222222222222222222222222220201");
+    let usdc_addr: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+
+    let p1 = U256::from(45_000_000_000_000_000u128); // 0.045 WETH
+    let p2 = U256::from(35_000_000_000_000_000u128); // 0.035 WETH
+    let p3 = U256::from(25_000_000_000_000_000u128); // 0.025 WETH
+    let p4 = U256::from(20_000_000_000_000_000u128); // 0.020 WETH
+
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (mock_pub_1, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, p1)), Vec::new()),
+        (mock_pub_2, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, p2)), Vec::new()),
+        (mock_pub_3, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, p3)), Vec::new()),
+        (mock_pub_4, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, p4)), Vec::new()),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd1 = mk_cd(mock_pub_1, 1)?;
+    let cd2 = mk_cd(mock_pub_2, 2)?;
+    let cd3 = mk_cd(mock_pub_3, 3)?;
+    let cd4 = mk_cd(mock_pub_4, 4)?;
+
+    // Build topology index where ALL edges share read-only oracle in `edgeRec.resources`!
+    let mut topo = EdgeTopologyIndex::new();
+    for (eid, inst) in [
+        ("pub-1", format!("{mock_pub_1:#x}")),
+        ("pub-2", format!("{mock_pub_2:#x}")),
+        ("pub-3", format!("{mock_pub_3:#x}")),
+        ("pub-4", format!("{mock_pub_4:#x}")),
+    ] {
+        topo.insert(EdgeTopologyRecord {
+            edge_id: eid.into(),
+            instance_key: inst.clone(),
+            token_in: WETH_ADDRESS,
+            token_out: usdc_addr,
+            resources: vec![inst.clone(), "execution-resource:readonly-datafeed".into()],
+            conflict_resources: vec![inst],
+            depth_score: None,
+            leaves_standing_position: false,
+            conversion: true,
+        });
+    }
+    // Curve metapool sharing Curve `extraResourcePools` (`curve:3pool`)
+    topo.insert(EdgeTopologyRecord {
+        edge_id: "curve-meta".into(),
+        instance_key: "curve:metapool".into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdc_addr,
+        resources: vec![
+            "curve:metapool".into(),
+            "execution-resource:readonly-datafeed".into(),
+        ],
+        conflict_resources: vec!["curve:metapool".into(), "curve:3pool".into()],
+        depth_score: None,
+        leaves_standing_position: false,
+        conversion: true,
+    });
+    topo.insert(EdgeTopologyRecord {
+        edge_id: "curve-base".into(),
+        instance_key: "curve:3pool".into(),
+        token_in: usdc_addr,
+        token_out: WETH_ADDRESS,
+        resources: vec!["curve:3pool".into()],
+        conflict_resources: vec!["curve:3pool".into()],
+        depth_score: None,
+        leaves_standing_position: false,
+        conversion: true,
+    });
+    // PropAMM P forward (`USDC -> WETH`) and reverse (`WETH -> USDC`)
+    let prop_key = format!("{mock_prop_p:#x}");
+    topo.insert(EdgeTopologyRecord {
+        edge_id: "prop-p-fwd".into(),
+        instance_key: prop_key.clone(),
+        token_in: usdc_addr,
+        token_out: WETH_ADDRESS,
+        resources: vec![
+            prop_key.clone(),
+            "execution-resource:readonly-datafeed".into(),
+        ],
+        conflict_resources: vec![prop_key.clone(), "vault:prop-p".into()],
+        depth_score: None,
+        leaves_standing_position: false,
+        conversion: true,
+    });
+    topo.insert(EdgeTopologyRecord {
+        edge_id: "prop-p-rev".into(),
+        instance_key: prop_key.clone(),
+        token_in: WETH_ADDRESS,
+        token_out: usdc_addr,
+        resources: vec![prop_key.clone()],
+        conflict_resources: vec![prop_key, "vault:prop-p".into()],
+        depth_score: None,
+        leaves_standing_position: false,
+        conversion: true,
+    });
+
+    let prop_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::from(["prop-p-fwd".into(), "prop-p-rev".into()]);
+
+    // Verify Case 1: read-only `resources` dropped, Curve `extraResourcePools` preserved!
+    let r_pub1 = collect_cycle_pack_resources(&["pub-1".into(), "prop-p-fwd".into()], &topo, &prop_ids);
+    let r_pub2 = collect_cycle_pack_resources(&["pub-2".into(), "prop-p-fwd".into()], &topo, &prop_ids);
+    let r_pub3 = collect_cycle_pack_resources(&["pub-3".into(), "prop-p-fwd".into()], &topo, &prop_ids);
+    let r_pub4 = collect_cycle_pack_resources(&["pub-4".into(), "prop-p-fwd".into()], &topo, &prop_ids);
+    let r_opp = collect_cycle_pack_resources(&["pub-2".into(), "prop-p-rev".into()], &topo, &prop_ids);
+    let r_curve_m = collect_cycle_pack_resources(&["curve-meta".into()], &topo, &prop_ids);
+    let r_curve_b = collect_cycle_pack_resources(&["curve-base".into()], &topo, &prop_ids);
+
+    assert!(
+        !r_pub1
+            .all_public_conflict_resources()
+            .iter()
+            .any(|k| k.contains("readonly-datafeed")),
+        "read-only edgeRec.resources must NOT appear in write-conflict resources"
+    );
+    assert!(
+        r_curve_m
+            .all_public_conflict_resources()
+            .contains(&"curve:3pool".to_string()),
+        "Curve extraResourcePools MUST remain preserved"
+    );
+    assert_eq!(r_pub1.prop_amm_legs.len(), 1);
+
+    let deps_of = |venue: &str, vver: u64, shared: Address, sver: u64| WaveDependencyVersions {
+        pinned_venue_versions: BTreeMap::from([(venue.to_string(), vver)]),
+        shared_state_versions: BTreeMap::from([(format!("{shared:#x}"), sver)]),
+    };
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    let mk_settle_cand = |idx: u32,
+                          edges: Vec<&str>,
+                          pack_res: &mev_graph_enum::econ_rules::CyclePackResources,
+                          gross: U256,
+                          cd_hex: String,
+                          deps: WaveDependencyVersions,
+                          fl: Option<FlashloanBorrowUsage>| SettlementCandidateInput {
+        cycle_index: idx,
+        edge_ids: edges.into_iter().map(str::to_string).collect(),
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: one_eth,
+        gross_profit_weth: gross,
+        simulated_profit_weth: Some(gross),
+        raw_swap_gas_used: 90_000,
+        pre_refund_inner_gas_used: Some(70_000),
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: cd_hex,
+        conflict_resources: pack_res.all_public_conflict_resources(),
+        prop_amm_legs: pack_res.prop_amm_legs.clone(),
+        flashloan_borrow: fl,
+        dependencies: deps,
+    };
+
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let ctx_10g = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(10_000_000_000),
+        10_000_000_000,
+        Vec::new(),
+        None,
+        clock.now_unix_ms(),
+    );
+
+    // Case 2 + 3 + 4 + 5 + 8: Real BotVM v5 REVM 3-cycle same-direction shared PropAMM packing!
+    // Candidates include:
+    // - cyc 0: pub-1 + prop-p-fwd (0.045 WETH) [PRIMARY]
+    // - cyc 1: pub-1 + prop-p-fwd (0.044 WETH) -> SHARED PUBLIC POOL -> REJECTED!
+    // - cyc 2: pub-2 + prop-p-rev (0.043 WETH) -> OPPOSITE PROP-AMM DIR -> REJECTED!
+    // - cyc 3: pub-2 + prop-p-fwd (0.035 WETH) -> 2nd SAME-DIR PROP-AMM -> ACCEPTED!
+    // - cyc 4: pub-3 + prop-p-fwd (0.025 WETH) -> 3rd SAME-DIR PROP-AMM -> ACCEPTED!
+    // - cyc 5: pub-4 + prop-p-fwd (0.020 WETH) -> 4th SAME-DIR PROP-AMM (> 3) -> REJECTED!
+    let cands_3cycle = vec![
+        mk_settle_cand(0, vec!["pub-1", "prop-p-fwd"], &r_pub1, p1, cd1.clone(), deps_of("maker-p", 5, mock_pub_1, 1), None),
+        mk_settle_cand(1, vec!["pub-1", "prop-p-fwd"], &r_pub1, U256::from(44_000_000_000_000_000u128), cd1.clone(), deps_of("maker-bad-pub", 9, mock_pub_1, 1), None),
+        mk_settle_cand(2, vec!["pub-2", "prop-p-rev"], &r_opp, U256::from(43_000_000_000_000_000u128), cd2.clone(), deps_of("maker-bad-opp", 9, mock_pub_2, 2), None),
+        mk_settle_cand(3, vec!["pub-2", "prop-p-fwd"], &r_pub2, p2, cd2.clone(), deps_of("maker-p", 5, mock_pub_2, 2), None),
+        mk_settle_cand(4, vec!["pub-3", "prop-p-fwd"], &r_pub3, p3, cd3.clone(), deps_of("maker-p", 5, mock_pub_3, 0), None),
+        mk_settle_cand(5, vec!["pub-4", "prop-p-fwd"], &r_pub4, p4, cd4.clone(), deps_of("maker-bad-4th", 9, mock_pub_4, 4), None),
+    ];
+
+    let out_3 = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_3cycle, &clock)?;
+    assert!(out_3.packed_attempted && out_3.packed_revm_verified);
+    let win_3 = out_3.winner.ok_or("expected 3-cycle packed winner")?;
+    assert_eq!(win_3.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(
+        win_3.selected_cycle_indices,
+        vec![0, 3, 4],
+        "must pack exact 3 same-direction PropAMM cycles and reject shared-public, opposite-dir, and 4th cycle!"
+    );
+    assert_eq!(win_3.packed_cycle_count, 3);
+    assert_eq!(win_3.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+    assert_eq!(
+        win_3.wave_candidate.gross_profit_wei,
+        p1 + p2 + p3,
+        "real BotVM v5 REVM 0x16 must realize exact 0.105 WETH across 3 packed cycles"
+    );
+    assert!(win_3.final_sweep_verification.as_ref().is_some_and(|v| v.ok));
+    // Exact P0-02 union: ONLY cycles 0, 3, 4 (with 0-sentinel preserved on mock_pub_3, ZERO leak from rejected 1, 2, 5!)
+    assert_eq!(
+        win_3.wave_candidate.pinned_venue_versions,
+        vec![("maker-p".to_string(), 5)]
+    );
+    assert_eq!(
+        win_3.wave_candidate.shared_state_versions,
+        vec![
+            (format!("{mock_pub_1:#x}"), 1),
+            (format!("{mock_pub_2:#x}"), 2),
+            (format!("{mock_pub_3:#x}"), 0),
+        ]
+    );
+
+    // Case 2b: Real BotVM v5 REVM 2-cycle same-direction shared PropAMM packing also succeeds!
+    let cands_2cycle = vec![cands_3cycle[0].clone(), cands_3cycle[3].clone()];
+    let out_2 = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_2cycle, &clock)?;
+    let win_2 = out_2.winner.ok_or("expected 2-cycle packed winner")?;
+    assert_eq!(win_2.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(win_2.selected_cycle_indices, vec![0, 3]);
+    assert_eq!(win_2.wave_candidate.gross_profit_wei, p1 + p2);
+
+    // Case 1b: Curve `extraResourcePools` conflict MUST block packing in real REVM!
+    let cands_curve_conflict = vec![
+        mk_settle_cand(0, vec!["curve-meta"], &r_curve_m, p1, cd1.clone(), deps_of("maker-c1", 1, mock_pub_1, 1), None),
+        mk_settle_cand(1, vec!["curve-base"], &r_curve_b, p2, cd2.clone(), deps_of("maker-c2", 2, mock_pub_2, 2), None),
+    ];
+    let out_curve = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_curve_conflict, &clock)?;
+    assert!(!out_curve.packed_attempted);
+    let win_curve = out_curve.winner.ok_or("expected single fallback for Curve conflict")?;
+    assert_eq!(win_curve.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(win_curve.selected_cycle_indices, vec![0]);
+
+    // Case 6: Gate 2 worst-case gas survival guard rejects unsafe 3-cycle / 2-cycle pack at high base fee!
+    let ctx_high_bf = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(250_000_000_000), // 250 gwei
+        250_000_000_000,
+        Vec::new(),
+        None,
+        clock.now_unix_ms(),
+    );
+    let out_gate2 = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_high_bf, &cands_3cycle, &clock)?;
+    assert!(out_gate2.packed_attempted);
+    assert!(
+        out_gate2.packed_rejected_reason.is_some(),
+        "Gate 2 MUST reject unsafe packed bundle at 250 gwei"
+    );
+    let win_gate2 = out_gate2.winner.ok_or("expected safe single fallback under Gate 2")?;
+    assert_eq!(win_gate2.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(win_gate2.selected_cycle_indices, vec![0]);
+    assert_eq!(
+        win_gate2.wave_candidate.shared_state_versions,
+        vec![(format!("{mock_pub_1:#x}"), 1)]
+    );
+
+    // Case 7: Cumulative shared flashloan borrow cap (100 WETH on morpho-v1):
+    // cyc 0 borrows 60 WETH + cyc 3 borrows 35 WETH = 95 <= 100 PASS; cyc 4 borrows 20 WETH -> 115 > 100 REJECT!
+    let cap_100 = U256::from(100u128) * one_eth;
+    let fl_morpho = |amt_eth: u128| {
+        Some(FlashloanBorrowUsage {
+            provider_key: "morpho-flash:morpho-v1".into(),
+            borrow_token: WETH_ADDRESS,
+            borrow_amount_in: U256::from(amt_eth) * one_eth,
+            available_borrow_cap: Some(cap_100),
+        })
+    };
+    let cands_fl = vec![
+        mk_settle_cand(0, vec!["pub-1", "prop-p-fwd"], &r_pub1, p1, cd1.clone(), deps_of("maker-p", 5, mock_pub_1, 1), fl_morpho(60)),
+        mk_settle_cand(3, vec!["pub-2", "prop-p-fwd"], &r_pub2, p2, cd2.clone(), deps_of("maker-p", 5, mock_pub_2, 2), fl_morpho(35)),
+        mk_settle_cand(4, vec!["pub-3", "prop-p-fwd"], &r_pub3, p3, cd3, deps_of("maker-p", 5, mock_pub_3, 0), fl_morpho(20)),
+    ];
+    let out_fl = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_fl, &clock)?;
+    let win_fl = out_fl.winner.ok_or("expected 2-cycle flashloan-capped pack")?;
+    assert_eq!(win_fl.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(
+        win_fl.selected_cycle_indices,
+        vec![0, 3],
+        "3rd cycle exceeding cumulative 100 WETH Morpho cap MUST be rejected while 60+35=95 WETH packs cleanly!"
+    );
+    assert_eq!(win_fl.wave_candidate.gross_profit_wei, p1 + p2);
+    assert_eq!(
+        win_fl.wave_candidate.shared_state_versions,
+        vec![
+            (format!("{mock_pub_1:#x}"), 1),
+            (format!("{mock_pub_2:#x}"), 2),
+        ],
+        "rejected over-cap cycle 4 MUST NOT leak into P0-02 shared_state_versions!"
+    );
+
+    // Over-cap even on 2nd cycle (60 + 50 = 110 > 100) -> NO pack attempted, clean single-cycle winner!
+    let cands_fl_over2 = vec![
+        mk_settle_cand(0, vec!["pub-1", "prop-p-fwd"], &r_pub1, p1, cd1, deps_of("maker-p", 5, mock_pub_1, 1), fl_morpho(60)),
+        mk_settle_cand(3, vec!["pub-2", "prop-p-fwd"], &r_pub2, p2, cd2, deps_of("maker-p", 5, mock_pub_2, 2), fl_morpho(50)),
+    ];
+    let out_fl_over2 = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_fl_over2, &clock)?;
+    assert!(!out_fl_over2.packed_attempted);
+    let win_fl_over2 = out_fl_over2.winner.ok_or("expected single fallback when 2nd exceeds flashloan cap")?;
+    assert_eq!(win_fl_over2.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(win_fl_over2.selected_cycle_indices, vec![0]);
+
+    // Verify conflict-aware fine selection also recognizes same-direction PropAMM partners (<= 3)
+    // while rejecting opposite-direction & 4th same-PropAMM cycles!
+    let fine_cands = vec![
+        FineSelectionCandidate {
+            index: 0,
+            conflict_resources: r_pub1.all_public_conflict_resources(),
+            prop_amm_legs: r_pub1.prop_amm_legs.clone(),
+        },
+        FineSelectionCandidate {
+            index: 1,
+            conflict_resources: r_pub1.all_public_conflict_resources(),
+            prop_amm_legs: r_pub1.prop_amm_legs.clone(),
+        },
+        FineSelectionCandidate {
+            index: 2,
+            conflict_resources: r_pub1.all_public_conflict_resources(),
+            prop_amm_legs: r_pub1.prop_amm_legs.clone(),
+        },
+        // Rank #3: opposite direction PropAMM -> NOT a valid pack partner for Rank #0!
+        FineSelectionCandidate {
+            index: 3,
+            conflict_resources: r_opp.all_public_conflict_resources(),
+            prop_amm_legs: r_opp.prop_amm_legs.clone(),
+        },
+        // Rank #4 & #5: 2nd & 3rd same-direction PropAMM partners -> MUST be selected!
+        FineSelectionCandidate {
+            index: 4,
+            conflict_resources: r_pub2.all_public_conflict_resources(),
+            prop_amm_legs: r_pub2.prop_amm_legs.clone(),
+        },
+        FineSelectionCandidate {
+            index: 5,
+            conflict_resources: r_pub3.all_public_conflict_resources(),
+            prop_amm_legs: r_pub3.prop_amm_legs.clone(),
+        },
+        // Rank #6: 4th same-direction PropAMM -> exceeds MAX_SHARED_PROP_AMM_PACK (3) -> NOT selected!
+        FineSelectionCandidate {
+            index: 6,
+            conflict_resources: r_pub4.all_public_conflict_resources(),
+            prop_amm_legs: r_pub4.prop_amm_legs.clone(),
+        },
+    ];
+    let (_, fine_picked) = select_conflict_aware_fine_candidates(&fine_cands, true, None);
+    assert_eq!(
+        fine_picked,
+        vec![0, 1, 2, 4, 5],
+        "conflict-aware fine selection must pick Top 3 + 2nd/3rd same-dir PropAMM partners and exclude opposite-dir (#3) and 4th same-PropAMM (#6)!"
     );
 
     Ok(())
