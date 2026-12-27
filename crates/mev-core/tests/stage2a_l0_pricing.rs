@@ -954,6 +954,12 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
     let mut amt_overrides = BTreeMap::new();
     amt_overrides.insert(EDGE_UNIV3_USDC_WETH.to_string(), probed_usdc_to_weth_in);
     amt_overrides.insert(EDGE_CURVE_3POOL_DAI_USDC.to_string(), probed_dai_to_usdc_in);
+    // Synthetic 5-edge topology has no WETH->AAVE leg, so explicitly seed AAVE input override
+    // under U1 (which forbids passing raw WETH integers to unvalued non-WETH tokens).
+    amt_overrides.insert(
+        "edge-partial-fill".to_string(),
+        U256::from(mev_core::pricing::DEFAULT_EFFECTIVE_WETH_INPUT_WEI),
+    );
 
     let (out, snap) = engine
         .apply_block_update(
@@ -2066,6 +2072,12 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
         slot: None,
     };
 
+    // Synthetic 4-edge topology has no WETH->token_in_erc20 leg; pass explicit ERC-20 overrides
+    // while native ETH legs (`Address::ZERO`) resolve directly from `token_ref_amounts[Address::ZERO]`.
+    let erc20_overrides = BTreeMap::from([
+        ("edge-mdbx-erc20-partial-50pct".to_string(), amount_in),
+        ("edge-mdbx-erc20-full-100pct".to_string(), amount_in),
+    ]);
     let (_outcome, snap) = engine
         .apply_block_update(
             &BlockPricingInput {
@@ -2074,7 +2086,7 @@ fn stage2a_5_mdbx_single_leg_quoter_rejects_partial_fill_under_99pct() {
                 touch_set: touch,
                 force_refresh_keys: vec![],
                 disabled_edge_ids: BTreeSet::new(),
-                amount_in_overrides: BTreeMap::new(),
+                amount_in_overrides: erc20_overrides,
             },
             &quoter,
             &clock,
@@ -2631,6 +2643,14 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
         BTreeMap::new(),
     );
 
+    // Synthetic 3-edge fork test has no WETH->(USDC/DAI/USDT) conversion legs, so pass explicit
+    // per-edge input overrides under U1 (zero raw WETH fallback for arbitrary non-WETH tokens).
+    let synthetic_overrides = BTreeMap::from([
+        ("edge-x".to_string(), U256::from(100_000u64)),
+        ("edge-p".to_string(), U256::from(100_000u64)),
+        ("edge-y".to_string(), U256::from(100_000u64)),
+    ]);
+
     // Apply A101 (all 3 pools touched) then A102 (only pool_x touched).
     let mut touch_all = BlockTouchSet::default();
     for p in [pool_x, pool_p, pool_y] {
@@ -2644,7 +2664,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
                 touch_set: touch_all.clone(),
                 force_refresh_keys: vec![],
                 disabled_edge_ids: BTreeSet::new(),
-                amount_in_overrides: BTreeMap::new(),
+                amount_in_overrides: synthetic_overrides.clone(),
             },
             &quoter,
             &clock,
@@ -2661,7 +2681,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
                 touch_set: touch_x,
                 force_refresh_keys: vec![],
                 disabled_edge_ids: BTreeSet::new(),
-                amount_in_overrides: BTreeMap::new(),
+                amount_in_overrides: synthetic_overrides.clone(),
             },
             &quoter,
             &clock,
@@ -2682,7 +2702,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
         touch_set: touch_y,
         force_refresh_keys: vec![],
         disabled_edge_ids: BTreeSet::new(),
-        amount_in_overrides: BTreeMap::new(),
+        amount_in_overrides: synthetic_overrides.clone(),
     };
     let direct_b103_err = engine
         .apply_block_update_checked(&input_b103, &quoter, &clock)
@@ -2707,7 +2727,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
                 touch_set: BlockTouchSet::default(),
                 force_refresh_keys: vec![],
                 disabled_edge_ids: BTreeSet::new(),
-                amount_in_overrides: BTreeMap::new(),
+                amount_in_overrides: synthetic_overrides.clone(),
             },
             &quoter,
             &clock,
@@ -2724,7 +2744,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
         touch_set: touch_p,
         force_refresh_keys: vec![],
         disabled_edge_ids: BTreeSet::new(),
-        amount_in_overrides: BTreeMap::new(),
+        amount_in_overrides: synthetic_overrides.clone(),
     };
     let catchup = engine
         .apply_catchup_blocks(&[input_b102, input_b103], &quoter, &clock)
@@ -2764,7 +2784,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
                 touch_set: touch_all,
                 force_refresh_keys: vec![],
                 disabled_edge_ids: BTreeSet::new(),
-                amount_in_overrides: BTreeMap::new(),
+                amount_in_overrides: synthetic_overrides,
             },
             &quoter,
             &clock,
@@ -3187,5 +3207,1064 @@ fn p1_01_indeterminate_balance_of_read_and_missing_amount_spent_rejected() {
     assert!(
         err.contains("balanceOf") || err.contains("indeterminate"),
         "expected balanceOf/indeterminate error, got: {err}"
+    );
+}
+
+// ─── Upgrade U1 Hard L0 Gates (U1-G1 .. U1-G5) ────────────────────────────────
+
+/// U1-G1 (`26697968` Pass-2 PEJAK Non-Downgrade):
+/// Cold start Pass 1 -> startup filter -> Pass 2 same-block rebuild with BOTH:
+/// - short 2-hop dust path `WETH -> AAVE -> PEJAK (266.598754 PEJAK = 266_598_754)`
+/// - 4-hop valid path `WETH -> USDC -> MID -> USDT -> PEJAK (16,269,147 PEJAK = 16_269_147_000_000)`
+///
+/// Proves Pass 2 probes `PEJAK -> USDT` with `16,269,147` (NEVER downgrading to `266.598754`!),
+/// does NOT cascade surviving Pass-1 edges, and also enforces non-repeating-token cycle exclusion.
+#[test]
+fn u1_g1_26697968_pass2_pejak_non_downgrade() {
+    use std::sync::Mutex;
+
+    let weth: Address = WETH.parse().expect("weth");
+    let aave: Address = AAVE.parse().expect("aave");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let usdt: Address = USDT.parse().expect("usdt");
+    let mid = Address::repeat_byte(0x55);
+    let pejak = Address::repeat_byte(0x77);
+    let cycle_b = Address::repeat_byte(0x88);
+
+    let p1 = Address::repeat_byte(0x11);
+    let p2 = Address::repeat_byte(0x12);
+    let p3 = Address::repeat_byte(0x13);
+    let p4 = Address::repeat_byte(0x14);
+    let p5 = Address::repeat_byte(0x15);
+    let p6 = Address::repeat_byte(0x16);
+    let p7 = Address::repeat_byte(0x17);
+    let p8 = Address::repeat_byte(0x18);
+    let p9 = Address::repeat_byte(0x19);
+    let p10 = Address::repeat_byte(0x1a);
+    let p11 = Address::repeat_byte(0x1b);
+
+    let pejak_dust = U256::from(266_598_754u64); // 266.598754 PEJAK (6 dec)
+    let pejak_real = U256::from(16_269_147_000_000u64); // 16,269,147 PEJAK (6 dec)
+    let weth_ref = U256::from(20_000_000_000_000_000u128); // 0.02 WETH
+
+    let topo = StaticTopology::build(
+        1,
+        "u1-g1-26697968-pejak",
+        B256::repeat_byte(0x68),
+        vec![
+            // Short 2-hop dust path: WETH -> AAVE -> PEJAK (266.598754)
+            make_topology_edge("weth-aave", p1, weth, aave, "1:p1"),
+            make_topology_edge("aave-pejak-dust", p2, aave, pejak, "1:p2"),
+            // 4-hop valid path: WETH -> USDC -> MID -> USDT -> PEJAK (16,269,147)
+            make_topology_edge("weth-usdc", p3, weth, usdc, "1:p3"),
+            make_topology_edge("usdc-mid", p4, usdc, mid, "1:p4"),
+            make_topology_edge("mid-usdt", p5, mid, usdt, "1:p5"),
+            make_topology_edge("usdt-pejak-real", p6, usdt, pejak, "1:p6"),
+            // Outbound PEJAK edges
+            make_topology_edge("pejak-usdt", p7, pejak, usdt, "1:p7"),
+            make_topology_edge("pejak-weth", p8, pejak, weth, "1:p8"),
+            // Bad edge filtered out between Pass 1 and Pass 2
+            make_topology_edge("bad-filter-edge", p9, weth, mid, "1:p9"),
+            // Cyclic non-simple trap: WETH -> AAVE -> cycle_b -> AAVE (MUST NOT inflate ref_amount[AAVE]!)
+            make_topology_edge("aave-cycleb", p10, aave, cycle_b, "1:p10"),
+            make_topology_edge("cycleb-aave", p11, cycle_b, aave, "1:p11"),
+        ],
+    );
+
+    let hdr_prev = BlockHeaderSummary {
+        number: 26_697_967,
+        hash: B256::repeat_byte(0x67),
+        parent_hash: B256::repeat_byte(0x66),
+        timestamp_sec: 1_798_100_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let hdr_26697968 = BlockHeaderSummary {
+        number: 26_697_968,
+        hash: B256::repeat_byte(0x68),
+        parent_hash: hdr_prev.hash,
+        timestamp_sec: 1_798_100_012,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr_prev, BTreeMap::new());
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x01),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let clock = VirtualClock::new(1_798_100_012_000);
+
+    struct RecordingPejakQuoter {
+        probed: Mutex<Vec<(String, U256)>>,
+        fail_pejak_usdt_in_pass1: bool,
+        pejak_dust: U256,
+        pejak_real: U256,
+        weth_ref: U256,
+    }
+    impl L0EdgeQuoter for RecordingPejakQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            self.probed
+                .lock()
+                .expect("lock")
+                .push((req.edge_id.clone(), req.amount_in_raw));
+            let out = match req.edge_id.as_str() {
+                "weth-aave" => {
+                    assert_eq!(req.amount_in_raw, self.weth_ref);
+                    U256::from(100_000_000_000_000_000u128) // 0.1 AAVE
+                }
+                "aave-pejak-dust" => self.pejak_dust,
+                "weth-usdc" => {
+                    assert_eq!(req.amount_in_raw, self.weth_ref);
+                    U256::from(60_000_000u64) // 60 USDC
+                }
+                "usdc-mid" => U256::from(60_000_000u64),
+                "mid-usdt" => U256::from(60_000_000u64),
+                "usdt-pejak-real" => self.pejak_real,
+                "pejak-usdt" => {
+                    if self.fail_pejak_usdt_in_pass1 {
+                        return Err("transient pass1 miss".to_string());
+                    }
+                    // Output proportional to probe size so we can verify exact input used.
+                    U256::from(59_000_000u64)
+                }
+                "pejak-weth" => U256::from(19_500_000_000_000_000u128),
+                "bad-filter-edge" => U256::from(1_000_000u64),
+                "aave-cycleb" => U256::from(50_000_000u64),
+                "cycleb-aave" => U256::from(999_000_000_000_000_000_000u128), // huge cyclic trap!
+                other => return Err(format!("unexpected edge {other}")),
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    // Pass 1: Cold start with transient failure on `pejak-usdt` (matching Pass-2 retry) AND
+    // full `pejak-weth` priced at 16,269,147!
+    let pass1_quoter = RecordingPejakQuoter {
+        probed: Mutex::new(Vec::new()),
+        fail_pejak_usdt_in_pass1: true,
+        pejak_dust,
+        pejak_real,
+        weth_ref,
+    };
+    let (_out1, snap1) = engine
+        .run_cold_start_multi_hop_pricing(&hdr_26697968, 1_000_000_000, &pass1_quoter, &clock, 4)
+        .expect("Pass 1 cold start");
+
+    assert_eq!(
+        engine.ref_amount(&pejak),
+        Some(pejak_real),
+        "Pass 1 MUST upgrade PEJAK ref_amount to global max 16,269,147 (not 266.598754)"
+    );
+    assert_eq!(
+        engine.ref_amount(&aave),
+        Some(U256::from(100_000_000_000_000_000u128)),
+        "non-repeating-token rule: cyclic WETH->AAVE->cycle_b->AAVE MUST NOT inflate ref_amount[AAVE]!"
+    );
+    assert_eq!(
+        snap1.quote_overlay.quotes.get("pejak-weth").map(|q| q.amount_in_raw),
+        Some(pejak_real),
+        "Pass 1 PEJAK->WETH must settle at upgraded 16,269,147"
+    );
+
+    // Pass 2: Startup execution filter disables `bad-filter-edge` and schedules `pejak-usdt` for
+    // Pass-2 same-block rebuild reusing surviving Pass-1 quotes (`canReuse=true`, non-cascading!).
+    let pass2_quoter = RecordingPejakQuoter {
+        probed: Mutex::new(Vec::new()),
+        fail_pejak_usdt_in_pass1: false,
+        pejak_dust,
+        pejak_real,
+        weth_ref,
+    };
+    let filtered_disabled = BTreeSet::from(["bad-filter-edge".to_string()]);
+    let reprobe_edges = BTreeSet::from(["pejak-usdt".to_string()]);
+    let (out2, snap2) = engine
+        .run_cold_start_pass2_rebuild(
+            &hdr_26697968,
+            1_000_000_000,
+            &filtered_disabled,
+            &reprobe_edges,
+            &pass2_quoter,
+            &clock,
+            4,
+        )
+        .expect("Pass 2 same-block rebuild");
+
+    let pass2_probes = pass2_quoter.probed.lock().expect("lock").clone();
+    assert_eq!(
+        pass2_probes,
+        vec![("pejak-usdt".to_string(), pejak_real)],
+        "U1-G1: Pass 2 MUST probe ONLY pejak-usdt and strictly at 16,269,147 (NEVER 266.598754!)"
+    );
+    assert_eq!(out2.total_probed_edges, 1, "Pass 2 must NOT cascade surviving Pass-1 edges");
+    assert_eq!(engine.ref_amount(&pejak), Some(pejak_real));
+    assert_eq!(
+        snap2.quote_overlay.quotes.get("pejak-usdt").map(|q| q.amount_in_raw),
+        Some(pejak_real),
+        "U1-G1: Pass 2 admitted quote for pejak-usdt MUST record amount_in = 16,269,147"
+    );
+    assert!(snap2.quote_overlay.disabled_edge_ids.contains("bad-filter-edge"));
+    assert!(!snap2.quote_overlay.quotes.contains_key("bad-filter-edge"));
+}
+
+/// U1-G2 (`26708589` Large-Amount Revert Non-Fallback):
+/// `PEJAK -> USDT` reverting (or <99% partial-filling) at `16,306,315 PEJAK` MUST stay
+/// failed/disabled and NEVER fall back to or recover a prior micro-amount (`266.60 PEJAK`) quote,
+/// AND unlinked non-WETH edges with no `ref_amount` MUST fail closed (`MissingValuation`), NEVER
+/// receiving raw `0.02e18` WETH integer.
+#[test]
+fn u1_g2_26708589_large_amount_revert_non_fallback() {
+    use std::sync::Mutex;
+
+    let weth: Address = WETH.parse().expect("weth");
+    let aave: Address = AAVE.parse().expect("aave");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let usdt: Address = USDT.parse().expect("usdt");
+    let mid = Address::repeat_byte(0x56);
+    let pejak = Address::repeat_byte(0x78);
+    let orphan_tok = Address::repeat_byte(0x99);
+
+    let pejak_micro = U256::from(266_600_000u64); // 266.60 PEJAK
+    let pejak_large = U256::from(16_306_315_000_000u64); // 16,306,315 PEJAK
+    let pool_pejak_usdt = Address::repeat_byte(0x27);
+    let pool_orphan = Address::repeat_byte(0x29);
+
+    let topo = StaticTopology::build(
+        1,
+        "u1-g2-26708589-revert",
+        B256::repeat_byte(0x89),
+        vec![
+            make_topology_edge("weth-aave", Address::repeat_byte(0x21), weth, aave, "1:p21"),
+            make_topology_edge("aave-pejak-micro", Address::repeat_byte(0x22), aave, pejak, "1:p22"),
+            make_topology_edge("weth-usdc", Address::repeat_byte(0x23), weth, usdc, "1:p23"),
+            make_topology_edge("usdc-mid", Address::repeat_byte(0x24), usdc, mid, "1:p24"),
+            make_topology_edge("mid-usdt", Address::repeat_byte(0x25), mid, usdt, "1:p25"),
+            make_topology_edge("usdt-pejak-large", Address::repeat_byte(0x26), usdt, pejak, "1:p26"),
+            make_topology_edge("pejak-usdt", pool_pejak_usdt, pejak, usdt, "1:p27"),
+            make_topology_edge("orphan-weth", pool_orphan, orphan_tok, weth, "1:p29"),
+        ],
+    );
+
+    let hdr0 = BlockHeaderSummary {
+        number: 26_708_588,
+        hash: B256::repeat_byte(0x88),
+        parent_hash: B256::repeat_byte(0x87),
+        timestamp_sec: 1_798_200_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let hdr_26708589 = BlockHeaderSummary {
+        number: 26_708_589,
+        hash: B256::repeat_byte(0x89),
+        parent_hash: hdr0.hash,
+        timestamp_sec: 1_798_200_012,
+        ..hdr0.clone()
+    };
+    let hdr_26708590 = BlockHeaderSummary {
+        number: 26_708_590,
+        hash: B256::repeat_byte(0x90),
+        parent_hash: hdr_26708589.hash,
+        timestamp_sec: 1_798_200_024,
+        ..hdr0.clone()
+    };
+
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr0, BTreeMap::new());
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x02),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let clock = VirtualClock::new(1_798_200_012_000);
+
+    // Part A: Cold start where PEJAK->USDT succeeds at micro 266.60 in an early round, THEN
+    // reverts with insufficient liquidity when re-probed at upgraded 16,306,315 PEJAK!
+    struct RevertAtLargeQuoter {
+        partial_fill_mode: bool,
+        probed_pejak_usdt_amounts: Mutex<Vec<U256>>,
+        orphan_probed: Mutex<bool>,
+        pejak_micro: U256,
+        pejak_large: U256,
+    }
+    impl L0EdgeQuoter for RevertAtLargeQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            match req.edge_id.as_str() {
+                "weth-aave" => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(U256::from(100_000_000_000_000_000u128)),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+                "aave-pejak-micro" => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(self.pejak_micro),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+                "weth-usdc" | "usdc-mid" | "mid-usdt" => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(U256::from(60_000_000u64)),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+                "usdt-pejak-large" => Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(self.pejak_large),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                }),
+                "pejak-usdt" => {
+                    self.probed_pejak_usdt_amounts
+                        .lock()
+                        .expect("lock")
+                        .push(req.amount_in_raw);
+                    if req.amount_in_raw <= U256::from(1_000_000_000u64) {
+                        // Micro liquidity exists for 266.60 PEJAK -> 0.21 USDT
+                        Ok(EdgeProbeResult {
+                            amount_in_raw: req.amount_in_raw,
+                            amount_out_raw: Some(U256::from(210_324u64)),
+                            amount_spent_raw: Some(req.amount_in_raw),
+                            evm_revert_observed: false,
+                            unsupported: false,
+                            disable_for_run: false,
+                        })
+                    } else if self.partial_fill_mode {
+                        // 4.36% partial fill at 16,306,315 PEJAK -> MUST reject!
+                        let spent = req.amount_in_raw * U256::from(436u64) / U256::from(10_000u64);
+                        Ok(EdgeProbeResult {
+                            amount_in_raw: req.amount_in_raw,
+                            amount_out_raw: Some(U256::from(210_324u64)),
+                            amount_spent_raw: Some(spent),
+                            evm_revert_observed: false,
+                            unsupported: false,
+                            disable_for_run: false,
+                        })
+                    } else {
+                        // Hard EVM revert (insufficient liquidity) at 16,306,315 PEJAK!
+                        Ok(EdgeProbeResult {
+                            amount_in_raw: req.amount_in_raw,
+                            amount_out_raw: None,
+                            amount_spent_raw: None,
+                            evm_revert_observed: true,
+                            unsupported: false,
+                            disable_for_run: false,
+                        })
+                    }
+                }
+                "orphan-weth" => {
+                    *self.orphan_probed.lock().expect("lock") = true;
+                    Err("orphan token must NEVER be probed with raw WETH integer!".to_string())
+                }
+                other => Err(format!("unexpected edge {other}")),
+            }
+        }
+    }
+
+    let quoter_revert = RevertAtLargeQuoter {
+        partial_fill_mode: false,
+        probed_pejak_usdt_amounts: Mutex::new(Vec::new()),
+        orphan_probed: Mutex::new(false),
+        pejak_micro,
+        pejak_large,
+    };
+    let (_out, snap) = engine
+        .run_cold_start_multi_hop_pricing(&hdr_26708589, 1_000_000_000, &quoter_revert, &clock, 4)
+        .expect("cold start 26708589");
+
+    assert_eq!(engine.ref_amount(&pejak), Some(pejak_large));
+    assert!(
+        !snap.quote_overlay.quotes.contains_key("pejak-usdt"),
+        "U1-G2: reverting at 16,306,315 PEJAK MUST evict any prior micro quote!"
+    );
+    assert!(snap.quote_overlay.disabled_edge_ids.contains("pejak-usdt"));
+    let row = engine.row("pejak-usdt").expect("pejak-usdt row");
+    assert_eq!(row.status, EffectiveMidStatus::QuoteFailed);
+    assert_eq!(row.amount_in, Some(pejak_large));
+    assert_eq!(row.amount_out, None);
+    assert!(row.evm_revert_observed);
+    assert!(
+        !*quoter_revert.orphan_probed.lock().expect("lock"),
+        "orphan token must never be probed during cold start"
+    );
+
+    // Part B: On next block 26708590, touch BOTH `pejak-usdt` (now 4.36% partial fill at
+    // 16,306,315 PEJAK) AND `orphan-weth` (no ref_amount, no override):
+    // - `pejak-usdt` MUST probe strictly at 16,306,315 PEJAK (never falling back to 266.60) and stay disabled!
+    // - `orphan-weth` MUST NOT be probed with raw 0.02e18 and MUST become MissingValuation!
+    let quoter_partial = RevertAtLargeQuoter {
+        partial_fill_mode: true,
+        probed_pejak_usdt_amounts: Mutex::new(Vec::new()),
+        orphan_probed: Mutex::new(false),
+        pejak_micro,
+        pejak_large,
+    };
+    let mut touch = BlockTouchSet::default();
+    touch.direct_pools.insert(pool_pejak_usdt);
+    touch.direct_pools.insert(pool_orphan);
+    let (_out2, snap2) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: hdr_26708590,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &quoter_partial,
+            &clock,
+        )
+        .expect("block 26708590");
+
+    assert_eq!(
+        *quoter_partial.probed_pejak_usdt_amounts.lock().expect("lock"),
+        vec![pejak_large],
+        "U1-G2: touched pejak-usdt MUST re-probe at 16,306,315 PEJAK (NEVER micro 266.60!)"
+    );
+    assert!(!snap2.quote_overlay.quotes.contains_key("pejak-usdt"));
+    assert!(snap2.quote_overlay.disabled_edge_ids.contains("pejak-usdt"));
+    assert_eq!(
+        engine.row("pejak-usdt").map(|r| r.status),
+        Some(EffectiveMidStatus::QuoteFailed)
+    );
+    assert!(
+        !*quoter_partial.orphan_probed.lock().expect("lock"),
+        "U1-G2: unlinked non-WETH edge MUST NEVER be probed with raw WETH integer 0.02e18!"
+    );
+    assert_eq!(
+        engine.row("orphan-weth").map(|r| r.status),
+        Some(EffectiveMidStatus::MissingValuation)
+    );
+    assert!(!snap2.quote_overlay.quotes.contains_key("orphan-weth"));
+}
+
+/// U1-G3 (Non-Cascading + Three-Fact Integrity):
+/// Upstream change (`WETH -> USDC` 60 -> 75 USDC) updates `ref_amount[USDC]` WITHOUT re-quoting
+/// untouched downstream edges (`USDC -> DAI`, `USDC -> WETH`) and WITHOUT altering their stored
+/// `(amount_in, amount_out)`; subsequent touch or self-heal force-refresh on a downstream edge
+/// immediately picks up the new `ref_amount[USDC] = 75` (zero stale `row.amount_in` pinning!).
+#[test]
+fn u1_g3_non_cascading_and_three_fact_integrity() {
+    use std::sync::Mutex;
+
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let dai: Address = DAI.parse().expect("dai");
+
+    let p_weth_usdc = Address::repeat_byte(0x31);
+    let p_usdc_dai = Address::repeat_byte(0x32);
+    let p_usdc_weth = Address::repeat_byte(0x33);
+
+    let topo = StaticTopology::build(
+        1,
+        "u1-g3-non-cascading",
+        B256::repeat_byte(0x30),
+        vec![
+            make_topology_edge("weth-usdc", p_weth_usdc, weth, usdc, "1:p31"),
+            make_topology_edge("usdc-dai", p_usdc_dai, usdc, dai, "1:p32"),
+            make_topology_edge("usdc-weth", p_usdc_weth, usdc, weth, "1:p33"),
+        ],
+    );
+
+    let mk_hdr = |num: u64, b: u8, pb: u8| BlockHeaderSummary {
+        number: num,
+        hash: B256::repeat_byte(b),
+        parent_hash: B256::repeat_byte(pb),
+        timestamp_sec: 1_798_300_000 + num * 12,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let h0 = mk_hdr(500, 0x50, 0x4f);
+    let h1 = mk_hdr(501, 0x51, 0x50);
+    let h2 = mk_hdr(502, 0x52, 0x51);
+    let h3 = mk_hdr(503, 0x53, 0x52);
+    let h4 = mk_hdr(504, 0x54, 0x53);
+
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &h0, BTreeMap::new());
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x03),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let clock = VirtualClock::new(1_798_300_500_000);
+
+    struct NonCascadeQuoter {
+        weth_to_usdc_out: U256,
+        probed: Mutex<Vec<(String, U256)>>,
+    }
+    impl L0EdgeQuoter for NonCascadeQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            self.probed
+                .lock()
+                .expect("lock")
+                .push((req.edge_id.clone(), req.amount_in_raw));
+            let out = match req.edge_id.as_str() {
+                "weth-usdc" => self.weth_to_usdc_out,
+                // 1 USDC (6 dec) -> 1 DAI (18 dec)
+                "usdc-dai" => req.amount_in_raw * U256::from(1_000_000_000_000u64),
+                // 60 USDC -> 0.0199 WETH (scaled linearly with probed input)
+                "usdc-weth" => {
+                    req.amount_in_raw * U256::from(19_900_000_000_000_000u128)
+                        / U256::from(60_000_000u64)
+                }
+                other => return Err(format!("unexpected edge {other}")),
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let usdc_60 = U256::from(60_000_000u64);
+    let usdc_75 = U256::from(75_000_000u64);
+    let dai_60 = U256::from(60_000_000_000_000_000_000u128);
+    let dai_75 = U256::from(75_000_000_000_000_000_000u128);
+    let weth_199 = U256::from(19_900_000_000_000_000u128);
+
+    // Block 501: Cold start at 0.02 WETH -> 60 USDC
+    let q_501 = NonCascadeQuoter {
+        weth_to_usdc_out: usdc_60,
+        probed: Mutex::new(Vec::new()),
+    };
+    engine
+        .run_cold_start_multi_hop_pricing(&h1, 1_000_000_000, &q_501, &clock, 4)
+        .expect("cold start 501");
+    assert_eq!(engine.ref_amount(&usdc), Some(usdc_60));
+    assert_eq!(engine.ref_amount(&dai), Some(dai_60));
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_in), Some(usdc_60));
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_out), Some(dai_60));
+    assert_eq!(engine.row("usdc-weth").and_then(|r| r.amount_in), Some(usdc_60));
+    assert_eq!(engine.row("usdc-weth").and_then(|r| r.amount_out), Some(weth_199));
+
+    // Block 502: ONLY `weth-usdc` is touched and updates to 75 USDC!
+    let q_502 = NonCascadeQuoter {
+        weth_to_usdc_out: usdc_75,
+        probed: Mutex::new(Vec::new()),
+    };
+    let mut touch_502 = BlockTouchSet::default();
+    touch_502.direct_pools.insert(p_weth_usdc);
+    let (out_502, snap_502) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h2,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_502,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &q_502,
+            &clock,
+        )
+        .expect("block 502");
+
+    // Non-Cascading + Three-Fact Integrity checks:
+    assert_eq!(out_502.repriced_edge_count, 1, "ONLY weth-usdc may be probed on block 502");
+    assert_eq!(
+        *q_502.probed.lock().expect("lock"),
+        vec![("weth-usdc".to_string(), U256::from(20_000_000_000_000_000u128))]
+    );
+    // Fact 1: ref_amount[USDC] updated to 75 USDC
+    assert_eq!(engine.ref_amount(&usdc), Some(usdc_75));
+    // Fact 2 & 3: untouched downstream rows & snapshot quotes retain their exact measured (60, 60e18 / 0.0199)
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_in), Some(usdc_60));
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_out), Some(dai_60));
+    assert_eq!(
+        snap_502.quote_overlay.quotes.get("usdc-dai"),
+        Some(&EdgeQuoteEntry {
+            amount_in_raw: usdc_60,
+            amount_out_raw: dai_60,
+        })
+    );
+    assert_eq!(engine.row("usdc-weth").and_then(|r| r.amount_in), Some(usdc_60));
+    assert_eq!(engine.row("usdc-weth").and_then(|r| r.amount_out), Some(weth_199));
+
+    // Block 503: Subsequent touch on `usdc-dai` MUST immediately pick up new ref_amount[USDC] = 75!
+    let q_503 = NonCascadeQuoter {
+        weth_to_usdc_out: usdc_75,
+        probed: Mutex::new(Vec::new()),
+    };
+    let mut touch_503 = BlockTouchSet::default();
+    touch_503.direct_pools.insert(p_usdc_dai);
+    let (out_503, snap_503) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h3,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_503,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &q_503,
+            &clock,
+        )
+        .expect("block 503");
+
+    assert_eq!(out_503.repriced_edge_count, 1);
+    assert_eq!(
+        *q_503.probed.lock().expect("lock"),
+        vec![("usdc-dai".to_string(), usdc_75)],
+        "U1-G3: touched downstream edge MUST pick up new ref_amount[USDC]=75 (NEVER stale 60!)"
+    );
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_in), Some(usdc_75));
+    assert_eq!(engine.row("usdc-dai").and_then(|r| r.amount_out), Some(dai_75));
+    assert_eq!(engine.ref_amount(&dai), Some(dai_75));
+    // Still-untouched `usdc-weth` keeps (60, 0.0199)
+    assert_eq!(
+        snap_503.quote_overlay.quotes.get("usdc-weth"),
+        Some(&EdgeQuoteEntry {
+            amount_in_raw: usdc_60,
+            amount_out_raw: weth_199,
+        })
+    );
+
+    // Block 504: Self-heal force-refresh on `usdc-weth` (zero logs) also immediately picks up 75 USDC!
+    let q_504 = NonCascadeQuoter {
+        weth_to_usdc_out: usdc_75,
+        probed: Mutex::new(Vec::new()),
+    };
+    let (out_504, _snap_504) = engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h4,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: BlockTouchSet::default(),
+                force_refresh_keys: vec!["usdc-weth".to_string()],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &q_504,
+            &clock,
+        )
+        .expect("block 504 force-refresh");
+    assert_eq!(out_504.repriced_edge_count, 1);
+    assert_eq!(
+        *q_504.probed.lock().expect("lock"),
+        vec![("usdc-weth".to_string(), usdc_75)]
+    );
+}
+
+/// U1-G4 (Stratified Same-Pool Single-Pool Token):
+/// `WETH -> T` and `T -> WETH` on the SAME pool A cleanly derives `ref_amount[T]` and quotes
+/// `T -> WETH`, while execution-time / atomic-cycle conflict rules (`allow_repeated_pools=false`)
+/// remain completely intact.
+#[test]
+fn u1_g4_stratified_same_pool_single_pool_token() {
+    let weth: Address = WETH.parse().expect("weth");
+    let token_t = Address::repeat_byte(0x44);
+    let pool_a = Address::repeat_byte(0xaa);
+
+    let topo = StaticTopology::build(
+        1,
+        "u1-g4-same-pool",
+        B256::repeat_byte(0x44),
+        vec![
+            make_topology_edge("weth-t-poolA", pool_a, weth, token_t, "1:pool-a"),
+            make_topology_edge("t-weth-poolA", pool_a, token_t, weth, "1:pool-a"),
+        ],
+    );
+    let hdr0 = BlockHeaderSummary {
+        number: 600,
+        hash: B256::repeat_byte(0x60),
+        parent_hash: B256::repeat_byte(0x5f),
+        timestamp_sec: 1_798_400_000,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let hdr1 = BlockHeaderSummary {
+        number: 601,
+        hash: B256::repeat_byte(0x61),
+        parent_hash: hdr0.hash,
+        timestamp_sec: 1_798_400_012,
+        ..hdr0.clone()
+    };
+
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr0, BTreeMap::new());
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x04),
+        init_snap,
+        BTreeMap::new(),
+    );
+    let clock = VirtualClock::new(1_798_400_012_000);
+
+    let expected_t_ref = U256::from(1_234_567_000_000u64);
+    let expected_weth_back = U256::from(21_000_000_000_000_000u128); // artificially high spread to test cycle conflict guard!
+
+    struct SamePoolQuoter {
+        t_out: U256,
+        weth_out: U256,
+    }
+    impl L0EdgeQuoter for SamePoolQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            let out = match req.edge_id.as_str() {
+                "weth-t-poolA" => {
+                    assert_eq!(req.amount_in_raw, U256::from(20_000_000_000_000_000u128));
+                    self.t_out
+                }
+                "t-weth-poolA" => {
+                    assert_eq!(req.amount_in_raw, self.t_out);
+                    self.weth_out
+                }
+                other => return Err(format!("unexpected edge {other}")),
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let (outcome, snap) = engine
+        .run_cold_start_multi_hop_pricing(
+            &hdr1,
+            1_000_000_000,
+            &SamePoolQuoter {
+                t_out: expected_t_ref,
+                weth_out: expected_weth_back,
+            },
+            &clock,
+            4,
+        )
+        .expect("U1-G4: single-pool token cold start must succeed");
+
+    assert_eq!(outcome.admitted_quote_count, 2);
+    assert_eq!(engine.ref_amount(&token_t), Some(expected_t_ref));
+    assert_eq!(
+        snap.quote_overlay.quotes.get("t-weth-poolA"),
+        Some(&EdgeQuoteEntry {
+            amount_in_raw: expected_t_ref,
+            amount_out_raw: expected_weth_back,
+        })
+    );
+    assert!(snap.quote_overlay.token_to_weth_ratios.contains_key(&token_t));
+
+    // Stratified policy verification: atomic-cycle enumeration (`allow_repeated_pools = false`)
+    // MUST STILL reject the same-pool 2-hop cycle `weth-t-poolA -> t-weth-poolA`!
+    let enum_table =
+        UnifiedEnumTable::from_block_snapshot(&snap, weth, true).expect("build enum table");
+    let weth_id = enum_table.token_id(&weth).expect("weth id");
+    let enum_res = UnifiedEnumKernel::enumerate(
+        &enum_table,
+        UnifiedEnumQuery {
+            mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+            funding_tokens: &[weth_id],
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: false,
+            allow_protocol_repeats: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 500.0,
+            max_results: Some(16),
+            threads: 1,
+            memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+            deadline_at_ms: f64::INFINITY,
+            cancel_flag: None,
+            clock: None,
+        },
+    )
+    .expect("enumerate");
+    assert!(
+        enum_res.cycles.is_empty(),
+        "U1-G4: stratified same-pool policy MUST keep atomic-cycle same-pool conflict exclusion intact!"
+    );
+}
+
+/// U1-G5 (`0.02 WETH` Frozen Default + Reorg Rollback of `token_ref_amounts`):
+/// Verifies `DEFAULT_EFFECTIVE_WETH_INPUT_WEI`, `DEFAULT_REFERENCE_WETH_INPUT_WEI`, and
+/// `L0PricingConfig::default()` are permanently frozen at `0.02 WETH` (`20_000_000_000_000_000`),
+/// initial `token_ref_amounts` contains `WETH -> 0.02 WETH` and `Address::ZERO -> 0.02 ETH`,
+/// and `restore_snapshot_for_parent` restores `token_ref_amounts` cleanly across BOTH history
+/// unwind (Case 1) and ring-buffer snapshot rebuild (Case 2)!
+#[test]
+fn u1_g5_default_0_02_weth_and_reorg_rollback_token_ref_amounts() {
+    use mev_core::pricing::{DEFAULT_EFFECTIVE_WETH_INPUT_WEI, DEFAULT_REFERENCE_WETH_INPUT_WEI};
+    use std::sync::Mutex;
+
+    const FROZEN_0_02_WETH: u128 = 20_000_000_000_000_000;
+    assert_eq!(DEFAULT_EFFECTIVE_WETH_INPUT_WEI, FROZEN_0_02_WETH);
+    assert_eq!(DEFAULT_REFERENCE_WETH_INPUT_WEI, FROZEN_0_02_WETH);
+    assert_eq!(
+        L0PricingConfig::default().reference_weth_input,
+        U256::from(FROZEN_0_02_WETH)
+    );
+
+    let weth: Address = WETH.parse().expect("weth");
+    let usdc: Address = USDC.parse().expect("usdc");
+    let p_in = Address::repeat_byte(0x91);
+    let p_out = Address::repeat_byte(0x92);
+    let topo = StaticTopology::build(
+        1,
+        "u1-g5-reorg-ref",
+        B256::repeat_byte(0x90),
+        vec![
+            make_topology_edge("weth-usdc", p_in, weth, usdc, "1:p91"),
+            make_topology_edge("usdc-weth", p_out, usdc, weth, "1:p92"),
+        ],
+    );
+
+    let mk_hdr = |num: u64, b: u8, pb: u8| BlockHeaderSummary {
+        number: num,
+        hash: B256::repeat_byte(b),
+        parent_hash: B256::repeat_byte(pb),
+        timestamp_sec: 1_798_500_000 + num * 12,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 18_000_000,
+        slot: None,
+    };
+    let h99 = mk_hdr(99, 0x09, 0x08);
+    let h100 = mk_hdr(100, 0x10, 0x09);
+    let h101 = mk_hdr(101, 0x11, 0x10);
+    let h102 = mk_hdr(102, 0x12, 0x11);
+    let h102_fork = mk_hdr(102, 0x22, 0x11);
+
+    let init_snap = initial_snapshot_for(Arc::clone(&topo), &h99, BTreeMap::new());
+    let mut engine = L0PricingEngine::new(
+        L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        },
+        EXPECTED_STAGE0_CONTINUATION_IDENTITY.to_string(),
+        B256::repeat_byte(0x05),
+        init_snap,
+        BTreeMap::new(),
+    );
+
+    // Fresh engine initializes WETH and canonical native ETH to 0.02 WETH!
+    assert_eq!(engine.ref_amount(&weth), Some(U256::from(FROZEN_0_02_WETH)));
+    assert_eq!(
+        engine.ref_amount(&Address::ZERO),
+        Some(U256::from(FROZEN_0_02_WETH))
+    );
+    assert_eq!(engine.ref_amount(&usdc), None);
+
+    struct FixedOutQuoter {
+        usdc_out: U256,
+        last_usdc_weth_in: Mutex<Option<U256>>,
+    }
+    impl L0EdgeQuoter for FixedOutQuoter {
+        fn probe_edge(
+            &self,
+            req: &EdgeProbeRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<EdgeProbeResult, String> {
+            let out = if req.edge_id == "weth-usdc" {
+                self.usdc_out
+            } else {
+                *self.last_usdc_weth_in.lock().expect("lock") = Some(req.amount_in_raw);
+                U256::from(19_900_000_000_000_000u128)
+            };
+            Ok(EdgeProbeResult {
+                amount_in_raw: req.amount_in_raw,
+                amount_out_raw: Some(out),
+                amount_spent_raw: Some(req.amount_in_raw),
+                evm_revert_observed: false,
+                unsupported: false,
+                disable_for_run: false,
+            })
+        }
+    }
+
+    let clock = VirtualClock::new(1_798_500_000_000);
+    // Block 100 cold start: ref_amount[USDC] = 60M
+    engine
+        .run_cold_start_multi_hop_pricing(
+            &h100,
+            1_000_000_000,
+            &FixedOutQuoter {
+                usdc_out: U256::from(60_000_000u64),
+                last_usdc_weth_in: Mutex::new(None),
+            },
+            &clock,
+            4,
+        )
+        .expect("cold start 100");
+    assert_eq!(engine.ref_amount(&usdc), Some(U256::from(60_000_000u64)));
+
+    // Block 101: WETH->USDC changes to 70M
+    let mut touch_in = BlockTouchSet::default();
+    touch_in.direct_pools.insert(p_in);
+    engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h101.clone(),
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_in.clone(),
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &FixedOutQuoter {
+                usdc_out: U256::from(70_000_000u64),
+                last_usdc_weth_in: Mutex::new(None),
+            },
+            &clock,
+        )
+        .expect("block 101");
+    assert_eq!(engine.ref_amount(&usdc), Some(U256::from(70_000_000u64)));
+
+    // Block 102: WETH->USDC changes to 80M
+    engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h102,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_in,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &FixedOutQuoter {
+                usdc_out: U256::from(80_000_000u64),
+                last_usdc_weth_in: Mutex::new(None),
+            },
+            &clock,
+        )
+        .expect("block 102");
+    assert_eq!(engine.ref_amount(&usdc), Some(U256::from(80_000_000u64)));
+
+    // Rollback to parent 101 via `restore_snapshot_for_parent`: `token_ref_amounts[USDC]` MUST
+    // revert cleanly from 80M -> 70M!
+    assert!(engine.restore_snapshot_for_parent(h101.hash));
+    assert_eq!(engine.current_snapshot().block_hash, h101.hash);
+    assert_eq!(
+        engine.ref_amount(&usdc),
+        Some(U256::from(70_000_000u64)),
+        "U1-G5: restore_snapshot_for_parent MUST restore token_ref_amounts[USDC] to 70M!"
+    );
+
+    // Apply fork block 102b touching `usdc-weth`: MUST probe with restored 70M (NOT orphaned 80M!)
+    let mut touch_out = BlockTouchSet::default();
+    touch_out.direct_pools.insert(p_out);
+    let q_fork = FixedOutQuoter {
+        usdc_out: U256::from(70_000_000u64),
+        last_usdc_weth_in: Mutex::new(None),
+    };
+    engine
+        .apply_block_update(
+            &BlockPricingInput {
+                header: h102_fork,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_out,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &q_fork,
+            &clock,
+        )
+        .expect("fork 102b");
+    assert_eq!(
+        *q_fork.last_usdc_weth_in.lock().expect("lock"),
+        Some(U256::from(70_000_000u64)),
+        "U1-G5: fork block after restore MUST probe with restored 70M ref_amount!"
+    );
+
+    // Also verify Case 2 of `restore_snapshot_for_parent` (ring-buffer snapshot rebuild when
+    // `history` was cleared by a multi-block live union catch-up):
+    let h103 = mk_hdr(103, 0x23, 0x22);
+    let h104 = mk_hdr(104, 0x24, 0x23);
+    let mut touch_in_104 = BlockTouchSet::default();
+    touch_in_104.direct_pools.insert(p_in);
+    engine
+        .apply_live_union_catchup_block(
+            &[h103, h104.clone()],
+            &BlockPricingInput {
+                header: h104,
+                next_base_fee_wei: 1_000_000_000,
+                touch_set: touch_in_104,
+                force_refresh_keys: vec![],
+                disabled_edge_ids: BTreeSet::new(),
+                amount_in_overrides: BTreeMap::new(),
+            },
+            &FixedOutQuoter {
+                usdc_out: U256::from(90_000_000u64),
+                last_usdc_weth_in: Mutex::new(None),
+            },
+            &clock,
+        )
+        .expect("live union catchup 103..104");
+    assert_eq!(engine.ref_amount(&usdc), Some(U256::from(90_000_000u64)));
+
+    // Now restore block 100 (outside `history`, served from `recent_snapshots` ring buffer!):
+    assert!(engine.restore_snapshot_for_parent(h100.hash));
+    assert_eq!(engine.current_snapshot().block_hash, h100.hash);
+    assert_eq!(
+        engine.ref_amount(&usdc),
+        Some(U256::from(60_000_000u64)),
+        "U1-G5: restoring block 100 via recent_snapshots MUST restore token_ref_amounts[USDC] to 60M!"
     );
 }
