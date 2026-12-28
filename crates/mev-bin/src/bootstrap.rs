@@ -4339,6 +4339,12 @@ type RunnableDirtyEdgeItem = (usize, Vec<u8>, Vec<WireMdbxAccountOverride>, bool
 const L0_DIRTY_EVM_SEQLOCK_MAX_RETRIES: usize = 7;
 const L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS: u64 = 15;
 const L0_DIRTY_EVM_GAS_CUSHION_WEI: u128 = 100_000_000_000_000_000_000; // 100 ETH
+/// Maximum items (`edges` or token balance/slot probes) per `DirtyEvm` batch strictly during
+/// `tip_following == true` cold-start (`C12.3B`). Keeps each cold-start `DirtyEvm` call well
+/// under the 12 s Ethereum block time so `MdbxBatchTx` never pins freelist pages across block
+/// commits and a single Reth commit only retries `<= 512` items. Pinned per-block cutover
+/// (`tip_following == false`) is NEVER chunked by this limit.
+const L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE: usize = 512;
 
 /// Maximum distinct filtered third-party contracts allowed for a single edge's L0 `DirtyEvm`
 /// read-set before treating that edge as noisy and skipping its discovered bindings (`C12.3B`).
@@ -4976,8 +4982,17 @@ pub struct ProductionL0EdgeQuoter {
     /// flow strictly through `StateDb::BlockReadCache` (ZERO `PoolStateCache`!).
     erc20_balance_slots: SharedErc20BalanceSlotMap,
     cold_start_tip_following: AtomicBool,
+    /// Strictly local loopback Reth HTTP RPC URL (`127.0.0.1` / `localhost` / `[::1]`, 0 Alchemy CU)
+    /// used ONLY when Reth V2 static-file headers leave `MdbxTipStatus.tip_block_hash == None`
+    /// during `tip_following == true` cold-start (`C12.3B`).
+    rpc_url: Option<String>,
+    /// Cached `(persisted_block, meta_txnid, verified_tip_hash)` so consecutive 512-item cold-start
+    /// chunks on the same Reth V2 block pay zero extra loopback RPC calls (`C12.3B`).
+    last_verified_mdbx_tip: RwLock<Option<(u64, u64, B256)>>,
     /// Optional per-edge `SLOAD` read-set collector for V4 wrapper-hook auto-binding (`C12.3B`).
     readset_collector: Option<Arc<L0ReadSetCollector>>,
+    #[cfg(test)]
+    recorded_dirty_batch_sizes: Mutex<Vec<usize>>,
 }
 
 impl ProductionL0EdgeQuoter {
@@ -5021,13 +5036,34 @@ impl ProductionL0EdgeQuoter {
             active_block_ctx: RwLock::new(initial_block_ctx),
             erc20_balance_slots,
             cold_start_tip_following: AtomicBool::new(false),
+            rpc_url: None,
+            last_verified_mdbx_tip: RwLock::new(None),
             readset_collector: None,
+            #[cfg(test)]
+            recorded_dirty_batch_sizes: Mutex::new(Vec::new()),
         }
     }
 
     fn with_readset_collector(mut self, collector: Arc<L0ReadSetCollector>) -> Self {
         self.readset_collector = Some(collector);
         self
+    }
+
+    fn with_loopback_rpc_url(mut self, rpc_url: Option<String>) -> Self {
+        self.rpc_url = rpc_url.filter(|u| {
+            let trimmed = u.trim();
+            !trimmed.is_empty() && assert_loopback_l0_rpc_url(trimmed).is_ok()
+        });
+        self
+    }
+
+    #[cfg(test)]
+    fn take_recorded_dirty_batch_sizes(&self) -> Vec<usize> {
+        let mut guard = self
+            .recorded_dirty_batch_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     fn set_active_header(&self, header: &BlockHeaderSummary) {
@@ -5052,29 +5088,125 @@ impl ProductionL0EdgeQuoter {
         &self.revm_core
     }
 
+    fn resolve_tip_hash_for_mdbx_status_with<F>(
+        &self,
+        st: &mev_revm::state_db::MdbxTipStatus,
+        v2_fallback: F,
+    ) -> Result<Option<B256>, L0ProbeError>
+    where
+        F: FnOnce(&str, u64) -> Result<BlockHeaderSummary, String>,
+    {
+        if st.state_masking_active {
+            return Err(L0ProbeError::RetryableInfra(
+                PricingStateError::StateMaskingActive {
+                    finish_block: st.persisted_block,
+                    unmasked_block: st.unmasked_block,
+                },
+            ));
+        }
+        if let Some(h) = st.tip_block_hash {
+            if st.persisted_block > 0 && h != B256::ZERO {
+                self.revm_core
+                    .state_db()
+                    .register_canonical_block_hash(st.persisted_block, h);
+            }
+            return Ok(Some(h));
+        }
+        if st.persisted_block == 0 {
+            return Ok(None);
+        }
+        {
+            let guard = self
+                .last_verified_mdbx_tip
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_bn, cached_txnid, cached_hash)) = *guard {
+                if cached_bn == st.persisted_block && cached_txnid == st.meta_txnid {
+                    return Ok(Some(cached_hash));
+                }
+            }
+        }
+        let Some(rpc_url) = self.rpc_url.as_deref() else {
+            return Ok(None);
+        };
+        if assert_loopback_l0_rpc_url(rpc_url).is_err() {
+            return Ok(None);
+        }
+        let hdr = v2_fallback(rpc_url, st.persisted_block).map_err(|msg| {
+            L0ProbeError::RetryableInfra(PricingStateError::ConcurrentMutation(msg))
+        })?;
+        if hdr.hash == B256::ZERO {
+            return Ok(None);
+        }
+        let state_db = self.revm_core.state_db();
+        state_db.register_canonical_block_hash(hdr.number, hdr.hash);
+        if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
+            state_db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
+        }
+        if hdr.number == st.persisted_block {
+            let mut guard = self
+                .last_verified_mdbx_tip
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = Some((st.persisted_block, st.meta_txnid, hdr.hash));
+        }
+        Ok(Some(hdr.hash))
+    }
+
     fn resolve_latest_mdbx_tip_hash(&self) -> Result<Option<B256>, L0ProbeError> {
         let state_db = Arc::clone(self.revm_core.state_db());
         let tip_res = run_on_flat_bulk_cutover("l0-cold-start-tip-hash", move || {
             state_db.tip_status()
         })
         .map_err(|e| L0ProbeError::FatalInfra(PricingStateError::Mdbx(e)))?;
-        match tip_res {
-            Ok(Some(st)) => {
-                if st.state_masking_active {
-                    return Err(L0ProbeError::RetryableInfra(
-                        PricingStateError::StateMaskingActive {
-                            finish_block: st.persisted_block,
-                            unmasked_block: st.unmasked_block,
-                        },
+        let Some(st) = (match tip_res {
+            Ok(opt) => opt,
+            Err(e) => {
+                return Err(L0ProbeError::from_pricing_state_error(
+                    PricingStateError::from(e),
+                ));
+            }
+        }) else {
+            return Ok(None);
+        };
+        let fallback_ts_sec = self
+            .active_block_ctx
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .timestamp;
+        self.resolve_tip_hash_for_mdbx_status_with(&st, |rpc_url, _persisted_block| {
+            resolve_verified_mdbx_tip_header(
+                self.revm_core.state_db(),
+                Some(rpc_url),
+                fallback_ts_sec,
+            )
+        })
+    }
+
+    fn resolve_latest_mdbx_tip_hash_with_retry(&self) -> Result<Option<B256>, L0ProbeError> {
+        let max_attempts = if !is_current_thread_in_any_flat_pool() {
+            L0_DIRTY_EVM_SEQLOCK_MAX_RETRIES + 1
+        } else {
+            1
+        };
+        let mut last_err: Option<L0ProbeError> = None;
+        for attempt in 0..max_attempts {
+            match self.resolve_latest_mdbx_tip_hash() {
+                Ok(opt) => return Ok(opt),
+                Err(err @ L0ProbeError::RetryableInfra(_)) if attempt + 1 < max_attempts => {
+                    last_err = Some(err);
+                    Self::wait_delayed_retry_backoff(Duration::from_millis(
+                        L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS.saturating_mul((attempt + 1) as u64),
                     ));
                 }
-                Ok(st.tip_block_hash)
+                Err(err) => return Err(err),
             }
-            Ok(None) => Ok(None),
-            Err(e) => Err(L0ProbeError::from_pricing_state_error(
-                PricingStateError::from(e),
-            )),
         }
+        Err(last_err.unwrap_or_else(|| {
+            L0ProbeError::RetryableInfra(PricingStateError::ConcurrentMutation(
+                "l0_cold_start_tip_hash_retries_exhausted".to_string(),
+            ))
+        }))
     }
 
     fn wait_delayed_retry_backoff(delay: Duration) {
@@ -5108,6 +5240,13 @@ impl ProductionL0EdgeQuoter {
         };
 
         'retry: for attempt in 0..max_attempts {
+            #[cfg(test)]
+            {
+                self.recorded_dirty_batch_sizes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(wire_req.edges.len());
+            }
             let resp_res = self
                 .revm_core
                 .run_dirty_edges_inproc_with_hint(wire_req, None, None, hint);
@@ -5151,6 +5290,16 @@ impl ProductionL0EdgeQuoter {
                         .clone()
                         .unwrap_or_else(|| "dirty_evm_not_ok".to_string());
                     if resp.state_masking_active {
+                        if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
+                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip_hash() {
+                                wire_req.parent_hash = latest;
+                            }
+                            Self::wait_delayed_retry_backoff(Duration::from_millis(
+                                L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS
+                                    .saturating_mul((attempt + 1) as u64),
+                            ));
+                            continue;
+                        }
                         return Err(L0ProbeError::RetryableInfra(
                             PricingStateError::StateMaskingActive {
                                 finish_block: block_number,
@@ -5179,8 +5328,12 @@ impl ProductionL0EdgeQuoter {
                     }
                     if resp.stale_tip {
                         if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
-                            if let Some(latest) = self.resolve_latest_mdbx_tip_hash()? {
-                                wire_req.parent_hash = latest;
+                            match self.resolve_latest_mdbx_tip_hash() {
+                                Ok(Some(latest)) => {
+                                    wire_req.parent_hash = latest;
+                                }
+                                Ok(None) | Err(L0ProbeError::RetryableInfra(_)) => {}
+                                Err(err) => return Err(err),
                             }
                             Self::wait_delayed_retry_backoff(Duration::from_millis(
                                 L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS
@@ -5267,6 +5420,29 @@ impl ProductionL0EdgeQuoter {
         if tokens.is_empty() {
             return Ok((HashMap::new(), HashMap::new()));
         }
+        if tip_following && tokens.len() > L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE {
+            let mut merged_balances: HashMap<Address, U256> = HashMap::with_capacity(tokens.len());
+            let mut merged_discovered: HashMap<Address, (Address, U256)> = HashMap::new();
+            for tok_chunk in tokens.chunks(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE) {
+                if self.has_mdbx {
+                    if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
+                        *effective_parent_hash = latest;
+                    }
+                }
+                let (bals, disc) = self.read_balances_and_discover_slots_via_dirty_evm(
+                    tok_chunk,
+                    discover_slots,
+                    block_number,
+                    requested_block_hash,
+                    effective_parent_hash,
+                    target_env,
+                    tip_following,
+                )?;
+                merged_balances.extend(bals);
+                merged_discovered.extend(disc);
+            }
+            return Ok((merged_balances, merged_discovered));
+        }
         let bal_cd = hex_to_bytes_strict(
             &fast_balance_of_calldata(&format!("{:#x}", self.executor))
                 .map_err(L0ProbeError::EdgeBusiness)?,
@@ -5350,76 +5526,89 @@ impl ProductionL0EdgeQuoter {
             return Ok((balances, HashMap::new()));
         }
 
-        // Step B: Single batched DirtyEvm sentinel verification across all candidate slots in parallel!
+        // Step B: Single batched DirtyEvm sentinel verification across all candidate slots in parallel
+        // (chunked to `<= 512` strictly when `tip_following == true` during cold-start!).
         let use_hot_b = !tip_following && !is_hot_in_flight();
         let hint_b = if use_hot_b {
             FlatExecHint::cutover()
         } else {
             FlatExecHint::bulk().with_stage(ComputeStage::Cutover)
         };
-        let mut verify_req = WireMdbxDirtyEdgeReq {
-            chain_id: 1,
-            parent_hash: *effective_parent_hash,
-            target_env: target_env.clone(),
-            blob_base_fee: None,
-            required_code_bundle_ids: Vec::new(),
-            shared_state_overrides: vec![self.owner_gas_cushion_override(U256::ZERO, false)],
-            default_recorder_code_bundle_id: None,
-            harness_addresses: vec![self.owner],
-            edges: candidates
-                .iter()
-                .map(|&(tok, slot_addr, slot_u256, sentinel)| WireMdbxDirtyEdgeInput {
-                    id: Some(format!("slot:{tok:#x}")),
-                    from: self.owner,
-                    to: tok,
-                    data: bal_bytes.clone(),
-                    value: U256::ZERO,
-                    gas_limit: 250_000,
-                    gas_price: Some(target_env.base_fee_per_gas),
-                    recorder: None,
-                    recorder_code_bundle_id: None,
-                    extra_overrides: vec![WireMdbxAccountOverride {
-                        address: slot_addr,
-                        balance: None,
-                        nonce: None,
-                        inline_code: None,
-                        code_bundle_id: None,
-                        state_clear: false,
-                        state_diff: vec![(slot_u256, sentinel)],
-                    }],
-                })
-                .collect(),
-            max_threads: Some(if use_hot_b {
-                hot_pool_threads()
-            } else {
-                bulk_pool_threads()
-            }),
-            deadline_ms_from_now: None,
-            skip_witness: !use_hot_b,
-            touched_accounts_aware: false,
-        };
-        let resp_b = self.run_dirty_edges_batch_typed(
-            &mut verify_req,
-            block_number,
-            requested_block_hash,
-            tip_following,
-            hint_b,
-        )?;
-        *effective_parent_hash = verify_req.parent_hash;
-
         let mut discovered: HashMap<Address, (Address, U256)> = HashMap::new();
-        for (&(tok, slot_addr, slot_u256, sentinel), det) in
-            candidates.iter().zip(resp_b.results.iter())
-        {
-            if discovered.contains_key(&tok) {
-                continue;
+        let cand_chunk_len = if tip_following && candidates.len() > L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE {
+            L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE
+        } else {
+            candidates.len()
+        };
+        for cand_chunk in candidates.chunks(cand_chunk_len) {
+            if tip_following && self.has_mdbx {
+                if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
+                    *effective_parent_hash = latest;
+                }
             }
-            if det.wire.ok
-                && det.wire.status_ok
-                && det.wire.return_data.len() >= 32
-                && U256::from_be_slice(&det.wire.return_data[..32]) == sentinel
+            let mut verify_req = WireMdbxDirtyEdgeReq {
+                chain_id: 1,
+                parent_hash: *effective_parent_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: vec![self.owner_gas_cushion_override(U256::ZERO, false)],
+                default_recorder_code_bundle_id: None,
+                harness_addresses: vec![self.owner],
+                edges: cand_chunk
+                    .iter()
+                    .map(|&(tok, slot_addr, slot_u256, sentinel)| WireMdbxDirtyEdgeInput {
+                        id: Some(format!("slot:{tok:#x}")),
+                        from: self.owner,
+                        to: tok,
+                        data: bal_bytes.clone(),
+                        value: U256::ZERO,
+                        gas_limit: 250_000,
+                        gas_price: Some(target_env.base_fee_per_gas),
+                        recorder: None,
+                        recorder_code_bundle_id: None,
+                        extra_overrides: vec![WireMdbxAccountOverride {
+                            address: slot_addr,
+                            balance: None,
+                            nonce: None,
+                            inline_code: None,
+                            code_bundle_id: None,
+                            state_clear: false,
+                            state_diff: vec![(slot_u256, sentinel)],
+                        }],
+                    })
+                    .collect(),
+                max_threads: Some(if use_hot_b {
+                    hot_pool_threads()
+                } else {
+                    bulk_pool_threads()
+                }),
+                deadline_ms_from_now: None,
+                skip_witness: !use_hot_b,
+                touched_accounts_aware: false,
+            };
+            let resp_b = self.run_dirty_edges_batch_typed(
+                &mut verify_req,
+                block_number,
+                requested_block_hash,
+                tip_following,
+                hint_b,
+            )?;
+            *effective_parent_hash = verify_req.parent_hash;
+
+            for (&(tok, slot_addr, slot_u256, sentinel), det) in
+                cand_chunk.iter().zip(resp_b.results.iter())
             {
-                discovered.insert(tok, (slot_addr, slot_u256));
+                if discovered.contains_key(&tok) {
+                    continue;
+                }
+                if det.wire.ok
+                    && det.wire.status_ok
+                    && det.wire.return_data.len() >= 32
+                    && U256::from_be_slice(&det.wire.return_data[..32]) == sentinel
+                {
+                    discovered.insert(tok, (slot_addr, slot_u256));
+                }
             }
         }
         Ok((balances, discovered))
@@ -5439,6 +5628,41 @@ impl ProductionL0EdgeQuoter {
         tip_following: bool,
         use_hot_sub: bool,
     ) -> Result<mev_revm::revm_core::DirtyEdgeDetailedResp, L0ProbeError> {
+        if tip_following && sub_runnable.len() > L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE {
+            let mut combined: Option<mev_revm::revm_core::DirtyEdgeDetailedResp> = None;
+            for chunk in sub_runnable.chunks(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE) {
+                if self.has_mdbx {
+                    if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
+                        *effective_parent_hash = latest;
+                    }
+                }
+                let chunk_resp = self.execute_dirty_evm_runnable_subbatch(
+                    chunk,
+                    reqs,
+                    block_number,
+                    block_hash,
+                    effective_parent_hash,
+                    target_env,
+                    max_native_eth_in,
+                    gas_cap,
+                    tip_following,
+                    use_hot_sub,
+                )?;
+                match combined.as_mut() {
+                    Some(acc) => {
+                        acc.l2_mdbx_reads = acc.l2_mdbx_reads.saturating_add(chunk_resp.l2_mdbx_reads);
+                        acc.exec_ms += chunk_resp.exec_ms;
+                        acc.cpu_time_us = acc.cpu_time_us.saturating_add(chunk_resp.cpu_time_us);
+                        acc.tx_open_count = acc.tx_open_count.saturating_add(chunk_resp.tx_open_count);
+                        acc.tx_open_us = acc.tx_open_us.saturating_add(chunk_resp.tx_open_us);
+                        acc.worker_wait_us = acc.worker_wait_us.saturating_add(chunk_resp.worker_wait_us);
+                        acc.results.extend(chunk_resp.results);
+                    }
+                    None => combined = Some(chunk_resp),
+                }
+            }
+            return Ok(combined.expect("non-empty sub_runnable produces at least one chunk"));
+        }
         let hint = if use_hot_sub {
             FlatExecHint::cutover()
         } else {
@@ -5547,7 +5771,7 @@ impl ProductionL0EdgeQuoter {
 
         let mut effective_parent_hash = block_hash;
         if tip_following && self.has_mdbx {
-            match self.resolve_latest_mdbx_tip_hash() {
+            match self.resolve_latest_mdbx_tip_hash_with_retry() {
                 Ok(Some(latest)) => effective_parent_hash = latest,
                 Ok(None) => {}
                 Err(err) => return vec![Err(err); reqs.len()],
@@ -5992,100 +6216,117 @@ impl ProductionL0EdgeQuoter {
                         } else {
                             FlatExecHint::bulk().with_stage(ComputeStage::Cutover)
                         };
-                        let mut retry_req = WireMdbxDirtyEdgeReq {
-                            chain_id: 1,
-                            parent_hash: effective_parent_hash,
-                            target_env,
-                            blob_base_fee: None,
-                            required_code_bundle_ids: vec![
-                                WireBundleId::Text("batch_probe_owner".to_string()),
-                                WireBundleId::Text("default_recorder".to_string()),
-                            ],
-                            shared_state_overrides: vec![
-                                self.owner_gas_cushion_override(U256::ZERO, true),
-                            ],
-                            default_recorder_code_bundle_id: Some(WireBundleId::Text(
-                                "default_recorder".to_string(),
-                            )),
-                            harness_addresses: vec![self.owner, self.executor, self.recorder],
-                            edges: retry_items
-                                .iter()
-                                .map(|(req_idx, cd, ov)| WireMdbxDirtyEdgeInput {
-                                    id: Some(reqs[*req_idx].edge_id.clone()),
-                                    from: self.owner,
-                                    to: self.owner,
-                                    data: Bytes::from(cd.clone()),
-                                    value: U256::ZERO,
-                                    gas_limit: gas_cap.saturating_add(500_000),
-                                    gas_price: Some(block_ctx.basefee),
-                                    recorder: Some(self.recorder),
-                                    recorder_code_bundle_id: None,
-                                    extra_overrides: vec![ov.clone()],
-                                })
-                                .collect(),
-                            max_threads: Some(if retry_use_hot {
-                                hot_pool_threads()
-                            } else {
-                                bulk_pool_threads()
-                            }),
-                            deadline_ms_from_now: None,
-                            skip_witness: !retry_use_hot,
-                            touched_accounts_aware: false,
+                        let retry_chunk_len = if tip_following
+                            && retry_items.len() > L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE
+                        {
+                            L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE
+                        } else {
+                            retry_items.len()
                         };
-                        if let Ok(retry_resp) = self.run_dirty_edges_batch_typed(
-                            &mut retry_req,
-                            block_number,
-                            block_hash,
-                            tip_following,
-                            retry_hint,
-                        ) {
-                            let mut promoted: HashSet<Address> = HashSet::new();
-                            for ((req_idx, _, _), det) in
-                                retry_items.into_iter().zip(retry_resp.results)
-                            {
-                                let req = &reqs[req_idx];
-                                if det.wire.ok && det.wire.status_ok {
-                                    if let Ok(L0DirtyEvmSingleLegDecoded::Success {
-                                        pre_in,
-                                        post_in,
-                                        pre_out,
-                                        post_out,
-                                    }) = decode_l0_single_leg_dirty_evm_return_data(
-                                        &det.wire.return_data,
-                                    ) {
-                                        let amount_spent = pre_in.saturating_sub(post_in);
-                                        let amount_out = post_out.saturating_sub(pre_out);
-                                        if !amount_out.is_zero() && !amount_spent.is_zero() {
-                                            promoted.insert(req.token_in);
-                                            if let Some(ref collector) = self.readset_collector {
-                                                if !det.wire.witnessed_slots.is_empty() {
-                                                    collector.record_edge_witnessed_slots(
-                                                        req,
-                                                        &det.wire.witnessed_slots,
-                                                    );
+                        let mut promoted: HashSet<Address> = HashSet::new();
+                        for retry_chunk in retry_items.chunks(retry_chunk_len) {
+                            if tip_following && self.has_mdbx {
+                                if let Ok(Some(latest)) =
+                                    self.resolve_latest_mdbx_tip_hash_with_retry()
+                                {
+                                    effective_parent_hash = latest;
+                                }
+                            }
+                            let mut retry_req = WireMdbxDirtyEdgeReq {
+                                chain_id: 1,
+                                parent_hash: effective_parent_hash,
+                                target_env: target_env.clone(),
+                                blob_base_fee: None,
+                                required_code_bundle_ids: vec![
+                                    WireBundleId::Text("batch_probe_owner".to_string()),
+                                    WireBundleId::Text("default_recorder".to_string()),
+                                ],
+                                shared_state_overrides: vec![
+                                    self.owner_gas_cushion_override(U256::ZERO, true),
+                                ],
+                                default_recorder_code_bundle_id: Some(WireBundleId::Text(
+                                    "default_recorder".to_string(),
+                                )),
+                                harness_addresses: vec![self.owner, self.executor, self.recorder],
+                                edges: retry_chunk
+                                    .iter()
+                                    .map(|(req_idx, cd, ov)| WireMdbxDirtyEdgeInput {
+                                        id: Some(reqs[*req_idx].edge_id.clone()),
+                                        from: self.owner,
+                                        to: self.owner,
+                                        data: Bytes::from(cd.clone()),
+                                        value: U256::ZERO,
+                                        gas_limit: gas_cap.saturating_add(500_000),
+                                        gas_price: Some(block_ctx.basefee),
+                                        recorder: Some(self.recorder),
+                                        recorder_code_bundle_id: None,
+                                        extra_overrides: vec![ov.clone()],
+                                    })
+                                    .collect(),
+                                max_threads: Some(if retry_use_hot {
+                                    hot_pool_threads()
+                                } else {
+                                    bulk_pool_threads()
+                                }),
+                                deadline_ms_from_now: None,
+                                skip_witness: !retry_use_hot,
+                                touched_accounts_aware: false,
+                            };
+                            if let Ok(retry_resp) = self.run_dirty_edges_batch_typed(
+                                &mut retry_req,
+                                block_number,
+                                block_hash,
+                                tip_following,
+                                retry_hint,
+                            ) {
+                                effective_parent_hash = retry_req.parent_hash;
+                                for ((req_idx, _, _), det) in
+                                    retry_chunk.iter().zip(retry_resp.results)
+                                {
+                                    let req = &reqs[*req_idx];
+                                    if det.wire.ok && det.wire.status_ok {
+                                        if let Ok(L0DirtyEvmSingleLegDecoded::Success {
+                                            pre_in,
+                                            post_in,
+                                            pre_out,
+                                            post_out,
+                                        }) = decode_l0_single_leg_dirty_evm_return_data(
+                                            &det.wire.return_data,
+                                        ) {
+                                            let amount_spent = pre_in.saturating_sub(post_in);
+                                            let amount_out = post_out.saturating_sub(pre_out);
+                                            if !amount_out.is_zero() && !amount_spent.is_zero() {
+                                                promoted.insert(req.token_in);
+                                                if let Some(ref collector) = self.readset_collector {
+                                                    if !det.wire.witnessed_slots.is_empty() {
+                                                        collector.record_edge_witnessed_slots(
+                                                            req,
+                                                            &det.wire.witnessed_slots,
+                                                        );
+                                                    }
                                                 }
                                             }
+                                            results[*req_idx] = Some(Ok(EdgeProbeResult {
+                                                amount_in_raw: req.amount_in_raw,
+                                                amount_out_raw: Some(amount_out),
+                                                amount_spent_raw: Some(amount_spent),
+                                                evm_revert_observed: false,
+                                                unsupported: false,
+                                                disable_for_run: false,
+                                            }));
                                         }
-                                        results[req_idx] = Some(Ok(EdgeProbeResult {
-                                            amount_in_raw: req.amount_in_raw,
-                                            amount_out_raw: Some(amount_out),
-                                            amount_spent_raw: Some(amount_spent),
-                                            evm_revert_observed: false,
-                                            unsupported: false,
-                                            disable_for_run: false,
-                                        }));
                                     }
                                 }
                             }
-                            if !promoted.is_empty() {
-                                let mut guard = self
-                                    .erc20_balance_slots
-                                    .write()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                for tok in promoted {
-                                    if let Some(&slot) = changed_tokens.get(&tok) {
-                                        guard.insert((tok, self.executor), slot);
-                                    }
+                        }
+                        if !promoted.is_empty() {
+                            let mut guard = self
+                                .erc20_balance_slots
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner());
+                            for tok in promoted {
+                                if let Some(&slot) = changed_tokens.get(&tok) {
+                                    guard.insert((tok, self.executor), slot);
                                 }
                             }
                         }
@@ -10011,6 +10252,7 @@ fn seed_initial_quote_overlay(
             block_ctx,
             Arc::clone(&shared_balance_slots),
         )
+        .with_loopback_rpc_url(cfg.rpc_url.clone())
         .with_readset_collector(Arc::clone(&cold_readset_collector));
         quoter.set_cold_start_tip_following(true);
 
@@ -10331,7 +10573,8 @@ fn build_production_block_pricer(
             boot.safety_config.owner_address,
             initial_block_ctx,
             erc20_balance_slots,
-        );
+        )
+        .with_loopback_rpc_url(cfg.rpc_url.clone());
         if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_deref() {
             let (target_mgrs, target_hooks) = collect_readset_capture_targets(ready_rt);
             let collector = Arc::new(L0ReadSetCollector::new(
@@ -18433,5 +18676,319 @@ mod tests {
         let legacy_loaded = load_recorded_initial_quote_overlay(&legacy_path).expect("load legacy");
         assert!(legacy_loaded.discovered_readset_bindings.is_empty());
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn c12_3b_cold_start_reth_v2_none_tip_hash_advances_and_chunks_512() {
+        use alloy_primitives::KECCAK256_EMPTY;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, MdbxBackendKind, MdbxTipStatus,
+            RethAccount, StateDbConfig, StorageLayout,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Reth V2 `--minimal` (`tip_block_hash == None`) tip-hash resolution via loopback RPC,
+        //    `(persisted_block, meta_txnid)` caching, tip advancement, state-masking retryable
+        //    error, and strict remote-URL (0 Alchemy CU) rejection.
+        let hash_26728512 = B256::repeat_byte(0x12);
+        let hash_26728513 = B256::repeat_byte(0x13);
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_srv = Arc::clone(&rpc_calls);
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            rpc_calls_srv.fetch_add(1, Ordering::Relaxed);
+            let num_hex = req
+                .get("params")
+                .and_then(|p| p.get(0))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let bn = u64::from_str_radix(num_hex.trim_start_matches("0x"), 16)
+                .unwrap_or_else(|e| panic!("unexpected eth_getBlockByNumber param {num_hex}: {e}"));
+            let (hash, parent) = match bn {
+                26_728_512 => (hash_26728512, B256::repeat_byte(0x11)),
+                26_728_513 => (hash_26728513, hash_26728512),
+                other => panic!("unexpected eth_getBlockByNumber block: {other}"),
+            };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id").cloned().unwrap_or(serde_json::json!(1)),
+                "result": {
+                    "number": num_hex,
+                    "hash": format!("{hash:#x}"),
+                    "parentHash": format!("{parent:#x}"),
+                    "timestamp": "0x67700000",
+                    "baseFeePerGas": "0x3b9aca00",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0xe4e1c0"
+                }
+            })
+        });
+
+        let venues_dir = selector_native_venues_dir();
+        let ready_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let recorder = l0_single_leg_recorder_address(exec);
+        let edge_id = ready_rt.topology.edge_meta[0].edge_id.clone();
+        let pool_addr = ready_rt.topology.edge_meta[0].pool_address;
+
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        // Minimal ERC-20 `balanceOf(address)` returning slot(holder).
+        let erc20_code: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1a,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x60,
+            0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        // Minimal mock executor: verifies selector 0x09c5eabe, calls `recorder.record(100, 0, 0, expected_out)`.
+        let expected_out = U256::from(12_345_678u64);
+        let rec_sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+        let mut exec_code: Vec<u8> = Vec::new();
+        exec_code.extend_from_slice(&[
+            0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x09, 0xc5, 0xea, 0xbe, 0x14, 0x60, 0x11, 0x57,
+            0x5f, 0x5f, 0xfd, 0x5b,
+        ]);
+        exec_code.push(0x63);
+        exec_code.extend_from_slice(&rec_sel.as_slice()[0..4]);
+        exec_code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x61, 0x01, 0x00, 0x52]);
+        exec_code.extend_from_slice(&[0x60, 0x64, 0x61, 0x01, 0x04, 0x52]); // pre_in = 100
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x24, 0x52]); // post_in = 0
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x44, 0x52]); // pre_out = 0
+        exec_code.push(0x7f);
+        exec_code.extend_from_slice(&expected_out.to_be_bytes::<32>());
+        exec_code.extend_from_slice(&[0x61, 0x01, 0x64, 0x52]); // post_out = expected_out
+        exec_code.extend_from_slice(&[0x5f, 0x5f, 0x60, 0x84, 0x61, 0x01, 0x00, 0x5f, 0x73]);
+        exec_code.extend_from_slice(recorder.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+        let done_jump_pos = exec_code.len();
+        exec_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd]);
+        let revert_dest = (exec_code.len() - 4) as u16;
+        exec_code[done_jump_pos + 1] = (revert_dest >> 8) as u8;
+        exec_code[done_jump_pos + 2] = (revert_dest & 0xff) as u8;
+
+        let block_num = 26_728_512u64;
+        let block_hash = hash_26728512;
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let exec_hash = keccak256(&exec_code);
+        let erc20_hash = keccak256(&erc20_code);
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).expect("exec bc");
+        let erc20_bc =
+            decode_compact_bytecode(&encode_compact_bytecode(&erc20_code)).expect("erc20 bc");
+        let mk_acct = |code_hash: B256| {
+            Some(
+                RethAccount {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    code_hash,
+                }
+                .to_account_info(),
+            )
+        };
+        state_db.seed_verified_block_state(
+            block_num,
+            block_hash,
+            vec![
+                (exec, mk_acct(exec_hash)),
+                (weth, mk_acct(erc20_hash)),
+                (usdc, mk_acct(erc20_hash)),
+                (owner, mk_acct(KECCAK256_EMPTY)),
+            ],
+            vec![],
+            vec![(exec_hash, exec_bc), (erc20_hash, erc20_bc)],
+            &[],
+        );
+
+        let revm_core = Arc::new(RevmCoreInner::new_inproc(Arc::clone(&state_db), 2).expect("revm"));
+        let block_ctx = RevmBlockContext {
+            number: block_num + 1,
+            timestamp: 1_798_217_567,
+            basefee: 1_000_000_000,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            prevrandao: B256::ZERO,
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(1_798_217_567),
+        };
+        let shared_slots: SharedErc20BalanceSlotMap = Arc::new(RwLock::new(HashMap::new()));
+        let quoter = ProductionL0EdgeQuoter::new(
+            Arc::clone(&revm_core),
+            false,
+            &BTreeMap::new(),
+            Some(Arc::clone(&leg_session)),
+            exec,
+            owner,
+            block_ctx.clone(),
+            Arc::clone(&shared_slots),
+        )
+        .with_loopback_rpc_url(Some(mock_rpc.url.clone()));
+
+        let mk_v2_status = |bn: u64, txnid: u64, masking: bool| MdbxTipStatus {
+            layout: StorageLayout::V2Hashed,
+            backend_kind: MdbxBackendKind::CooperativeLibMdbx,
+            meta_txnid: txnid,
+            persisted_block: bn,
+            finalized_block: Some(bn.saturating_sub(64)),
+            state_masking_active: masking,
+            unmasked_block: bn,
+            tip_block_hash: None,
+        };
+        let fetch_via_loopback = |rpc_url: &str, bn: u64| {
+            let rpc = cached_loopback_rpc_client(rpc_url)?;
+            fetch_block_header_by_number_loopback_rpc(&rpc, bn)
+        };
+
+        // Block 26728512 (`tip_block_hash == None`) -> resolves via loopback RPC & caches!
+        let st_1 = mk_v2_status(26_728_512, 100, false);
+        let h1 = quoter
+            .resolve_tip_hash_for_mdbx_status_with(&st_1, fetch_via_loopback)
+            .expect("v2 tip 1 ok");
+        assert_eq!(h1, Some(hash_26728512));
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 1);
+
+        // Same `(persisted_block, meta_txnid)` -> cache hit, ZERO extra RPC!
+        let h1_cached = quoter
+            .resolve_tip_hash_for_mdbx_status_with(&st_1, fetch_via_loopback)
+            .expect("v2 tip 1 cached ok");
+        assert_eq!(h1_cached, Some(hash_26728512));
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 1);
+
+        // Reth advances to 26728513 (`tip_block_hash == None`) -> resolves new hash!
+        let st_2 = mk_v2_status(26_728_513, 101, false);
+        let h2 = quoter
+            .resolve_tip_hash_for_mdbx_status_with(&st_2, fetch_via_loopback)
+            .expect("v2 tip 2 ok");
+        assert_eq!(h2, Some(hash_26728513));
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 2);
+
+        // State masking active -> retryable infra error!
+        let st_masked = mk_v2_status(26_728_514, 102, true);
+        let mask_err = quoter
+            .resolve_tip_hash_for_mdbx_status_with(&st_masked, fetch_via_loopback)
+            .expect_err("state masking must fail closed as RetryableInfra");
+        assert!(matches!(
+            mask_err,
+            L0ProbeError::RetryableInfra(PricingStateError::StateMaskingActive { .. })
+        ));
+
+        // Remote (non-loopback) RPC URL is strictly rejected (0 Alchemy CU!).
+        let quoter_remote = ProductionL0EdgeQuoter::new(
+            Arc::clone(&revm_core),
+            false,
+            &BTreeMap::new(),
+            Some(Arc::clone(&leg_session)),
+            exec,
+            owner,
+            block_ctx.clone(),
+            Arc::clone(&shared_slots),
+        )
+        .with_loopback_rpc_url(Some("https://eth-mainnet.g.alchemy.com/v2/secret".to_string()));
+        assert!(quoter_remote.rpc_url.is_none());
+        let remote_res = quoter_remote
+            .resolve_tip_hash_for_mdbx_status_with(&st_2, fetch_via_loopback)
+            .expect("remote url returns Ok(None) without calling network");
+        assert_eq!(remote_res, None);
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 2);
+
+        // 2. Cold-start `tip_following == true` chunks runnable edges into `<= 512` slices
+        //    (`[1 (balanceOf), 512, 512, 1]` for 1,025 edges) and token balance reads into
+        //    `[512, 88]` for 600 tokens, while pinned hot cutover (`tip_following == false`)
+        //    remains unchunked `[1 (balanceOf), 600]`.
+        shared_slots
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((weth, exec), (weth, U256::from_be_slice(exec.into_word().as_slice())));
+        let amount_in = U256::from(100u64);
+        let make_weth_reqs = |count: usize| -> Vec<EdgeProbeRequest> {
+            (0..count)
+                .map(|_| EdgeProbeRequest {
+                    edge_id: edge_id.clone(),
+                    instance_key: "inst-0".to_string(),
+                    pool_address: pool_addr,
+                    token_in: weth,
+                    token_out: usdc,
+                    amount_in_raw: amount_in,
+                    block_number: block_num,
+                    block_hash,
+                })
+                .collect()
+        };
+        let clock = mev_contracts::VirtualClock::new(1_798_217_567_000);
+
+        quoter.set_cold_start_tip_following(true);
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let cold_reqs = make_weth_reqs(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE * 2 + 1);
+        let cold_out = quoter.probe_edge_batch_typed(&cold_reqs, &clock);
+        assert_eq!(cold_out.len(), 1_025);
+        for res in &cold_out {
+            let r = res.as_ref().expect("cold chunked edge probe ok");
+            assert_eq!(r.amount_out_raw, Some(expected_out));
+        }
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![1, 512, 512, 1],
+            "tip_following=true cold-start must chunk 1,025 edges into [512, 512, 1] after 1-token balanceOf"
+        );
+
+        // 600 tokens balance read under `tip_following == true` -> `[512, 88]`!
+        let tokens_600: Vec<Address> = (0..600usize)
+            .map(|i| {
+                let mut b = [0u8; 20];
+                b[0] = 0xdd;
+                b[18] = ((i >> 8) & 0xff) as u8;
+                b[19] = (i & 0xff) as u8;
+                Address::from(b)
+            })
+            .collect();
+        let target_env = WireTargetEnv {
+            number: block_num + 1,
+            timestamp: 1_798_217_567,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: Some(B256::ZERO),
+            excess_blob_gas: 0,
+        };
+        let mut eff_parent = block_hash;
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let _ = quoter
+            .read_balances_and_discover_slots_via_dirty_evm(
+                &tokens_600,
+                false,
+                block_num,
+                block_hash,
+                &mut eff_parent,
+                &target_env,
+                true,
+            )
+            .expect("chunked 600-token balance read ok");
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![512, 88],
+            "tip_following=true must chunk 600 token probes into [512, 88]"
+        );
+
+        // Pinned hot cutover (`tip_following == false`) MUST stay single unchunked batch `[1, 600]`!
+        quoter.set_cold_start_tip_following(false);
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let cutover_reqs = make_weth_reqs(600);
+        let cutover_out = quoter.probe_edge_batch_typed(&cutover_reqs, &clock);
+        assert_eq!(cutover_out.len(), 600);
+        assert!(cutover_out
+            .iter()
+            .all(|r| r.as_ref().ok().and_then(|v| v.amount_out_raw) == Some(expected_out)));
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![1, 600],
+            "tip_following=false pinned hot cutover must remain unchunked"
+        );
     }
 }
