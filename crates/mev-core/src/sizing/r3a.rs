@@ -3728,4 +3728,266 @@ mod tests {
             .join()
             .expect("join mev-coord-p0-01");
     }
+
+    #[test]
+    fn c12_3b_sizing_engine_recovers_mid_tier_preserves_whales_and_prunes_3_hard_reverts() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        use alloy_primitives::{address, keccak256, KECCAK256_EMPTY};
+        use mev_contracts::VirtualClock;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDb, StateDbConfig,
+        };
+
+        // Verify canonical 6-point WETH grid remains intact (`[0.01, 0.06, 0.35, 2, 11, 64]` WETH).
+        assert_eq!(
+            COARSE_WETH_AMOUNTS_WEI,
+            [
+                10_000_000_000_000_000,
+                60_000_000_000_000_000,
+                350_000_000_000_000_000,
+                2_000_000_000_000_000_000,
+                11_000_000_000_000_000_000,
+                64_000_000_000_000_000_000,
+            ]
+        );
+
+        let owner = address!("1212121212121212121212121212121212121212");
+        let executor = address!("3434343434343434343434343434343434343434");
+        let weth = WETH_ADDRESS;
+        let parent_hash = B256::repeat_byte(0x3b);
+
+        let mut slot_key_bytes = [0u8; 64];
+        slot_key_bytes[12..32].copy_from_slice(executor.as_slice());
+        slot_key_bytes[63] = 3;
+        let bal_slot = U256::from_be_bytes(keccak256(slot_key_bytes).0);
+
+        // Mock WETH: adds CALLDATALOAD(0) to `bal_slot`.
+        let mut mock_weth_code = Vec::new();
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x54, 0x60, 0x00, 0x35, 0x01]);
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x55, 0x00]);
+
+        // Table-driven mock executor keyed by `slot = CALLDATALOAD(0) + CALLDATALOAD(32)`:
+        //   val == 0 -> REVERT (AuthenticRevert)
+        //   val == 1 -> STOP with 0 profit (clean NonPositive)
+        //   val >= 2 -> CALL mock WETH with `val` profit (Positive)
+        let mut exec_code = Vec::new();
+        // val = SLOAD(CALLDATALOAD(0) + CALLDATALOAD(32))
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0x20, 0x35, 0x01, 0x54]);
+        // if val == 0 -> revert
+        exec_code.extend_from_slice(&[0x80, 0x15, 0x61, 0x00, 0x00, 0x57]);
+        let j_rev = exec_code.len() - 3;
+        // if val == 1 -> stop (clean NonPositive)
+        exec_code.extend_from_slice(&[0x80, 0x60, 0x01, 0x14, 0x61, 0x00, 0x00, 0x57]);
+        let j_zero = exec_code.len() - 3;
+        // Positive: MSTORE(0, val); CALL(gas, weth, 0, 0, 32, 0, 0); STOP
+        exec_code.extend_from_slice(&[
+            0x60, 0x00, 0x52, 0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ]);
+        exec_code.extend_from_slice(weth.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
+        let off_zero = exec_code.len();
+        exec_code.extend_from_slice(&[0x5b, 0x50, 0x00]); // JUMPDEST; POP; STOP
+        let off_rev = exec_code.len();
+        exec_code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // JUMPDEST; REVERT
+        exec_code[j_rev] = (off_rev >> 8) as u8;
+        exec_code[j_rev + 1] = (off_rev & 0xff) as u8;
+        exec_code[j_zero] = (off_zero >> 8) as u8;
+        exec_code[j_zero + 1] = (off_zero & 0xff) as u8;
+
+        let weth_bc = decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code)).unwrap();
+        let weth_ch = weth_bc.hash_slow();
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+        let exec_ch = exec_bc.hash_slow();
+
+        let p_mid = U256::from(300_000_000_000_000u128); // +300 uETH
+        let p_whale = U256::from(5_000_000_000_000_000u128); // +5000 uETH
+        let tag_codex = U256::from(1u64) << 200;
+        let tag_whale = U256::from(2u64) << 200;
+        let tag_dead = U256::from(3u64) << 200;
+        let tag_decoy = U256::from(4u64) << 200;
+
+        let mut storages = vec![((weth, bal_slot), U256::from(1_000_000_000_000_000_000u128))];
+        // Seat 0 (Codex mid-tier): 0.01=rev, 0.06=+300 uETH, 0.35/2/11/64=rev
+        storages.push(((executor, tag_codex + U256::from(COARSE_WETH_AMOUNTS_WEI[1])), p_mid));
+        // Seat 1 (Whale): 0.01/0.06/0.35=NonPos (1), 2=NonPos (1), 64=+5000 uETH
+        for idx in [0usize, 1, 2, 3] {
+            storages.push((
+                (executor, tag_whale + U256::from(COARSE_WETH_AMOUNTS_WEI[idx])),
+                U256::from(1u64),
+            ));
+        }
+        storages.push(((executor, tag_whale + U256::from(COARSE_WETH_AMOUNTS_WEI[5])), p_whale));
+        // Seat 2 (3-hard-revert dead): 0.01/0.06/0.35=rev (0), sentinel +5000 uETH at 2 & 64 WETH must NOT execute!
+        storages.push(((executor, tag_dead + U256::from(COARSE_WETH_AMOUNTS_WEI[3])), p_whale));
+        storages.push(((executor, tag_dead + U256::from(COARSE_WETH_AMOUNTS_WEI[5])), p_whale));
+        // Seat 3 (Decoy so total_seats=4 -> `run_full_coarse_grid=false` for all 4 seats under P0-01!)
+        storages.push(((executor, tag_decoy + U256::from(COARSE_WETH_AMOUNTS_WEI[0])), p_mid));
+
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::production_strict()));
+        state_db.seed_verified_block_state(
+            100,
+            parent_hash,
+            [
+                (
+                    owner,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    executor,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    weth,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: weth_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            storages,
+            [(weth_ch, weth_bc), (exec_ch, exec_bc)],
+            &[],
+        );
+        let revm = Arc::new(
+            RevmCoreInner::new_inproc(Arc::clone(&state_db), 4).expect("strict revm core"),
+        );
+
+        let mk_cycle = |cycle_index: u32, tag: U256| -> SizingCycleInput {
+            let mut tpl_bytes = vec![0u8; 64];
+            tpl_bytes[0..32].copy_from_slice(&tag.to_be_bytes::<32>());
+            let tpl = CachedCycleTemplate {
+                key: CycleTemplateKey {
+                    funding_source: "flash".to_string(),
+                    funding_id: Some("aave".to_string()),
+                    action_adapter_id: "botvm".to_string(),
+                    execution_adapter: "v5".to_string(),
+                    route_key: format!("rk-3b-{cycle_index}"),
+                    leg_versions: Vec::new(),
+                    block_identity: format!("{parent_hash:#x}"),
+                    max_amount_in_dec: "64000000000000000000".to_string(),
+                    compiler_authority_epoch: 1,
+                },
+                rotated_edge_ids: vec![format!("e-3b-{cycle_index}-0"), format!("e-3b-{cycle_index}-1")],
+                flash_token: weth,
+                profit_token: weth,
+                profit_to_weth_num: None,
+                profit_to_weth_den: None,
+                tail_conversion_edge_id: None,
+                max_flash_amount: U256::from(COARSE_WETH_AMOUNTS_WEI[5]),
+                max_flash_amount_weth: Some(U256::from(COARSE_WETH_AMOUNTS_WEI[5])),
+                max_amount_in: U256::from(COARSE_WETH_AMOUNTS_WEI[5]),
+                pre_balance_slot: Some(bal_slot),
+                template_bytes: tpl_bytes,
+                amount_offsets_16: Vec::new(),
+                amount_offsets_32: vec![32],
+                min_return_offsets_32: Vec::new(),
+                leg_version_pairs: Vec::new(),
+            };
+            SizingCycleInput {
+                cycle_index,
+                source: SizingCycleSource::CachedTemplate(Box::new(tpl)),
+                conflict_resources: vec![format!("pool-3b:{cycle_index}")],
+                prop_amm_legs: Vec::new(),
+                dependencies: WaveDependencyVersions::default(),
+                pre_balance_slot: Some(bal_slot),
+                gas_limit: Some(500_000),
+                standalone_tx_gas_measured: true,
+                custom_coarse_amounts: None,
+                per_cycle_overrides: Vec::new(),
+            }
+        };
+
+        let req = SizingRequest {
+            source: OpportunitySource::StateStream,
+            chain_id: 1,
+            parent_hash,
+            compiler_authority_epoch: 1,
+            target_env: WireTargetEnv {
+                number: 101,
+                timestamp: 1_798_800_500,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 1_000_000_000,
+                fee_recipient: Address::ZERO,
+                prevrandao: None,
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            executor_address: executor,
+            owner_address: owner,
+            base_r3a_overrides: Vec::new(),
+            forbidden_r2_harness_addresses: Vec::new(),
+            required_code_bundle_ids: Vec::new(),
+            cycles: vec![
+                mk_cycle(0, tag_codex),
+                mk_cycle(1, tag_whale),
+                mk_cycle(2, tag_dead),
+                mk_cycle(3, tag_decoy),
+            ],
+            deadline_ms: u64::MAX,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let out = std::thread::Builder::new()
+            .name("mev-coord-c12-3b".to_string())
+            .spawn(move || {
+                let clock = VirtualClock::new(1_798_800_500_000);
+                let engine = SizingEngine::new(
+                    SizingEngineConfig {
+                        fine_probe_count: 0,
+                        enable_whale_extrapolation: false,
+                        ..SizingEngineConfig::default()
+                    },
+                    revm,
+                    None,
+                    crate::settlement::SettlementAndPacker::new(
+                        crate::settlement::SettlementConfig::default(),
+                    ),
+                );
+                engine.size_cycles(&req, None, &clock).expect("sizing must succeed")
+            })
+            .expect("spawn mev-coord-c12-3b")
+            .join()
+            .expect("join mev-coord-c12-3b");
+
+        assert_eq!(out.cycles.len(), 4);
+        // Seat 0: Codex 0.06 WETH mid-tier winner recovered; 2/11/64 WETH skipped!
+        assert_eq!(out.cycles[0].pruned_stage, None);
+        assert_eq!(out.cycles[0].optimal_amount_in_raw, U256::from(COARSE_WETH_AMOUNTS_WEI[1]));
+        assert_eq!(out.cycles[0].gross_profit_weth, p_mid);
+        assert!(out.cycles[0].trials[..3].iter().all(|t| !t.not_run));
+        assert!(out.cycles[0].trials[3..].iter().all(|t| t.not_run));
+
+        // Seat 1: NonPositive [0.01, 0.06, 0.35] triggers whale fallback and catches 64 WETH!
+        assert_eq!(out.cycles[1].pruned_stage, None);
+        assert_eq!(out.cycles[1].optimal_amount_in_raw, U256::from(COARSE_WETH_AMOUNTS_WEI[5]));
+        assert_eq!(out.cycles[1].gross_profit_weth, p_whale);
+
+        // Seat 2: 3 hard reverts `[0.01, 0.06, 0.35]` prune at StageA without executing 2/11/64 WETH!
+        assert_eq!(out.cycles[2].pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
+        assert_eq!(out.cycles[2].gross_profit_weth, U256::ZERO);
+        assert!(out.cycles[2].trials[..3].iter().all(|t| !t.not_run));
+        assert!(out.cycles[2].trials[3..].iter().all(|t| t.not_run));
+    }
 }

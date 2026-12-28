@@ -34,10 +34,10 @@ use crate::touch::refresh_index::{TouchIndex, TouchObservation};
 pub const DEFAULT_MAX_R2_PROBE_EDGES: usize = 400;
 
 /// Returns `true` if `addr` is excluded from State-Stream address expansion
-/// (WETH, zero address, or EVM precompiles `0x01..=0x09`).
+/// (WETH, zero address, or EVM precompiles `0x01..=0xff`).
 #[inline]
 pub fn is_excluded_expansion_address(addr: Address) -> bool {
-    addr == WETH_ADDRESS || is_evm_precompile_address(addr)
+    addr.is_zero() || addr == WETH_ADDRESS || is_evm_precompile_address(addr)
 }
 
 /// Immutable State-Stream address-to-edge expansion index backed zero-copy by `Arc<StaticTopology>`.
@@ -327,6 +327,67 @@ impl StateStreamAddressIndex {
             standby_edges_by_pool,
             fallback_only_managers,
         }
+    }
+
+    /// Returns a cloned [`StateStreamAddressIndex`] enriched with additional verified
+    /// call-target / read-set contract bindings (`third_party_contract -> dependent_edge_ids`),
+    /// reusing the exact R-13 & `fallbackOnly` invariants (`C12.3B`):
+    /// - Strictly excludes `is_excluded_expansion_address(addr)` (WETH, zero, precompiles) and
+    ///   `self.fallback_only_managers` (NEVER expands raw singleton managers!);
+    /// - Only binds edges present in `self.topology` with `conversion == true` and
+    ///   `!is_excluded_expansion_address(rec.pool_address)`;
+    /// - Standby edges (`rec.is_standby == true`) are added ONLY to `priced_edges_by_addr`,
+    ///   NEVER to `state_diff_edges_by_addr` (R-13);
+    /// - Deduplicates cleanly in deterministic sorted order.
+    pub fn with_extra_verified_call_targets(
+        &self,
+        extra: &BTreeMap<Address, BTreeSet<String>>,
+    ) -> Self {
+        if extra.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        for (&addr, eids) in extra {
+            if is_excluded_expansion_address(addr) || out.fallback_only_managers.contains(&addr) {
+                continue;
+            }
+            let mut priced_set: BTreeSet<String> = out
+                .priced_edges_by_addr
+                .get(&addr)
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default();
+            let mut diff_set: BTreeSet<String> = out
+                .state_diff_edges_by_addr
+                .get(&addr)
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default();
+            let priced_before = priced_set.len();
+            let diff_before = diff_set.len();
+
+            for eid in eids {
+                let Some(&idx) = out.topology.edge_index_by_id.get(eid) else {
+                    continue;
+                };
+                let rec = &out.topology.edges[idx];
+                if !rec.conversion || is_excluded_expansion_address(rec.pool_address) {
+                    continue;
+                }
+                priced_set.insert(eid.clone());
+                if !rec.is_standby {
+                    diff_set.insert(eid.clone());
+                }
+            }
+
+            if priced_set.len() > priced_before {
+                out.priced_edges_by_addr
+                    .insert(addr, priced_set.into_iter().collect());
+            }
+            if diff_set.len() > diff_before {
+                out.state_diff_edges_by_addr
+                    .insert(addr, diff_set.into_iter().collect());
+            }
+        }
+        out
     }
 
     #[inline]
@@ -815,5 +876,175 @@ mod tests {
         assert_eq!(exp.woken_standby_edge_ids, vec!["e-standby".to_string()]);
         assert_eq!(exp.diff_only_edge_ids, vec!["e-active".to_string()]);
         assert_eq!(exp.excluded_fallback_only_addresses, vec![fallback_mgr]);
+    }
+
+    #[test]
+    fn c12_3b_v4_wrapper_hook_readset_auto_binds_state_stream_address_index() {
+        let weth = WETH_ADDRESS;
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_manager = address!("000000000004444c5dc75cb358380d2e3de08a90");
+        let univ3_usdc_weth = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let standby_pool = address!("3333333333333333333333333333333333333333");
+
+        let v4_hook_edge = "edge:v4-wrapper-hook:weth-usdc".to_string();
+        let v4_standby_edge = "edge:v4-standby-hook:weth-usdc".to_string();
+        let univ3_edge = "edge:univ3:0x88e6:weth-usdc".to_string();
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-3b-edge-exp-test",
+            B256::repeat_byte(0x3b),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: v4_hook_edge.clone(),
+                    pool_address: pool_manager,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{pool_manager:#x}:hook1"),
+                    state_resource_key: format!("1:{pool_manager:#x}:0x1111"),
+                    conflict_resources: vec![format!("1:{pool_manager:#x}:0x1111")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: v4_standby_edge.clone(),
+                    pool_address: standby_pool,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{standby_pool:#x}:standby"),
+                    state_resource_key: format!("1:{standby_pool:#x}"),
+                    conflict_resources: vec![format!("1:{standby_pool:#x}")],
+                    is_standby: true,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: univ3_edge.clone(),
+                    pool_address: univ3_usdc_weth,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{univ3_usdc_weth:#x}"),
+                    state_resource_key: format!("1:{univ3_usdc_weth:#x}"),
+                    conflict_resources: vec![format!("1:{univ3_usdc_weth:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let base_idx = StateStreamAddressIndex::from_static_topology(
+            topo,
+            BTreeSet::from([pool_manager]),
+            None,
+        );
+        // Before enrichment: touching `0x88e6a0c2dd...` expands ONLY UniV3, NOT V4 wrapper hook.
+        assert_eq!(
+            base_idx.edges_for_state_diff_address(univ3_usdc_weth),
+            std::slice::from_ref(&univ3_edge)
+        );
+        assert!(base_idx.edges_for_state_diff_address(pool_manager).is_empty());
+
+        // Enrich with discovered read-set bindings (including forbidden addresses that MUST be ignored!).
+        let extra = BTreeMap::from([
+            (
+                univ3_usdc_weth,
+                BTreeSet::from([v4_hook_edge.clone(), v4_standby_edge.clone()]),
+            ),
+            (pool_manager, BTreeSet::from([v4_hook_edge.clone()])),
+            (WETH_ADDRESS, BTreeSet::from([v4_hook_edge.clone()])),
+            (Address::ZERO, BTreeSet::from([v4_hook_edge.clone()])),
+            (
+                address!("0000000000000000000000000000000000000002"),
+                BTreeSet::from([v4_hook_edge.clone()]),
+            ),
+        ]);
+        let enriched = base_idx.with_extra_verified_call_targets(&extra);
+
+        // State-Stream `state_diff` touching `0x88e6a0c2dd...` AND raw `PoolManager`:
+        // - MUST expand `v4_hook_edge` + `univ3_edge` into `diff_only_edge_ids` & `probe_slice`;
+        // - MUST NEVER expand `v4_standby_edge` on `state_diff` alone (R-13!);
+        // - MUST NEVER expand raw `PoolManager` (strictly excluded in `excluded_fallback_only_addresses`).
+        let diff_snap = StreamFrameSnapshot {
+            stream_name: "titan-eu".into(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(100),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1.0,
+            earliest_expires_at_ms: 2.0,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: vec![
+                format!("{univ3_usdc_weth:#x}"),
+                format!("{pool_manager:#x}"),
+            ],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::ZERO),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+        let mut tracker = EdgeOwnershipTracker::default();
+        let exp = expand_frame_edges(&enriched, &mut tracker, &diff_snap, &HashMap::new(), 64, |_| {
+            true
+        });
+        assert!(
+            exp.diff_only_edge_ids.contains(&v4_hook_edge),
+            "state_diff on 0x88e6a0c2dd... must mark V4 wrapper hook edge dirty for R2"
+        );
+        assert!(exp.diff_only_edge_ids.contains(&univ3_edge));
+        assert!(
+            exp.probe_slice.contains(&v4_hook_edge),
+            "V4 wrapper hook edge must enter R2 probe_slice"
+        );
+        assert!(
+            !exp.diff_only_edge_ids.contains(&v4_standby_edge)
+                && !exp.woken_standby_edge_ids.contains(&v4_standby_edge),
+            "R-13: standby edge must NEVER wake from state_diff_addresses alone"
+        );
+        assert_eq!(exp.excluded_fallback_only_addresses, vec![pool_manager]);
+
+        // Excluded addresses remain strictly empty.
+        assert!(enriched.edges_for_priced_address(pool_manager).is_empty());
+        assert!(enriched.edges_for_state_diff_address(pool_manager).is_empty());
+        assert!(enriched.edges_for_priced_address(WETH_ADDRESS).is_empty());
+        assert!(enriched.edges_for_priced_address(Address::ZERO).is_empty());
+        assert!(enriched
+            .edges_for_priced_address(address!("0000000000000000000000000000000000000002"))
+            .is_empty());
+
+        // Standby edge STILL wakes cleanly when hit by `priced_addresses` (R-13 parity).
+        let priced_snap = StreamFrameSnapshot {
+            seq: 2,
+            priced_addresses: vec![format!("{univ3_usdc_weth:#x}")],
+            state_diff_addresses: Vec::new(),
+            ..diff_snap
+        };
+        let mut tracker2 = EdgeOwnershipTracker::default();
+        let exp_priced =
+            expand_frame_edges(&enriched, &mut tracker2, &priced_snap, &HashMap::new(), 64, |_| {
+                true
+            });
+        assert!(exp_priced.woken_standby_edge_ids.contains(&v4_standby_edge));
+        assert!(exp_priced.priced_edge_ids.contains(&v4_hook_edge));
     }
 }

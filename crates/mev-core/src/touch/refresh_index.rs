@@ -25,12 +25,12 @@ use crate::ready::family_defs::{FamilyDomain, SelectorFamilyCatalog};
 use crate::ready::sealed_package::{ClaimInstanceRow, SqlPriceEdge};
 use crate::ready::topology::build_sql_runtime_refresh_bindings;
 use crate::touch::bindings::{
-    pad_asset_pool_id, ActivityKind, ClaimBindingEntry, ClaimTouchBindingRow,
-    EdgeTouchBindingsTable, PoolActivityRule,
+    is_evm_precompile_address, pad_asset_pool_id, ActivityKind, ClaimBindingEntry,
+    ClaimTouchBindingRow, EdgeTouchBindingsTable, PoolActivityRule,
 };
 use crate::touch::log_scopes::{
-    CompiledPoolLogScopes, LogView, ProductionTouchedScopes, POOL_LOG_SCOPE_ALL_ASSETS,
-    POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
+    CompiledPoolLogScopes, LogScopeKind, LogView, ProductionTouchedScopes,
+    POOL_LOG_SCOPE_ALL_ASSETS, POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
 };
 
 pub const ERC20_TRANSFER_TOPIC: B256 =
@@ -585,6 +585,25 @@ impl PoolLegRefreshIndex {
     #[inline]
     pub fn for_rate_oracle(&self, addr: Address) -> Option<&PoolLegSelection> {
         self.rate_oracle_entries.get(&addr)
+    }
+
+    #[inline]
+    pub(crate) fn contains_non_manager_leg(&self, addr: Address, leg_id: &str) -> bool {
+        if self
+            .single_addr_entries
+            .get(&addr)
+            .is_some_and(|sel| sel.leg_ids.iter().any(|l| l.as_ref() == leg_id))
+        {
+            return true;
+        }
+        if self
+            .rate_oracle_entries
+            .get(&addr)
+            .is_some_and(|sel| sel.leg_ids.iter().any(|l| l.as_ref() == leg_id))
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -1739,6 +1758,198 @@ impl TouchIndex {
         })
     }
 
+    /// Returns `true` if `addr` is registered as a scoped singleton manager (`pool_id.is_some()`)
+    /// in either `primary_dispatcher` or `extra_dispatcher`, or declared as a scoped singleton
+    /// in `aggregate_scopes`.
+    pub fn is_known_manager(&self, addr: Address) -> bool {
+        if self.extra_manager_addrs.contains(&addr)
+            || self.aggregate_scopes.known_scoped_singletons.contains(&addr)
+            || self.aggregate_scopes.pair_scoped_singletons.contains(&addr)
+        {
+            return true;
+        }
+        if let Some(idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
+            for &i in idxs {
+                if self.primary_dispatcher.slices[i].index.is_manager(addr) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Collects all known singleton manager addresses across `primary_dispatcher`,
+    /// `extra_dispatcher`, and `aggregate_scopes` (`known_scoped_singletons` /
+    /// `pair_scoped_singletons`).
+    pub fn known_manager_addresses(&self) -> BTreeSet<Address> {
+        let mut out: BTreeSet<Address> = self.extra_manager_addrs.iter().copied().collect();
+        for &a in &self.aggregate_scopes.known_scoped_singletons {
+            out.insert(a);
+        }
+        for &a in &self.aggregate_scopes.pair_scoped_singletons {
+            out.insert(a);
+        }
+        for slice in &self.primary_dispatcher.slices {
+            for &m in &slice.index.managers {
+                out.insert(m);
+            }
+        }
+        out
+    }
+
+    fn has_existing_non_manager_binding(&self, addr: Address, leg_id: &str) -> bool {
+        if let Some(idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
+            for &i in idxs {
+                if self.primary_dispatcher.slices[i]
+                    .index
+                    .contains_non_manager_leg(addr, leg_id)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(ref extra) = self.extra_dispatcher {
+            if let Some(idxs) = extra.slices_by_addr.get(&addr) {
+                for &i in idxs {
+                    if extra.slices[i]
+                        .index
+                        .contains_non_manager_leg(addr, leg_id)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Registers discovered third-party state-contract read-set bindings
+    /// (`discovered_contract_addr -> dependent_edge_ids`) into `extra_dispatcher` using
+    /// `pool_id = None` and `activity = None` so any price-moving log emitted by a discovered
+    /// third-party pool (for example, a UniV3 pool `SLOAD`ed internally by a UniV4 wrapper hook)
+    /// triggers L0 cutover refresh of the dependent edges (`C12.3B`).
+    ///
+    /// Guarantees:
+    /// - Strictly skips `Address::ZERO`, EVM precompiles, known singleton managers
+    ///   (`is_known_manager(addr)`), stateless routers / non-price scopes, and an edge's own
+    ///   primary `pool_address`;
+    /// - Deduplicates cleanly against all existing primary and extra non-manager bindings without
+    ///   widening existing declared `PoolActivityRule`s;
+    /// - Pure sequential construction (zero Rayon).
+    pub fn with_discovered_extra_touches(
+        &self,
+        bindings: &BTreeMap<Address, BTreeSet<String>>,
+        edges: &[SqlPriceEdge],
+    ) -> Result<Self, String> {
+        if bindings.is_empty() || edges.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let mut referenced_edge_ids: HashSet<&str> = HashSet::new();
+        for eids in bindings.values() {
+            for eid in eids {
+                referenced_edge_ids.insert(eid.as_str());
+            }
+        }
+        if referenced_edge_ids.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let mut edge_info: HashMap<&str, (Address, String)> =
+            HashMap::with_capacity(referenced_edge_ids.len());
+        for edge in edges {
+            if !referenced_edge_ids.contains(edge.candidate_instance_key.as_str()) {
+                continue;
+            }
+            let state_key = selector_execution_resource_key(
+                edge.chain_id,
+                &format_addr_lower(edge.pool_address),
+                edge.pool_id.as_deref(),
+                if edge.pool_id.is_some() {
+                    edge.pool_namespace.as_deref()
+                } else {
+                    None
+                },
+            )?;
+            edge_info.insert(
+                edge.candidate_instance_key.as_str(),
+                (edge.pool_address, state_key),
+            );
+        }
+        if edge_info.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let mut new_rows: Vec<PoolLegBinding> = Vec::new();
+        for (&addr, edge_ids) in bindings {
+            if addr == Address::ZERO
+                || is_evm_precompile_address(addr)
+                || self.is_known_manager(addr)
+                || self.aggregate_scopes.stateless_routers.contains(&addr)
+            {
+                continue;
+            }
+            if self
+                .aggregate_scopes
+                .contracts_by_addr
+                .get(&addr)
+                .is_some_and(|c| {
+                    matches!(
+                        c.scope_kind,
+                        LogScopeKind::StatelessRouter
+                            | LogScopeKind::NonPriceExternal
+                            | LogScopeKind::ImmutableZeroLogAdapter
+                            | LogScopeKind::ConstantRateRail
+                    )
+                })
+            {
+                continue;
+            }
+            for eid in edge_ids {
+                let Some((primary_pool_addr, state_key)) = edge_info.get(eid.as_str()) else {
+                    continue;
+                };
+                if *primary_pool_addr == addr || self.has_existing_non_manager_binding(addr, eid) {
+                    continue;
+                }
+                new_rows.push(PoolLegBinding {
+                    pool_address: addr,
+                    pool_id: None,
+                    pool_namespace: None,
+                    leg_id: eid.clone(),
+                    state_key: state_key.clone(),
+                    activity: None,
+                });
+            }
+        }
+
+        if new_rows.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let discovered_index = PoolLegRefreshIndex::build(&new_rows, false)?;
+        let discovered_slice = ScopedPoolLegSlice {
+            scope_id: "discovered-readset".to_string(),
+            index: discovered_index,
+            pool_log_scopes: Arc::clone(&self.aggregate_scopes),
+        };
+
+        let mut slices = self
+            .extra_dispatcher
+            .as_ref()
+            .map(|d| d.slices.clone())
+            .unwrap_or_default();
+        slices.push(discovered_slice);
+
+        Ok(Self {
+            primary_dispatcher: self.primary_dispatcher.clone(),
+            extra_dispatcher: Some(ScopedPoolLegDispatcher::new(slices)),
+            extra_manager_addrs: self.extra_manager_addrs.clone(),
+            claim_index: self.claim_index.clone(),
+            aggregate_scopes: Arc::clone(&self.aggregate_scopes),
+        })
+    }
+
     /// Matches a single observation (`Log` or `Call`) across primary + extra scoped dispatchers
     /// identically to `sql-pool-leg-resolver.ts:L288-342`.
     pub fn observe_sql(&self, obs: TouchObservation<'_>) -> ObservedPoolLegRefresh {
@@ -2110,5 +2321,171 @@ mod canonical_l0_touch_tests {
         // Explicit passive block addresses (e.g. consensus withdrawal / rebase) still expand properly!
         let passive_res = touch_idx.match_block_logs_canonical_l0(&[], Some(&[unrelated_weth_pool]));
         assert!(passive_res.passive_edge_ids.contains("unrelated-weth-leg"));
+    }
+
+    #[test]
+    fn c12_3b_touch_index_with_discovered_extra_touches_triggers_cutover_and_deduplicates() {
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_manager = address!("000000000004444c5dc75cb358380d2e3de08a90");
+        let v4_hook = address!("29ecd85a00000000000000000000000000001234");
+        let univ3_usdc_weth = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let v4_pool_id =
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let v4_leg_id = "edge:v4-wrapper-hook:weth-usdc".to_string();
+        let v3_leg_id = "edge:univ3:0x88e6:weth-usdc".to_string();
+
+        let primary_idx = PoolLegRefreshIndex::build_published(&[
+            PoolLegBinding {
+                pool_address: pool_manager,
+                pool_id: Some(v4_pool_id.clone()),
+                pool_namespace: None,
+                leg_id: v4_leg_id.clone(),
+                state_key: format!("1:{pool_manager:#x}:{v4_pool_id}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::PoolIdEvent],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: univ3_usdc_weth,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: v3_leg_id.clone(),
+                state_key: format!("1:{univ3_usdc_weth:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            },
+        ])
+        .expect("primary index");
+        let existing_extra_idx = PoolLegRefreshIndex::build(
+            &[PoolLegBinding {
+                pool_address: v4_hook,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: v4_leg_id.clone(),
+                state_key: format!("1:{pool_manager:#x}:{v4_pool_id}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            }],
+            false,
+        )
+        .expect("existing extra index");
+
+        let scopes = Arc::new(CompiledPoolLogScopes::default());
+        let base_touch = TouchIndex::from_dispatchers(
+            ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "primary".into(),
+                index: primary_idx,
+                pool_log_scopes: Arc::clone(&scopes),
+            }]),
+            Some(ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "existing-extra".into(),
+                index: existing_extra_idx,
+                pool_log_scopes: Arc::clone(&scopes),
+            }])),
+            Arc::clone(&scopes),
+        );
+
+        let swap_topic =
+            b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+        let univ3_swap_log = RawEthLog {
+            address: univ3_usdc_weth,
+            topics: vec![swap_topic],
+            data: Bytes::from(vec![0u8; 64]),
+        };
+
+        // Before enrichment: UniV3 Swap log does NOT refresh the V4 wrapper hook edge!
+        let before = base_touch.match_block_logs_canonical_l0(
+            std::slice::from_ref(&univ3_swap_log),
+            None,
+        );
+        assert!(before.direct_public_legs.contains(&v3_leg_id));
+        assert!(
+            !before.direct_public_legs.contains(&v4_leg_id),
+            "before C12.3B enrichment, V4 wrapper hook edge must not yet be bound to UniV3"
+        );
+
+        let edges = vec![
+            SqlPriceEdge {
+                candidate_instance_key: v4_leg_id.clone(),
+                chain_id: 1,
+                selector: "0xdeadbeef".into(),
+                pool_address: pool_manager,
+                pool_namespace: None,
+                pool_id: Some(v4_pool_id.clone()),
+                token_in: weth,
+                token_in_id: None,
+                token_out: usdc,
+                token_out_id: None,
+                hook_data: None,
+                observed_params: Vec::new(),
+            },
+            SqlPriceEdge {
+                candidate_instance_key: v3_leg_id.clone(),
+                chain_id: 1,
+                selector: "0x128acb08".into(),
+                pool_address: univ3_usdc_weth,
+                pool_namespace: None,
+                pool_id: None,
+                token_in: weth,
+                token_in_id: None,
+                token_out: usdc,
+                token_out_id: None,
+                hook_data: None,
+                observed_params: Vec::new(),
+            },
+        ];
+
+        // Supply discovered third-party UniV3 pool, plus existing hook (must deduplicate),
+        // raw PoolManager (must be rejected!), Address::ZERO, and precompile 0x01.
+        let bindings = BTreeMap::from([
+            (univ3_usdc_weth, BTreeSet::from([v4_leg_id.clone()])),
+            (v4_hook, BTreeSet::from([v4_leg_id.clone()])),
+            (pool_manager, BTreeSet::from([v4_leg_id.clone()])),
+            (Address::ZERO, BTreeSet::from([v4_leg_id.clone()])),
+            (
+                address!("0000000000000000000000000000000000000001"),
+                BTreeSet::from([v4_leg_id.clone()]),
+            ),
+        ]);
+
+        let enriched = base_touch
+            .with_discovered_extra_touches(&bindings, &edges)
+            .expect("with_discovered_extra_touches");
+        assert!(enriched.is_known_manager(pool_manager));
+        assert!(enriched.known_manager_addresses().contains(&pool_manager));
+
+        // After enrichment: UniV3 Swap log immediately triggers BOTH UniV3 AND V4 wrapper hook!
+        let after = enriched.match_block_logs_canonical_l0(&[univ3_swap_log], None);
+        assert!(after.direct_public_legs.contains(&v3_leg_id));
+        assert!(
+            after.direct_public_legs.contains(&v4_leg_id),
+            "Swap log on 0x88e6a0c2dd... must trigger L0 cutover refresh for V4 wrapper hook edge"
+        );
+        assert!(
+            after.fallback_managers.is_empty(),
+            "discovered single-address binding must never trigger fallback_managers"
+        );
+
+        // Existing hook binding kept its exact `LogEmitter` activity (was deduplicated, not widened
+        // to `CallTarget`!).
+        let hook_call = enriched.observe_sql(TouchObservation::Call { target: v4_hook });
+        assert!(
+            hook_call.direct_leg_ids.is_empty(),
+            "deduplicated existing extra binding must preserve its original PoolActivityRule"
+        );
+        // Raw PoolManager was NEVER added to extra_dispatcher!
+        let mgr_call = enriched.observe_sql(TouchObservation::Call {
+            target: pool_manager,
+        });
+        assert!(
+            mgr_call.direct_leg_ids.is_empty(),
+            "raw singleton PoolManager must NEVER be bound into extra_dispatcher"
+        );
     }
 }

@@ -9317,6 +9317,12 @@ impl RevmCoreInner {
                                 }
                             };
 
+                            // Step A (`C12.3B`): 3-tier coarse probe `[0, 1, 2]` (`[0.01, 0.06, 0.35 WETH]`)
+                            // + lossless conditional upward whale protection (`mid_idx = k / 2`,
+                            // `last_idx = k - 1`) ONLY when at least one of `[0, 1, 2]` executed
+                            // cleanly as `NonPositive`! Static all-revert routes (`[0, 1, 2]` all
+                            // `AuthenticRevert`) prune immediately at `StageA` in 3 trials without
+                            // wasting CPU on `2 / 11 / 64 WETH` reverts.
                             let mut step_a_done = probe_step_a(
                                 0,
                                 &mut coarse_slots,
@@ -9325,9 +9331,30 @@ impl RevmCoreInner {
                                 &mut saw_nonpos,
                                 &mut highest_known_pos,
                             );
-                            if !step_a_done {
-                                if k >= 2 {
-                                    let mid_idx = k / 2;
+                            if !step_a_done && k >= 2 {
+                                step_a_done = probe_step_a(
+                                    1,
+                                    &mut coarse_slots,
+                                    &mut cyc_ok,
+                                    &mut survived_step_a,
+                                    &mut saw_nonpos,
+                                    &mut highest_known_pos,
+                                );
+                            }
+                            if !step_a_done && k >= 3 {
+                                step_a_done = probe_step_a(
+                                    2,
+                                    &mut coarse_slots,
+                                    &mut cyc_ok,
+                                    &mut survived_step_a,
+                                    &mut saw_nonpos,
+                                    &mut highest_known_pos,
+                                );
+                            }
+                            if !step_a_done && saw_nonpos && k >= 4 {
+                                let mid_idx = k / 2;
+                                let last_idx = k - 1;
+                                if mid_idx >= 3 && coarse_slots[mid_idx].is_none() {
                                     step_a_done = probe_step_a(
                                         mid_idx,
                                         &mut coarse_slots,
@@ -9336,61 +9363,24 @@ impl RevmCoreInner {
                                         &mut saw_nonpos,
                                         &mut highest_known_pos,
                                     );
-                                    if !step_a_done {
-                                        let last_idx = k - 1;
-                                        if k >= 3 && last_idx != mid_idx {
-                                            step_a_done = probe_step_a(
-                                                last_idx,
-                                                &mut coarse_slots,
-                                                &mut cyc_ok,
-                                                &mut survived_step_a,
-                                                &mut saw_nonpos,
-                                                &mut highest_known_pos,
-                                            );
-                                            if !step_a_done {
-                                                if saw_nonpos && k >= 4 && coarse_slots[1].is_none()
-                                                {
-                                                    step_a_done = probe_step_a(
-                                                        1,
-                                                        &mut coarse_slots,
-                                                        &mut cyc_ok,
-                                                        &mut survived_step_a,
-                                                        &mut saw_nonpos,
-                                                        &mut highest_known_pos,
-                                                    );
-                                                    if !step_a_done {
-                                                        if k >= 5 && coarse_slots[2].is_none() {
-                                                            step_a_done = probe_step_a(
-                                                                2,
-                                                                &mut coarse_slots,
-                                                                &mut cyc_ok,
-                                                                &mut survived_step_a,
-                                                                &mut saw_nonpos,
-                                                                &mut highest_known_pos,
-                                                            );
-                                                            if !step_a_done {
-                                                                pruned_stage = Some(
-                                                                    WireMdbxR3aPrunedStage::StageA,
-                                                                );
-                                                            }
-                                                        } else {
-                                                            pruned_stage = Some(
-                                                                WireMdbxR3aPrunedStage::StageA,
-                                                            );
-                                                        }
-                                                    }
-                                                } else {
-                                                    pruned_stage =
-                                                        Some(WireMdbxR3aPrunedStage::StageA);
-                                                }
-                                            }
-                                        } else {
-                                            pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
-                                        }
-                                    }
-                                } else {
-                                    pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
                                 }
+                                if !step_a_done
+                                    && last_idx > mid_idx
+                                    && last_idx >= 3
+                                    && coarse_slots[last_idx].is_none()
+                                {
+                                    step_a_done = probe_step_a(
+                                        last_idx,
+                                        &mut coarse_slots,
+                                        &mut cyc_ok,
+                                        &mut survived_step_a,
+                                        &mut saw_nonpos,
+                                        &mut highest_known_pos,
+                                    );
+                                }
+                            }
+                            if !step_a_done {
+                                pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
                             }
 
                             // Step B-1: Coarse grid scan immediately on same worker & warm `WorkerFxCache`!
@@ -10981,18 +10971,18 @@ impl RevmCoreInner {
             };
 
         // -------------------------------------------------------------------
-        // Step A: Smart Multi-Probe Screen (`a0`, fallback `a_{len/2}`, fallback `a_{len-1}`,
-        //         plus interior `[1]` / `[2]` recovery ONLY if a Step A probe returned
-        //         clean `NonPositive`, never on statically all-revert dead pools!)
-        //         inside a single N-API call!
+        // Step A (`C12.3B`): 3-Tier Coarse Probe Screen (`[0, 1, 2]` = `[0.01, 0.06, 0.35 WETH]`)
+        //         + lossless conditional upward whale protection (`mid_idx = k / 2`, `last_idx = k - 1`)
+        //         ONLY when at least one of `[0, 1, 2]` executed cleanly as `NonPositive`!
         //
         // Fast path: cycles whose `a0` yields `gross > 0` survive immediately with 1 probe.
-        // Anti-explosion static-dead path: cycles where ALL 3 probes (`0, len/2, len-1`)
-        // are `AuthenticRevert` prune immediately after 3 probes (0 extra trials!).
-        // Smart recovery path (P0-05): if at least one Step A probe executed cleanly as
-        // `NonPositive` (`gross <= 0`, proving the route is NOT a statically broken pool)
-        // and no positive was found yet, probe unprobed interior index `1` (and `2` if
-        // `len >= 5` and index `1` is still not positive) before pruning!
+        // Mid-tier recovery (`C12.3B`): cycles where `a0` reverts/non-positive probe `idx = 1`
+        // (`0.06 WETH`) and then `idx = 2` (`0.35 WETH`) BEFORE touching `2 / 11 / 64 WETH`!
+        // Anti-explosion static-dead path: cycles where ALL 3 probes (`[0, 1, 2]`) are hard
+        // `AuthenticRevert` (`saw_nonpos == false`) prune immediately at `StageA` in 3 probes!
+        // Lossless whale protection: if at least one of `[0, 1, 2]` executed cleanly as
+        // `NonPositive` (`gross <= 0`, e.g., fixed-fee/min-size threshold), probe `mid_idx = k / 2`
+        // (if `>= 3`) and `last_idx = k - 1` (if `> mid_idx` and `>= 3`) before pruning!
         // -------------------------------------------------------------------
         let mut step_a_saw_nonpos: Vec<bool> = vec![false; req.cycles.len()];
         let mut step_a1_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
@@ -11031,10 +11021,8 @@ impl RevmCoreInner {
                     }
                     st.ok = true;
                     if k >= 2 {
-                        let mid_idx = k / 2;
-                        let (amt, cd, val, gl, gp) =
-                            prepared_cycles[c_idx].body.trial_spec(mid_idx)?;
-                        step_a2_specs.push((c_idx, mid_idx, amt, cd, val, gl, gp));
+                        let (amt, cd, val, gl, gp) = prepared_cycles[c_idx].body.trial_spec(1)?;
+                        step_a2_specs.push((c_idx, 1, amt, cd, val, gl, gp));
                     } else {
                         st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
                     }
@@ -11042,7 +11030,7 @@ impl RevmCoreInner {
             }
         }
 
-        // Step A-2: fallback probe at `mid_idx = len / 2` for cycles whose `a0` reverted/non-positive.
+        // Step A-2: probe `idx = 1` (`0.06 WETH`) for cycles whose `a0` reverted/non-positive.
         let mut step_a3_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
             Vec::new();
         if !step_a2_specs.is_empty() {
@@ -11050,7 +11038,102 @@ impl RevmCoreInner {
             if concurrent_mutation.load(Ordering::Relaxed) {
                 return Ok(make_concurrent_abort());
             }
-            for (c_idx, mid_idx, trial_mid) in step_a2_results {
+            for (c_idx, idx1, trial1) in step_a2_results {
+                let k = prepared_cycles[c_idx].body.coarse_len();
+                let class = classify_r3a_trial(&trial1);
+                let st = &mut states[c_idx];
+                st.coarse_slots[idx1] = Some(trial1);
+                match class {
+                    R3aTrialClass::InfraOrHaltError => {
+                        st.ok = false;
+                    }
+                    R3aTrialClass::Positive(_) => {
+                        st.ok = true;
+                        b_survivors.push(c_idx);
+                    }
+                    R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
+                        if matches!(class, R3aTrialClass::NonPositive) {
+                            step_a_saw_nonpos[c_idx] = true;
+                        }
+                        st.ok = true;
+                        if k >= 3 {
+                            let (amt, cd, val, gl, gp) =
+                                prepared_cycles[c_idx].body.trial_spec(2)?;
+                            step_a3_specs.push((c_idx, 2, amt, cd, val, gl, gp));
+                        } else {
+                            st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step A-3: probe `idx = 2` (`0.35 WETH`) for cycles with `len >= 3` where both `0` and `1`
+        // reverted/non-positive.
+        let mut step_a4_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
+            Vec::new();
+        let mut step_a5_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
+            Vec::new();
+        if !step_a3_specs.is_empty() {
+            let step_a3_results = run_trial_batch(&step_a3_specs);
+            if concurrent_mutation.load(Ordering::Relaxed) {
+                return Ok(make_concurrent_abort());
+            }
+            for (c_idx, idx2, trial2) in step_a3_results {
+                let k = prepared_cycles[c_idx].body.coarse_len();
+                let class = classify_r3a_trial(&trial2);
+                let st = &mut states[c_idx];
+                st.coarse_slots[idx2] = Some(trial2);
+                match class {
+                    R3aTrialClass::InfraOrHaltError => {
+                        st.ok = false;
+                    }
+                    R3aTrialClass::Positive(_) => {
+                        st.ok = true;
+                        b_survivors.push(c_idx);
+                    }
+                    R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
+                        if matches!(class, R3aTrialClass::NonPositive) {
+                            step_a_saw_nonpos[c_idx] = true;
+                        }
+                        st.ok = true;
+                        // Lossless whale protection: ONLY when at least one of `[0, 1, 2]` executed
+                        // cleanly as `NonPositive`, probe `mid_idx = k / 2` (if `>= 3`) and/or
+                        // `last_idx = k - 1` (if `> mid_idx` and `>= 3`). Static all-revert cycles
+                        // prune immediately at `StageA` in 3 trials!
+                        if step_a_saw_nonpos[c_idx] && k >= 4 {
+                            let mid_idx = k / 2;
+                            let last_idx = k - 1;
+                            if mid_idx >= 3 && st.coarse_slots[mid_idx].is_none() {
+                                let (amt, cd, val, gl, gp) =
+                                    prepared_cycles[c_idx].body.trial_spec(mid_idx)?;
+                                step_a4_specs.push((c_idx, mid_idx, amt, cd, val, gl, gp));
+                            } else if last_idx > mid_idx
+                                && last_idx >= 3
+                                && st.coarse_slots[last_idx].is_none()
+                            {
+                                let (amt, cd, val, gl, gp) =
+                                    prepared_cycles[c_idx].body.trial_spec(last_idx)?;
+                                step_a5_specs.push((c_idx, last_idx, amt, cd, val, gl, gp));
+                            } else {
+                                st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                            }
+                        } else {
+                            st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step A-4 (Lossless Whale Protection): probe `mid_idx = k / 2` (`>= 3`, e.g. `2.0 WETH`)
+        // for cycles that saw clean `NonPositive` in `[0, 1, 2]`.
+        if !step_a4_specs.is_empty() {
+            let step_a4_results = run_trial_batch(&step_a4_specs);
+            if concurrent_mutation.load(Ordering::Relaxed) {
+                return Ok(make_concurrent_abort());
+            }
+            for (c_idx, mid_idx, trial_mid) in step_a4_results {
                 let k = prepared_cycles[c_idx].body.coarse_len();
                 let class = classify_r3a_trial(&trial_mid);
                 let st = &mut states[c_idx];
@@ -11069,10 +11152,13 @@ impl RevmCoreInner {
                         }
                         st.ok = true;
                         let last_idx = k - 1;
-                        if k >= 3 && last_idx != mid_idx {
+                        if last_idx > mid_idx
+                            && last_idx >= 3
+                            && st.coarse_slots[last_idx].is_none()
+                        {
                             let (amt, cd, val, gl, gp) =
                                 prepared_cycles[c_idx].body.trial_spec(last_idx)?;
-                            step_a3_specs.push((c_idx, last_idx, amt, cd, val, gl, gp));
+                            step_a5_specs.push((c_idx, last_idx, amt, cd, val, gl, gp));
                         } else {
                             st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
                         }
@@ -11081,93 +11167,17 @@ impl RevmCoreInner {
             }
         }
 
-        // Step A-3: fallback probe at `last_idx = len - 1` for cycles with `len >= 3` where
-        // both `a0` and `a_{len/2}` reverted/non-positive.
-        let mut step_a4_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
-            Vec::new();
-        if !step_a3_specs.is_empty() {
-            let step_a3_results = run_trial_batch(&step_a3_specs);
-            if concurrent_mutation.load(Ordering::Relaxed) {
-                return Ok(make_concurrent_abort());
-            }
-            for (c_idx, last_idx, trial_last) in step_a3_results {
-                let k = prepared_cycles[c_idx].body.coarse_len();
-                let class = classify_r3a_trial(&trial_last);
-                let st = &mut states[c_idx];
-                st.coarse_slots[last_idx] = Some(trial_last);
-                match class {
-                    R3aTrialClass::InfraOrHaltError => {
-                        st.ok = false;
-                    }
-                    R3aTrialClass::Positive(_) => {
-                        st.ok = true;
-                        b_survivors.push(c_idx);
-                    }
-                    R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
-                        if matches!(class, R3aTrialClass::NonPositive) {
-                            step_a_saw_nonpos[c_idx] = true;
-                        }
-                        st.ok = true;
-                        // Smart P0-05 recovery: ONLY when at least one Step A probe executed cleanly
-                        // as `NonPositive`, probe unprobed interior index `1` (never on static all-revert!).
-                        if step_a_saw_nonpos[c_idx] && k >= 4 && st.coarse_slots[1].is_none() {
-                            let (amt, cd, val, gl, gp) =
-                                prepared_cycles[c_idx].body.trial_spec(1)?;
-                            step_a4_specs.push((c_idx, 1, amt, cd, val, gl, gp));
-                        } else {
-                            st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step A-4 (P0-05): interior recovery at index `1` for cycles that saw `NonPositive`.
-        let mut step_a5_specs: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
-            Vec::new();
-        if !step_a4_specs.is_empty() {
-            let step_a4_results = run_trial_batch(&step_a4_specs);
-            if concurrent_mutation.load(Ordering::Relaxed) {
-                return Ok(make_concurrent_abort());
-            }
-            for (c_idx, idx1, trial1) in step_a4_results {
-                let k = prepared_cycles[c_idx].body.coarse_len();
-                let class = classify_r3a_trial(&trial1);
-                let st = &mut states[c_idx];
-                st.coarse_slots[idx1] = Some(trial1);
-                match class {
-                    R3aTrialClass::InfraOrHaltError => {
-                        st.ok = false;
-                    }
-                    R3aTrialClass::Positive(_) => {
-                        st.ok = true;
-                        b_survivors.push(c_idx);
-                    }
-                    R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
-                        st.ok = true;
-                        if k >= 5 && st.coarse_slots[2].is_none() {
-                            let (amt, cd, val, gl, gp) =
-                                prepared_cycles[c_idx].body.trial_spec(2)?;
-                            step_a5_specs.push((c_idx, 2, amt, cd, val, gl, gp));
-                        } else {
-                            st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step A-5 (P0-05): interior recovery at index `2` (for `len >= 5` where `2` was unprobed
-        // and index `1` was still not positive).
+        // Step A-5 (Lossless Whale Protection): probe `last_idx = k - 1` (`> mid_idx` and `>= 3`,
+        // e.g. `64.0 WETH`) for cycles that saw clean `NonPositive` and still had no positive.
         if !step_a5_specs.is_empty() {
             let step_a5_results = run_trial_batch(&step_a5_specs);
             if concurrent_mutation.load(Ordering::Relaxed) {
                 return Ok(make_concurrent_abort());
             }
-            for (c_idx, idx2, trial2) in step_a5_results {
-                let class = classify_r3a_trial(&trial2);
+            for (c_idx, last_idx, trial_last) in step_a5_results {
+                let class = classify_r3a_trial(&trial_last);
                 let st = &mut states[c_idx];
-                st.coarse_slots[idx2] = Some(trial2);
+                st.coarse_slots[last_idx] = Some(trial_last);
                 match class {
                     R3aTrialClass::InfraOrHaltError => {
                         st.ok = false;
@@ -11246,8 +11256,15 @@ impl RevmCoreInner {
             })
             .collect();
 
+        let default_run_full_coarse_grid = req.cycles.len() <= 2;
         if !b1_cycles.is_empty() {
-            if b1_cycles.len() <= 2 {
+            let all_b1_full_grid = b1_cycles.len() <= 2
+                && b1_cycles.iter().all(|&c_idx| {
+                    req.cycles[c_idx]
+                        .run_full_coarse_grid
+                        .unwrap_or(default_run_full_coarse_grid)
+                });
+            if all_b1_full_grid {
                 // Intra-cycle parallelism: fan out ONLY missing coarse amounts across Rayon cores
                 // so 1-2 surviving cycles pay ~1 REVM round-trip without duplicating Step A work.
                 let mut flat_b1: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
@@ -11369,6 +11386,9 @@ impl RevmCoreInner {
                             };
                             let mut cyc_ok = true;
                             let mut seen_positive = false;
+                            let cyc_run_full_coarse_grid = cyc
+                                .run_full_coarse_grid
+                                .unwrap_or(default_run_full_coarse_grid);
                             let mut ran = Vec::with_capacity(k);
                             for t_idx in 0..k {
                                 if let Some(is_pos) = known[t_idx] {
@@ -11423,11 +11443,16 @@ impl RevmCoreInner {
                                     R3aTrialClass::InfraOrHaltError => {
                                         cyc_ok = false;
                                         ran.push((t_idx, out));
-                                        break;
+                                        if !cyc_run_full_coarse_grid || fatal_infra.is_triggered() {
+                                            break;
+                                        }
                                     }
                                     R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
                                         ran.push((t_idx, out));
-                                        if seen_positive && t_idx > highest_known_pos {
+                                        if !cyc_run_full_coarse_grid
+                                            && seen_positive
+                                            && t_idx > highest_known_pos
+                                        {
                                             break;
                                         }
                                     }
@@ -17344,10 +17369,10 @@ mod tests {
                 required_code_bundle_ids: vec![],
                 state_overrides: vec![],
                 cycles: vec![
-                    // 0. a0 REVERTS (< min_x=400), a_mid=500 (+250 uETH) SURVIVES Step A-2!
+                    // 0. a0 REVERTS (< min_x=50), idx=1 (100, +90 uETH) SURVIVES Step A-2 and climbs to 500 (+250 uETH)!
                     mk_cyc(
-                        "a0-rev-amid-win",
-                        400,
+                        "a0-rev-a1-win",
+                        50,
                         1_000_000_000_000,
                         1_000_000_000,
                         0,
@@ -17355,10 +17380,10 @@ mod tests {
                         1,
                         &[10, 100, 300, 500, 800, 1_200],
                     ),
-                    // 1. a0 & a_mid REVERT (< min_x=700), a_last=1000 (+1000 uETH) SURVIVES Step A-3!
+                    // 1. a0 & a1 REVERT (< min_x=200), idx=2 (300, +510 uETH) SURVIVES Step A-3 and climbs to 1000 (+1000 uETH)!
                     mk_cyc(
-                        "a0-amid-rev-alast-win",
-                        700,
+                        "a0-a1-rev-a2-win",
+                        200,
                         2_000_000_000_000,
                         1_000_000_000,
                         0,
@@ -17366,7 +17391,7 @@ mod tests {
                         1,
                         &[10, 100, 300, 500, 800, 1_000],
                     ),
-                    // 2. a0 ZERO-GROSS (fixed fee 200 uETH), a_mid=600 (+220 uETH) SURVIVES Step A-2 & peaks at 1000 (+300 uETH)!
+                    // 2. a0 & a1 ZERO-GROSS (fixed fee 200 uETH), a2=300 (+55 uETH) SURVIVES Step A-3 & climbs to 1000 (+300 uETH)!
                     mk_cyc(
                         "a0-zero-amid-win",
                         0,
@@ -17377,7 +17402,7 @@ mod tests {
                         0,
                         &[10, 100, 300, 600, 1_000, 2_000],
                     ),
-                    // 3. a0 & a_mid ZERO-GROSS (fixed fee 360 uETH), a_last=1000 (+140 uETH) SURVIVES Step A-3!
+                    // 3. a0, a1, a2 & a_mid ZERO-GROSS (fixed fee 360 uETH), whale fallback a_last=1000 (+140 uETH) SURVIVES Step A-5!
                     mk_cyc(
                         "a0-amid-zero-alast-win",
                         0,
@@ -17388,7 +17413,7 @@ mod tests {
                         0,
                         &[10, 100, 200, 400, 700, 1_000],
                     ),
-                    // 4. Completely dead 6-tier revert cycle -> probes only [0, 3, 5], skips [1, 2, 4] as `not_run`!
+                    // 4. Completely dead 6-tier revert cycle -> probes only [0, 1, 2], skips [3, 4, 5] as `not_run`!
                     mk_cyc(
                         "dead-6-rev",
                         99_999,
@@ -17413,7 +17438,7 @@ mod tests {
             .unwrap();
         assert!(resp.ok);
 
-        // 0: a0 reverted, a_mid survived and won!
+        // 0: a0 reverted, idx=1 survived Step A-2 and climbed to peak >= 250 uETH!
         let c0 = &resp.cycles[0];
         assert!(c0.ok);
         let ts0 = c0.two_stage.as_ref().unwrap();
@@ -17423,16 +17448,16 @@ mod tests {
         assert!(ts0.best.as_ref().unwrap().best_gross_abs >= U256::from(250_000_000_000_000u128));
         assert!(!ts0.fine_probes.is_empty());
 
-        // 1: a0 and a_mid reverted, a_last survived and won!
+        // 1: a0 and a1 reverted, idx=2 survived Step A-3 and climbed to >= 1000 uETH!
         let c1 = &resp.cycles[1];
         assert!(c1.ok);
         let ts1 = c1.two_stage.as_ref().unwrap();
         assert_eq!(ts1.pruned_stage, None);
         assert_eq!(c1.trials[0].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
-        assert_eq!(c1.trials[3].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
+        assert_eq!(c1.trials[1].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
         assert!(ts1.best.as_ref().unwrap().best_gross_abs >= U256::from(1_000_000_000_000_000u128));
 
-        // 2: a0 had exact gross = 0 (status_ok = true), a_mid survived and found peak >= 300 uETH!
+        // 2: a0 had exact gross = 0 (status_ok = true), a2 survived and climbed to peak >= 300 uETH!
         let c2 = &resp.cycles[2];
         assert!(c2.ok);
         let ts2 = c2.two_stage.as_ref().unwrap();
@@ -17441,7 +17466,7 @@ mod tests {
         assert!(ex2_0.status_ok && ex2_0.gross_profit_abs.is_zero() && !ex2_0.gross_profit_negative);
         assert!(ts2.best.as_ref().unwrap().best_gross_abs >= U256::from(300_000_000_000_000u128));
 
-        // 3: a0 and a_mid had exact gross = 0, a_last survived and won (>= 140 uETH)!
+        // 3: a0, a1, a2 and a_mid had exact gross = 0, whale fallback a_last survived and won (>= 140 uETH)!
         let c3 = &resp.cycles[3];
         assert!(c3.ok);
         let ts3 = c3.two_stage.as_ref().unwrap();
@@ -17450,18 +17475,18 @@ mod tests {
         assert!(c3.trials[3].exec.as_ref().unwrap().gross_profit_abs.is_zero());
         assert!(ts3.best.as_ref().unwrap().best_gross_abs >= U256::from(140_000_000_000_000u128));
 
-        // 4: dead 6-tier cycle probed ONLY [0, 3, 5] and emitted [1, 2, 4] as explicit `not_run`!
+        // 4: dead 6-tier cycle probed ONLY [0, 1, 2] and emitted [3, 4, 5] as explicit `not_run`!
         let c4 = &resp.cycles[4];
         assert!(c4.ok);
         let ts4 = c4.two_stage.as_ref().unwrap();
         assert_eq!(ts4.pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
         assert_eq!(ts4.trials_run, Some(3));
         assert_eq!(c4.trials.len(), 6);
-        for idx in [0usize, 3, 5] {
+        for idx in [0usize, 1, 2] {
             assert!(!c4.trials[idx].not_run);
             assert_eq!(c4.trials[idx].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
         }
-        for idx in [1usize, 2, 4] {
+        for idx in [3usize, 4, 5] {
             assert!(c4.trials[idx].not_run && c4.trials[idx].ok && !c4.trials[idx].timed_out);
             assert!(c4.trials[idx].exec.is_none());
         }
@@ -17477,7 +17502,7 @@ mod tests {
                 state_overrides: vec![],
                 cycles: vec![mk_cyc(
                     "single-a0-rev",
-                    400,
+                    50,
                     1_000_000_000_000,
                     1_000_000_000,
                     0,
@@ -17810,9 +17835,9 @@ mod tests {
             required_code_bundle_ids: vec![],
             state_overrides: vec![],
             cycles: vec![
-                // 0. Dead 6-tier all-revert: [0, 3, 5] revert, [1, 2, 4] not_run (fast 3-probe stop!)
+                // 0. Dead 6-tier all-revert: [0, 1, 2] revert, [3, 4, 5] not_run (C12.3B fast 3-probe stop!)
                 mk_wire_cyc("dead-rev", 99_999, 0, 0, 1, 1, &[10, 50, 100, 500, 1_000, 5_000]),
-                // 1. Dead 6-tier zero-gross: P0-05 probes [0, 3, 5] + interior [1, 2] -> [4] remains not_run (NEVER gross=0!)
+                // 1. Dead 6-tier zero-gross: C12.3B probes [0, 1, 2] + whale fallback [3, 5] -> [4] remains not_run (NEVER gross=0!)
                 mk_wire_cyc("dead-zero", 99_999, 0, 0, 0, 0, &[10, 50, 100, 500, 1_000, 5_000]),
                 // 2..=4. Three surviving early-break 6-tier cycles (`b1_cycles.len() == 3` -> serial early-break):
                 //        [0, 1] ok positive, [2] revert, [3, 4, 5] genuinely never executed (`not_run`)!
@@ -17860,21 +17885,21 @@ mod tests {
         let bin_resp = bin_bytes;
         assert!(bin_resp.ok);
 
-        // dead-rev checks (binary)
+        // dead-rev checks (binary): C12.3B probes strictly [0, 1, 2] and leaves [3, 4, 5] not_run!
         let b_rev = &bin_resp.cycles[0];
         assert_eq!(b_rev.trials.len(), 6);
         assert_eq!(b_rev.two_stage.as_ref().unwrap().trials_run, Some(3));
-        for i in [0, 3, 5] {
+        for i in [0, 1, 2] {
             assert!(!b_rev.trials[i].not_run);
             let ex = b_rev.trials[i].exec.as_ref().unwrap();
             assert!(!ex.status_ok && ex.error.as_deref() == Some("revert"));
         }
-        for i in [1, 2, 4] {
+        for i in [3, 4, 5] {
             assert!(b_rev.trials[i].not_run && b_rev.trials[i].ok && !b_rev.trials[i].timed_out);
             assert!(b_rev.trials[i].exec.is_none());
         }
 
-        // dead-zero checks (binary): P0-05 probed [0, 1, 2, 3, 5] as ok with gross=0 vs [4] not_run with exec=None!
+        // dead-zero checks (binary): C12.3B probed [0, 1, 2] + whale fallback [3, 5] as ok with gross=0 vs [4] not_run with exec=None!
         let b_zero = &bin_resp.cycles[1];
         assert_eq!(b_zero.trials.len(), 6);
         assert_eq!(b_zero.two_stage.as_ref().unwrap().trials_run, Some(5));
@@ -18345,7 +18370,7 @@ mod tests {
                         ],
                     ),
                     // 2. Statically reverting dead pool: [revert, revert, revert, revert, revert, revert]
-                    //    MUST stay on fast 3-probe stop (`[0, 3, 5]`, `trials_run == 3`, `[1, 2, 4]` = `not_run`)!
+                    //    MUST stay on C12.3B fast 3-probe stop (`[0, 1, 2]`, `trials_run == 3`, `[3, 4, 5]` = `not_run`)!
                     mk_tbl_cyc("static-all-revert-dead", [U256::ZERO; 6]),
                 ],
                 max_threads: Some(4),
@@ -18390,18 +18415,18 @@ mod tests {
             Some(c1.trials.iter().filter(|t| !t.not_run).count() as u32)
         );
 
-        // 2: Statically all-revert dead cycle MUST still prune in ONLY 3 probes (`[0, 3, 5]`)!
+        // 2: Statically all-revert dead cycle MUST still prune in ONLY 3 probes (`[0, 1, 2]`)!
         let c2 = &resp.cycles[2];
         assert!(c2.ok);
         let ts2 = c2.two_stage.as_ref().unwrap();
         assert_eq!(ts2.pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
         assert_eq!(ts2.trials_run, Some(3));
         assert!(ts2.best.is_none());
-        for i in [0usize, 3, 5] {
+        for i in [0usize, 1, 2] {
             assert!(!c2.trials[i].not_run);
             assert_eq!(c2.trials[i].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
         }
-        for i in [1usize, 2, 4] {
+        for i in [3usize, 4, 5] {
             assert!(c2.trials[i].not_run && c2.trials[i].exec.is_none());
         }
     }
@@ -26425,5 +26450,595 @@ mod tests {
 
         hot1.shutdown();
         bulk1.shutdown();
+    }
+
+    /// Helper asserting bit-for-bit parity between worker-local (`execute_r3a_sizing_two_stage`)
+    /// and fallback-batch (`execute_r3a_sizing_two_stage_legacy`) two-stage R3a paths.
+    fn assert_c12_3b_dual_path_parity(
+        core: &RevmCoreInner,
+        req: &WireMdbxR3aReq,
+    ) -> WireMdbxR3aResp {
+        let two_stage = req.two_stage.as_ref().expect("two_stage config required");
+        let flat_resp = core
+            .execute_r3a_sizing_two_stage(req, two_stage, None)
+            .expect("worker-local two-stage R3a must succeed");
+        let legacy_resp = core
+            .execute_r3a_sizing_two_stage_legacy(req, two_stage)
+            .expect("fallback-batch two-stage R3a must succeed");
+
+        assert_eq!(flat_resp.ok, legacy_resp.ok);
+        assert_eq!(flat_resp.cycles.len(), legacy_resp.cycles.len());
+        for (fc, lc) in flat_resp.cycles.iter().zip(legacy_resp.cycles.iter()) {
+            assert_eq!(fc.id, lc.id);
+            assert_eq!(fc.ok, lc.ok, "cycle {:?} ok mismatch", fc.id);
+            assert_eq!(
+                fc.two_stage, lc.two_stage,
+                "cycle {:?} two_stage summary mismatch between worker-local and fallback-batch",
+                fc.id
+            );
+            assert_eq!(
+                fc.trials.len(),
+                lc.trials.len(),
+                "cycle {:?} trial count mismatch",
+                fc.id
+            );
+            for (ft, lt) in fc.trials.iter().zip(lc.trials.iter()) {
+                assert_eq!(ft.amount, lt.amount, "cycle {:?} amount mismatch", fc.id);
+                assert_eq!(ft.ok, lt.ok, "cycle {:?} trial ok mismatch", fc.id);
+                assert_eq!(
+                    ft.not_run, lt.not_run,
+                    "cycle {:?} trial not_run mismatch",
+                    fc.id
+                );
+                assert_eq!(ft.exec, lt.exec, "cycle {:?} trial exec mismatch", fc.id);
+            }
+        }
+        flat_resp
+    }
+
+    #[test]
+    fn c12_3b_r3a_step_a_probes_001_006_035_and_recovers_non_monotonic_mid_tier() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_770_100u64;
+        let tip_hash = B256::repeat_byte(0x3b);
+        let owner = Address::repeat_byte(0x11);
+        let weth = Address::repeat_byte(0xc0);
+        let pre_bal = U256::from(100_000_000_000_000_000_000u128);
+        let base_fee = 1_000_000_000u64;
+        let code = table_lookup_r3a_contract_bytecode();
+        let tmpl = make_curve_template();
+        let ueth = 1_000_000_000_000u128;
+
+        // Canonical 6-point coarse WETH grid `[0.01, 0.06, 0.35, 2.0, 11.0, 64.0]` WETH.
+        let grid: [U256; 6] = [
+            U256::from(10_000_000_000_000_000u128),
+            U256::from(60_000_000_000_000_000u128),
+            U256::from(350_000_000_000_000_000u128),
+            U256::from(2_000_000_000_000_000_000u128),
+            U256::from(11_000_000_000_000_000_000u128),
+            U256::from(64_000_000_000_000_000_000u128),
+        ];
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![(
+                owner,
+                Some(AccountInfo {
+                    balance: U256::from(100_000_000_000_000_000_000u128),
+                    nonce: 1,
+                    code_hash: KECCAK_EMPTY,
+                    code: None,
+                    account_id: None,
+                }),
+            )],
+            vec![],
+            vec![],
+            &[(tip_num, tip_hash)],
+        );
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_800_100,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: base_fee,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let mk_cyc = |id: &str, vals: [U256; 6], full_grid: Option<bool>| WireMdbxR3aCycleInput {
+            id: Some(id.to_string()),
+            profit_token: weth,
+            executor: weth,
+            owner,
+            pre_balance_slot: Some(U256::ZERO),
+            gas_limit: 400_000,
+            gas_price: Some(base_fee),
+            value: U256::ZERO,
+            max_amount_in: Some(grid[5]),
+            conflict_resources: Vec::new(),
+            run_full_coarse_grid: full_grid,
+            state_overrides: vec![WireMdbxAccountOverride {
+                address: weth,
+                balance: None,
+                nonce: None,
+                inline_code: Some(code.clone()),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: vec![
+                    (U256::ZERO, pre_bal),
+                    (grid[0], vals[0]),
+                    (grid[1], vals[1]),
+                    (grid[2], vals[2]),
+                    (grid[3], vals[3]),
+                    (grid[4], vals[4]),
+                    (grid[5], vals[5]),
+                ],
+            }],
+            body: WireMdbxR3aCycleBody::InlineTemplate {
+                patch_offsets16: vec![20],
+                patch_offsets32: vec![],
+                min_return_offsets32: vec![],
+                template_calldata: tmpl.clone(),
+                amounts: grid.to_vec(),
+            },
+        };
+
+        let req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env,
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                // 0. Codex exact seat: 0.01=revert, 0.06=+250 uETH, 0.35=revert, 2=revert, 11=revert, 64=revert
+                mk_cyc(
+                    "codex-006-mid-tier",
+                    [
+                        U256::ZERO,
+                        U256::from(250 * ueth),
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::ZERO,
+                    ],
+                    Some(false),
+                ),
+                // 1. 0.35-only mid-tier seat: 0.01=revert, 0.06=revert, 0.35=+400 uETH, 2/11/64=revert
+                mk_cyc(
+                    "codex-035-mid-tier",
+                    [
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::from(400 * ueth),
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::ZERO,
+                    ],
+                    Some(false),
+                ),
+                // 2. P0-01 `run_full_coarse_grid == true` seat: survives at 0.06, scans past 0.35 revert to 2 WETH (+900 uETH)!
+                mk_cyc(
+                    "p0-01-full-grid-after-006",
+                    [
+                        U256::ZERO,
+                        U256::from(100 * ueth),
+                        U256::ZERO,
+                        U256::from(900 * ueth),
+                        U256::ZERO,
+                        U256::ZERO,
+                    ],
+                    Some(true),
+                ),
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::ZERO),
+                fine_top_k: Some(0),
+                fine_count: Some(0),
+            }),
+        };
+
+        let resp = assert_c12_3b_dual_path_parity(&core, &req);
+        assert!(resp.ok);
+
+        // 0: Codex 0.06 WETH seat recovers +250 uETH in strictly 3 trials `[0, 1, 2]`, skipping `[3, 4, 5]`!
+        let c0 = &resp.cycles[0];
+        assert!(c0.ok);
+        let ts0 = c0.two_stage.as_ref().unwrap();
+        assert_eq!(ts0.pruned_stage, None);
+        assert_eq!(ts0.trials_run, Some(3));
+        let b0 = ts0.best.as_ref().expect("0.06 WETH seat must recover positive gross");
+        assert_eq!(b0.best_amount, grid[1]);
+        assert_eq!(b0.best_gross_abs, U256::from(250 * ueth));
+        assert_eq!(c0.trials[0].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
+        assert_eq!(c0.trials[1].exec.as_ref().unwrap().gross_profit_abs, U256::from(250 * ueth));
+        assert_eq!(c0.trials[2].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
+        for idx in [3usize, 4, 5] {
+            assert!(c0.trials[idx].not_run && c0.trials[idx].exec.is_none());
+        }
+
+        // 1: 0.35 WETH seat recovers +400 uETH in 4 trials `[0, 1, 2, 3]`, skipping `[4, 5]`!
+        let c1 = &resp.cycles[1];
+        assert!(c1.ok);
+        let ts1 = c1.two_stage.as_ref().unwrap();
+        assert_eq!(ts1.pruned_stage, None);
+        assert_eq!(ts1.trials_run, Some(4));
+        let b1 = ts1.best.as_ref().expect("0.35 WETH seat must recover positive gross");
+        assert_eq!(b1.best_amount, grid[2]);
+        assert_eq!(b1.best_gross_abs, U256::from(400 * ueth));
+        for idx in [4usize, 5] {
+            assert!(c1.trials[idx].not_run && c1.trials[idx].exec.is_none());
+        }
+
+        // 2: P0-01 `run_full_coarse_grid == true` still runs ALL 6 slots without early stop!
+        let c2 = &resp.cycles[2];
+        assert!(c2.ok);
+        let ts2 = c2.two_stage.as_ref().unwrap();
+        assert_eq!(ts2.pruned_stage, None);
+        assert_eq!(ts2.trials_run, Some(6));
+        assert!(c2.trials.iter().all(|t| !t.not_run && t.exec.is_some()));
+        let b2 = ts2.best.as_ref().unwrap();
+        assert_eq!(b2.best_amount, grid[3]);
+        assert_eq!(b2.best_gross_abs, U256::from(900 * ueth));
+    }
+
+    #[test]
+    fn c12_3b_r3a_step_a_expands_upward_on_positive_or_nonpos_preserving_whale_orders() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_770_200u64;
+        let tip_hash = B256::repeat_byte(0x3c);
+        let owner = Address::repeat_byte(0x11);
+        let weth = Address::repeat_byte(0xc0);
+        let pre_bal = U256::from(100_000_000_000_000_000_000u128);
+        let base_fee = 1_000_000_000u64;
+        let code = table_lookup_r3a_contract_bytecode();
+        let tmpl = make_curve_template();
+        let neg_bit = U256::from(1u64) << 255;
+        let ueth = 1_000_000_000_000u128;
+
+        let grid: [U256; 6] = [
+            U256::from(10_000_000_000_000_000u128),
+            U256::from(60_000_000_000_000_000u128),
+            U256::from(350_000_000_000_000_000u128),
+            U256::from(2_000_000_000_000_000_000u128),
+            U256::from(11_000_000_000_000_000_000u128),
+            U256::from(64_000_000_000_000_000_000u128),
+        ];
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![(
+                owner,
+                Some(AccountInfo {
+                    balance: U256::from(100_000_000_000_000_000_000u128),
+                    nonce: 1,
+                    code_hash: KECCAK_EMPTY,
+                    code: None,
+                    account_id: None,
+                }),
+            )],
+            vec![],
+            vec![],
+            &[(tip_num, tip_hash)],
+        );
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_800_200,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: base_fee,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let mk_cyc = |id: &str, vals: [U256; 6]| WireMdbxR3aCycleInput {
+            id: Some(id.to_string()),
+            profit_token: weth,
+            executor: weth,
+            owner,
+            pre_balance_slot: Some(U256::ZERO),
+            gas_limit: 400_000,
+            gas_price: Some(base_fee),
+            value: U256::ZERO,
+            max_amount_in: Some(grid[5]),
+            conflict_resources: Vec::new(),
+            run_full_coarse_grid: Some(false),
+            state_overrides: vec![WireMdbxAccountOverride {
+                address: weth,
+                balance: None,
+                nonce: None,
+                inline_code: Some(code.clone()),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: vec![
+                    (U256::ZERO, pre_bal),
+                    (grid[0], vals[0]),
+                    (grid[1], vals[1]),
+                    (grid[2], vals[2]),
+                    (grid[3], vals[3]),
+                    (grid[4], vals[4]),
+                    (grid[5], vals[5]),
+                ],
+            }],
+            body: WireMdbxR3aCycleBody::InlineTemplate {
+                patch_offsets16: vec![20],
+                patch_offsets32: vec![],
+                min_return_offsets32: vec![],
+                template_calldata: tmpl.clone(),
+                amounts: grid.to_vec(),
+            },
+        };
+
+        let req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env,
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                // 0. 0.35=+gross -> climbs losslessly through 2 / 11 / 64 WETH!
+                mk_cyc(
+                    "climb-from-035-to-64",
+                    [
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::from(50 * ueth),
+                        U256::from(300 * ueth),
+                        U256::from(1_200 * ueth),
+                        U256::from(4_000 * ueth),
+                    ],
+                ),
+                // 1. 0.01/0.06/0.35 all NonPositive -> whale fallback probes 2 WETH (+800 uETH) and climbs to 11 WETH (+2500 uETH)!
+                mk_cyc(
+                    "nonpos-whale-mid-2-to-11",
+                    [
+                        U256::from(1u64),              // exact 0 (NonPositive)
+                        neg_bit | U256::from(5 * ueth), // negative (NonPositive)
+                        U256::from(1u64),              // exact 0 (NonPositive)
+                        U256::from(800 * ueth),        // 2 WETH winner
+                        U256::from(2_500 * ueth),      // 11 WETH peak
+                        U256::ZERO,                    // 64 WETH revert
+                    ],
+                ),
+                // 2. Mixed revert + NonPositive in [0,1,2] and 2 WETH NonPositive -> whale fallback catches 64 WETH (+3000 uETH)
+                //    AND Step B-1 gap-fills 11 WETH (`4 < highest_known_pos = 5`) discovering +7000 uETH peak!
+                mk_cyc(
+                    "nonpos-whale-last-64-gapfill-11",
+                    [
+                        U256::ZERO,               // 0.01 revert
+                        U256::from(1u64),         // 0.06 clean 0 -> sets saw_nonpos = true
+                        U256::ZERO,               // 0.35 revert
+                        U256::from(1u64),         // 2 WETH clean 0
+                        U256::from(7_000 * ueth), // 11 WETH gap winner
+                        U256::from(3_000 * ueth), // 64 WETH whale survival trigger
+                    ],
+                ),
+                // 3. All NonPositive across [0.01, 0.06, 0.35, 2, 64] -> probes [0,1,2,3,5], prunes at StageA, [4] not_run!
+                mk_cyc(
+                    "all-nonpos-stage-a",
+                    [
+                        U256::from(1u64),
+                        U256::from(1u64),
+                        U256::from(1u64),
+                        U256::from(1u64),
+                        U256::from(9_999 * ueth), // must NOT run because [0,1,2,3,5] all failed
+                        U256::from(1u64),
+                    ],
+                ),
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::ZERO),
+                fine_top_k: Some(0),
+                fine_count: Some(0),
+            }),
+        };
+
+        let resp = assert_c12_3b_dual_path_parity(&core, &req);
+        assert!(resp.ok);
+
+        // 0: 0.35=+gross climbs 2 -> 11 -> 64 WETH!
+        let c0 = &resp.cycles[0];
+        let ts0 = c0.two_stage.as_ref().unwrap();
+        assert_eq!(ts0.pruned_stage, None);
+        assert_eq!(ts0.trials_run, Some(6));
+        assert_eq!(ts0.best.as_ref().unwrap().best_amount, grid[5]);
+        assert_eq!(ts0.best.as_ref().unwrap().best_gross_abs, U256::from(4_000 * ueth));
+
+        // 1: NonPositive [0,1,2] -> probes 2 WETH -> climbs 11 WETH -> stops at 64 WETH revert!
+        let c1 = &resp.cycles[1];
+        let ts1 = c1.two_stage.as_ref().unwrap();
+        assert_eq!(ts1.pruned_stage, None);
+        assert_eq!(ts1.trials_run, Some(6));
+        assert_eq!(ts1.best.as_ref().unwrap().best_amount, grid[4]);
+        assert_eq!(ts1.best.as_ref().unwrap().best_gross_abs, U256::from(2_500 * ueth));
+
+        // 2: Whale fallback catches 64 WETH -> Step B-1 gap-fills 11 WETH (highest_known_pos = 5)!
+        let c2 = &resp.cycles[2];
+        let ts2 = c2.two_stage.as_ref().unwrap();
+        assert_eq!(ts2.pruned_stage, None);
+        assert_eq!(ts2.trials_run, Some(6));
+        assert_eq!(ts2.best.as_ref().unwrap().best_amount, grid[4]);
+        assert_eq!(ts2.best.as_ref().unwrap().best_gross_abs, U256::from(7_000 * ueth));
+
+        // 3: All NonPositive across [0, 1, 2, 3, 5] -> StageA in 5 trials, slot 4 untouched!
+        let c3 = &resp.cycles[3];
+        let ts3 = c3.two_stage.as_ref().unwrap();
+        assert_eq!(ts3.pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
+        assert_eq!(ts3.trials_run, Some(5));
+        assert!(ts3.best.is_none());
+        for idx in [0usize, 1, 2, 3, 5] {
+            assert!(!c3.trials[idx].not_run);
+        }
+        assert!(c3.trials[4].not_run && c3.trials[4].exec.is_none());
+    }
+
+    #[test]
+    fn c12_3b_r3a_step_a_prunes_after_3_hard_reverts_without_running_2_or_64_weth() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_770_300u64;
+        let tip_hash = B256::repeat_byte(0x3d);
+        let owner = Address::repeat_byte(0x11);
+        let weth = Address::repeat_byte(0xc0);
+        let pre_bal = U256::from(100_000_000_000_000_000_000u128);
+        let base_fee = 1_000_000_000u64;
+        let code = table_lookup_r3a_contract_bytecode();
+        let tmpl = make_curve_template();
+        let ueth = 1_000_000_000_000u128;
+
+        let grid: [U256; 6] = [
+            U256::from(10_000_000_000_000_000u128),
+            U256::from(60_000_000_000_000_000u128),
+            U256::from(350_000_000_000_000_000u128),
+            U256::from(2_000_000_000_000_000_000u128),
+            U256::from(11_000_000_000_000_000_000u128),
+            U256::from(64_000_000_000_000_000_000u128),
+        ];
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![(
+                owner,
+                Some(AccountInfo {
+                    balance: U256::from(100_000_000_000_000_000_000u128),
+                    nonce: 1,
+                    code_hash: KECCAK_EMPTY,
+                    code: None,
+                    account_id: None,
+                }),
+            )],
+            vec![],
+            vec![],
+            &[(tip_num, tip_hash)],
+        );
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_800_300,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: base_fee,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let mk_cyc = |id: &str, vals: [U256; 6], full_grid: Option<bool>| WireMdbxR3aCycleInput {
+            id: Some(id.to_string()),
+            profit_token: weth,
+            executor: weth,
+            owner,
+            pre_balance_slot: Some(U256::ZERO),
+            gas_limit: 400_000,
+            gas_price: Some(base_fee),
+            value: U256::ZERO,
+            max_amount_in: Some(grid[5]),
+            conflict_resources: Vec::new(),
+            run_full_coarse_grid: full_grid,
+            state_overrides: vec![WireMdbxAccountOverride {
+                address: weth,
+                balance: None,
+                nonce: None,
+                inline_code: Some(code.clone()),
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: vec![
+                    (U256::ZERO, pre_bal),
+                    (grid[0], vals[0]),
+                    (grid[1], vals[1]),
+                    (grid[2], vals[2]),
+                    (grid[3], vals[3]),
+                    (grid[4], vals[4]),
+                    (grid[5], vals[5]),
+                ],
+            }],
+            body: WireMdbxR3aCycleBody::InlineTemplate {
+                patch_offsets16: vec![20],
+                patch_offsets32: vec![],
+                min_return_offsets32: vec![],
+                template_calldata: tmpl.clone(),
+                amounts: grid.to_vec(),
+            },
+        };
+
+        let req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env,
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                mk_cyc("all-6-revert-early-stop", [U256::ZERO; 6], Some(false)),
+                // Sentinel values at [2, 11, 64] WETH prove Step A genuinely never runs indices [3, 4, 5]!
+                mk_cyc(
+                    "first-3-hard-revert-sentinel-hi",
+                    [
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::ZERO,
+                        U256::from(999 * ueth),
+                        U256::from(999 * ueth),
+                        U256::from(999 * ueth),
+                    ],
+                    Some(false),
+                ),
+                mk_cyc("all-6-revert-full-grid", [U256::ZERO; 6], Some(true)),
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::ZERO),
+                fine_top_k: Some(0),
+                fine_count: Some(0),
+            }),
+        };
+
+        let resp = assert_c12_3b_dual_path_parity(&core, &req);
+        assert!(resp.ok);
+        for cyc in &resp.cycles {
+            assert!(cyc.ok, "cycle {:?} must stay ok=true on authentic reverts", cyc.id);
+            let ts = cyc.two_stage.as_ref().unwrap();
+            assert_eq!(
+                ts.pruned_stage,
+                Some(WireMdbxR3aPrunedStage::StageA),
+                "cycle {:?} must prune at StageA after 3 hard reverts",
+                cyc.id
+            );
+            assert_eq!(ts.trials_run, Some(3), "cycle {:?} must run strictly 3 trials", cyc.id);
+            assert!(ts.best.is_none());
+            assert_eq!(cyc.trials.len(), 6);
+            for idx in [0usize, 1, 2] {
+                assert!(!cyc.trials[idx].not_run, "cycle {:?} idx {idx} must run", cyc.id);
+                assert_eq!(
+                    cyc.trials[idx].exec.as_ref().unwrap().error.as_deref(),
+                    Some("revert")
+                );
+            }
+            for idx in [3usize, 4, 5] {
+                assert!(
+                    cyc.trials[idx].not_run
+                        && cyc.trials[idx].ok
+                        && !cyc.trials[idx].timed_out
+                        && cyc.trials[idx].exec.is_none(),
+                    "cycle {:?} idx {idx} (2/11/64 WETH) must remain unexecuted (`not_run`)",
+                    cyc.id
+                );
+            }
+        }
     }
 }
