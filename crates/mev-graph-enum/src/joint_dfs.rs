@@ -836,28 +836,96 @@ pub(crate) struct PublishedSelfHealVersion {
     pub(crate) sh_rev: u64,
 }
 
+/// Zero-copy `Arc`-backed read-only snapshot of [`JointSessionState`] for `'static` flat worker
+/// tasks on `FlatComputePool` (`C12.2C`). Cloning is O(1) (atomic refcount increments only).
+#[derive(Clone)]
+pub(crate) struct JointSessionReadSnapshot {
+    pub(crate) base_revision: u64,
+    pub(crate) tokens_len: usize,
+    pub(crate) edges: Arc<Vec<JointEdge>>,
+    pub(crate) bigint_words: Arc<Vec<u32>>,
+    pub(crate) slot_active: Arc<Vec<bool>>,
+    pub(crate) all_out: Arc<Vec<Vec<u32>>>,
+    pub(crate) token_in_protocol_count: Arc<Vec<u32>>,
+    pub(crate) extra_resources: Arc<Vec<Vec<u32>>>,
+    pub(crate) extra_non_empty_slots: usize,
+    pub(crate) two_pool_core_alive: Arc<Vec<bool>>,
+}
+
+impl JointSessionReadSnapshot {
+    #[inline]
+    pub(crate) fn edges(&self) -> &[JointEdge] {
+        &self.edges
+    }
+
+    #[inline]
+    pub(crate) fn bigint_words(&self) -> &[u32] {
+        &self.bigint_words
+    }
+
+    #[inline]
+    pub(crate) fn slot_active(&self) -> &[bool] {
+        &self.slot_active
+    }
+
+    #[inline]
+    pub(crate) fn all_out(&self) -> &[Vec<u32>] {
+        &self.all_out
+    }
+
+    #[inline]
+    pub(crate) fn token_in_protocol_count(&self) -> &[u32] {
+        &self.token_in_protocol_count
+    }
+
+    #[inline]
+    pub(crate) fn has_extra_resources(&self) -> bool {
+        self.extra_non_empty_slots > 0
+    }
+
+    #[inline]
+    pub(crate) fn extra_resources_of(&self, id: usize) -> &[u32] {
+        if self.extra_non_empty_slots > 0 && id < self.extra_resources.len() {
+            &self.extra_resources[id]
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn two_pool_core_alive(&self) -> Option<&[bool]> {
+        if self.two_pool_core_alive.len() == self.edges.len() {
+            Some(self.two_pool_core_alive.as_slice())
+        } else {
+            None
+        }
+    }
+}
+
 pub struct JointSessionState {
     valid: bool,
     base_revision: u64,
     /// SINGLE authoritative lock-free effective closure generation shared with `UnifiedEnumTable` (`P0-06`).
     effective_state: Arc<ArcSwap<Option<Arc<crate::closure::EffectiveClosureState>>>>,
-    /// Serializes concurrent read-modify-write self-heal / closure transitions under `&self`
+    /// Serializes concurrent read-modify-write self-heal / closure commit transitions under `&self`
     /// without ever taking a write lock on `JointDfsSessionHandle` (preserving R-22 lock-free hot
     /// reads and guaranteeing zero lost updates — `P0-06`), AND stores the highest published
     /// `(sh_epoch, sh_rev)` for `base_revision` to reject stale late same-block or prior-block
-    /// self-heal refreshes atomically inside the CAS loop (`C12.0`).
+    /// self-heal refreshes atomically inside the CAS commit (`C12.0`).
+    ///
+    /// Hard invariant (`C12.2C`): NEVER held across any blocking `FlatComputePool` build/submission!
     self_heal_merge_lock: std::sync::Mutex<Option<PublishedSelfHealVersion>>,
     endpoint_signals_cache: RwLock<Option<CachedEndpointPrewarm>>,
     /// Optional WETH-seeded positive finite token scales (`P0-03`); `0.0` = unseeded (computed via BFS).
     token_seed_scales: Vec<f64>,
     /// Optional 2-Pool-Core edge mask (`P0-04`): applied ONLY when `!query.allow_repeated_pools`!
     two_pool_core_alive: Arc<Vec<bool>>,
-    edges: Vec<JointEdge>,
+    edges: Arc<Vec<JointEdge>>,
     extra_resources: Arc<Vec<Vec<u32>>>,
     extra_non_empty_slots: usize,
     slot_active: Arc<Vec<bool>>,
     slot_order: Arc<Vec<u64>>,
-    bigint_words: Vec<u32>,
+    bigint_words: Arc<Vec<u32>>,
     live_words: usize,
     token_names: Arc<Vec<String>>,
     pools_len: usize,
@@ -889,12 +957,12 @@ impl JointSessionState {
             endpoint_signals_cache: RwLock::new(None),
             token_seed_scales: Vec::new(),
             two_pool_core_alive: Arc::new(Vec::new()),
-            edges: Vec::new(),
+            edges: Arc::new(Vec::new()),
             extra_resources: Arc::new(Vec::new()),
             extra_non_empty_slots: 0,
             slot_active: Arc::new(Vec::new()),
             slot_order: Arc::new(Vec::new()),
-            bigint_words: Vec::new(),
+            bigint_words: Arc::new(Vec::new()),
             live_words: 0,
             token_names: Arc::new(Vec::new()),
             pools_len: 0,
@@ -974,12 +1042,12 @@ impl JointSessionState {
         self.valid = false;
         self.token_seed_scales = token_seed_scales;
         self.two_pool_core_alive = two_pool_core_alive;
-        self.edges = edges;
+        self.edges = Arc::new(edges);
         self.extra_resources = extra_resources;
         self.extra_non_empty_slots = extra_non_empty_slots;
         self.slot_active = slot_active;
         self.slot_order = slot_order;
-        self.bigint_words = bigint_words;
+        self.bigint_words = Arc::new(bigint_words);
         self.live_words = live_words;
         self.token_names = token_names;
         self.pools_len = pools_len;
@@ -1224,7 +1292,8 @@ impl JointSessionState {
             let end = dst.len() as u32;
             WordRange { start, end }
         };
-        for (idx, edge) in self.edges.iter_mut().enumerate() {
+        let old_words = Arc::clone(&self.bigint_words);
+        for (idx, edge) in Arc::make_mut(&mut self.edges).iter_mut().enumerate() {
             if !self.slot_active[idx] {
                 edge.rate_n = WordRange { start: 0, end: 0 };
                 edge.rate_d = WordRange { start: 0, end: 0 };
@@ -1232,13 +1301,13 @@ impl JointSessionState {
                 edge.val_d = WordRange { start: 0, end: 0 };
                 continue;
             }
-            edge.rate_n = copy_range(&self.bigint_words, &mut compacted, edge.rate_n);
-            edge.rate_d = copy_range(&self.bigint_words, &mut compacted, edge.rate_d);
-            edge.val_n = copy_range(&self.bigint_words, &mut compacted, edge.val_n);
-            edge.val_d = copy_range(&self.bigint_words, &mut compacted, edge.val_d);
+            edge.rate_n = copy_range(&old_words, &mut compacted, edge.rate_n);
+            edge.rate_d = copy_range(&old_words, &mut compacted, edge.rate_d);
+            edge.val_n = copy_range(&old_words, &mut compacted, edge.val_n);
+            edge.val_d = copy_range(&old_words, &mut compacted, edge.val_d);
         }
         self.live_words = compacted.len();
-        self.bigint_words = compacted;
+        self.bigint_words = Arc::new(compacted);
     }
 
     pub fn reset_slots_slices(&mut self, input: CompactJointSlices<'_>) -> Result<()> {
@@ -1342,7 +1411,7 @@ impl JointSessionState {
         self.valid = false;
         self.token_seed_scales.clear();
         self.two_pool_core_alive = Arc::new(Vec::new());
-        self.edges = new_edges;
+        self.edges = Arc::new(new_edges);
         self.extra_resources = Arc::new(new_extra_resources);
         self.extra_non_empty_slots = new_extra_non_empty;
         let slot_active_mut = Arc::make_mut(&mut self.slot_active);
@@ -1354,8 +1423,9 @@ impl JointSessionState {
         for i in 0..quote_count {
             slot_order_mut.push(((i as u64) + 1) * SLOT_ORDER_STEP);
         }
-        self.bigint_words.clear();
-        self.bigint_words.extend_from_slice(bigint_words);
+        let words_mut = Arc::make_mut(&mut self.bigint_words);
+        words_mut.clear();
+        words_mut.extend_from_slice(bigint_words);
         self.live_words = live_words;
         self.token_names = Arc::new(input.token_names);
         self.pools_len = pools_len;
@@ -1559,7 +1629,7 @@ impl JointSessionState {
             self.slot.resize(new_tokens_len, 0);
         }
         if new_slots_len > old_slots_len {
-            self.edges.resize(new_slots_len, empty_joint_edge());
+            Arc::make_mut(&mut self.edges).resize(new_slots_len, empty_joint_edge());
             Arc::make_mut(&mut self.slot_active).resize(new_slots_len, false);
             Arc::make_mut(&mut self.slot_order).resize(new_slots_len, 0);
             self.forward_selected.resize(new_slots_len, false);
@@ -1619,14 +1689,14 @@ impl JointSessionState {
                 sorted_remove_by_order(&mut self.sel_in[old.to as usize], r, &self.slot_order);
             }
             Arc::make_mut(&mut self.slot_active)[idx] = false;
-            self.edges[idx] = empty_joint_edge();
+            Arc::make_mut(&mut self.edges)[idx] = empty_joint_edge();
         }
 
         if !bigint_words.is_empty() {
             self.compact_arena_if_needed(bigint_words.len());
         }
         let word_base = self.bigint_words.len() as u32;
-        self.bigint_words.extend_from_slice(bigint_words);
+        Arc::make_mut(&mut self.bigint_words).extend_from_slice(bigint_words);
 
         let hop_changed = self.hop_tokens_per_step != hop_tokens_per_step;
         self.hop_tokens_per_step = hop_tokens_per_step;
@@ -1649,7 +1719,7 @@ impl JointSessionState {
             let vf = if has_val { val_float_slice[i] } else { 1.0 };
 
             if value_only_slice.is_some_and(|s| s[i] != 0) {
-                let edge = &mut self.edges[idx];
+                let edge = &mut Arc::make_mut(&mut self.edges)[idx];
                 let was_valued = edge.has_value;
                 self.live_words = self.live_words.saturating_sub(val_word_len(edge));
                 edge.has_value = has_value;
@@ -1716,7 +1786,7 @@ impl JointSessionState {
                 quote_exact_only: !qf.is_finite() || qf <= 0.0,
             };
             self.live_words += edge_word_len(&next);
-            self.edges[idx] = next;
+            Arc::make_mut(&mut self.edges)[idx] = next;
             if let Some(ref mut extra_vec) = parsed_delta_extra {
                 let next_extra = std::mem::take(&mut extra_vec[i]);
                 if !self.extra_resources.is_empty() {
@@ -1894,6 +1964,22 @@ impl JointSessionState {
     }
 
     #[inline]
+    pub(crate) fn read_snapshot(&self) -> JointSessionReadSnapshot {
+        JointSessionReadSnapshot {
+            base_revision: self.base_revision,
+            tokens_len: self.token_names.len(),
+            edges: Arc::clone(&self.edges),
+            bigint_words: Arc::clone(&self.bigint_words),
+            slot_active: Arc::clone(&self.slot_active),
+            all_out: Arc::clone(&self.all_out),
+            token_in_protocol_count: Arc::clone(&self.token_in_protocol_count),
+            extra_resources: Arc::clone(&self.extra_resources),
+            extra_non_empty_slots: self.extra_non_empty_slots,
+            two_pool_core_alive: Arc::clone(&self.two_pool_core_alive),
+        }
+    }
+
+    #[inline]
     pub fn all_out(&self) -> &[Vec<u32>] {
         &self.all_out
     }
@@ -2050,35 +2136,41 @@ impl JointSessionState {
                 return Ok(existing.stats(0.0));
             }
         }
-        let _merge_guard = self.lock_effective_state_merge();
         let start_rev = self.base_revision;
         loop {
-            let expected_arc = self.load_effective_state_arc();
-            let existing_opt = expected_arc
-                .as_ref()
-                .as_ref()
-                .filter(|eff| eff.base_revision == start_rev);
-            if let Some(existing_eff) = existing_opt {
-                let existing = &existing_eff.closure_two_pool_core;
-                if (existing.allow_protocol_repeats() || !allow_protocol_repeats)
-                    && existing.max_base_hops() >= clamped_hops
-                    && existing.covers_all_hubs(hub_tokens, self.token_names.len())
-                {
-                    return Ok(existing.stats(0.0));
+            // Read current effective state WITHOUT holding `self_heal_merge_lock` across the
+            // blocking `FlatComputePool` build (zero lock-order / HOT=1 deadlock — `C12.2C`).
+            let (expected_arc, prev_gen, prev_dis, prev_patched) = {
+                let _merge_guard = self.lock_effective_state_merge();
+                let expected_arc = self.load_effective_state_arc();
+                let existing_opt = expected_arc
+                    .as_ref()
+                    .as_ref()
+                    .filter(|eff| eff.base_revision == start_rev);
+                if let Some(existing_eff) = existing_opt {
+                    let existing = &existing_eff.closure_two_pool_core;
+                    if (existing.allow_protocol_repeats() || !allow_protocol_repeats)
+                        && existing.max_base_hops() >= clamped_hops
+                        && existing.covers_all_hubs(hub_tokens, self.token_names.len())
+                    {
+                        return Ok(existing.stats(0.0));
+                    }
                 }
-            }
-            let (prev_gen, prev_dis, prev_patched) = match existing_opt {
-                Some(eff) => (
-                    eff.generation,
-                    Arc::clone(&eff.disabled_slots),
-                    Arc::clone(&eff.patched_quotes),
-                ),
-                None => (
-                    0u64,
-                    Arc::new(FxHashSet::default()),
-                    Arc::new(FxHashMap::default()),
-                ),
+                let (prev_gen, prev_dis, prev_patched) = match existing_opt {
+                    Some(eff) => (
+                        eff.generation,
+                        Arc::clone(&eff.disabled_slots),
+                        Arc::clone(&eff.patched_quotes),
+                    ),
+                    None => (
+                        0u64,
+                        Arc::new(FxHashSet::default()),
+                        Arc::new(FxHashMap::default()),
+                    ),
+                };
+                (expected_arc, prev_gen, prev_dis, prev_patched)
             };
+
             let (table, stats) = crate::closure::build_frozen_closure_timed_with_self_heal(
                 self,
                 hub_tokens,
@@ -2087,6 +2179,8 @@ impl JointSessionState {
                 &prev_dis,
                 &prev_patched,
             )?;
+
+            let _merge_guard = self.lock_effective_state_merge();
             let eff = Arc::new(crate::closure::EffectiveClosureState::new(
                 prev_gen.wrapping_add(1),
                 start_rev,
@@ -2100,13 +2194,15 @@ impl JointSessionState {
         }
     }
 
-    /// R-22 + P0-06: Atomically merges newly confirmed-reverted slots and downgraded self-heal
-    /// quotes into the SINGLE authoritative `EffectiveClosureState` strictly on `BULK_POOL` under
-    /// `&self` (read-lock only — ZERO hot-thread write-lock stall!).
+    /// R-22 + P0-06 + C12.2C: Atomically merges newly confirmed-reverted slots and downgraded
+    /// self-heal quotes into the SINGLE authoritative `EffectiveClosureState` strictly on
+    /// `BULK_POOL` (`FlatComputePool`) under `&self` (read-lock only — ZERO hot-thread write-lock
+    /// stall!).
     ///
-    /// Serialized by `self_heal_merge_lock` AND protected by pointer+generation identity CAS on
-    /// `effective_state` (re-reading and re-merging on any mismatch) so concurrent self-heal
-    /// refreshes NEVER drop updates!
+    /// Computes the candidate `FrozenClosureTable` OUTSIDE `self_heal_merge_lock` (NEVER holding a
+    /// mutex while waiting on a compute pool submission!), then re-acquires `self_heal_merge_lock`
+    /// solely for the nanosecond pointer+generation identity CAS on `effective_state` (re-reading
+    /// and re-merging on any mismatch) so concurrent self-heal refreshes NEVER drop updates!
     pub fn refresh_frozen_closure_with_self_heal(
         &self,
         disabled_slots: &HashSet<u32>,
@@ -2116,35 +2212,47 @@ impl JointSessionState {
             return false;
         }
         let start_rev = self.base_revision;
-        let _merge_guard = self.lock_effective_state_merge();
         loop {
-            let expected_arc = self.load_effective_state_arc();
-            let Some(existing_eff) = expected_arc
-                .as_ref()
-                .as_ref()
-                .filter(|eff| eff.base_revision == start_rev)
-            else {
-                return false;
-            };
-            let existing = &existing_eff.closure_two_pool_core;
-            let hub_tokens = existing.hub_tokens().to_vec();
-            let allow_proto = existing.allow_protocol_repeats();
-            let max_hops = existing.max_base_hops();
+            let (expected_arc, existing_gen, hub_tokens, allow_proto, max_hops, merged_disabled, merged_patched) = {
+                let _merge_guard = self.lock_effective_state_merge();
+                let expected_arc = self.load_effective_state_arc();
+                let Some(existing_eff) = expected_arc
+                    .as_ref()
+                    .as_ref()
+                    .filter(|eff| eff.base_revision == start_rev)
+                else {
+                    return false;
+                };
+                let existing_gen = existing_eff.generation;
+                let existing = &existing_eff.closure_two_pool_core;
+                let hub_tokens = existing.hub_tokens().to_vec();
+                let allow_proto = existing.allow_protocol_repeats();
+                let max_hops = existing.max_base_hops();
 
-            let mut merged_disabled: FxHashSet<u32> = (*existing_eff.disabled_slots).clone();
-            for &slot in disabled_slots {
-                merged_disabled.insert(slot);
-            }
-            let mut merged_patched: FxHashMap<u32, (BigUint, BigUint)> =
-                (*existing_eff.patched_quotes).clone();
-            for (&slot, (num, den)) in patched_quotes {
-                if num.bits() > 0 && den.bits() > 0 && !merged_disabled.contains(&slot) {
-                    merged_patched.insert(slot, (num.clone(), den.clone()));
+                let mut merged_disabled: FxHashSet<u32> = (*existing_eff.disabled_slots).clone();
+                for &slot in disabled_slots {
+                    merged_disabled.insert(slot);
                 }
-            }
-            for &slot in &merged_disabled {
-                merged_patched.remove(&slot);
-            }
+                let mut merged_patched: FxHashMap<u32, (BigUint, BigUint)> =
+                    (*existing_eff.patched_quotes).clone();
+                for (&slot, (num, den)) in patched_quotes {
+                    if num.bits() > 0 && den.bits() > 0 && !merged_disabled.contains(&slot) {
+                        merged_patched.insert(slot, (num.clone(), den.clone()));
+                    }
+                }
+                for &slot in &merged_disabled {
+                    merged_patched.remove(&slot);
+                }
+                (
+                    expected_arc,
+                    existing_gen,
+                    hub_tokens,
+                    allow_proto,
+                    max_hops,
+                    merged_disabled,
+                    merged_patched,
+                )
+            };
 
             let Ok(table) = crate::closure::FrozenClosureTable::build_with_self_heal_on_bulk_pool(
                 self,
@@ -2159,8 +2267,12 @@ impl JointSessionState {
             if self.base_revision != start_rev {
                 return false;
             }
+            let _merge_guard = self.lock_effective_state_merge();
+            if self.base_revision != start_rev {
+                return false;
+            }
             let next_eff = Arc::new(crate::closure::EffectiveClosureState::new(
-                existing_eff.generation.wrapping_add(1),
+                existing_gen.wrapping_add(1),
                 start_rev,
                 Arc::new(table),
                 Arc::new(merged_disabled),
@@ -2172,14 +2284,15 @@ impl JointSessionState {
         }
     }
 
-    /// `C12.0`: Atomically **replaces** `EffectiveClosureState`'s `disabled_slots` and
+    /// `C12.0` + `C12.2C`: Atomically **replaces** `EffectiveClosureState`'s `disabled_slots` and
     /// `patched_quotes` from the healer's authoritative block snapshot `(sh_epoch, sh_rev)`
-    /// strictly on `BULK_POOL` under `&self` (read-lock only — R-22):
+    /// strictly on `BULK_POOL` (`FlatComputePool`) under `&self` (read-lock only — R-22):
     /// - Supports empty `disabled_slots` & `patched_quotes` so removing the last disabled edge
     ///   (e.g. via `mark_proven_positive`) actively restores the clean base closure!
-    /// - Enforces strict monotonicity of `(sh_epoch, sh_rev)` **atomically inside
-    ///   `self_heal_merge_lock` + `effective_state` CAS**, rejecting stale late same-block OR
-    ///   prior-block self-heal refreshes!
+    /// - Builds the candidate `FrozenClosureTable` COMPLETELY OUTSIDE `self_heal_merge_lock`
+    ///   (zero lock-order / `HOT=1, BULK=1` deadlock), then enforces strict monotonicity of
+    ///   `(sh_epoch, sh_rev)` **atomically inside `self_heal_merge_lock` + `effective_state` CAS**,
+    ///   rejecting stale late same-block OR prior-block self-heal refreshes!
     pub fn refresh_frozen_closure_with_self_heal_snapshot(
         &self,
         sh_epoch: u64,
@@ -2191,47 +2304,62 @@ impl JointSessionState {
             return false;
         }
         let start_rev = self.base_revision;
-        let mut merge_guard = self.lock_effective_state_merge();
+
+        // Replace disabled_slots and patched_quotes directly from the authoritative snapshot
+        // (NEVER union with `existing_eff`, so removed disabled edges are restored!).
+        let mut next_disabled: FxHashSet<u32> = FxHashSet::default();
+        next_disabled.reserve(disabled_slots.len());
+        for &slot in disabled_slots {
+            next_disabled.insert(slot);
+        }
+        let mut next_patched: FxHashMap<u32, (BigUint, BigUint)> = FxHashMap::default();
+        next_patched.reserve(patched_quotes.len());
+        for (&slot, (num, den)) in patched_quotes {
+            if num.bits() > 0 && den.bits() > 0 && !next_disabled.contains(&slot) {
+                next_patched.insert(slot, (num.clone(), den.clone()));
+            }
+        }
+
         loop {
-            if let Some(pub_ver) = *merge_guard {
-                if pub_ver.base_revision == start_rev
-                    && (sh_epoch, sh_rev) <= (pub_ver.sh_epoch, pub_ver.sh_rev)
-                {
+            let (expected_arc, hub_tokens, allow_proto, max_hops, unchanged, existing_table) = {
+                let merge_guard = self.lock_effective_state_merge();
+                if self.base_revision != start_rev {
                     return false;
                 }
-            }
-            let expected_arc = self.load_effective_state_arc();
-            let Some(existing_eff) = expected_arc
-                .as_ref()
-                .as_ref()
-                .filter(|eff| eff.base_revision == start_rev)
-            else {
-                return false;
-            };
-            let existing = &existing_eff.closure_two_pool_core;
-            let hub_tokens = existing.hub_tokens().to_vec();
-            let allow_proto = existing.allow_protocol_repeats();
-            let max_hops = existing.max_base_hops();
-
-            // Replace disabled_slots and patched_quotes directly from the authoritative snapshot
-            // (NEVER union with `existing_eff`, so removed disabled edges are restored!).
-            let mut next_disabled: FxHashSet<u32> = FxHashSet::default();
-            next_disabled.reserve(disabled_slots.len());
-            for &slot in disabled_slots {
-                next_disabled.insert(slot);
-            }
-            let mut next_patched: FxHashMap<u32, (BigUint, BigUint)> = FxHashMap::default();
-            next_patched.reserve(patched_quotes.len());
-            for (&slot, (num, den)) in patched_quotes {
-                if num.bits() > 0 && den.bits() > 0 && !next_disabled.contains(&slot) {
-                    next_patched.insert(slot, (num.clone(), den.clone()));
+                if let Some(pub_ver) = *merge_guard {
+                    if pub_ver.base_revision == start_rev
+                        && (sh_epoch, sh_rev) <= (pub_ver.sh_epoch, pub_ver.sh_rev)
+                    {
+                        return false;
+                    }
                 }
-            }
+                let expected_arc = self.load_effective_state_arc();
+                let Some(existing_eff) = expected_arc
+                    .as_ref()
+                    .as_ref()
+                    .filter(|eff| eff.base_revision == start_rev)
+                else {
+                    return false;
+                };
+                let existing = &existing_eff.closure_two_pool_core;
+                let hub_tokens = existing.hub_tokens().to_vec();
+                let allow_proto = existing.allow_protocol_repeats();
+                let max_hops = existing.max_base_hops();
+                let existing_table = Arc::clone(existing);
+                let unchanged = next_disabled == *existing_eff.disabled_slots
+                    && next_patched == *existing_eff.patched_quotes;
+                (
+                    expected_arc,
+                    hub_tokens,
+                    allow_proto,
+                    max_hops,
+                    unchanged,
+                    existing_table,
+                )
+            };
 
-            let unchanged = next_disabled == *existing_eff.disabled_slots
-                && next_patched == *existing_eff.patched_quotes;
             let next_table = if unchanged {
-                Arc::clone(existing)
+                existing_table
             } else {
                 let Ok(table) = crate::closure::FrozenClosureTable::build_with_self_heal_on_bulk_pool(
                     self,
@@ -2246,6 +2374,7 @@ impl JointSessionState {
                 Arc::new(table)
             };
 
+            let mut merge_guard = self.lock_effective_state_merge();
             if self.base_revision != start_rev {
                 return false;
             }
@@ -2256,14 +2385,34 @@ impl JointSessionState {
                     return false;
                 }
             }
+            let latest_arc = self.load_effective_state_arc();
+            let Some(latest_eff) = latest_arc
+                .as_ref()
+                .as_ref()
+                .filter(|eff| eff.base_revision == start_rev)
+            else {
+                return false;
+            };
+            let latest_table = &latest_eff.closure_two_pool_core;
+            let compat = latest_table.allow_protocol_repeats() == allow_proto
+                && latest_table.max_base_hops() == max_hops
+                && latest_table.hub_tokens() == hub_tokens.as_slice()
+                && (!unchanged
+                    || Arc::ptr_eq(&latest_arc, &expected_arc)
+                    || (next_disabled == *latest_eff.disabled_slots
+                        && next_patched == *latest_eff.patched_quotes));
+            if !compat {
+                drop(merge_guard);
+                continue;
+            }
             let next_eff = Arc::new(crate::closure::EffectiveClosureState::new(
-                existing_eff.generation.wrapping_add(1),
+                latest_eff.generation.wrapping_add(1),
                 start_rev,
                 next_table,
-                Arc::new(next_disabled),
-                Arc::new(next_patched),
+                Arc::new(next_disabled.clone()),
+                Arc::new(next_patched.clone()),
             ));
-            if self.compare_and_swap_effective_state(&expected_arc, next_eff) {
+            if self.compare_and_swap_effective_state(&latest_arc, next_eff) {
                 *merge_guard = Some(PublishedSelfHealVersion {
                     base_revision: start_rev,
                     sh_epoch,
@@ -2748,7 +2897,6 @@ mod tests {
             let eff_state: Arc<crate::closure::EffectiveClosureState> = match cached_eff {
                 Some(existing) if !needs_rebuild => existing,
                 _ => {
-                    let _merge_guard = self.lock_effective_state_merge();
                     let start_rev = self.base_revision;
                     let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
                     let ov_count = overlay.indices.len();
@@ -2766,61 +2914,73 @@ mod tests {
                         }
                     }
                     loop {
-                        let expected_arc = self.load_effective_state_arc();
-                        let latest_opt = expected_arc
-                            .as_ref()
-                            .as_ref()
-                            .filter(|e| e.base_revision == start_rev);
-                        if let Some(existing) = latest_opt {
-                            let table = &existing.closure_two_pool_core;
-                            if (!overlay.allow_protocol_repeats || table.allow_protocol_repeats())
-                                && table.max_base_hops() >= needed_base_hops
-                            {
-                                break Arc::clone(existing);
-                            }
-                        }
-                        let mut merged_hubs: Vec<u32> = Vec::with_capacity(
-                            latest_opt
-                                .map_or(0, |e| e.closure_two_pool_core.hub_tokens().len())
-                                + required_hubs.len()
-                                + 16,
-                        );
-                        let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
-                        for &tid in &required_hubs {
-                            if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
-                                merged_hubs.push(tid);
-                            }
-                        }
-                        if let Some(prev) = latest_opt {
-                            for &tid in prev.closure_two_pool_core.hub_tokens() {
-                                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid)
+                        let (expected_arc, merged_hubs, eff_proto, eff_base_hops, prev_gen, prev_dis, prev_patched) = {
+                            let _merge_guard = self.lock_effective_state_merge();
+                            let expected_arc = self.load_effective_state_arc();
+                            let latest_opt = expected_arc
+                                .as_ref()
+                                .as_ref()
+                                .filter(|e| e.base_revision == start_rev);
+                            if let Some(existing) = latest_opt {
+                                let table = &existing.closure_two_pool_core;
+                                if (!overlay.allow_protocol_repeats || table.allow_protocol_repeats())
+                                    && table.max_base_hops() >= needed_base_hops
                                 {
+                                    break Arc::clone(existing);
+                                }
+                            }
+                            let mut merged_hubs: Vec<u32> = Vec::with_capacity(
+                                latest_opt
+                                    .map_or(0, |e| e.closure_two_pool_core.hub_tokens().len())
+                                    + required_hubs.len()
+                                    + 16,
+                            );
+                            let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
+                            for &tid in &required_hubs {
+                                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
                                     merged_hubs.push(tid);
                                 }
                             }
-                        }
-                        for &tid in overlay.funding_tokens.iter().take(16) {
-                            if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
-                                merged_hubs.push(tid);
+                            if let Some(prev) = latest_opt {
+                                for &tid in prev.closure_two_pool_core.hub_tokens() {
+                                    if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid)
+                                    {
+                                        merged_hubs.push(tid);
+                                    }
+                                }
                             }
-                        }
-                        let eff_proto = overlay.allow_protocol_repeats
-                            || latest_opt
-                                .is_some_and(|e| e.closure_two_pool_core.allow_protocol_repeats());
-                        let eff_base_hops = latest_opt.map_or(needed_base_hops, |e| {
-                            e.closure_two_pool_core.max_base_hops().max(needed_base_hops)
-                        });
-                        let (prev_gen, prev_dis, prev_patched) = match latest_opt {
-                            Some(prev) => (
-                                prev.generation,
-                                Arc::clone(&prev.disabled_slots),
-                                Arc::clone(&prev.patched_quotes),
-                            ),
-                            None => (
-                                0u64,
-                                Arc::new(FxHashSet::default()),
-                                Arc::new(FxHashMap::default()),
-                            ),
+                            for &tid in overlay.funding_tokens.iter().take(16) {
+                                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
+                                    merged_hubs.push(tid);
+                                }
+                            }
+                            let eff_proto = overlay.allow_protocol_repeats
+                                || latest_opt
+                                    .is_some_and(|e| e.closure_two_pool_core.allow_protocol_repeats());
+                            let eff_base_hops = latest_opt.map_or(needed_base_hops, |e| {
+                                e.closure_two_pool_core.max_base_hops().max(needed_base_hops)
+                            });
+                            let (prev_gen, prev_dis, prev_patched) = match latest_opt {
+                                Some(prev) => (
+                                    prev.generation,
+                                    Arc::clone(&prev.disabled_slots),
+                                    Arc::clone(&prev.patched_quotes),
+                                ),
+                                None => (
+                                    0u64,
+                                    Arc::new(FxHashSet::default()),
+                                    Arc::new(FxHashMap::default()),
+                                ),
+                            };
+                            (
+                                expected_arc,
+                                merged_hubs,
+                                eff_proto,
+                                eff_base_hops,
+                                prev_gen,
+                                prev_dis,
+                                prev_patched,
+                            )
                         };
                         let built = Arc::new(
                             crate::closure::FrozenClosureTable::build_with_self_heal_hot(
@@ -2833,6 +2993,7 @@ mod tests {
                                 true,
                             )?,
                         );
+                        let _merge_guard = self.lock_effective_state_merge();
                         let eff = Arc::new(crate::closure::EffectiveClosureState::new(
                             prev_gen.wrapping_add(1),
                             start_rev,

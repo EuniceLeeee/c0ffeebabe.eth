@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use indexmap::IndexMap;
-use rayon::prelude::*;
 use mev_botvm::adapters::AdapterRegistry;
 use mev_botvm::claim_exit_planner::{
     exit_edges_from_block_snapshot, select_claim_exit_paths,
@@ -45,13 +44,14 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, ComputePriorityTier,
-    EntryMode, FeeRecipientSpec, FrameEdgeOwnership, HotPoolTier, OpportunitySource,
-    OpportunityTask, OrderflowPayload, RecordedAmountExecutionStatus, RecordedAmountPhase,
-    RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
-    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock,
-    StreamFrameSnapshot, StreamWeightConfig, SubmissionContext, TokenMarkRate, WaveChannelKind,
-    WaveDisposition, WaveDispositionKind,
+    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, ComputePoolKind,
+    ComputePriorityTier, ComputeStage, EntryMode, FeeRecipientSpec, FrameEdgeOwnership,
+    HotPoolTier, OpportunitySource, OpportunityTask, OrderflowPayload,
+    RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
+    RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
+    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
+    StreamWeightConfig, SubmissionContext, TokenMarkRate, WaveChannelKind, WaveDisposition,
+    WaveDispositionKind, DEFAULT_STREAM_WEIGHT,
 };
 use mev_graph_enum::econ_rules::{collect_cycle_pack_resources, EdgeQuote};
 use mev_graph_enum::{
@@ -63,13 +63,17 @@ use mev_revm::exec_facts::{
     parse_address_strict, parse_b256_strict, CanonicalStateDiff, OverlayFreshnessQuery,
 };
 use mev_revm::revm_core::{
-    hot_pool_threads, process_rss_kb, shared_hot_pool, BatchExecAccounting, RevmCoreInner,
+    hot_pool_threads, process_rss_kb, BatchExecAccounting, RevmCoreInner,
 };
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxR2CallInput, WireMdbxR2EnvelopeInput,
     WireMdbxR2Req, WireTargetEnv, WireVictimCallInput, WireVictimTxSimReq,
 };
-use mev_revm::{is_hot_in_flight, try_acquire_hot_pool_permit};
+use mev_revm::{
+    is_current_thread_in_any_flat_pool, is_current_thread_in_flat_pool_kind, is_hot_in_flight,
+    shared_flat_hot_pool, try_acquire_hot_pool_permit, with_flat_exec_hint, FlatExecHint,
+    FlatJobSpec,
+};
 use mev_revm::victim_tx::decode_signed_raw_tx;
 use mev_selector_vm::declarative_execution::{
     encode_declarative_call, fast_balance_of_calldata, hex_to_bytes_strict, runtime_program_script,
@@ -3634,29 +3638,38 @@ pub fn measure_wide_cap_2000_recall_for_target_route(
     } else {
         3
     };
-    let enum_res = UnifiedEnumKernel::enumerate(
-        table,
-        UnifiedEnumQuery {
-            mode: UnifiedEnumMode::OverlayAnchored {
-                overlay: &ov,
-                require_overlay_edge: true,
-                required_role_mask,
-            },
-            funding_tokens: &funding_ids,
-            funding_empty,
-            min_spread_bps,
-            max_hops,
-            allow_repeated_pools: false,
-            allow_repeated_tokens: false,
-            allow_protocol_repeats: true,
-            prefix_pruning_enabled: true,
-            max_prefix_drawdown_bps: 500.0,
-            max_results: Some(2_000),
-            threads: threads.max(1),
-            memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-            deadline_at_ms: deadline_ms as f64,
-            cancel_flag: None,
-            clock: Some(clock),
+    let enum_res = with_flat_exec_hint(
+        FlatExecHint::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::Enum,
+            DEFAULT_STREAM_WEIGHT,
+        ),
+        || {
+            UnifiedEnumKernel::enumerate(
+                table,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::OverlayAnchored {
+                        overlay: &ov,
+                        require_overlay_edge: true,
+                        required_role_mask,
+                    },
+                    funding_tokens: &funding_ids,
+                    funding_empty,
+                    min_spread_bps,
+                    max_hops,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: Some(2_000),
+                    threads: threads.max(1),
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: deadline_ms as f64,
+                    cancel_flag: None,
+                    clock: Some(clock),
+                },
+            )
         },
     )?;
 
@@ -3819,8 +3832,8 @@ pub struct UnifiedOpportunityEvaluator {
     has_precomputed_tables: AtomicBool,
     precomputed_tables_by_block: Mutex<HashMap<u64, Arc<UnifiedEnumTable>>>,
     seat_template_cache: Arc<RwLock<SeatTemplateCacheMap>>,
-    seat_template_inflight: Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>,
-    seat_template_compiles_total: AtomicU64,
+    seat_template_inflight: Arc<Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>>,
+    seat_template_compiles_total: Arc<AtomicU64>,
     /// Tracks the last block hash evaluated to flag first-frame post-cutover template cold misses.
     last_observed_eval_block_hash: RwLock<Option<B256>>,
     /// Dedicated monotonic sync guard `(block_number, block_hash, graph_generation)` (`P0-5`, `P1-04`).
@@ -3894,8 +3907,8 @@ impl UnifiedOpportunityEvaluator {
             has_precomputed_tables: AtomicBool::new(false),
             precomputed_tables_by_block: Mutex::new(HashMap::new()),
             seat_template_cache: Arc::new(RwLock::new(HashMap::new())),
-            seat_template_inflight: Mutex::new(HashMap::new()),
-            seat_template_compiles_total: AtomicU64::new(0),
+            seat_template_inflight: Arc::new(Mutex::new(HashMap::new())),
+            seat_template_compiles_total: Arc::new(AtomicU64::new(0)),
             last_observed_eval_block_hash: RwLock::new(None),
             last_synced_marks_key: Mutex::new(None),
             block_token_marks_cache: RwLock::new(HashMap::new()),
@@ -4406,8 +4419,14 @@ impl UnifiedOpportunityEvaluator {
 
             self.enum_table_builds_total.fetch_add(1, Ordering::Relaxed);
             let build_res: Result<Arc<UnifiedEnumTable>, String> =
-                UnifiedEnumTable::from_block_snapshot(snapshot, self.config.weth_address, true)
-                    .map(Arc::new);
+                with_flat_exec_hint(FlatExecHint::cutover(), || {
+                    UnifiedEnumTable::from_block_snapshot(
+                        snapshot,
+                        self.config.weth_address,
+                        true,
+                    )
+                    .map(Arc::new)
+                });
 
             {
                 let mut inflight = self
@@ -4448,9 +4467,21 @@ impl UnifiedOpportunityEvaluator {
             return build_res.map(Some);
         }
 
-        // Waiter path (`C10 P0-3`): Rayon-cooperative single-flight wait with immediate cancel
-        // wakeup and ZERO Mutex held across `rayon::yield_now()`.
+        // Waiter path (`C12.2C`): NEVER park a `FlatComputePool` (`mev-hot-*` / `mev-bulk-*`)
+        // worker thread on a `Condvar`! External coordinator threads (`mev-coord-*`) wait on the
+        // single-flight slot with immediate cancel wakeup. If ever invoked from inside a flat
+        // worker thread while another leader is in-flight, build locally without Condvar blocking.
+        if is_current_thread_in_any_flat_pool() {
+            if cancel_token.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(None);
+            }
+            return with_flat_exec_hint(FlatExecHint::cutover(), || {
+                UnifiedEnumTable::from_block_snapshot(snapshot, self.config.weth_address, true)
+                    .map(|t| Some(Arc::new(t)))
+            });
+        }
         let (done_flag, state_lock, cv) = &*slot;
+        #[cfg(test)]
         let in_rayon = rayon::current_thread_index().is_some();
         loop {
             if done_flag.load(Ordering::Acquire) {
@@ -4462,6 +4493,7 @@ impl UnifiedOpportunityEvaluator {
             if cancel_token.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Ok(None);
             }
+            #[cfg(test)]
             if in_rayon && matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
                 continue;
             }
@@ -4572,6 +4604,7 @@ impl UnifiedOpportunityEvaluator {
     /// - Panic-safe via Drop guard so leader panics NEVER deadlock waiting peers!
     /// - NEVER inserts `None` or cancelled results into `seat_template_cache` (`C10 P0-1`)!
     /// - Waiters on Rayon threads cooperatively yield via `rayon::yield_now()` (`C10 P0-3`)!
+    #[cfg(test)]
     fn compile_or_coalesce_seat_template<FCompile>(
         &self,
         seat_cache_key: SeatTemplateCacheKey,
@@ -4687,9 +4720,17 @@ impl UnifiedOpportunityEvaluator {
             return cacheable;
         }
 
-        // Waiter path (`C10 P0-3`): Rayon-cooperative single-flight wait (waking immediately on
-        // `cancel_token` or leader completion, stealing Rayon work while leader compiles).
+        // Waiter path (`C12.2C`): NEVER park a `FlatComputePool` (`mev-hot-*` / `mev-bulk-*`)
+        // compute worker thread on `Condvar::wait`! If ever invoked from inside a flat compute
+        // worker while another leader is in-flight, compile locally without blocking the worker.
+        if is_current_thread_in_any_flat_pool() {
+            if cancel_token.load(Ordering::Acquire) {
+                return None;
+            }
+            return compile_fn();
+        }
         let (done_flag, state_lock, cv) = &*slot;
+        #[cfg(test)]
         let in_rayon = rayon::current_thread_index().is_some();
         loop {
             if done_flag.load(Ordering::Acquire) {
@@ -4704,8 +4745,49 @@ impl UnifiedOpportunityEvaluator {
             if cancel_token.load(Ordering::Acquire) {
                 return None;
             }
+            #[cfg(test)]
             if in_rayon && matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
                 continue;
+            }
+            let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref outcome) = *st {
+                return match outcome {
+                    Ok(entry) => entry.clone(),
+                    Err(()) => None,
+                };
+            }
+            if cancel_token.load(Ordering::Acquire) {
+                return None;
+            }
+            let _ = cv
+                .wait_timeout(st, Duration::from_millis(1))
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// Waits strictly on an external coordinator thread (NEVER a `mev-hot-*` worker) for an
+    /// already-claimed single-flight [`SeatTemplateInflightSlot`] to complete or cancel (`C12.2C`).
+    fn wait_seat_template_inflight_slot(
+        slot: &SeatTemplateInflightSlot,
+        cancel_token: &AtomicBool,
+    ) -> SeatTemplateCacheEntry {
+        debug_assert!(
+            !is_current_thread_in_any_flat_pool(),
+            "Condvar wait for seat template single-flight must NEVER run inside a FlatComputePool worker"
+        );
+        let (done_flag, state_lock, cv) = &**slot;
+        loop {
+            if done_flag.load(Ordering::Acquire) {
+                let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref outcome) = *st {
+                    return match outcome {
+                        Ok(entry) => entry.clone(),
+                        Err(()) => None,
+                    };
+                }
+            }
+            if cancel_token.load(Ordering::Acquire) {
+                return None;
             }
             let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ref outcome) = *st {
@@ -7403,31 +7485,38 @@ impl UnifiedOpportunityEvaluator {
             } else {
                 3
             };
-            let enum_res = UnifiedEnumKernel::enumerate(
-                &table,
-                UnifiedEnumQuery {
-                    mode: UnifiedEnumMode::OverlayAnchored {
-                        overlay: &ov,
-                        require_overlay_edge: true,
-                        required_role_mask,
+            let enum_hint = FlatExecHint::new(
+                task_priority_tier,
+                ComputeStage::Enum,
+                task_stream_weight,
+            );
+            let enum_res = with_flat_exec_hint(enum_hint, || {
+                UnifiedEnumKernel::enumerate(
+                    &table,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::OverlayAnchored {
+                            overlay: &ov,
+                            require_overlay_edge: true,
+                            required_role_mask,
+                        },
+                        funding_tokens: &funding_ids,
+                        funding_empty,
+                        min_spread_bps: self.config.min_spread_bps,
+                        max_hops: self.config.max_hops,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(self.config.raw_search_cap),
+                        threads: self.config.enum_threads,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: enum_deadline_ms as f64,
+                        cancel_flag: Some(&task.cancel_token),
+                        clock: Some(ctx.clock),
                     },
-                    funding_tokens: &funding_ids,
-                    funding_empty,
-                    min_spread_bps: self.config.min_spread_bps,
-                    max_hops: self.config.max_hops,
-                    allow_repeated_pools: false,
-                    allow_repeated_tokens: false,
-                    allow_protocol_repeats: true,
-                    prefix_pruning_enabled: true,
-                    max_prefix_drawdown_bps: 500.0,
-                    max_results: Some(self.config.raw_search_cap),
-                    threads: self.config.enum_threads,
-                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                    deadline_at_ms: enum_deadline_ms as f64,
-                    cancel_flag: Some(&task.cancel_token),
-                    clock: Some(ctx.clock),
-                },
-            )?;
+                )
+            })?;
             let timed_out = (enum_res.cancelled && !task.cancel_token.load(Ordering::Acquire))
                 || ctx.clock.now_unix_ms() >= enum_deadline_ms;
             let mut active_map = HashMap::with_capacity(ov.admitted_edges.len());
@@ -7443,27 +7532,34 @@ impl UnifiedOpportunityEvaluator {
                 timed_out,
             )
         } else {
-            let enum_res = UnifiedEnumKernel::enumerate(
-                &table,
-                UnifiedEnumQuery {
-                    mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
-                    funding_tokens: &funding_ids,
-                    funding_empty,
-                    min_spread_bps: self.config.min_spread_bps,
-                    max_hops: self.config.max_hops,
-                    allow_repeated_pools: false,
-                    allow_repeated_tokens: false,
-                    allow_protocol_repeats: true,
-                    prefix_pruning_enabled: true,
-                    max_prefix_drawdown_bps: 500.0,
-                    max_results: Some(self.config.raw_search_cap),
-                    threads: self.config.enum_threads,
-                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                    deadline_at_ms: enum_deadline_ms as f64,
-                    cancel_flag: Some(&task.cancel_token),
-                    clock: Some(ctx.clock),
-                },
-            )?;
+            let enum_hint = FlatExecHint::new(
+                task_priority_tier,
+                ComputeStage::Enum,
+                task_stream_weight,
+            );
+            let enum_res = with_flat_exec_hint(enum_hint, || {
+                UnifiedEnumKernel::enumerate(
+                    &table,
+                    UnifiedEnumQuery {
+                        mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+                        funding_tokens: &funding_ids,
+                        funding_empty,
+                        min_spread_bps: self.config.min_spread_bps,
+                        max_hops: self.config.max_hops,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 500.0,
+                        max_results: Some(self.config.raw_search_cap),
+                        threads: self.config.enum_threads,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        deadline_at_ms: enum_deadline_ms as f64,
+                        cancel_flag: Some(&task.cancel_token),
+                        clock: Some(ctx.clock),
+                    },
+                )
+            })?;
             let timed_out = (enum_res.cancelled && !task.cancel_token.load(Ordering::Acquire))
                 || ctx.clock.now_unix_ms() >= enum_deadline_ms;
             (
@@ -7477,9 +7573,13 @@ impl UnifiedOpportunityEvaluator {
         };
         let enum_ms = ctx.clock.now_unix_ms().saturating_sub(enum_t0) as f64;
         let enum_end_ns = Some(stage_now_ns());
+        let enum_base_deep_wait_us = mev_graph_enum::closure::last_base_deep_wait_us();
+        let enum_worker_wait_us = mev_graph_enum::closure::last_enum_worker_wait_us();
         causal.enum_start_ns = enum_start_ns;
         causal.enum_end_ns = enum_end_ns;
         causal.enum_overlay_us = enum_overlay_us;
+        causal.enum_base_deep_wait_us = enum_base_deep_wait_us;
+        causal.worker_wait_us = causal.worker_wait_us.saturating_add(enum_worker_wait_us);
         causal.enum_timed_out = enum_timed_out;
         let enum_cycles_found = cycles.len();
 
@@ -8001,25 +8101,154 @@ impl UnifiedOpportunityEvaluator {
             .seat_template_cold_misses_total
             .fetch_add(u64::from(tpl_cold_miss_count), Ordering::Relaxed);
 
-        // 2) Compile cold misses with per-seat single-flight (`seat_template_inflight`),
-        //    fanning out in parallel on `shared_hot_pool()` whenever `>= 2` cold misses exist!
+        // 2) C12.2C Pre-Submission Single-Flight + Flat `FlatComputePool::Hot` Compilation:
+        //    - Claim single-flight slots (`seat_template_inflight`) strictly on the coordinator
+        //      thread BEFORE submitting to `shared_flat_hot_pool()`, splitting misses into:
+        //      * `leader_jobs` (pure CPU template compile on `mev-hot-*` — ZERO `Condvar::wait`!)
+        //      * `follower_waits` (waited on the external coordinator thread — NEVER on `mev-hot-*`!)
+        //    - Preserves `C10 P0-1` (never caches `None`/cancelled), strict lock order
+        //      (`seat_template_inflight` -> `seat_template_cache` -> `slot.1`), panic safety,
+        //      and zero-deadlock `HOT=1` execution!
         if !cold_miss_indices.is_empty() && !task.cancel_token.load(Ordering::Acquire) {
-            let compile_one_cold_seat = |seat_idx: usize| -> SeatTemplateCacheEntry {
-                if task.cancel_token.load(Ordering::Acquire) {
-                    return None;
+            struct ColdSeatLeaderJob {
+                seat_idx: usize,
+                cache_key: SeatTemplateCacheKey,
+                edge_ids: Vec<String>,
+                first_rot_flash_token: Option<String>,
+                resolved_tail_edge_id: Option<String>,
+                slot: SeatTemplateInflightSlot,
+            }
+
+            let mut leader_jobs: Vec<ColdSeatLeaderJob> = Vec::new();
+            let mut follower_waits: Vec<(usize, SeatTemplateInflightSlot)> = Vec::new();
+            let mut leader_cleanup_slots: Vec<(SeatTemplateCacheKey, SeatTemplateInflightSlot)> =
+                Vec::new();
+
+            // Pre-submission single-flight claim (strict lock order: inflight -> cache).
+            {
+                let mut inflight = self
+                    .seat_template_inflight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let sc = self
+                    .seat_template_cache
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                for &seat_idx in &cold_miss_indices {
+                    if task.cancel_token.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let prep = &seat_preps[seat_idx];
+                    if let Some(hit) = sc.get(&prep.cache_key) {
+                        resolved_seats[seat_idx] = Some(Some(hit.clone()));
+                        continue;
+                    }
+                    if let Some(existing_slot) = inflight.get(&prep.cache_key) {
+                        follower_waits.push((seat_idx, Arc::clone(existing_slot)));
+                    } else {
+                        let new_slot: SeatTemplateInflightSlot = Arc::new((
+                            AtomicBool::new(false),
+                            Mutex::new(None),
+                            Condvar::new(),
+                        ));
+                        inflight.insert(prep.cache_key.clone(), Arc::clone(&new_slot));
+                        leader_cleanup_slots
+                            .push((prep.cache_key.clone(), Arc::clone(&new_slot)));
+                        leader_jobs.push(ColdSeatLeaderJob {
+                            seat_idx,
+                            cache_key: prep.cache_key.clone(),
+                            edge_ids: selected_seats[seat_idx].edge_ids.clone(),
+                            first_rot_flash_token: prep.first_rot_flash_token.clone(),
+                            resolved_tail_edge_id: prep.resolved_tail_edge_id.clone(),
+                            slot: new_slot,
+                        });
+                    }
                 }
-                let seat = &selected_seats[seat_idx];
-                let prep = &seat_preps[seat_idx];
-                self.compile_or_coalesce_seat_template(
-                    prep.cache_key.clone(),
-                    &task.cancel_token,
-                    || {
+            }
+
+            // Coordinator-side cleanup guard guarantees EVERY claimed leader slot is released and
+            // notified even if `submit_flat_items` cancels mid-batch or exits early!
+            struct LeaderBatchCleanupGuard {
+                inflight: Arc<Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>>,
+                slots: Vec<(SeatTemplateCacheKey, SeatTemplateInflightSlot)>,
+            }
+            impl Drop for LeaderBatchCleanupGuard {
+                fn drop(&mut self) {
+                    for (key, slot) in &self.slots {
+                        let (done_flag, state_lock, cv) = &**slot;
+                        if !done_flag.load(Ordering::Acquire) {
+                            self.inflight
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(key);
+                            let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if st.is_none() {
+                                *st = Some(Err(()));
+                            }
+                            done_flag.store(true, Ordering::Release);
+                            cv.notify_all();
+                        }
+                    }
+                }
+            }
+            let cleanup_guard = LeaderBatchCleanupGuard {
+                inflight: Arc::clone(&self.seat_template_inflight),
+                slots: leader_cleanup_slots,
+            };
+
+            let compiler_arc = Arc::clone(compiler);
+            let cache_arc = Arc::clone(&self.seat_template_cache);
+            let inflight_arc = Arc::clone(&self.seat_template_inflight);
+            let compiles_total_arc = Arc::clone(&self.seat_template_compiles_total);
+            let cancel_arc = Arc::clone(&task.cancel_token);
+            let block_hash_arc = Arc::new(block_hash_hex.clone());
+            let default_flash_arc = Arc::new(default_flash.clone());
+            let coarse_bigints_arc = Arc::new(coarse_bigints.clone());
+
+            let run_one_leader = Arc::new(
+                move |job: &ColdSeatLeaderJob| -> (usize, SeatTemplateCacheEntry) {
+                    struct SingleLeaderPanicGuard<'a> {
+                        inflight: &'a Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>,
+                        key: &'a SeatTemplateCacheKey,
+                        slot: &'a SeatTemplateInflightSlot,
+                        completed: bool,
+                    }
+                    impl Drop for SingleLeaderPanicGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.completed {
+                                self.inflight
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(self.key);
+                                let (done_flag, state_lock, cv) = &**self.slot;
+                                let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+                                if st.is_none() {
+                                    *st = Some(Err(()));
+                                }
+                                done_flag.store(true, Ordering::Release);
+                                cv.notify_all();
+                            }
+                        }
+                    }
+
+                    let mut panic_guard = SingleLeaderPanicGuard {
+                        inflight: inflight_arc.as_ref(),
+                        key: &job.cache_key,
+                        slot: &job.slot,
+                        completed: false,
+                    };
+
+                    let cacheable = if cancel_arc.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        compiles_total_arc.fetch_add(1, Ordering::Relaxed);
                         let (seat_amounts_bi, seat_custom_coarse_u256) =
-                            if let Some(ref flash_tok) = prep.first_rot_flash_token {
+                            if let Some(ref flash_tok) = job.first_rot_flash_token {
                                 let scaled_bi: Vec<BigInt> = COARSE_WETH_AMOUNTS_WEI
                                     .iter()
                                     .filter_map(|&w| {
-                                        compiler.weth_to_token_amount(flash_tok, &BigInt::from(w))
+                                        compiler_arc
+                                            .weth_to_token_amount(flash_tok, &BigInt::from(w))
                                     })
                                     .filter(|a| a > &BigInt::from(0u8))
                                     .collect();
@@ -8030,32 +8259,33 @@ impl UnifiedOpportunityEvaluator {
                                 let custom = (!scaled_u256.is_empty()).then_some(scaled_u256);
                                 (
                                     if scaled_bi.is_empty() {
-                                        coarse_bigints.clone()
+                                        (*coarse_bigints_arc).clone()
                                     } else {
                                         scaled_bi
                                     },
                                     custom,
                                 )
                             } else {
-                                (coarse_bigints.clone(), None)
+                                ((*coarse_bigints_arc).clone(), None)
                             };
 
-                        let compiled_opt =
-                            compiler.compile_cycle_template_only(&CompileCycleTemplateInput {
-                                edge_ids: seat.edge_ids.clone(),
-                                source_block_hash: block_hash_hex.clone(),
+                        let compiled_opt = compiler_arc.compile_cycle_template_only(
+                            &CompileCycleTemplateInput {
+                                edge_ids: job.edge_ids.clone(),
+                                source_block_hash: (*block_hash_arc).clone(),
                                 compiler_authority_epoch,
                                 already_rotated: Some(false),
-                                known_max_flash_amount: Some(default_flash.clone()),
-                                known_max_flash_amount_weth: Some(default_flash.clone()),
+                                known_max_flash_amount: Some((*default_flash_arc).clone()),
+                                known_max_flash_amount_weth: Some((*default_flash_arc).clone()),
                                 probe_amount_in: None,
                                 probe_amount_in_weth: None,
                                 amounts: seat_amounts_bi,
-                                profit_tail_edge_id: prep.resolved_tail_edge_id.clone(),
-                            });
-                        compiled_opt.and_then(|compiled_tpl| {
+                                profit_tail_edge_id: job.resolved_tail_edge_id.clone(),
+                            },
+                        );
+                        let compiled = compiled_opt.and_then(|compiled_tpl| {
                             let cache_entry = compiled_tpl.to_cache_entry();
-                            let _ = compiler.template_cache.register_entry(&cache_entry);
+                            let _ = compiler_arc.template_cache.register_entry(&cache_entry);
                             let tpl_key = CycleTemplateKey {
                                 funding_source: compiled_tpl.funding_source.clone(),
                                 funding_id: compiled_tpl.funding_id.clone(),
@@ -8069,36 +8299,94 @@ impl UnifiedOpportunityEvaluator {
                                 max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
                                 compiler_authority_epoch,
                             };
-                            compiler
+                            compiler_arc
                                 .template_cache
                                 .get(&tpl_key)
                                 .map(|ct| (ct, seat_custom_coarse_u256))
-                        })
-                    },
-                )
-            };
+                        });
+                        if cancel_arc.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            compiled
+                        }
+                    };
 
-            // Sub-Commit C target: cold seat template single-flight (`seat_template_inflight`
-            // Condvar + `rayon::yield_now()`) migrates pre-submission onto `FlatComputePool`
-            // alongside `mev-graph-enum` Enum & SelfHeal.
-            if cold_miss_indices.len() >= 2 && !task.cancel_token.load(Ordering::Acquire) {
-                let compiled_misses: Vec<(usize, SeatTemplateCacheEntry)> =
-                    shared_hot_pool().install(|| {
-                        cold_miss_indices
-                            .par_iter()
-                            .map(|&seat_idx| (seat_idx, compile_one_cold_seat(seat_idx)))
-                            .collect()
-                    });
-                for (seat_idx, entry) in compiled_misses {
-                    resolved_seats[seat_idx] = Some(entry);
+                    {
+                        let mut inflight = inflight_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(ref valid_entry) = cacheable {
+                            let mut sc = cache_arc.write().unwrap_or_else(|p| p.into_inner());
+                            sc.insert(job.cache_key.clone(), valid_entry.clone());
+                        }
+                        inflight.remove(&job.cache_key);
+                    }
+                    {
+                        let (done_flag, state_lock, cv) = &*job.slot;
+                        let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        *st = Some(Ok(cacheable.clone()));
+                        done_flag.store(true, Ordering::Release);
+                        cv.notify_all();
+                    }
+                    panic_guard.completed = true;
+                    (job.seat_idx, cacheable)
+                },
+            );
+
+            // Step A: Execute pure CPU leader compilations on `shared_flat_hot_pool()`
+            // (ZERO `Condvar::wait` inside any `mev-hot-*` compute thread, ZERO Rayon!).
+            if leader_jobs.len() >= 2
+                && !task.cancel_token.load(Ordering::Acquire)
+                && !is_current_thread_in_flat_pool_kind(ComputePoolKind::Hot)
+            {
+                let spec = FlatJobSpec::new(
+                    "eval-cold-seat-template",
+                    task_priority_tier,
+                    ComputeStage::R3a,
+                )
+                .with_stream(&stream_name, task_stream_weight);
+                let runner = Arc::clone(&run_one_leader);
+                if let Ok(out) = shared_flat_hot_pool().submit_flat_items(
+                    spec,
+                    leader_jobs,
+                    1,
+                    Arc::clone(&task.cancel_token),
+                    None,
+                    move |_, job| runner(job),
+                ) {
+                    for (seat_idx, entry) in out.results.into_iter().flatten() {
+                        resolved_seats[seat_idx] = Some(entry);
+                    }
                 }
             } else {
-                for &seat_idx in &cold_miss_indices {
+                for job in &leader_jobs {
                     if task.cancel_token.load(Ordering::Acquire) {
                         break;
                     }
-                    resolved_seats[seat_idx] = Some(compile_one_cold_seat(seat_idx));
+                    let (seat_idx, entry) = run_one_leader(job);
+                    resolved_seats[seat_idx] = Some(entry);
                 }
+            }
+
+            // Release any unclaimed leader slots immediately before waiting on peer followers.
+            drop(cleanup_guard);
+
+            // Step B: Wait on peer follower single-flight slots strictly on the external
+            // coordinator thread (NEVER inside a `mev-hot-*` compute worker!).
+            for (seat_idx, slot) in follower_waits {
+                if task.cancel_token.load(Ordering::Acquire) {
+                    break;
+                }
+                let entry = if is_current_thread_in_any_flat_pool() {
+                    // Defensive no-Condvar fallback if ever invoked inside a flat worker.
+                    let prep = &seat_preps[seat_idx];
+                    self.seat_template_cache
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&prep.cache_key)
+                        .cloned()
+                } else {
+                    Self::wait_seat_template_inflight_slot(&slot, &task.cancel_token)
+                };
+                resolved_seats[seat_idx] = Some(entry);
             }
         }
 
@@ -8617,12 +8905,12 @@ impl UnifiedOpportunityEvaluator {
                         cur_sh_epoch,
                     );
                 if removed_disabled > 0 {
-                    let healer = ctx.r2_overlay.self_healer().clone();
-                    let table_for_restore = Arc::clone(&table);
-                    mev_revm::revm_core::shared_bulk_pool().spawn(move || {
-                        let _ = healer
-                            .refresh_unified_enum_table_bounds(&table_for_restore, cur_sh_epoch);
-                    });
+                    ctx.r2_overlay
+                        .self_healer()
+                        .spawn_refresh_unified_enum_table_bounds_detached(
+                            Arc::clone(&table),
+                            cur_sh_epoch,
+                        );
                 }
             }
 
@@ -9063,6 +9351,7 @@ impl OpportunityEvaluator for UnifiedOpportunityEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rayon::prelude::*;
 
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;

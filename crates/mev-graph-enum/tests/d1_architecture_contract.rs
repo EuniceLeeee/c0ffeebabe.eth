@@ -28,8 +28,9 @@ use mev_graph_enum::{
     DEFAULT_UNIFIED_MAX_HOPS, DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP,
     DEFAULT_UNIFIED_SCAN_CAP,
 };
+use mev_contracts::{ComputePoolKind, ComputePriorityTier, ComputeStage};
+use mev_revm::{FlatComputePool, FlatJobSpec};
 use num_bigint::BigUint;
-use rayon::prelude::*;
 
 const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
 
@@ -587,19 +588,17 @@ fn p1_1_base_deep_bounds_cancel_and_panic_safety() {
 
 /// C10 P0-3 contract test: when 4 concurrent callers hit `get_or_build_base_deep_bounds` on the
 /// same `(target_u, need_ub4)` across all 4 worker threads of a 4-thread `rayon::ThreadPool`,
-/// waiting followers cooperatively yield via `rayon::yield_now()` so concurrent `par_iter` work
-/// on the exact same 4-thread pool completes with ZERO starvation/deadlock while preserving
-/// `base_deep_compute_count() == 1`, `Arc::ptr_eq == true`, fast cancel/abort wakeup, and clean
-/// Rayon leader-cancel takeover.
+/// C10 P0-3 / C12.2C Architecture Contract:
+/// When 4 concurrent external coordinator threads enter `get_or_build_base_deep_bounds` on the
+/// same `(target_u, need_ub4)`, `BaseDeepTargetBounds` single-flight executes strictly on the
+/// external coordinator thread (NEVER occupying a `FlatComputePool` `mev-hot-*` worker!), so
+/// concurrent `FlatComputePool::submit_flat_items` work completes with ZERO starvation/deadlock
+/// while preserving `base_deep_compute_count() == 1`, `Arc::ptr_eq == true`, fast cancel/abort
+/// wakeup, clean leader-cancel takeover, and non-blocking `HOT=1` fallback if called inside a
+/// flat worker thread.
 #[test]
-fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .thread_name(|i| format!("c10-p0-3-hot-{i}"))
-            .build()
-            .expect("build 4-thread rayon pool"),
-    );
+fn c10_p0_3_base_deep_single_flight_flat_4_threads_no_starvation() {
+    let pool = FlatComputePool::new_custom("c10-p0-3-flat-hot-", ComputePoolKind::Hot, 4);
 
     // Reference ground-truth bounds on an uncontended fresh table.
     let (ref_closure, target_u) = build_dense_single_flight_closure();
@@ -616,10 +615,10 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
         .expect("reference bounds");
 
     // -------------------------------------------------------------------------
-    // Phase 1: All 4 threads of the 4-thread pool enter `get_or_build_base_deep_bounds` on the
-    // same `(target_u, true)` simultaneously (1 leader paused at `GateClock` + 3 waiting
-    // followers). While the leader remains paused, a `par_iter` workload runs on the SAME
-    // 4-thread pool — impossible to finish without cooperative `rayon::yield_now()`!
+    // Phase 1: 4 concurrent external coordinator threads enter `get_or_build_base_deep_bounds`
+    // on the same `(target_u, true)` (1 leader paused at `GateClock` + 3 waiting followers).
+    // While the leader remains paused, a parallel `submit_flat_items` workload runs on the
+    // 4-thread `FlatComputePool` with ZERO worker thread starvation!
     // -------------------------------------------------------------------------
     {
         let (closure, _) = build_dense_single_flight_closure();
@@ -627,22 +626,16 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
 
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let leader_tid = Arc::new(AtomicUsize::new(usize::MAX));
-        let worker_mask = Arc::new(AtomicUsize::new(0));
         let (caller_tx, caller_rx) = mpsc::channel();
+        let mut coord_handles = Vec::new();
 
-        // Spawn leader on the 4-thread pool and wait until it enters `compute_base_ub3`.
+        // Launch leader on external coordinator thread and wait until it enters `compute_base_ub3`.
         {
             let c = Arc::clone(&closure);
             let e = Arc::clone(&entered);
             let r = Arc::clone(&release);
-            let lt = Arc::clone(&leader_tid);
-            let wm = Arc::clone(&worker_mask);
             let tx = caller_tx.clone();
-            pool.spawn(move || {
-                let tid = rayon::current_thread_index().expect("leader must run in rayon pool");
-                lt.store(tid, Ordering::SeqCst);
-                wm.fetch_or(1 << tid, Ordering::SeqCst);
+            coord_handles.push(thread::spawn(move || {
                 let clock = GateClock::new(2, false, e, r);
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -654,29 +647,22 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = tx.send((0usize, res));
-            });
+            }));
         }
 
         assert!(
             wait_until_true(&entered, Duration::from_secs(5)),
             "leader did not reach compute_base_ub3 in time"
         );
-        let paused_leader_tid = leader_tid.load(Ordering::SeqCst);
-        assert!(paused_leader_tid < 4);
         assert_eq!(closure.base_deep_compute_count(), 1);
 
-        // Pin all 3 remaining Rayon worker threads behind a 4-party barrier (3 followers + main
-        // thread) so all 4 distinct worker threads enter `get_or_build_base_deep_bounds` together
-        // without one worker stealing a sibling follower task before the barrier releases.
+        // Launch 3 external follower coordinator threads behind a barrier.
         let followers_barrier = Arc::new(Barrier::new(4));
         for idx in 1..=3usize {
             let c = Arc::clone(&closure);
             let b = Arc::clone(&followers_barrier);
-            let wm = Arc::clone(&worker_mask);
             let tx = caller_tx.clone();
-            pool.spawn(move || {
-                let tid = rayon::current_thread_index().expect("follower must run in rayon pool");
-                wm.fetch_or(1 << tid, Ordering::SeqCst);
+            coord_handles.push(thread::spawn(move || {
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -688,74 +674,46 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = tx.send((idx, res));
-            });
+            }));
         }
 
         followers_barrier.wait();
-        assert_eq!(
-            worker_mask.load(Ordering::SeqCst),
-            0b1111,
-            "all 4 distinct Rayon worker threads must be occupied by the 4 base_deep callers"
-        );
-        // Give the 3 followers a brief moment to enter the single-flight cooperative wait loop.
         thread::sleep(Duration::from_millis(10));
         assert_eq!(closure.base_deep_compute_count(), 1);
 
-        // Submit a parallel `par_iter` workload onto the EXACT SAME 4-thread pool while the
-        // leader is STILL paused and all 3 other pool workers are waiting in single-flight!
-        let par_pool = Arc::clone(&pool);
-        let par_worker_mask = Arc::new(AtomicUsize::new(0));
-        let pwm = Arc::clone(&par_worker_mask);
-        let (par_tx, par_rx) = mpsc::channel();
-        let par_handle = thread::spawn(move || {
-            let sum: u64 = par_pool.install(|| {
-                (1usize..4097usize)
-                    .into_par_iter()
-                    .with_max_len(16)
-                    .map(|x| {
-                        let x = x as u64;
-                        let tid =
-                            rayon::current_thread_index().expect("par_iter must run in rayon pool");
-                        pwm.fetch_or(1 << tid, Ordering::Relaxed);
-                        let mut mix = x;
-                        for _ in 0..64 {
-                            mix = mix.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        }
-                        std::hint::black_box(mix);
-                        x
-                    })
-                    .sum()
-            });
-            let _ = par_tx.send(sum);
-        });
-
-        let par_sum = match par_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(sum) => sum,
-            Err(_) => {
-                // Unblock leader before panicking so test teardown exits cleanly.
-                signal_true(&release);
-                panic!(
-                    "par_iter starved/deadlocked on 4-thread Rayon pool while 4 callers waited on \
-                     get_or_build_base_deep_bounds single-flight"
-                );
-            }
-        };
-        par_handle.join().expect("par_iter helper thread join");
+        // Submit a parallel `submit_flat_items` workload onto the 4-thread `FlatComputePool`
+        // while all 4 coordinator threads are active/waiting in single-flight!
+        let flat_out = pool
+            .submit_flat_items(
+                FlatJobSpec::new(
+                    "c10-p0-3-flat-work",
+                    ComputePriorityTier::HighPriority,
+                    ComputeStage::Enum,
+                ),
+                (1u64..4097u64).collect::<Vec<_>>(),
+                16,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                |_idx, &x| {
+                    let mut mix = x;
+                    for _ in 0..64 {
+                        mix = mix.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    }
+                    std::hint::black_box(mix);
+                    x
+                },
+            )
+            .expect("FlatComputePool workload must complete with zero starvation");
+        let par_sum: u64 = flat_out
+            .results
+            .into_iter()
+            .map(|v| v.expect("every flat work item must complete"))
+            .sum();
 
         assert_eq!(
             par_sum,
             4096u64 * 4097u64 / 2,
-            "par_iter must compute exact result while single-flight followers yield cooperatively"
-        );
-        let par_mask = par_worker_mask.load(Ordering::SeqCst);
-        assert_ne!(
-            par_mask, 0,
-            "par_iter must have executed on cooperatively yielding Rayon worker threads"
-        );
-        assert_eq!(
-            par_mask & (1 << paused_leader_tid),
-            0,
-            "paused leader worker must still be blocked at GateClock while followers ran par_iter"
+            "FlatComputePool workload must compute exact result while single-flight runs on coordinators"
         );
         assert_eq!(
             closure.base_deep_compute_count(),
@@ -763,28 +721,54 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
             "no follower may start a duplicate compute while leader is still in flight"
         );
 
-        // Release the leader and verify all 4 callers share the exact same Arc with compute == 1.
+        // Verify non-blocking `HOT=1` fallback if `get_or_build_base_deep_bounds` is ever called
+        // from INSIDE a flat worker thread while an external leader is paused (ZERO Condvar park!).
+        let c_in_pool = Arc::clone(&closure);
+        let in_pool_res = pool
+            .run_single(
+                FlatJobSpec::new(
+                    "c10-p0-3-in-pool-fallback",
+                    ComputePriorityTier::HighPriority,
+                    ComputeStage::Enum,
+                ),
+                Arc::new(AtomicBool::new(false)),
+                move || {
+                    c_in_pool.get_or_build_base_deep_bounds(
+                        target_u,
+                        true,
+                        None,
+                        f64::INFINITY,
+                        &AtomicBool::new(false),
+                        None,
+                        &AtomicBool::new(false),
+                    )
+                },
+            )
+            .expect("in-pool run_single must not deadlock")
+            .expect("in-pool fallback must return bit-exact bounds");
+        assert_eq!(in_pool_res.base_ub3(), ref_bounds.base_ub3());
+        assert_eq!(in_pool_res.base_ub4(), ref_bounds.base_ub4());
+
+        // Release the leader and verify all 4 coordinator callers share the exact same Arc!
         signal_true(&release);
 
         let mut results = vec![None; 4];
         for _ in 0..4 {
             let (idx, res) = caller_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("all 4 callers must finish promptly after leader release");
+                .expect("all 4 coordinator callers must finish promptly after leader release");
             results[idx] = Some(res.expect("caller must return Some(BaseDeepTargetBounds)"));
         }
+        for h in coord_handles {
+            h.join().expect("coordinator join");
+        }
 
-        assert_eq!(
-            closure.base_deep_compute_count(),
-            1,
-            "expected exactly 1 compute across 4 concurrent Rayon callers"
-        );
         let leader_arc = results[0].as_ref().expect("leader arc");
         for (idx, res_opt) in results.iter().enumerate().skip(1) {
             let arc = res_opt.as_ref().expect("follower arc");
             assert!(
                 Arc::ptr_eq(leader_arc, arc),
-                "Rayon follower {idx} must share exact same Arc<BaseDeepTargetBounds> as leader"
+                "follower {idx} must share exact same Arc<BaseDeepTargetBounds> as leader"
             );
         }
         assert_eq!(leader_arc.base_ub3(), ref_bounds.base_ub3());
@@ -792,20 +776,21 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2: Fast cancel & memory-limit abort wakeup on Rayon followers without aborting the
-    // leader or surviving followers.
+    // Phase 2: Fast cancel, memory-limit abort, and deadline expiry wakeup on waiting
+    // coordinator followers without disturbing the leader or surviving followers.
     // -------------------------------------------------------------------------
     {
         let (closure, _) = build_dense_single_flight_closure();
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let (leader_tx, leader_rx) = mpsc::channel();
+        let mut phase2_handles = Vec::new();
 
         {
             let c = Arc::clone(&closure);
             let e = Arc::clone(&entered);
             let r = Arc::clone(&release);
-            pool.spawn(move || {
+            phase2_handles.push(thread::spawn(move || {
                 let clock = GateClock::new(2, false, e, r);
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -817,7 +802,7 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = leader_tx.send(res);
-            });
+            }));
         }
         assert!(wait_until_true(&entered, Duration::from_secs(5)));
 
@@ -833,7 +818,7 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
             let c = Arc::clone(&closure);
             let b = Arc::clone(&followers_barrier);
             let cf = Arc::clone(&cancel_f1);
-            pool.spawn(move || {
+            phase2_handles.push(thread::spawn(move || {
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -845,14 +830,14 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = f1_tx.send(res);
-            });
+            }));
         }
         // Follower 2: aborted via `memory_limit_hit_flag`.
         {
             let c = Arc::clone(&closure);
             let b = Arc::clone(&followers_barrier);
             let mf = Arc::clone(&mem_hit_f2);
-            pool.spawn(move || {
+            phase2_handles.push(thread::spawn(move || {
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -864,13 +849,13 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &mf,
                 );
                 let _ = f2_tx.send(res);
-            });
+            }));
         }
         // Follower 3: remains alive and waits for leader completion.
         {
             let c = Arc::clone(&closure);
             let b = Arc::clone(&followers_barrier);
-            pool.spawn(move || {
+            phase2_handles.push(thread::spawn(move || {
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -882,7 +867,7 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = f3_tx.send(res);
-            });
+            }));
         }
 
         followers_barrier.wait();
@@ -893,12 +878,12 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
         cancel_f1.store(true, Ordering::SeqCst);
         let f1_res = f1_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("cancelled Rayon follower must return promptly");
+            .expect("cancelled follower must return promptly");
         let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
-        assert!(f1_res.is_none(), "cancelled Rayon follower must return None");
+        assert!(f1_res.is_none(), "cancelled follower must return None");
         assert!(
             cancel_ms < 100.0,
-            "cancelled Rayon follower should wake quickly (took {cancel_ms:.2}ms)"
+            "cancelled follower should wake quickly (took {cancel_ms:.2}ms)"
         );
 
         // Trip `memory_limit_hit_flag` on Follower 2 -> must wake fast and return None.
@@ -906,19 +891,15 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
         mem_hit_f2.store(true, Ordering::SeqCst);
         let f2_res = f2_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("memory-aborted Rayon follower must return promptly");
+            .expect("memory-aborted follower must return promptly");
         let mem_ms = t_mem.elapsed().as_secs_f64() * 1000.0;
-        assert!(
-            f2_res.is_none(),
-            "memory-aborted Rayon follower must return None"
-        );
+        assert!(f2_res.is_none(), "memory-aborted follower must return None");
         assert!(
             mem_ms < 100.0,
-            "memory-aborted Rayon follower should wake quickly (took {mem_ms:.2}ms)"
+            "memory-aborted follower should wake quickly (took {mem_ms:.2}ms)"
         );
 
-        // Also verify `deadline_at_ms` expiry via `deadline_expired_with_clock` wakes a Rayon
-        // follower promptly and sets `deadline_hit_flag` without disturbing the leader.
+        // Verify `deadline_at_ms` expiry via `deadline_expired_with_clock` wakes follower promptly.
         struct AtomicClock(Arc<AtomicU64>);
         impl RuntimeClock for AtomicClock {
             fn now_unix_ms(&self) -> u64 {
@@ -934,7 +915,7 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
             let b = Arc::clone(&f4_barrier);
             let cm = Arc::clone(&clock_ms);
             let dh = Arc::clone(&deadline_hit_f4);
-            pool.spawn(move || {
+            phase2_handles.push(thread::spawn(move || {
                 let clock = AtomicClock(cm);
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
@@ -947,7 +928,7 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = f4_tx.send(res);
-            });
+            }));
         }
         f4_barrier.wait();
         thread::sleep(Duration::from_millis(5));
@@ -955,19 +936,16 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
         clock_ms.store(5_000, Ordering::SeqCst);
         let f4_res = f4_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("deadline-expired Rayon follower must return promptly");
+            .expect("deadline-expired follower must return promptly");
         let dl_ms = t_dl.elapsed().as_secs_f64() * 1000.0;
-        assert!(
-            f4_res.is_none(),
-            "deadline-expired Rayon follower must return None"
-        );
+        assert!(f4_res.is_none(), "deadline-expired follower must return None");
         assert!(
             deadline_hit_f4.load(Ordering::SeqCst),
             "deadline_hit_flag must be set on deadline expiry"
         );
         assert!(
             dl_ms < 100.0,
-            "deadline-expired Rayon follower should wake quickly (took {dl_ms:.2}ms)"
+            "deadline-expired follower should wake quickly (took {dl_ms:.2}ms)"
         );
 
         // Release leader -> leader and surviving Follower 3 both succeed with `Arc::ptr_eq` and
@@ -981,6 +959,9 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
             .recv_timeout(Duration::from_secs(5))
             .expect("surviving follower recv")
             .expect("surviving follower must receive leader bounds");
+        for h in phase2_handles {
+            h.join().expect("phase2 join");
+        }
         assert!(Arc::ptr_eq(&leader_arc, &f3_arc));
         assert_eq!(closure.base_deep_compute_count(), 1);
         assert_eq!(leader_arc.base_ub3(), ref_bounds.base_ub3());
@@ -988,8 +969,8 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3: Leader cancels mid-build inside the 4-thread Rayon pool -> cooperatively waiting
-    // Rayon follower wakes cleanly, takes over leadership, and computes bit-exact bounds.
+    // Phase 3: Leader cancels mid-build -> waiting follower wakes cleanly, takes over
+    // leadership, and computes bit-exact bounds.
     // -------------------------------------------------------------------------
     {
         let (closure, _) = build_dense_single_flight_closure();
@@ -999,12 +980,12 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
         let (leader_tx, leader_rx) = mpsc::channel();
         let (follower_tx, follower_rx) = mpsc::channel();
 
-        {
+        let h_leader = {
             let c = Arc::clone(&closure);
             let e = Arc::clone(&entered);
             let r = Arc::clone(&release);
             let lc = Arc::clone(&leader_cancel);
-            pool.spawn(move || {
+            thread::spawn(move || {
                 let clock = GateClock::new(2, false, e, r);
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -1016,15 +997,15 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = leader_tx.send(res);
-            });
-        }
+            })
+        };
         assert!(wait_until_true(&entered, Duration::from_secs(5)));
 
         let barrier = Arc::new(Barrier::new(2));
-        {
+        let h_follower = {
             let c = Arc::clone(&closure);
             let b = Arc::clone(&barrier);
-            pool.spawn(move || {
+            thread::spawn(move || {
                 b.wait();
                 let res = c.get_or_build_base_deep_bounds(
                     target_u,
@@ -1036,8 +1017,8 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                     &AtomicBool::new(false),
                 );
                 let _ = follower_tx.send(res);
-            });
-        }
+            })
+        };
         barrier.wait();
         thread::sleep(Duration::from_millis(10));
 
@@ -1049,16 +1030,19 @@ fn c10_p0_3_base_deep_single_flight_rayon_4_threads_no_starvation() {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("leader recv")
                 .is_none(),
-            "cancelled Rayon leader must return None"
+            "cancelled leader must return None"
         );
         let takeover_bounds = follower_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("follower takeover recv")
-            .expect("Rayon follower must cleanly take over leadership after leader cancel");
+            .expect("follower must cleanly take over leadership after leader cancel");
+        h_leader.join().expect("leader join");
+        h_follower.join().expect("follower join");
         assert_eq!(takeover_bounds.base_ub3(), ref_bounds.base_ub3());
         assert_eq!(takeover_bounds.base_ub4(), ref_bounds.base_ub4());
         assert_eq!(closure.base_deep_compute_count(), 2);
     }
+    pool.shutdown();
 }
 
 fn assert_joint_edge_bit_exact(slot: usize, a: &JointEdge, b: &JointEdge) {

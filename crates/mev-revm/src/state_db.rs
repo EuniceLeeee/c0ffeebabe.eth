@@ -496,11 +496,18 @@ fn is_on_allowed_mdbx_pool_thread() -> bool {
 }
 
 #[inline]
-fn run_mdbx_init_on_bulk_pool<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+fn run_mdbx_init_on_bulk_pool<R: Send + 'static, F: FnOnce() -> R + Send + 'static>(f: F) -> R {
     if is_on_allowed_mdbx_pool_thread() {
         f()
     } else {
-        crate::revm_core::shared_bulk_pool().install(f)
+        let spec = crate::compute_pool::FlatJobSpec::new(
+            "state_db_mdbx_init",
+            mev_contracts::ComputePriorityTier::CriticalCutover,
+            mev_contracts::ComputeStage::Cutover,
+        );
+        crate::compute_pool::shared_flat_bulk_pool()
+            .run_single(spec, Arc::new(AtomicBool::new(false)), f)
+            .expect("shared_flat_bulk_pool must remain active during MDBX init")
     }
 }
 

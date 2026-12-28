@@ -18,7 +18,8 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard};
 
 use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
@@ -29,10 +30,11 @@ use mev_graph_enum::deadline_grid_abi::{decode_solidity_revert_bytes, SolidityRe
 use mev_graph_enum::joint_dfs::JointDfsSessionHandle;
 use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::exec_facts::{dispatch_probe_return, BatchProbeOutcome};
-use mev_revm::revm_core::{is_hot_in_flight, shared_bulk_pool, RevmCoreInner, BULK_POOL_THREADS};
+use mev_revm::revm_core::RevmCoreInner;
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeReq, WireTargetEnv,
 };
+use mev_revm::{resolved_machine_compute_budget, with_flat_exec_hint, FlatExecHint};
 use num_bigint::BigUint;
 
 use crate::r2_overlay::probe_exec::RegisteredProbeEntry;
@@ -52,12 +54,35 @@ pub const DEFAULT_SELF_HEAL_MIN_SPREAD_BPS: f64 = 10.0;
 /// Prevents duplicate all-revert frames on hot threads from piling up redundant jobs on `BULK_POOL`.
 pub const DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH: usize = 2;
 
-/// Optional callback invoked on `BULK_POOL` when detached self-heal detects edges missing
+/// Optional callback invoked on `mev-heal-coord` when detached self-heal detects edges missing
 /// preregistered R2 probe specs (e.g., forwarding to `cold_probe_compiler.enqueue_missing_probes`).
 pub type MissingProbesCallback = Arc<dyn Fn(Arc<BlockSnapshot>, Vec<String>) + Send + Sync>;
 
-/// Bounded yield passes on `BULK_POOL` when `HOT_IN_FLIGHT > 0` before refreshing closure bounds.
-const MAX_BULK_HOT_YIELD_SPINS: usize = 16;
+type SelfHealCoordJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Process-wide lightweight single-threaded background coordinator (`mev-heal-coord`) for
+/// detached self-heal orchestration (`C12.2C`).
+///
+/// CRITICAL NO-NESTING INVARIANT:
+/// `mev-heal-coord` is NEVER a `mev-bulk-*` or `mev-hot-*` `FlatComputePool` worker!
+/// It sits outside `FlatComputePool` and submits single-leg REVM reprobes and closure refreshes
+/// as flat non-nesting `BackgroundBulk` / `BulkMaintenance` steps onto `FlatComputePool::Bulk`,
+/// guaranteeing ZERO `NestedSubmissionForbidden` and ZERO deadlock even at `HOT=1, BULK=1`!
+fn shared_self_heal_coord_tx() -> &'static mpsc::Sender<SelfHealCoordJob> {
+    static TX: OnceLock<mpsc::Sender<SelfHealCoordJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SelfHealCoordJob>();
+        std::thread::Builder::new()
+            .name("mev-heal-coord".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+            .expect("failed to spawn mev-heal-coord background dispatcher thread");
+        tx
+    })
+}
 
 #[inline]
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -989,14 +1014,15 @@ impl DetachedSelfHealCoordinator {
         )
     }
 
-    /// TRUE non-blocking detached self-heal launcher (`C10` Rebuttal 1, hardened in `C12.0`):
+    /// TRUE non-blocking detached self-heal launcher (`C10` Rebuttal 1, hardened in `C12.0`,
+    /// migrated to flat non-nesting `mev-heal-coord` + `FlatComputePool::Bulk` in `C12.2C`):
     ///
     /// Strictly enforces the caller's frozen `expected_epoch` (`bundle.self_heal_epoch`, NEVER
     /// re-reading live global `self.current_epoch()`!), acquires a bounded per-epoch concurrency
-    /// slot (`<= 2` active jobs per epoch), spawns the entire MDBX/REVM reprobe +
-    /// `apply_probe_outcome` + `refresh_unified_enum_table_bounds` pipeline onto
-    /// `shared_bulk_pool().spawn(move || ...)`, and returns `()` to the calling `mev-hot-*` thread
-    /// in `< 10 µs` with ZERO blocking!
+    /// slot (`<= 2` active jobs per epoch), dispatches the reprobe + `apply_probe_outcome` +
+    /// `refresh_unified_enum_table_bounds` pipeline onto the lightweight `mev-heal-coord`
+    /// coordinator thread (which submits flat non-nesting `BackgroundBulk` work onto
+    /// `FlatComputePool::Bulk`), and returns `()` to the calling thread in `< 10 µs`!
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_verify_suspected_edges_detached_for_unified_table(
         &self,
@@ -1030,7 +1056,7 @@ impl DetachedSelfHealCoordinator {
             return;
         };
         let coordinator = self.clone();
-        shared_bulk_pool().spawn(move || {
+        let _ = shared_self_heal_coord_tx().send(Box::new(move || {
             let _in_flight_guard = in_flight_guard;
             if coordinator.current_epoch() != expected_epoch {
                 coordinator.healer.record_stale_counter();
@@ -1076,7 +1102,29 @@ impl DetachedSelfHealCoordinator {
                     }
                 }
             }
-        });
+        }));
+    }
+
+    /// Non-blocking detached closure bound restoration launcher (`C12.2C`): dispatches
+    /// `refresh_unified_enum_table_bounds` onto `mev-heal-coord` (NEVER a `mev-bulk-*` worker,
+    /// ZERO Rayon and ZERO nested `FlatComputePool` submission!).
+    pub fn spawn_refresh_unified_enum_table_bounds_detached(
+        &self,
+        unified_table: Arc<UnifiedEnumTable>,
+        expected_epoch: u64,
+    ) {
+        if self.current_epoch() != expected_epoch {
+            self.healer.record_stale_counter();
+            return;
+        }
+        let coordinator = self.clone();
+        let _ = shared_self_heal_coord_tx().send(Box::new(move || {
+            if coordinator.current_epoch() != expected_epoch {
+                coordinator.healer.record_stale_counter();
+                return;
+            }
+            let _ = coordinator.refresh_unified_enum_table_bounds(&unified_table, expected_epoch);
+        }));
     }
 
     /// `P0-06` unified variant: runs detached single-leg verification strictly on `BULK_POOL` and,
@@ -1176,22 +1224,18 @@ impl DetachedSelfHealCoordinator {
                         )
                     })
                     .collect(),
-                max_threads: Some(BULK_POOL_THREADS),
+                max_threads: Some(resolved_machine_compute_budget().bulk_threads),
                 deadline_ms_from_now: Some(500),
                 skip_witness: true,
                 touched_accounts_aware: false,
             };
 
-            // P0-02 / R-29: Execute detached self-heal MDBX/REVM calls strictly inside `BULK_POOL`
-            // (yielding while HOT_IN_FLIGHT > 0 per R-03) and NEVER silently swallow `ok = false`,
-            // `MdbxThreadPolicy`, `mdbx_read_txn_error`, or `infra_error` into an empty report!
-            let resp = shared_bulk_pool().install(|| {
-                for _ in 0..MAX_BULK_HOT_YIELD_SPINS {
-                    if !is_hot_in_flight() {
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
+            // P0-02 / R-29 / C12.2C: Execute detached self-heal MDBX/REVM calls flatly via
+            // `RevmCoreInner::run_single_leg_reprobe_bulk` (which dispatches onto
+            // `FlatComputePool::Bulk` (`mev-bulk-*`, `BackgroundBulk` / `BulkMaintenance`,
+            // `BulkYieldPolicy`, `MdbxThreadPolicy::StrictPoolOnly`) with ZERO outer Rayon
+            // `.install()` and ZERO nested pool submission!).
+            let resp = with_flat_exec_hint(FlatExecHint::bulk(), || {
                 revm_core.run_single_leg_reprobe_bulk(&req)
             })
             .map_err(|e| {
@@ -1337,27 +1381,25 @@ impl DetachedSelfHealCoordinator {
             .filter(|eid| table.edge_slot(eid).is_some())
             .count();
 
-        // Dispatch strictly onto `BULK_POOL`, yielding while `HOT_IN_FLIGHT > 0` (R-03),
-        // and replace effective closure state from the authoritative versioned snapshot (even
-        // when empty, restoring the base closure when the last disabled edge is removed — `C12.0`!).
-        let refreshed = shared_bulk_pool().install(|| {
-            for _ in 0..MAX_BULK_HOT_YIELD_SPINS {
-                if !is_hot_in_flight() {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            if self.current_epoch() != expected_epoch {
-                self.healer.record_stale_counter();
-                return false;
-            }
-            table.refresh_upper_bounds_on_bulk_pool_snapshot(
-                snap.block_epoch,
-                snap.self_heal_rev,
-                &snap.disabled_edge_ids,
-                &downgraded,
-            )
-        });
+        // C12.2C: Scope `FlatExecHint::bulk()` (`BackgroundBulk` / `BulkMaintenance`) and invoke
+        // `refresh_upper_bounds_on_bulk_pool_snapshot` directly from the coordinator thread
+        // (`mev-heal-coord` / caller) with ZERO outer `shared_bulk_pool().install(...)` and ZERO
+        // nested `FlatComputePool` submission! Replaces effective closure state from the
+        // authoritative versioned snapshot (even when empty, restoring the base closure when the
+        // last disabled edge is removed — `C12.0`!).
+        let refreshed = if self.current_epoch() != expected_epoch {
+            self.healer.record_stale_counter();
+            false
+        } else {
+            with_flat_exec_hint(FlatExecHint::bulk(), || {
+                table.refresh_upper_bounds_on_bulk_pool_snapshot(
+                    snap.block_epoch,
+                    snap.self_heal_rev,
+                    &snap.disabled_edge_ids,
+                    &downgraded,
+                )
+            })
+        };
         if refreshed {
             self.healer.record_closure_refreshed_counter();
         }
@@ -1786,6 +1828,488 @@ mod tests {
             "closure_refreshed=",
         ] {
             assert!(summary.contains(key), "summary missing {key}: {summary}");
+        }
+    }
+
+    /// `C12.2C` mandatory regression test:
+    /// 1. Constructs isolated **`HOT=1, BULK=1`** `FlatComputePool`s sharing a single
+    ///    [`mev_revm::HotActivityTracker`] + `RevmCoreInner::with_custom_flat_pools(strict_db, hot1, bulk1)`.
+    /// 2. Launches detached self-heal (`spawn_verify_suspected_edges_detached_for_unified_table`)
+    ///    concurrently with flat cutover L0 probe chunk execution (`execute_flat_probe_chunks_on_pool`)
+    ///    while `hot1` is actively running — proving:
+    ///    - Self-heal dispatches via `mev-heal-coord` -> `bulk1` (`mev-bulk-0`, `StrictPoolOnly`!)
+    ///      with ZERO deadlock and ZERO `NestedSubmissionForbidden` (`nested_reject_count == 0`);
+    ///    - Cutover executes on `hot1` (`mev-hot-0`) and falls back cleanly to `bulk1` (`mev-bulk-0`)
+    ///      with deterministic order and `nested_reject_count == 0`;
+    ///    - `C12.0` frozen `(block_epoch, rev)` CAS & empty-set closure restoration via
+    ///      `spawn_refresh_unified_enum_table_bounds_detached` complete cleanly with ZERO deadlock!
+    /// 3. Source-level guard: ZERO production `shared_hot_pool()`, `shared_bulk_pool()`, or
+    ///    `par_iter` in ALL 5 `C12.2C` cutover/heal allowlisted files!
+    #[test]
+    fn c12_2c_cutover_and_self_heal_run_flat_zero_rayon_and_hot1_bulk1_no_deadlock() {
+        use alloy_primitives::address;
+        use mev_contracts::{
+            ComputePoolKind, ComputePriorityTier, EdgeQuoteEntry, ProbeProtocol,
+            PropAmmR2ProbeSpec, QuoteOverlay, ShardedQuoteMap, StaticEdgeRecord, StaticTopology,
+            TokenMarkRate,
+        };
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDb, StateDbConfig,
+        };
+        use mev_revm::{BulkYieldPolicy, FlatComputePool, HotActivityTracker};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::pricing::coordinator::{
+            EdgeProbeRequest, EdgeProbeResult, FlatL0BatchExecutor, L0PricingEngine,
+        };
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+
+        let tracker = HotActivityTracker::new();
+        let bulk_policy = BulkYieldPolicy {
+            max_yield_slice_ms: 1,
+            min_progress_interval_ms: 5,
+        };
+        let hot1 = FlatComputePool::new_custom_with_bulk_policy(
+            "mev-hot-",
+            ComputePoolKind::Hot,
+            1,
+            Arc::clone(&tracker),
+            bulk_policy,
+        );
+        let bulk1 = FlatComputePool::new_custom_with_bulk_policy(
+            "mev-bulk-",
+            ComputePoolKind::Bulk,
+            1,
+            Arc::clone(&tracker),
+            bulk_policy,
+        );
+
+        let bh = B256::repeat_byte(0xc2);
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let pool_b = address!("2222222222222222222222222222222222222222");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+
+        // Seed `StrictPoolOnly` memory `StateDb` bound to `HOT=1, BULK=1` pools!
+        let stop_bc = decode_compact_bytecode(&encode_compact_bytecode(&[0x00u8])).expect("bc");
+        let stop_ch = stop_bc.hash_slow();
+        let strict_db = Arc::new(StateDb::new_memory_only(StateDbConfig::production_strict()));
+        strict_db.seed_verified_block_state(
+            26_740_000,
+            bh,
+            [
+                (
+                    owner,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: stop_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    pool_a,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: stop_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            Vec::new(),
+            [(stop_ch, stop_bc)],
+            &[],
+        );
+        let revm_core = Arc::new(
+            RevmCoreInner::with_custom_flat_pools(
+                Arc::clone(&strict_db),
+                Arc::clone(&hot1),
+                Arc::clone(&bulk1),
+            )
+            .expect("RevmCoreInner with HOT=1, BULK=1"),
+        );
+
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let topo = StaticTopology::build(
+            1,
+            "c12-2c-hot1-bulk1-fp",
+            bh,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "edge:a".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("v2:{pool_a:#x}"),
+                    token_in: weth,
+                    token_out: usdc,
+                    state_resource_key: format!("{pool_a:#x}"),
+                    conflict_resources: vec![format!("{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "edge:b".into(),
+                    pool_address: pool_b,
+                    instance_key: format!("v2:{pool_b:#x}"),
+                    token_in: usdc,
+                    token_out: weth,
+                    state_resource_key: format!("{pool_b:#x}"),
+                    conflict_resources: vec![format!("{pool_b:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            "edge:a".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: U256::from(2_000_000_000u64),
+            },
+        );
+        quotes.insert(
+            "edge:b".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(2_000_000_000u64),
+                amount_out_raw: U256::from(1_100_000_000_000_000_000u128),
+            },
+        );
+        let mut ratios = BTreeMap::new();
+        ratios.insert(weth, TokenMarkRate::one());
+        ratios.insert(
+            usdc,
+            TokenMarkRate::from_u128(500_000_000_000_000_000, 1_000_000_000).expect("ratio"),
+        );
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_740_000,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_550_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_740_000,
+                block_hash: bh,
+                quotes,
+                token_to_weth_ratios: ratios,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let table =
+            Arc::new(UnifiedEnumTable::from_block_snapshot(&snap, weth, true).expect("enum table"));
+
+        let sh_coord = DetachedSelfHealCoordinator::with_defaults();
+        let (_, ep) = sh_coord.on_commit_block(26_740_000, bh, &[], &[], false, false);
+
+        let probe_spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:a".into(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c00001234".into(),
+            gas_limit: 500_000,
+            amount_in_raw: one_eth.to_string(),
+            pool_address: format!("{pool_a:#x}"),
+            instance_key: format!("v2:{pool_a:#x}"),
+            token_in: format!("{weth:#x}"),
+            token_out: format!("{usdc:#x}"),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: Vec::new(),
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: Vec::new(),
+        };
+        let reg_entry =
+            Arc::new(RegisteredProbeEntry::from_spec(&probe_spec).expect("valid probe entry"));
+        let mut reg_map = HashMap::new();
+        reg_map.insert("edge:a".to_string(), reg_entry);
+        let reg_probes = Arc::new(reg_map);
+
+        let target_env = WireTargetEnv {
+            number: 26_740_001,
+            timestamp: 1_798_550_012,
+            base_fee_per_gas: 10_000_000_000,
+            gas_limit: 36_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: Some(B256::repeat_byte(0x01)),
+            excess_blob_gas: 0,
+        };
+
+        // 1. Hold `hot1` busy while launching detached self-heal onto `mev-heal-coord` -> `bulk1`!
+        let release_hot = Arc::new(AtomicBool::new(false));
+        let hot_entered = Arc::new(AtomicBool::new(false));
+        let rel_h = Arc::clone(&release_hot);
+        let ent_h = Arc::clone(&hot_entered);
+        let hot1_bg = Arc::clone(&hot1);
+        let hot_blocker = std::thread::spawn(move || {
+            hot1_bg
+                .run_single(
+                    mev_revm::FlatJobSpec::new(
+                        "c12-2c-hot1-active-window",
+                        ComputePriorityTier::HighPriority,
+                        mev_contracts::ComputeStage::R2,
+                    ),
+                    Arc::new(AtomicBool::new(false)),
+                    move || {
+                        ent_h.store(true, Ordering::Release);
+                        let cap = Instant::now() + Duration::from_secs(3);
+                        while !rel_h.load(Ordering::Acquire) && Instant::now() < cap {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        std::thread::current().name().unwrap_or("").to_string()
+                    },
+                )
+                .expect("hot1 active job")
+        });
+        while !hot_entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        // Dispatch detached self-heal while `hot1` is occupied (`HOT=1, BULK=1`)!
+        let dispatch_t0 = Instant::now();
+        sh_coord.spawn_verify_suspected_edges_detached_for_unified_table(
+            ep,
+            Arc::clone(&snap),
+            Arc::clone(&reg_probes),
+            Arc::clone(&revm_core),
+            Arc::clone(&table),
+            1,
+            target_env,
+            owner,
+            BTreeSet::from(["edge:a".to_string()]),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            10,
+            None,
+        );
+        assert!(
+            dispatch_t0.elapsed() < Duration::from_millis(50),
+            "detached self-heal dispatch via mev-heal-coord MUST return immediately"
+        );
+
+        // Self-heal MUST make forward progress & finish on `bulk1` EVEN WHILE `hot1` is occupied
+        // (`BulkYieldPolicy` minimum progress guarantee — ZERO deadlock on HOT=1, BULK=1!).
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while sh_coord.detached_in_flight_for_epoch(ep) > 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            sh_coord.detached_in_flight_for_epoch(ep),
+            0,
+            "detached self-heal MUST finish cleanly on HOT=1, BULK=1 without deadlock!"
+        );
+        assert_eq!(
+            sh_coord.last_detached_infra_error(),
+            None,
+            "StrictPoolOnly self-heal reprobe on bulk1 MUST NOT fail with thread-policy/infra error: {:?}",
+            sh_coord.last_detached_infra_error()
+        );
+        assert_eq!(hot1.nested_reject_count(), 0);
+        assert_eq!(bulk1.nested_reject_count(), 0);
+
+        release_hot.store(true, Ordering::Release);
+        let hot_tname = hot_blocker.join().expect("join hot1 blocker");
+        assert!(hot_tname.starts_with("mev-hot-"));
+
+        // 2. Run flat cutover L0 chunks on BOTH `hot1` (`CriticalCutover`) and `bulk1`
+        //    (`BackgroundBulk`), verifying exact deterministic order & worker thread prefixes.
+        let mk_reqs = || {
+            (0..8usize)
+                .map(|i| EdgeProbeRequest {
+                    edge_id: format!("cutover-e-{i}"),
+                    instance_key: format!("pool-{i}"),
+                    pool_address: pool_a,
+                    token_in: weth,
+                    token_out: usdc,
+                    amount_in_raw: U256::from((i as u64) + 1),
+                    block_number: 26_740_001,
+                    block_hash: bh,
+                })
+                .collect::<Vec<_>>()
+        };
+        let hot_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ht_c = Arc::clone(&hot_threads);
+        let hot_exec: FlatL0BatchExecutor = Arc::new(move |chunk: &[EdgeProbeRequest]| {
+            let tn = std::thread::current().name().unwrap_or("").to_string();
+            ht_c.lock().unwrap().push(tn);
+            chunk
+                .iter()
+                .map(|r| {
+                    Ok(EdgeProbeResult {
+                        amount_in_raw: r.amount_in_raw,
+                        amount_out_raw: Some(r.amount_in_raw * U256::from(2u64)),
+                        amount_spent_raw: Some(r.amount_in_raw),
+                        evm_revert_observed: false,
+                        unsupported: false,
+                        disable_for_run: false,
+                    })
+                })
+                .collect()
+        });
+        let hot_out = L0PricingEngine::execute_flat_probe_chunks_on_pool(
+            &hot1,
+            ComputePriorityTier::CriticalCutover,
+            "c12-2c-cutover-hot1",
+            mk_reqs(),
+            hot_exec,
+        );
+        assert_eq!(hot_out.len(), 8);
+        for (i, (req, res)) in hot_out.iter().enumerate() {
+            assert_eq!(req.edge_id, format!("cutover-e-{i}"));
+            assert_eq!(
+                res.as_ref().unwrap().amount_out_raw,
+                Some(U256::from(((i as u64) + 1) * 2))
+            );
+        }
+        assert!(hot_threads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|n| n.starts_with("mev-hot-")));
+
+        let bulk_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bt_c = Arc::clone(&bulk_threads);
+        let bulk_exec: FlatL0BatchExecutor = Arc::new(move |chunk: &[EdgeProbeRequest]| {
+            let tn = std::thread::current().name().unwrap_or("").to_string();
+            bt_c.lock().unwrap().push(tn);
+            chunk
+                .iter()
+                .map(|r| {
+                    Ok(EdgeProbeResult {
+                        amount_in_raw: r.amount_in_raw,
+                        amount_out_raw: Some(r.amount_in_raw * U256::from(3u64)),
+                        amount_spent_raw: Some(r.amount_in_raw),
+                        evm_revert_observed: false,
+                        unsupported: false,
+                        disable_for_run: false,
+                    })
+                })
+                .collect()
+        });
+        let bulk_out = L0PricingEngine::execute_flat_probe_chunks_on_pool(
+            &bulk1,
+            ComputePriorityTier::BackgroundBulk,
+            "c12-2c-cutover-bulk1",
+            mk_reqs(),
+            bulk_exec,
+        );
+        assert_eq!(bulk_out.len(), 8);
+        assert!(bulk_threads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|n| n.starts_with("mev-bulk-")));
+        assert_eq!(hot1.nested_reject_count(), 0);
+        assert_eq!(bulk1.nested_reject_count(), 0);
+
+        // 3. Verify C12.0 frozen `(block_epoch, rev)` CAS & empty-set closure restoration via
+        //    detached `mev-heal-coord`!
+        let slot_a = table.edge_slot("edge:a").expect("slot_a");
+        assert!(sh_coord.record_single_leg_outcome(
+            "edge:a",
+            ep,
+            table.base_quote("edge:a"),
+            SingleLegProbeOutcome::ConfirmedSelfRevert {
+                reason: "Error(STALE)".into(),
+            },
+        ));
+        let dis_out = sh_coord.refresh_unified_enum_table_bounds(&table, ep);
+        assert!(dis_out.refreshed);
+        assert!(table.is_self_heal_slot_disabled(slot_a));
+        let rev_after_disable = sh_coord.current_rev();
+        assert_eq!(
+            table.published_self_heal_version(),
+            Some((ep, rev_after_disable))
+        );
+
+        let removed = sh_coord.mark_proven_positive_returning_removed(["edge:a"], ep);
+        assert_eq!(removed, 1);
+        let expected_rev = sh_coord.current_rev();
+        sh_coord.spawn_refresh_unified_enum_table_bounds_detached(Arc::clone(&table), ep);
+        let restore_deadline = Instant::now() + Duration::from_secs(5);
+        while table.published_self_heal_version() != Some((ep, expected_rev))
+            && Instant::now() < restore_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            table.published_self_heal_version(),
+            Some((ep, expected_rev)),
+            "detached closure restoration must publish updated (ep, rev)"
+        );
+        assert!(
+            !table.is_self_heal_slot_disabled(slot_a),
+            "empty-set closure restoration must clear disabled edge:a"
+        );
+
+        // 4. Source-level guard: ZERO production `shared_hot_pool()`, `shared_bulk_pool()`, or
+        //    `par_iter` calls in ALL 5 `C12.2C` cutover/heal allowlisted files!
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        for rel in [
+            "crates/mev-core/src/pricing/state_backend.rs",
+            "crates/mev-core/src/pricing/coordinator.rs",
+            "crates/mev-core/src/r2_overlay/self_healer.rs",
+            "crates/mev-core/src/evaluator.rs",
+            "crates/mev-bin/src/bootstrap.rs",
+        ] {
+            let text = std::fs::read_to_string(workspace_root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#[cfg(test)]") {
+                    let next_non_empty = lines[idx + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["));
+                    if trimmed.contains("mod ")
+                        || next_non_empty.is_some_and(|n| n.starts_with("mod "))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains("shared_hot_pool()")
+                        && !trimmed.contains("shared_bulk_pool()")
+                        && !trimmed.contains("par_iter")
+                        && !trimmed.contains("par_chunks"),
+                    "C12.2C forbidden Rayon call in production {rel}:{}: {trimmed}",
+                    idx + 1
+                );
+            }
         }
     }
 }

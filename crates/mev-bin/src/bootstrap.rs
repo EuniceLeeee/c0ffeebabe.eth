@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -27,15 +28,15 @@ use mev_botvm::route_compiler::{
 use mev_botvm::BackrunRouteCompiler;
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, BoxFuture,
-    EdgeQuoteEntry, EntryMode, FeeRecipientSpec, HotInternalAccountOverrideWire,
-    JournalRunIdentity, LiveSafetyConfig, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, PropAmmR2ProbeSpec, QuoteDependencyCheckRequest,
-    QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink, R2ProbeRegistrationAudit,
-    RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RunDirContract,
-    RuntimeClock, ShardedQuoteMap, SignedWavePayload, SqlTraceEventRow, StateStreamEndpointConfig,
-    StaticTopology, SubmissionContext, TelemetryAndJournal, TokenMarkRate, WaveCandidate,
-    WaveChannelKind, WaveDisposition, WaveDispositionKind, WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT,
-    DEFAULT_TITAN_FEE_RECIPIENT,
+    ComputePoolKind, ComputePriorityTier, ComputeStage, EdgeQuoteEntry, EntryMode,
+    FeeRecipientSpec, HotInternalAccountOverrideWire, JournalRunIdentity, LiveSafetyConfig,
+    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, PropAmmR2ProbeSpec,
+    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink,
+    R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome,
+    RevokeOrReplaceRequest, RunDirContract, RuntimeClock, ShardedQuoteMap, SignedWavePayload,
+    SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology, SubmissionContext,
+    TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind, WaveDisposition,
+    WaveDispositionKind, WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
@@ -44,7 +45,9 @@ use mev_core::evaluator::{
     UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics, UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
-use mev_core::pricing::coordinator::{L0EngineRollbackCheckpoint, L0ProbeError};
+use mev_core::pricing::coordinator::{
+    FlatL0BatchExecutor, L0EngineRollbackCheckpoint, L0ProbeError,
+};
 use mev_core::pricing::{
     is_loopback_rpc_url, read_continuation_delta, read_journal_envelope, u256_to_bigint,
     BlockPricingInput, ContinuationDeltaRecord, EdgeProbeRequest, EdgeProbeResult,
@@ -79,7 +82,9 @@ use mev_core::touch::{BlockTouchSet, RawEthLog};
 use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
 use mev_revm::revm_types::WireBundleId;
-use mev_revm::shared_bulk_pool;
+use mev_revm::{
+    is_current_thread_in_flat_pool_kind, shared_flat_bulk_pool, FlatExecHint, FlatJobSpec,
+};
 use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedOfflineSqliteFixture;
 use mev_revm::state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
@@ -1726,6 +1731,48 @@ fn rpc_loopback_call_result(
         .ok_or_else(|| format!("{method} RPC response missing result"))
 }
 
+/// Executes a single startup/cutover MDBX helper strictly on `shared_flat_bulk_pool()`
+/// (`mev-bulk-*`, `ComputePriorityTier::CriticalCutover`, `ComputeStage::Cutover`, `C12.2C`)
+/// with a zero-nesting inline fast-path when ALREADY running inside `FlatComputePool::Bulk`.
+fn run_on_flat_bulk_cutover<R, F>(label: &'static str, work: F) -> Result<R, String>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    if is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk) {
+        return Ok(work());
+    }
+    let spec = FlatJobSpec::new(
+        label,
+        ComputePriorityTier::CriticalCutover,
+        ComputeStage::Cutover,
+    );
+    shared_flat_bulk_pool()
+        .run_single(spec, Arc::new(AtomicBool::new(false)), work)
+        .map_err(|e| format!("flat_bulk_pool_error:{label}:{e}"))
+}
+
+type ColdProbeCoordJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Lightweight 1-thread background coordinator (`mev-cold-coord`) for off-hot-path cold R2 probe
+/// compilation (`C12.2C`): NEVER a `mev-bulk-*` worker itself, submits each compilation job as a
+/// flat non-nesting `BackgroundBulk` / `BulkMaintenance` step onto `shared_flat_bulk_pool()`!
+fn shared_cold_probe_coord_tx() -> &'static mpsc::Sender<ColdProbeCoordJob> {
+    static TX: OnceLock<mpsc::Sender<ColdProbeCoordJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ColdProbeCoordJob>();
+        std::thread::Builder::new()
+            .name("mev-cold-coord".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+            .expect("failed to spawn mev-cold-coord background dispatcher thread");
+        tx
+    })
+}
+
 fn fetch_owner_eth_balance_verified(
     revm_core: Option<&Arc<RevmCoreInner>>,
     head_hash: B256,
@@ -1734,10 +1781,11 @@ fn fetch_owner_eth_balance_verified(
 ) -> Result<U256, String> {
     if let Some(core) = revm_core {
         if core.state_db().has_mdbx() && head_hash != B256::ZERO {
-            let core_owned = Arc::clone(core);
-            if let Ok(Some(bal)) = shared_bulk_pool()
-                .install(move || core_owned.read_owner_eth_balance_inproc(head_hash, owner))
-            {
+            if let Ok(Some(bal)) = core.read_owner_eth_balance_inproc_with_hint(
+                head_hash,
+                owner,
+                Some(FlatExecHint::cutover()),
+            ) {
                 return Ok(bal);
             }
         }
@@ -1794,11 +1842,13 @@ fn fetch_deployed_bytecode_verified(
     if let Some(core) = revm_core {
         if core.state_db().has_mdbx() {
             let state_db = Arc::clone(core.state_db());
-            let mdbx_code = shared_bulk_pool().install(move || {
+            let mdbx_code = run_on_flat_bulk_cutover("bootstrap-deployed-bytecode", move || {
                 let reader = state_db.mdbx_reader()?;
                 let acct = reader.read_account_unchecked(contract).ok()??;
                 reader.read_raw_bytecode_by_hash(acct.code_hash).ok()?
-            });
+            })
+            .ok()
+            .flatten();
             if let Some(code) = mdbx_code {
                 if !code.is_empty() {
                     return Ok(code);
@@ -3290,7 +3340,8 @@ fn resolve_verified_mdbx_tip_header(
     let mut last_err = String::new();
     for attempt in 0..4usize {
         let db_clone = Arc::clone(state_db);
-        let (tip_status, v1_hash_opt) = shared_bulk_pool().install(
+        let (tip_status, v1_hash_opt) = run_on_flat_bulk_cutover(
+            "bootstrap-mdbx-tip-status",
             move || -> Result<(mev_revm::state_db::MdbxTipStatus, Option<B256>), String> {
                 assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
                     format!("MDBX tip resolution thread-policy violation (P0-02/R-29): {e}")
@@ -3314,7 +3365,7 @@ fn resolve_verified_mdbx_tip_header(
                 };
                 Ok((tip, v1_hash))
             },
-        )?;
+        )??;
 
         if let Some(hash) = v1_hash_opt {
             if let Some(ref rpc) = loopback_rpc {
@@ -3348,24 +3399,27 @@ fn resolve_verified_mdbx_tip_header(
         let db_verify = Arc::clone(state_db);
         let tip_for_verify = tip_status.clone();
         let rpc_hash = hdr.hash;
-        let verified = shared_bulk_pool().install(move || -> Result<bool, String> {
-            assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
-                format!("MDBX tip verification thread-policy violation (P0-02/R-29): {e}")
-            })?;
-            let reader = db_verify
-                .mdbx_reader()
-                .ok_or_else(|| "mdbx reader unavailable for tip verification".to_string())?;
-            // C12.0: Never accept via unchecked height fallback (`block_number_by_hash ==
-            // persisted_block`) when MDBX tip hash disagrees with RPC hash — continue retry loop!
-            if let Some(tip_h) = tip_for_verify.tip_block_hash {
-                if tip_h != rpc_hash {
-                    return Ok(false);
+        let verified = run_on_flat_bulk_cutover(
+            "bootstrap-mdbx-tip-verify",
+            move || -> Result<bool, String> {
+                assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
+                    format!("MDBX tip verification thread-policy violation (P0-02/R-29): {e}")
+                })?;
+                let reader = db_verify
+                    .mdbx_reader()
+                    .ok_or_else(|| "mdbx reader unavailable for tip verification".to_string())?;
+                // C12.0: Never accept via unchecked height fallback (`block_number_by_hash ==
+                // persisted_block`) when MDBX tip hash disagrees with RPC hash — continue retry loop!
+                if let Some(tip_h) = tip_for_verify.tip_block_hash {
+                    if tip_h != rpc_hash {
+                        return Ok(false);
+                    }
                 }
-            }
-            reader
-                .verify_hash_matches_tip(&tip_for_verify, rpc_hash)
-                .map_err(|e| format!("mdbx verify_hash_matches_tip error: {e}"))
-        })?;
+                reader
+                    .verify_hash_matches_tip(&tip_for_verify, rpc_hash)
+                    .map_err(|e| format!("mdbx verify_hash_matches_tip error: {e}"))
+            },
+        )??;
         if verified {
             return Ok(hdr);
         }
@@ -3384,14 +3438,15 @@ fn resolve_verified_mdbx_tip_header(
 
 /// Opens Reth MDBX, verifies initial tip readability (supporting both Reth V1 `CanonicalHeaders`
 /// and Reth V2 `static_files` + `HeaderNumbers`), and reads deployed executor bytecode strictly
-/// inside `mev_revm::shared_bulk_pool().install(...)` so Tokio main NEVER opens an MDBX RO txn
-/// on a Tokio thread (`P0-02` / R-29 `StrictPoolOnly`).
+/// inside `shared_flat_bulk_pool().run_single(...)` (`mev-bulk-*`, `CriticalCutover`, `Cutover`)
+/// so Tokio main NEVER opens an MDBX RO txn on a Tokio thread (`P0-02` / R-29 `StrictPoolOnly`).
 fn open_mdbx_startup_on_bulk_pool(
     mdbx_dir: PathBuf,
     executor_addr: Address,
     rpc_url: Option<&str>,
 ) -> Result<(Arc<StateDb>, Option<String>), String> {
-    let (state_db, executor_code_hex) = shared_bulk_pool().install(
+    let (state_db, executor_code_hex) = run_on_flat_bulk_cutover(
+        "bootstrap-open-mdbx-startup",
         move || -> Result<(Arc<StateDb>, Option<String>), String> {
             assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly).map_err(|e| {
                 format!("MDBX startup thread-policy violation (P0-02/R-29): {e}")
@@ -3443,7 +3498,7 @@ fn open_mdbx_startup_on_bulk_pool(
                 .map(|raw| format!("0x{}", hex::encode(&raw)));
             Ok((state_db, executor_code_hex))
         },
-    )?;
+    )??;
     let verified_tip = resolve_verified_mdbx_tip_header(&state_db, rpc_url, 0)?;
     state_db.register_canonical_block_hash(verified_tip.number, verified_tip.hash);
     if verified_tip.number > 0 && verified_tip.parent_hash != B256::ZERO {
@@ -4349,14 +4404,14 @@ pub struct ProductionL0EdgeQuoter {
     revm_core: Arc<RevmCoreInner>,
     has_mdbx: bool,
     sqlite_fixture: Option<Arc<PricingOfflineSqliteStateFixture>>,
-    delta_rows_by_block: HashMap<u64, HashMap<String, EffectiveMidRow>>,
+    delta_rows_by_block: Arc<HashMap<u64, HashMap<String, EffectiveMidRow>>>,
     catalog: Option<Arc<SelectorNativeCatalog>>,
     ready_runtime: Option<Arc<LoadedReadyRuntime>>,
-    edge_meta_by_id: HashMap<String, ReadyEdgeMeta>,
+    edge_meta_by_id: Arc<HashMap<String, ReadyEdgeMeta>>,
     executor: Address,
     owner: Address,
     active_block_ctx: RwLock<RevmBlockContext>,
-    leg_program_cache: RwLock<HashMap<String, Vec<u8>>>,
+    leg_program_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     pool_state_cache: Arc<PoolStateCache>,
     cold_start_tip_following: AtomicBool,
 }
@@ -4397,14 +4452,14 @@ impl ProductionL0EdgeQuoter {
             revm_core,
             has_mdbx,
             sqlite_fixture,
-            delta_rows_by_block,
+            delta_rows_by_block: Arc::new(delta_rows_by_block),
             catalog,
             ready_runtime,
-            edge_meta_by_id,
+            edge_meta_by_id: Arc::new(edge_meta_by_id),
             executor,
             owner,
             active_block_ctx: RwLock::new(initial_block_ctx),
-            leg_program_cache: RwLock::new(HashMap::new()),
+            leg_program_cache: Arc::new(RwLock::new(HashMap::new())),
             pool_state_cache,
             cold_start_tip_following: AtomicBool::new(false),
         }
@@ -4600,6 +4655,141 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
                 })
             })
             .collect()
+    }
+
+    fn prepare_flat_batch_executor(
+        &self,
+        _reqs: &[EdgeProbeRequest],
+        clock_ms: u64,
+    ) -> Option<FlatL0BatchExecutor> {
+        let revm_core = Arc::clone(&self.revm_core);
+        let has_mdbx = self.has_mdbx;
+        let sqlite_fixture = self.sqlite_fixture.as_ref().map(Arc::clone);
+        let delta_rows_by_block = Arc::clone(&self.delta_rows_by_block);
+        let catalog = self.catalog.as_ref().map(Arc::clone);
+        let ready_runtime = self.ready_runtime.as_ref().map(Arc::clone);
+        let edge_meta_by_id = Arc::clone(&self.edge_meta_by_id);
+        let executor = self.executor;
+        let owner = self.owner;
+        let block_ctx = self
+            .active_block_ctx
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let leg_program_cache = Arc::clone(&self.leg_program_cache);
+        let pool_state_cache = Arc::clone(&self.pool_state_cache);
+        let tip_following = self.cold_start_tip_following.load(Ordering::Relaxed);
+
+        Some(Arc::new(move |reqs: &[EdgeProbeRequest]| {
+            if reqs.is_empty() {
+                return Vec::new();
+            }
+            let fixed_clock = mev_contracts::VirtualClock::new(clock_ms);
+            let build_calldata = |req: &EdgeProbeRequest| -> Result<Vec<u8>, String> {
+                let cat = catalog
+                    .as_ref()
+                    .ok_or_else(|| "SelectorNativeCatalog unavailable for L0 quoting".to_string())?;
+                let rt = ready_runtime
+                    .as_ref()
+                    .ok_or_else(|| "LoadedReadyRuntime unavailable for L0 quoting".to_string())?;
+                let meta = edge_meta_by_id
+                    .get(&req.edge_id)
+                    .ok_or_else(|| format!("ReadyEdgeMeta missing for edge {}", req.edge_id))?;
+                compile_edge_subscript_calldata(
+                    cat,
+                    meta,
+                    &rt.topology.program_bindings,
+                    &leg_program_cache,
+                    executor,
+                    req,
+                )
+            };
+
+            if !has_mdbx && !revm_core.state_db().has_offline_sqlite() {
+                return reqs
+                    .iter()
+                    .map(|req| {
+                        if let Some(block_rows) = delta_rows_by_block.get(&req.block_number) {
+                            if let Some(row) = block_rows.get(&req.edge_id) {
+                                return Ok(edge_probe_result_from_effective_row(req, row));
+                            }
+                        }
+                        if let Some(ref fixture) = sqlite_fixture {
+                            pool_state_cache.reset_for_block(req.block_hash);
+                            let quoter = RevmSingleLegQuoter {
+                                provider: fixture.pin_block(req.block_number),
+                                executor_vm: PinnedRevmExecutor::new(Arc::clone(&pool_state_cache)),
+                                executor,
+                                caller: Some(owner),
+                                gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
+                                build_calldata: |r| build_calldata(r),
+                            };
+                            return quoter.probe_edge_typed(req, &fixed_clock);
+                        }
+                        Ok(EdgeProbeResult {
+                            amount_in_raw: req.amount_in_raw,
+                            amount_out_raw: None,
+                            amount_spent_raw: None,
+                            evm_revert_observed: false,
+                            unsupported: true,
+                            disable_for_run: false,
+                        })
+                    })
+                    .collect();
+            }
+
+            let mut results: Vec<Option<Result<EdgeProbeResult, L0ProbeError>>> =
+                (0..reqs.len()).map(|_| None).collect();
+            let mut by_block: BTreeMap<(u64, B256), Vec<usize>> = BTreeMap::new();
+            for (i, req) in reqs.iter().enumerate() {
+                if let Some(block_rows) = delta_rows_by_block.get(&req.block_number) {
+                    if let Some(row) = block_rows.get(&req.edge_id) {
+                        results[i] = Some(Ok(edge_probe_result_from_effective_row(req, row)));
+                        continue;
+                    }
+                }
+                by_block
+                    .entry((req.block_number, req.block_hash))
+                    .or_default()
+                    .push(i);
+            }
+
+            for ((block_number, block_hash), indices) in by_block {
+                let mut backend = LiveMdbxStateBackend::new(
+                    Arc::clone(revm_core.state_db()),
+                    block_number,
+                    block_hash,
+                )
+                .with_pool_state_cache(Arc::clone(&pool_state_cache));
+                if tip_following {
+                    backend = backend.with_cold_start_tip_following();
+                }
+                let quoter = MdbxSingleLegQuoter {
+                    backend,
+                    block_ctx: block_ctx.clone(),
+                    executor,
+                    gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
+                    build_calldata: |r| build_calldata(r),
+                };
+                let group_reqs: Vec<EdgeProbeRequest> =
+                    indices.iter().map(|&idx| reqs[idx].clone()).collect();
+                let group_outcomes = quoter.probe_edge_batch_typed(&group_reqs, &fixed_clock);
+                for (idx, out) in indices.into_iter().zip(group_outcomes) {
+                    results[idx] = Some(out);
+                }
+            }
+
+            results
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(L0ProbeError::EdgeBusiness(
+                            "missing_l0_batch_probe_outcome".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        }))
     }
 }
 
@@ -6491,44 +6681,58 @@ impl ColdProbeCompiler for SingleFlightBulkColdProbeCompiler {
         let compiled_counter = Arc::clone(&self.compiled_probes_total);
         let last_thread = Arc::clone(&self.last_worker_thread_name);
 
-        shared_bulk_pool().spawn(move || {
-            let thread_name = std::thread::current()
-                .name()
-                .unwrap_or("unnamed")
-                .to_string();
-            *last_thread.lock().unwrap_or_else(|p| p.into_inner()) = thread_name;
+        let _ = shared_cold_probe_coord_tx().send(Box::new(move || {
+            let spec = FlatJobSpec::new(
+                "cold-probe-compile",
+                ComputePriorityTier::BackgroundBulk,
+                ComputeStage::BulkMaintenance,
+            );
+            let _ = shared_flat_bulk_pool().run_single(
+                spec,
+                Arc::new(AtomicBool::new(false)),
+                move || {
+                    let thread_name = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
+                    *last_thread.lock().unwrap_or_else(|p| p.into_inner()) = thread_name;
 
-            let is_current_head = r2.current_snapshot().block_hash == block_hash;
-            let specs = {
-                let mut guard = mgr.lock().unwrap_or_else(|p| p.into_inner());
-                if is_current_head {
-                    let (compiled, _audit) = guard.compile_and_record_dynamic_probes(
-                        &pending,
-                        snapshot.as_ref(),
-                        allow_disabled_overlay_edges,
-                    );
-                    compiled
-                } else {
-                    let _ =
-                        guard.record_dynamic_observed_edges(&pending, allow_disabled_overlay_edges);
-                    Vec::new()
-                }
-            };
+                    let is_current_head = r2.current_snapshot().block_hash == block_hash;
+                    let specs = {
+                        let mut guard = mgr.lock().unwrap_or_else(|p| p.into_inner());
+                        if is_current_head {
+                            let (compiled, _audit) = guard.compile_and_record_dynamic_probes(
+                                &pending,
+                                snapshot.as_ref(),
+                                allow_disabled_overlay_edges,
+                            );
+                            compiled
+                        } else {
+                            let _ = guard.record_dynamic_observed_edges(
+                                &pending,
+                                allow_disabled_overlay_edges,
+                            );
+                            Vec::new()
+                        }
+                    };
 
-            if !specs.is_empty() {
-                if let Some(reg_audit) = r2.register_probes_for_block(block_hash, &specs) {
-                    compiled_counter.fetch_add(reg_audit.succeeded_edges as u64, Ordering::AcqRel);
-                }
-            }
+                    if !specs.is_empty() {
+                        if let Some(reg_audit) = r2.register_probes_for_block(block_hash, &specs) {
+                            compiled_counter
+                                .fetch_add(reg_audit.succeeded_edges as u64, Ordering::AcqRel);
+                        }
+                    }
 
-            let mut dguard = dedup.lock().unwrap_or_else(|p| p.into_inner());
-            for eid in pending {
-                dguard.in_flight.remove(&eid);
-                if dguard.scope_block_hash == block_hash {
-                    dguard.done.insert(eid);
-                }
-            }
-        });
+                    let mut dguard = dedup.lock().unwrap_or_else(|p| p.into_inner());
+                    for eid in pending {
+                        dguard.in_flight.remove(&eid);
+                        if dguard.scope_block_hash == block_hash {
+                            dguard.done.insert(eid);
+                        }
+                    }
+                },
+            );
+        }));
     }
 }
 
@@ -6596,7 +6800,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(2_500) {
             let db_c = Arc::clone(db);
-            let ready = shared_bulk_pool().install(move || {
+            let ready = run_on_flat_bulk_cutover("cutover-mdbx-tip-wait", move || {
                 if db_c.verify_tip_for_parent(target_hash).is_ok() {
                     return true;
                 }
@@ -6606,7 +6810,8 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
                     }
                 }
                 false
-            });
+            })
+            .unwrap_or(false);
             if ready {
                 return;
             }
@@ -10759,17 +10964,26 @@ mod tests {
         assert!(err_seed.contains("has_mdbx is false"), "err={err_seed}");
 
         // 4. P0-02: Verify Tokio worker thread violates R-29 StrictPoolOnly while
-        //    `shared_bulk_pool().install(...)` satisfies StrictPoolOnly!
+        //    `shared_flat_bulk_pool().run_single(...)` satisfies StrictPoolOnly!
         let tokio_thread_res = assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly);
         assert!(
             tokio_thread_res.is_err(),
             "P0-02: Tokio worker thread MUST fail StrictPoolOnly MDBX thread check"
         );
-        let bulk_thread_res = shared_bulk_pool()
-            .install(|| assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly));
+        let bulk_thread_res = shared_flat_bulk_pool()
+            .run_single(
+                FlatJobSpec::new(
+                    "p0-02-strict-pool-check",
+                    ComputePriorityTier::CriticalCutover,
+                    ComputeStage::Cutover,
+                ),
+                Arc::new(AtomicBool::new(false)),
+                || assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly),
+            )
+            .expect("flat bulk pool run_single");
         assert!(
             bulk_thread_res.is_ok(),
-            "P0-02: shared_bulk_pool() MUST satisfy StrictPoolOnly MDBX thread check: {bulk_thread_res:?}"
+            "P0-02: shared_flat_bulk_pool() MUST satisfy StrictPoolOnly MDBX thread check: {bulk_thread_res:?}"
         );
 
         let _ = fs::remove_dir_all(&run_dir);

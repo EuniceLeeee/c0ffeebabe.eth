@@ -15,21 +15,22 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256, U512};
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, QuoteOverlay,
-    RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP, ShardedQuoteMap, StaticTopology,
-    TokenMarkRate,
+    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, ComputePriorityTier, ComputeStage,
+    EdgeQuoteEntry, QuoteOverlay, RuntimeClock, SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP,
+    ShardedQuoteMap, StaticTopology, TokenMarkRate,
 };
 use mev_revm::{
-    bulk_pool_threads, exec_facts::ExecFact, hot_pool_threads, is_hot_in_flight,
-    shared_bulk_pool, shared_hot_pool, yield_if_hot_in_flight,
+    FlatComputePool, FlatJobSpec, exec_facts::ExecFact, is_current_thread_in_any_flat_pool,
+    is_hot_in_flight, shared_delayed_retry_queue, shared_flat_bulk_pool, shared_flat_hot_pool,
 };
 use mev_selector_vm::runtime::{RevmBlockContext, SingleLegQuoteOutcome};
 use num_bigint::BigInt;
-use rayon::prelude::*;
 
 use super::effective_mid::{
     BlockSourceAnchor, CANONICAL_MAINNET_WETH_ADDR, DEFAULT_EFFECTIVE_WETH_INPUT_WEI,
@@ -407,7 +408,31 @@ pub trait L0EdgeQuoter: Send + Sync {
             .map(|res| res.map_err(L0ProbeError::from_legacy_message))
             .collect()
     }
+
+    /// Optional `'static` chunk executor for zero-unsafe flat non-nesting parallel dispatch onto
+    /// [`mev_revm::FlatComputePool`] (`mev-hot-*` / `mev-bulk-*`, `C12.2C`).
+    ///
+    /// Production MDBX/REVM quoters (`ProductionL0EdgeQuoter`, `MdbxSingleLegQuoter`) return
+    /// `Some(...)` so [`L0PricingEngine`] partitions dirty edges into bounded chunks and submits
+    /// them via `FlatComputePool::submit_flat_items` with ZERO Rayon and ZERO unsafe lifetime
+    /// erasure. Non-`'static` unit-test mocks inherit `None` and run deterministically inline.
+    fn prepare_flat_batch_executor(
+        &self,
+        _reqs: &[EdgeProbeRequest],
+        _clock_ms: u64,
+    ) -> Option<FlatL0BatchExecutor> {
+        None
+    }
 }
+
+/// Owned `'static` batch chunk executor used by [`L0PricingEngine`] to submit L0 probe chunks
+/// flatly onto [`FlatComputePool`] (`C12.2C`).
+pub type FlatL0BatchExecutor = Arc<
+    dyn Fn(&[EdgeProbeRequest]) -> Vec<Result<EdgeProbeResult, L0ProbeError>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
     fn probe_edge(
@@ -440,6 +465,14 @@ impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
         clock: &dyn RuntimeClock,
     ) -> Vec<Result<EdgeProbeResult, L0ProbeError>> {
         (**self).probe_edge_batch_typed(reqs, clock)
+    }
+
+    fn prepare_flat_batch_executor(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock_ms: u64,
+    ) -> Option<FlatL0BatchExecutor> {
+        (**self).prepare_flat_batch_executor(reqs, clock_ms)
     }
 }
 
@@ -725,6 +758,116 @@ where
                 })
             })
             .collect()
+    }
+
+    fn prepare_flat_batch_executor(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock_ms: u64,
+    ) -> Option<FlatL0BatchExecutor> {
+        // Pre-compile calldatas on the coordinator thread so even non-`'static` closures `F`
+        // execute MDBX/REVM chunks flatly across all `FlatComputePool` workers (`C12.2C`)!
+        type PrecompiledCalldataKey = (String, U256, u64, B256);
+        let mut precompiled: HashMap<PrecompiledCalldataKey, Result<Vec<u8>, String>> =
+            HashMap::with_capacity(reqs.len());
+        for req in reqs {
+            let key = (
+                req.edge_id.clone(),
+                req.amount_in_raw,
+                req.block_number,
+                req.block_hash,
+            );
+            precompiled
+                .entry(key)
+                .or_insert_with(|| (self.build_calldata)(req));
+        }
+        let precompiled = Arc::new(precompiled);
+        let backend = self.backend.clone();
+        let block_ctx = self.block_ctx.clone();
+        let executor = self.executor;
+        let gas_limit = self.gas_limit;
+
+        Some(Arc::new(move |chunk: &[EdgeProbeRequest]| {
+            if chunk.is_empty() {
+                return Vec::new();
+            }
+            let fixed_clock = mev_contracts::VirtualClock::new(clock_ms);
+            let mut results: Vec<Option<Result<EdgeProbeResult, L0ProbeError>>> =
+                (0..chunk.len()).map(|_| None).collect();
+            let mut compiled_indices: Vec<usize> = Vec::with_capacity(chunk.len());
+            let mut calldatas: Vec<&[u8]> = Vec::with_capacity(chunk.len());
+
+            for (i, req) in chunk.iter().enumerate() {
+                let key = (
+                    req.edge_id.clone(),
+                    req.amount_in_raw,
+                    req.block_number,
+                    req.block_hash,
+                );
+                match precompiled.get(&key) {
+                    Some(Ok(cd)) => {
+                        compiled_indices.push(i);
+                        calldatas.push(cd.as_slice());
+                    }
+                    Some(Err(e)) => {
+                        results[i] = Some(Err(L0ProbeError::EdgeBusiness(e.clone())));
+                    }
+                    None => {
+                        results[i] = Some(Err(L0ProbeError::EdgeBusiness(
+                            "missing_precompiled_calldata".to_string(),
+                        )));
+                    }
+                }
+            }
+
+            if !compiled_indices.is_empty() {
+                let batch_inputs: Vec<BatchSingleLegQuoteInput<'_>> = compiled_indices
+                    .iter()
+                    .zip(calldatas.iter())
+                    .map(|(&idx, &cd)| {
+                        let r = &chunk[idx];
+                        BatchSingleLegQuoteInput {
+                            token_in: r.token_in,
+                            token_out: r.token_out,
+                            amount_in: r.amount_in_raw,
+                            subscript_calldata: cd,
+                        }
+                    })
+                    .collect();
+                let batch_outcomes = backend.quote_single_leg_botvm_batch(
+                    &block_ctx,
+                    executor,
+                    &batch_inputs,
+                    gas_limit,
+                    &fixed_clock,
+                );
+                for (idx, outcome_res) in compiled_indices.into_iter().zip(batch_outcomes) {
+                    let req = &chunk[idx];
+                    let mapped = outcome_res
+                        .map_err(L0ProbeError::from_pricing_state_error)
+                        .and_then(|out| {
+                            map_single_leg_outcome_to_probe_result_typed(
+                                &req.edge_id,
+                                req.block_number,
+                                req.block_hash,
+                                out,
+                            )
+                        });
+                    results[idx] = Some(mapped);
+                }
+            }
+
+            results
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(L0ProbeError::EdgeBusiness(
+                            "missing_batch_quote_outcome".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        }))
     }
 }
 
@@ -4433,15 +4576,20 @@ impl L0PricingEngine {
         Ok((outcome, next_snapshot))
     }
 
-    /// Executes a batch of L0 edge probe requests in exact deterministic order:
+    /// Executes a batch of L0 edge probe requests in exact deterministic order via
+    /// [`FlatComputePool`] (`C12.2C`, ZERO Rayon / ZERO nested pool submission):
     /// - When `offload_to_bulk_pool == true` and `use_hot_pool_for_cutover && !is_hot_in_flight()`,
-    ///   uses all `shared_hot_pool()` (`mev-hot-*`, 4 threads) workers so cutover never sits idle
-    ///   on 2 threads while hot streams wait for cutover to commit!
-    /// - When `is_hot_in_flight() == true` (or `!use_hot_pool_for_cutover`), uses `shared_bulk_pool()`
-    ///   and yields between bounded chunks so active live hot frames are NEVER starved!
-    /// - Partitions requests into bounded worker chunks (`<= 16` edges) passed to
-    ///   [`L0EdgeQuoter::probe_edge_batch`] so MDBX-backed quoters reuse ONE short-lived
-    ///   `MdbxBatchTx` per chunk (R-03 + R-29).
+    ///   submits bounded chunks (`<= 16` edges) onto `shared_flat_hot_pool()` (`mev-hot-*`,
+    ///   `ComputePriorityTier::CriticalCutover`, `ComputeStage::Cutover`) via `submit_flat_items`;
+    /// - When `is_hot_in_flight() == true` (or `!use_hot_pool_for_cutover`), submits bounded
+    ///   chunks onto `shared_flat_bulk_pool()` (`mev-bulk-*`,
+    ///   `ComputePriorityTier::BackgroundBulk`, `ComputeStage::Cutover`) so live hot frames are
+    ///   NEVER starved!
+    /// - Runtime `NeedsFullRebaseline` (`run_cold_start_multi_hop_pricing`) flows through this
+    ///   EXACT same unified flat path.
+    /// - Any transient `ReadOnlyMmap` seqlock collision returned by a chunk worker is retried
+    ///   strictly OUTSIDE compute workers via `mev_revm::shared_delayed_retry_queue()` (ZERO
+    ///   worker sleep!).
     fn execute_probe_requests<Q: L0EdgeQuoter + ?Sized>(
         &self,
         probe_requests: Vec<EdgeProbeRequest>,
@@ -4455,30 +4603,169 @@ impl L0PricingEngine {
             let outcomes = quoter.probe_edge_batch_typed(&probe_requests, clock);
             return probe_requests.into_iter().zip(outcomes).collect();
         }
-        let use_hot_pool = self.config.use_hot_pool_for_cutover && !is_hot_in_flight();
-        let n_threads = if use_hot_pool {
-            hot_pool_threads().max(1)
-        } else {
-            bulk_pool_threads().max(1)
+        let clock_ms = clock.now_unix_ms();
+        let Some(flat_exec) = quoter.prepare_flat_batch_executor(&probe_requests, clock_ms) else {
+            let outcomes = quoter.probe_edge_batch_typed(&probe_requests, clock);
+            return probe_requests.into_iter().zip(outcomes).collect();
         };
-        let chunk_size = (probe_requests.len() / (n_threads * 4)).clamp(1, 16);
-        let run_chunks = || {
-            let outcomes: Vec<Result<EdgeProbeResult, L0ProbeError>> = probe_requests
-                .par_chunks(chunk_size)
-                .flat_map(|chunk| {
-                    if is_hot_in_flight() {
-                        yield_if_hot_in_flight();
+        let use_hot_pool = self.config.use_hot_pool_for_cutover && !is_hot_in_flight();
+        let (pool, tier, label) = if use_hot_pool {
+            (
+                shared_flat_hot_pool(),
+                ComputePriorityTier::CriticalCutover,
+                "l0-cutover-probe-hot",
+            )
+        } else {
+            (
+                shared_flat_bulk_pool(),
+                ComputePriorityTier::BackgroundBulk,
+                "l0-cutover-probe-bulk",
+            )
+        };
+        Self::execute_flat_probe_chunks_on_pool(pool, tier, label, probe_requests, flat_exec)
+    }
+
+    /// Executes L0 probe chunks flatly on an explicit [`FlatComputePool`] via `submit_flat_items`
+    /// with deterministic input ordering and outer non-sleeping `DelayedRetryQueue` seqlock
+    /// retries (`C12.2C`).
+    pub(crate) fn execute_flat_probe_chunks_on_pool(
+        pool: &Arc<FlatComputePool>,
+        tier: ComputePriorityTier,
+        label: &'static str,
+        probe_requests: Vec<EdgeProbeRequest>,
+        flat_exec: FlatL0BatchExecutor,
+    ) -> Vec<(EdgeProbeRequest, Result<EdgeProbeResult, L0ProbeError>)> {
+        const MAX_SEQLOCK_RETRY_ROUNDS: usize = 7;
+        const SEQLOCK_BASE_DELAY_MS: u64 = 15;
+
+        if probe_requests.is_empty() {
+            return Vec::new();
+        }
+        let total = probe_requests.len();
+        let n_threads = pool.thread_count().max(1);
+        let chunk_size = (total / (n_threads * 4)).clamp(1, 16);
+
+        let mut chunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(total.div_ceil(chunk_size));
+        let mut start = 0usize;
+        while start < total {
+            let end = (start + chunk_size).min(total);
+            chunk_ranges.push((start, end));
+            start = end;
+        }
+
+        let reqs_arc = Arc::new(probe_requests);
+        let mut outcomes: Vec<Result<EdgeProbeResult, L0ProbeError>> = Vec::with_capacity(total);
+
+        if pool.is_current_thread_in_pool() {
+            // Zero-nesting inline fast-path when already inside the target flat pool.
+            for (s, e) in chunk_ranges {
+                outcomes.extend(flat_exec(&reqs_arc[s..e]));
+            }
+        } else {
+            let spec = FlatJobSpec::new(label, tier, ComputeStage::Cutover);
+            let reqs_for_work = Arc::clone(&reqs_arc);
+            let exec_for_work = Arc::clone(&flat_exec);
+            match pool.submit_flat_items(
+                spec,
+                chunk_ranges,
+                1,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                move |_chunk_idx, &(s, e)| exec_for_work(&reqs_for_work[s..e]),
+            ) {
+                Ok(out) => {
+                    for chunk_res in out.results.into_iter().flatten() {
+                        outcomes.extend(chunk_res);
                     }
-                    quoter.probe_edge_batch_typed(chunk, clock)
+                }
+                Err(pool_err) => {
+                    let err = L0ProbeError::FatalInfra(PricingStateError::Mdbx(format!(
+                        "flat_cutover_pool_error: {pool_err}"
+                    )));
+                    outcomes.resize_with(total, || Err(err.clone()));
+                }
+            }
+        }
+
+        while outcomes.len() < total {
+            outcomes.push(Err(L0ProbeError::FatalInfra(PricingStateError::Mdbx(
+                "flat_cutover_incomplete_chunk_output".to_string(),
+            ))));
+        }
+
+        // Outer non-sleeping seqlock delayed retry loop (STRICTLY outside compute workers!):
+        // retries only edges that hit transient `ReadOnlyMmap` seqlock collisions via
+        // `shared_delayed_retry_queue()`, keeping every `mev-hot-*` / `mev-bulk-*` worker free!
+        if !is_current_thread_in_any_flat_pool() {
+            let mut retry_indices: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, res)| match res {
+                    Err(L0ProbeError::RetryableInfra(PricingStateError::ConcurrentMutation(_))) => {
+                        Some(i)
+                    }
+                    Err(L0ProbeError::RetryableInfra(e))
+                        if super::state_backend::is_transient_mdbx_seqlock_error(
+                            &e.to_string(),
+                        ) =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
                 })
                 .collect();
-            probe_requests.into_iter().zip(outcomes).collect()
-        };
-        if use_hot_pool {
-            shared_hot_pool().install(run_chunks)
-        } else {
-            shared_bulk_pool().install(run_chunks)
+
+            for attempt in 1..=MAX_SEQLOCK_RETRY_ROUNDS {
+                if retry_indices.is_empty() {
+                    break;
+                }
+                let retry_reqs: Vec<EdgeProbeRequest> =
+                    retry_indices.iter().map(|&i| reqs_arc[i].clone()).collect();
+                let exec_retry = Arc::clone(&flat_exec);
+                let delay = Duration::from_millis(SEQLOCK_BASE_DELAY_MS * (attempt as u64));
+                let spec = FlatJobSpec::new("l0-cutover-seqlock-retry", tier, ComputeStage::Cutover);
+                match shared_delayed_retry_queue()
+                    .schedule_delayed_retry(
+                        Arc::clone(pool),
+                        spec,
+                        delay,
+                        Arc::new(AtomicBool::new(false)),
+                        move || exec_retry(&retry_reqs),
+                    )
+                    .wait()
+                {
+                    Ok(retry_outcomes) => {
+                        let mut next_retry = Vec::new();
+                        for (orig_idx, new_res) in retry_indices.into_iter().zip(retry_outcomes) {
+                            let still_seqlock = matches!(
+                                &new_res,
+                                Err(L0ProbeError::RetryableInfra(
+                                    PricingStateError::ConcurrentMutation(_)
+                                ))
+                            ) || matches!(
+                                &new_res,
+                                Err(L0ProbeError::RetryableInfra(e))
+                                    if super::state_backend::is_transient_mdbx_seqlock_error(
+                                        &e.to_string()
+                                    )
+                            );
+                            outcomes[orig_idx] = new_res;
+                            if still_seqlock {
+                                next_retry.push(orig_idx);
+                            }
+                        }
+                        retry_indices = next_retry;
+                    }
+                    Err(_) => break,
+                }
+            }
         }
+
+        let owned_reqs = match Arc::try_unwrap(reqs_arc) {
+            Ok(v) => v,
+            Err(arc) => (*arc).clone(),
+        };
+        owned_reqs.into_iter().zip(outcomes).collect()
     }
 
     /// Executes an incremental L0 pricing update for canonical block `input.header`.
@@ -5006,8 +5293,8 @@ mod tests {
         let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
 
         struct ThreadCaptureQuoter {
-            threads: Mutex<Vec<String>>,
-            batch_calls: std::sync::atomic::AtomicUsize,
+            threads: Arc<Mutex<Vec<String>>>,
+            batch_calls: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl L0EdgeQuoter for ThreadCaptureQuoter {
             fn probe_edge(
@@ -5038,6 +5325,36 @@ mod tests {
                 self.batch_calls
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 reqs.iter().map(|r| self.probe_edge(r, clock)).collect()
+            }
+
+            fn prepare_flat_batch_executor(
+                &self,
+                _reqs: &[EdgeProbeRequest],
+                _clock_ms: u64,
+            ) -> Option<FlatL0BatchExecutor> {
+                let threads = Arc::clone(&self.threads);
+                let batch_calls = Arc::clone(&self.batch_calls);
+                Some(Arc::new(move |chunk: &[EdgeProbeRequest]| {
+                    batch_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let name = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
+                    chunk
+                        .iter()
+                        .map(|req| {
+                            threads.lock().unwrap().push(name.clone());
+                            Ok(EdgeProbeResult {
+                                amount_in_raw: req.amount_in_raw,
+                                amount_out_raw: Some(req.amount_in_raw),
+                                amount_spent_raw: Some(req.amount_in_raw),
+                                evm_revert_observed: false,
+                                unsupported: false,
+                                disable_for_run: false,
+                            })
+                        })
+                        .collect()
+                }))
             }
         }
 
@@ -5104,10 +5421,10 @@ mod tests {
         );
         let clock = VirtualClock::new(1_798_200_100_000);
 
-        // 1. With `!is_hot_in_flight()`, cutover MUST run on `mev-hot-*` (4-core pool)!
+        // 1. With `!is_hot_in_flight()`, cutover MUST run on `mev-hot-*` via `FlatComputePool`!
         let q1 = ThreadCaptureQuoter {
-            threads: Mutex::new(Vec::new()),
-            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut touch = BlockTouchSet::default();
         touch.direct_public_legs.insert("e-weth-usdc".into());
@@ -5137,8 +5454,8 @@ mod tests {
             try_acquire_hot_pool_permit(HotPoolTier::HighPriority).expect("acquire HighPriority");
         assert!(is_hot_in_flight());
         let q2 = ThreadCaptureQuoter {
-            threads: Mutex::new(Vec::new()),
-            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let _ = engine
             .apply_block_update_checked(

@@ -25,9 +25,9 @@ use mev_contracts::{
     TelemetryAndJournal, WaveChannelKind, WaveSink,
 };
 use mev_graph_enum::unified::UnifiedEnumTable;
-use mev_revm::{
-    hot_pool_threads, shared_bulk_pool, shared_hot_pool, shared_hot_pool_dispatcher, HotPoolPermit,
-};
+use mev_revm::{hot_pool_threads, shared_hot_pool_dispatcher, HotPoolPermit};
+#[cfg(test)]
+use mev_revm::shared_hot_pool;
 use tokio::sync::Notify;
 
 use crate::pricing::{build_next_block_snapshot, BlockPricingInput, L0EdgeQuoter, L0PricingEngine};
@@ -2848,14 +2848,16 @@ fn execute_cutover_work(
                 .ok()
                 .map(Arc::new)
             };
-            // C11: During cutover (`!is_context_committed()`), old-block frames were just
-            // cancelled and all `mev-hot-*` cores are idle — use `shared_hot_pool()` instead of
-            // `shared_bulk_pool()`.
-            if !r2_overlay.is_context_committed() {
-                shared_hot_pool().install(build_table)
+            // C12.2C: During cutover (`!is_context_committed()`), old-block frames were just
+            // cancelled and all `mev-hot-*` cores are idle — dispatch flatly onto
+            // `shared_flat_hot_pool()` (`CriticalCutover`, `Cutover`); otherwise dispatch onto
+            // `shared_flat_bulk_pool()` (`BackgroundBulk`, `Cutover`), with ZERO Rayon pool spawn!
+            let table_hint = if !r2_overlay.is_context_committed() {
+                mev_revm::FlatExecHint::cutover()
             } else {
-                shared_bulk_pool().install(build_table)
-            }
+                mev_revm::FlatExecHint::bulk().with_stage(ComputeStage::Cutover)
+            };
+            mev_revm::with_flat_exec_hint(table_hint, build_table)
         } else {
             None
         };

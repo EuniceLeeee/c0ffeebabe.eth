@@ -20,10 +20,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
-use mev_contracts::{BlockHeaderSummary, RuntimeClock};
+use mev_contracts::{
+    BlockHeaderSummary, ComputePoolKind, ComputePriorityTier, ComputeStage, RuntimeClock,
+};
 use mev_revm::exec_facts::{DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP, ExecFact};
 use mev_revm::revm_types::{
     MISS_KIND_ACCOUNT, MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE,
@@ -33,10 +37,12 @@ use mev_revm::state_db::{
     L0Overlay, RethAccount, StateDbView, decode_compact_bytecode, encode_compact_bytecode,
 };
 use mev_revm::{
-    MdbxThreadPolicy, OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture,
-    RevmCoreInner, SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
-    assert_mdbx_ro_thread_allowed, is_hot_in_flight, shared_bulk_pool, shared_hot_pool,
-    yield_if_hot_in_flight,
+    DelayedRetryQueue, FlatComputePool, FlatJobSpec, MdbxThreadPolicy,
+    OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture, RevmCoreInner,
+    SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
+    assert_mdbx_ro_thread_allowed, is_current_thread_in_any_flat_pool,
+    is_current_thread_in_flat_pool_kind, is_hot_in_flight, shared_delayed_retry_queue,
+    shared_flat_bulk_pool, shared_flat_hot_pool, yield_if_hot_in_flight,
 };
 use mev_selector_vm::declarative_execution::{fast_balance_of_calldata, hex_to_bytes_strict};
 use mev_selector_vm::runtime::{
@@ -1467,42 +1473,65 @@ impl LiveMdbxStateBackend {
         self.pinned_block_hash
     }
 
-    /// Executes an MDBX read batch strictly inside `shared_bulk_pool()` (R-29), yielding before
-    /// execution whenever `HOT_IN_FLIGHT > 0` (R-03) and dropping RO txns between chunks.
+    /// Executes an MDBX read batch strictly inside `shared_flat_bulk_pool()` (`mev-bulk-*`, R-29),
+    /// using an inline fast-path when ALREADY executing inside a `FlatComputePool` worker (zero
+    /// nesting!) and yielding on `Bulk` workers whenever `HOT_IN_FLIGHT > 0` (R-03).
     pub fn run_on_bulk_pool<R, F>(&self, work: F) -> Result<R, PricingStateError>
     where
-        R: Send,
-        F: FnOnce(&Self) -> Result<R, PricingStateError> + Send,
+        R: Send + 'static,
+        F: FnOnce(&Self) -> Result<R, PricingStateError> + Send + 'static,
     {
-        // Fast path when already executing on an allowed `mev-bulk-*` / `mev-hot-*` Rayon worker
-        // (avoids 178k redundant `shared_bulk_pool().install` bounces during parallel cold-start!).
-        if assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok() {
-            if is_hot_in_flight() {
+        // Zero-nesting inline fast path when already inside an allowed `FlatComputePool` worker
+        // (`mev-bulk-*` / `mev-hot-*`, avoids redundant pool bounces during parallel cutover/cold-start).
+        if is_current_thread_in_any_flat_pool()
+            && assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok()
+        {
+            if is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk) && is_hot_in_flight() {
                 yield_if_hot_in_flight();
             }
             return work(self);
         }
         let backend = self.clone();
-        shared_bulk_pool().install(move || {
-            if is_hot_in_flight() {
-                yield_if_hot_in_flight();
-            }
-            assert_mdbx_ro_thread_allowed(backend.thread_policy)?;
-            work(&backend)
-        })
+        let spec = FlatJobSpec::new(
+            "l0-state-bulk-op",
+            ComputePriorityTier::BackgroundBulk,
+            ComputeStage::Cutover,
+        );
+        shared_flat_bulk_pool()
+            .run_single(spec, Arc::new(AtomicBool::new(false)), move || {
+                if is_hot_in_flight() {
+                    yield_if_hot_in_flight();
+                }
+                assert_mdbx_ro_thread_allowed(backend.thread_policy)?;
+                work(&backend)
+            })
+            .map_err(|e| PricingStateError::Mdbx(format!("flat_bulk_pool_error: {e}")))?
     }
 
-    /// Executes an MDBX read batch strictly inside `shared_hot_pool()` (R-29).
+    /// Executes an MDBX read batch strictly inside `shared_flat_hot_pool()` (`mev-hot-*`, R-29),
+    /// using an inline fast-path when ALREADY executing inside a `FlatComputePool::Hot` worker.
     pub fn run_on_hot_pool<R, F>(&self, work: F) -> Result<R, PricingStateError>
     where
-        R: Send,
-        F: FnOnce(&Self) -> Result<R, PricingStateError> + Send,
+        R: Send + 'static,
+        F: FnOnce(&Self) -> Result<R, PricingStateError> + Send + 'static,
     {
+        if is_current_thread_in_flat_pool_kind(ComputePoolKind::Hot)
+            && assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok()
+        {
+            return work(self);
+        }
         let backend = self.clone();
-        shared_hot_pool().install(move || {
-            assert_mdbx_ro_thread_allowed(backend.thread_policy)?;
-            work(&backend)
-        })
+        let spec = FlatJobSpec::new(
+            "l0-state-hot-op",
+            ComputePriorityTier::CriticalCutover,
+            ComputeStage::Cutover,
+        );
+        shared_flat_hot_pool()
+            .run_single(spec, Arc::new(AtomicBool::new(false)), move || {
+                assert_mdbx_ro_thread_allowed(backend.thread_policy)?;
+                work(&backend)
+            })
+            .map_err(|e| PricingStateError::Mdbx(format!("flat_hot_pool_error: {e}")))?
     }
 
     #[inline]
@@ -1758,10 +1787,104 @@ impl LiveMdbxStateBackend {
         }
     }
 
+    /// Executes ONE non-sleeping single-leg BotVM quote attempt on the current allowed pool
+    /// worker thread, dropping its `MdbxBatchTx` immediately before returning.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_quote_single_leg_once(
+        &self,
+        block: &RevmBlockContext,
+        executor: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+        calldata: &[u8],
+        gas_limit: Option<u64>,
+        clock: &(dyn RuntimeClock + Sync),
+    ) -> SingleAttemptOutcome<SingleLegQuoteOutcome> {
+        if let Err(policy_err) = assert_mdbx_ro_thread_allowed(self.thread_policy) {
+            return SingleAttemptOutcome::Fatal(PricingStateError::from(policy_err));
+        }
+        if is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk) && is_hot_in_flight() {
+            yield_if_hot_in_flight();
+        }
+        let l0 = L0Overlay::new();
+        let outcome = if self.cold_start_tip_following {
+            let (tip_hash, mode, batch_tx) = match self
+                .state_db
+                .open_verified_batch_tx_for_latest_tip()
+                .map_err(PricingStateError::from)
+            {
+                Ok(triple) => triple,
+                Err(e) => {
+                    let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                        || is_transient_mdbx_seqlock_error(&e.to_string());
+                    return if is_seqlock {
+                        SingleAttemptOutcome::SeqlockRetry(e)
+                    } else {
+                        SingleAttemptOutcome::Fatal(e)
+                    };
+                }
+            };
+            let block_cache = self.state_db.block_cache_for_verified_mode(tip_hash, &mode);
+            let view = self.state_db.view_with_verified_mode_tx_and_cache(
+                tip_hash,
+                mode,
+                &l0,
+                batch_tx.as_ref(),
+                block_cache,
+            );
+            self.quote_one_on_view(
+                &view, block, executor, token_in, token_out, amount_in, calldata, gas_limit, clock,
+            )
+        } else {
+            let (mode, batch_tx) = match self
+                .state_db
+                .open_verified_batch_tx_for_parent(self.pinned_block_hash)
+                .map_err(PricingStateError::from)
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                        || is_transient_mdbx_seqlock_error(&e.to_string());
+                    return if is_seqlock {
+                        SingleAttemptOutcome::SeqlockRetry(e)
+                    } else {
+                        SingleAttemptOutcome::Fatal(e)
+                    };
+                }
+            };
+            let block_cache = self
+                .state_db
+                .block_cache_for_verified_mode(self.pinned_block_hash, &mode);
+            let view = self.state_db.view_with_verified_mode_tx_and_cache(
+                self.pinned_block_hash,
+                mode,
+                &l0,
+                batch_tx.as_ref(),
+                block_cache,
+            );
+            self.quote_one_on_view(
+                &view, block, executor, token_in, token_out, amount_in, calldata, gas_limit, clock,
+            )
+        };
+
+        match outcome {
+            ViewQuoteAttempt::Done(out) => SingleAttemptOutcome::Done(out),
+            ViewQuoteAttempt::Fatal(e) => SingleAttemptOutcome::Fatal(e),
+            ViewQuoteAttempt::SeqlockRetry(e) => SingleAttemptOutcome::SeqlockRetry(e),
+        }
+    }
+
     /// Executes a single-leg BotVM `execSubscript` quote directly against pinned `StateDbView`
     /// with a scoped per-quote `MdbxBatchTx` strictly inside an allowed `mev-bulk-*` / `mev-hot-*`
-    /// pool thread (R-29 + R-03), cleanly retrying transient lock-free `ReadOnlyMmap` seqlock
-    /// collisions during live concurrent Reth block commits.
+    /// `FlatComputePool` worker (R-29 + R-03).
+    ///
+    /// **C12.2C Zero Compute-Worker Sleep**:
+    /// - The retry loop lives strictly OUTSIDE compute worker threads!
+    /// - Each single attempt executes on a worker leaf and immediately releases the worker thread.
+    /// - On transient `ReadOnlyMmap` seqlock collision, backoff retries (`15ms * attempt`) are
+    ///   scheduled through `mev_revm::shared_delayed_retry_queue()` so ZERO compute worker ever
+    ///   calls `std::thread::sleep`!
     #[allow(clippy::too_many_arguments)]
     pub fn quote_single_leg_botvm(
         &self,
@@ -1775,102 +1898,313 @@ impl LiveMdbxStateBackend {
         clock: &(dyn RuntimeClock + Sync),
     ) -> Result<SingleLegQuoteOutcome, PricingStateError> {
         const MAX_SEQLOCK_QUOTE_ATTEMPTS: usize = 8;
-        let block = block_ctx.clone();
-        let calldata = subscript_calldata.to_vec();
-        self.run_on_bulk_pool(|be| {
-            let mut last_err: Option<PricingStateError> = None;
-            for attempt in 0..MAX_SEQLOCK_QUOTE_ATTEMPTS {
-                let l0 = L0Overlay::new();
-                let outcome = if be.cold_start_tip_following {
-                    let (tip_hash, mode, batch_tx) = match be
-                        .state_db
-                        .open_verified_batch_tx_for_latest_tip()
-                        .map_err(PricingStateError::from)
-                    {
-                        Ok(triple) => triple,
-                        Err(e) => {
-                            let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
-                                || is_transient_mdbx_seqlock_error(&e.to_string());
-                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS && is_seqlock {
-                                last_err = Some(e);
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    15 * (attempt as u64 + 1),
-                                ));
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let block_cache = be
-                        .state_db
-                        .block_cache_for_verified_mode(tip_hash, &mode);
-                    let view = be.state_db.view_with_verified_mode_tx_and_cache(
-                        tip_hash,
-                        mode,
-                        &l0,
-                        batch_tx.as_ref(),
-                        block_cache,
-                    );
-                    be.quote_one_on_view(
-                        &view, &block, executor, token_in, token_out, amount_in, &calldata,
-                        gas_limit, clock,
-                    )
-                } else {
-                    let (mode, batch_tx) = match be
-                        .state_db
-                        .open_verified_batch_tx_for_parent(be.pinned_block_hash)
-                        .map_err(PricingStateError::from)
-                    {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
-                                || is_transient_mdbx_seqlock_error(&e.to_string());
-                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS && is_seqlock {
-                                last_err = Some(e);
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    15 * (attempt as u64 + 1),
-                                ));
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let block_cache = be
-                        .state_db
-                        .block_cache_for_verified_mode(be.pinned_block_hash, &mode);
-                    let view = be.state_db.view_with_verified_mode_tx_and_cache(
-                        be.pinned_block_hash,
-                        mode,
-                        &l0,
-                        batch_tx.as_ref(),
-                        block_cache,
-                    );
-                    be.quote_one_on_view(
-                        &view, &block, executor, token_in, token_out, amount_in, &calldata,
-                        gas_limit, clock,
-                    )
-                };
+        const SEQLOCK_BASE_BACKOFF_MS: u64 = 15;
 
-                match outcome {
-                    ViewQuoteAttempt::Done(out) => return Ok(out),
-                    ViewQuoteAttempt::Fatal(e) => return Err(e),
-                    ViewQuoteAttempt::SeqlockRetry(e) => {
+        // If ALREADY executing inside a `FlatComputePool` worker, run without nesting and
+        // NEVER sleep the compute worker (at most one immediate zero-sleep fresh-tx retry;
+        // any persistent seqlock collision returns `ConcurrentMutation` so the outer coordinator
+        // schedules delayed backoff via `DelayedRetryQueue` after releasing the worker!).
+        if is_current_thread_in_any_flat_pool()
+            && assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok()
+        {
+            let mut last_err = None;
+            for attempt in 0..2usize {
+                match self.attempt_quote_single_leg_once(
+                    block_ctx,
+                    executor,
+                    token_in,
+                    token_out,
+                    amount_in,
+                    subscript_calldata,
+                    gas_limit,
+                    clock,
+                ) {
+                    SingleAttemptOutcome::Done(out) => return Ok(out),
+                    SingleAttemptOutcome::Fatal(e) => return Err(e),
+                    SingleAttemptOutcome::SeqlockRetry(e) => {
                         last_err = Some(e);
-                        if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                15 * (attempt as u64 + 1),
-                            ));
-                            continue;
+                        if attempt == 0 {
+                            std::thread::yield_now();
                         }
                     }
                 }
             }
-            Err(last_err.unwrap_or_else(|| {
+            return Err(last_err.unwrap_or_else(|| {
                 PricingStateError::ConcurrentMutation(
-                    "seqlock retries exhausted during concurrent Reth MDBX write".to_string(),
+                    "seqlock retry deferred to outer DelayedRetryQueue".to_string(),
                 )
-            }))
-        })
+            }));
+        }
+
+        let block = block_ctx.clone();
+        let calldata = Arc::new(subscript_calldata.to_vec());
+        let spec = FlatJobSpec::new(
+            "l0-quote-single-leg",
+            ComputePriorityTier::BackgroundBulk,
+            ComputeStage::Cutover,
+        );
+        run_with_delayed_seqlock_retry(
+            shared_flat_bulk_pool(),
+            shared_delayed_retry_queue(),
+            spec,
+            MAX_SEQLOCK_QUOTE_ATTEMPTS,
+            Duration::from_millis(SEQLOCK_BASE_BACKOFF_MS),
+            |_attempt| {
+                let be = self.clone();
+                let blk = block.clone();
+                let cd = Arc::clone(&calldata);
+                let clock_ms = clock.now_unix_ms();
+                Box::new(move || {
+                    let fixed_clock = mev_contracts::VirtualClock::new(clock_ms);
+                    be.attempt_quote_single_leg_once(
+                        &blk,
+                        executor,
+                        token_in,
+                        token_out,
+                        amount_in,
+                        cd.as_slice(),
+                        gas_limit,
+                        &fixed_clock,
+                    )
+                })
+            },
+        )
+    }
+
+    /// Executes a non-sleeping single-pass worker batch over `items`, collecting any edges that
+    /// hit transient `ReadOnlyMmap` seqlock collisions into `seqlock_retry_indices` instead of
+    /// sleeping inside a compute worker thread (`C12.2C`).
+    #[allow(clippy::too_many_arguments)]
+    fn quote_batch_pass_no_sleep(
+        &self,
+        block: &RevmBlockContext,
+        executor: Address,
+        items: &[BatchSingleLegQuoteInput<'_>],
+        gas_limit: Option<u64>,
+        clock: &(dyn RuntimeClock + Sync),
+    ) -> (
+        Vec<Result<SingleLegQuoteOutcome, PricingStateError>>,
+        Vec<usize>,
+    ) {
+        if let Err(policy_err) = assert_mdbx_ro_thread_allowed(self.thread_policy) {
+            let err = PricingStateError::from(policy_err);
+            return (vec![Err(err); items.len()], Vec::new());
+        }
+        if is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk) && is_hot_in_flight() {
+            yield_if_hot_in_flight();
+        }
+        let mut results: Vec<Result<SingleLegQuoteOutcome, PricingStateError>> =
+            Vec::with_capacity(items.len());
+        let mut seqlock_retry_indices: Vec<usize> = Vec::new();
+
+        if self.cold_start_tip_following {
+            for (idx, item) in items.iter().enumerate() {
+                let outcome = match self.attempt_quote_single_leg_once(
+                    block,
+                    executor,
+                    item.token_in,
+                    item.token_out,
+                    item.amount_in,
+                    item.subscript_calldata,
+                    gas_limit,
+                    clock,
+                ) {
+                    SingleAttemptOutcome::Done(out) => Ok(out),
+                    SingleAttemptOutcome::Fatal(e) => Err(e),
+                    SingleAttemptOutcome::SeqlockRetry(_e) => {
+                        // One immediate zero-sleep fresh-tx retry before deferring outside worker.
+                        std::thread::yield_now();
+                        match self.attempt_quote_single_leg_once(
+                            block,
+                            executor,
+                            item.token_in,
+                            item.token_out,
+                            item.amount_in,
+                            item.subscript_calldata,
+                            gas_limit,
+                            clock,
+                        ) {
+                            SingleAttemptOutcome::Done(out) => Ok(out),
+                            SingleAttemptOutcome::Fatal(fe) => Err(fe),
+                            SingleAttemptOutcome::SeqlockRetry(se) => {
+                                seqlock_retry_indices.push(idx);
+                                Err(se)
+                            }
+                        }
+                    }
+                };
+                if let Err(ref err) = outcome {
+                    if err.is_infra_error() && !seqlock_retry_indices.last().is_some_and(|&i| i == idx)
+                    {
+                        let err_clone = err.clone();
+                        results.push(outcome);
+                        while results.len() < items.len() {
+                            results.push(Err(err_clone.clone()));
+                        }
+                        break;
+                    }
+                }
+                results.push(outcome);
+            }
+            return (results, seqlock_retry_indices);
+        }
+
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let l0 = L0Overlay::new();
+            let open_res = self
+                .state_db
+                .open_verified_batch_tx_for_parent(self.pinned_block_hash)
+                .map_err(PricingStateError::from);
+
+            let (mode, batch_tx) = match open_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                        || is_transient_mdbx_seqlock_error(&e.to_string());
+                    if is_seqlock {
+                        // Zero-sleep fresh-tx retry for item `idx`; if still seqlock, defer
+                        // cleanly to the outer coordinator / DelayedRetryQueue!
+                        let item = &items[idx];
+                        std::thread::yield_now();
+                        match self.attempt_quote_single_leg_once(
+                            block,
+                            executor,
+                            item.token_in,
+                            item.token_out,
+                            item.amount_in,
+                            item.subscript_calldata,
+                            gas_limit,
+                            clock,
+                        ) {
+                            SingleAttemptOutcome::Done(out) => {
+                                results.push(Ok(out));
+                                idx += 1;
+                                continue;
+                            }
+                            SingleAttemptOutcome::Fatal(fe) => {
+                                if fe.is_infra_error() {
+                                    while idx < items.len() {
+                                        results.push(Err(fe.clone()));
+                                        idx += 1;
+                                    }
+                                    break;
+                                }
+                                results.push(Err(fe));
+                                idx += 1;
+                                continue;
+                            }
+                            SingleAttemptOutcome::SeqlockRetry(se) => {
+                                seqlock_retry_indices.push(idx);
+                                results.push(Err(se));
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    while idx < items.len() {
+                        results.push(Err(e.clone()));
+                        idx += 1;
+                    }
+                    break;
+                }
+            };
+
+            let block_cache = self
+                .state_db
+                .block_cache_for_verified_mode(self.pinned_block_hash, &mode);
+            let view = self.state_db.view_with_verified_mode_tx_and_cache(
+                self.pinned_block_hash,
+                mode,
+                &l0,
+                batch_tx.as_ref(),
+                block_cache,
+            );
+
+            let mut hit_seqlock_err: Option<PricingStateError> = None;
+            let mut abort_batch_err: Option<PricingStateError> = None;
+            while idx < items.len() {
+                let item = &items[idx];
+                match self.quote_one_on_view(
+                    &view,
+                    block,
+                    executor,
+                    item.token_in,
+                    item.token_out,
+                    item.amount_in,
+                    item.subscript_calldata,
+                    gas_limit,
+                    clock,
+                ) {
+                    ViewQuoteAttempt::Done(out) => {
+                        results.push(Ok(out));
+                        idx += 1;
+                    }
+                    ViewQuoteAttempt::Fatal(e) => {
+                        if e.is_infra_error() {
+                            abort_batch_err = Some(e);
+                            break;
+                        }
+                        results.push(Err(e));
+                        idx += 1;
+                    }
+                    ViewQuoteAttempt::SeqlockRetry(se) => {
+                        hit_seqlock_err = Some(se);
+                        break;
+                    }
+                }
+            }
+            drop(view);
+            drop(batch_tx);
+
+            if let Some(batch_err) = abort_batch_err {
+                while idx < items.len() {
+                    results.push(Err(batch_err.clone()));
+                    idx += 1;
+                }
+                break;
+            }
+
+            if let Some(_seqlock_err) = hit_seqlock_err {
+                if idx < items.len() {
+                    // Drop the old tx and try ONE immediate zero-sleep fresh-tx retry; if still
+                    // colliding, record for outer DelayedRetryQueue without sleeping the worker!
+                    let item = &items[idx];
+                    std::thread::yield_now();
+                    match self.attempt_quote_single_leg_once(
+                        block,
+                        executor,
+                        item.token_in,
+                        item.token_out,
+                        item.amount_in,
+                        item.subscript_calldata,
+                        gas_limit,
+                        clock,
+                    ) {
+                        SingleAttemptOutcome::Done(out) => {
+                            results.push(Ok(out));
+                        }
+                        SingleAttemptOutcome::Fatal(fe) => {
+                            if fe.is_infra_error() {
+                                while idx < items.len() {
+                                    results.push(Err(fe.clone()));
+                                    idx += 1;
+                                }
+                                break;
+                            }
+                            results.push(Err(fe));
+                        }
+                        SingleAttemptOutcome::SeqlockRetry(se) => {
+                            seqlock_retry_indices.push(idx);
+                            results.push(Err(se));
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        (results, seqlock_retry_indices)
     }
 
     /// Executes a worker-local chunk of single-leg BotVM `execSubscript` quotes sharing ONE
@@ -1878,9 +2212,15 @@ impl LiveMdbxStateBackend {
     /// dropping the RO txn at chunk end (R-03 + R-29, eliminating 40k–60k per-SLOAD MDBX RO txn
     /// open/closes per block cutover!).
     ///
-    /// Any transient `ReadOnlyMmap` seqlock collision transparently falls back to
-    /// [`Self::quote_single_leg_botvm`] (with bounded backoff retries) for that edge and re-opens
-    /// a fresh `MdbxBatchTx` for remaining edges in the chunk.
+    /// **C12.2C Zero Compute-Worker Sleep**:
+    /// - When called from inside a compute worker chunk (`is_current_thread_in_any_flat_pool()`),
+    ///   executes inline WITHOUT sleeping and returns any unresolved `SeqlockRetry` as
+    ///   `Err(PricingStateError::ConcurrentMutation(_))` so the outer coordinator releases the
+    ///   worker and retries strictly through `DelayedRetryQueue`!
+    /// - When called from outside a compute worker, submits the batch pass onto
+    ///   `shared_flat_bulk_pool()`, immediately releases the worker, and retries any
+    ///   `seqlock_retry_indices` outside the worker via [`Self::quote_single_leg_botvm`]
+    ///   (`DelayedRetryQueue`).
     #[allow(clippy::too_many_arguments)]
     pub fn quote_single_leg_botvm_batch(
         &self,
@@ -1893,162 +2233,80 @@ impl LiveMdbxStateBackend {
         if items.is_empty() {
             return Vec::new();
         }
+        // Inline zero-sleep fast-path when ALREADY on a `FlatComputePool` worker thread
+        // (e.g., invoked per-chunk by `L0PricingEngine::execute_probe_requests`).
+        if is_current_thread_in_any_flat_pool()
+            && assert_mdbx_ro_thread_allowed(self.thread_policy).is_ok()
+        {
+            let (results, _deferred) =
+                self.quote_batch_pass_no_sleep(block_ctx, executor, items, gas_limit, clock);
+            return results;
+        }
+
+        // External caller path: run the shared-tx pass on `shared_flat_bulk_pool()`, release the
+        // worker immediately, then retry any seqlock-failed edges strictly OUTSIDE the worker via
+        // `quote_single_leg_botvm` (`DelayedRetryQueue`).
+        struct OwnedBatchQuoteItem {
+            token_in: Address,
+            token_out: Address,
+            amount_in: U256,
+            subscript_calldata: Vec<u8>,
+        }
+        let owned_items: Vec<OwnedBatchQuoteItem> = items
+            .iter()
+            .map(|it| OwnedBatchQuoteItem {
+                token_in: it.token_in,
+                token_out: it.token_out,
+                amount_in: it.amount_in,
+                subscript_calldata: it.subscript_calldata.to_vec(),
+            })
+            .collect();
         let block = block_ctx.clone();
-        match self.run_on_bulk_pool(|be| {
-            let mut results = Vec::with_capacity(items.len());
-            if be.cold_start_tip_following {
-                for item in items {
-                    results.push(be.quote_single_leg_botvm(
-                        &block,
-                        executor,
-                        item.token_in,
-                        item.token_out,
-                        item.amount_in,
-                        item.subscript_calldata,
-                        gas_limit,
-                        clock,
-                    ));
-                }
-                return Ok(results);
-            }
+        let clock_ms = clock.now_unix_ms();
 
-            let mut idx = 0usize;
-            while idx < items.len() {
-                let l0 = L0Overlay::new();
-                let open_res = be
-                    .state_db
-                    .open_verified_batch_tx_for_parent(be.pinned_block_hash)
-                    .map_err(PricingStateError::from);
+        let (mut results, seqlock_retry_indices) = match self.run_on_bulk_pool(move |be| {
+            let borrowed: Vec<BatchSingleLegQuoteInput<'_>> = owned_items
+                .iter()
+                .map(|it| BatchSingleLegQuoteInput {
+                    token_in: it.token_in,
+                    token_out: it.token_out,
+                    amount_in: it.amount_in,
+                    subscript_calldata: it.subscript_calldata.as_slice(),
+                })
+                .collect();
+            let fixed_clock = mev_contracts::VirtualClock::new(clock_ms);
+            Ok(be.quote_batch_pass_no_sleep(&block, executor, &borrowed, gas_limit, &fixed_clock))
+        }) {
+            Ok(pair) => pair,
+            Err(pool_err) => return vec![Err(pool_err); items.len()],
+        };
 
-                let (mode, batch_tx) = match open_res {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
-                            || is_transient_mdbx_seqlock_error(&e.to_string());
-                        if is_seqlock {
-                            let item = &items[idx];
-                            let single_res = be.quote_single_leg_botvm(
-                                &block,
-                                executor,
-                                item.token_in,
-                                item.token_out,
-                                item.amount_in,
-                                item.subscript_calldata,
-                                gas_limit,
-                                clock,
-                            );
-                            if let Err(ref single_err) = single_res {
-                                if single_err.is_infra_error() {
-                                    let err_clone = single_err.clone();
-                                    results.push(single_res);
-                                    idx += 1;
-                                    while idx < items.len() {
-                                        results.push(Err(err_clone.clone()));
-                                        idx += 1;
-                                    }
-                                    break;
-                                }
-                            }
-                            results.push(single_res);
-                            idx += 1;
-                            continue;
-                        }
-                        while idx < items.len() {
-                            results.push(Err(e.clone()));
-                            idx += 1;
-                        }
-                        break;
-                    }
-                };
-
-                let block_cache = be
-                    .state_db
-                    .block_cache_for_verified_mode(be.pinned_block_hash, &mode);
-                let view = be.state_db.view_with_verified_mode_tx_and_cache(
-                    be.pinned_block_hash,
-                    mode,
-                    &l0,
-                    batch_tx.as_ref(),
-                    block_cache,
-                );
-
-                let mut hit_seqlock = false;
-                let mut abort_batch_err: Option<PricingStateError> = None;
-                while idx < items.len() {
-                    let item = &items[idx];
-                    match be.quote_one_on_view(
-                        &view,
-                        &block,
-                        executor,
-                        item.token_in,
-                        item.token_out,
-                        item.amount_in,
-                        item.subscript_calldata,
-                        gas_limit,
-                        clock,
-                    ) {
-                        ViewQuoteAttempt::Done(out) => {
-                            results.push(Ok(out));
-                            idx += 1;
-                        }
-                        ViewQuoteAttempt::Fatal(e) => {
-                            if e.is_infra_error() {
-                                abort_batch_err = Some(e);
-                                break;
-                            }
-                            results.push(Err(e));
-                            idx += 1;
-                        }
-                        ViewQuoteAttempt::SeqlockRetry(_) => {
-                            hit_seqlock = true;
-                            break;
-                        }
-                    }
-                }
-                drop(view);
-                drop(batch_tx);
-
-                if let Some(batch_err) = abort_batch_err {
-                    while idx < items.len() {
-                        results.push(Err(batch_err.clone()));
-                        idx += 1;
+        for retry_idx in seqlock_retry_indices {
+            let item = &items[retry_idx];
+            let retry_res = self.quote_single_leg_botvm(
+                block_ctx,
+                executor,
+                item.token_in,
+                item.token_out,
+                item.amount_in,
+                item.subscript_calldata,
+                gas_limit,
+                clock,
+            );
+            if let Err(ref retry_err) = retry_res {
+                if retry_err.is_infra_error() {
+                    let err_clone = retry_err.clone();
+                    results[retry_idx] = retry_res;
+                    for slot in results.iter_mut().skip(retry_idx + 1) {
+                        *slot = Err(err_clone.clone());
                     }
                     break;
                 }
-
-                if hit_seqlock && idx < items.len() {
-                    let item = &items[idx];
-                    let single_res = be.quote_single_leg_botvm(
-                        &block,
-                        executor,
-                        item.token_in,
-                        item.token_out,
-                        item.amount_in,
-                        item.subscript_calldata,
-                        gas_limit,
-                        clock,
-                    );
-                    if let Err(ref single_err) = single_res {
-                        if single_err.is_infra_error() {
-                            let err_clone = single_err.clone();
-                            results.push(single_res);
-                            idx += 1;
-                            while idx < items.len() {
-                                results.push(Err(err_clone.clone()));
-                                idx += 1;
-                            }
-                            break;
-                        }
-                    }
-                    results.push(single_res);
-                    idx += 1;
-                }
             }
-            Ok(results)
-        }) {
-            Ok(results) => results,
-            Err(pool_err) => vec![Err(pool_err); items.len()],
+            results[retry_idx] = retry_res;
         }
+
+        results
     }
 
     /// Verifies R-29 thread discipline before touching `MdbxEnv`.
@@ -2059,6 +2317,84 @@ impl LiveMdbxStateBackend {
     pub fn state_db(&self) -> &Arc<StateDb> {
         &self.state_db
     }
+}
+
+/// Outcome of a single non-sleeping compute worker quote attempt (`C12.2C`).
+///
+/// The worker executes ONE attempt, drops its `MdbxBatchTx`, and immediately returns this
+/// outcome so backoff delays NEVER sleep inside a `mev-bulk-*` or `mev-hot-*` compute thread!
+#[derive(Debug)]
+pub(crate) enum SingleAttemptOutcome<T> {
+    Done(T),
+    Fatal(PricingStateError),
+    SeqlockRetry(PricingStateError),
+}
+
+/// Executes a bounded seqlock retry loop strictly OUTSIDE compute worker threads via
+/// [`DelayedRetryQueue`] (`C12.2C`):
+/// - Attempt `0` runs via `target_pool.run_single(...)`.
+/// - On `SingleAttemptOutcome::SeqlockRetry`, attempts `1..max_attempts` are scheduled via
+///   `retry_queue.schedule_delayed_retry(target_pool, spec, base_delay * attempt, ...)` so the
+///   compute worker thread is immediately released and NEVER sleeps during backoff!
+/// - Fatal errors return immediately without retrying.
+pub(crate) fn run_with_delayed_seqlock_retry<T, F>(
+    target_pool: &Arc<FlatComputePool>,
+    retry_queue: &Arc<DelayedRetryQueue>,
+    spec: FlatJobSpec,
+    max_attempts: usize,
+    base_delay: Duration,
+    mut make_attempt: F,
+) -> Result<T, PricingStateError>
+where
+    T: Send + 'static,
+    F: FnMut(usize) -> Box<dyn FnOnce() -> SingleAttemptOutcome<T> + Send + 'static>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err: Option<PricingStateError> = None;
+
+    // Defensive no-nesting guard: if ever invoked from inside `target_pool`, run attempt 0 inline
+    // without sleeping or nesting.
+    if target_pool.is_current_thread_in_pool() {
+        return match (make_attempt(0))() {
+            SingleAttemptOutcome::Done(v) => Ok(v),
+            SingleAttemptOutcome::Fatal(e) | SingleAttemptOutcome::SeqlockRetry(e) => Err(e),
+        };
+    }
+
+    for attempt in 0..attempts {
+        let work = make_attempt(attempt);
+        let outcome = if attempt == 0 {
+            target_pool
+                .run_single(spec.clone(), Arc::new(AtomicBool::new(false)), work)
+                .map_err(|e| PricingStateError::Mdbx(format!("flat_pool_error: {e}")))?
+        } else {
+            let delay = base_delay.saturating_mul(u32::try_from(attempt).unwrap_or(u32::MAX));
+            retry_queue
+                .schedule_delayed_retry(
+                    Arc::clone(target_pool),
+                    spec.clone(),
+                    delay,
+                    Arc::new(AtomicBool::new(false)),
+                    work,
+                )
+                .wait()
+                .map_err(|e| PricingStateError::Mdbx(format!("delayed_retry_error: {e}")))?
+        };
+
+        match outcome {
+            SingleAttemptOutcome::Done(val) => return Ok(val),
+            SingleAttemptOutcome::Fatal(e) => return Err(e),
+            SingleAttemptOutcome::SeqlockRetry(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        PricingStateError::ConcurrentMutation(
+            "seqlock retries exhausted during concurrent Reth MDBX write".to_string(),
+        )
+    }))
 }
 
 // ─── Block-Scoped Pool & Call Memoization Cache (`pool-state-cache.ts`) ────
@@ -2235,5 +2571,256 @@ mod tests {
         assert_eq!(cache.get_balance_slot(tok, holder), None);
         cache.insert_balance_slot(tok, holder, real);
         assert_eq!(cache.get_balance_slot(tok, holder), Some(real));
+    }
+
+    /// `C12.2C` mandatory regression test:
+    /// 1. Proves seqlock backoff retries execute strictly through [`DelayedRetryQueue`] OUTSIDE
+    ///    compute worker threads on a **1-thread (`BULK=1`)** [`FlatComputePool`]: while attempt 0
+    ///    hits `SeqlockRetry` and backs off for `45ms` in `DelayedRetryQueue`, an independent
+    ///    probe job submitted to the SAME `BULK=1` pool completes immediately (`< 25ms`) BEFORE
+    ///    attempt 1 fires — causally proving the sole compute worker NEVER slept!
+    /// 2. Proves `retry_queue.scheduled_count() == 2` and `executed_count() == 2` across 2
+    ///    seqlock collisions followed by success on attempt 2, with all attempts running strictly
+    ///    on `mev-bulk-0` (`MdbxThreadPolicy::StrictPoolOnly` allowed) and `nested_reject_count == 0`.
+    /// 3. Proves fatal errors abort immediately on attempt 0 without scheduling any delayed retry.
+    /// 4. Proves `LiveMdbxStateBackend::run_on_bulk_pool` & `run_on_hot_pool` execute on flat
+    ///    `mev-bulk-*` / `mev-hot-*` workers (with zero-nesting inline fast-path!).
+    /// 5. Source-level guard: ZERO `std::thread::sleep` / `shared_bulk_pool()` / `shared_hot_pool()`
+    ///    in production code of `pricing/state_backend.rs`!
+    #[test]
+    fn c12_2c_seqlock_retry_uses_delayed_queue_never_sleeps_compute_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Instant;
+
+        let bulk1 = FlatComputePool::new_custom("mev-bulk-", ComputePoolKind::Bulk, 1);
+        let retry_q = DelayedRetryQueue::new("mev-retry-c12-2c-test");
+
+        let attempt_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempt0_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let attempt_counter = Arc::new(AtomicUsize::new(0));
+
+        let bulk_for_retry = Arc::clone(&bulk1);
+        let rq_for_retry = Arc::clone(&retry_q);
+        let threads_for_retry = Arc::clone(&attempt_threads);
+        let a0_done_for_retry = Arc::clone(&attempt0_done);
+        let cnt_for_retry = Arc::clone(&attempt_counter);
+
+        // Run the retry coordinator on an external non-worker thread (`mev-coord-seqlock-test`).
+        let coord_handle = std::thread::Builder::new()
+            .name("mev-coord-seqlock-test".to_string())
+            .spawn(move || {
+                run_with_delayed_seqlock_retry(
+                    &bulk_for_retry,
+                    &rq_for_retry,
+                    FlatJobSpec::new(
+                        "c12-2c-seqlock-test",
+                        ComputePriorityTier::BackgroundBulk,
+                        ComputeStage::Cutover,
+                    ),
+                    5,
+                    Duration::from_millis(45),
+                    move |attempt| {
+                        let th = Arc::clone(&threads_for_retry);
+                        let a0 = Arc::clone(&a0_done_for_retry);
+                        let cnt = Arc::clone(&cnt_for_retry);
+                        Box::new(move || {
+                            let name = std::thread::current()
+                                .name()
+                                .unwrap_or("unnamed")
+                                .to_string();
+                            assert!(
+                                assert_mdbx_ro_thread_allowed(MdbxThreadPolicy::StrictPoolOnly)
+                                    .is_ok(),
+                                "seqlock attempt must run on StrictPoolOnly worker, got {name}"
+                            );
+                            th.lock().unwrap().push(name);
+                            let idx = cnt.fetch_add(1, Ordering::AcqRel);
+                            assert_eq!(idx, attempt);
+                            if attempt == 0 {
+                                {
+                                    let (m, cv) = &*a0;
+                                    *m.lock().unwrap() = true;
+                                    cv.notify_all();
+                                }
+                                SingleAttemptOutcome::SeqlockRetry(
+                                    PricingStateError::ConcurrentMutation(
+                                        "simulated seqlock collision #0".into(),
+                                    ),
+                                )
+                            } else if attempt == 1 {
+                                SingleAttemptOutcome::SeqlockRetry(
+                                    PricingStateError::ConcurrentMutation(
+                                        "simulated seqlock collision #1".into(),
+                                    ),
+                                )
+                            } else {
+                                SingleAttemptOutcome::Done(42_000u64)
+                            }
+                        })
+                    },
+                )
+            })
+            .expect("spawn coordinator thread");
+
+        // Wait until attempt 0 finishes and enters the 45ms DelayedRetryQueue backoff.
+        {
+            let (m, cv) = &*attempt0_done;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // IMMEDIATELY submit an independent job onto the SAME 1-thread `BULK=1` pool!
+        // If attempt 0 had slept inside the worker, this probe would block for >= 45ms!
+        let probe_t0 = Instant::now();
+        let probe_res = bulk1
+            .run_single(
+                FlatJobSpec::new(
+                    "c12-2c-worker-not-sleeping-probe",
+                    ComputePriorityTier::BackgroundBulk,
+                    ComputeStage::Cutover,
+                ),
+                Arc::new(AtomicBool::new(false)),
+                || {
+                    assert!(is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk));
+                    std::thread::current().name().unwrap_or("").to_string()
+                },
+            )
+            .expect("independent probe on BULK=1 must succeed without blocking on seqlock backoff");
+        let probe_elapsed = probe_t0.elapsed();
+        assert!(
+            probe_res.starts_with("mev-bulk-"),
+            "probe must run on mev-bulk-*, got {probe_res}"
+        );
+        assert!(
+            probe_elapsed < Duration::from_millis(35),
+            "BULK=1 worker MUST be immediately free during 45ms DelayedRetryQueue backoff (probe took {probe_elapsed:?})!"
+        );
+
+        let final_val = coord_handle
+            .join()
+            .expect("join coordinator")
+            .expect("attempt 2 must succeed after 2 delayed retries");
+        assert_eq!(final_val, 42_000u64);
+        assert_eq!(attempt_counter.load(Ordering::Acquire), 3);
+        assert_eq!(
+            retry_q.scheduled_count(),
+            2,
+            "exactly 2 retries (attempts 1 & 2) must be scheduled in DelayedRetryQueue"
+        );
+        assert_eq!(
+            retry_q.executed_count(),
+            2,
+            "both delayed retries must execute via DelayedRetryQueue"
+        );
+        assert_eq!(bulk1.nested_reject_count(), 0);
+        let ran_threads = attempt_threads.lock().unwrap().clone();
+        assert_eq!(ran_threads.len(), 3);
+        assert!(
+            ran_threads.iter().all(|n| n.starts_with("mev-bulk-")),
+            "all attempts must run on mev-bulk-* workers, got {ran_threads:?}"
+        );
+
+        // Fatal infra errors MUST abort on attempt 0 with ZERO delayed retries scheduled.
+        let sched_before_fatal = retry_q.scheduled_count();
+        let fatal_res: Result<u64, PricingStateError> = run_with_delayed_seqlock_retry(
+            &bulk1,
+            &retry_q,
+            FlatJobSpec::new(
+                "c12-2c-fatal-no-retry",
+                ComputePriorityTier::BackgroundBulk,
+                ComputeStage::Cutover,
+            ),
+            5,
+            Duration::from_millis(20),
+            |attempt| {
+                assert_eq!(attempt, 0, "fatal error must never schedule retry attempt");
+                Box::new(|| {
+                    SingleAttemptOutcome::Fatal(PricingStateError::DecodeError(
+                        "fatal decode".into(),
+                    ))
+                })
+            },
+        );
+        assert!(matches!(fatal_res, Err(PricingStateError::DecodeError(_))));
+        assert_eq!(retry_q.scheduled_count(), sched_before_fatal);
+
+        // Verify `LiveMdbxStateBackend::run_on_bulk_pool` & `run_on_hot_pool` run on flat pools
+        // and execute inline without nesting when already on a flat worker!
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let mem_db = Arc::new(StateDb::new_memory_only(
+            mev_revm::StateDbConfig::production_strict(),
+        ));
+        let backend = LiveMdbxStateBackend::new(mem_db, 100, B256::repeat_byte(0x11));
+        let (bulk_name, bulk_in_flat, bulk_nested_ok) = backend
+            .run_on_bulk_pool(|be| {
+                let inner = be.run_on_bulk_pool(|_| Ok(true))?;
+                Ok((
+                    std::thread::current().name().unwrap_or("").to_string(),
+                    is_current_thread_in_flat_pool_kind(ComputePoolKind::Bulk),
+                    inner,
+                ))
+            })
+            .expect("run_on_bulk_pool");
+        assert!(bulk_name.starts_with("mev-bulk-"));
+        assert!(bulk_in_flat);
+        assert!(bulk_nested_ok);
+
+        let (hot_name, hot_in_flat, hot_nested_ok) = backend
+            .run_on_hot_pool(|be| {
+                let inner = be.run_on_hot_pool(|_| Ok(true))?;
+                Ok((
+                    std::thread::current().name().unwrap_or("").to_string(),
+                    is_current_thread_in_flat_pool_kind(ComputePoolKind::Hot),
+                    inner,
+                ))
+            })
+            .expect("run_on_hot_pool");
+        assert!(hot_name.starts_with("mev-hot-"));
+        assert!(hot_in_flat);
+        assert!(hot_nested_ok);
+        assert_eq!(shared_flat_bulk_pool().nested_reject_count(), 0);
+        assert_eq!(shared_flat_hot_pool().nested_reject_count(), 0);
+
+        // Source-level guard: ZERO `std::thread::sleep`, `shared_bulk_pool()`, or `shared_hot_pool()`
+        // in production code of `pricing/state_backend.rs`!
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/pricing/state_backend.rs"),
+        )
+        .expect("read state_backend.rs");
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[cfg(test)]") && trimmed.contains("mod ") {
+                break;
+            }
+            if trimmed == "#[cfg(test)]" {
+                let next_mod = src
+                    .lines()
+                    .skip(idx + 1)
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+                    .is_some_and(|l| l.starts_with("mod "));
+                if next_mod {
+                    break;
+                }
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !trimmed.contains("thread::sleep"),
+                "forbidden thread::sleep in production state_backend.rs:{}: {trimmed}",
+                idx + 1
+            );
+            assert!(
+                !trimmed.contains("shared_bulk_pool()") && !trimmed.contains("shared_hot_pool()"),
+                "forbidden Rayon pool call in production state_backend.rs:{}: {trimmed}",
+                idx + 1
+            );
+        }
     }
 }

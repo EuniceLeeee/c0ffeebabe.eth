@@ -1550,32 +1550,41 @@ impl UnifiedEnumTable {
             }
         }
         let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let _merge_guard = guard.lock_effective_state_merge();
         let eff = loop {
-            let expected_arc = guard.load_effective_state_arc();
-            let prev = expected_arc
-                .as_ref()
-                .as_ref()
-                .filter(|e| e.base_revision == self.base_revision);
-            if let Some(existing) = prev {
-                if existing.allow_protocol_repeats || !allow_protocol_repeats {
-                    break Arc::clone(existing);
+            // Read current state and drop `self_heal_merge_lock` BEFORE submitting the build to
+            // `FlatComputePool` (zero lock-order / HOT=1 deadlock — `C12.2C`).
+            let (expected_arc, hub_tokens, prev_gen, prev_dis, prev_patched) = {
+                let _merge_guard = guard.lock_effective_state_merge();
+                let expected_arc = guard.load_effective_state_arc();
+                let prev = expected_arc
+                    .as_ref()
+                    .as_ref()
+                    .filter(|e| e.base_revision == self.base_revision);
+                if let Some(existing) = prev {
+                    if existing.allow_protocol_repeats || !allow_protocol_repeats {
+                        break Arc::clone(existing);
+                    }
                 }
-            }
-            let hub_tokens: Vec<u32> = prev
-                .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
-                .unwrap_or_else(|| self.token_id(&self.compiled.weth_address).into_iter().collect());
-            let (prev_gen, prev_dis, prev_patched) = match prev {
-                Some(e) => (
-                    e.generation,
-                    Arc::clone(&e.disabled_slots),
-                    Arc::clone(&e.patched_quotes),
-                ),
-                None => (
-                    0u64,
-                    Arc::new(FxHashSet::default()),
-                    Arc::new(FxHashMap::default()),
-                ),
+                let hub_tokens: Vec<u32> = prev
+                    .map(|e| e.closure_two_pool_core.hub_tokens().to_vec())
+                    .unwrap_or_else(|| {
+                        self.token_id(&self.compiled.weth_address)
+                            .into_iter()
+                            .collect()
+                    });
+                let (prev_gen, prev_dis, prev_patched) = match prev {
+                    Some(e) => (
+                        e.generation,
+                        Arc::clone(&e.disabled_slots),
+                        Arc::clone(&e.patched_quotes),
+                    ),
+                    None => (
+                        0u64,
+                        Arc::new(FxHashSet::default()),
+                        Arc::new(FxHashMap::default()),
+                    ),
+                };
+                (expected_arc, hub_tokens, prev_gen, prev_dis, prev_patched)
             };
             let rebuilt = Arc::new(FrozenClosureTable::build_with_self_heal_hot(
                 &guard,
@@ -1586,6 +1595,7 @@ impl UnifiedEnumTable {
                 &prev_patched,
                 true,
             )?);
+            let _merge_guard = guard.lock_effective_state_merge();
             let candidate = Arc::new(EffectiveClosureState::new(
                 prev_gen.wrapping_add(1),
                 self.base_revision,
