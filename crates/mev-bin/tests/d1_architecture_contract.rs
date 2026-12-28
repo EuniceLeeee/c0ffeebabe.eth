@@ -523,6 +523,27 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
             && !boot_joined.contains("disabled_prefix_edges"),
         "C12.3C Fix B lock-out: bootstrap.rs MUST NOT scan cumulative 134k disabled_edge_ids in build_commit_meta_for_snapshot or IncrementalPrefixCacheState"
     );
+    // C12.3C-2 P5 incremental enum-table cutover lock-out guards (`bootstrap.rs` + `searcher_core.rs`):
+    assert!(
+        boot_joined.contains("UnifiedEnumTable::rebuild_next_block_from_prev(")
+            && boot_joined.contains("committed_enum_table")
+            && boot_joined.contains("pending_enum_table")
+            && boot_joined.contains("fn prepare_snapshot_enum_table(")
+            && boot_joined.contains("fn on_snapshot_discarded("),
+        "C12.3C-2 P5 lock-out: ProductionBlockPricer in bootstrap.rs must wire committed-vs-pending UnifiedEnumTable::rebuild_next_block_from_prev via prepare_snapshot_enum_table and on_snapshot_discarded"
+    );
+    let searcher_core_joined: String =
+        production_code_lines(&root.join("crates/mev-core/src/searcher_core.rs"))
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(
+        searcher_core_joined.contains("prepare_snapshot_enum_table(")
+            && searcher_core_joined.contains("UnifiedEnumTable::rebuild_next_block_from_prev(")
+            && searcher_core_joined.contains("on_snapshot_discarded("),
+        "C12.3C-2 P5 lock-out: searcher_core.rs must invoke BlockHeadPricer::prepare_snapshot_enum_table, P5 rebuild_next_block_from_prev fallback, and on_snapshot_discarded on superseded/rejected cutovers"
+    );
     let compute_pool_joined: String =
         production_code_lines(&root.join("crates/mev-revm/src/compute_pool.rs"))
             .iter()

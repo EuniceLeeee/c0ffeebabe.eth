@@ -282,11 +282,16 @@ def quantile(sorted_vals, q):
 
 def load_frames(run_dir):
     """
-    Indexes evaluated frames by `(stream, target_block, seq)` from `state-stream-frames*.jsonl`
-    and supplements latency metrics from `live.log` (tolerating any unknown future fields).
+    Indexes evaluated frames by `(stream, target_block, seq)` from `state-stream-frames*.jsonl`,
+    merges authoritative settled profits/routes from `state-stream-shadow.jsonl` when present,
+    and supplements latency & C12.3C-2 FirstEmit metrics from `live.log` (tolerating any unknown
+    or absent future fields across C12.1.1 baseline and C12.3C-2 candidate).
     """
     frames = {}
     latencies_ms = []
+    first_e2e_ms = []
+    wave_upgrades_sum = 0
+    preempted_after_emit_saved = 0
 
     seg_paths = sorted(glob.glob(os.path.join(run_dir, "state-stream-frames*.jsonl")))
     for path in seg_paths:
@@ -381,6 +386,47 @@ def load_frames(run_dir):
                     "total_ms": total_ms,
                 }
 
+    # Merge authoritative settled wave gross/net/route from `state-stream-shadow.jsonl` when present
+    # (emitted identically by both C12.1.1 baseline and C12.3C-2 candidate for accepted waves).
+    shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
+    if os.path.isfile(shadow_path):
+        with open(shadow_path, "r", encoding="utf-8", errors="replace") as sf:
+            for line in sf:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("accepted") is False:
+                    continue
+                stream = rec.get("streamName") or rec.get("stream")
+                seq = rec.get("snapshotSeq")
+                if seq is None:
+                    seq = rec.get("seq")
+                target_block = rec.get("targetBlock")
+                if not stream or seq is None or target_block is None:
+                    continue
+                key = (str(stream), int(target_block), int(seq))
+                gross_wei = parse_int_wei(
+                    rec.get("grossProfitWeth")
+                    or rec.get("grossProfitRaw")
+                    or rec.get("grossProfitWei")
+                )
+                net_wei = parse_int_wei(rec.get("netProfitWei") or rec.get("netWei"))
+                edge_ids = rec.get("edgeIds") or []
+                route = "->".join(str(x) for x in edge_ids) if isinstance(edge_ids, list) else str(edge_ids or "")
+                existing = frames.get(key)
+                eval_ms = parse_float(rec.get("evalMs"))
+                frames[key] = {
+                    "profitable": True,
+                    "route": route or (existing["route"] if existing else ""),
+                    "best_gross_wei": gross_wei if gross_wei > 0 else (existing["best_gross_wei"] if existing else 0),
+                    "net_wei": net_wei if net_wei > 0 else (existing["net_wei"] if existing else 0),
+                    "total_ms": existing["total_ms"] if (existing and existing["total_ms"] is not None) else eval_ms,
+                }
+
     # Supplement from live.log `[searcher/state-stream]` / `[searcher/eval]` lines if present
     live_log = os.path.join(run_dir, "live.log")
     kv_re = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
@@ -404,19 +450,46 @@ def load_frames(run_dir):
                 total_ms = parse_float(total_raw)
                 if total_ms is not None:
                     latencies_ms.append(total_ms)
+                fwh_raw = kv.get("firstWaveHop")
+                fe2e_raw = kv.get("firstE2eUs")
+                fwh = int(fwh_raw) if (fwh_raw is not None and fwh_raw.isdigit()) else 0
+                fe2e_us = int(fe2e_raw) if (fe2e_raw is not None and fe2e_raw.isdigit()) else None
+                if fwh > 0 and fe2e_us is not None:
+                    first_e2e_ms.append(fe2e_us / 1000.0)
+                elif fe2e_us is not None and fe2e_us > 0:
+                    first_e2e_ms.append(fe2e_us / 1000.0)
+                wu_raw = kv.get("waveUpgrades")
+                if wu_raw is not None and wu_raw.isdigit():
+                    wave_upgrades_sum += int(wu_raw)
+                pae_raw = (kv.get("preemptedAfterEmit") or "").strip().lower()
+                if pae_raw in ("1", "true", "yes"):
+                    preempted_after_emit_saved += 1
+                gross = parse_int_wei(
+                    kv.get("bestGross") or kv.get("grossWei") or kv.get("bestGrossWei")
+                )
+                net = parse_int_wei(kv.get("netWei") or kv.get("netProfitWei"))
+                outcome_str = kv.get("outcome", "")
                 if key not in frames:
-                    gross = parse_int_wei(kv.get("grossWei") or kv.get("bestGrossWei"))
-                    net = parse_int_wei(kv.get("netWei") or kv.get("netProfitWei"))
                     frames[key] = {
-                        "profitable": gross > 0 and net > 0,
+                        "profitable": (outcome_str == "profitable_opportunity") or (gross > 0 and net > 0),
                         "route": kv.get("route", ""),
                         "best_gross_wei": gross,
                         "net_wei": net,
                         "total_ms": total_ms,
                     }
+                else:
+                    if frames[key]["best_gross_wei"] == 0 and gross > 0:
+                        frames[key]["best_gross_wei"] = gross
+                    if outcome_str == "profitable_opportunity":
+                        frames[key]["profitable"] = True
 
     latencies_ms.sort()
-    return frames, latencies_ms
+    first_e2e_ms.sort()
+    return frames, latencies_ms, {
+        "first_e2e_ms": first_e2e_ms,
+        "wave_upgrades_sum": wave_upgrades_sum,
+        "preempted_after_emit_saved": preempted_after_emit_saved,
+    }
 
 
 with open(base_metrics_path, "r", encoding="utf-8") as f:
@@ -424,8 +497,8 @@ with open(base_metrics_path, "r", encoding="utf-8") as f:
 with open(cand_metrics_path, "r", encoding="utf-8") as f:
     cand_proc = json.load(f)
 
-base_frames, base_lats = load_frames(base_dir)
-cand_frames, cand_lats = load_frames(cand_dir)
+base_frames, base_lats, base_fe = load_frames(base_dir)
+cand_frames, cand_lats, cand_fe = load_frames(cand_dir)
 
 all_keys = sorted(set(base_frames.keys()) | set(cand_frames.keys()))
 diff_frames = []
@@ -476,6 +549,17 @@ print(f"cpu_time:           {fmt_delta(base_proc['cpu_total_sec'], cand_proc['cp
 print(
     f"max_rss_kb:         baseline={base_proc['max_rss_kb']} candidate={cand_proc['max_rss_kb']} delta={cand_proc['max_rss_kb'] - base_proc['max_rss_kb']:+d}"
 )
+if base_fe["first_e2e_ms"] or cand_fe["first_e2e_ms"]:
+    b_p50 = f"{quantile(base_fe['first_e2e_ms'], 0.50):.3f}ms" if base_fe["first_e2e_ms"] else "n/a"
+    c_p50 = f"{quantile(cand_fe['first_e2e_ms'], 0.50):.3f}ms" if cand_fe["first_e2e_ms"] else "n/a"
+    b_p90 = f"{quantile(base_fe['first_e2e_ms'], 0.90):.3f}ms" if base_fe["first_e2e_ms"] else "n/a"
+    c_p90 = f"{quantile(cand_fe['first_e2e_ms'], 0.90):.3f}ms" if cand_fe["first_e2e_ms"] else "n/a"
+    print(f"first_e2e_p50:      baseline={b_p50} candidate={c_p50}")
+    print(f"first_e2e_p90:      baseline={b_p90} candidate={c_p90}")
+    print(
+        f"wave_upgrades:      baseline={base_fe['wave_upgrades_sum']} candidate={cand_fe['wave_upgrades_sum']} "
+        f"| preempted_after_emit_saved: baseline={base_fe['preempted_after_emit_saved']} candidate={cand_fe['preempted_after_emit_saved']}"
+    )
 
 if diff_frames:
     print("\n--- Diff Frames Only ---")

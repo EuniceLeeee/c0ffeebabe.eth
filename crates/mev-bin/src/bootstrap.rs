@@ -82,6 +82,7 @@ use mev_core::telemetry::{
 use mev_core::touch::{
     is_evm_precompile_address, BlockTouchSet, LogScopeKind, RawEthLog, TouchIndex,
 };
+use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::exec_facts::{BATCH_PROBE_MAGIC, DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP};
 use mev_revm::revm_core::{bulk_pool_threads, hot_pool_threads, RevmCoreInner};
 use mev_revm::revm_types::{
@@ -9330,13 +9331,23 @@ impl ColdProbeCompiler for SingleFlightBulkColdProbeCompiler {
     }
 }
 
+#[derive(Clone)]
+struct PendingEnumTableCandidate {
+    block_hash: B256,
+    graph_generation: u64,
+    table: Arc<UnifiedEnumTable>,
+}
+
 /// Real Stage 2 production [`BlockHeadPricer`] wrapping [`L0EngineBlockPricer`] +
 /// [`L0PricingEngine`] with:
 /// - frozen `0.02 WETH` (`20_000_000_000_000_000` wei) reference input;
 /// - strict blockHash-pinned loopback Reth `eth_getLogs` (`P0-04`) on dedicated RPC runtime (`P1-03`);
 /// - sequential catch-up (`<= 16` blocks) + TRUE full fresh cold-start rebuild (`P0-03`, ZERO fake
 ///   re-anchoring of stale quotes onto a new block hash!);
-/// - atomic per-block PropAMM R2 probe table refresh via `ProbeCommitPolicy::ReplaceAll` (`P0-05`).
+/// - atomic per-block PropAMM R2 probe table refresh via `ProbeCommitPolicy::ReplaceAll` (`P0-05`);
+/// - `C12.3C-2` `P5` incremental `UnifiedEnumTable::rebuild_next_block_from_prev` block cutover
+///   anchored strictly to the last committed table (`committed_enum_table`, updated ONLY in
+///   `on_snapshot_committed`).
 pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQuoter> {
     entry_mode: EntryMode,
     inner: L0EngineBlockPricer<Q>,
@@ -9353,6 +9364,23 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     offline_headers_by_hash: HashMap<B256, BlockHeaderSummary>,
     probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
+    /// Last actually committed `UnifiedEnumTable` baseline (`C12.3C-2` `P5`), updated STRICTLY
+    /// inside [`BlockHeadPricer::on_snapshot_committed`] (NEVER overwritten by an uncommitted or
+    /// superseded cutover!). Shares the exact same `Arc` as `R2OverlayCoordinator::prebuilt_enum_table`
+    /// so steady-state RAM remains strictly 1 active table.
+    committed_enum_table: Option<Arc<UnifiedEnumTable>>,
+    /// Uncommitted candidate `UnifiedEnumTable` built for the in-flight cutover; promoted into
+    /// `committed_enum_table` only when `on_snapshot_committed` confirms `(block_hash, graph_generation)`,
+    /// and dropped immediately on `on_snapshot_discarded` or before the next build.
+    pending_enum_table: Option<PendingEnumTableCandidate>,
+    /// Set during `execute_full_cold_start_rebaseline` so the subsequent
+    /// `prepare_snapshot_enum_table` forces a full `UnifiedEnumTable::from_block_snapshot` build.
+    pending_force_full_enum_rebuild: bool,
+    /// Count of `P5` `UnifiedEnumTable::rebuild_next_block_from_prev` incremental cutovers executed.
+    p5_incremental_enum_rebuilds_total: u64,
+    /// Count of full `UnifiedEnumTable::from_block_snapshot` builds executed (first block, fallback,
+    /// mismatched topology reorg, or forced rebaseline).
+    p5_full_enum_rebuilds_total: u64,
     telemetry: Arc<UnifiedTelemetrySink>,
     tape_recorder: Option<Arc<StateDbReadRecorder>>,
     tape_logs_writer: Option<Arc<TapeLogsWriter>>,
@@ -9392,6 +9420,125 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
     ) -> Self {
         self.first_block_ready_gate = Some((gate, clock));
         self
+    }
+
+    /// Number of `C12.3C-2` `P5` `UnifiedEnumTable::rebuild_next_block_from_prev` incremental
+    /// cutovers executed by this pricer.
+    #[allow(dead_code)]
+    pub fn p5_incremental_enum_rebuilds_total(&self) -> u64 {
+        self.p5_incremental_enum_rebuilds_total
+    }
+
+    /// Number of full `UnifiedEnumTable::from_block_snapshot` builds executed by this pricer
+    /// (first block, forced rebaseline, mismatched topology reorg, or safe error fallback).
+    #[allow(dead_code)]
+    pub fn p5_full_enum_rebuilds_total(&self) -> u64 {
+        self.p5_full_enum_rebuilds_total
+    }
+
+    /// Returns the last actually committed `Arc<UnifiedEnumTable>` baseline (updated strictly in
+    /// `on_snapshot_committed`).
+    #[allow(dead_code)]
+    pub fn committed_enum_table(&self) -> Option<Arc<UnifiedEnumTable>> {
+        self.committed_enum_table.as_ref().map(Arc::clone)
+    }
+
+    /// Builds the per-block [`UnifiedEnumTable`] for `next_snapshot` using `C12.3C-2` `P5`
+    /// [`UnifiedEnumTable::rebuild_next_block_from_prev`] whenever `self.committed_enum_table`
+    /// exists, shares the exact same `Arc<StaticTopology>` (`Arc::ptr_eq`), and
+    /// `!force_full_rebuild`; otherwise falls back safely to full
+    /// [`UnifiedEnumTable::from_block_snapshot`].
+    ///
+    /// Preserves `C12.0` candidate-vs-committed baseline safety: stores the result strictly in
+    /// `self.pending_enum_table` (dropping any prior uncommitted candidate first so transient RAM
+    /// stays bounded) and NEVER mutates `self.committed_enum_table` until
+    /// [`BlockHeadPricer::on_snapshot_committed`] confirms `(block_hash, graph_generation)`.
+    pub fn prepare_snapshot_enum_table_with_force_rebuild(
+        &mut self,
+        next_snapshot: &BlockSnapshot,
+        allow_protocol_repeats: bool,
+        force_full_rebuild: bool,
+    ) -> Result<Arc<UnifiedEnumTable>, String> {
+        // Drop any prior uncommitted candidate BEFORE allocating the next table so steady-state
+        // memory stays strictly 1 table (and transient peak never exceeds 2).
+        self.pending_enum_table = None;
+
+        let enum_t0 = std::time::Instant::now();
+        let can_use_p5_incremental = !force_full_rebuild
+            && self.committed_enum_table.as_ref().is_some_and(|prev| {
+                prev.weth_address() == WETH_ADDRESS
+                    && prev
+                        .static_topology()
+                        .is_some_and(|topo| Arc::ptr_eq(topo, &next_snapshot.static_topology))
+            });
+
+        let (table, used_p5_incremental) = if can_use_p5_incremental {
+            let prev_table = self
+                .committed_enum_table
+                .as_ref()
+                .expect("checked committed_enum_table is_some");
+            match UnifiedEnumTable::rebuild_next_block_from_prev(
+                prev_table.as_ref(),
+                next_snapshot,
+                allow_protocol_repeats,
+            ) {
+                Ok(rebuilt) => {
+                    self.p5_incremental_enum_rebuilds_total =
+                        self.p5_incremental_enum_rebuilds_total.saturating_add(1);
+                    (Arc::new(rebuilt), true)
+                }
+                Err(err) => {
+                    let _ = self.telemetry.emit_live_log_line(&format!(
+                        "[searcher/enum-cutover] WARN p5 rebuild_next_block_from_prev fallback block={} hash={:#x}: {err}",
+                        next_snapshot.block_number, next_snapshot.block_hash
+                    ));
+                    let full = UnifiedEnumTable::from_block_snapshot(
+                        next_snapshot,
+                        WETH_ADDRESS,
+                        allow_protocol_repeats,
+                    )?;
+                    self.p5_full_enum_rebuilds_total =
+                        self.p5_full_enum_rebuilds_total.saturating_add(1);
+                    (Arc::new(full), false)
+                }
+            }
+        } else {
+            let full = UnifiedEnumTable::from_block_snapshot(
+                next_snapshot,
+                WETH_ADDRESS,
+                allow_protocol_repeats,
+            )?;
+            self.p5_full_enum_rebuilds_total =
+                self.p5_full_enum_rebuilds_total.saturating_add(1);
+            (Arc::new(full), false)
+        };
+
+        let enum_us = u64::try_from(enum_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if let Some(ref mut segs) = self.last_cutover_segments {
+            if segs.block_number == next_snapshot.block_number {
+                segs.enum_table_us = enum_us;
+            }
+        }
+        let mode_label = if used_p5_incremental {
+            "p5-incremental"
+        } else {
+            "full-rebuild"
+        };
+        let _ = self.telemetry.emit_live_log_line(&format!(
+            "[searcher/enum-cutover] block={} mode={} enumTableUs={} incrementalTotal={} fullTotal={}",
+            next_snapshot.block_number,
+            mode_label,
+            enum_us,
+            self.p5_incremental_enum_rebuilds_total,
+            self.p5_full_enum_rebuilds_total,
+        ));
+
+        self.pending_enum_table = Some(PendingEnumTableCandidate {
+            block_hash: next_snapshot.block_hash,
+            graph_generation: next_snapshot.graph_generation,
+            table: Arc::clone(&table),
+        });
+        Ok(table)
     }
 
     /// Bounded live wait (`<= 2.5s`, adaptive `1/2/5 ms` backoff strictly inside
@@ -9725,6 +9872,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             .total_repriced_edges
             .saturating_add(repriced_edge_count);
 
+        self.pending_force_full_enum_rebuild = true;
         let commit_meta = self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), true);
         let _ = self.telemetry.emit_live_log_line(&format!(
             "[searcher/l0-rebaseline] full cold-start rebuild block={} hash={:#x} quotedEdges={} hops={} reason={}",
@@ -9799,6 +9947,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         req: &HeadPricingRequest<'_>,
         clock: &dyn RuntimeClock,
     ) -> Result<HeadPricingResult, String> {
+        // Drop any uncommitted candidate from an earlier superseded/aborted cutover immediately
+        // before L0 pricing starts (`committed_enum_table` remains strictly untouched!).
+        self.pending_enum_table = None;
+        self.pending_force_full_enum_rebuild = false;
+
         let mut segs = CutoverSegmentTimings {
             block_number: req.header.number,
             ..CutoverSegmentTimings::default()
@@ -10129,15 +10282,38 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         Ok(res)
     }
 
+    fn prepare_snapshot_enum_table(
+        &mut self,
+        next_snapshot: &BlockSnapshot,
+        allow_protocol_repeats: bool,
+    ) -> Option<Result<Arc<UnifiedEnumTable>, String>> {
+        let force_full = std::mem::replace(&mut self.pending_force_full_enum_rebuild, false);
+        Some(self.prepare_snapshot_enum_table_with_force_rebuild(
+            next_snapshot,
+            allow_protocol_repeats,
+            force_full,
+        ))
+    }
+
     fn on_snapshot_committed(&mut self, block_hash: B256, graph_generation: u64) {
         if let Some(ref mgr) = self.probe_manager {
             mgr.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .confirm_snapshot_committed(block_hash, graph_generation);
         }
+        if let Some(cand) = self.pending_enum_table.take() {
+            if cand.block_hash == block_hash && cand.graph_generation == graph_generation {
+                self.committed_enum_table = Some(cand.table);
+            }
+        }
         if let Some((ref gate, ref clock)) = self.first_block_ready_gate {
             gate.mark_ready(clock.as_ref());
         }
+    }
+
+    fn on_snapshot_discarded(&mut self) {
+        self.pending_enum_table = None;
+        self.pending_force_full_enum_rebuild = false;
     }
 
     fn last_cutover_segment_timings(&self) -> Option<CutoverSegmentTimings> {
@@ -11149,6 +11325,11 @@ fn build_production_block_pricer(
         replay_deltas_by_block,
         offline_headers_by_hash,
         probe_manager,
+        committed_enum_table: None,
+        pending_enum_table: None,
+        pending_force_full_enum_rebuild: false,
+        p5_incremental_enum_rebuilds_total: 0,
+        p5_full_enum_rebuilds_total: 0,
         telemetry: Arc::clone(&boot.telemetry),
         tape_recorder: shared_revm.tape_recorder.clone(),
         tape_logs_writer,
@@ -13098,6 +13279,11 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             offline_headers_by_hash: HashMap::new(),
             probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
             telemetry,
             tape_recorder: None,
             tape_logs_writer: None,
@@ -17067,6 +17253,11 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             offline_headers_by_hash: HashMap::new(),
             probe_manager: Some(Arc::clone(&probe_mgr_arc)),
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
             telemetry,
             tape_recorder: None,
             tape_logs_writer: None,
@@ -17679,6 +17870,11 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             offline_headers_by_hash: HashMap::new(),
             probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
             telemetry,
             tape_recorder: None,
             tape_logs_writer: None,
@@ -20297,5 +20493,561 @@ mod tests {
             inc_elapsed.as_micros().saturating_mul(5) < full_elapsed.as_micros(),
             "incremental delta refresh must be dramatically (>=5x) faster than full rebuild: inc={inc_elapsed:?} vs full={full_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn c12_3c_cutover_uses_p5_rebuild_next_block_from_prev_bit_identical_to_full_build() {
+        let usdc = Address::repeat_byte(0xa1);
+        let dai = Address::repeat_byte(0xa2);
+        let wbtc = Address::repeat_byte(0xa3);
+        let p1 = Address::repeat_byte(0x11);
+        let p2 = Address::repeat_byte(0x12);
+        let p3 = Address::repeat_byte(0x13);
+        let p4 = Address::repeat_byte(0x14);
+        let p5 = Address::repeat_byte(0x15);
+        let p6 = Address::repeat_byte(0x16);
+
+        let build_edges = || {
+            vec![
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:weth->usdc:1".into(),
+                    pool_address: p1,
+                    instance_key: format!("v2:{p1:#x}"),
+                    token_in: WETH_ADDRESS,
+                    token_out: usdc,
+                    state_resource_key: format!("pool:{p1:#x}"),
+                    conflict_resources: vec![format!("pool:{p1:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:usdc->dai:2".into(),
+                    pool_address: p2,
+                    instance_key: format!("v2:{p2:#x}"),
+                    token_in: usdc,
+                    token_out: dai,
+                    state_resource_key: format!("pool:{p2:#x}"),
+                    conflict_resources: vec![format!("pool:{p2:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:dai->weth:3".into(),
+                    pool_address: p3,
+                    instance_key: format!("v2:{p3:#x}"),
+                    token_in: dai,
+                    token_out: WETH_ADDRESS,
+                    state_resource_key: format!("pool:{p3:#x}"),
+                    conflict_resources: vec![format!("pool:{p3:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:usdc->weth:4".into(),
+                    pool_address: p4,
+                    instance_key: format!("v2:{p4:#x}"),
+                    token_in: usdc,
+                    token_out: WETH_ADDRESS,
+                    state_resource_key: format!("pool:{p4:#x}"),
+                    conflict_resources: vec![format!("pool:{p4:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:dai->wbtc:5".into(),
+                    pool_address: p5,
+                    instance_key: format!("v2:{p5:#x}"),
+                    token_in: dai,
+                    token_out: wbtc,
+                    state_resource_key: format!("pool:{p5:#x}"),
+                    conflict_resources: vec![format!("pool:{p5:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                mev_contracts::StaticEdgeRecord {
+                    edge_id: "e:wbtc->weth:6".into(),
+                    pool_address: p6,
+                    instance_key: format!("v2:{p6:#x}"),
+                    token_in: wbtc,
+                    token_out: WETH_ADDRESS,
+                    state_resource_key: format!("pool:{p6:#x}"),
+                    conflict_resources: vec![format!("pool:{p6:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ]
+        };
+
+        let topo_v1 = StaticTopology::build(
+            1,
+            "c12-3c-p5-l1-fp",
+            B256::repeat_byte(0x5a),
+            build_edges(),
+        );
+        let topo_v2 = StaticTopology::build(
+            1,
+            "c12-3c-p5-l1-fp-reorg",
+            B256::repeat_byte(0x5b),
+            build_edges(),
+        );
+
+        let mk_snap = |topo: &Arc<StaticTopology>,
+                       block_number: u64,
+                       block_hash: B256,
+                       parent_hash: B256,
+                       execution_epoch: u64,
+                       graph_generation: u64,
+                       quotes: ShardedQuoteMap,
+                       changed: BTreeSet<String>,
+                       removed: BTreeSet<String>,
+                       disabled: BTreeSet<String>,
+                       ratios: BTreeMap<Address, TokenMarkRate>| {
+            Arc::new(BlockSnapshot {
+                execution_epoch,
+                graph_generation,
+                block_number,
+                block_hash,
+                parent_hash,
+                timestamp_sec: 1_798_300_000 + block_number * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(topo),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number,
+                    block_hash,
+                    quotes,
+                    changed_edge_ids: changed,
+                    removed_edge_ids: removed,
+                    disabled_edge_ids: disabled,
+                    token_to_weth_ratios: ratios,
+                    force_refresh_edge_ids: BTreeSet::new(),
+                }),
+            })
+        };
+
+        let mut base_quotes = ShardedQuoteMap::new();
+        base_quotes.insert(
+            "e:weth->usdc:1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(20_000_000_000_000_000u64),
+                amount_out_raw: U256::from(60_000_000u64),
+            },
+        );
+        base_quotes.insert(
+            "e:usdc->dai:2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_000_000u64),
+                amount_out_raw: U256::from(60_200_000_000_000_000_000u128),
+            },
+        );
+        base_quotes.insert(
+            "e:dai->weth:3".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_200_000_000_000_000_000u128),
+                amount_out_raw: U256::from(20_300_000_000_000_000u64),
+            },
+        );
+        base_quotes.insert(
+            "e:usdc->weth:4".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_000_000u64),
+                amount_out_raw: U256::from(19_950_000_000_000_000u64),
+            },
+        );
+        base_quotes.insert(
+            "e:dai->wbtc:5".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_200_000_000_000_000_000u128),
+                amount_out_raw: U256::from(65_000u64),
+            },
+        );
+        base_quotes.insert(
+            "e:wbtc->weth:6".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(65_000u64),
+                amount_out_raw: U256::from(20_450_000_000_000_000u64),
+            },
+        );
+
+        let base_ratios = BTreeMap::from([
+            (WETH_ADDRESS, TokenMarkRate::one()),
+            (
+                usdc,
+                TokenMarkRate::from_u128(20_000_000_000_000_000, 60_000_000).expect("usdc mark"),
+            ),
+            (
+                dai,
+                TokenMarkRate::from_u128(20_000_000_000_000_000, 60_000_000_000_000_000_000)
+                    .expect("dai mark"),
+            ),
+            (
+                wbtc,
+                TokenMarkRate::from_u128(20_000_000_000_000_000, 65_000).expect("wbtc mark"),
+            ),
+        ]);
+
+        let h100 = B256::repeat_byte(0x01);
+        let snap100 = mk_snap(
+            &topo_v1,
+            100,
+            h100,
+            B256::ZERO,
+            1,
+            1,
+            base_quotes.clone(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            base_ratios.clone(),
+        );
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c12_3c_p5_cutover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_300_000_000));
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c12-3c-p5-cutover".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+
+        struct UnusedQuoter;
+        impl L0EdgeQuoter for UnusedQuoter {
+            fn probe_edge(
+                &self,
+                _req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Err("unused".to_string())
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for UnusedQuoter {}
+
+        let l0_cfg = L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        };
+        let engine = L0PricingEngine::new(
+            l0_cfg.clone(),
+            "c12-3c-p5-cont".to_string(),
+            B256::repeat_byte(0x88),
+            Arc::clone(&snap100),
+            BTreeMap::new(),
+        );
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Replay,
+            inner: L0EngineBlockPricer::new(engine, UnusedQuoter),
+            l0_config: l0_cfg,
+            ready_runtime: None,
+            touch_index_override: None,
+            dynamic_readset_state: None,
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
+            probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
+            telemetry,
+            tape_recorder: None,
+            tape_logs_writer: None,
+            last_cutover_segments: None,
+            first_block_ready_gate: None,
+        };
+
+        let assert_bit_identical_to_full = |label: &str, tbl: &UnifiedEnumTable, snap: &BlockSnapshot| {
+            let full = UnifiedEnumTable::from_block_snapshot(snap, WETH_ADDRESS, true)
+                .expect("full UnifiedEnumTable::from_block_snapshot");
+            let inc_closure = tbl.load_closure().expect("incremental closure");
+            let full_closure = full.load_closure().expect("full closure");
+            assert!(
+                inc_closure.is_bit_identical(full_closure.as_ref()),
+                "{label}: FrozenClosureTable MUST be bit-identical to full UnifiedEnumTable::from_block_snapshot!"
+            );
+        };
+
+        // Block 100 (first block): no committed baseline yet -> full build, baseline remains None
+        // until `on_snapshot_committed` confirms commit!
+        let tbl100 = pricer
+            .prepare_snapshot_enum_table(snap100.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 100 enum table");
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 1);
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 0);
+        assert!(
+            pricer.committed_enum_table().is_none(),
+            "committed_enum_table MUST remain None before on_snapshot_committed"
+        );
+        assert!(pricer.pending_enum_table.is_some());
+        assert_bit_identical_to_full("block100_first_full", tbl100.as_ref(), snap100.as_ref());
+
+        // Confirm commit for Block 100 -> promotes pending table to committed_enum_table.
+        pricer.on_snapshot_committed(snap100.block_hash, snap100.graph_generation);
+        assert!(pricer.pending_enum_table.is_none());
+        let committed100 = pricer
+            .committed_enum_table()
+            .expect("committed_enum_table set after on_snapshot_committed");
+        assert!(Arc::ptr_eq(&committed100, &tbl100));
+
+        // Block 101 (consecutive block): CoW quote update + newly disabled edge + changed mark
+        // -> MUST use P5 `UnifiedEnumTable::rebuild_next_block_from_prev` and be bit-identical!
+        let h101 = B256::repeat_byte(0x02);
+        let mut q101 = base_quotes.clone();
+        q101.insert(
+            "e:dai->weth:3".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_200_000_000_000_000_000u128),
+                amount_out_raw: U256::from(21_100_000_000_000_000u64),
+            },
+        );
+        let mut ratios101 = base_ratios.clone();
+        ratios101.insert(
+            usdc,
+            TokenMarkRate::from_u128(20_500_000_000_000_000, 60_000_000).expect("usdc mark 101"),
+        );
+        let snap101 = mk_snap(
+            &topo_v1,
+            101,
+            h101,
+            h100,
+            2,
+            2,
+            q101.clone(),
+            BTreeSet::from(["e:dai->weth:3".into()]),
+            BTreeSet::new(),
+            BTreeSet::from(["e:usdc->weth:4".into()]),
+            ratios101.clone(),
+        );
+        let tbl101 = pricer
+            .prepare_snapshot_enum_table(snap101.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 101 P5 table");
+        assert_eq!(
+            pricer.p5_incremental_enum_rebuilds_total(),
+            1,
+            "consecutive block MUST execute P5 rebuild_next_block_from_prev"
+        );
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 1);
+        assert_bit_identical_to_full("block101_p5_incremental", tbl101.as_ref(), snap101.as_ref());
+        // Before `on_snapshot_committed`, committed baseline MUST still be Block 100!
+        assert!(Arc::ptr_eq(
+            &pricer.committed_enum_table().expect("still 100"),
+            &tbl100
+        ));
+        pricer.on_snapshot_committed(snap101.block_hash, snap101.graph_generation);
+        assert!(Arc::ptr_eq(
+            &pricer.committed_enum_table().expect("promoted to 101"),
+            &tbl101
+        ));
+
+        // Block 102 (SUPERSEDED — NEVER COMMITTED!):
+        // Mutates quotes, removes an edge, and changes WBTC mark, then is discarded without
+        // `on_snapshot_committed`. `committed_enum_table` MUST remain strictly Block 101!
+        let h102 = B256::repeat_byte(0x03);
+        let mut q102 = q101.clone();
+        q102.remove("e:wbtc->weth:6");
+        q102.insert(
+            "e:weth->usdc:1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(20_000_000_000_000_000u64),
+                amount_out_raw: U256::from(63_500_000u64),
+            },
+        );
+        let mut ratios102 = ratios101.clone();
+        ratios102.insert(
+            wbtc,
+            TokenMarkRate::from_u128(22_000_000_000_000_000, 65_000).expect("wbtc mark 102"),
+        );
+        let snap102 = mk_snap(
+            &topo_v1,
+            102,
+            h102,
+            h101,
+            3,
+            3,
+            q102.clone(),
+            BTreeSet::from(["e:weth->usdc:1".into()]),
+            BTreeSet::from(["e:wbtc->weth:6".into()]),
+            BTreeSet::from(["e:usdc->weth:4".into()]),
+            ratios102,
+        );
+        let tbl102 = pricer
+            .prepare_snapshot_enum_table(snap102.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 102 candidate");
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 2);
+        assert_bit_identical_to_full("block102_superseded_cand", tbl102.as_ref(), snap102.as_ref());
+        // Simulate superseded discard + bogus mismatched commit notification:
+        pricer.on_snapshot_discarded();
+        assert!(pricer.pending_enum_table.is_none());
+        assert!(
+            Arc::ptr_eq(&pricer.committed_enum_table().expect("still 101"), &tbl101),
+            "superseded cutover rollback MUST NOT overwrite committed_enum_table!"
+        );
+        pricer.on_snapshot_committed(B256::repeat_byte(0xff), 999);
+        assert!(
+            Arc::ptr_eq(&pricer.committed_enum_table().expect("still 101"), &tbl101),
+            "mismatched on_snapshot_committed MUST NOT overwrite committed_enum_table!"
+        );
+
+        // Block 103 (arrives after superseded Block 102):
+        // Re-enables `e:usdc->weth:4`, keeps `e:wbtc->weth:6` removed, updates `e:usdc->dai:2`
+        // -> rebases incrementally via P5 from committed Block 101 and stays 100% bit-identical!
+        let h103 = B256::repeat_byte(0x04);
+        let mut q103 = q102;
+        q103.insert(
+            "e:usdc->dai:2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_000_000u64),
+                amount_out_raw: U256::from(61_800_000_000_000_000_000u128),
+            },
+        );
+        let snap103 = mk_snap(
+            &topo_v1,
+            103,
+            h103,
+            h102,
+            4,
+            4,
+            q103.clone(),
+            BTreeSet::from(["e:usdc->dai:2".into()]),
+            BTreeSet::new(),
+            BTreeSet::new(), // `e:usdc->weth:4` re-enabled!
+            ratios101.clone(),
+        );
+        let tbl103 = pricer
+            .prepare_snapshot_enum_table(snap103.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 103 P5 rebased from 101");
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 3);
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 1);
+        assert_bit_identical_to_full("block103_after_superseded", tbl103.as_ref(), snap103.as_ref());
+        pricer.on_snapshot_committed(snap103.block_hash, snap103.graph_generation);
+        assert!(Arc::ptr_eq(
+            &pricer.committed_enum_table().expect("promoted to 103"),
+            &tbl103
+        ));
+
+        // Block 104: `force_full_rebuild == true` -> safely falls back to full build!
+        let h104 = B256::repeat_byte(0x05);
+        let snap104 = mk_snap(
+            &topo_v1,
+            104,
+            h104,
+            h103,
+            5,
+            5,
+            q103.clone(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            ratios101.clone(),
+        );
+        let tbl104 = pricer
+            .prepare_snapshot_enum_table_with_force_rebuild(snap104.as_ref(), true, true)
+            .expect("block 104 forced full");
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 3);
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 2);
+        assert_bit_identical_to_full("block104_force_full", tbl104.as_ref(), snap104.as_ref());
+        pricer.on_snapshot_committed(snap104.block_hash, snap104.graph_generation);
+
+        // Block 105: reorg / mismatched `Arc<StaticTopology>` (`topo_v2`) -> safe full fallback!
+        let h105 = B256::repeat_byte(0x06);
+        let snap105 = mk_snap(
+            &topo_v2,
+            105,
+            h105,
+            h104,
+            6,
+            6,
+            q103.clone(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            ratios101.clone(),
+        );
+        let tbl105 = pricer
+            .prepare_snapshot_enum_table(snap105.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 105 mismatched topology fallback");
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 3);
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 3);
+        assert_bit_identical_to_full("block105_mismatched_topo", tbl105.as_ref(), snap105.as_ref());
+        pricer.on_snapshot_committed(snap105.block_hash, snap105.graph_generation);
+
+        // Block 106: next block on `topo_v2` (`Arc::ptr_eq`) -> P5 incremental resumes!
+        let h106 = B256::repeat_byte(0x07);
+        let mut q106 = q103;
+        q106.insert(
+            "e:usdc->weth:4".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(60_000_000u64),
+                amount_out_raw: U256::from(20_900_000_000_000_000u64),
+            },
+        );
+        let snap106 = mk_snap(
+            &topo_v2,
+            106,
+            h106,
+            h105,
+            7,
+            7,
+            q106,
+            BTreeSet::from(["e:usdc->weth:4".into()]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            ratios101,
+        );
+        let tbl106 = pricer
+            .prepare_snapshot_enum_table(snap106.as_ref(), true)
+            .expect("hook returns Some")
+            .expect("block 106 P5 resumed on topo_v2");
+        assert_eq!(pricer.p5_incremental_enum_rebuilds_total(), 4);
+        assert_eq!(pricer.p5_full_enum_rebuilds_total(), 3);
+        assert_bit_identical_to_full("block106_p5_resumed", tbl106.as_ref(), snap106.as_ref());
+
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 }

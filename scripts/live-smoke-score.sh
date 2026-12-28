@@ -330,6 +330,13 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     ready_manifest_commit = None
     live_profitable_frames = []
 
+    # C12.3C-2 FirstEmit accumulators (backward-tolerant when absent on C12.1 logs)
+    first_e2e_ms_vals = []
+    first_wave_hop_hist = Counter()
+    wave_upgrades_sum = 0
+    wave_upgraded_frames = 0
+    preempted_after_emit_saved_wins = 0
+
     if os.path.isfile(live_log_path):
         with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
@@ -553,6 +560,22 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                     elif tot_m is not None:
                         e2e_ms_vals.append(tot_m)
 
+                # C12.3C-2 FirstEmit metrics (backward-tolerant on C12.1 logs)
+                fwh = parse_int(kv.get("firstWaveHop"))
+                fe2e_us = parse_int(kv.get("firstE2eUs"))
+                if fwh is not None and fwh > 0:
+                    first_wave_hop_hist[f"h{fwh}"] += 1
+                    if fe2e_us is not None:
+                        first_e2e_ms_vals.append(fe2e_us / 1000.0)
+                elif fe2e_us is not None and fe2e_us > 0:
+                    first_e2e_ms_vals.append(fe2e_us / 1000.0)
+                wu = parse_int(kv.get("waveUpgrades"))
+                if wu is not None and wu > 0:
+                    wave_upgrades_sum += wu
+                    wave_upgraded_frames += 1
+                if parse_bool(kv.get("preemptedAfterEmit")) is True:
+                    preempted_after_emit_saved_wins += 1
+
     # Augment Point 1 / Point 7 identity & 4-dim profitability from causal-telemetry-summary.json if available
     if isinstance(causal_summary, dict):
         if binary_git_sha is None and causal_summary.get("binaryGitSha"):
@@ -592,6 +615,8 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     e2e_le_50 = sum(1 for x in e2e_ms_vals if x <= 50.0)
     tot_le_100 = sum(1 for x in total_ms_vals if x <= 100.0)
     tot_le_50 = sum(1 for x in total_ms_vals if x <= 50.0)
+    first_e2e_le_100 = sum(1 for x in first_e2e_ms_vals if x <= 100.0)
+    first_e2e_le_50 = sum(1 for x in first_e2e_ms_vals if x <= 50.0)
 
     tpl_total = tpl_hit_sum + tpl_cold_miss_sum
     r2_probe_total = r2_dirty_vals and sum(r2_dirty_vals) or 0
@@ -714,6 +739,21 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
             },
             "rethRpcCheck": reth_check,
         },
+        "firstEmit": {
+            "firstE2eMs": quantiles(first_e2e_ms_vals),
+            "firstE2eLe50msRatioPct": pct(first_e2e_le_50, len(first_e2e_ms_vals)),
+            "firstE2eLe100msRatioPct": pct(first_e2e_le_100, len(first_e2e_ms_vals)),
+            "firstWaveHopHistogram": {
+                k: first_wave_hop_hist[k]
+                for k in sorted(
+                    first_wave_hop_hist.keys(),
+                    key=lambda x: int(x[1:]) if x[1:].isdigit() else 99,
+                )
+            },
+            "waveUpgradesSum": wave_upgrades_sum,
+            "waveUpgradedFrames": wave_upgraded_frames,
+            "preemptedAfterEmitSavedWins": preempted_after_emit_saved_wins,
+        },
     }
 
 
@@ -726,6 +766,7 @@ def extract_delta_metrics(report: dict) -> dict:
     p6 = report.get("point6R3a", {})
     p7 = report.get("point7SettlementHealth", {})
     p4d = p7.get("profitabilityFourDim", {})
+    fe = report.get("firstEmit", {})
     return {
         "cutoverTotalP50Us": p1.get("segmentsUs", {}).get("totalUs", {}).get("p50"),
         "pubObserverP50Ms": p1.get("publicationObserverWallMs", {}).get("p50"),
@@ -747,6 +788,12 @@ def extract_delta_metrics(report: dict) -> dict:
         "e2eP90Ms": p7.get("e2eMs", {}).get("p90"),
         "e2eLe100msRatioPct": p7.get("e2eLe100msRatioPct"),
         "e2eLe50msRatioPct": p7.get("e2eLe50msRatioPct"),
+        "firstE2eP50Ms": fe.get("firstE2eMs", {}).get("p50"),
+        "firstE2eP90Ms": fe.get("firstE2eMs", {}).get("p90"),
+        "firstE2eLe50msRatioPct": fe.get("firstE2eLe50msRatioPct"),
+        "firstE2eLe100msRatioPct": fe.get("firstE2eLe100msRatioPct"),
+        "waveUpgradesSum": fe.get("waveUpgradesSum"),
+        "preemptedAfterEmitSavedWins": fe.get("preemptedAfterEmitSavedWins"),
         "profitableWaves": p4d.get("profitableWaves"),
         "logicalReplacementGroups": p4d.get("logicalReplacementGroups"),
         "profitableTargetBlocks": p4d.get("profitableTargetBlocks"),
@@ -899,6 +946,22 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
         print(
             f"    rethRpc       : reachable={rc['reachable']} headBlock={rc['headBlock']} err={rc['error']}"
         )
+
+    fe = report.get("firstEmit") or {}
+    hop_hist = fe.get("firstWaveHopHistogram") or {}
+    hop_hist_str = (
+        " ".join(f"{k}={v}" for k, v in hop_hist.items()) if hop_hist else "none"
+    )
+    print("[FirstEmit] Per-Hop Streaming & Monotonic Upgrades")
+    print(
+        f"    firstE2eMs    : {fmt_q(fe.get('firstE2eMs'), 'ms')} "
+        f"| <=50ms={fe.get('firstE2eLe50msRatioPct')}% <=100ms={fe.get('firstE2eLe100msRatioPct')}%"
+    )
+    print(
+        f"    firstWaveHop  : {hop_hist_str} "
+        f"| waveUpgrades={fe.get('waveUpgradesSum', 0)} (frames={fe.get('waveUpgradedFrames', 0)}) "
+        f"| preemptedAfterEmit={fe.get('preemptedAfterEmitSavedWins', 0)}"
+    )
 
     if delta is not None:
         print("")

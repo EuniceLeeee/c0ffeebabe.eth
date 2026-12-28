@@ -3998,6 +3998,10 @@ mod tests {
             e2e_us: Some(41_400),
             rss_kb: Some(512_000),
             eval_records_len: Some(64),
+            first_wave_hop: 2,
+            first_e2e_us: 41_400,
+            wave_upgrades: 0,
+            preempted_after_emit: false,
         };
         let rec_b = FrameCompletionRecord {
             trace_id: 502,
@@ -4158,6 +4162,10 @@ mod tests {
             serde_json::from_str(r#"{"futureUnknownField":123}"#)
                 .expect("empty/future causal json must deserialize");
         assert_eq!(empty_causal, CausalStageTelemetry::default());
+        assert_eq!(empty_causal.first_wave_hop, 0);
+        assert_eq!(empty_causal.first_e2e_us, 0);
+        assert_eq!(empty_causal.wave_upgrades, 0);
+        assert!(!empty_causal.preempted_after_emit);
         let empty_cutover: CutoverSegmentTelemetry =
             serde_json::from_str(r#"{"unknownSeg":999}"#)
                 .expect("empty/future cutover json must deserialize");
@@ -4272,6 +4280,10 @@ mod tests {
                 e2e_us: Some(38_000),
                 rss_kb: Some(rss_kb),
                 eval_records_len: Some(32),
+                first_wave_hop: 2,
+                first_e2e_us: 38_000,
+                wave_upgrades: 0,
+                preempted_after_emit: false,
             };
             let shadow = StateStreamShadowRecord {
                 ts: format_utc_iso8601_ms(rec_ms as i64),

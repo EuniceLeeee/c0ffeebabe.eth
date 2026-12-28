@@ -31,8 +31,9 @@ use mev_botvm::{
     CachedCycleTemplate, ColdWaitOutcomeKind, CompileCycleTemplateInput, CycleTemplateKey,
 };
 use mev_contracts::{
-    build_whale_extrapolation_grid, ComputePriorityTier, HotInternalAccountOverrideWire,
-    OpportunitySource, RuntimeClock, DEFAULT_STREAM_WEIGHT,
+    build_whale_extrapolation_grid, normalize_exec_lane_priority, ComputePriorityTier,
+    HotInternalAccountOverrideWire, OpportunitySource, RuntimeClock, DEFAULT_EXEC_LANE_PRIORITY,
+    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::econ_rules::{
     collect_cycle_conflict_resources, resolve_r3a_fine_top_k, EdgeTopologyIndex,
@@ -260,12 +261,13 @@ pub struct SizingCycleInput {
     pub per_cycle_overrides: Vec<WireMdbxAccountOverride>,
 }
 
-/// `C12.2B` priority-tier and config-driven stream-weight execution context carried into R3a
-/// sizing (additive so existing [`SizingRequest`] struct literals remain 100% compatible).
+/// `C12.2B` / `C12.3C` priority-tier, stream-weight, and continuous-FIFO lane (`FastPath > DeepTail`)
+/// execution context carried into R3a sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct R3aExecutionContext {
     pub priority_tier: ComputePriorityTier,
     pub stream_weight: u32,
+    pub exec_lane_priority: u8,
 }
 
 impl Default for R3aExecutionContext {
@@ -273,6 +275,7 @@ impl Default for R3aExecutionContext {
         Self {
             priority_tier: ComputePriorityTier::HighPriority,
             stream_weight: DEFAULT_STREAM_WEIGHT,
+            exec_lane_priority: DEFAULT_EXEC_LANE_PRIORITY,
         }
     }
 }
@@ -283,7 +286,26 @@ impl R3aExecutionContext {
         Self {
             priority_tier,
             stream_weight: stream_weight.max(1),
+            exec_lane_priority: DEFAULT_EXEC_LANE_PRIORITY,
         }
+    }
+
+    #[inline]
+    pub const fn with_exec_lane_priority(mut self, exec_lane_priority: u8) -> Self {
+        self.exec_lane_priority = normalize_exec_lane_priority(exec_lane_priority);
+        self
+    }
+
+    #[inline]
+    pub const fn fast_path(mut self) -> Self {
+        self.exec_lane_priority = EXEC_LANE_FAST_PATH;
+        self
+    }
+
+    #[inline]
+    pub const fn deep_tail(mut self) -> Self {
+        self.exec_lane_priority = EXEC_LANE_DEEP_TAIL;
+        self
     }
 
     #[inline]
@@ -293,6 +315,111 @@ impl R3aExecutionContext {
             sched.tier_for_opportunity(source),
             sched.stream_weights().weight_for(stream_name),
         )
+    }
+}
+
+/// Mode controlling `run_full_coarse_grid` policy during incremental per-hop sizing (`C12.3C-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum R3aCoarseGridPolicy {
+    /// Authoritative final seat list (`0..total_seats`): uses exact `P0-01`
+    /// `c10_seat_run_full_coarse_grid(orig_idx, total_seats)`.
+    AuthoritativeFinal,
+    /// Intermediate hop (`hop < max_hops`): forces `run_full_coarse_grid = false` so every seat
+    /// matches the `28`-seat (and non-tail `< 28`) coarse cache key with zero wasted REVM trials.
+    IntermediateForceFalse,
+}
+
+/// Canonical per-hop R3a seat cache key (`C12.3C-2`), keyed by
+/// `(canonical_cycle_route_key, run_full_coarse_grid)` so `P0-01` parity holds for all `1..=28`
+/// final seat counts with zero duplicate REVM trials.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct R3aCompletedSeatKey {
+    pub route_key: String,
+    pub run_full_coarse_grid: bool,
+}
+
+/// Cached Stage 2 parabolic fine-refinement output for a completed `!had_timeout` seat.
+#[derive(Debug, Clone)]
+pub struct CachedFineResult {
+    pub x_vertex: Option<U256>,
+    pub fine_probes: Vec<U256>,
+    pub fine_trials: Vec<SizingTrialRecord>,
+}
+
+/// Cached Stage 3 whale extrapolation + whale fine output for a completed `!had_timeout` seat.
+#[derive(Debug, Clone)]
+pub struct CachedWhaleResult {
+    pub whale_triggered: bool,
+    pub whale_eff_cap: Option<U256>,
+    pub whale_probes: Vec<U256>,
+    pub whale_trials: Vec<SizingTrialRecord>,
+}
+
+/// Cached completed (`!had_timeout`) R3a sizing entry reused across streaming hops `2..=6`
+/// (caches ALL completed seats, including all-revert / coarse-rejected seats!).
+#[derive(Debug, Clone)]
+pub struct CompletedSeatEntry {
+    pub coarse_trials: Vec<SizingTrialRecord>,
+    pub coarse_pruned_stage: Option<WireMdbxR3aPrunedStage>,
+    pub fine_cache: Option<CachedFineResult>,
+    pub whale_with_fine_cache: Option<CachedWhaleResult>,
+    pub whale_without_fine_cache: Option<CachedWhaleResult>,
+}
+
+impl CompletedSeatEntry {
+    #[inline]
+    fn is_full_grid_equivalent(&self) -> bool {
+        !self.coarse_trials.is_empty() && self.coarse_trials.iter().all(|t| !t.not_run)
+    }
+}
+
+/// Per-frame streaming R3a completed-seat cache shared across hops `2 -> 3 -> 4 -> 5 -> 6`
+/// (`C12.3C-2`), eliminating duplicate REVM trials while preserving `0 wei` bit-exact final parity.
+#[derive(Debug, Clone, Default)]
+pub struct R3aPerHopSeatCache {
+    pub completed: HashMap<R3aCompletedSeatKey, CompletedSeatEntry>,
+    pub coarse_revm_dispatches: usize,
+    pub coarse_cache_hits: usize,
+    pub fine_revm_dispatches: usize,
+    pub fine_cache_hits: usize,
+    pub whale_revm_dispatches: usize,
+    pub whale_cache_hits: usize,
+}
+
+impl R3aPerHopSeatCache {
+    #[inline]
+    pub fn contains_completed_route(&self, route_key: &str, run_full_coarse_grid: bool) -> bool {
+        self.resolve_cached_key(route_key, run_full_coarse_grid)
+            .is_some()
+    }
+
+    #[inline]
+    fn resolve_cached_key(
+        &self,
+        route_key: &str,
+        run_full_coarse_grid: bool,
+    ) -> Option<R3aCompletedSeatKey> {
+        let exact = R3aCompletedSeatKey {
+            route_key: route_key.to_string(),
+            run_full_coarse_grid,
+        };
+        if self.completed.contains_key(&exact) {
+            return Some(exact);
+        }
+        if run_full_coarse_grid {
+            let fallback = R3aCompletedSeatKey {
+                route_key: route_key.to_string(),
+                run_full_coarse_grid: false,
+            };
+            if self
+                .completed
+                .get(&fallback)
+                .is_some_and(CompletedSeatEntry::is_full_grid_equivalent)
+            {
+                return Some(fallback);
+            }
+        }
+        None
     }
 }
 
@@ -1175,7 +1302,7 @@ impl<'a> R3aExecDedupKey<'a> {
 /// In `C10` (`coarse_chunk_size = 4`), a seat at `orig_idx` ran with `run_full_coarse_grid = true`
 /// iff its 4-seat chunk `[chunk_start .. min(chunk_start + 4, total_seats))` had length `<= 2`.
 #[inline]
-fn c10_seat_run_full_coarse_grid(orig_idx: usize, total_seats: usize) -> bool {
+pub(crate) fn c10_seat_run_full_coarse_grid(orig_idx: usize, total_seats: usize) -> bool {
     let c10_chunk_start = (orig_idx / 4) * 4;
     let c10_chunk_len = (c10_chunk_start + 4).min(total_seats) - c10_chunk_start;
     c10_chunk_len <= 2
@@ -1493,13 +1620,15 @@ impl SizingEngine {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        // C12.2B: Invoke REVM R3a sizing directly WITHOUT outer Rayon `.install(...)` nesting
-        // (preserving warm per-frame `R3aFrameSession` reuse across Coarse -> Fine -> Whale ->
-        // Settlement and frozen `run_full_coarse_grid` 0-wei semantics!) while carrying exact
-        // `(priority_tier, ComputeStage::R3a, stream_weight)` into `FlatComputePool`.
+        // C12.2B + C12.3C: Invoke REVM R3a sizing directly WITHOUT outer Rayon `.install(...)`
+        // nesting (preserving warm per-frame `R3aFrameSession` reuse across Coarse -> Fine ->
+        // Whale -> Settlement and frozen `run_full_coarse_grid` 0-wei semantics!) while carrying
+        // exact `(priority_tier, exec_lane_priority, ComputeStage::R3a, stream_weight)` into
+        // `FlatComputePool`.
         let r3a_hint = mev_revm::FlatExecHint::r3a()
             .with_tier(exec_ctx.priority_tier)
-            .with_stream_weight(exec_ctx.stream_weight);
+            .with_stream_weight(exec_ctx.stream_weight)
+            .with_exec_lane_priority(exec_ctx.exec_lane_priority);
         let resp = mev_revm::with_flat_exec_hint(r3a_hint, || {
             if let Some(sess) = session {
                 self.revm_core
@@ -1572,6 +1701,32 @@ impl SizingEngine {
         topology_index: Option<&EdgeTopologyIndex>,
         external_session: Option<&R3aFrameSession>,
         exec_ctx: R3aExecutionContext,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SizingOutcome, String> {
+        self.size_cycles_with_session_context_and_cache(
+            req,
+            topology_index,
+            external_session,
+            exec_ctx,
+            R3aCoarseGridPolicy::AuthoritativeFinal,
+            None,
+            clock,
+        )
+    }
+
+    /// `C12.3C-2` streaming per-hop variant of [`Self::size_cycles_with_session_and_context`]
+    /// supporting cross-hop [`R3aPerHopSeatCache`] reuse (zero duplicate REVM trials across
+    /// `h = 2 -> 3 -> 4 -> 5 -> 6`), explicit [`R3aCoarseGridPolicy`] (`P0-01` exact parity for
+    /// all `1..=28` final seat counts), and `FastPath > DeepTail` lane tagging via `exec_ctx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn size_cycles_with_session_context_and_cache(
+        &self,
+        req: &SizingRequest,
+        topology_index: Option<&EdgeTopologyIndex>,
+        external_session: Option<&R3aFrameSession>,
+        exec_ctx: R3aExecutionContext,
+        coarse_policy: R3aCoarseGridPolicy,
+        mut seat_cache: Option<&mut R3aPerHopSeatCache>,
         clock: &dyn RuntimeClock,
     ) -> Result<SizingOutcome, String> {
         let started_ms = clock.now_unix_ms();
@@ -1933,6 +2088,37 @@ impl SizingEngine {
         let hop_counts: Vec<usize> = prepared.iter().map(|p| p.edge_ids.len()).collect();
         let exec_order = build_top4_lpt_seat_order(&hop_counts);
 
+        let seat_run_full: Vec<bool> = (0..prepared.len())
+            .map(|orig_idx| match coarse_policy {
+                R3aCoarseGridPolicy::AuthoritativeFinal => {
+                    c10_seat_run_full_coarse_grid(orig_idx, prepared.len())
+                }
+                R3aCoarseGridPolicy::IntermediateForceFalse => false,
+            })
+            .collect();
+        let mut seat_cache_keys: Vec<R3aCompletedSeatKey> = Vec::with_capacity(prepared.len());
+        let mut coarse_cached = vec![false; prepared.len()];
+        for orig_idx in 0..prepared.len() {
+            let route_key = canonical_cycle_route_key(&prepared[orig_idx].edge_ids);
+            let run_full = seat_run_full[orig_idx];
+            if let Some(cache) = seat_cache.as_deref_mut() {
+                if let Some(hit_key) = cache.resolve_cached_key(&route_key, run_full) {
+                    if let Some(entry) = cache.completed.get(&hit_key) {
+                        coarse_trials[orig_idx] = entry.coarse_trials.clone();
+                        pruned_stages[orig_idx] = entry.coarse_pruned_stage;
+                        coarse_cached[orig_idx] = true;
+                        cache.coarse_cache_hits = cache.coarse_cache_hits.saturating_add(1);
+                        seat_cache_keys.push(hit_key);
+                        continue;
+                    }
+                }
+            }
+            seat_cache_keys.push(R3aCompletedSeatKey {
+                route_key,
+                run_full_coarse_grid: run_full,
+            });
+        }
+
         struct CoarseDedupGroup {
             leader_idx: usize,
             run_full_coarse_grid: bool,
@@ -1943,8 +2129,10 @@ impl SizingEngine {
             let mut key_to_group: HashMap<R3aExecDedupKey<'_>, usize> =
                 HashMap::with_capacity(prepared.len());
             for orig_idx in exec_order {
-                let run_full_coarse_grid =
-                    c10_seat_run_full_coarse_grid(orig_idx, prepared.len());
+                if coarse_cached[orig_idx] {
+                    continue;
+                }
+                let run_full_coarse_grid = seat_run_full[orig_idx];
                 let key = R3aExecDedupKey::for_coarse(
                     &prepared[orig_idx],
                     req.target_env.base_fee_per_gas,
@@ -2085,6 +2273,11 @@ impl SizingEngine {
                 stale_tip = true;
                 break;
             }
+            if let Some(cache) = seat_cache.as_deref_mut() {
+                cache.coarse_revm_dispatches = cache
+                    .coarse_revm_dispatches
+                    .saturating_add(group_chunk.len());
+            }
             for (group, cyc_out) in group_chunk.iter().zip(resp.cycles.iter()) {
                 if req.cancel_flag.load(Ordering::Acquire) {
                     return Ok(make_cancelled(
@@ -2114,6 +2307,21 @@ impl SizingEngine {
                         coarse_trials[orig_idx] = converted.take().unwrap_or_default();
                     } else if let Some(ref c) = converted {
                         coarse_trials[orig_idx] = c.clone();
+                    }
+                    if let Some(cache) = seat_cache.as_deref_mut() {
+                        let had_timeout = coarse_trials[orig_idx].iter().any(|t| t.timed_out);
+                        if !had_timeout {
+                            cache
+                                .completed
+                                .entry(seat_cache_keys[orig_idx].clone())
+                                .or_insert_with(|| CompletedSeatEntry {
+                                    coarse_trials: coarse_trials[orig_idx].clone(),
+                                    coarse_pruned_stage: pruned_stages[orig_idx],
+                                    fine_cache: None,
+                                    whale_with_fine_cache: None,
+                                    whale_without_fine_cache: None,
+                                });
+                        }
                     }
                 }
             }
@@ -2266,6 +2474,19 @@ impl SizingEngine {
                     ));
                 }
                 fine_selected_flags[idx] = true;
+                if let Some(cache) = seat_cache.as_deref_mut() {
+                    if let Some(fc) = cache
+                        .completed
+                        .get(&seat_cache_keys[idx])
+                        .and_then(|e| e.fine_cache.as_ref())
+                    {
+                        x_vertices[idx] = fc.x_vertex;
+                        fine_probes_by_cycle[idx] = fc.fine_probes.clone();
+                        fine_trials[idx] = fc.fine_trials.clone();
+                        cache.fine_cache_hits = cache.fine_cache_hits.saturating_add(1);
+                        continue;
+                    }
+                }
                 let Some(plan) = fine_plans[idx].take() else {
                     continue;
                 };
@@ -2282,6 +2503,14 @@ impl SizingEngine {
                 if !probes.is_empty() {
                     fine_probes_by_cycle[idx] = probes.clone();
                     planned_fine_jobs.push((idx, probes));
+                } else if let Some(cache) = seat_cache.as_deref_mut() {
+                    if let Some(entry) = cache.completed.get_mut(&seat_cache_keys[idx]) {
+                        entry.fine_cache = Some(CachedFineResult {
+                            x_vertex,
+                            fine_probes: Vec::new(),
+                            fine_trials: Vec::new(),
+                        });
+                    }
                 }
             }
 
@@ -2408,6 +2637,11 @@ impl SizingEngine {
                     stale_tip = true;
                     break;
                 }
+                if let Some(cache) = seat_cache.as_deref_mut() {
+                    cache.fine_revm_dispatches = cache
+                        .fine_revm_dispatches
+                        .saturating_add(dispatched_groups.len());
+                }
                 for (group, cyc_out) in dispatched_groups.iter().zip(resp.cycles.iter()) {
                     if req.cancel_flag.load(Ordering::Acquire) {
                         return Ok(make_cancelled(
@@ -2432,6 +2666,20 @@ impl SizingEngine {
                             fine_trials[member_idx] = converted.take().unwrap_or_default();
                         } else if let Some(ref c) = converted {
                             fine_trials[member_idx] = c.clone();
+                        }
+                        if let Some(cache) = seat_cache.as_deref_mut() {
+                            let had_timeout = fine_trials[member_idx].iter().any(|t| t.timed_out);
+                            if !had_timeout {
+                                if let Some(entry) =
+                                    cache.completed.get_mut(&seat_cache_keys[member_idx])
+                                {
+                                    entry.fine_cache = Some(CachedFineResult {
+                                        x_vertex: x_vertices[member_idx],
+                                        fine_probes: fine_probes_by_cycle[member_idx].clone(),
+                                        fine_trials: fine_trials[member_idx].clone(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -2487,6 +2735,23 @@ impl SizingEngine {
                 let Some(ref tpl) = p.template else {
                     continue;
                 };
+                let used_fine = fine_selected_flags[idx];
+                if let Some(cache) = seat_cache.as_deref_mut() {
+                    if let Some(wc) = cache.completed.get(&seat_cache_keys[idx]).and_then(|e| {
+                        if used_fine {
+                            e.whale_with_fine_cache.as_ref()
+                        } else {
+                            e.whale_without_fine_cache.as_ref()
+                        }
+                    }) {
+                        whale_triggered[idx] = wc.whale_triggered;
+                        whale_eff_caps[idx] = wc.whale_eff_cap;
+                        whale_probes_by_cycle[idx] = wc.whale_probes.clone();
+                        whale_trials[idx] = wc.whale_trials.clone();
+                        cache.whale_cache_hits = cache.whale_cache_hits.saturating_add(1);
+                        continue;
+                    }
+                }
                 let all_so_far: Vec<&SizingTrialRecord> = coarse_trials[idx]
                     .iter()
                     .chain(fine_trials[idx].iter())
@@ -2496,7 +2761,32 @@ impl SizingEngine {
                     .copied()
                     .filter(|t| is_positive_trial(t))
                     .max_by_key(|t| t.gross_profit_abs);
+                let store_whale_cache = |cache_opt: &mut Option<&mut R3aPerHopSeatCache>,
+                                         key: &R3aCompletedSeatKey,
+                                         used_fine_flag: bool,
+                                         res: CachedWhaleResult| {
+                    if let Some(cache) = cache_opt.as_deref_mut() {
+                        if let Some(entry) = cache.completed.get_mut(key) {
+                            if used_fine_flag {
+                                entry.whale_with_fine_cache = Some(res);
+                            } else {
+                                entry.whale_without_fine_cache = Some(res);
+                            }
+                        }
+                    }
+                };
                 let Some(best_tr) = best_trial else {
+                    store_whale_cache(
+                        &mut seat_cache,
+                        &seat_cache_keys[idx],
+                        used_fine,
+                        CachedWhaleResult {
+                            whale_triggered: false,
+                            whale_eff_cap: None,
+                            whale_probes: Vec::new(),
+                            whale_trials: Vec::new(),
+                        },
+                    );
                     continue;
                 };
                 let token_hex = format!("{:#x}", p.profit_token);
@@ -2514,6 +2804,17 @@ impl SizingEngine {
                     best_tr.post_balance,
                     best_tr.amount_in_raw,
                 ) else {
+                    store_whale_cache(
+                        &mut seat_cache,
+                        &seat_cache_keys[idx],
+                        used_fine,
+                        CachedWhaleResult {
+                            whale_triggered: false,
+                            whale_eff_cap: None,
+                            whale_probes: Vec::new(),
+                            whale_trials: Vec::new(),
+                        },
+                    );
                     continue;
                 };
 
@@ -2529,6 +2830,17 @@ impl SizingEngine {
                     .filter(|a| !seen.contains(a))
                     .collect();
                 if unseen_whale.is_empty() {
+                    store_whale_cache(
+                        &mut seat_cache,
+                        &seat_cache_keys[idx],
+                        used_fine,
+                        CachedWhaleResult {
+                            whale_triggered: false,
+                            whale_eff_cap: None,
+                            whale_probes: Vec::new(),
+                            whale_trials: Vec::new(),
+                        },
+                    );
                     continue;
                 }
 
@@ -2590,6 +2902,9 @@ impl SizingEngine {
                 if resp.stale_tip {
                     stale_tip = true;
                     break;
+                }
+                if let Some(cache) = seat_cache.as_deref_mut() {
+                    cache.whale_revm_dispatches = cache.whale_revm_dispatches.saturating_add(1);
                 }
                 if let Some(cyc_out) = resp.cycles.first() {
                     whale_trials[idx].extend(
@@ -2682,6 +2997,22 @@ impl SizingEngine {
                             }
                         }
                     }
+                }
+                if !stale_tip
+                    && !req.is_cancelled_or_expired(clock)
+                    && !whale_trials[idx].iter().any(|t| t.timed_out)
+                {
+                    store_whale_cache(
+                        &mut seat_cache,
+                        &seat_cache_keys[idx],
+                        used_fine,
+                        CachedWhaleResult {
+                            whale_triggered: whale_triggered[idx],
+                            whale_eff_cap: whale_eff_caps[idx],
+                            whale_probes: whale_probes_by_cycle[idx].clone(),
+                            whale_trials: whale_trials[idx].clone(),
+                        },
+                    );
                 }
             }
         }

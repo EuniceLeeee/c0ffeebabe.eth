@@ -195,11 +195,34 @@ pub trait BlockHeadPricer: Send + Sync {
         clock: &dyn RuntimeClock,
     ) -> Result<HeadPricingResult, String>;
 
+    /// Optional per-block [`UnifiedEnumTable`] cutover builder (`C12.3C-2` `P5`), invoked inside
+    /// `execute_cutover_work` under the active cutover `FlatExecHint` right after `price_block`
+    /// succeeds (only when `next_snapshot.quote_overlay.quotes` is non-empty and the cutover
+    /// `execution_epoch` is still current).
+    ///
+    /// Returning `Some(Ok(table))` uses the pricer's built table directly; returning `None` falls
+    /// back to `SearcherCore`'s default builder (which attempts `P5`
+    /// [`UnifiedEnumTable::rebuild_next_block_from_prev`] from
+    /// `r2_overlay.current_prebuilt_enum_table()` when static topology matches, or full
+    /// [`UnifiedEnumTable::from_block_snapshot`]).
+    fn prepare_snapshot_enum_table(
+        &mut self,
+        _next_snapshot: &BlockSnapshot,
+        _allow_protocol_repeats: bool,
+    ) -> Option<Result<Arc<UnifiedEnumTable>, String>> {
+        None
+    }
+
     /// Invoked ONLY after `R2OverlayCoordinator::commit_block_snapshot*` actually commits the
     /// snapshot (`C12.0`). Never called when a cutover is superseded and discarded or rejected,
-    /// allowing stateful pricers to keep incremental `DeltaPatch` baselines aligned with the
-    /// last actually committed bundle.
+    /// allowing stateful pricers to keep incremental `DeltaPatch` and `P5` `UnifiedEnumTable`
+    /// baselines aligned with the last actually committed bundle.
     fn on_snapshot_committed(&mut self, _block_hash: B256, _graph_generation: u64) {}
+
+    /// Invoked when an uncommitted cutover candidate is superseded/discarded or fails to commit
+    /// (`C12.3C-2`), allowing stateful pricers to drop any uncommitted candidate
+    /// `UnifiedEnumTable` immediately while keeping the last committed baseline untouched.
+    fn on_snapshot_discarded(&mut self) {}
 
     /// Optional per-segment monotonic timing breakdown from the most recent `price_block` call
     /// (`mdbx_wait_us`, `get_logs_us`, `l0_price_us`, `probe_refresh_us`) (`C12.1`).
@@ -2839,7 +2862,31 @@ fn execute_cutover_work(
             && r2_overlay.current_execution_epoch() == req.execution_epoch
         {
             let snap_ref = Arc::clone(&priced.next_snapshot);
+            let pricer_ref = &mut pricer;
             let build_table = move || {
+                if let Some(res) =
+                    pricer_ref.prepare_snapshot_enum_table(snap_ref.as_ref(), true)
+                {
+                    return res.ok();
+                }
+                // C12.3C-2 `P5` default fallback when a pricer does not override
+                // `prepare_snapshot_enum_table`: incrementally reuse the last committed
+                // `r2_overlay` table when static topology pointer matches, falling back safely
+                // to full `UnifiedEnumTable::from_block_snapshot`.
+                if let Some(prev_tbl) = r2_overlay.current_prebuilt_enum_table() {
+                    let same_topology = prev_tbl
+                        .static_topology()
+                        .is_some_and(|t| Arc::ptr_eq(t, &snap_ref.static_topology));
+                    if same_topology {
+                        if let Ok(rebuilt) = UnifiedEnumTable::rebuild_next_block_from_prev(
+                            prev_tbl.as_ref(),
+                            snap_ref.as_ref(),
+                            true,
+                        ) {
+                            return Some(Arc::new(rebuilt));
+                        }
+                    }
+                }
                 UnifiedEnumTable::from_block_snapshot(
                     snap_ref.as_ref(),
                     crate::ready::WETH_ADDRESS,
@@ -3135,12 +3182,18 @@ impl SearcherCore {
                             dispatcher.dispatch_task(task);
                         }
                         Err(err) => {
+                            if let Some(ref mut pricer) = state.pricer_slot {
+                                pricer.on_snapshot_discarded();
+                            }
                             state.loop_error = Some(err);
                             return;
                         }
                     }
                 }
                 Err(err) => {
+                    if let Some(ref mut pricer) = state.pricer_slot {
+                        pricer.on_snapshot_discarded();
+                    }
                     state.loop_error = Some(err);
                     return;
                 }
@@ -3152,6 +3205,9 @@ impl SearcherCore {
         } else {
             // Stale cutover result superseded by a newer `NewHead` or `Reorg`:
             // discard without committing (still surfacing genuine fatal infra errors!).
+            if let Some(ref mut pricer) = state.pricer_slot {
+                pricer.on_snapshot_discarded();
+            }
             if let Err(ref err) = completed.result {
                 if crate::evaluator::is_fatal_infra_error(err) {
                     state.loop_error = Some(err.clone());
@@ -11054,5 +11110,338 @@ mod tests {
             "BlockScan new-head cancellation took too long: {cancel_elapsed:?}"
         );
         disp_ord.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c12_3c_searcher_core_cutover_uses_prepare_snapshot_enum_table_and_handles_superseded_discard(
+    ) {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        use mev_contracts::{StaticEdgeRecord, StaticTopology, TokenMarkRate, VirtualClock};
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_400_000_000));
+        let pool_a = Address::repeat_byte(0x41);
+        let pool_b = Address::repeat_byte(0x42);
+        let topo = StaticTopology::build(
+            1,
+            "c12-3c-sc-p5",
+            B256::repeat_byte(0xd1),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "sc:e1".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("v2:{pool_a:#x}"),
+                    token_in: WETH,
+                    token_out: USDC,
+                    state_resource_key: format!("{pool_a:#x}"),
+                    conflict_resources: vec![format!("{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "sc:e2".into(),
+                    pool_address: pool_b,
+                    instance_key: format!("v2:{pool_b:#x}"),
+                    token_in: USDC,
+                    token_out: WETH,
+                    state_resource_key: format!("{pool_b:#x}"),
+                    conflict_resources: vec![format!("{pool_b:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let init = mk_snap_at(Arc::clone(&topo), 2_000, 0x01, 0, 0);
+        let snapshots = Arc::new(BlockSnapshotStore::new(init));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+
+        struct CountingP5Pricer {
+            committed_table: Option<Arc<UnifiedEnumTable>>,
+            pending_table: Option<(B256, u64, Arc<UnifiedEnumTable>)>,
+            prepare_calls: Arc<AtomicU64>,
+            incremental_calls: Arc<AtomicU64>,
+            committed_calls: Arc<AtomicU64>,
+            discarded_calls: Arc<AtomicU64>,
+            slow_block_number: Option<u64>,
+            slow_block_started: Arc<AtomicBool>,
+            slow_block_release: Arc<AtomicBool>,
+        }
+
+        impl BlockHeadPricer for CountingP5Pricer {
+            fn price_block(
+                &mut self,
+                req: &HeadPricingRequest<'_>,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<HeadPricingResult, String> {
+                if self.slow_block_number == Some(req.header.number) {
+                    self.slow_block_started.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    while !self.slow_block_release.load(Ordering::Acquire) && Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let mut quotes = req.prev_snapshot.quote_overlay.quotes.clone();
+                let bonus = (req.header.number - 2_000) * 10_000_000_000_000u64;
+                quotes.insert(
+                    "sc:e1".into(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+                        amount_out_raw: U256::from(2_000_000_000u64),
+                    },
+                );
+                quotes.insert(
+                    "sc:e2".into(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: U256::from(2_000_000_000u64),
+                        amount_out_raw: U256::from(
+                            1_050_000_000_000_000_000u128 + u128::from(bonus),
+                        ),
+                    },
+                );
+                let next_overlay = Arc::new(QuoteOverlay {
+                    block_number: req.header.number,
+                    block_hash: req.header.hash,
+                    quotes,
+                    changed_edge_ids: BTreeSet::from(["sc:e2".into()]),
+                    removed_edge_ids: BTreeSet::new(),
+                    disabled_edge_ids: BTreeSet::new(),
+                    token_to_weth_ratios: BTreeMap::from([(WETH, TokenMarkRate::one())]),
+                    force_refresh_edge_ids: BTreeSet::new(),
+                });
+                let next_snapshot = build_next_block_snapshot(
+                    req.prev_snapshot,
+                    req.execution_epoch,
+                    req.prev_snapshot.graph_generation + 1,
+                    req.header.number,
+                    req.header.hash,
+                    req.header.parent_hash,
+                    req.header.timestamp_sec,
+                    req.header.base_fee_per_gas_wei,
+                    req.header.base_fee_per_gas_wei,
+                    req.header.gas_limit,
+                    req.header.gas_used,
+                    next_overlay,
+                );
+                Ok(HeadPricingResult {
+                    next_snapshot,
+                    commit_meta: CommitSnapshotMeta::default(),
+                    repriced_edge_count: 1,
+                })
+            }
+
+            fn prepare_snapshot_enum_table(
+                &mut self,
+                next_snapshot: &BlockSnapshot,
+                allow_protocol_repeats: bool,
+            ) -> Option<Result<Arc<UnifiedEnumTable>, String>> {
+                self.prepare_calls.fetch_add(1, Ordering::AcqRel);
+                self.pending_table = None;
+                let res = if let Some(ref prev) = self.committed_table {
+                    self.incremental_calls.fetch_add(1, Ordering::AcqRel);
+                    UnifiedEnumTable::rebuild_next_block_from_prev(
+                        prev.as_ref(),
+                        next_snapshot,
+                        allow_protocol_repeats,
+                    )
+                    .map(Arc::new)
+                } else {
+                    UnifiedEnumTable::from_block_snapshot(
+                        next_snapshot,
+                        WETH,
+                        allow_protocol_repeats,
+                    )
+                    .map(Arc::new)
+                };
+                if let Ok(ref tbl) = res {
+                    self.pending_table = Some((
+                        next_snapshot.block_hash,
+                        next_snapshot.graph_generation,
+                        Arc::clone(tbl),
+                    ));
+                }
+                Some(res)
+            }
+
+            fn on_snapshot_committed(&mut self, block_hash: B256, graph_generation: u64) {
+                self.committed_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some((bh, gg, tbl)) = self.pending_table.take() {
+                    if bh == block_hash && gg == graph_generation {
+                        self.committed_table = Some(tbl);
+                    }
+                }
+            }
+
+            fn on_snapshot_discarded(&mut self) {
+                self.discarded_calls.fetch_add(1, Ordering::AcqRel);
+                self.pending_table = None;
+            }
+        }
+
+        let prepare_calls = Arc::new(AtomicU64::new(0));
+        let incremental_calls = Arc::new(AtomicU64::new(0));
+        let committed_calls = Arc::new(AtomicU64::new(0));
+        let discarded_calls = Arc::new(AtomicU64::new(0));
+        let slow_started = Arc::new(AtomicBool::new(false));
+        let slow_release = Arc::new(AtomicBool::new(false));
+
+        let (block_tx, block_rx) = mpsc::channel::<BlockEvent>(16);
+        let (of_tx, of_rx) = mpsc::channel::<OrderflowEvent>(4);
+        let slow_started_p = Arc::clone(&slow_started);
+        let slow_release_p = Arc::clone(&slow_release);
+        let committed_p = Arc::clone(&committed_calls);
+
+        let producer = tokio::spawn(async move {
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(2_001, 0x02, 0x01),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 1,
+                    received_at_ms: 1_798_400_000_010,
+                })
+                .await;
+            let dl1 = Instant::now() + Duration::from_secs(3);
+            while committed_p.load(Ordering::Acquire) < 1 && Instant::now() < dl1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(2_002, 0x03, 0x02),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 2,
+                    received_at_ms: 1_798_400_000_020,
+                })
+                .await;
+            let dl2 = Instant::now() + Duration::from_secs(3);
+            while committed_p.load(Ordering::Acquire) < 2 && Instant::now() < dl2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // Emit Block 2003 (held inside `price_block`), then supersede it with Block 2004!
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(2_003, 0x04, 0x03),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 3,
+                    received_at_ms: 1_798_400_000_030,
+                })
+                .await;
+            let dl3 = Instant::now() + Duration::from_secs(3);
+            while !slow_started_p.load(Ordering::Acquire) && Instant::now() < dl3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let _ = block_tx
+                .send(BlockEvent::NewHead {
+                    header: mk_header(2_004, 0x05, 0x04),
+                    source: BlockFeedSource::ReplayDisk,
+                    execution_epoch: 4,
+                    received_at_ms: 1_798_400_000_040,
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            slow_release_p.store(true, Ordering::Release);
+
+            let dl4 = Instant::now() + Duration::from_secs(3);
+            while committed_p.load(Ordering::Acquire) < 3 && Instant::now() < dl4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let _ = block_tx
+                .send(BlockEvent::EndOfStream {
+                    reason: "c12_3c_p5_done".into(),
+                })
+                .await;
+            drop(block_tx);
+            drop(of_tx);
+        });
+
+        let telemetry = Arc::new(MockTelemetry::default());
+        let mut core = SearcherCore {
+            entry_mode: EntryMode::Replay,
+            safety_config: mk_safety_config(),
+            clock: Arc::clone(&clock),
+            snapshots,
+            r2_overlay: Arc::clone(&r2_overlay),
+            block_pricer: Box::new(CountingP5Pricer {
+                committed_table: None,
+                pending_table: None,
+                prepare_calls: Arc::clone(&prepare_calls),
+                incremental_calls: Arc::clone(&incremental_calls),
+                committed_calls: Arc::clone(&committed_calls),
+                discarded_calls: Arc::clone(&discarded_calls),
+                slow_block_number: Some(2_003),
+                slow_block_started: Arc::clone(&slow_started),
+                slow_block_release: Arc::clone(&slow_release),
+            }),
+            block_feed: Box::new(ChannelBlockFeed {
+                rx: block_rx,
+                epoch: AtomicU64::new(0),
+            }),
+            orderflow_feed: Box::new(ChannelOrderflowFeed {
+                rx: of_rx,
+                stopped: AtomicBool::new(false),
+            }),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::clone(&telemetry) as Arc<dyn TelemetryAndJournal>,
+        };
+
+        let summary = core
+            .run_until_complete_with_options(
+                Arc::new(NoopOpportunityEvaluator),
+                SearcherRunOptions {
+                    async_hot_pool_dispatch: true,
+                    allow_cutover_preemption: true,
+                    max_blocks: None,
+                },
+            )
+            .await
+            .expect("run_until_complete_with_options");
+        producer.await.expect("producer join");
+
+        assert_eq!(
+            summary.snapshots_committed, 3,
+            "blocks 2001, 2002, and 2004 commit while 2003 is superseded"
+        );
+        assert_eq!(committed_calls.load(Ordering::Acquire), 3);
+        assert_eq!(
+            discarded_calls.load(Ordering::Acquire),
+            1,
+            "superseded Block 2003 MUST invoke on_snapshot_discarded exactly once!"
+        );
+        assert_eq!(
+            prepare_calls.load(Ordering::Acquire),
+            3,
+            "superseded Block 2003 skips wasted enum table build when execution_epoch already advanced; blocks 2001, 2002, 2004 build"
+        );
+        assert_eq!(
+            incremental_calls.load(Ordering::Acquire),
+            2,
+            "Blocks 2002 and 2004 MUST both execute P5 rebuild_next_block_from_prev from last committed baseline"
+        );
+
+        let committed_snap = r2_overlay.current_snapshot();
+        assert_eq!(committed_snap.block_number, 2_004);
+        let prebuilt = r2_overlay
+            .current_prebuilt_enum_table()
+            .expect("prebuilt table published for 2004");
+        let full_ref =
+            UnifiedEnumTable::from_block_snapshot(committed_snap.as_ref(), WETH, true)
+                .expect("full ref");
+        assert!(
+            prebuilt
+                .load_closure()
+                .expect("prebuilt closure")
+                .is_bit_identical(full_ref.load_closure().expect("full closure").as_ref()),
+            "SearcherCore P5 prebuilt enum table after superseded cutover MUST be bit-identical to full build"
+        );
     }
 }

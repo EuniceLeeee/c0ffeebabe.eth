@@ -521,6 +521,16 @@ pub struct CausalStageTelemetry {
     pub rss_kb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_records_len: Option<u64>,
+
+    // C12.3C-2: Per-hop streaming first-emit, monotonic upgrade, and post-emit preemption telemetry
+    #[serde(default)]
+    pub first_wave_hop: u8,
+    #[serde(default)]
+    pub first_e2e_us: u64,
+    #[serde(default)]
+    pub wave_upgrades: u32,
+    #[serde(default)]
+    pub preempted_after_emit: bool,
 }
 
 /// Point 1 (`C12.1`): 7-segment block cutover timing record.
