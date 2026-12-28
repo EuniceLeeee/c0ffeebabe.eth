@@ -40,9 +40,8 @@ use mev_contracts::{
 use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, compile_ready_edge_runtime_program,
-    ColdProbeCompiler, PreSizingStateSeeder, ReadyClaimOpportunityProvider,
-    ReadySelectorExecutionLegSession, UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics,
-    UnifiedOpportunityEvaluator,
+    ColdProbeCompiler, ReadyClaimOpportunityProvider, ReadySelectorExecutionLegSession,
+    UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics, UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
 use mev_core::pricing::coordinator::{L0EngineRollbackCheckpoint, L0ProbeError};
@@ -66,8 +65,8 @@ use mev_core::ready::{
     SealedPackageLoadOptions, SqlPriceEdge, WETH_ADDRESS,
 };
 use mev_core::searcher_core::{
-    BlockHeadPricer, HeadPricingRequest, HeadPricingResult, L0EngineBlockPricer,
-    ZeroCopyOverlayCarryPricer,
+    BlockHeadPricer, CutoverSegmentTimings, HeadPricingRequest, HeadPricingResult,
+    L0EngineBlockPricer, ZeroCopyOverlayCarryPricer,
 };
 use mev_core::sizing::build_r3a_overrides_r12_clean;
 use mev_core::state_stream_journal::disk_writer::CoreObj;
@@ -79,18 +78,21 @@ use mev_core::telemetry::{
 use mev_core::touch::{BlockTouchSet, RawEthLog};
 use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::revm_types::{
-    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv,
-};
+use mev_revm::revm_types::WireBundleId;
 use mev_revm::shared_bulk_pool;
+use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedOfflineSqliteFixture;
 use mev_revm::state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
+    StateDbReadRecorder,
 };
 use mev_selector_vm::declarative_execution::{exec_subscript_calldata, runtime_program_script};
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
 use mev_selector_vm::runtime::RevmBlockContext;
+use mev_streams::orderflow::replay::{
+    load_tape_manifest, write_tape_manifest, TapeManifest, TAPE_MANIFEST_SCHEMA_V1,
+};
 use mev_streams::orderflow::{
     ClaimFeedConfig, ClaimOrderflowFeed, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
     MevShareFeedConfig, MevShareOrderflowFeed, PublicMempoolFeedConfig, PublicMempoolOrderflowFeed,
@@ -985,6 +987,12 @@ pub fn bootstrap_ready_and_telemetry(
 
     // 3. Emit unified affirmative bootstrap markers across ALL 3 modes identically
     telemetry.emit_bootstrap_mode_marker(cfg.entry_mode, cfg.dry_run)?;
+    let binary_git_sha = option_env!("MEV_BINARY_GIT_SHA").unwrap_or("unknown");
+    let ready_manifest_commit = ready_report.identity.release_commit.trim();
+    telemetry.record_startup_identity(
+        binary_git_sha,
+        (!ready_manifest_commit.is_empty()).then_some(ready_manifest_commit),
+    )?;
     let pkg_label = ready_report
         .package_root
         .as_ref()
@@ -2555,9 +2563,13 @@ impl OrderflowFeed for R2SyncedOrderflowFeed {
 }
 
 fn resolve_replay_frames_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    for base in [cfg.replay_frames_dir.as_ref(), cfg.corpus_dir.as_ref()]
-        .into_iter()
-        .flatten()
+    for base in [
+        cfg.replay_frames_dir.as_ref(),
+        cfg.tape_dir.as_ref(),
+        cfg.corpus_dir.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if base.is_file() {
             return Some(base.clone());
@@ -2571,9 +2583,13 @@ fn resolve_replay_frames_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
 }
 
 fn resolve_replay_orderflow_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    for base in [cfg.orderflow_journal_dir.as_ref(), cfg.corpus_dir.as_ref()]
-        .into_iter()
-        .flatten()
+    for base in [
+        cfg.orderflow_journal_dir.as_ref(),
+        cfg.tape_dir.as_ref(),
+        cfg.corpus_dir.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if base.is_file() {
             return Some(base.clone());
@@ -3190,7 +3206,37 @@ pub struct SharedRevmBundle {
     pub revm_core: Arc<RevmCoreInner>,
     pub executor_code_hex: Option<String>,
     pub has_mdbx: bool,
+    pub has_offline_sqlite: bool,
     pub sqlite_fixture_path: Option<PathBuf>,
+    pub tape_recorder: Option<Arc<StateDbReadRecorder>>,
+}
+
+/// Locates the offline SQLite state snapshot path from `--package-b-state-fixture` or `--tape-dir`
+/// (`manifest.json` -> `sqlite_path` or `<dir>/*.sqlite`).
+pub fn locate_tape_or_fixture_sqlite_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
+    if let Some(p) = cfg
+        .package_b_state_fixture
+        .as_deref()
+        .and_then(locate_sqlite_state_fixture)
+    {
+        return Some(p);
+    }
+    if let Some(td) = cfg.tape_dir.as_deref() {
+        let base_dir = if td.is_file() {
+            td.parent().unwrap_or(td)
+        } else {
+            td
+        };
+        if let Ok(manifest) = load_tape_manifest(td) {
+            if let Some(p) = manifest.resolve_sqlite_path(base_dir) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = locate_sqlite_state_fixture(base_dir) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Validates that `path` points to a readable local Reth MDBX directory (or its `mdbx.dat` file)
@@ -3427,8 +3473,10 @@ pub fn build_shared_revm_core(
     let executor_addr = boot.safety_config.executor_address;
     let owner_addr = boot.safety_config.owner_address;
     let require_live_fresh_mdbx = cfg.entry_mode == EntryMode::Live && cfg.fresh_prices;
+    let sqlite_fixture_path = locate_tape_or_fixture_sqlite_path(cfg);
 
-    let (revm_core, has_mdbx, mut executor_code_hex) = if require_live_fresh_mdbx {
+    let (revm_core, has_mdbx, has_offline_sqlite, mut executor_code_hex) = if require_live_fresh_mdbx
+    {
         // P0-01: Live `--fresh-prices` MUST fail closed if `mdbx_path` is missing or not a
         // readable Reth MDBX directory — NEVER silently construct memory-only REVM!
         let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
@@ -3443,6 +3491,7 @@ pub fn build_shared_revm_core(
         (
             Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
             true,
+            false,
             mdbx_exec_code,
         )
     } else if let Some(ref mdbx_path) = cfg.mdbx_path {
@@ -3453,27 +3502,84 @@ pub fn build_shared_revm_core(
             (
                 Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
                 true,
+                false,
                 mdbx_exec_code,
+            )
+        } else if let Some(ref sqlite_path) = sqlite_fixture_path {
+            // C12.1: Native offline SQLite `StateDb` backend — L0, R1, R2ProbeExecutor,
+            // SelfHealer, Claim, and R3a ALL execute on the exact same pipeline as Live!
+            let fixture = Arc::new(
+                SharedOfflineSqliteFixture::open_readonly(sqlite_path).map_err(|e| {
+                    format!(
+                        "open offline sqlite fixture '{}': {e}",
+                        sqlite_path.display()
+                    )
+                })?,
+            );
+            let exec_code = fixture
+                .read_account_at_block(executor_addr, fixture.base_block())
+                .ok()
+                .flatten()
+                .and_then(|a| a.code)
+                .filter(|c| !c.is_empty())
+                .map(|c| format!("0x{}", hex::encode(&c)));
+            let state_db = Arc::new(StateDb::open_offline_sqlite(fixture).map_err(|e| {
+                format!(
+                    "open StateDb offline sqlite backend '{}': {e}",
+                    sqlite_path.display()
+                )
+            })?);
+            (
+                Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
+                false,
+                true,
+                exec_code,
             )
         } else {
             (
                 Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?),
                 false,
+                false,
                 None,
             )
         }
+    } else if let Some(ref sqlite_path) = sqlite_fixture_path {
+        // C12.1: Native offline SQLite `StateDb` backend (ZERO `PreSizingStateSeeder`!).
+        let fixture = Arc::new(
+            SharedOfflineSqliteFixture::open_readonly(sqlite_path).map_err(|e| {
+                format!(
+                    "open offline sqlite fixture '{}': {e}",
+                    sqlite_path.display()
+                )
+            })?,
+        );
+        let exec_code = fixture
+            .read_account_at_block(executor_addr, fixture.base_block())
+            .ok()
+            .flatten()
+            .and_then(|a| a.code)
+            .filter(|c| !c.is_empty())
+            .map(|c| format!("0x{}", hex::encode(&c)));
+        let state_db = Arc::new(StateDb::open_offline_sqlite(fixture).map_err(|e| {
+            format!(
+                "open StateDb offline sqlite backend '{}': {e}",
+                sqlite_path.display()
+            )
+        })?);
+        (
+            Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
+            false,
+            true,
+            exec_code,
+        )
     } else {
         (
             Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?),
             false,
+            false,
             None,
         )
     };
-
-    let sqlite_fixture_path = cfg
-        .package_b_state_fixture
-        .as_deref()
-        .and_then(locate_sqlite_state_fixture);
 
     // Register R2 BatchProbe owner & recorder code bundles unconditionally on the shared REVM core.
     let owner_batch_code = build_batch_probe_owner_code(executor_addr)?;
@@ -3487,7 +3593,7 @@ pub fn build_shared_revm_core(
         &format!("0x{}", hex::encode(&recorder_code)),
     )?;
 
-    // Fallback to offline SQLite fixture for `"executor"` bytecode when not already resolved from MDBX.
+    // Fallback to offline SQLite fixture for `"executor"` bytecode when not already resolved.
     if executor_code_hex.is_none() {
         executor_code_hex = sqlite_fixture_path.as_ref().and_then(|p| {
             let anchor = boot.ready_report.anchor_block.max(26_708_683);
@@ -3502,47 +3608,214 @@ pub fn build_shared_revm_core(
         let _ = revm_core.register_code_bundle_inproc("executor", code_hex)?;
     }
 
+    // C12.1: Opt-in read-through tape recorder (`--record-tape-dir`): zero overhead when unset!
+    let tape_recorder = if cfg.record_tape_dir.is_some() {
+        let recorder = Arc::new(StateDbReadRecorder::new());
+        recorder.set_metadata("schema", "c12.tape.sqlite.v1");
+        recorder.set_metadata(
+            "binary_git_sha",
+            option_env!("MEV_BINARY_GIT_SHA").unwrap_or("unknown"),
+        );
+        if !boot.ready_report.identity.release_commit.trim().is_empty() {
+            recorder.set_metadata(
+                "ready_manifest_commit",
+                boot.ready_report.identity.release_commit.clone(),
+            );
+        }
+        if let Some(ref code_hex) = executor_code_hex {
+            let trimmed = code_hex
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| code_hex.trim().strip_prefix("0X"))
+                .unwrap_or(code_hex.trim());
+            if let Ok(raw) = hex::decode(trimmed) {
+                if !raw.is_empty() {
+                    let ch = alloy_primitives::keccak256(&raw);
+                    recorder.record_bytecode_raw(ch, &raw);
+                }
+            }
+        }
+        // Prefetch up to 256 lookback headers from local loopback Reth HTTP (0 Alchemy CU)
+        // so recorded tapes can execute EVM `BLOCKHASH(n)` completely offline!
+        if has_mdbx {
+            if let Ok(tip_hdr) = resolve_verified_mdbx_tip_header(
+                revm_core.state_db(),
+                cfg.rpc_url.as_deref(),
+                0,
+            ) {
+                recorder.record_block_header(&tip_hdr, Address::ZERO, B256::ZERO);
+                if let Some(ref url) = cfg.rpc_url {
+                    if !url.trim().is_empty() && assert_loopback_l0_rpc_url(url).is_ok() {
+                        if let Ok(recent_hashes) = prefetch_recent_canonical_block_hashes_loopback_rpc(
+                            url,
+                            tip_hdr.number,
+                            256,
+                        ) {
+                            for (bn, bh) in recent_hashes {
+                                recorder.record_block_hash(bn, bh);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        revm_core
+            .state_db()
+            .install_read_recorder(Arc::clone(&recorder));
+        Some(recorder)
+    } else {
+        None
+    };
+
     Ok(SharedRevmBundle {
         revm_core,
         executor_code_hex,
         has_mdbx,
+        has_offline_sqlite,
         sqlite_fixture_path,
+        tape_recorder,
     })
 }
 
-/// Offline read-only SQLite demand seeder bridging `--package-b-state-fixture` into
-/// [`UnifiedOpportunityEvaluator`] with 0 Alchemy CU.
-struct OfflineSqlitePreSizingSeeder {
-    fixture_path: PathBuf,
-    default_block: u64,
+fn copy_or_link_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create parent dir '{}': {e}", parent.display()))?;
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("copy '{}' -> '{}': {e}", src.display(), dst.display()))
 }
 
-impl PreSizingStateSeeder for OfflineSqlitePreSizingSeeder {
-    fn seed_before_sizing(
-        &self,
-        parent_block: u64,
-        _parent_hash: B256,
-        target_env: &WireTargetEnv,
-        r3a_overrides: &[WireMdbxAccountOverride],
-        revm_core: &RevmCoreInner,
-        seed_inputs: &[WireMdbxDirtyEdgeInput],
-        seed_addresses: &[Address],
-    ) -> Result<(), String> {
-        let sqlite = OfflineSqliteStateFixture::open_readonly(
-            &self.fixture_path,
-            parent_block.max(self.default_block),
-        )?;
-        let _stats = sqlite.demand_seed_revm_core(
-            parent_block,
-            revm_core,
-            target_env,
-            r3a_overrides,
-            &[],
-            seed_inputs,
-            seed_addresses,
-        )?;
-        Ok(())
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create dir '{}': {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read dir '{}': {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry '{}': {e}", src.display()))?;
+        let s = entry.path();
+        let d = dst.join(entry.file_name());
+        if s.is_dir() {
+            copy_dir_recursive(&s, &d)?;
+        } else if s.is_file() {
+            copy_or_link_file(&s, &d)?;
+        }
     }
+    Ok(())
+}
+
+/// Finalizes a self-contained persistent tape directory after orderly 5-step shutdown (`C12.1`):
+/// 1. Flushes `StateDbReadRecorder` to `<tape_dir>/state-snapshot.sqlite`;
+/// 2. Copies/hardlinks `state-stream-frames*.jsonl`, `orderflow-journal/`, `live.log`, and
+///    optional `price-continuation/` from `cfg.run_dir`;
+/// 3. Records `ready_dir` / `release_dir` references and writes `<tape_dir>/manifest.json` with
+///    compile-time `binaryGitSha` (`MEV_BINARY_GIT_SHA`).
+pub fn finalize_recorded_tape(
+    tape_dir: &Path,
+    cfg: &ResolvedRuntimeConfig,
+    ready_report: &ReadyBootstrapReport,
+    recorder: Option<&StateDbReadRecorder>,
+    blocks_processed: u64,
+    frames_count: u64,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(tape_dir)
+        .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
+
+    let mut sqlite_rel: Option<String> = None;
+    let mut block_min = ready_report.anchor_block;
+    let mut block_max = ready_report.anchor_block;
+    let mut blocks_count = blocks_processed;
+    if let Some(rec) = recorder {
+        let sqlite_dst = tape_dir.join("state-snapshot.sqlite");
+        let stats = rec
+            .flush_to_sqlite(&sqlite_dst)
+            .map_err(|e| format!("flush recorded tape sqlite '{}': {e}", sqlite_dst.display()))?;
+        sqlite_rel = Some("state-snapshot.sqlite".to_string());
+        if let Some((bmin, bmax, cnt)) = rec.recorded_header_range() {
+            block_min = bmin;
+            block_max = bmax;
+            if blocks_count == 0 {
+                blocks_count = cnt as u64;
+            }
+        } else if stats.base_block > 0 {
+            block_min = stats.base_block;
+            block_max = stats.base_block;
+        }
+    }
+
+    // Copy/link all `state-stream-frames*.jsonl` segments and `live.log`.
+    let mut has_frames = false;
+    if let Ok(rd) = fs::read_dir(&cfg.run_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name.starts_with("state-stream-frames") && name.ends_with(".jsonl"))
+                || name == "live.log"
+                || name == "orderflow-payloads.jsonl"
+            {
+                if name.starts_with("state-stream-frames") {
+                    has_frames = true;
+                }
+                copy_or_link_file(&p, &tape_dir.join(&name))?;
+            }
+        }
+    }
+
+    // Copy/link `orderflow-journal/` if present.
+    let mut orderflow_rel: Option<String> = None;
+    let src_oj = cfg.run_dir.join("orderflow-journal");
+    if src_oj.is_dir() {
+        copy_dir_recursive(&src_oj, &tape_dir.join("orderflow-journal"))?;
+        orderflow_rel = Some("orderflow-journal".to_string());
+    }
+
+    // Copy/link `price-continuation/` if present.
+    let src_pc = cfg.run_dir.join("price-continuation");
+    if src_pc.is_dir() {
+        copy_dir_recursive(&src_pc, &tape_dir.join("price-continuation"))?;
+    }
+
+    let created_at_utc = format!("unix-ms:{}", cfg.clock.now_unix_ms());
+    let binary_git_sha = option_env!("MEV_BINARY_GIT_SHA")
+        .unwrap_or("unknown")
+        .to_string();
+    let ready_manifest_commit = (!ready_report.identity.release_commit.trim().is_empty())
+        .then(|| ready_report.identity.release_commit.clone());
+
+    let ready_dir_str = cfg
+        .ready_dir
+        .as_ref()
+        .or(ready_report.package_root.as_ref())
+        .map(|p| p.display().to_string());
+    let release_dir_str = cfg
+        .release_dir
+        .as_ref()
+        .or(ready_report.package_root.as_ref())
+        .map(|p| p.display().to_string());
+
+    let manifest = TapeManifest {
+        schema: TAPE_MANIFEST_SCHEMA_V1.to_string(),
+        created_at_utc,
+        binary_git_sha,
+        ready_manifest_commit,
+        block_min,
+        block_max,
+        blocks_count,
+        frames_count,
+        sqlite_path: sqlite_rel,
+        frames_path: has_frames.then(|| "state-stream-frames.jsonl".to_string()),
+        orderflow_dir: orderflow_rel,
+        ready_dir: ready_dir_str,
+        release_dir: release_dir_str,
+    };
+    write_tape_manifest(tape_dir, &manifest)
 }
 
 fn locate_sqlite_state_fixture(path: &Path) -> Option<PathBuf> {
@@ -3977,9 +4250,10 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
             }
         }
 
-        // 2. Live Reth MDBX quoting via `MdbxSingleLegQuoter` backed by the shared `RevmCoreInner`
-        //    (`StateDb`) strictly on `BULK_POOL` (R-29 + R-03), preserving typed `PricingStateError`.
-        if self.has_mdbx {
+        // 2. Live Reth MDBX or native Offline SQLite `StateDb` quoting (`C12.1`) via
+        //    `MdbxSingleLegQuoter` backed by the shared `RevmCoreInner` (`StateDb`) strictly on
+        //    `BULK_POOL` (R-29 + R-03), preserving typed `PricingStateError`.
+        if self.has_mdbx || self.revm_core.state_db().has_offline_sqlite() {
             let block_ctx = self
                 .active_block_ctx
                 .read()
@@ -4033,7 +4307,7 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
         reqs: &[EdgeProbeRequest],
         clock: &dyn RuntimeClock,
     ) -> Vec<Result<EdgeProbeResult, L0ProbeError>> {
-        if !self.has_mdbx || reqs.is_empty() {
+        if (!self.has_mdbx && !self.revm_core.state_db().has_offline_sqlite()) || reqs.is_empty() {
             return reqs
                 .iter()
                 .map(|r| self.probe_edge_typed(r, clock))
@@ -6048,6 +6322,8 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
     telemetry: Arc<UnifiedTelemetrySink>,
+    tape_recorder: Option<Arc<StateDbReadRecorder>>,
+    last_cutover_segments: Option<CutoverSegmentTimings>,
 }
 
 /// Adaptive `A1` MDBX tip-wait backoff schedule (`U3-1` Item #7):
@@ -6406,7 +6682,17 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         req: &HeadPricingRequest<'_>,
         clock: &dyn RuntimeClock,
     ) -> Result<HeadPricingResult, String> {
+        let mut segs = CutoverSegmentTimings {
+            block_number: req.header.number,
+            ..CutoverSegmentTimings::default()
+        };
+        if let Some(ref rec) = self.tape_recorder {
+            rec.record_block_header(req.header, Address::ZERO, B256::ZERO);
+        }
+        let mdbx_wait_t0 = std::time::Instant::now();
         self.wait_for_live_mdbx_tip_if_needed(req.header);
+        segs.mdbx_wait_us =
+            u64::try_from(mdbx_wait_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let Some(ref db) = self.live_mdbx_state_db {
             db.register_canonical_block_hash(req.header.number, req.header.hash);
             if req.header.number > 0 && req.header.parent_hash != B256::ZERO {
@@ -6440,7 +6726,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                     quote_overlay: Arc::clone(&cur_engine_snap.quote_overlay),
                 })
             };
+            let probe_t0 = std::time::Instant::now();
             let commit_meta = self.build_commit_meta_for_snapshot(aligned_snap.as_ref(), false);
+            segs.probe_refresh_us =
+                u64::try_from(probe_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.last_cutover_segments = Some(segs);
             return Ok(HeadPricingResult {
                 next_snapshot: aligned_snap,
                 commit_meta,
@@ -6653,6 +6943,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         // Direct child (or in-history shallow reorg): fetch blockHash-pinned logs (fail-closed!)
         // and apply incremental L0 update, restoring `restore_checkpoint` on ANY failure!
         self.inner.quoter.set_active_header(req.header);
+        let get_logs_t0 = std::time::Instant::now();
         let (touch_set, amount_in_overrides) = match self.build_touch_set_for_header(req.header) {
             Ok(pair) => pair,
             Err(err) => {
@@ -6662,6 +6953,8 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                 return Err(err);
             }
         };
+        segs.get_logs_us =
+            u64::try_from(get_logs_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         let touch_diag = (
             touch_set.direct_pools.len(),
             touch_set.direct_public_legs.len(),
@@ -6674,7 +6967,9 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
             .touch_sets_by_block
             .insert(req.header.number, touch_set);
 
+        let l0_t0 = std::time::Instant::now();
         let priced_res = self.inner.price_block(req, clock);
+        segs.l0_price_us = u64::try_from(l0_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.inner.touch_sets_by_block.remove(&req.header.number);
         self.inner.amount_in_overrides.clear();
         let mut res = match priced_res {
@@ -6701,7 +6996,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         }
 
         // P0-05: Atomically publish refreshed & pruned PropAMM R2 probe table.
+        let probe_t0 = std::time::Instant::now();
         res.commit_meta = self.build_commit_meta_for_snapshot(res.next_snapshot.as_ref(), false);
+        segs.probe_refresh_us =
+            u64::try_from(probe_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_cutover_segments = Some(segs);
         Ok(res)
     }
 
@@ -6711,6 +7010,10 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                 .unwrap_or_else(|p| p.into_inner())
                 .confirm_snapshot_committed(block_hash, graph_generation);
         }
+    }
+
+    fn last_cutover_segment_timings(&self) -> Option<CutoverSegmentTimings> {
+        self.last_cutover_segments.clone()
     }
 }
 
@@ -7392,7 +7695,9 @@ fn build_production_block_pricer(
             .seed_continuation_dir
             .as_ref()
             .is_some_and(|d| d.join("current.bin").is_file());
-    let has_quoter = shared_revm.has_mdbx || shared_revm.sqlite_fixture_path.is_some();
+    let has_quoter = shared_revm.has_mdbx
+        || shared_revm.has_offline_sqlite
+        || shared_revm.sqlite_fixture_path.is_some();
 
     if !has_topology && !has_continuation && !has_quoter {
         if cfg.entry_mode == EntryMode::Live {
@@ -7473,6 +7778,8 @@ fn build_production_block_pricer(
         replay_deltas_by_block,
         probe_manager,
         telemetry: Arc::clone(&boot.telemetry),
+        tape_recorder: shared_revm.tape_recorder.clone(),
+        last_cutover_segments: None,
     };
     let _ = boot.telemetry.emit_live_log_line(&format!(
         "[searcher/l0-pricer] mode={:?} refWethWei={} mdbx={} sqlite={}",
@@ -7645,6 +7952,7 @@ pub struct ProductionRuntimeComponents {
     pub registered_probe_audit: R2ProbeRegistrationAudit,
     pub claim_provider_attached: bool,
     pub reference_weth_input_wei: U256,
+    pub tape_recorder: Option<Arc<StateDbReadRecorder>>,
 }
 
 fn build_production_opportunity_evaluator_with_shared(
@@ -7744,6 +8052,7 @@ fn build_production_opportunity_evaluator_with_shared(
         // uniformly across Live, Replay, and Accept so offline tests exercise the exact same
         // single-table eviction path as Live while keeping steady-state RAM flat under 24G!
         max_cached_enum_tables: 1,
+        replay_discipline: cfg.replay_discipline,
         ..UnifiedEvaluatorConfig::default()
     };
 
@@ -7779,12 +8088,8 @@ fn build_production_opportunity_evaluator_with_shared(
         evaluator = evaluator.with_touch_index(Arc::new(ready_rt.touch_index.clone()));
     }
 
-    if let Some(ref sqlite_path) = shared_revm.sqlite_fixture_path {
-        evaluator = evaluator.with_pre_sizing_seeder(Arc::new(OfflineSqlitePreSizingSeeder {
-            fixture_path: sqlite_path.clone(),
-            default_block: boot.ready_report.anchor_block.max(26_708_683),
-        }));
-    }
+    // C12.1: Fail closed if `LiveEquivalent` replay discipline detects any forbidden shortcut.
+    evaluator.validate_replay_discipline()?;
 
     // B3: Attach single canonical `ReadyClaimOpportunityProvider` whenever `claim_instances` is non-empty!
     let mut claim_provider_attached = false;
@@ -7850,7 +8155,9 @@ pub fn build_production_opportunity_evaluator(
                 revm_core: Arc::clone(pe.revm_core()),
                 executor_code_hex,
                 has_mdbx: pe.revm_core().state_db().has_mdbx(),
+                has_offline_sqlite: pe.revm_core().state_db().has_offline_sqlite(),
                 sqlite_fixture_path,
+                tape_recorder: pe.revm_core().state_db().read_recorder().cloned(),
             }
         }
         None => build_shared_revm_core(cfg, boot)?,
@@ -8000,7 +8307,7 @@ pub fn build_production_runtime_components(
     )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
-        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
+        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} offlineSqlite={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
         cfg.entry_mode,
         seed_outcome.initial_quotes_loaded,
         registered_probe_audit.succeeded_edges,
@@ -8009,6 +8316,7 @@ pub fn build_production_runtime_components(
         claim_provider_attached,
         l0_cfg.reference_weth_input,
         shared_revm.has_mdbx,
+        shared_revm.has_offline_sqlite,
         built_sink.wired_channels,
         built_sink.synced_onchain_nonce,
         built_sink.bounded_session_bounds,
@@ -8027,6 +8335,7 @@ pub fn build_production_runtime_components(
         registered_probe_audit,
         claim_provider_attached,
         reference_weth_input_wei: l0_cfg.reference_weth_input,
+        tape_recorder: shared_revm.tape_recorder,
     })
 }
 
@@ -9377,6 +9686,8 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             probe_manager: None,
             telemetry,
+            tape_recorder: None,
+            last_cutover_segments: None,
         };
 
         // Part A: Skipped height 100 -> 102 (pool_p changed ONLY in 101, untouched in 102!).
@@ -10005,7 +10316,9 @@ mod tests {
             revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("mem revm")),
             executor_code_hex: None,
             has_mdbx: false,
+            has_offline_sqlite: false,
             sqlite_fixture_path: None,
+            tape_recorder: None,
         };
         let err_seed = match seed_initial_quote_overlay(
             &cfg,
@@ -11938,7 +12251,9 @@ mod tests {
             revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("revm")),
             executor_code_hex: None,
             has_mdbx: false,
+            has_offline_sqlite: false,
             sqlite_fixture_path: None,
+            tape_recorder: None,
         };
         let (evaluator, _) = build_production_opportunity_evaluator_with_shared(
             &cfg,
@@ -13323,6 +13638,8 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             probe_manager: Some(Arc::clone(&probe_mgr_arc)),
             telemetry,
+            tape_recorder: None,
+            last_cutover_segments: None,
         };
 
         // Cutover N+1 (block 101): `probe X` updates `v1 -> v2`, `probe Y` is removed.
@@ -13928,6 +14245,8 @@ mod tests {
             replay_deltas_by_block: BTreeMap::new(),
             probe_manager: None,
             telemetry,
+            tape_recorder: None,
+            last_cutover_segments: None,
         };
 
         let head_a2_snap = pricer.inner.engine.current_snapshot();

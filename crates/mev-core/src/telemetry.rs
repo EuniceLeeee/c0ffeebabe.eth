@@ -23,7 +23,7 @@ pub mod manifest;
 pub mod orderflow_journal;
 pub mod shutdown;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -53,14 +53,16 @@ use crate::state_stream_journal::disk_writer::{
 
 pub use artifacts::{
     assert_not_harness_owned, write_effective_mid_progress, BackrunSourceSlice,
-    DirectionLegDiagnostics, EffectiveMidProgress, EntrySourceSlice, GapActiveFilters,
-    GapReportV2, GapRpcCallCounts, GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow,
-    OrderflowFunnelSummary, OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner,
-    RouteTelemetryRecord, RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowRecord,
-    StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
-    WideCapRecallOpportunity, WideCapRecallTotals, DEFAULT_LIVE_CAP_MAX_CANDIDATES,
-    DEFAULT_LIVE_SEAT_CAP, DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE,
-    GAP_REPORT_V2_SCHEMA, WIDE_CAP_2000_RECALL_SCHEMA,
+    CausalTelemetrySummaryArtifact, DirectionLegDiagnostics, EffectiveMidProgress,
+    EntrySourceSlice, GapActiveFilters, GapReportV2, GapRpcCallCounts, GapSummary,
+    GapVerdictSlice, OrderflowChannelFunnelRow, OrderflowFunnelSummary,
+    OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner, RouteTelemetryRecord,
+    RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowRecord, StrategyKindSlice,
+    WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
+    WideCapRecallOpportunity, WideCapRecallTotals, CAUSAL_TELEMETRY_SUMMARY_FILENAME,
+    CAUSAL_TELEMETRY_SUMMARY_SCHEMA, DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP,
+    DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA,
+    WIDE_CAP_2000_RECALL_SCHEMA,
 };
 pub use flight_sqlite::{
     compress_frbin_segments_gzip, encode_frbin_segment_bytes, flight_event_to_sql_row,
@@ -71,9 +73,10 @@ pub use flight_sqlite::{
     FLIGHT_RECORDER_SQLITE_SCHEMA,
 };
 pub use live_log::{
-    format_block_timing_line, format_bootstrap_mode_line, parse_state_stream_log_kv, redact_ws_url,
-    scrub_log_secrets, validate_rpc_error_reason, StateStreamEvalOutcome, StateStreamLogRecord,
-    STATE_STREAM_LOG_PREFIX,
+    format_block_timing_line, format_bootstrap_mode_line, format_cutover_segments_line,
+    format_startup_identity_line, parse_state_stream_log_kv, redact_ws_url, scrub_log_secrets,
+    validate_rpc_error_reason, StateStreamEvalOutcome, StateStreamLogRecord,
+    BINARY_IDENTITY_LOG_PREFIX, CUTOVER_SEGMENTS_LOG_PREFIX, STATE_STREAM_LOG_PREFIX,
 };
 pub use manifest::{
     build_run_artifacts_manifest, discover_orderflow_segments_strict,
@@ -97,7 +100,9 @@ pub use shutdown::{
 };
 
 pub use mev_contracts::{
-    CanonicalOrderflowPayloadRecord, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+    CanonicalOrderflowPayloadRecord, CausalStageTelemetry, CutoverSegmentTelemetry,
+    ProfitabilityFourDimCounts, ProfitabilityFourDimSummary,
+    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
 };
 
 pub const ORDERFLOW_PAYLOAD_PROVENANCE_SCHEMA_VERSION: u8 =
@@ -373,8 +378,224 @@ fn canonical_frame_key(stream_name: &str, connection_epoch: u64, seq: u64) -> Fr
 #[derive(Default)]
 struct LifecycleOwnershipState {
     pending_profitable: HashMap<FrameKey, PendingProfitableFrame>,
+    pending_causal: HashMap<FrameKey, CausalStageTelemetry>,
     emitted_terminal: HashSet<FrameKey>,
     dispositions: Vec<WaveDisposition>,
+}
+
+#[derive(Default)]
+struct FourDimBucket {
+    profitable_waves: u64,
+    logical_replacement_groups: BTreeSet<String>,
+    profitable_target_blocks: BTreeSet<u64>,
+    unique_route_opportunities: BTreeSet<(u64, String)>,
+}
+
+impl FourDimBucket {
+    fn record(&mut self, target_block: u64, logical_group: &str, route_key: &str) {
+        self.profitable_waves = self.profitable_waves.saturating_add(1);
+        self.logical_replacement_groups
+            .insert(logical_group.to_string());
+        self.profitable_target_blocks.insert(target_block);
+        self.unique_route_opportunities
+            .insert((target_block, route_key.to_string()));
+    }
+
+    fn counts(&self) -> ProfitabilityFourDimCounts {
+        ProfitabilityFourDimCounts {
+            profitable_waves: self.profitable_waves,
+            logical_replacement_groups: self.logical_replacement_groups.len() as u64,
+            profitable_target_blocks: self.profitable_target_blocks.len() as u64,
+            unique_route_opportunities: self.unique_route_opportunities.len() as u64,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProfitabilityFourDimTracker {
+    overall: FourDimBucket,
+    by_stream: BTreeMap<String, FourDimBucket>,
+}
+
+impl ProfitabilityFourDimTracker {
+    fn record_wave(
+        &mut self,
+        stream_name: &str,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        route_key: &str,
+    ) {
+        let stream_norm = {
+            let s = stream_name.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                "unknown".to_string()
+            } else {
+                s
+            }
+        };
+        let group_norm = {
+            let g = logical_replacement_uuid.trim().to_ascii_lowercase();
+            if g.is_empty() {
+                format!("state-stream:{stream_norm}:{target_block}")
+            } else {
+                g
+            }
+        };
+        let route_norm = route_key.trim();
+        self.overall.record(target_block, &group_norm, route_norm);
+        self.by_stream
+            .entry(stream_norm)
+            .or_default()
+            .record(target_block, &group_norm, route_norm);
+    }
+
+    fn summary(&self) -> ProfitabilityFourDimSummary {
+        let overall = self.overall.counts();
+        let by_stream = self
+            .by_stream
+            .iter()
+            .map(|(k, b)| (k.clone(), b.counts()))
+            .collect();
+        ProfitabilityFourDimSummary {
+            profitable_waves: overall.profitable_waves,
+            logical_replacement_groups: overall.logical_replacement_groups,
+            profitable_target_blocks: overall.profitable_target_blocks,
+            unique_route_opportunities: overall.unique_route_opportunities,
+            by_stream,
+        }
+    }
+}
+
+/// Real monotonic stage completion timestamps in nanoseconds resolved from [`CausalStageTelemetry`]
+/// (when supplied) or anchored cumulatively from `eval_started_at_ms` (`C12.1`).
+///
+/// Strictly enforces `s4_r2_ns <= s5_enum_ns <= s6_r3a_ns <= s7_ev_gate_ns <= s9_sign_wire_ns`
+/// and NEVER synthesizes `received_at_ms + stage_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedStageTimestampsNs {
+    pub s4_r2_ns: u64,
+    pub s5_enum_ns: u64,
+    pub s6_r3a_ns: u64,
+    pub s7_ev_gate_ns: u64,
+    pub s9_sign_wire_ns: u64,
+}
+
+fn ms_to_ns_non_neg(ms: f64) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else {
+        (ms * 1_000_000.0).round() as u64
+    }
+}
+
+/// Resolves strictly monotonic nanosecond timestamps across `S4..S9` (`C12.1`).
+pub fn resolve_stage_timestamps_ns(
+    log_record: &StateStreamLogRecord,
+    causal: Option<&CausalStageTelemetry>,
+) -> ResolvedStageTimestampsNs {
+    let eval_start_ns = log_record
+        .eval_started_at_ms
+        .max(log_record.received_at_ms)
+        .saturating_mul(1_000_000);
+    let r2_dur_ns = ms_to_ns_non_neg(log_record.r2_ms);
+    let enum_dur_ns = ms_to_ns_non_neg(log_record.enum_ms);
+    let r3a_dur_ns = ms_to_ns_non_neg(log_record.r3a_ms);
+    let ready_unix_ns = log_record
+        .first_wave_ready_at_ms
+        .map(|m| m.saturating_mul(1_000_000));
+
+    if let Some(c) = causal {
+        let s4 = c
+            .r2_end_ns
+            .or_else(|| c.r2_start_ns.map(|s| s.saturating_add(r2_dur_ns)))
+            .unwrap_or_else(|| eval_start_ns.saturating_add(r2_dur_ns));
+        let s5 = c
+            .enum_end_ns
+            .or_else(|| c.enum_start_ns.map(|s| s.saturating_add(enum_dur_ns)))
+            .unwrap_or_else(|| s4.saturating_add(enum_dur_ns))
+            .max(s4);
+        let s6 = c
+            .r3a_end_ns
+            .or_else(|| c.r3a_start_ns.map(|s| s.saturating_add(r3a_dur_ns)))
+            .unwrap_or_else(|| s5.saturating_add(r3a_dur_ns))
+            .max(s5);
+        let settle_dur_ns = c.settle_us.saturating_mul(1_000);
+        let s7 = c.settle_start_ns.unwrap_or(s6).max(s6);
+        let s9 = c
+            .settle_end_ns
+            .unwrap_or_else(|| {
+                let fallback = s7.saturating_add(settle_dur_ns);
+                // Only align with unix-epoch `first_wave_ready_at_ms` when timestamps share the
+                // unix-epoch clock domain (>= 1e15 ns); preserve pure monotonic domain otherwise.
+                if s7 >= 1_000_000_000_000_000 {
+                    ready_unix_ns.map_or(fallback, |r| r.max(fallback))
+                } else {
+                    fallback
+                }
+            })
+            .max(s7);
+        return ResolvedStageTimestampsNs {
+            s4_r2_ns: s4,
+            s5_enum_ns: s5,
+            s6_r3a_ns: s6,
+            s7_ev_gate_ns: s7,
+            s9_sign_wire_ns: s9,
+        };
+    }
+
+    let s4 = eval_start_ns.saturating_add(r2_dur_ns);
+    let s5 = s4.saturating_add(enum_dur_ns);
+    let s6 = s5.saturating_add(r3a_dur_ns);
+    let s7 = s6;
+    let s9 = ready_unix_ns.unwrap_or(s7).max(s7);
+    ResolvedStageTimestampsNs {
+        s4_r2_ns: s4,
+        s5_enum_ns: s5,
+        s6_r3a_ns: s6,
+        s7_ev_gate_ns: s7,
+        s9_sign_wire_ns: s9,
+    }
+}
+
+fn extract_canonical_route_key(
+    shadow_record: Option<&StateStreamShadowRecord>,
+    recording_facts: Option<&RecordedEvaluationFacts>,
+    fallback_stream: &str,
+    connection_epoch: u64,
+    seq: u64,
+) -> String {
+    if let Some(shadow) = shadow_record {
+        if !shadow.edge_ids.is_empty() {
+            return shadow.edge_ids.join("->");
+        }
+    }
+    if let Some(facts) = recording_facts {
+        if let Some(cyc) = facts
+            .cycle_executions
+            .iter()
+            .find(|c| !c.edge_ids.is_empty())
+        {
+            return cyc.edge_ids.join("->");
+        }
+        if let Some(cyc) = facts
+            .cycle_executions
+            .iter()
+            .find(|c| !c.route_id.trim().is_empty())
+        {
+            return cyc.route_id.trim().to_string();
+        }
+        if let Some(cand) = facts
+            .enum_candidates
+            .iter()
+            .find(|c| c.selected && !c.edge_ids.is_empty())
+        {
+            return cand.edge_ids.join("->");
+        }
+    }
+    format!(
+        "wave:{}:{connection_epoch}:{seq}",
+        fallback_stream.trim().to_ascii_lowercase()
+    )
 }
 
 /// Complete frame lifecycle record payload submitted to [`UnifiedTelemetrySink::record_state_stream_frame_complete`].
@@ -691,6 +912,9 @@ pub struct UnifiedTelemetrySink {
     routes_writer: Mutex<Option<RoutesJsonlWriter>>,
     shadow_writer: Mutex<Option<ShadowJsonlWriter>>,
     lifecycle_ownership: Mutex<LifecycleOwnershipState>,
+    profitability_four_dim: Mutex<ProfitabilityFourDimTracker>,
+    cutover_segments: Mutex<Vec<CutoverSegmentTelemetry>>,
+    startup_identity: Mutex<Option<(String, Option<String>)>>,
     recorded_io_errors: Arc<Mutex<Vec<String>>>,
     extra_required_artifacts: Mutex<BTreeSet<String>>,
     last_manifest: Mutex<Option<RunArtifactsManifest>>,
@@ -798,6 +1022,9 @@ impl UnifiedTelemetrySink {
             routes_writer: Mutex::new(routes_writer),
             shadow_writer: Mutex::new(shadow_writer),
             lifecycle_ownership: Mutex::new(LifecycleOwnershipState::default()),
+            profitability_four_dim: Mutex::new(ProfitabilityFourDimTracker::default()),
+            cutover_segments: Mutex::new(Vec::new()),
+            startup_identity: Mutex::new(None),
             recorded_io_errors: Arc::new(Mutex::new(Vec::new())),
             extra_required_artifacts: Mutex::new(BTreeSet::new()),
             last_manifest: Mutex::new(None),
@@ -1239,6 +1466,97 @@ impl UnifiedTelemetrySink {
         Ok(())
     }
 
+    /// Records a Point 1 (`C12.1`) 7-segment cutover timing observation into `live.log`
+    /// (`[searcher/cutover-segments] ...`) and retains it for the run summary artifact.
+    pub fn record_cutover_segments(&self, seg: &CutoverSegmentTelemetry) -> Result<(), String> {
+        let line = format_cutover_segments_line(seg);
+        self.emit_live_log_line(&line)?;
+        let mut guard = self
+            .cutover_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(seg.clone());
+        Ok(())
+    }
+
+    /// Returns a snapshot of all recorded Point 1 cutover segment records (`C12.1`).
+    pub fn cutover_segments_snapshot(&self) -> Vec<CutoverSegmentTelemetry> {
+        self.cutover_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Records the Point 7 (`C12.1`) compile-time binary identity (`MEV_BINARY_GIT_SHA`) and
+    /// optional ready-manifest commit into `live.log` (`[searcher/binary-identity] ...`) and
+    /// retains it for `causal-telemetry-summary.json`.
+    pub fn record_startup_identity(
+        &self,
+        binary_git_sha: &str,
+        ready_manifest_commit: Option<&str>,
+    ) -> Result<(), String> {
+        let line = format_startup_identity_line(binary_git_sha, ready_manifest_commit);
+        self.emit_live_log_line(&line)?;
+        let clean_bin = scrub_log_secrets(binary_git_sha.trim()).replace(char::is_whitespace, "_");
+        let bin_val = if clean_bin.is_empty() {
+            "unknown".to_string()
+        } else {
+            clean_bin
+        };
+        let clean_manifest = ready_manifest_commit
+            .map(|s| scrub_log_secrets(s.trim()).replace(char::is_whitespace, "_"))
+            .filter(|s| !s.is_empty());
+        *self
+            .startup_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((bin_val, clean_manifest));
+        Ok(())
+    }
+
+    /// Returns the Point 7 (`C12.1`) 4-dimensional profitability rollup (overall + per-stream).
+    pub fn profitability_four_dim_summary(&self) -> ProfitabilityFourDimSummary {
+        self.profitability_four_dim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary()
+    }
+
+    /// Atomically writes `<run_dir>/causal-telemetry-summary.json` (`0600`) carrying the 4-dim
+    /// profitability rollup, startup binary identity, and cutover segments, registering it in
+    /// `run-artifacts-manifest.json` (`C12.1`).
+    pub fn write_causal_telemetry_summary(&self) -> Result<CausalTelemetrySummaryArtifact, String> {
+        let artifact = self.build_causal_telemetry_summary_artifact(self.clock.now_unix_ms());
+        let out_path = self.contract.run_dir.join(CAUSAL_TELEMETRY_SUMMARY_FILENAME);
+        let nonce = format!("{}-{}", std::process::id(), self.clock.now_unix_ms());
+        artifact.write_to_file(&self.contract.run_dir, &out_path, &nonce)?;
+        self.register_required_artifact(CAUSAL_TELEMETRY_SUMMARY_FILENAME);
+        self.refresh_post_shutdown_manifest_with_artifact(CAUSAL_TELEMETRY_SUMMARY_FILENAME)?;
+        Ok(artifact)
+    }
+
+    fn build_causal_telemetry_summary_artifact(
+        &self,
+        generated_at_ms: u64,
+    ) -> CausalTelemetrySummaryArtifact {
+        let (binary_git_sha, ready_manifest_commit) = self
+            .startup_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|(b, m)| (Some(b), m))
+            .unwrap_or((None, None));
+        let profitability_four_dim = self.profitability_four_dim_summary();
+        let cutover_segments = self.cutover_segments_snapshot();
+        CausalTelemetrySummaryArtifact::build(
+            &self.run_id,
+            generated_at_ms,
+            binary_git_sha,
+            ready_manifest_commit,
+            profitability_four_dim,
+            cutover_segments,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_s4_s5_trace_rows(
         &self,
@@ -1249,25 +1567,85 @@ impl UnifiedTelemetrySink {
         target_block: u64,
         outcome_str: &str,
         log_record: &StateStreamLogRecord,
+        causal: Option<&CausalStageTelemetry>,
     ) -> Result<(), String> {
         let src = source_kind_from_name(stream_name) as u8;
         let key_hex = format!(
             "0x{}",
             hex::encode(encode_victim_key_prefix(&format!("{stream_name}:{seq}")))
         );
-        let received_at_ms = log_record.received_at_ms;
-        for (stage, elapsed_us) in [
+        // C12.1: NEVER emit synthetic `received_at_ms + sid` timestamps! Always use real
+        // monotonic timestamps from `CausalStageTelemetry` or anchored cumulative ns from
+        // `eval_started_at_ms`, preserving `S4 <= S5 <= S6 <= S7EvGate <= S9`.
+        let ts = resolve_stage_timestamps_ns(log_record, causal);
+        let r2_elapsed_us = causal
+            .and_then(|c| match (c.r2_start_ns, c.r2_end_ns) {
+                (Some(s), Some(e)) if e >= s => Some(((e - s) / 1_000) as i64),
+                _ => None,
+            })
+            .unwrap_or_else(|| (log_record.r2_ms * 1000.0).round() as i64)
+            .max(1);
+        let enum_elapsed_us = causal
+            .and_then(|c| match (c.enum_start_ns, c.enum_end_ns) {
+                (Some(s), Some(e)) if e >= s => Some(((e - s) / 1_000) as i64),
+                _ => None,
+            })
+            .unwrap_or_else(|| (log_record.enum_ms * 1000.0).round() as i64)
+            .max(1);
+
+        let base_payload = format!("{{\"connectionEpoch\":{connection_epoch}}}");
+        let mut stages: Vec<(StageId, u64, i64, String)> = vec![
             (
                 StageId::S4R2Probe,
-                (log_record.r2_ms * 1000.0).round() as i64,
+                ts.s4_r2_ns,
+                r2_elapsed_us,
+                base_payload.clone(),
             ),
-            (StageId::S5Enum, (log_record.enum_ms * 1000.0).round() as i64),
-        ] {
+            (
+                StageId::S5Enum,
+                ts.s5_enum_ns,
+                enum_elapsed_us,
+                base_payload.clone(),
+            ),
+        ];
+
+        if let Some(c) = causal {
+            let r3a_elapsed_us = match (c.r3a_start_ns, c.r3a_end_ns) {
+                (Some(s), Some(e)) if e >= s => ((e - s) / 1_000) as i64,
+                _ => (log_record.r3a_ms * 1000.0).round() as i64,
+            }
+            .max(1);
+            let settle_elapsed_us = match (c.settle_start_ns, c.settle_end_ns) {
+                (Some(s), Some(e)) if e >= s => ((e - s) / 1_000) as i64,
+                _ => i64::try_from(c.settle_us).unwrap_or(i64::MAX),
+            }
+            .max(1);
+            let causal_payload = serde_json::to_string(&serde_json::json!({
+                "connectionEpoch": connection_epoch,
+                "causal": c,
+            }))
+            .unwrap_or_else(|_| base_payload.clone());
+            stages.push((
+                StageId::S6R3aSize,
+                ts.s6_r3a_ns,
+                r3a_elapsed_us,
+                base_payload,
+            ));
+            // Preserve `StageId::S7EvGate` exact variant name and numeric ID (`7`, `"S7_EV_GATE"`).
+            stages.push((
+                StageId::S7EvGate,
+                ts.s7_ev_gate_ns,
+                settle_elapsed_us,
+                causal_payload,
+            ));
+        }
+
+        for (stage, timestamp_ns, elapsed_us, payload_json) in stages {
             let sid = stage as u8;
             self.record_trace_event(&SqlTraceEventRow {
                 trace_id,
-                timestamp_ns: format!("{}000000", received_at_ms + u64::from(sid)),
-                elapsed_us: elapsed_us.max(1),
+                timestamp_ns: timestamp_ns.to_string(),
+                elapsed_us,
                 target_block: i64::try_from(target_block).unwrap_or(i64::MAX),
                 stage_id: i64::from(sid),
                 stage_name: stage_name_by_id(sid),
@@ -1285,7 +1663,7 @@ impl UnifiedTelemetrySink {
                 net_wei: None,
                 onchain_winner_tx: None,
                 postmortem_verdict: None,
-                payload_json: Some(format!("{{\"connectionEpoch\":{connection_epoch}}}")),
+                payload_json: Some(payload_json),
             })?;
         }
         Ok(())
@@ -1297,6 +1675,17 @@ impl UnifiedTelemetrySink {
     pub fn stage_profitable_frame_for_disposition(
         &self,
         pending: PendingProfitableFrame,
+    ) -> Result<(), String> {
+        self.stage_profitable_frame_for_disposition_with_causal(pending, None)
+    }
+
+    /// Additive `C12.1` variant of [`Self::stage_profitable_frame_for_disposition`] attaching
+    /// optional 7-point [`CausalStageTelemetry`] for real monotonic `S4..S9` timestamps and
+    /// structured causal `live.log` fields.
+    pub fn stage_profitable_frame_for_disposition_with_causal(
+        &self,
+        pending: PendingProfitableFrame,
+        causal: Option<&CausalStageTelemetry>,
     ) -> Result<(), String> {
         if pending.log_record.outcome != StateStreamEvalOutcome::ProfitableOpportunity {
             return Err(format!(
@@ -1321,9 +1710,12 @@ impl UnifiedTelemetrySink {
                 ));
             }
             if let std::collections::hash_map::Entry::Vacant(e) =
-                guard.pending_profitable.entry(key)
+                guard.pending_profitable.entry(key.clone())
             {
                 e.insert(pending.clone());
+                if let Some(c) = causal {
+                    guard.pending_causal.insert(key, c.clone());
+                }
                 true
             } else {
                 false
@@ -1338,6 +1730,7 @@ impl UnifiedTelemetrySink {
                 pending.target_block,
                 pending.log_record.outcome.as_str(),
                 &pending.log_record,
+                causal,
             )?;
         }
         Ok(())
@@ -1358,12 +1751,23 @@ impl UnifiedTelemetrySink {
         &self,
         rec: &FrameCompletionRecord,
     ) -> Result<(), String> {
+        self.record_completed_frame_with_causal(rec, None)
+    }
+
+    /// Additive `C12.1` variant of [`Self::record_state_stream_frame_complete`] carrying optional
+    /// 7-point [`CausalStageTelemetry`].
+    pub fn record_completed_frame_with_causal(
+        &self,
+        rec: &FrameCompletionRecord,
+        causal: Option<&CausalStageTelemetry>,
+    ) -> Result<(), String> {
         let is_profit = rec.log_record.outcome == StateStreamEvalOutcome::ProfitableOpportunity;
 
         if is_profit {
-            self.stage_profitable_frame_for_disposition(PendingProfitableFrame::from_completion(
-                rec,
-            ))?;
+            self.stage_profitable_frame_for_disposition_with_causal(
+                PendingProfitableFrame::from_completion(rec),
+                causal,
+            )?;
             if let Some(ref disp) = rec.disposition {
                 self.record_wave_disposition(disp)?;
             }
@@ -1402,7 +1806,7 @@ impl UnifiedTelemetrySink {
         let outcome_str = rec.log_record.outcome.as_str();
 
         // 1. Validate & emit `[searcher/state-stream] ...` line to `live.log`
-        let log_line = rec.log_record.format_line()?;
+        let log_line = rec.log_record.format_line_with_causal(causal)?;
         self.emit_live_log_line(&log_line)?;
 
         // 2. Emit non-profitable terminal `frame_lifecycle` into `JournalActor`
@@ -1452,7 +1856,7 @@ impl UnifiedTelemetrySink {
             }
         }
 
-        // 3. Persist S4_R2_PROBE and S5_ENUM to `index.sqlite`
+        // 3. Persist S4_R2_PROBE / S5_ENUM (and S6/S7EvGate when causal supplied) to `index.sqlite`
         self.emit_s4_s5_trace_rows(
             rec.trace_id,
             &rec.stream_name,
@@ -1461,6 +1865,7 @@ impl UnifiedTelemetrySink {
             rec.target_block,
             outcome_str,
             &rec.log_record,
+            causal,
         )?;
 
         // 4. Append shadow record when present
@@ -1902,6 +2307,22 @@ impl UnifiedTelemetrySink {
             }
         }
 
+        // C12.1: Persist `causal-telemetry-summary.json` (4-dim profitability rollup, binary
+        // identity, and cutover segments) prior to building `run-artifacts-manifest.json`.
+        {
+            let summary = self.build_causal_telemetry_summary_artifact(now_ms);
+            let summary_path = self.contract.run_dir.join(CAUSAL_TELEMETRY_SUMMARY_FILENAME);
+            let summary_nonce = format!("{}-{now_ms}-causal", std::process::id());
+            if let Err(err) =
+                summary.write_to_file(&self.contract.run_dir, &summary_path, &summary_nonce)
+            {
+                manifest_errors.push(format!("write causal-telemetry-summary.json failed: {err}"));
+                effective_had_gap = true;
+            } else {
+                self.register_required_artifact(CAUSAL_TELEMETRY_SUMMARY_FILENAME);
+            }
+        }
+
         let extra = self
             .extra_required_artifacts
             .lock()
@@ -2042,6 +2463,10 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         self.emit_live_log_line(&line)
     }
 
+    fn record_cutover_segments(&self, seg: &CutoverSegmentTelemetry) -> Result<(), String> {
+        UnifiedTelemetrySink::record_cutover_segments(self, seg)
+    }
+
     /// SOLE authorized writer of profitable terminal `frame_lifecycle` records,
     /// `frame_submitted_mark`, and `S9_SIGN_WIRE` SQLite trace rows (eliminates steal races).
     fn record_wave_disposition(&self, disposition: &WaveDisposition) -> Result<(), String> {
@@ -2050,7 +2475,7 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             disposition.connection_epoch,
             disposition.seq,
         );
-        let (claimed, staged) = {
+        let (claimed, staged, staged_causal) = {
             let mut guard = self
                 .lifecycle_ownership
                 .lock()
@@ -2062,7 +2487,12 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             } else {
                 None
             };
-            (first_owner, staged)
+            let staged_causal = if first_owner {
+                guard.pending_causal.remove(&key)
+            } else {
+                None
+            };
+            (first_owner, staged, staged_causal)
         };
         if !claimed {
             return Ok(());
@@ -2089,8 +2519,37 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
                     pending.log_record.first_wave_ready_at_ms = Some(ready_ms);
                 }
-                let log_line = pending.log_record.format_line()?;
+                let log_line = pending
+                    .log_record
+                    .format_line_with_causal(staged_causal.as_ref())?;
                 self.emit_live_log_line(&log_line)?;
+
+                // C12.1: Update 4-dim profitability rollup (waves / replacement groups / target blocks / unique routes).
+                {
+                    let logical_group = if !disposition.logical_replacement_uuid.trim().is_empty() {
+                        disposition.logical_replacement_uuid.as_str()
+                    } else if let Some(ref shadow) = pending.shadow_record {
+                        shadow.replacement_uuid.as_str()
+                    } else {
+                        ""
+                    };
+                    let route_key = extract_canonical_route_key(
+                        pending.shadow_record.as_ref(),
+                        Some(&pending.recording_facts),
+                        &pending.stream_name,
+                        pending.connection_epoch,
+                        pending.seq,
+                    );
+                    self.profitability_four_dim
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_wave(
+                            &pending.stream_name,
+                            pending.target_block,
+                            logical_group,
+                            &route_key,
+                        );
+                }
 
                 {
                     let guard = self
@@ -2174,7 +2633,7 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     }
                 }
 
-                // Emit S9_SIGN_WIRE terminal SQLite row
+                // Emit S9_SIGN_WIRE terminal SQLite row with real monotonic timestamp (>= S7EvGate).
                 let src = source_kind_from_name(&pending.stream_name) as u8;
                 let key_hex = format!(
                     "0x{}",
@@ -2183,10 +2642,8 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                         pending.stream_name, pending.seq
                     )))
                 );
-                let ready_ms = pending
-                    .log_record
-                    .first_wave_ready_at_ms
-                    .unwrap_or(pending.log_record.received_at_ms);
+                let resolved_ts =
+                    resolve_stage_timestamps_ns(&pending.log_record, staged_causal.as_ref());
                 let s9 = StageId::S9SignWire as u8;
                 let gross = pending.log_record.best_gross_wei.clone();
                 let net = pending
@@ -2195,7 +2652,7 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     .map(|s| s.net_profit_wei.clone());
                 self.record_trace_event(&SqlTraceEventRow {
                     trace_id: pending.trace_id,
-                    timestamp_ns: format!("{ready_ms}000000"),
+                    timestamp_ns: resolved_ts.s9_sign_wire_ns.to_string(),
                     elapsed_us: (pending.log_record.total_ms * 1000.0).round().max(1.0) as i64,
                     target_block: i64::try_from(pending.target_block).unwrap_or(i64::MAX),
                     stage_id: i64::from(s9),
@@ -2233,7 +2690,9 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 pending.log_record.outcome = StateStreamEvalOutcome::DeadlineOrAborted;
                 pending.log_record.first_wave_ready_at_ms = None;
                 pending.log_record.reason = Some(reject_reason.clone());
-                let log_line = pending.log_record.format_line()?;
+                let log_line = pending
+                    .log_record
+                    .format_line_with_causal(staged_causal.as_ref())?;
                 self.emit_live_log_line(&log_line)?;
 
                 let guard = self
@@ -2284,6 +2743,24 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         }
 
         // Direct disposition emission without a pre-staged `PendingProfitableFrame`
+        if is_signed_wave {
+            let route_key = extract_canonical_route_key(
+                None,
+                None,
+                &disposition.stream_name,
+                disposition.connection_epoch,
+                disposition.seq,
+            );
+            self.profitability_four_dim
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_wave(
+                    &disposition.stream_name,
+                    disposition.target_block,
+                    &disposition.logical_replacement_uuid,
+                    &route_key,
+                );
+        }
         let guard = self
             .state_stream_journal
             .lock()
@@ -3384,5 +3861,645 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir_drop);
+    }
+
+    #[test]
+    fn c12_1_sqlite_stage_timestamps_are_monotonic_not_synthetic() {
+        use mev_contracts::{WaveChannelKind, WaveDisposition, WaveDispositionKind};
+        use rusqlite::{Connection, OpenFlags};
+
+        // 1. Preserve `StageId::S7EvGate` exact enum variant name and numeric ID (`7`).
+        assert_eq!(StageId::S7EvGate as u8, 7);
+        assert_eq!(StageId::from_u8(7), Some(StageId::S7EvGate));
+        assert_eq!(stage_name_by_id(StageId::S7EvGate as u8), "S7_EV_GATE");
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_c12_1_stage_ts_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let base_ms: u64 = 1_798_500_000_000;
+        let clock = Arc::new(mev_contracts::VirtualClock::new(base_ms));
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            contract,
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "run-c12-1-monotonic-ts".to_string(),
+            1,
+        );
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open sink");
+
+        // Case A: Non-causal completion (causal=None) MUST anchor cumulatively from eval_started_at_ms
+        // and NEVER emit synthetic `received_at_ms + sid`!
+        let rec_a = FrameCompletionRecord {
+            trace_id: 501,
+            stream_name: "bombora".to_string(),
+            connection_epoch: 1,
+            seq: 10,
+            target_block: 26_800_001,
+            parent_block: 26_800_000,
+            parent_block_hash: format!("0x{}", "11".repeat(32)),
+            is_hot_frame: true,
+            used_frozen_closure: true,
+            log_record: StateStreamLogRecord {
+                stream_name: "bombora".to_string(),
+                connection_epoch: 1,
+                target_block: 26_800_001,
+                seq: 10,
+                outcome: StateStreamEvalOutcome::NoProfitableAmount,
+                venues: 6,
+                slots: 32,
+                probed: 18,
+                cycles: 40,
+                r2_cap: 0,
+                r2_ms: 12.345,
+                enum_ms: 7.655,
+                r3a_ms: 15.0,
+                r3a_build_ms: 0.4,
+                r3a_rust_ms: 14.6,
+                total_ms: 35.0,
+                closure_fallback: false,
+                received_at_ms: base_ms,
+                queued_at_ms: base_ms + 1,
+                eval_started_at_ms: base_ms + 50,
+                first_wave_ready_at_ms: None,
+                r2_cache_hit: Some(5),
+                r2_wit_hit: Some(4),
+                r2_dirty: Some(18),
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: Some(8),
+                best_gross_wei: None,
+                gas_used: None,
+                reason: None,
+            },
+            recording_facts: RecordedEvaluationFacts {
+                r2_quotes: Vec::new(),
+                enum_table: None,
+                enum_candidates: Vec::new(),
+                cycle_executions: Vec::new(),
+                compilation: None,
+                self_heal: None,
+            },
+            disposition: None,
+            callback_emit_to_ts_enter_ms: None,
+            shadow_record: None,
+        };
+        sink.record_state_stream_frame_complete(&rec_a)
+            .expect("record non-causal completion");
+
+        // Case B: Causal profitable completion with real monotonic ns timestamps across S4..S9
+        // MUST emit S4_R2_PROBE, S5_ENUM, S6_R3A_SIZE, S7_EV_GATE, and S9_SIGN_WIRE in strictly
+        // monotonic order!
+        let t_base_ns: u64 = (base_ms + 200) * 1_000_000;
+        let causal_b = CausalStageTelemetry {
+            r2_start_ns: Some(t_base_ns + 1_000_000),
+            r2_end_ns: Some(t_base_ns + 9_500_000),
+            enum_start_ns: Some(t_base_ns + 9_600_000),
+            enum_end_ns: Some(t_base_ns + 18_200_000),
+            r3a_start_ns: Some(t_base_ns + 18_300_000),
+            r3a_end_ns: Some(t_base_ns + 37_900_000),
+            settle_start_ns: Some(t_base_ns + 38_100_000),
+            settle_end_ns: Some(t_base_ns + 41_400_000),
+            admission_wait_us: 350,
+            worker_wait_us: 120,
+            cpu_time_us: 72_400,
+            sync_wait_us: 90,
+            cancel_waste_us: 0,
+            wall_time_us: 40_400,
+            useful_work_us: 39_800,
+            tier_yield_count: 1,
+            preemption_latency_us: None,
+            r2_missing_probes: 0,
+            r2_parse_diff_us: 180,
+            r2_tx_open_count: 4,
+            r2_tx_open_us: 110,
+            r2_cpu_time_us: 24_000,
+            enum_overlay_us: 8_100,
+            enum_base_deep_wait_us: 500,
+            enum_timed_out: false,
+            tpl_hit: 26,
+            tpl_cold_miss: 2,
+            tpl_build_us: 340,
+            post_cutover_cold_miss: false,
+            r3a_cpu_time_us: 48_400,
+            r3a_tx_open_count: 4,
+            r3a_tx_open_us: 95,
+            r3a_all_revert_seats: 12,
+            r3a_session_reused: 3,
+            settle_us: 3_300,
+            e2e_us: Some(41_400),
+            rss_kb: Some(512_000),
+            eval_records_len: Some(64),
+        };
+        let rec_b = FrameCompletionRecord {
+            trace_id: 502,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 11,
+            target_block: 26_800_001,
+            parent_block: 26_800_000,
+            parent_block_hash: format!("0x{}", "11".repeat(32)),
+            is_hot_frame: true,
+            used_frozen_closure: true,
+            log_record: StateStreamLogRecord {
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                target_block: 26_800_001,
+                seq: 11,
+                outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+                venues: 10,
+                slots: 64,
+                probed: 32,
+                cycles: 112,
+                r2_cap: 0,
+                r2_ms: 8.5,
+                enum_ms: 8.6,
+                r3a_ms: 19.6,
+                r3a_build_ms: 0.34,
+                r3a_rust_ms: 19.2,
+                total_ms: 40.4,
+                closure_fallback: false,
+                received_at_ms: base_ms + 200,
+                queued_at_ms: base_ms + 200,
+                eval_started_at_ms: base_ms + 201,
+                first_wave_ready_at_ms: Some(base_ms + 242),
+                r2_cache_hit: Some(14),
+                r2_wit_hit: Some(12),
+                r2_dirty: Some(32),
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: Some(16),
+                best_gross_wei: Some("12000000000000000".to_string()),
+                gas_used: Some(240_000),
+                reason: None,
+            },
+            recording_facts: RecordedEvaluationFacts {
+                r2_quotes: Vec::new(),
+                enum_table: None,
+                enum_candidates: Vec::new(),
+                cycle_executions: Vec::new(),
+                compilation: None,
+                self_heal: None,
+            },
+            disposition: Some(WaveDisposition {
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 11,
+                target_block: 26_800_001,
+                logical_replacement_uuid: "state-stream:titan-eu:26800001".to_string(),
+                cancel_gen: 0,
+                revision: 1,
+                wave_index: 1,
+                channel: WaveChannelKind::DryRun,
+                kind: WaveDispositionKind::DryRunSignedReady,
+                first_wave_ready_at_ms: Some(base_ms + 242),
+                signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0xab)),
+                submission_id: Some("sub-c12-1-502".to_string()),
+                reason: None,
+                remote_order_unknown: false,
+            }),
+            callback_emit_to_ts_enter_ms: Some(0),
+            shadow_record: None,
+        };
+        sink.record_completed_frame_with_causal(&rec_b, Some(&causal_b))
+            .expect("record causal profitable completion");
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("shutdown");
+        assert!(!report.had_gap);
+
+        let conn = Connection::open_with_flags(
+            dir.join("flight-recorder/index.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open sqlite read-only");
+
+        let query_trace = |tid: i64| -> Vec<(i64, String, u64)> {
+            let mut stmt = conn
+                .prepare("SELECT stage_id, stage_name, timestamp_ns FROM trace_events WHERE trace_id = ?1 ORDER BY id ASC")
+                .expect("prepare");
+            stmt.query_map([tid], |r| {
+                let ts_str: String = r.get(2)?;
+                let ts_ns = ts_str.parse::<u64>().expect("valid u64 timestamp_ns");
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, ts_ns))
+            })
+            .expect("query")
+            .map(|x| x.expect("row"))
+            .collect()
+        };
+
+        // Trace 501 (causal=None): verify NOT synthetic `received_at_ms + sid`!
+        let rows_a = query_trace(501);
+        assert_eq!(rows_a.len(), 2);
+        let synthetic_s4 = (base_ms + u64::from(StageId::S4R2Probe as u8)) * 1_000_000;
+        let synthetic_s5 = (base_ms + u64::from(StageId::S5Enum as u8)) * 1_000_000;
+        assert_ne!(
+            rows_a[0].2, synthetic_s4,
+            "S4 timestamp MUST NOT be synthetic received_at_ms + 4"
+        );
+        assert_ne!(
+            rows_a[1].2, synthetic_s5,
+            "S5 timestamp MUST NOT be synthetic received_at_ms + 5"
+        );
+        assert_eq!(rows_a[0].2, (base_ms + 50) * 1_000_000 + 12_345_000);
+        assert_eq!(rows_a[1].2, rows_a[0].2 + 7_655_000);
+        assert!(rows_a[0].2 <= rows_a[1].2);
+
+        // Trace 502 (causal=Some): verify S4, S5, S6, S7_EV_GATE, S9 exact real monotonic timestamps!
+        let rows_b = query_trace(502);
+        let stage_ids: Vec<i64> = rows_b.iter().map(|r| r.0).collect();
+        let stage_names: Vec<&str> = rows_b.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(stage_ids, vec![4, 5, 6, 7, 9]);
+        assert_eq!(
+            stage_names,
+            vec![
+                "S4_R2_PROBE",
+                "S5_ENUM",
+                "S6_R3A_SIZE",
+                "S7_EV_GATE",
+                "S9_SIGN_WIRE"
+            ]
+        );
+        assert_eq!(rows_b[0].2, causal_b.r2_end_ns.unwrap());
+        assert_eq!(rows_b[1].2, causal_b.enum_end_ns.unwrap());
+        assert_eq!(rows_b[2].2, causal_b.r3a_end_ns.unwrap());
+        assert_eq!(rows_b[3].2, causal_b.settle_start_ns.unwrap());
+        assert_eq!(rows_b[4].2, causal_b.settle_end_ns.unwrap());
+        for w in rows_b.windows(2) {
+            assert!(
+                w[0].2 <= w[1].2,
+                "stage timestamps must be strictly monotonic: {} ({}) > {} ({})",
+                w[0].1,
+                w[0].2,
+                w[1].1,
+                w[1].2
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c12_1_four_dim_profitability_and_7point_serialization() {
+        use mev_contracts::{WaveChannelKind, WaveDisposition, WaveDispositionKind};
+        use std::process::Command;
+
+        // 1. Verify forward/backward JSON compatibility of new contracts (`#[serde(default)]` + ignore unknown fields).
+        let empty_causal: CausalStageTelemetry =
+            serde_json::from_str(r#"{"futureUnknownField":123}"#)
+                .expect("empty/future causal json must deserialize");
+        assert_eq!(empty_causal, CausalStageTelemetry::default());
+        let empty_cutover: CutoverSegmentTelemetry =
+            serde_json::from_str(r#"{"unknownSeg":999}"#)
+                .expect("empty/future cutover json must deserialize");
+        assert_eq!(empty_cutover, CutoverSegmentTelemetry::default());
+        let empty_prof: ProfitabilityFourDimSummary =
+            serde_json::from_str(r#"{"extraField":"ok"}"#)
+                .expect("empty/future profitability json must deserialize");
+        assert_eq!(empty_prof, ProfitabilityFourDimSummary::default());
+
+        // 2. Build a synthetic run_dir exercising all 7 points, 4-dim rollup dedup,
+        //    cutover segments, startup identity, and causal live.log serialization.
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_c12_1_four_dim_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base_ms: u64 = 1_798_600_000_000;
+        let clock = Arc::new(mev_contracts::VirtualClock::new(base_ms));
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            RunDirContract::from_run_dir(&dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "run-c12-1-four-dim".to_string(),
+            1,
+        );
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open sink");
+
+        sink.record_startup_identity("1aa7b9c257ec", Some("729c7db18cdd"))
+            .expect("record startup identity");
+        sink.record_cutover_segments(&CutoverSegmentTelemetry {
+            block_number: 26_900_000,
+            mdbx_wait_us: 1_200,
+            get_logs_us: 3_400,
+            l0_price_us: 11_500,
+            enum_table_us: 2_800,
+            probe_refresh_us: 1_900,
+            publish_us: 450,
+            total_us: 21_250,
+            superseded: false,
+        })
+        .expect("record cutover 1");
+        sink.record_cutover_segments(&CutoverSegmentTelemetry {
+            block_number: 26_900_001,
+            mdbx_wait_us: 900,
+            get_logs_us: 2_100,
+            l0_price_us: 9_200,
+            enum_table_us: 2_200,
+            probe_refresh_us: 1_100,
+            publish_us: 320,
+            total_us: 15_820,
+            superseded: true,
+        })
+        .expect("record cutover 2");
+        sink.record_block_timing(&BlockTimingRecord {
+            phase: "publication-observer".to_string(),
+            status: "returned".to_string(),
+            source_block: 26_900_000,
+            wall_ms: 21.25,
+        })
+        .expect("record publication-observer");
+
+        let make_wave = |trace_id: i64,
+                         stream: &str,
+                         seq: u64,
+                         target_block: u64,
+                         group_uuid: &str,
+                         edge_ids: Vec<&str>,
+                         rss_kb: u64| {
+            let rec_ms = base_ms + seq * 100;
+            let causal = CausalStageTelemetry {
+                r2_start_ns: Some((rec_ms + 1) * 1_000_000),
+                r2_end_ns: Some((rec_ms + 7) * 1_000_000),
+                enum_start_ns: Some((rec_ms + 7) * 1_000_000),
+                enum_end_ns: Some((rec_ms + 16) * 1_000_000),
+                r3a_start_ns: Some((rec_ms + 16) * 1_000_000),
+                r3a_end_ns: Some((rec_ms + 34) * 1_000_000),
+                settle_start_ns: Some((rec_ms + 34) * 1_000_000),
+                settle_end_ns: Some((rec_ms + 38) * 1_000_000),
+                admission_wait_us: 200,
+                worker_wait_us: 150,
+                cpu_time_us: 64_000,
+                sync_wait_us: 80,
+                cancel_waste_us: 0,
+                wall_time_us: 37_000,
+                useful_work_us: 36_500,
+                tier_yield_count: 0,
+                preemption_latency_us: None,
+                r2_missing_probes: 0,
+                r2_parse_diff_us: 120,
+                r2_tx_open_count: 4,
+                r2_tx_open_us: 90,
+                r2_cpu_time_us: 18_000,
+                enum_overlay_us: 8_200,
+                enum_base_deep_wait_us: 400,
+                enum_timed_out: false,
+                tpl_hit: 24,
+                tpl_cold_miss: 4,
+                tpl_build_us: 510,
+                post_cutover_cold_miss: seq == 1,
+                r3a_cpu_time_us: 46_000,
+                r3a_tx_open_count: 4,
+                r3a_tx_open_us: 110,
+                r3a_all_revert_seats: 9,
+                r3a_session_reused: 2,
+                settle_us: 4_000,
+                e2e_us: Some(38_000),
+                rss_kb: Some(rss_kb),
+                eval_records_len: Some(32),
+            };
+            let shadow = StateStreamShadowRecord {
+                ts: format_utc_iso8601_ms(rec_ms as i64),
+                stream_name: stream.to_string(),
+                snapshot_seq: seq,
+                disposition: "dry_run_logged".to_string(),
+                accepted: true,
+                channel: "dryrun".to_string(),
+                bundle_mode: "state-stream-atomic".to_string(),
+                mode: "dry-run".to_string(),
+                submission_id: format!("sub-{stream}-{seq}"),
+                arb_tx_hash: format!("0x{:064x}", trace_id as u64),
+                revision: seq,
+                signal_id: format!("0x{:064x}", (trace_id as u64) + 500),
+                target_block,
+                replacement_uuid: group_uuid.to_string(),
+                wire_replacement_uuid: format!("wire-{stream}-{seq}"),
+                wave: 1,
+                bundle_order: vec![format!("0x{:064x}", trace_id as u64)],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec![stream.to_string()],
+                profit_token: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2".to_string(),
+                bribe_mode: "coinbase".to_string(),
+                amount_in_weth: "1000000000000000000".to_string(),
+                gross_profit_raw: "15000000000000000".to_string(),
+                gross_profit_weth: "15000000000000000".to_string(),
+                base_gas_cost_wei: "1000000000000000".to_string(),
+                coinbase_bid_wei: "5000000000000000".to_string(),
+                net_profit_wei: "9000000000000000".to_string(),
+                gas_used: "210000".to_string(),
+                hops: edge_ids.len() as u32,
+                edge_ids: edge_ids.into_iter().map(str::to_string).collect(),
+                eval_ms: 37.0,
+            };
+            let rec = FrameCompletionRecord {
+                trace_id,
+                stream_name: stream.to_string(),
+                connection_epoch: 1,
+                seq,
+                target_block,
+                parent_block: target_block - 1,
+                parent_block_hash: format!("0x{}", "aa".repeat(32)),
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: StateStreamLogRecord {
+                    stream_name: stream.to_string(),
+                    connection_epoch: 1,
+                    target_block,
+                    seq,
+                    outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+                    venues: 8,
+                    slots: 48,
+                    probed: 28,
+                    cycles: 112,
+                    r2_cap: 0,
+                    r2_ms: 6.0,
+                    enum_ms: 9.0,
+                    r3a_ms: 18.0,
+                    r3a_build_ms: 0.51,
+                    r3a_rust_ms: 17.4,
+                    total_ms: 37.0,
+                    closure_fallback: false,
+                    received_at_ms: rec_ms,
+                    queued_at_ms: rec_ms,
+                    eval_started_at_ms: rec_ms + 1,
+                    first_wave_ready_at_ms: Some(rec_ms + 38),
+                    r2_cache_hit: Some(12),
+                    r2_wit_hit: Some(10),
+                    r2_dirty: Some(28),
+                    r2_loc_hit: None,
+                    r2_loc_ms: None,
+                    r3a_trials: Some(10),
+                    best_gross_wei: Some("15000000000000000".to_string()),
+                    gas_used: Some(210_000),
+                    reason: None,
+                },
+                recording_facts: RecordedEvaluationFacts {
+                    r2_quotes: Vec::new(),
+                    enum_table: None,
+                    enum_candidates: Vec::new(),
+                    cycle_executions: Vec::new(),
+                    compilation: None,
+                    self_heal: None,
+                },
+                disposition: Some(WaveDisposition {
+                    stream_name: stream.to_string(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block,
+                    logical_replacement_uuid: group_uuid.to_string(),
+                    cancel_gen: 0,
+                    revision: seq,
+                    wave_index: 1,
+                    channel: WaveChannelKind::DryRun,
+                    kind: WaveDispositionKind::DryRunSignedReady,
+                    first_wave_ready_at_ms: Some(rec_ms + 38),
+                    signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(seq as u8)),
+                    submission_id: Some(format!("sub-{stream}-{seq}")),
+                    reason: None,
+                    remote_order_unknown: false,
+                }),
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow),
+            };
+            (rec, causal)
+        };
+
+        // 4 profitable waves across 2 streams, 2 blocks, 3 replacement groups, 3 unique (block, route) opportunities:
+        // - Wave 1: bombora, block 26900001, group bombora:26900001, route e1->e2
+        // - Wave 2: bombora, block 26900001, SAME group bombora:26900001, SAME route e1->e2 (replacement!)
+        // - Wave 3: titan-eu, block 26900001, group titan-eu:26900001, SAME route e1->e2 (cross-stream same route!)
+        // - Wave 4: titan-eu, block 26900002, group titan-eu:26900002, route e3->e4
+        let (r1, c1) = make_wave(1, "bombora", 1, 26_900_001, "state-stream:bombora:26900001", vec!["e1", "e2"], 400_000);
+        let (r2, c2) = make_wave(2, "bombora", 2, 26_900_001, "state-stream:bombora:26900001", vec!["e1", "e2"], 401_200);
+        let (r3, c3) = make_wave(3, "titan-eu", 1, 26_900_001, "state-stream:titan-eu:26900001", vec!["e1", "e2"], 402_500);
+        let (r4, c4) = make_wave(4, "titan-eu", 2, 26_900_002, "state-stream:titan-eu:26900002", vec!["e3", "e4"], 403_000);
+
+        sink.record_completed_frame_with_causal(&r1, Some(&c1)).expect("wave 1");
+        sink.record_completed_frame_with_causal(&r2, Some(&c2)).expect("wave 2");
+        sink.record_completed_frame_with_causal(&r3, Some(&c3)).expect("wave 3");
+        sink.record_completed_frame_with_causal(&r4, Some(&c4)).expect("wave 4");
+
+        // Verify 4-dim profitability summary dedup math!
+        let prof = sink.profitability_four_dim_summary();
+        assert_eq!(prof.profitable_waves, 4);
+        assert_eq!(prof.logical_replacement_groups, 3);
+        assert_eq!(prof.profitable_target_blocks, 2);
+        assert_eq!(prof.unique_route_opportunities, 2);
+        assert_eq!(
+            prof.by_stream.get("bombora"),
+            Some(&ProfitabilityFourDimCounts {
+                profitable_waves: 2,
+                logical_replacement_groups: 1,
+                profitable_target_blocks: 1,
+                unique_route_opportunities: 1,
+            })
+        );
+        assert_eq!(
+            prof.by_stream.get("titan-eu"),
+            Some(&ProfitabilityFourDimCounts {
+                profitable_waves: 2,
+                logical_replacement_groups: 2,
+                profitable_target_blocks: 2,
+                unique_route_opportunities: 2,
+            })
+        );
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("shutdown");
+        assert!(!report.had_gap);
+        verify_run_artifacts_manifest(&dir).expect("manifest verifies cleanly");
+
+        // Verify causal-telemetry-summary.json persisted cleanly with exact 4-dim counts.
+        let summary_path = dir.join(CAUSAL_TELEMETRY_SUMMARY_FILENAME);
+        let loaded = CausalTelemetrySummaryArtifact::from_json_file(&summary_path)
+            .expect("read causal-telemetry-summary.json");
+        assert_eq!(loaded.schema, CAUSAL_TELEMETRY_SUMMARY_SCHEMA);
+        assert_eq!(loaded.binary_git_sha.as_deref(), Some("1aa7b9c257ec"));
+        assert_eq!(loaded.ready_manifest_commit.as_deref(), Some("729c7db18cdd"));
+        assert_eq!(loaded.profitability_four_dim, prof);
+        assert_eq!(loaded.cutover_segments_count, 2);
+        assert_eq!(loaded.cutover_superseded_count, 1);
+
+        // Verify live.log formatting contains all 7-point structured tokens.
+        let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        assert!(live_log.contains("[searcher/binary-identity] binaryGitSha=1aa7b9c257ec readyManifestCommit=729c7db18cdd"));
+        assert!(live_log.contains("[searcher/cutover-segments] block=26900000"));
+        assert!(live_log.contains("cpuUs=64000"));
+        assert!(live_log.contains("r2CpuUs=18000"));
+        assert!(live_log.contains("r3aCpuUs=46000"));
+        assert!(live_log.contains("txOpenCnt=8"));
+        assert!(live_log.contains("rssKb=403000"));
+
+        // 3. Smoke-run `scripts/live-smoke-score.sh` on this synthetic run_dir (+ --json-out + --baseline-report)!
+        let scorer_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/live-smoke-score.sh");
+        assert!(
+            scorer_path.is_file(),
+            "scripts/live-smoke-score.sh must exist at {}",
+            scorer_path.display()
+        );
+        let json_out = dir.join("scorecard.json");
+        let output = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir)
+            .arg("--json-out")
+            .arg(&json_out)
+            .output()
+            .expect("run live-smoke-score.sh");
+        assert!(
+            output.status.success(),
+            "live-smoke-score.sh failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let scorecard: serde_json::Value = serde_json::from_slice(
+            &fs::read(&json_out).expect("read scorecard.json"),
+        )
+        .expect("parse scorecard.json");
+        assert_eq!(scorecard["point7SettlementHealth"]["validFrames"], 4);
+        assert_eq!(scorecard["point7SettlementHealth"]["unclassifiedCount"], 0);
+        assert_eq!(
+            scorecard["point7SettlementHealth"]["binaryGitSha"],
+            "1aa7b9c257ec"
+        );
+        assert_eq!(
+            scorecard["point7SettlementHealth"]["profitabilityFourDim"]["profitableWaves"],
+            4
+        );
+        assert_eq!(
+            scorecard["point7SettlementHealth"]["profitabilityFourDim"]["logicalReplacementGroups"],
+            3
+        );
+        assert_eq!(
+            scorecard["point7SettlementHealth"]["profitabilityFourDim"]["profitableTargetBlocks"],
+            2
+        );
+        assert_eq!(
+            scorecard["point7SettlementHealth"]["profitabilityFourDim"]["uniqueRouteOpportunities"],
+            2
+        );
+
+        // Delta mode (--baseline-report) must also succeed cleanly.
+        let delta_out = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir)
+            .arg("--baseline-report")
+            .arg(&json_out)
+            .output()
+            .expect("run live-smoke-score.sh with baseline");
+        assert!(
+            delta_out.status.success(),
+            "live-smoke-score.sh --baseline-report failed: stderr={}",
+            String::from_utf8_lossy(&delta_out.stderr)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

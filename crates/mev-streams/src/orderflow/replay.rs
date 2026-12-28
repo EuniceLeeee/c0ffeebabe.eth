@@ -782,7 +782,10 @@ fn load_state_stream_frames_bounded(
                 break;
             }
             let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.contains("\"type\":\"frame\"") {
+            if trimmed.is_empty()
+                || !trimmed.contains("\"type\"")
+                || !trimmed.contains("\"frame\"")
+            {
                 continue;
             }
             let Ok(env) = serde_json::from_str::<RecordedLineEnvelope>(trimmed) else {
@@ -1742,4 +1745,223 @@ fn load_standalone_sidecar_events(
         }
     }
     Ok(res)
+}
+
+// ============================================================================
+// Standardized Persistent Tape Manifest (`C12.1`)
+// ============================================================================
+
+/// Default persistent NVMe tape directory (`eunice`-owned under `/opt/mev-cloud/golden-stage0/`,
+/// NEVER ephemeral `/mnt/reth`), overridable via `MEV_TEST_TAPE_DIR` or `--tape-dir`.
+pub const DEFAULT_PERSISTENT_TAPE_DIR: &str = "/opt/mev-cloud/golden-stage0/tapes/latest";
+
+/// Canonical schema version string for C12.1 persistent tape manifests.
+pub const TAPE_MANIFEST_SCHEMA_V1: &str = "c12.tape.manifest.v1";
+
+/// Self-contained persistent tape metadata (`<tape_dir>/manifest.json`).
+///
+/// Deserializes both camelCase and snake_case keys and strictly ignores any unknown future fields
+/// added in later live runs so older replay harnesses and tests never break on new log/manifest
+/// telemetry fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TapeManifest {
+    #[serde(alias = "schema_version")]
+    pub schema: String,
+    #[serde(alias = "created_at_utc")]
+    pub created_at_utc: String,
+    #[serde(alias = "binary_git_sha")]
+    pub binary_git_sha: String,
+    #[serde(alias = "ready_manifest_commit")]
+    pub ready_manifest_commit: Option<String>,
+    #[serde(alias = "block_min")]
+    pub block_min: u64,
+    #[serde(alias = "block_max")]
+    pub block_max: u64,
+    #[serde(alias = "blocks_count")]
+    pub blocks_count: u64,
+    #[serde(alias = "frames_count")]
+    pub frames_count: u64,
+    #[serde(alias = "sqlite_path")]
+    pub sqlite_path: Option<String>,
+    #[serde(alias = "frames_path")]
+    pub frames_path: Option<String>,
+    #[serde(alias = "orderflow_dir")]
+    pub orderflow_dir: Option<String>,
+    #[serde(alias = "ready_dir")]
+    pub ready_dir: Option<String>,
+    #[serde(alias = "release_dir")]
+    pub release_dir: Option<String>,
+}
+
+impl TapeManifest {
+    fn resolve_member_path(tape_dir: &Path, raw: Option<&str>, fallback: &str) -> Option<PathBuf> {
+        if let Some(p) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let pb = PathBuf::from(p);
+            let resolved = if pb.is_absolute() {
+                pb
+            } else {
+                tape_dir.join(pb)
+            };
+            if resolved.exists() {
+                return Some(resolved);
+            }
+        }
+        let default_candidate = tape_dir.join(fallback);
+        default_candidate.exists().then_some(default_candidate)
+    }
+
+    pub fn resolve_sqlite_path(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(
+            tape_dir,
+            self.sqlite_path.as_deref(),
+            "state-snapshot.sqlite",
+        )
+    }
+
+    pub fn resolve_frames_path(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(
+            tape_dir,
+            self.frames_path.as_deref(),
+            "state-stream-frames.jsonl",
+        )
+    }
+
+    pub fn resolve_orderflow_dir(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(
+            tape_dir,
+            self.orderflow_dir.as_deref(),
+            "orderflow-journal",
+        )
+    }
+
+    pub fn resolve_ready_dir(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(tape_dir, self.ready_dir.as_deref(), "ready")
+    }
+
+    pub fn resolve_release_dir(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(tape_dir, self.release_dir.as_deref(), "release")
+    }
+}
+
+/// Resolves the active tape directory honoring `--tape-dir` > `MEV_TEST_TAPE_DIR` >
+/// [`DEFAULT_PERSISTENT_TAPE_DIR`].
+pub fn resolve_default_tape_dir(cli_tape_dir: Option<&Path>, env_tape_dir: Option<&str>) -> PathBuf {
+    if let Some(p) = cli_tape_dir {
+        return p.to_path_buf();
+    }
+    if let Some(raw) = env_tape_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    PathBuf::from(DEFAULT_PERSISTENT_TAPE_DIR)
+}
+
+/// Loads `<tape_dir>/manifest.json` (or a direct manifest file path), strictly ignoring any
+/// unknown newly-added fields for forward compatibility across live iterations.
+pub fn load_tape_manifest(tape_dir: &Path) -> Result<TapeManifest, String> {
+    let manifest_path = if tape_dir.is_file() {
+        tape_dir.to_path_buf()
+    } else {
+        tape_dir.join("manifest.json")
+    };
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read tape manifest '{}': {e}", manifest_path.display()))?;
+    serde_json::from_str::<TapeManifest>(&text)
+        .map_err(|e| format!("parse tape manifest '{}': {e}", manifest_path.display()))
+}
+
+/// Atomically writes `<tape_dir>/manifest.json`.
+pub fn write_tape_manifest(tape_dir: &Path, manifest: &TapeManifest) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(tape_dir)
+        .map_err(|e| format!("create tape dir '{}': {e}", tape_dir.display()))?;
+    let manifest_path = tape_dir.join("manifest.json");
+    let tmp_path = tape_dir.join(format!(".manifest.json.tmp.{}", std::process::id()));
+    let json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("serialize tape manifest: {e}"))?;
+    std::fs::write(&tmp_path, format!("{json}\n"))
+        .map_err(|e| format!("write temp manifest '{}': {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &manifest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename tape manifest '{}': {e}", manifest_path.display())
+    })?;
+    Ok(manifest_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c12_1_tape_loader_ignores_unknown_live_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c12_1_tape_unknown_fields_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp tape dir");
+
+        // 1. Feed `manifest.json` containing arbitrary future unknown fields (nested objects,
+        //    arrays, booleans, numbers) + mixed camelCase/snake_case keys.
+        let manifest_json = r#"{
+            "schema": "c12.tape.manifest.v1",
+            "createdAtUtc": "2026-12-28T05:00:00Z",
+            "binaryGitSha": "1aa7b9c257ec",
+            "readyManifestCommit": "729c7db18cdd",
+            "blockMin": 26800100,
+            "blockMax": 26800124,
+            "blocksCount": 25,
+            "framesCount": 5842,
+            "sqlitePath": "state-snapshot.sqlite",
+            "framesPath": "state-stream-frames.jsonl",
+            "orderflowDir": "orderflow-journal",
+            "readyDir": "ready",
+            "releaseDir": "release",
+            "futureLiveMetricV99": { "nested": [1, 2, 3], "cpuBudget": 16 },
+            "experimentalSchedulerMode": "c13-ultra"
+        }"#;
+        std::fs::write(dir.join("manifest.json"), manifest_json).expect("write manifest");
+        let manifest = load_tape_manifest(&dir).expect("load_tape_manifest must ignore unknown fields");
+        assert_eq!(manifest.schema, "c12.tape.manifest.v1");
+        assert_eq!(manifest.binary_git_sha, "1aa7b9c257ec");
+        assert_eq!(manifest.ready_manifest_commit.as_deref(), Some("729c7db18cdd"));
+        assert_eq!(manifest.block_min, 26_800_100);
+        assert_eq!(manifest.block_max, 26_800_124);
+        assert_eq!(manifest.blocks_count, 25);
+        assert_eq!(manifest.frames_count, 5_842);
+
+        // 2. Feed `state-stream-frames.jsonl` with arbitrary unknown top-level & nested fields
+        //    (including spaced `"type": "frame"` formatting!).
+        let frames_path = dir.join("state-stream-frames.jsonl");
+        let frames_jsonl = concat!(
+            r#"{"type": "frame", "streamName": "bombora", "connectionEpoch": 3, "seq": 42, "parentBlock": 26800100, "unknownEnvelopeTelemetry": {"cpuUs": 999, "rssKb": 420000}, "frame": {"streamName": "bombora", "wsUrl": "wss://bombora.example", "connectionEpoch": 3, "seq": 42, "targetBlock": 26800101, "receivedAtMs": 1798500000123.0, "earliestExpiresAtMs": 1798500005123.0, "activeVenueCount": 1, "venues": [], "pricedAddresses": ["0x0000000000000000000000000000000000001111"], "stateDiffAddresses": [], "withdrawnAddresses": [], "conflictingAddresses": [], "mergedStateDiff": {}, "stateDiffDigest": "0x0000000000000000000000000000000000000000000000000000000000000001", "slotCount": 0, "futureCausalV2": {"admWaitUs": 12, "wkWaitUs": 4}, "extraFlags": ["a", "b"]}}"#,
+            "\n",
+            r#"{"type":"policy","futurePolicyField":true}"#,
+            "\n"
+        );
+        std::fs::write(&frames_path, frames_jsonl).expect("write frames");
+
+        // 3. Feed `orderflow-payloads.jsonl` with arbitrary unknown live sidecar fields!
+        let payloads_path = dir.join("orderflow-payloads.jsonl");
+        let payloads_jsonl = concat!(
+            r#"{"streamSource":"mev-blocker","txHash":"0x1111111111111111111111111111111111111111111111111111111111111111","headBlock":26800100,"targetBlock":26800101,"observedAtMs":1798500000200,"rawJson":"{\"hint\":\"ok\"}","futureSidecarTelemetry":{"decodeUs":17},"unknownTags":["x"]}"#,
+            "\n"
+        );
+        std::fs::write(&payloads_path, payloads_jsonl).expect("write payloads");
+
+        let feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
+            state_stream_frames_path: Some(frames_path),
+            orderflow_payloads_path: Some(payloads_path),
+            timing_mode: ReplayTimingMode::Sequential,
+            ..ReplayOrderflowOptions::default()
+        })
+        .expect("ReplayOrderflowFeed must ignore unknown live fields losslessly");
+
+        let m = feed.metrics();
+        assert_eq!(m.loaded_state_stream_frames, 1);
+        assert_eq!(m.loaded_orderflow_journal_events, 1);
+        assert_eq!(m.reconstructed_sidecar_payloads, 1);
+        assert!(!m.payload_provenance_incomplete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

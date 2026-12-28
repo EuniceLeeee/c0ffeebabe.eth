@@ -1762,6 +1762,7 @@ mod tests {
     #[test]
     fn c10_spawn_detached_self_heal_returns_immediately_and_updates_healer_and_table_on_bulk_pool()
     {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         use crate::ready::WETH_ADDRESS;
         use mev_contracts::{EdgeQuoteEntry, StaticEdgeRecord};
         use std::time::{Duration, Instant};
@@ -2303,6 +2304,7 @@ mod tests {
 
     #[test]
     fn c12_0_self_heal_old_bundle_and_same_block_stale_rev_rejected() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         use alloy_primitives::address;
         use mev_contracts::{
             BlockHeaderSummary, EdgeQuoteEntry, StaticEdgeRecord, StaticTopology, TokenMarkRate,

@@ -90,6 +90,164 @@ use crate::victim_tx::{build_victim_call_input_tx, decode_revert_reason, decode_
 /// - `shared_bulk_pool()` (`mev-bulk-*`): strictly 2 threads shared across background bulk (`skip_witness`) work,
 ///   parking cleanly on `HOT_IDLE_CV` whenever `HOT_IN_FLIGHT > 0`.
 pub const HOT_POOL_THREADS: usize = 4;
+
+/// Returns the calling OS thread's cumulative CPU time in nanoseconds via Linux
+/// `CLOCK_THREAD_CPUTIME_ID` (`libc::clock_gettime`), or `None` on non-Linux or syscall error (`C12.1`).
+///
+/// This is the ONLY isolated `unsafe` site in the C12.1 causal telemetry layer.
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn thread_cpu_time_ns() -> Option<u64> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` is a stack-allocated, properly aligned `MaybeUninit<libc::timespec>` whose
+    // pointer is valid for writes by `libc::clock_gettime`. We verify `rc == 0` before calling
+    // `assume_init()` and reject negative `tv_sec`/`tv_nsec` before converting to `u64`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `clock_gettime` returned 0, guaranteeing `ts` is fully initialized.
+    let ts = unsafe { ts.assume_init() };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u64::try_from(ts.tv_nsec).ok()?;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// Non-Linux stub returning `None` (`C12.1`).
+#[cfg(not(target_os = "linux"))]
+#[inline]
+pub fn thread_cpu_time_ns() -> Option<u64> {
+    None
+}
+
+/// Reads the current process resident set size (`VmRSS`) in KiB from `/proc/self/status`
+/// (pure safe Rust, zero `unsafe`). Returns `None` on non-Linux or parse failure (`C12.1`).
+#[cfg(target_os = "linux")]
+pub fn process_rss_kb() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let token = rest.split_whitespace().next()?;
+            return token.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Non-Linux stub returning `None` (`C12.1`).
+#[cfg(not(target_os = "linux"))]
+pub fn process_rss_kb() -> Option<u64> {
+    None
+}
+
+/// Orthogonal per-batch REVM execution accounting (`C12.1`).
+///
+/// `cpu_time_us` is the sum of per-worker `CLOCK_THREAD_CPUTIME_ID` deltas (`delta_ns / 1000`)
+/// across participating worker threads — strictly orthogonal to wall-clock `exec_ms` and NEVER
+/// summed with wall time!
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExecAccounting {
+    #[serde(default)]
+    pub cpu_time_us: u64,
+    #[serde(default)]
+    pub tx_open_count: u32,
+    #[serde(default)]
+    pub tx_open_us: u64,
+}
+
+#[derive(Debug, Default)]
+struct BatchExecAccumulator {
+    cpu_time_us: AtomicU64,
+    tx_open_count: AtomicU64,
+    tx_open_us: AtomicU64,
+}
+
+impl BatchExecAccumulator {
+    #[inline]
+    fn record_cpu_delta_ns(&self, delta_ns: u64) {
+        let us = delta_ns / 1_000;
+        if us > 0 {
+            self.cpu_time_us.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_tx_open(&self, elapsed: Duration) {
+        self.tx_open_count.fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        if us > 0 {
+            self.tx_open_us.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn add_snapshot(&self, snap: BatchExecAccounting) {
+        if snap.cpu_time_us > 0 {
+            self.cpu_time_us
+                .fetch_add(snap.cpu_time_us, Ordering::Relaxed);
+        }
+        if snap.tx_open_count > 0 {
+            self.tx_open_count
+                .fetch_add(u64::from(snap.tx_open_count), Ordering::Relaxed);
+        }
+        if snap.tx_open_us > 0 {
+            self.tx_open_us
+                .fetch_add(snap.tx_open_us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> BatchExecAccounting {
+        BatchExecAccounting {
+            cpu_time_us: self.cpu_time_us.load(Ordering::Relaxed),
+            tx_open_count: u32::try_from(self.tx_open_count.load(Ordering::Relaxed))
+                .unwrap_or(u32::MAX),
+            tx_open_us: self.tx_open_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct WorkerCpuGuard<'a> {
+    acc: &'a BatchExecAccumulator,
+    start_ns: Option<u64>,
+}
+
+impl<'a> WorkerCpuGuard<'a> {
+    #[inline]
+    fn enter(acc: &'a BatchExecAccumulator) -> Self {
+        Self {
+            acc,
+            start_ns: thread_cpu_time_ns(),
+        }
+    }
+}
+
+impl Drop for WorkerCpuGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let (Some(start), Some(end)) = (self.start_ns, thread_cpu_time_ns()) {
+            self.acc.record_cpu_delta_ns(end.saturating_sub(start));
+        }
+    }
+}
+
+#[inline]
+fn open_batch_tx_accounted<'a>(
+    state_db: &'a StateDb,
+    mode: &VerifiedReadMode,
+    acc: &BatchExecAccumulator,
+) -> std::result::Result<Option<MdbxBatchTx<'a>>, StateDbError> {
+    let t0 = Instant::now();
+    let res = state_db.open_batch_tx(mode);
+    if matches!(res, Ok(Some(_))) || res.is_err() {
+        acc.record_tx_open(t0.elapsed());
+    }
+    res
+}
 pub const BULK_POOL_THREADS: usize = 2;
 const BULK_YIELD_CHUNK_SIZE: usize = 4;
 const BULK_PAUSE_SLICE: Duration = Duration::from_millis(5);
@@ -966,6 +1124,12 @@ pub struct DirtyEdgeDetailedResp {
     pub results: Vec<DirtyEdgeDetailedOutcome>,
     pub l2_mdbx_reads: u64,
     pub exec_ms: f64,
+    /// Cumulative worker thread CPU microseconds (`CLOCK_THREAD_CPUTIME_ID`), orthogonal to `exec_ms`.
+    pub cpu_time_us: u64,
+    /// Count of MDBX batch read transactions opened during this batch.
+    pub tx_open_count: u32,
+    /// Cumulative wall microseconds spent inside `open_batch_tx`.
+    pub tx_open_us: u64,
 }
 
 const MAINNET_CHAIN_ID: u64 = 1;
@@ -1393,6 +1557,9 @@ pub struct R2ProbesResponse {
     pub outcomes: Vec<R2EnvelopeOutcomeOut>,
     pub l2_mdbx_reads: u64,
     pub exec_ms: f64,
+    pub cpu_time_us: u64,
+    pub tx_open_count: u32,
+    pub tx_open_us: u64,
 }
 
 // --- R3a Parametric Sizing Types ---
@@ -1548,6 +1715,9 @@ pub struct R3aSizingResponse {
     pub cycles: Vec<R3aCycleOutcomeOut>,
     pub l2_mdbx_reads: u64,
     pub exec_ms: f64,
+    pub cpu_time_us: u64,
+    pub tx_open_count: u32,
+    pub tx_open_us: u64,
 }
 
 // --- 8-Core New-Block Dirty-Edge Pricing Types ---
@@ -1639,6 +1809,9 @@ pub struct DirtyEdgeBatchResponse {
     pub results: Vec<DirtyEdgeProbeOutcomeOut>,
     pub l2_mdbx_reads: u64,
     pub exec_ms: f64,
+    pub cpu_time_us: u64,
+    pub tx_open_count: u32,
+    pub tx_open_us: u64,
 }
 
 // --- Seed & Tip-Delta Input Schemas ---
@@ -3149,6 +3322,9 @@ fn mode_label(mode: &VerifiedReadMode) -> String {
             )
         }
         VerifiedReadMode::VerifiedSeedOnly => "verified-seed-l1".to_string(),
+        VerifiedReadMode::OfflineSqlite { block_number, .. } => {
+            format!("offline-sqlite@{block_number}")
+        }
     }
 }
 
@@ -4159,9 +4335,24 @@ pub struct R3aFrameSession {
     pre_balances: Mutex<FastHashMap<PreBalanceKey, U256>>,
     frame_read_snapshot: RwLock<Arc<FrameReadSnapshot>>,
     unavailable: Option<R3aSessionUnavailable>,
+    accounting: BatchExecAccumulator,
+    reuse_count: AtomicU64,
 }
 
 impl R3aFrameSession {
+    /// Returns the cumulative thread CPU time and MDBX `tx_open` accounting recorded across
+    /// all operations executed on this session (`C12.1`).
+    #[inline]
+    pub fn accounting_snapshot(&self) -> BatchExecAccounting {
+        self.accounting.snapshot()
+    }
+
+    /// Returns how many times this frame session has been reused by sizing / final-tx calls (`C12.1`).
+    #[inline]
+    pub fn reuse_count(&self) -> u32 {
+        u32::try_from(self.reuse_count.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+    }
+
     /// Returns the owner's base on-chain ETH balance captured once when the session opened.
     #[inline]
     pub fn owner_eth_balance_wei(&self) -> Option<U256> {
@@ -4314,7 +4505,9 @@ fn precompute_shared_pre_balances_for_session(
     cycles: &[WireMdbxR3aCycleInput],
     cycle_l0s: &[Option<L0Overlay>],
     cycle_has_trials: &[bool],
+    acc: &BatchExecAccumulator,
 ) -> Result<FastHashMap<PreBalanceKey, U256>> {
+    let _cpu_guard = WorkerCpuGuard::enter(acc);
     if is_cancelled(cancel_flag) {
         return Ok(FastHashMap::default());
     }
@@ -4342,7 +4535,7 @@ fn precompute_shared_pre_balances_for_session(
     if missing_keys.is_empty() {
         return Ok(out);
     }
-    let batch_tx = match state_db.open_batch_tx(mode) {
+    let batch_tx = match open_batch_tx_accounted(state_db, mode, acc) {
         Ok(opt) => opt,
         Err(StateDbError::ConcurrentMutation(_)) => {
             concurrent_mutation.store(true, Ordering::Relaxed);
@@ -4751,6 +4944,8 @@ pub struct RevmCoreInner {
     hot_threads: usize,
     bulk_threads: usize,
     max_threads: usize,
+    r2_accounting: BatchExecAccumulator,
+    r3a_accounting: BatchExecAccumulator,
 }
 
 impl RevmCoreInner {
@@ -4767,7 +4962,21 @@ impl RevmCoreInner {
             hot_threads,
             bulk_threads,
             max_threads: hot_threads,
+            r2_accounting: BatchExecAccumulator::default(),
+            r3a_accounting: BatchExecAccumulator::default(),
         })
+    }
+
+    /// Cumulative R2 thread CPU time and MDBX `tx_open` totals across this engine (`C12.1`).
+    #[inline]
+    pub fn r2_accounting_totals(&self) -> BatchExecAccounting {
+        self.r2_accounting.snapshot()
+    }
+
+    /// Cumulative R3a thread CPU time and MDBX `tx_open` totals across this engine (`C12.1`).
+    #[inline]
+    pub fn r3a_accounting_totals(&self) -> BatchExecAccounting {
+        self.r3a_accounting.snapshot()
     }
 
     #[inline]
@@ -5166,7 +5375,7 @@ impl RevmCoreInner {
             max_threads: req.max_threads,
             deadline_ms_from_now: req.deadline_ms_from_now,
         };
-        let resp = self.execute_r2_probes_core(&wire_req)?;
+        let (resp, acc) = self.execute_r2_probes_core_with_accounting(&wire_req)?;
         Ok(R2ProbesResponse {
             ok: resp.ok,
             stale_tip: resp.stale_tip.then_some(true),
@@ -5202,16 +5411,33 @@ impl RevmCoreInner {
                 .collect(),
             l2_mdbx_reads: resp.l2_mdbx_reads,
             exec_ms: resp.exec_ms,
+            cpu_time_us: acc.cpu_time_us,
+            tx_open_count: acc.tx_open_count,
+            tx_open_us: acc.tx_open_us,
         })
     }
 
     pub fn execute_r2_probes_core(&self, req: &WireMdbxR2Req) -> Result<WireMdbxR2Resp> {
+        self.execute_r2_probes_core_with_accounting(req)
+            .map(|(resp, _)| resp)
+    }
+
+    /// Executes R2 probes and returns orthogonal worker-thread CPU time & MDBX `tx_open`
+    /// accounting alongside the response (`C12.1`).
+    pub fn execute_r2_probes_core_with_accounting(
+        &self,
+        req: &WireMdbxR2Req,
+    ) -> Result<(WireMdbxR2Resp, BatchExecAccounting)> {
         let _hot_guard = HotInFlightGuard::enter();
         run_on_hot_pool(|| self.execute_r2_probes_core_inner(req))
     }
 
-    fn execute_r2_probes_core_inner(&self, req: &WireMdbxR2Req) -> Result<WireMdbxR2Resp> {
+    fn execute_r2_probes_core_inner(
+        &self,
+        req: &WireMdbxR2Req,
+    ) -> Result<(WireMdbxR2Resp, BatchExecAccounting)> {
         let started = Instant::now();
+        let batch_acc = BatchExecAccumulator::default();
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
         let deadline = req
@@ -5226,16 +5452,19 @@ impl RevmCoreInner {
             }
             Err(e) => {
                 let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
-                return Ok(WireMdbxR2Resp {
-                    ok: false,
-                    stale_tip: stale_tip.unwrap_or(false),
-                    state_masking_active: state_masking_active.unwrap_or(false),
-                    fallback_reason: Some(reason),
-                    missing_code_bundle_ids: Vec::new(),
-                    outcomes: Vec::new(),
-                    l2_mdbx_reads: 0,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-                });
+                return Ok((
+                    WireMdbxR2Resp {
+                        ok: false,
+                        stale_tip: stale_tip.unwrap_or(false),
+                        state_masking_active: state_masking_active.unwrap_or(false),
+                        fallback_reason: Some(reason),
+                        missing_code_bundle_ids: Vec::new(),
+                        outcomes: Vec::new(),
+                        l2_mdbx_reads: 0,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    BatchExecAccounting::default(),
+                ));
             }
         };
 
@@ -5276,16 +5505,19 @@ impl RevmCoreInner {
         if !missing_bundles.is_empty() {
             missing_bundles.sort();
             missing_bundles.dedup();
-            return Ok(WireMdbxR2Resp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                fallback_reason: Some("missing_code_bundle".to_string()),
-                missing_code_bundle_ids: missing_bundles,
-                outcomes: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            return Ok((
+                WireMdbxR2Resp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    fallback_reason: Some("missing_code_bundle".to_string()),
+                    missing_code_bundle_ids: missing_bundles,
+                    outcomes: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                BatchExecAccounting::default(),
+            ));
         }
 
         let chain_id = req.chain_id;
@@ -5300,8 +5532,12 @@ impl RevmCoreInner {
             shared_hot_pool(),
             parsed_envs.len(),
             threads_used,
-            || state_db.open_batch_tx(&mode),
-            |batch_tx_res, env_idx| {
+            || {
+                let cpu_guard = WorkerCpuGuard::enter(&batch_acc);
+                let batch_tx_res = open_batch_tx_accounted(&state_db, &mode, &batch_acc);
+                (batch_tx_res, cpu_guard)
+            },
+            |(batch_tx_res, _cpu_guard), env_idx| {
                 let (env, env_l0) = &parsed_envs[env_idx];
                 if concurrent_mutation.load(Ordering::Relaxed) {
                     return WireMdbxR2EnvelopeOutcome {
@@ -5451,31 +5687,39 @@ impl RevmCoreInner {
             .metrics
             .load_l2_mdbx_reads()
             .saturating_sub(l2_before);
+        let acc_snap = batch_acc.snapshot();
+        self.r2_accounting.add_snapshot(acc_snap);
         if let Some(fatal_err) = fatal_infra.take_error() {
             return Err(fatal_err);
         }
         if concurrent_mutation.load(Ordering::Relaxed) {
-            return Ok(WireMdbxR2Resp {
-                ok: false,
-                stale_tip: true,
+            return Ok((
+                WireMdbxR2Resp {
+                    ok: false,
+                    stale_tip: true,
+                    state_masking_active: false,
+                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    outcomes: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                acc_snap,
+            ));
+        }
+        Ok((
+            WireMdbxR2Resp {
+                ok: true,
+                stale_tip: false,
                 state_masking_active: false,
-                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                fallback_reason: None,
                 missing_code_bundle_ids: Vec::new(),
-                outcomes: Vec::new(),
+                outcomes,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-        Ok(WireMdbxR2Resp {
-            ok: true,
-            stale_tip: false,
-            state_masking_active: false,
-            fallback_reason: None,
-            missing_code_bundle_ids: Vec::new(),
-            outcomes,
-            l2_mdbx_reads: l2_reads,
-            exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-        })
+            },
+            acc_snap,
+        ))
     }
 
     fn execute_r3a_sizing(&self, req: &R3aSizingRequest) -> Result<R3aSizingResponse> {
@@ -5586,7 +5830,7 @@ impl RevmCoreInner {
             deadline_ms_from_now: req.deadline_ms_from_now,
             two_stage,
         };
-        let resp = self.execute_r3a_sizing_core(&wire_req)?;
+        let (resp, acc) = self.execute_r3a_sizing_core_with_cancel_and_accounting(&wire_req, None)?;
         Ok(R3aSizingResponse {
             ok: resp.ok,
             stale_tip: resp.stale_tip.then_some(true),
@@ -5704,6 +5948,9 @@ impl RevmCoreInner {
                 .collect(),
             l2_mdbx_reads: resp.l2_mdbx_reads,
             exec_ms: resp.exec_ms,
+            cpu_time_us: acc.cpu_time_us,
+            tx_open_count: acc.tx_open_count,
+            tx_open_us: acc.tx_open_us,
         })
     }
 
@@ -6391,6 +6638,8 @@ impl RevmCoreInner {
                         fallback_reason: reason,
                         missing_code_bundle_ids: Vec::new(),
                     }),
+                    accounting: BatchExecAccumulator::default(),
+                    reuse_count: AtomicU64::new(0),
                 });
             }
         };
@@ -6433,11 +6682,15 @@ impl RevmCoreInner {
                     fallback_reason: "missing_code_bundle".to_string(),
                     missing_code_bundle_ids: missing_bundles,
                 }),
+                accounting: BatchExecAccumulator::default(),
+                reuse_count: AtomicU64::new(0),
             });
         }
 
+        let open_acc = BatchExecAccumulator::default();
         let owner_eth_balance_wei = if let Some(owner_addr) = owner {
-            match self.state_db.open_batch_tx(&mode) {
+            let _cpu_guard = WorkerCpuGuard::enter(&open_acc);
+            match open_batch_tx_accounted(&self.state_db, &mode, &open_acc) {
                 Ok(batch_tx) => {
                     let empty_l0 = L0Overlay::new();
                     let view = self.state_db.view_with_verified_mode_tx_and_cache(
@@ -6480,6 +6733,8 @@ impl RevmCoreInner {
             pre_balances: Mutex::new(FastHashMap::default()),
             frame_read_snapshot: RwLock::new(Arc::new(FrameReadSnapshot::default())),
             unavailable: None,
+            accounting: open_acc,
+            reuse_count: AtomicU64::new(0),
         })
     }
 
@@ -6492,19 +6747,34 @@ impl RevmCoreInner {
         req: &WireMdbxR3aReq,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<WireMdbxR3aResp> {
+        self.run_r3a_sizing_on_session_with_accounting(session, req, cancel_flag)
+            .map(|(resp, _)| resp)
+    }
+
+    /// Executes R3a sizing on an existing [`R3aFrameSession`] and returns orthogonal thread CPU
+    /// & MDBX `tx_open` accounting (`C12.1`).
+    pub fn run_r3a_sizing_on_session_with_accounting(
+        &self,
+        session: &R3aFrameSession,
+        req: &WireMdbxR3aReq,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(WireMdbxR3aResp, BatchExecAccounting)> {
         let started = Instant::now();
         if is_cancelled(cancel_flag) {
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            return Ok((
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                BatchExecAccounting::default(),
+            ));
         }
         if req.parent_hash != session.parent_hash || req.chain_id != session.chain_id {
             return Err(format!(
@@ -6513,8 +6783,12 @@ impl RevmCoreInner {
             ));
         }
         if !session.is_ready() {
-            return Ok(session.unavailable_r3a_resp(started));
+            return Ok((
+                session.unavailable_r3a_resp(started),
+                BatchExecAccounting::default(),
+            ));
         }
+        session.reuse_count.fetch_add(1, Ordering::Relaxed);
         let _hot_guard = HotInFlightGuard::enter();
         if let Some(ts_cfg) = req.two_stage.as_ref().filter(|cfg| cfg.enabled) {
             run_on_hot_pool(|| {
@@ -6535,7 +6809,7 @@ impl RevmCoreInner {
                     started,
                     false,
                 )
-                .map(|r| r.r3a)
+                .map(|(r, acc)| (r.r3a, acc))
             })
         }
     }
@@ -6578,6 +6852,7 @@ impl RevmCoreInner {
                 eth_balances: None,
             });
         }
+        session.reuse_count.fetch_add(1, Ordering::Relaxed);
         let _hot_guard = HotInFlightGuard::enter();
         run_on_hot_pool(|| {
             self.execute_r3a_sizing_single_stage_on_session_inner_opt_eth(
@@ -6587,6 +6862,7 @@ impl RevmCoreInner {
                 started,
                 true,
             )
+            .map(|(r, _)| r)
         })
     }
 
@@ -6602,19 +6878,33 @@ impl RevmCoreInner {
         req: &WireMdbxR3aReq,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<WireMdbxR3aResp> {
+        self.execute_r3a_sizing_core_with_cancel_and_accounting(req, cancel_flag)
+            .map(|(resp, _)| resp)
+    }
+
+    /// Executes R3a sizing with cancellation and returns orthogonal worker-thread CPU time & MDBX
+    /// `tx_open` accounting alongside the response (`C12.1`).
+    pub fn execute_r3a_sizing_core_with_cancel_and_accounting(
+        &self,
+        req: &WireMdbxR3aReq,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(WireMdbxR3aResp, BatchExecAccounting)> {
         let started = Instant::now();
         if is_cancelled(cancel_flag) {
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            return Ok((
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                BatchExecAccounting::default(),
+            ));
         }
         let _hot_guard = HotInFlightGuard::enter();
         run_on_hot_pool(|| {
@@ -6628,7 +6918,10 @@ impl RevmCoreInner {
                 None,
             )?;
             if !session.is_ready() {
-                return Ok(session.unavailable_r3a_resp(started));
+                return Ok((
+                    session.unavailable_r3a_resp(started),
+                    BatchExecAccounting::default(),
+                ));
             }
             if let Some(ts_cfg) = req.two_stage.as_ref().filter(|cfg| cfg.enabled) {
                 self.execute_r3a_sizing_two_stage_on_session_inner(
@@ -6646,7 +6939,7 @@ impl RevmCoreInner {
                     started,
                     false,
                 )
-                .map(|r| r.r3a)
+                .map(|(r, acc)| (r.r3a, acc))
             }
         })
     }
@@ -6696,6 +6989,7 @@ impl RevmCoreInner {
             started,
             capture_eth_balances,
         )
+        .map(|(r, _)| r)
     }
 
     fn execute_r3a_sizing_single_stage_on_session_inner_opt_eth(
@@ -6705,22 +6999,26 @@ impl RevmCoreInner {
         cancel_flag: Option<&AtomicBool>,
         started: Instant,
         capture_eth_balances: bool,
-    ) -> Result<WireFinalTxVerifyResp> {
+    ) -> Result<(WireFinalTxVerifyResp, BatchExecAccounting)> {
+        let batch_acc = BatchExecAccumulator::default();
         if is_cancelled(cancel_flag) {
-            return Ok(WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: false,
-                    state_masking_active: false,
-                    cancelled: true,
-                    fallback_reason: Some("cancelled".to_string()),
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: 0,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok((
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: false,
+                        state_masking_active: false,
+                        cancelled: true,
+                        fallback_reason: Some("cancelled".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: 0,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 },
-                eth_balances: None,
-            });
+                BatchExecAccounting::default(),
+            ));
         }
         let parent_hash = session.parent_hash;
         let block_env = &session.block_env;
@@ -6840,21 +7138,31 @@ impl RevmCoreInner {
         if !missing_bundles.is_empty() {
             missing_bundles.sort();
             missing_bundles.dedup();
-            return Ok(WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: false,
-                    state_masking_active: false,
-                    cancelled: false,
-                    fallback_reason: Some("missing_code_bundle".to_string()),
-                    missing_code_bundle_ids: missing_bundles,
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: 0,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok((
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: false,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: Some("missing_code_bundle".to_string()),
+                        missing_code_bundle_ids: missing_bundles,
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: 0,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 },
-                eth_balances: None,
-            });
+                BatchExecAccounting::default(),
+            ));
         }
+
+        let finalize_acc = |acc: &BatchExecAccumulator| -> BatchExecAccounting {
+            let snap = acc.snapshot();
+            session.accounting.add_snapshot(snap);
+            self.r3a_accounting.add_snapshot(snap);
+            snap
+        };
 
         let make_cancelled_resp = || {
             let l2_reads = self
@@ -6862,20 +7170,24 @@ impl RevmCoreInner {
                 .metrics
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
-            WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: false,
-                    state_masking_active: false,
-                    cancelled: true,
-                    fallback_reason: Some("cancelled".to_string()),
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: l2_reads,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            let snap = finalize_acc(&batch_acc);
+            (
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: false,
+                        state_masking_active: false,
+                        cancelled: true,
+                        fallback_reason: Some("cancelled".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 },
-                eth_balances: None,
-            }
+                snap,
+            )
         };
 
         if is_cancelled(cancel_flag) {
@@ -6896,94 +7208,103 @@ impl RevmCoreInner {
         // `FrameReadSnapshot`, `shared_l0`, `block_cache`, and cached `pre_balances`!
         if capture_eth_balances && flat_trials.len() == 1 {
             let tr = &flat_trials[0];
-            let batch_tx = match state_db.open_batch_tx(mode) {
-                Ok(opt) => opt,
-                Err(StateDbError::ConcurrentMutation(_)) => {
-                    concurrent_mutation.store(true, Ordering::Relaxed);
-                    None
+            let (out, eth_balances) = {
+                let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
+                let batch_tx = match open_batch_tx_accounted(&state_db, mode, &batch_acc) {
+                    Ok(opt) => opt,
+                    Err(StateDbError::ConcurrentMutation(_)) => {
+                        concurrent_mutation.store(true, Ordering::Relaxed);
+                        None
+                    }
+                    Err(err) => {
+                        fatal_infra.record_state_db_err(&err);
+                        None
+                    }
+                };
+                if let Some(fatal_err) = fatal_infra.take_error() {
+                    return Err(fatal_err);
                 }
-                Err(err) => {
-                    fatal_infra.record_state_db_err(&err);
-                    None
+                if concurrent_mutation.load(Ordering::Relaxed) {
+                    drop(_cpu_guard);
+                    let snap = finalize_acc(&batch_acc);
+                    let l2_reads = self
+                        .state_db
+                        .metrics
+                        .load_l2_mdbx_reads()
+                        .saturating_sub(l2_before);
+                    return Ok((
+                        WireFinalTxVerifyResp {
+                            r3a: WireMdbxR3aResp {
+                                ok: false,
+                                stale_tip: true,
+                                state_masking_active: false,
+                                cancelled: false,
+                                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                                missing_code_bundle_ids: Vec::new(),
+                                cycles: Vec::new(),
+                                l2_mdbx_reads: l2_reads,
+                                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            },
+                            eth_balances: None,
+                        },
+                        snap,
+                    ));
                 }
+                let cached_pre_bal = if cycle_l0s[tr.cycle_idx].is_none() {
+                    session
+                        .pre_balances
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(tr.profit_token, tr.executor, tr.owner, tr.pre_balance_slot))
+                        .copied()
+                } else {
+                    None
+                };
+                let worker_db = R3aWorkerDb::new(
+                    &state_db,
+                    parent_hash,
+                    mode.clone(),
+                    shared_l0,
+                    &cycle_l0s,
+                    batch_tx.as_ref(),
+                    session.block_cache.clone(),
+                    Some(Arc::clone(&frame_snapshot)),
+                );
+                worker_db.set_active_cycle(tr.cycle_idx);
+                let mut evm = build_r3a_reusable_evm(
+                    WrapDatabaseRef(worker_db),
+                    chain_id,
+                    block_env,
+                    profile,
+                    cancel_flag,
+                );
+                let res_pair = Self::run_single_r3a_trial_on_reused_evm_with_eth(
+                    &mut evm,
+                    cached_pre_bal,
+                    chain_id,
+                    block_env,
+                    profile,
+                    deadline,
+                    &concurrent_mutation,
+                    cancel_flag,
+                    &fatal_infra,
+                    &tr.amount,
+                    tr.profit_token,
+                    tr.executor,
+                    tr.owner,
+                    tr.pre_balance_slot,
+                    &tr.calldata,
+                    tr.value,
+                    tr.gas_limit,
+                    tr.gas_price,
+                    true,
+                );
+                let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
+                if !delta.is_empty() && !concurrent_mutation.load(Ordering::Relaxed) {
+                    session.merge_worker_read_deltas(vec![delta]);
+                }
+                res_pair
             };
-            if let Some(fatal_err) = fatal_infra.take_error() {
-                return Err(fatal_err);
-            }
-            if concurrent_mutation.load(Ordering::Relaxed) {
-                let l2_reads = self
-                    .state_db
-                    .metrics
-                    .load_l2_mdbx_reads()
-                    .saturating_sub(l2_before);
-                return Ok(WireFinalTxVerifyResp {
-                    r3a: WireMdbxR3aResp {
-                        ok: false,
-                        stale_tip: true,
-                        state_masking_active: false,
-                        cancelled: false,
-                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                        missing_code_bundle_ids: Vec::new(),
-                        cycles: Vec::new(),
-                        l2_mdbx_reads: l2_reads,
-                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    },
-                    eth_balances: None,
-                });
-            }
-            let cached_pre_bal = if cycle_l0s[tr.cycle_idx].is_none() {
-                session
-                    .pre_balances
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(tr.profit_token, tr.executor, tr.owner, tr.pre_balance_slot))
-                    .copied()
-            } else {
-                None
-            };
-            let worker_db = R3aWorkerDb::new(
-                &state_db,
-                parent_hash,
-                mode.clone(),
-                shared_l0,
-                &cycle_l0s,
-                batch_tx.as_ref(),
-                session.block_cache.clone(),
-                Some(Arc::clone(&frame_snapshot)),
-            );
-            worker_db.set_active_cycle(tr.cycle_idx);
-            let mut evm = build_r3a_reusable_evm(
-                WrapDatabaseRef(worker_db),
-                chain_id,
-                block_env,
-                profile,
-                cancel_flag,
-            );
-            let (out, eth_balances) = Self::run_single_r3a_trial_on_reused_evm_with_eth(
-                &mut evm,
-                cached_pre_bal,
-                chain_id,
-                block_env,
-                profile,
-                deadline,
-                &concurrent_mutation,
-                cancel_flag,
-                &fatal_infra,
-                &tr.amount,
-                tr.profit_token,
-                tr.executor,
-                tr.owner,
-                tr.pre_balance_slot,
-                &tr.calldata,
-                tr.value,
-                tr.gas_limit,
-                tr.gas_price,
-                true,
-            );
-            let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
-            if !delta.is_empty() && !concurrent_mutation.load(Ordering::Relaxed) {
-                session.merge_worker_read_deltas(vec![delta]);
-            }
             let l2_reads = self
                 .state_db
                 .metrics
@@ -6995,21 +7316,25 @@ impl RevmCoreInner {
             if let Some(fatal_err) = fatal_infra.take_error() {
                 return Err(fatal_err);
             }
+            let snap = finalize_acc(&batch_acc);
             if concurrent_mutation.load(Ordering::Relaxed) {
-                return Ok(WireFinalTxVerifyResp {
-                    r3a: WireMdbxR3aResp {
-                        ok: false,
-                        stale_tip: true,
-                        state_masking_active: false,
-                        cancelled: false,
-                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                        missing_code_bundle_ids: Vec::new(),
-                        cycles: Vec::new(),
-                        l2_mdbx_reads: l2_reads,
-                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                return Ok((
+                    WireFinalTxVerifyResp {
+                        r3a: WireMdbxR3aResp {
+                            ok: false,
+                            stale_tip: true,
+                            state_masking_active: false,
+                            cancelled: false,
+                            fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                            missing_code_bundle_ids: Vec::new(),
+                            cycles: Vec::new(),
+                            l2_mdbx_reads: l2_reads,
+                            exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        },
+                        eth_balances: None,
                     },
-                    eth_balances: None,
-                });
+                    snap,
+                ));
             }
             let mut grouped: Vec<Vec<Option<WireMdbxR3aTrialOutcome>>> = trial_counts
                 .iter()
@@ -7034,20 +7359,23 @@ impl RevmCoreInner {
                     }
                 })
                 .collect();
-            return Ok(WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: true,
-                    stale_tip: false,
-                    state_masking_active: false,
-                    cancelled: false,
-                    fallback_reason: None,
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles,
-                    l2_mdbx_reads: l2_reads,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok((
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: true,
+                        stale_tip: false,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: None,
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles,
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances,
                 },
-                eth_balances,
-            });
+                snap,
+            ));
         }
 
         let cycle_has_trials: Vec<bool> = trial_counts.iter().map(|&n| n > 0).collect();
@@ -7060,6 +7388,7 @@ impl RevmCoreInner {
             &req.cycles,
             &cycle_l0s,
             &cycle_has_trials,
+            &batch_acc,
         )?;
         if is_cancelled(cancel_flag) {
             return Ok(make_cancelled_resp());
@@ -7070,20 +7399,24 @@ impl RevmCoreInner {
                 .metrics
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
-            return Ok(WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: true,
-                    state_masking_active: false,
-                    cancelled: false,
-                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: l2_reads,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            let snap = finalize_acc(&batch_acc);
+            return Ok((
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: true,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 },
-                eth_balances: None,
-            });
+                snap,
+            ));
         }
 
         let worker_deltas: Mutex<Vec<WorkerFxCache>> = Mutex::new(Vec::new());
@@ -7099,10 +7432,12 @@ impl RevmCoreInner {
                     rayon::scope(|s| {
                         for _ in 0..workers {
                             s.spawn(|_| {
+                                let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
                                 if is_cancelled(cancel_flag) {
                                     return;
                                 }
-                                let batch_tx_res = state_db.open_batch_tx(mode);
+                                let batch_tx_res =
+                                    open_batch_tx_accounted(&state_db, mode, &batch_acc);
                                 let mut evm_opt = match &batch_tx_res {
                                     Ok(opt) => {
                                         let worker_db = R3aWorkerDb::new(
@@ -7252,21 +7587,25 @@ impl RevmCoreInner {
         if let Some(fatal_err) = fatal_infra.take_error() {
             return Err(fatal_err);
         }
+        let acc_snap = finalize_acc(&batch_acc);
         if concurrent_mutation.load(Ordering::Relaxed) {
-            return Ok(WireFinalTxVerifyResp {
-                r3a: WireMdbxR3aResp {
-                    ok: false,
-                    stale_tip: true,
-                    state_masking_active: false,
-                    cancelled: false,
-                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                    missing_code_bundle_ids: Vec::new(),
-                    cycles: Vec::new(),
-                    l2_mdbx_reads: l2_reads,
-                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            return Ok((
+                WireFinalTxVerifyResp {
+                    r3a: WireMdbxR3aResp {
+                        ok: false,
+                        stale_tip: true,
+                        state_masking_active: false,
+                        cancelled: false,
+                        fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                        missing_code_bundle_ids: Vec::new(),
+                        cycles: Vec::new(),
+                        l2_mdbx_reads: l2_reads,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    },
+                    eth_balances: None,
                 },
-                eth_balances: None,
-            });
+                acc_snap,
+            ));
         }
 
         let mut grouped: Vec<Vec<Option<WireMdbxR3aTrialOutcome>>> = trial_counts
@@ -7295,20 +7634,23 @@ impl RevmCoreInner {
             })
             .collect();
 
-        Ok(WireFinalTxVerifyResp {
-            r3a: WireMdbxR3aResp {
-                ok: true,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: None,
-                missing_code_bundle_ids: Vec::new(),
-                cycles,
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+        Ok((
+            WireFinalTxVerifyResp {
+                r3a: WireMdbxR3aResp {
+                    ok: true,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: None,
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles,
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                eth_balances: None,
             },
-            eth_balances: None,
-        })
+            acc_snap,
+        ))
     }
 
     /// Per-Cycle Two-Stage R3a Sizing (`C11` zero-Inspector reused-Evm + persistent `WorkerFxCache`
@@ -7320,19 +7662,23 @@ impl RevmCoreInner {
         ts_cfg: &WireMdbxR3aTwoStageConfig,
         cancel_flag: Option<&AtomicBool>,
         started: Instant,
-    ) -> Result<WireMdbxR3aResp> {
+    ) -> Result<(WireMdbxR3aResp, BatchExecAccounting)> {
+        let batch_acc = BatchExecAccumulator::default();
         if is_cancelled(cancel_flag) {
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            return Ok((
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                BatchExecAccounting::default(),
+            ));
         }
         let parent_hash = session.parent_hash;
         let block_env = &session.block_env;
@@ -7513,17 +7859,20 @@ impl RevmCoreInner {
         if !missing_bundles.is_empty() {
             missing_bundles.sort();
             missing_bundles.dedup();
-            return Ok(WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: Some("missing_code_bundle".to_string()),
-                missing_code_bundle_ids: missing_bundles,
-                cycles: Vec::new(),
-                l2_mdbx_reads: 0,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            return Ok((
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: Some("missing_code_bundle".to_string()),
+                    missing_code_bundle_ids: missing_bundles,
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                BatchExecAccounting::default(),
+            ));
         }
 
         let chain_id = session.chain_id;
@@ -7535,23 +7884,34 @@ impl RevmCoreInner {
         let concurrent_mutation = AtomicBool::new(false);
         let fatal_infra = FatalInfraTracker::new();
 
+        let finalize_acc = |acc: &BatchExecAccumulator| -> BatchExecAccounting {
+            let snap = acc.snapshot();
+            session.accounting.add_snapshot(snap);
+            self.r3a_accounting.add_snapshot(snap);
+            snap
+        };
+
         let make_concurrent_abort = || {
             let l2_reads = self
                 .state_db
                 .metrics
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
-            WireMdbxR3aResp {
-                ok: false,
-                stale_tip: true,
-                state_masking_active: false,
-                cancelled: false,
-                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            }
+            let snap = finalize_acc(&batch_acc);
+            (
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: true,
+                    state_masking_active: false,
+                    cancelled: false,
+                    fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                snap,
+            )
         };
 
         let make_cancelled_abort = || {
@@ -7560,17 +7920,21 @@ impl RevmCoreInner {
                 .metrics
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
-            WireMdbxR3aResp {
-                ok: false,
-                stale_tip: false,
-                state_masking_active: false,
-                cancelled: true,
-                fallback_reason: Some("cancelled".to_string()),
-                missing_code_bundle_ids: Vec::new(),
-                cycles: Vec::new(),
-                l2_mdbx_reads: l2_reads,
-                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            }
+            let snap = finalize_acc(&batch_acc);
+            (
+                WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: false,
+                    state_masking_active: false,
+                    cancelled: true,
+                    fallback_reason: Some("cancelled".to_string()),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: l2_reads,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                snap,
+            )
         };
 
         if is_cancelled(cancel_flag) {
@@ -7590,6 +7954,7 @@ impl RevmCoreInner {
             &req.cycles,
             &cycle_l0s,
             &cycle_has_trials,
+            &batch_acc,
         )?;
         if is_cancelled(cancel_flag) {
             return Ok(make_cancelled_abort());
@@ -7655,10 +8020,12 @@ impl RevmCoreInner {
                 rayon::scope(|s| {
                     for _ in 0..workers {
                         s.spawn(|_| {
+                            let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
                             if is_cancelled(cancel_flag) {
                                 return;
                             }
-                            let batch_tx_res = state_db.open_batch_tx(mode);
+                            let batch_tx_res =
+                                open_batch_tx_accounted(&state_db, mode, &batch_acc);
                             let mut evm_opt = match &batch_tx_res {
                                 Ok(opt) => {
                                     let worker_db = R3aWorkerDb::new(
@@ -8295,10 +8662,12 @@ impl RevmCoreInner {
                     rayon::scope(|s| {
                         for _ in 0..workers {
                             s.spawn(|_| {
+                                let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
                                 if is_cancelled(cancel_flag) {
                                     return;
                                 }
-                                let batch_tx_res = state_db.open_batch_tx(mode);
+                                let batch_tx_res =
+                                    open_batch_tx_accounted(&state_db, mode, &batch_acc);
                                 let mut evm_opt = match &batch_tx_res {
                                     Ok(opt) => {
                                         let worker_db = R3aWorkerDb::new(
@@ -8891,17 +9260,21 @@ impl RevmCoreInner {
                 }
             })
             .collect();
-        Ok(WireMdbxR3aResp {
-            ok: true,
-            stale_tip: false,
-            state_masking_active: false,
-            cancelled: false,
-            fallback_reason: None,
-            missing_code_bundle_ids: Vec::new(),
-            cycles,
-            l2_mdbx_reads: l2_reads,
-            exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-        })
+        let acc_snap = finalize_acc(&batch_acc);
+        Ok((
+            WireMdbxR3aResp {
+                ok: true,
+                stale_tip: false,
+                state_masking_active: false,
+                cancelled: false,
+                fallback_reason: None,
+                missing_code_bundle_ids: Vec::new(),
+                cycles,
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            },
+            acc_snap,
+        ))
     }
 
     #[cfg(test)]
@@ -8932,6 +9305,7 @@ impl RevmCoreInner {
                 cancel_flag,
                 started,
             )
+            .map(|(resp, _)| resp)
         })
     }
 
@@ -10300,6 +10674,9 @@ impl RevmCoreInner {
                 .collect(),
             l2_mdbx_reads: resp.l2_mdbx_reads,
             exec_ms: resp.exec_ms,
+            cpu_time_us: resp.cpu_time_us,
+            tx_open_count: resp.tx_open_count,
+            tx_open_us: resp.tx_open_us,
         })
     }
 
@@ -10391,6 +10768,7 @@ impl RevmCoreInner {
     ) -> Result<DirtyEdgeDetailedResp> {
         let is_bulk = req.skip_witness;
         let started = Instant::now();
+        let batch_acc = BatchExecAccumulator::default();
         if is_cancelled(cancel_flag) {
             return Ok(DirtyEdgeDetailedResp {
                 ok: false,
@@ -10403,6 +10781,9 @@ impl RevmCoreInner {
                 results: Vec::new(),
                 l2_mdbx_reads: 0,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: 0,
+                tx_open_count: 0,
+                tx_open_us: 0,
             });
         }
         let parent_hash = req.parent_hash;
@@ -10430,6 +10811,9 @@ impl RevmCoreInner {
                     results: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    cpu_time_us: 0,
+                    tx_open_count: 0,
+                    tx_open_us: 0,
                 });
             }
         };
@@ -10552,6 +10936,9 @@ impl RevmCoreInner {
                 results: Vec::new(),
                 l2_mdbx_reads: 0,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: 0,
+                tx_open_count: 0,
+                tx_open_us: 0,
             });
         }
 
@@ -11116,6 +11503,7 @@ impl RevmCoreInner {
                     rayon::scope(|s| {
                         for _ in 0..workers {
                             s.spawn(|_| {
+                                let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
                                 'outer: loop {
                                     if is_cancelled(cancel_flag) {
                                         break 'outer;
@@ -11165,7 +11553,8 @@ impl RevmCoreInner {
                                             }
                                             continue;
                                         }
-                                        let batch_tx_res = state_db.open_batch_tx(&mode);
+                                        let batch_tx_res =
+                                            open_batch_tx_accounted(&state_db, &mode, &batch_acc);
                                         let mut evm_opt = match &batch_tx_res {
                                             Ok(opt) => {
                                                 let wdb = DirtyWorkerDb::new(
@@ -11274,10 +11663,12 @@ impl RevmCoreInner {
                     rayon::scope(|s| {
                         for _ in 0..workers {
                             s.spawn(|_| {
+                                let _cpu_guard = WorkerCpuGuard::enter(&batch_acc);
                                 if is_cancelled(cancel_flag) {
                                     return;
                                 }
-                                let batch_tx_res = state_db.open_batch_tx(&mode);
+                                let batch_tx_res =
+                                    open_batch_tx_accounted(&state_db, &mode, &batch_acc);
                                 let mut evm_opt = match &batch_tx_res {
                                     Ok(opt) => {
                                         let wdb = DirtyWorkerDb::new(
@@ -11356,6 +11747,8 @@ impl RevmCoreInner {
             .metrics
             .load_l2_mdbx_reads()
             .saturating_sub(l2_before);
+        let acc_snap = batch_acc.snapshot();
+        self.r2_accounting.add_snapshot(acc_snap);
         if let Some(fatal_err) = fatal_infra.take_error() {
             return Err(fatal_err);
         }
@@ -11371,6 +11764,9 @@ impl RevmCoreInner {
                 results: Vec::new(),
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: acc_snap.cpu_time_us,
+                tx_open_count: acc_snap.tx_open_count,
+                tx_open_us: acc_snap.tx_open_us,
             });
         }
         match abort_reason {
@@ -11385,6 +11781,9 @@ impl RevmCoreInner {
                 results,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: acc_snap.cpu_time_us,
+                tx_open_count: acc_snap.tx_open_count,
+                tx_open_us: acc_snap.tx_open_us,
             }),
             BatchAbortReason::DeadlineExpired => Ok(DirtyEdgeDetailedResp {
                 ok: false,
@@ -11397,6 +11796,9 @@ impl RevmCoreInner {
                 results,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: acc_snap.cpu_time_us,
+                tx_open_count: acc_snap.tx_open_count,
+                tx_open_us: acc_snap.tx_open_us,
             }),
             BatchAbortReason::None => Ok(DirtyEdgeDetailedResp {
                 ok: true,
@@ -11409,6 +11811,9 @@ impl RevmCoreInner {
                 results,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                cpu_time_us: acc_snap.cpu_time_us,
+                tx_open_count: acc_snap.tx_open_count,
+                tx_open_us: acc_snap.tx_open_us,
             }),
         }
     }
@@ -22270,5 +22675,80 @@ mod tests {
             assert!(resp.cancelled);
             assert_eq!(resp.fallback_reason.as_deref(), Some("cancelled"));
         }
+    }
+
+    #[test]
+    fn c12_1_thread_cpu_time_helper_and_bench() {
+        // 1. Verify Linux `CLOCK_THREAD_CPUTIME_ID` helper returns `Some` and advances
+        //    monotonically under real CPU work (and pure-safe `process_rss_kb` returns > 0).
+        #[cfg(target_os = "linux")]
+        {
+            let rss_kb = process_rss_kb().expect("process_rss_kb must return Some on Linux");
+            assert!(rss_kb > 0, "VmRSS must be > 0 KiB, got {rss_kb}");
+
+            let t0 = thread_cpu_time_ns().expect("thread_cpu_time_ns must return Some on Linux");
+            let mut acc: u64 = 1;
+            for i in 1..=250_000u64 {
+                acc = acc
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(i ^ 0x9e37_79b9_7f4a_7c15);
+            }
+            std::hint::black_box(acc);
+            let t1 = thread_cpu_time_ns().expect("second thread_cpu_time_ns call");
+            assert!(
+                t1 > t0,
+                "thread_cpu_time_ns must advance monotonically under CPU work: t0={t0}, t1={t1}"
+            );
+
+            // 2. Micro-benchmark 10,000 consecutive calls confirming low overhead.
+            const ITERS: usize = 10_000;
+            let wall_start = Instant::now();
+            let mut prev = t1;
+            for _ in 0..ITERS {
+                let cur = std::hint::black_box(
+                    thread_cpu_time_ns().expect("thread_cpu_time_ns bench call"),
+                );
+                assert!(
+                    cur >= prev,
+                    "thread_cpu_time_ns regressed: prev={prev} cur={cur}"
+                );
+                prev = cur;
+            }
+            let wall_elapsed = wall_start.elapsed();
+            let ns_per_call = wall_elapsed.as_nanos() as f64 / (ITERS as f64);
+            eprintln!(
+                "[c12_1_bench] thread_cpu_time_ns: {ITERS} calls in {:?} ({ns_per_call:.1} ns/call), rss_kb={rss_kb}",
+                wall_elapsed
+            );
+            // Generous CI bound (< 200 ms total, i.e., < 20 us/call even on noisy VMs; typically ~200-600 ns/call).
+            assert!(
+                wall_elapsed < Duration::from_millis(200),
+                "thread_cpu_time_ns 10k bench exceeded 200ms budget: {wall_elapsed:?} ({ns_per_call:.1} ns/call)"
+            );
+        }
+
+        // 3. Verify BatchExecAccumulator + WorkerCpuGuard + RevmCoreInner R2/R3a accounting totals.
+        let batch_acc = BatchExecAccumulator::default();
+        {
+            let _guard = WorkerCpuGuard::enter(&batch_acc);
+            let mut v = 0u64;
+            for i in 1..=500_000u64 {
+                v = v.wrapping_add(i.wrapping_mul(31));
+            }
+            std::hint::black_box(v);
+            batch_acc.record_tx_open(Duration::from_micros(42));
+        }
+        let snap = batch_acc.snapshot();
+        assert_eq!(snap.tx_open_count, 1);
+        assert_eq!(snap.tx_open_us, 42);
+        #[cfg(target_os = "linux")]
+        assert!(
+            snap.cpu_time_us > 0,
+            "WorkerCpuGuard must record positive cpu_time_us under CPU work, got {snap:?}"
+        );
+
+        let core = RevmCoreInner::new_memory_only_inproc(2).expect("memory core");
+        assert_eq!(core.r2_accounting_totals(), BatchExecAccounting::default());
+        assert_eq!(core.r3a_accounting_totals(), BatchExecAccounting::default());
     }
 }

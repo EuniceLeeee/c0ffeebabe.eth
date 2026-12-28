@@ -68,9 +68,11 @@ pub use stream_snapshot::{
     DEFAULT_TITAN_FEE_RECIPIENT,
 };
 pub use telemetry::{
-    BlockTimingRecord, CanonicalOrderflowPayloadRecord, RunDirContract, ShutdownPhase,
-    SqlTraceEventRow, TelemetryAndJournal, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
-    HARNESS_OWNED_ARTIFACTS, SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
+    BlockTimingRecord, CanonicalOrderflowPayloadRecord, CausalStageTelemetry,
+    CutoverSegmentTelemetry, ProfitabilityFourDimCounts, ProfitabilityFourDimSummary,
+    RunDirContract, ShutdownPhase, SqlTraceEventRow, TelemetryAndJournal,
+    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION, HARNESS_OWNED_ARTIFACTS,
+    SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
 };
 pub use wave_sink::{
     RevokeOrReplaceOutcome, RevokeOrReplaceRequest, SignedWavePayload, SubmissionChannelKind,

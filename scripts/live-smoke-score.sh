@@ -1,0 +1,936 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# C12.1: 25-Block Live Smoke 7-Point Auto-Scorer
+# Pure bash + python3 (standard library only, ZERO external deps, ZERO hardcoded block numbers).
+#
+# Usage:
+#   scripts/live-smoke-score.sh <run_dir> [--baseline-report <json>] [--reth-rpc <http://127.0.0.1:8545>] [--json-out <path>] [--expected-git-sha <sha>]
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <run_dir> [--baseline-report <json>] [--reth-rpc <http://127.0.0.1:8545>] [--json-out <path>] [--expected-git-sha <sha>]" >&2
+  exit 2
+fi
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  echo "Usage: $0 <run_dir> [--baseline-report <json>] [--reth-rpc <http://127.0.0.1:8545>] [--json-out <path>] [--expected-git-sha <sha>]"
+  exit 0
+fi
+
+exec python3 - "$@" <<'PYEOF'
+import argparse
+import glob
+import json
+import math
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+
+CANONICAL_OUTCOMES = {
+    "profitable_opportunity",
+    "net_profit_below_threshold",
+    "no_profitable_amount",
+    "deadline_or_aborted",
+    "no_overlay_cycles",
+    "no_probeable_edges",
+    "preempted",
+    "no_parent_head",
+    "rpc_error",
+}
+
+KV_RE = re.compile(r"(\w+)=([^\s]+)")
+
+
+def parse_kv(line: str) -> dict:
+    return {m.group(1): m.group(2) for m in KV_RE.finditer(line)}
+
+
+def parse_ms(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if s.endswith("ms"):
+        s = s[:-2]
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def parse_int(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    try:
+        return int(s)
+    except ValueError:
+        try:
+            f = float(s)
+            return int(round(f)) if math.isfinite(f) else None
+        except ValueError:
+            return None
+
+
+def parse_bool(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if s in ("1", "true", "yes"):
+        return True
+    if s in ("0", "false", "no"):
+        return False
+    return None
+
+
+def quantiles(values):
+    clean = sorted(v for v in values if v is not None and math.isfinite(float(v)))
+    n = len(clean)
+    if n == 0:
+        return {"count": 0, "p50": None, "p90": None, "max": None}
+
+    def pick(p):
+        idx = int(math.ceil(n * p)) - 1
+        idx = max(0, min(n - 1, idx))
+        v = clean[idx]
+        return round(float(v), 3) if isinstance(v, float) else v
+
+    return {
+        "count": n,
+        "p50": pick(0.50),
+        "p90": pick(0.90),
+        "max": pick(1.00),
+    }
+
+
+def pct(num, den):
+    if not den:
+        return None
+    return round((float(num) * 100.0) / float(den), 2)
+
+
+def probe_reth_rpc(rpc_url: str) -> dict:
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        hex_num = body.get("result")
+        head_block = int(hex_num, 16) if isinstance(hex_num, str) and hex_num.startswith("0x") else None
+        return {"url": rpc_url, "reachable": head_block is not None, "headBlock": head_block, "error": None}
+    except Exception as exc:
+        return {"url": rpc_url, "reachable": False, "headBlock": None, "error": str(exc)}
+
+
+def compute_four_dim_from_artifacts(run_dir: str, live_profitable_frames: list) -> dict:
+    """Computes 4-dim profitability rollup directly from shadow/journal/live.log artifacts."""
+    overall = {"waves": 0, "groups": set(), "blocks": set(), "routes": set()}
+    by_stream = defaultdict(lambda: {"waves": 0, "groups": set(), "blocks": set(), "routes": set()})
+
+    def add_wave(stream: str, target_block: int, group_uuid: str, route_key: str):
+        s_norm = (stream or "unknown").strip().lower() or "unknown"
+        g_norm = (group_uuid or f"state-stream:{s_norm}:{target_block}").strip().lower()
+        r_norm = (route_key or f"block:{target_block}:unknown").strip()
+        for bucket in (overall, by_stream[s_norm]):
+            bucket["waves"] += 1
+            bucket["groups"].add(g_norm)
+            bucket["blocks"].add(target_block)
+            bucket["routes"].add((target_block, r_norm))
+
+    shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
+    shadow_count = 0
+    if os.path.isfile(shadow_path):
+        with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("accepted") is False:
+                    continue
+                stream = obj.get("streamName") or "unknown"
+                tb = parse_int(obj.get("targetBlock")) or 0
+                group = obj.get("replacementUuid") or f"state-stream:{stream}:{tb}"
+                edges = obj.get("edgeIds")
+                if isinstance(edges, list) and edges:
+                    route_key = "->".join(str(e) for e in edges)
+                else:
+                    route_key = f"seq:{stream}:{obj.get('snapshotSeq', shadow_count)}"
+                add_wave(stream, tb, group, route_key)
+                shadow_count += 1
+
+    if shadow_count == 0:
+        # Fallback to rotated state-stream-frames*.jsonl `frame_lifecycle` records
+        frame_files = sorted(glob.glob(os.path.join(run_dir, "state-stream-frames*.jsonl")))
+        lc_count = 0
+        for fp in frame_files:
+            with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("type") != "frame_lifecycle":
+                        continue
+                    if obj.get("evalOutcome") != "profitable_opportunity":
+                        continue
+                    if obj.get("lifecycleOutcome") == "rejected":
+                        continue
+                    stream = obj.get("streamName") or "unknown"
+                    tb = parse_int(obj.get("targetBlock")) or 0
+                    seq = parse_int(obj.get("seq")) or lc_count
+                    group = f"state-stream:{stream}:{tb}"
+                    route_key = f"seq:{stream}:{seq}"
+                    facts = obj.get("recordingFacts")
+                    if isinstance(facts, dict):
+                        cycs = facts.get("cycleExecutions")
+                        if isinstance(cycs, list):
+                            for cyc in cycs:
+                                if isinstance(cyc, dict) and cyc.get("edgeIds"):
+                                    route_key = "->".join(str(e) for e in cyc["edgeIds"])
+                                    break
+                    add_wave(stream, tb, group, route_key)
+                    lc_count += 1
+
+        if lc_count == 0:
+            for item in live_profitable_frames:
+                stream = item.get("stream", "unknown")
+                tb = item.get("targetBlock", 0)
+                seq = item.get("seq", 0)
+                add_wave(stream, tb, f"state-stream:{stream}:{tb}", f"seq:{stream}:{seq}")
+
+    def finalize(b):
+        return {
+            "profitableWaves": b["waves"],
+            "logicalReplacementGroups": len(b["groups"]),
+            "profitableTargetBlocks": len(b["blocks"]),
+            "uniqueRouteOpportunities": len(b["routes"]),
+        }
+
+    out = finalize(overall)
+    out["byStream"] = {k: finalize(by_stream[k]) for k in sorted(by_stream.keys())}
+    return out
+
+
+def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
+    live_log_path = os.path.join(run_dir, "live.log")
+    manifest_path = os.path.join(run_dir, "run-artifacts-manifest.json")
+    causal_summary_path = os.path.join(run_dir, "causal-telemetry-summary.json")
+
+    manifest = None
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8", errors="replace") as fh:
+                manifest = json.load(fh)
+        except Exception:
+            manifest = None
+
+    causal_summary = None
+    if os.path.isfile(causal_summary_path):
+        try:
+            with open(causal_summary_path, "r", encoding="utf-8", errors="replace") as fh:
+                causal_summary = json.load(fh)
+        except Exception:
+            causal_summary = None
+
+    # Point 1 accumulators
+    cutover_segs = {
+        "mdbxWaitUs": [],
+        "getLogsUs": [],
+        "l0PriceUs": [],
+        "enumTableUs": [],
+        "probeRefreshUs": [],
+        "publishUs": [],
+        "totalUs": [],
+    }
+    cutover_superseded = 0
+    pub_observer_wall_ms = []
+
+    # Point 2 accumulators
+    queue_ms_vals = []
+    adm_wait_us_vals = []
+    wk_wait_us_vals = []
+    sync_wait_us_vals = []
+    cancel_waste_us_vals = []
+    tier_yield_vals = []
+    preempt_us_vals = []
+    preempted_count = 0
+    deadline_or_aborted_count = 0
+
+    # Point 3 accumulators (Real R2)
+    r2_ms_vals = []
+    r2_cpu_us_vals = []
+    r2_dirty_vals = []
+    r2_cache_hit_sum = 0
+    r2_wit_hit_sum = 0
+    r2_miss_probes_sum = 0
+    r2_parse_diff_us_vals = []
+    r2_tx_open_cnt_vals = []
+    r2_tx_open_us_vals = []
+
+    # Point 4 accumulators (Enum)
+    enum_ms_vals = []
+    cycles_vals = []
+    closure_fb_count = 0
+    enum_ov_us_vals = []
+    enum_deep_wait_us_vals = []
+    enum_timeout_count = 0
+
+    # Point 5 accumulators (Template cache)
+    r3a_build_ms_vals = []
+    tpl_hit_sum = 0
+    tpl_cold_miss_sum = 0
+    tpl_build_us_vals = []
+    post_cutover_cold_miss_frames = 0
+    causal_frames_count = 0
+
+    # Point 6 accumulators (R3a)
+    r3a_ms_vals = []
+    r3a_rust_ms_vals = []
+    r3a_cpu_us_vals = []
+    r3a_trials_vals = []
+    all_rev_seats_sum = 0
+    sess_reused_sum = 0
+    r3a_tx_open_cnt_sum = 0
+    r3a_tx_open_us_sum = 0
+
+    # Point 7 accumulators (Settlement & health)
+    total_ms_vals = []
+    e2e_ms_vals = []
+    cpu_us_vals = []
+    settle_us_vals = []
+    rss_kb_series = []
+    outcome_counts = Counter()
+    rpc_error_count = 0
+    unclassified_count = 0
+    valid_frames = 0
+    target_blocks_seen = set()
+    binary_git_sha = None
+    ready_manifest_commit = None
+    live_profitable_frames = []
+
+    if os.path.isfile(live_log_path):
+        with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+
+                if "[searcher/binary-identity]" in line:
+                    kv = parse_kv(line)
+                    if kv.get("binaryGitSha"):
+                        binary_git_sha = kv["binaryGitSha"]
+                    if kv.get("readyManifestCommit"):
+                        ready_manifest_commit = kv["readyManifestCommit"]
+                    continue
+
+                if "[searcher/cutover-segments]" in line:
+                    kv = parse_kv(line)
+                    for k in cutover_segs:
+                        v = parse_int(kv.get(k))
+                        if v is not None:
+                            cutover_segs[k].append(v)
+                    if parse_bool(kv.get("superseded")) is True:
+                        cutover_superseded += 1
+                    continue
+
+                if "[searcher/pricing-local-phase]" in line or "[searcher/block-timing]" in line:
+                    brace = line.find("{")
+                    if brace >= 0:
+                        try:
+                            obj = json.loads(line[brace:])
+                            phase = str(obj.get("phase", "")).replace("_", "-")
+                            if phase == "publication-observer":
+                                wm = parse_ms(obj.get("wallMs"))
+                                if wm is not None:
+                                    pub_observer_wall_ms.append(wm)
+                        except json.JSONDecodeError:
+                            pass
+                    continue
+
+                if "[searcher/state-stream]" not in line:
+                    continue
+
+                kv = parse_kv(line)
+                outcome = kv.get("outcome")
+                if not outcome:
+                    continue
+
+                valid_frames += 1
+                outcome_counts[outcome] += 1
+                if outcome == "no_profitable_opportunity" or outcome not in CANONICAL_OUTCOMES:
+                    unclassified_count += 1
+                if outcome == "rpc_error":
+                    rpc_error_count += 1
+                if outcome == "preempted":
+                    preempted_count += 1
+                if outcome == "deadline_or_aborted":
+                    deadline_or_aborted_count += 1
+
+                tb = parse_int(kv.get("target"))
+                if tb is not None and tb > 0:
+                    target_blocks_seen.add(tb)
+                seq = parse_int(kv.get("seq")) or 0
+                if outcome == "profitable_opportunity":
+                    live_profitable_frames.append(
+                        {"stream": kv.get("stream", "unknown"), "targetBlock": tb or 0, "seq": seq}
+                    )
+
+                # Point 2: Scheduler & contention
+                qm = parse_ms(kv.get("queueMs"))
+                if qm is not None:
+                    queue_ms_vals.append(qm)
+                for key, target_list in (
+                    ("admWaitUs", adm_wait_us_vals),
+                    ("wkWaitUs", wk_wait_us_vals),
+                    ("syncWaitUs", sync_wait_us_vals),
+                    ("cancelWasteUs", cancel_waste_us_vals),
+                    ("tierYield", tier_yield_vals),
+                    ("preemptUs", preempt_us_vals),
+                ):
+                    v = parse_int(kv.get(key))
+                    if v is not None:
+                        target_list.append(v)
+
+                # Point 3: Real R2
+                r2_m = parse_ms(kv.get("r2"))
+                if r2_m is not None:
+                    r2_ms_vals.append(r2_m)
+                r2_cpu = parse_int(kv.get("r2CpuUs"))
+                if r2_cpu is not None:
+                    r2_cpu_us_vals.append(r2_cpu)
+                r2_dirty = parse_int(kv.get("r2Dirty"))
+                if r2_dirty is not None:
+                    r2_dirty_vals.append(r2_dirty)
+                r2_ch = parse_int(kv.get("r2CacheHit"))
+                if r2_ch is not None:
+                    r2_cache_hit_sum += r2_ch
+                r2_wh = parse_int(kv.get("r2WitHit"))
+                if r2_wh is not None:
+                    r2_wit_hit_sum += r2_wh
+                r2_mp = parse_int(kv.get("r2MissProbes"))
+                if r2_mp is not None:
+                    r2_miss_probes_sum += r2_mp
+                r2_pd = parse_int(kv.get("r2ParseDiffUs"))
+                if r2_pd is not None:
+                    r2_parse_diff_us_vals.append(r2_pd)
+                tx_cnt = parse_int(kv.get("r2TxOpenCnt"))
+                if tx_cnt is None:
+                    tx_cnt = parse_int(kv.get("txOpenCnt"))
+                if tx_cnt is not None:
+                    r2_tx_open_cnt_vals.append(tx_cnt)
+                tx_us = parse_int(kv.get("r2TxOpenUs"))
+                if tx_us is None:
+                    tx_us = parse_int(kv.get("txOpenUs"))
+                if tx_us is not None:
+                    r2_tx_open_us_vals.append(tx_us)
+
+                # Point 4: Enum
+                em = parse_ms(kv.get("enum"))
+                if em is not None:
+                    enum_ms_vals.append(em)
+                cyc = parse_int(kv.get("cycles"))
+                if cyc is not None:
+                    cycles_vals.append(cyc)
+                if parse_bool(kv.get("closureFb")) is True:
+                    closure_fb_count += 1
+                e_ov = parse_int(kv.get("enumOvUs"))
+                if e_ov is not None:
+                    enum_ov_us_vals.append(e_ov)
+                e_dw = parse_int(kv.get("enumDeepWaitUs"))
+                if e_dw is not None:
+                    enum_deep_wait_us_vals.append(e_dw)
+                if parse_bool(kv.get("enumTimeout")) is True or (
+                    kv.get("reason") and "enum_timeout" in kv["reason"].lower()
+                ):
+                    enum_timeout_count += 1
+
+                # Point 5: Template cache
+                rb = parse_ms(kv.get("r3aBuild"))
+                if rb is not None:
+                    r3a_build_ms_vals.append(rb)
+                th = parse_int(kv.get("tplHit"))
+                tcm = parse_int(kv.get("tplColdMiss"))
+                if th is not None or tcm is not None:
+                    causal_frames_count += 1
+                if th is not None:
+                    tpl_hit_sum += th
+                if tcm is not None:
+                    tpl_cold_miss_sum += tcm
+                tbu = parse_int(kv.get("tplBuildUs"))
+                if tbu is not None:
+                    tpl_build_us_vals.append(tbu)
+                if parse_bool(kv.get("postCutoverColdMiss")) is True:
+                    post_cutover_cold_miss_frames += 1
+
+                # Point 6: R3a
+                r3_m = parse_ms(kv.get("r3a"))
+                if r3_m is not None:
+                    r3a_ms_vals.append(r3_m)
+                r3_rm = parse_ms(kv.get("r3aRustMs"))
+                if r3_rm is not None:
+                    r3a_rust_ms_vals.append(r3_rm)
+                r3_cpu = parse_int(kv.get("r3aCpuUs"))
+                if r3_cpu is not None:
+                    r3a_cpu_us_vals.append(r3_cpu)
+                r3_tr = parse_int(kv.get("r3aTrials"))
+                if r3_tr is not None:
+                    r3a_trials_vals.append(r3_tr)
+                ars = parse_int(kv.get("allRevSeats"))
+                if ars is not None:
+                    all_rev_seats_sum += ars
+                sr = parse_int(kv.get("sessReused"))
+                if sr is not None:
+                    sess_reused_sum += sr
+                r3_txc = parse_int(kv.get("r3aTxOpenCnt"))
+                if r3_txc is not None:
+                    r3a_tx_open_cnt_sum += r3_txc
+                r3_txu = parse_int(kv.get("r3aTxOpenUs"))
+                if r3_txu is not None:
+                    r3a_tx_open_us_sum += r3_txu
+
+                # Point 7: Settlement & health
+                tot_m = parse_ms(kv.get("total"))
+                if tot_m is not None:
+                    total_ms_vals.append(tot_m)
+                cpu_u = parse_int(kv.get("cpuUs"))
+                if cpu_u is not None:
+                    cpu_us_vals.append(cpu_u)
+                set_u = parse_int(kv.get("settleUs"))
+                if set_u is not None:
+                    settle_us_vals.append(set_u)
+                rss_v = parse_int(kv.get("rssKb"))
+                if rss_v is not None:
+                    rss_kb_series.append(rss_v)
+
+                e2e_us = parse_int(kv.get("e2eUs"))
+                if e2e_us is not None:
+                    e2e_ms_vals.append(e2e_us / 1000.0)
+                else:
+                    rec_at = parse_int(kv.get("receivedAtMs"))
+                    ready_at = parse_int(kv.get("firstWaveReadyAtMs"))
+                    eval_at = parse_int(kv.get("evalStartedAtMs"))
+                    if rec_at is not None and ready_at is not None and ready_at >= rec_at:
+                        e2e_ms_vals.append(float(ready_at - rec_at))
+                    elif rec_at is not None and eval_at is not None and tot_m is not None:
+                        e2e_ms_vals.append(float(max(0, eval_at - rec_at)) + tot_m)
+                    elif tot_m is not None:
+                        e2e_ms_vals.append(tot_m)
+
+    # Augment Point 1 / Point 7 identity & 4-dim profitability from causal-telemetry-summary.json if available
+    if isinstance(causal_summary, dict):
+        if binary_git_sha is None and causal_summary.get("binaryGitSha"):
+            binary_git_sha = str(causal_summary["binaryGitSha"])
+        if ready_manifest_commit is None and causal_summary.get("readyManifestCommit"):
+            ready_manifest_commit = str(causal_summary["readyManifestCommit"])
+        if len(cutover_segs["totalUs"]) == 0 and isinstance(causal_summary.get("cutoverSegments"), list):
+            for seg in causal_summary["cutoverSegments"]:
+                if not isinstance(seg, dict):
+                    continue
+                for k in cutover_segs:
+                    v = parse_int(seg.get(k))
+                    if v is not None:
+                        cutover_segs[k].append(v)
+                if seg.get("superseded") is True:
+                    cutover_superseded += 1
+
+    profitability_four_dim = None
+    if isinstance(causal_summary, dict) and isinstance(causal_summary.get("profitabilityFourDim"), dict):
+        p4 = causal_summary["profitabilityFourDim"]
+        if (parse_int(p4.get("profitableWaves")) or 0) > 0:
+            profitability_four_dim = p4
+    if profitability_four_dim is None:
+        profitability_four_dim = compute_four_dim_from_artifacts(run_dir, live_profitable_frames)
+
+    rss_summary = {
+        "samples": len(rss_kb_series),
+        "firstKb": rss_kb_series[0] if rss_kb_series else None,
+        "lastKb": rss_kb_series[-1] if rss_kb_series else None,
+        "minKb": min(rss_kb_series) if rss_kb_series else None,
+        "maxKb": max(rss_kb_series) if rss_kb_series else None,
+        "growthMaxMinusFirstKb": (max(rss_kb_series) - rss_kb_series[0]) if rss_kb_series else None,
+        "deltaLastMinusFirstKb": (rss_kb_series[-1] - rss_kb_series[0]) if rss_kb_series else None,
+    }
+
+    e2e_le_100 = sum(1 for x in e2e_ms_vals if x <= 100.0)
+    e2e_le_50 = sum(1 for x in e2e_ms_vals if x <= 50.0)
+    tot_le_100 = sum(1 for x in total_ms_vals if x <= 100.0)
+    tot_le_50 = sum(1 for x in total_ms_vals if x <= 50.0)
+
+    tpl_total = tpl_hit_sum + tpl_cold_miss_sum
+    r2_probe_total = r2_dirty_vals and sum(r2_dirty_vals) or 0
+
+    reth_check = probe_reth_rpc(reth_rpc) if reth_rpc else None
+
+    return {
+        "schema": "live-smoke-7point-scorecard/v1",
+        "runDir": os.path.abspath(run_dir),
+        "blocksObserved": {
+            "count": len(target_blocks_seen),
+            "minTargetBlock": min(target_blocks_seen) if target_blocks_seen else None,
+            "maxTargetBlock": max(target_blocks_seen) if target_blocks_seen else None,
+        },
+        "point1Cutover": {
+            "cutoverSegmentsCount": len(cutover_segs["totalUs"]),
+            "supersededCount": cutover_superseded,
+            "segmentsUs": {k: quantiles(v) for k, v in cutover_segs.items()},
+            "publicationObserverWallMs": quantiles(pub_observer_wall_ms),
+        },
+        "point2SchedulerContention": {
+            "queueMs": quantiles(queue_ms_vals),
+            "admWaitUs": quantiles(adm_wait_us_vals),
+            "wkWaitUs": quantiles(wk_wait_us_vals),
+            "syncWaitUs": quantiles(sync_wait_us_vals),
+            "cancelWasteUsSum": sum(cancel_waste_us_vals),
+            "cancelWasteUs": quantiles(cancel_waste_us_vals),
+            "tierYieldSum": sum(tier_yield_vals),
+            "preemptUs": quantiles(preempt_us_vals),
+            "preemptedCount": preempted_count,
+            "deadlineOrAbortedCount": deadline_or_aborted_count,
+        },
+        "point3RealR2": {
+            "r2Ms": quantiles(r2_ms_vals),
+            "r2CpuUs": quantiles(r2_cpu_us_vals),
+            "r2CpuUsSum": sum(r2_cpu_us_vals),
+            "r2Dirty": quantiles(r2_dirty_vals),
+            "r2DirtySum": r2_probe_total,
+            "r2CacheHitSum": r2_cache_hit_sum,
+            "r2WitHitSum": r2_wit_hit_sum,
+            "r2MissProbesSum": r2_miss_probes_sum,
+            "r2ParseDiffUs": quantiles(r2_parse_diff_us_vals),
+            "txOpenCntSum": sum(r2_tx_open_cnt_vals),
+            "txOpenCnt": quantiles(r2_tx_open_cnt_vals),
+            "txOpenUsSum": sum(r2_tx_open_us_vals),
+            "txOpenUs": quantiles(r2_tx_open_us_vals),
+        },
+        "point4Enum": {
+            "enumMs": quantiles(enum_ms_vals),
+            "cycles": quantiles(cycles_vals),
+            "cyclesSum": sum(cycles_vals),
+            "closureFbCount": closure_fb_count,
+            "closureFbRatePct": pct(closure_fb_count, valid_frames),
+            "enumOverlayUs": quantiles(enum_ov_us_vals),
+            "enumBaseDeepWaitUs": quantiles(enum_deep_wait_us_vals),
+            "enumTimeoutCount": enum_timeout_count,
+        },
+        "point5TemplateCache": {
+            "r3aBuildMs": quantiles(r3a_build_ms_vals),
+            "tplHitSum": tpl_hit_sum,
+            "tplColdMissSum": tpl_cold_miss_sum,
+            "tplHitRatePct": pct(tpl_hit_sum, tpl_total),
+            "tplBuildUs": quantiles(tpl_build_us_vals),
+            "postCutoverColdMissFrames": post_cutover_cold_miss_frames,
+            "postCutoverColdMissRatePct": pct(
+                post_cutover_cold_miss_frames,
+                causal_frames_count if causal_frames_count > 0 else valid_frames,
+            ),
+        },
+        "point6R3a": {
+            "r3aMs": quantiles(r3a_ms_vals),
+            "r3aRustMs": quantiles(r3a_rust_ms_vals),
+            "r3aCpuUs": quantiles(r3a_cpu_us_vals),
+            "r3aCpuUsSum": sum(r3a_cpu_us_vals),
+            "r3aTrials": quantiles(r3a_trials_vals),
+            "r3aTrialsSum": sum(r3a_trials_vals),
+            "allRevSeatsSum": all_rev_seats_sum,
+            "sessReusedSum": sess_reused_sum,
+            "r3aTxOpenCntSum": r3a_tx_open_cnt_sum,
+            "r3aTxOpenUsSum": r3a_tx_open_us_sum,
+        },
+        "point7SettlementHealth": {
+            "validFrames": valid_frames,
+            "outcomeCounts": dict(sorted(outcome_counts.items())),
+            "totalMs": quantiles(total_ms_vals),
+            "e2eMs": quantiles(e2e_ms_vals),
+            "e2eLe100msRatioPct": pct(e2e_le_100, len(e2e_ms_vals)),
+            "e2eLe50msRatioPct": pct(e2e_le_50, len(e2e_ms_vals)),
+            "totalLe100msRatioPct": pct(tot_le_100, len(total_ms_vals)),
+            "totalLe50msRatioPct": pct(tot_le_50, len(total_ms_vals)),
+            "cpuUs": quantiles(cpu_us_vals),
+            "cpuUsSum": sum(cpu_us_vals),
+            "settleUs": quantiles(settle_us_vals),
+            "binaryGitSha": binary_git_sha,
+            "readyManifestCommit": ready_manifest_commit,
+            "rssKb": rss_summary,
+            "profitabilityFourDim": profitability_four_dim,
+            "rpcErrorCount": rpc_error_count,
+            "unclassifiedCount": unclassified_count,
+            "manifest": {
+                "present": manifest is not None,
+                "hadGap": manifest.get("hadGap") if isinstance(manifest, dict) else None,
+                "stateStreamSegmentsCount": (
+                    manifest.get("stateStreamSegments", {}).get("count")
+                    if isinstance(manifest, dict)
+                    else None
+                ),
+                "sqliteRowCount": (
+                    manifest.get("flightRecorderSqlite", {}).get("rowCount")
+                    if isinstance(manifest, dict)
+                    else None
+                ),
+            },
+            "rethRpcCheck": reth_check,
+        },
+    }
+
+
+def extract_delta_metrics(report: dict) -> dict:
+    p1 = report.get("point1Cutover", {})
+    p2 = report.get("point2SchedulerContention", {})
+    p3 = report.get("point3RealR2", {})
+    p4 = report.get("point4Enum", {})
+    p5 = report.get("point5TemplateCache", {})
+    p6 = report.get("point6R3a", {})
+    p7 = report.get("point7SettlementHealth", {})
+    p4d = p7.get("profitabilityFourDim", {})
+    return {
+        "cutoverTotalP50Us": p1.get("segmentsUs", {}).get("totalUs", {}).get("p50"),
+        "pubObserverP50Ms": p1.get("publicationObserverWallMs", {}).get("p50"),
+        "queueP50Ms": p2.get("queueMs", {}).get("p50"),
+        "r2P50Ms": p3.get("r2Ms", {}).get("p50"),
+        "r2P90Ms": p3.get("r2Ms", {}).get("p90"),
+        "r2CpuUsSum": p3.get("r2CpuUsSum"),
+        "enumP50Ms": p4.get("enumMs", {}).get("p50"),
+        "tplHitRatePct": p5.get("tplHitRatePct"),
+        "r3aP50Ms": p6.get("r3aMs", {}).get("p50"),
+        "r3aP90Ms": p6.get("r3aMs", {}).get("p90"),
+        "r3aCpuUsSum": p6.get("r3aCpuUsSum"),
+        "e2eP50Ms": p7.get("e2eMs", {}).get("p50"),
+        "e2eP90Ms": p7.get("e2eMs", {}).get("p90"),
+        "e2eLe100msRatioPct": p7.get("e2eLe100msRatioPct"),
+        "e2eLe50msRatioPct": p7.get("e2eLe50msRatioPct"),
+        "profitableWaves": p4d.get("profitableWaves"),
+        "logicalReplacementGroups": p4d.get("logicalReplacementGroups"),
+        "profitableTargetBlocks": p4d.get("profitableTargetBlocks"),
+        "uniqueRouteOpportunities": p4d.get("uniqueRouteOpportunities"),
+        "rpcErrorCount": p7.get("rpcErrorCount"),
+        "unclassifiedCount": p7.get("unclassifiedCount"),
+    }
+
+
+def compute_baseline_delta(current: dict, baseline: dict) -> dict:
+    cur_m = extract_delta_metrics(current)
+    base_m = extract_delta_metrics(baseline)
+    out = {}
+    for k, cur_v in cur_m.items():
+        base_v = base_m.get(k)
+        delta = None
+        if isinstance(cur_v, (int, float)) and isinstance(base_v, (int, float)):
+            delta = round(cur_v - base_v, 3)
+        out[k] = {"baseline": base_v, "current": cur_v, "delta": delta}
+    return out
+
+
+def fmt_q(q: dict, unit: str = "") -> str:
+    if not q or q.get("count", 0) == 0:
+        return "n=0"
+    return f"n={q['count']} p50={q['p50']}{unit} p90={q['p90']}{unit} max={q['max']}{unit}"
+
+
+def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
+    b = report["blocksObserved"]
+    p1 = report["point1Cutover"]
+    p2 = report["point2SchedulerContention"]
+    p3 = report["point3RealR2"]
+    p4 = report["point4Enum"]
+    p5 = report["point5TemplateCache"]
+    p6 = report["point6R3a"]
+    p7 = report["point7SettlementHealth"]
+    prof = p7["profitabilityFourDim"]
+
+    print("=== C12.1 Live Smoke 7-Point Causal Scorecard ===")
+    print(
+        f"runDir: {report['runDir']} | validFrames={p7['validFrames']} "
+        f"| targetBlocks={b['count']} ({b['minTargetBlock']}..{b['maxTargetBlock']})"
+    )
+    print(
+        f"identity: binaryGitSha={p7['binaryGitSha'] or 'none'} "
+        f"readyManifestCommit={p7['readyManifestCommit'] or 'none'}"
+    )
+    print("")
+
+    print("[1] Cutover (7-segment + publication-observer)")
+    print(
+        f"    segments={p1['cutoverSegmentsCount']} superseded={p1['supersededCount']} "
+        f"| pubObserverWallMs: {fmt_q(p1['publicationObserverWallMs'], 'ms')}"
+    )
+    for seg_name in (
+        "mdbxWaitUs",
+        "getLogsUs",
+        "l0PriceUs",
+        "enumTableUs",
+        "probeRefreshUs",
+        "publishUs",
+        "totalUs",
+    ):
+        q = p1["segmentsUs"][seg_name]
+        if q["count"] > 0:
+            print(f"    {seg_name:14s}: {fmt_q(q, 'us')}")
+
+    print("[2] Scheduler & Contention")
+    print(f"    queueMs       : {fmt_q(p2['queueMs'], 'ms')}")
+    print(f"    admWaitUs     : {fmt_q(p2['admWaitUs'], 'us')} | wkWaitUs: {fmt_q(p2['wkWaitUs'], 'us')}")
+    print(
+        f"    cancelWasteUs : sum={p2['cancelWasteUsSum']}us ({fmt_q(p2['cancelWasteUs'], 'us')}) "
+        f"| tierYieldSum={p2['tierYieldSum']} | preempted={p2['preemptedCount']} aborted={p2['deadlineOrAbortedCount']}"
+    )
+
+    print("[3] Real R2")
+    print(
+        f"    r2WallMs      : {fmt_q(p3['r2Ms'], 'ms')} | r2CpuUs: sum={p3['r2CpuUsSum']}us ({fmt_q(p3['r2CpuUs'], 'us')})"
+    )
+    print(
+        f"    r2Dirty       : sum={p3['r2DirtySum']} ({fmt_q(p3['r2Dirty'])}) "
+        f"| cacheHit={p3['r2CacheHitSum']} witHit={p3['r2WitHitSum']} missProbes={p3['r2MissProbesSum']}"
+    )
+    print(
+        f"    txOpen        : cntSum={p3['txOpenCntSum']} usSum={p3['txOpenUsSum']}us ({fmt_q(p3['txOpenUs'], 'us')})"
+    )
+
+    print("[4] Enum")
+    print(
+        f"    enumMs        : {fmt_q(p4['enumMs'], 'ms')} | cycles: sum={p4['cyclesSum']} ({fmt_q(p4['cycles'])})"
+    )
+    print(
+        f"    closureFb     : {p4['closureFbCount']} ({p4['closureFbRatePct']}%) | enumTimeouts={p4['enumTimeoutCount']}"
+    )
+
+    print("[5] Template Cache")
+    print(
+        f"    r3aBuildMs    : {fmt_q(p5['r3aBuildMs'], 'ms')} | tplHit={p5['tplHitSum']} "
+        f"tplColdMiss={p5['tplColdMissSum']} hitRate={p5['tplHitRatePct']}%"
+    )
+    print(
+        f"    postCutoverCM : frames={p5['postCutoverColdMissFrames']} rate={p5['postCutoverColdMissRatePct']}%"
+    )
+
+    print("[6] R3a")
+    print(
+        f"    r3aWallMs     : {fmt_q(p6['r3aMs'], 'ms')} | r3aCpuUs: sum={p6['r3aCpuUsSum']}us ({fmt_q(p6['r3aCpuUs'], 'us')})"
+    )
+    print(
+        f"    trials        : sum={p6['r3aTrialsSum']} ({fmt_q(p6['r3aTrials'])}) "
+        f"| allRevSeats={p6['allRevSeatsSum']} sessReused={p6['sessReusedSum']}"
+    )
+
+    print("[7] Settlement & Health")
+    print(
+        f"    totalMs       : {fmt_q(p7['totalMs'], 'ms')} | e2eMs: {fmt_q(p7['e2eMs'], 'ms')}"
+    )
+    print(
+        f"    e2eSLO        : <=100ms={p7['e2eLe100msRatioPct']}% <=50ms={p7['e2eLe50msRatioPct']}% "
+        f"| rssKb: first={p7['rssKb']['firstKb']} max={p7['rssKb']['maxKb']} growth={p7['rssKb']['growthMaxMinusFirstKb']}KiB"
+    )
+    print(
+        f"    profit4Dim    : waves={prof.get('profitableWaves', 0)} "
+        f"groups={prof.get('logicalReplacementGroups', 0)} "
+        f"blocks={prof.get('profitableTargetBlocks', 0)} "
+        f"uniqueRoutes={prof.get('uniqueRouteOpportunities', 0)}"
+    )
+    by_stream = prof.get("byStream") or {}
+    for st in sorted(by_stream.keys()):
+        c = by_stream[st]
+        print(
+            f"      stream={st:12s} waves={c.get('profitableWaves', 0)} "
+            f"groups={c.get('logicalReplacementGroups', 0)} "
+            f"blocks={c.get('profitableTargetBlocks', 0)} "
+            f"uniqueRoutes={c.get('uniqueRouteOpportunities', 0)}"
+        )
+    print(
+        f"    health        : rpc_error={p7['rpcErrorCount']} unclassified={p7['unclassifiedCount']} "
+        f"manifestPresent={p7['manifest']['present']} hadGap={p7['manifest']['hadGap']}"
+    )
+    if p7["rethRpcCheck"] is not None:
+        rc = p7["rethRpcCheck"]
+        print(
+            f"    rethRpc       : reachable={rc['reachable']} headBlock={rc['headBlock']} err={rc['error']}"
+        )
+
+    if delta is not None:
+        print("")
+        print("=== Baseline Delta (current - baseline) ===")
+        for k, vals in delta.items():
+            if vals["baseline"] is not None or vals["current"] is not None:
+                print(
+                    f"    {k:26s}: base={vals['baseline']} cur={vals['current']} delta={vals['delta']}"
+                )
+
+    print("")
+    if violations:
+        print("HEALTH VERDICT: FAIL")
+        for v in violations:
+            print(f"  - {v}")
+    else:
+        print("HEALTH VERDICT: PASS")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="C12.1 Live Smoke 7-Point Auto-Scorer")
+    parser.add_argument("run_dir", help="Run directory containing live.log and artifacts")
+    parser.add_argument("--baseline-report", dest="baseline_report", default=None)
+    parser.add_argument("--reth-rpc", dest="reth_rpc", default=None)
+    parser.add_argument("--json-out", dest="json_out", default=None)
+    parser.add_argument("--expected-git-sha", dest="expected_git_sha", default=None)
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.run_dir):
+        print(f"ERROR: run_dir does not exist: {args.run_dir}", file=sys.stderr)
+        return 1
+
+    report = score_run_dir(args.run_dir, args.reth_rpc)
+
+    delta = None
+    if args.baseline_report:
+        with open(args.baseline_report, "r", encoding="utf-8") as fh:
+            baseline = json.load(fh)
+        delta = compute_baseline_delta(report, baseline)
+        report["baselineDelta"] = delta
+
+    violations = []
+    p7 = report["point7SettlementHealth"]
+    if p7["validFrames"] == 0:
+        violations.append("validFrames == 0 (no valid [searcher/state-stream] frames parsed)")
+    if p7["unclassifiedCount"] > 0:
+        violations.append(f"unclassifiedCount == {p7['unclassifiedCount']} (> 0)")
+    if args.expected_git_sha:
+        expected = args.expected_git_sha.strip().lower()
+        actual = (p7.get("binaryGitSha") or "").strip().lower()
+        if not actual or (actual != expected and not actual.startswith(expected) and not expected.startswith(actual)):
+            violations.append(
+                f"binaryGitSha mismatch: expected '{args.expected_git_sha}' actual '{p7.get('binaryGitSha')}'"
+            )
+
+    report["hardHealthViolations"] = violations
+    report["healthPass"] = len(violations) == 0
+
+    if args.json_out:
+        out_dir = os.path.dirname(os.path.abspath(args.json_out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, sort_keys=False)
+            fh.write("\n")
+
+    print_scorecard(report, delta, violations)
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF

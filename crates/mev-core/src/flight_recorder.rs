@@ -15,10 +15,11 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use mev_contracts::CausalStageTelemetry;
 use serde::{Deserialize, Serialize};
 
 pub const FLIGHT_RECORDER_MAGIC: &[u8; 4] = b"MFR1";
@@ -498,6 +499,34 @@ pub fn now_unix_ns() -> u64 {
     mev_contracts::clock::system_now_unix_ns()
 }
 
+static FLIGHT_MONOTONIC_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
+static FLIGHT_LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a real, wall-anchored strictly non-decreasing monotonic timestamp in nanoseconds
+/// (`Instant`-backed with a process-wide atomic floor), immune to backwards NTP adjustments (`C12.1`).
+#[inline]
+pub fn now_monotonic_ns() -> u64 {
+    let (anchor_unix_ns, anchor_instant) =
+        *FLIGHT_MONOTONIC_ANCHOR.get_or_init(|| (now_unix_ns(), Instant::now()));
+    let delta_ns = u64::try_from(anchor_instant.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let candidate = anchor_unix_ns.saturating_add(delta_ns);
+    let prev = FLIGHT_LAST_MONOTONIC_NS.fetch_max(candidate, Ordering::Relaxed);
+    candidate.max(prev)
+}
+
+/// Decoded `.frbin` evaluation payload paired with optional additive causal stage telemetry (`C12.1`).
+///
+/// Backward-compatible with existing `.frbin` binary headers (`MFR1` v1) and existing JSON
+/// decoders that ignore unknown fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightCausalEvalRecord {
+    #[serde(flatten)]
+    pub eval: FlightEvalPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<CausalStageTelemetry>,
+}
+
 /// Parse up to 20 bytes from a hex string (`0x...`) or raw UTF-8 key prefix into a 20-byte slot.
 pub fn encode_victim_key_prefix(key: &str) -> [u8; 20] {
     let mut out = [0u8; 20];
@@ -893,7 +922,7 @@ impl FlightRecorderHandle {
         }
         self.record(FlightEvent {
             trace_id,
-            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_monotonic_ns),
             elapsed_us,
             target_block,
             stage_id,
@@ -922,7 +951,7 @@ impl FlightRecorderHandle {
         let len = payload.len().min(MAX_PAYLOAD_BYTES);
         self.record(FlightEvent {
             trace_id,
-            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_monotonic_ns),
             elapsed_us,
             target_block,
             stage_id,
@@ -949,8 +978,53 @@ impl FlightRecorderHandle {
         victim_key: &str,
         payload: &FlightEvalPayload,
     ) -> bool {
+        self.record_eval_event_with_causal(
+            trace_id,
+            timestamp_ns,
+            elapsed_us,
+            stage_id,
+            source_kind,
+            stall_code,
+            terminal,
+            victim_key,
+            payload,
+            None,
+        )
+    }
+
+    /// Encode and push a strongly-typed evaluation event with optional additive 7-point
+    /// [`CausalStageTelemetry`] (`C12.1`) without changing `.frbin` binary header framing (`MFR1` v1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_eval_event_with_causal(
+        &self,
+        trace_id: u64,
+        timestamp_ns: Option<u64>,
+        elapsed_us: u32,
+        stage_id: StageId,
+        source_kind: SourceKind,
+        stall_code: StallCode,
+        terminal: bool,
+        victim_key: &str,
+        payload: &FlightEvalPayload,
+        causal: Option<&CausalStageTelemetry>,
+    ) -> bool {
+        #[derive(Serialize)]
+        struct EvalWithCausalRef<'a> {
+            #[serde(flatten)]
+            eval: &'a FlightEvalPayload,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            causal: Option<&'a CausalStageTelemetry>,
+        }
+
         let mut effective_flags = FLAG_PAYLOAD_JSON | if terminal { FLAG_TERMINAL } else { 0 };
-        let mut payload_bytes = match serde_json::to_vec(payload) {
+        let serialized = match causal {
+            Some(c) => serde_json::to_vec(&EvalWithCausalRef {
+                eval: payload,
+                causal: Some(c),
+            }),
+            None => serde_json::to_vec(payload),
+        };
+        let mut payload_bytes = match serialized {
             Ok(bytes) => bytes,
             Err(_) => {
                 self.record_dropped();
@@ -963,9 +1037,51 @@ impl FlightRecorderHandle {
         }
         self.record(FlightEvent {
             trace_id,
-            timestamp_ns: timestamp_ns.unwrap_or_else(now_unix_ns),
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_monotonic_ns),
             elapsed_us,
             target_block: payload.target_block,
+            stage_id: stage_id as u8,
+            source_kind: source_kind as u8,
+            stall_code: stall_code as u16,
+            flags: effective_flags,
+            victim_key_prefix: encode_victim_key_prefix(victim_key),
+            payload: payload_bytes,
+        })
+    }
+
+    /// Encodes and pushes a direct per-stage causal telemetry event into `.frbin` (`C12.1`),
+    /// defaulting to [`now_monotonic_ns`] when `timestamp_ns` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_causal_stage_event(
+        &self,
+        trace_id: u64,
+        timestamp_ns: Option<u64>,
+        elapsed_us: u32,
+        target_block: u64,
+        stage_id: StageId,
+        source_kind: SourceKind,
+        stall_code: StallCode,
+        terminal: bool,
+        victim_key: &str,
+        causal: &CausalStageTelemetry,
+    ) -> bool {
+        let mut effective_flags = FLAG_PAYLOAD_JSON | if terminal { FLAG_TERMINAL } else { 0 };
+        let mut payload_bytes = match serde_json::to_vec(causal) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.record_dropped();
+                return false;
+            }
+        };
+        if payload_bytes.len() > MAX_PAYLOAD_BYTES {
+            payload_bytes.truncate(MAX_PAYLOAD_BYTES);
+            effective_flags &= !FLAG_PAYLOAD_JSON;
+        }
+        self.record(FlightEvent {
+            trace_id,
+            timestamp_ns: timestamp_ns.unwrap_or_else(now_monotonic_ns),
+            elapsed_us,
+            target_block,
             stage_id: stage_id as u8,
             source_kind: source_kind as u8,
             stall_code: stall_code as u16,

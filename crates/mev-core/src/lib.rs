@@ -21,12 +21,14 @@ pub mod telemetry;
 pub mod touch;
 
 pub use evaluator::{
-    ClaimOpportunityProvider, FrameR2QuoteBundle, FrameR2QuoteProvider, PreSizingStateSeeder,
-    UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics, UnifiedOpportunityEvaluator,
+    ClaimOpportunityProvider, EvaluatorStageTimingRecord, FrameR2QuoteBundle,
+    FrameR2QuoteProvider, ReplayDiscipline, UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics,
+    UnifiedOpportunityEvaluator,
 };
 pub use searcher_core::{
-    BlockHeadPricer, HeadPricingRequest, HeadPricingResult, L0EngineBlockPricer, SearcherCore,
-    SearcherRunSummary, ZeroCopyOverlayCarryPricer,
+    BlockHeadPricer, CutoverSegmentTimings, HeadPricingRequest, HeadPricingResult,
+    L0EngineBlockPricer, SearcherCore, SearcherRunOptions, SearcherRunSummary,
+    ZeroCopyOverlayCarryPricer,
 };
 pub use telemetry::{FlightRecorderSqlite, UnifiedTelemetrySink, FLIGHT_RECORDER_SQLITE_SCHEMA};
 

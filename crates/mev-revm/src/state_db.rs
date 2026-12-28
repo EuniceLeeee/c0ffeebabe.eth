@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use alloy_primitives::map::{AddressHashMap, B256HashMap, HashMap as FastHashMap};
+use mev_contracts::BlockHeaderSummary;
 use revm::bytecode::Bytecode;
 use revm::database::DatabaseRef;
 use revm::primitives::{keccak256, Address, Bytes, B256, KECCAK_EMPTY, U256};
@@ -39,6 +40,10 @@ use revm::state::AccountInfo;
 use signet_libmdbx::{Database, Environment, EnvironmentFlags, Mode, Ro, RoSync, TxSync, TxUnsync};
 
 use crate::exec_facts::CanonicalStateDiff;
+use crate::sqlite_fixture::{
+    write_recorded_sqlite_fixture, OfflineSqliteStateFixture, RecordedTapeAccountState,
+    RecordedTapeHeader, RecordedTapeStateDump, SqliteFixtureError,
+};
 
 type RoTxSync = TxSync<RoSync>;
 type RoTxUnsync = TxUnsync<Ro>;
@@ -3811,6 +3816,11 @@ pub enum VerifiedReadMode {
     },
     /// Verified complete L1 block seed for `parent_hash` (+ optional immutable MDBX `Bytecodes`).
     VerifiedSeedOnly,
+    /// Native read-only offline SQLite fixture pinned to exact `(block_number, block_hash)` (`C12.1`).
+    OfflineSqlite {
+        block_number: u64,
+        block_hash: B256,
+    },
 }
 
 impl VerifiedReadMode {
@@ -3820,17 +3830,470 @@ impl VerifiedReadMode {
             Self::DirectMdbxTip { meta_txnid, .. }
             | Self::MdbxPlusTipDelta { meta_txnid, .. }
             | Self::MdbxWithUnwind { meta_txnid, .. } => Some(*meta_txnid),
-            Self::VerifiedSeedOnly => None,
+            Self::VerifiedSeedOnly | Self::OfflineSqlite { .. } => None,
         }
     }
 }
 
 static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+// ---------------------------------------------------------------------------
+// Native Offline SQLite Read-Only Backend & Opt-In Read-Through Tape Recorder (`C12.1`)
+// ---------------------------------------------------------------------------
+
+struct OfflineSqliteBackend {
+    fixture: Arc<OfflineSqliteStateFixture>,
+    /// Pre-indexed `block_hash -> block_number` populated ONCE at open/attach time for O(1)
+    /// `verify_tip_for_parent` without hitting SQLite per `view()` call.
+    hash_to_block: B256HashMap<u64>,
+    /// Pre-indexed `block_number -> block_hash` populated ONCE at open/attach time for O(1)
+    /// `BLOCKHASH` queries.
+    number_to_hash: BTreeMap<u64, B256>,
+}
+
+impl OfflineSqliteBackend {
+    fn from_fixture(fixture: Arc<OfflineSqliteStateFixture>) -> Result<Self, StateDbError> {
+        let headers = fixture
+            .all_block_headers()
+            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite headers index: {e}")))?;
+        let mut hash_to_block = B256HashMap::default();
+        hash_to_block.reserve(headers.len());
+        let mut number_to_hash = BTreeMap::new();
+        for hdr in headers {
+            if hdr.hash != B256::ZERO {
+                hash_to_block.insert(hdr.hash, hdr.number);
+                number_to_hash.insert(hdr.number, hdr.hash);
+            }
+        }
+        Ok(Self {
+            fixture,
+            hash_to_block,
+            number_to_hash,
+        })
+    }
+}
+
+/// Summary statistics returned by [`StateDbReadRecorder::flush_to_sqlite`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedTapeStats {
+    pub base_block: u64,
+    pub headers_written: usize,
+    pub base_accounts_written: usize,
+    pub account_deltas_written: usize,
+    pub bytecodes_written: usize,
+    pub base_storage_written: usize,
+    pub storage_deltas_written: usize,
+}
+
+#[repr(align(64))]
+struct PaddedRecorderAccountShard(RwLock<AddressHashMap<BTreeMap<u64, RecordedTapeAccountState>>>);
+
+impl Default for PaddedRecorderAccountShard {
+    fn default() -> Self {
+        Self(RwLock::new(AddressHashMap::default()))
+    }
+}
+
+#[repr(align(64))]
+struct PaddedRecorderStorageShard(RwLock<FastHashMap<(Address, U256), BTreeMap<u64, U256>>>);
+
+impl Default for PaddedRecorderStorageShard {
+    fn default() -> Self {
+        Self(RwLock::new(FastHashMap::default()))
+    }
+}
+
+#[repr(align(64))]
+struct PaddedRecorderBytecodeShard(RwLock<B256HashMap<Vec<u8>>>);
+
+impl Default for PaddedRecorderBytecodeShard {
+    fn default() -> Self {
+        Self(RwLock::new(B256HashMap::default()))
+    }
+}
+
+/// Opt-in 64-shard read-through tape state recorder attached to [`StateDb`] ONLY when
+/// `--record-tape-dir` is enabled (ZERO overhead in normal live runs where `read_recorder` is unset).
+///
+/// Captures every MDBX-served account, bytecode, storage slot, and block hash across L0, R1, R2,
+/// SelfHeal, Claim, R3a, and Settlement keyed by `(block_number, ...)`, then flushes a compact,
+/// self-contained SQLite file matching [`OfflineSqliteStateFixture`]'s exact schema so offline
+/// replay reproduces point-in-time state identically at every recorded block height.
+pub struct StateDbReadRecorder {
+    accounts: [PaddedRecorderAccountShard; BLOCK_READ_CACHE_SHARDS],
+    storages: [PaddedRecorderStorageShard; BLOCK_READ_CACHE_SHARDS],
+    bytecodes: [PaddedRecorderBytecodeShard; IMMUTABLE_BYTECODE_CACHE_SHARDS],
+    headers: RwLock<BTreeMap<u64, RecordedTapeHeader>>,
+    block_hashes: RwLock<BTreeMap<u64, B256>>,
+    metadata: RwLock<BTreeMap<String, String>>,
+}
+
+impl Default for StateDbReadRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateDbReadRecorder {
+    pub fn new() -> Self {
+        Self {
+            accounts: std::array::from_fn(|_| PaddedRecorderAccountShard::default()),
+            storages: std::array::from_fn(|_| PaddedRecorderStorageShard::default()),
+            bytecodes: std::array::from_fn(|_| PaddedRecorderBytecodeShard::default()),
+            headers: RwLock::new(BTreeMap::new()),
+            block_hashes: RwLock::new(BTreeMap::new()),
+            metadata: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn set_metadata(&self, key: impl Into<String>, value: impl Into<String>) {
+        self.metadata
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.into(), value.into());
+    }
+
+    /// Records a canonical block header + EVM block environment (`coinbase`, `prevrandao`).
+    pub fn record_block_header(
+        &self,
+        header: &BlockHeaderSummary,
+        coinbase: Address,
+        prevrandao: B256,
+    ) {
+        if header.hash != B256::ZERO {
+            self.record_block_hash(header.number, header.hash);
+        }
+        if header.number > 0 && header.parent_hash != B256::ZERO {
+            self.record_block_hash(header.number - 1, header.parent_hash);
+        }
+        self.headers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                header.number,
+                RecordedTapeHeader {
+                    header: header.clone(),
+                    coinbase,
+                    prevrandao,
+                },
+            );
+    }
+
+    /// Records a canonical `(block_number, block_hash)` mapping for EVM `BLOCKHASH` lookback.
+    pub fn record_block_hash(&self, block_number: u64, block_hash: B256) {
+        if block_hash == B256::ZERO {
+            return;
+        }
+        {
+            let guard = self.block_hashes.read().unwrap_or_else(|e| e.into_inner());
+            if guard.get(&block_number) == Some(&block_hash) {
+                return;
+            }
+        }
+        self.block_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(block_number, block_hash);
+    }
+
+    /// Records an observed point-in-time account state at `block_number`.
+    pub fn record_account(
+        &self,
+        block_number: u64,
+        address: Address,
+        account: Option<&AccountInfo>,
+    ) {
+        let state = match account {
+            Some(info) => RecordedTapeAccountState {
+                exists: true,
+                nonce: info.nonce,
+                balance: info.balance,
+                code_hash: info.code_hash,
+            },
+            None => RecordedTapeAccountState {
+                exists: false,
+                nonce: 0,
+                balance: U256::ZERO,
+                code_hash: KECCAK_EMPTY,
+            },
+        };
+        if let Some(info) = account {
+            if let Some(ref code) = info.code {
+                if info.code_hash != KECCAK_EMPTY && info.code_hash != B256::ZERO {
+                    self.record_bytecode(info.code_hash, code);
+                }
+            }
+        }
+        let shard_idx = block_account_shard_idx(address);
+        {
+            let shard = self.accounts[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard
+                .get(&address)
+                .and_then(|m| m.get(&block_number))
+                .is_some_and(|existing| existing == &state)
+            {
+                return;
+            }
+        }
+        let mut shard = self.accounts[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.entry(address).or_default().insert(block_number, state);
+    }
+
+    /// Records an observed point-in-time storage slot value at `block_number`.
+    pub fn record_storage(&self, block_number: u64, address: Address, slot: U256, value: U256) {
+        let shard_idx = block_storage_shard_idx(address, slot);
+        {
+            let shard = self.storages[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard
+                .get(&(address, slot))
+                .and_then(|m| m.get(&block_number))
+                .is_some_and(|&existing| existing == value)
+            {
+                return;
+            }
+        }
+        let mut shard = self.storages[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        shard
+            .entry((address, slot))
+            .or_default()
+            .insert(block_number, value);
+    }
+
+    /// Records an immutable contract bytecode keyed by `code_hash`.
+    pub fn record_bytecode(&self, code_hash: B256, bytecode: &Bytecode) {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return;
+        }
+        let shard_idx = immutable_bytecode_shard_idx(code_hash);
+        {
+            let shard = self.bytecodes[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.contains_key(&code_hash) {
+                return;
+            }
+        }
+        let raw = bytecode.original_bytes().to_vec();
+        let mut shard = self.bytecodes[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.entry(code_hash).or_insert(raw);
+    }
+
+    /// Records raw contract bytecode bytes keyed by `code_hash`.
+    pub fn record_bytecode_raw(&self, code_hash: B256, raw: &[u8]) {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return;
+        }
+        let shard_idx = immutable_bytecode_shard_idx(code_hash);
+        {
+            let shard = self.bytecodes[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.contains_key(&code_hash) {
+                return;
+            }
+        }
+        let mut shard = self.bytecodes[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.entry(code_hash).or_insert_with(|| raw.to_vec());
+    }
+
+    /// Returns `(min_block, max_block, active_header_count)` across full recorded block headers.
+    pub fn recorded_header_range(&self) -> Option<(u64, u64, usize)> {
+        let headers = self.headers.read().unwrap_or_else(|e| e.into_inner());
+        let first = *headers.keys().next()?;
+        let last = *headers.keys().next_back()?;
+        Some((first, last, headers.len()))
+    }
+
+    /// Flushes all recorded headers, base state, per-block deltas, and bytecodes into a
+    /// self-contained SQLite file readable directly by [`OfflineSqliteStateFixture`] &
+    /// [`StateDb::open_offline_sqlite`].
+    pub fn flush_to_sqlite(&self, path: &Path) -> Result<RecordedTapeStats, SqliteFixtureError> {
+        let mut min_read_block: Option<u64> = None;
+        let mut all_accounts: Vec<(Address, Vec<(u64, RecordedTapeAccountState)>)> = Vec::new();
+        for shard_slot in &self.accounts {
+            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
+            for (&addr, by_blk) in shard.iter() {
+                if let Some(&first_bn) = by_blk.keys().next() {
+                    min_read_block = Some(min_read_block.map_or(first_bn, |m| m.min(first_bn)));
+                }
+                let entries: Vec<(u64, RecordedTapeAccountState)> =
+                    by_blk.iter().map(|(&bn, st)| (bn, st.clone())).collect();
+                if !entries.is_empty() {
+                    all_accounts.push((addr, entries));
+                }
+            }
+        }
+
+        let mut all_storages: Vec<((Address, U256), Vec<(u64, U256)>)> = Vec::new();
+        for shard_slot in &self.storages {
+            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
+            for (&key, by_blk) in shard.iter() {
+                if let Some(&first_bn) = by_blk.keys().next() {
+                    min_read_block = Some(min_read_block.map_or(first_bn, |m| m.min(first_bn)));
+                }
+                let entries: Vec<(u64, U256)> = by_blk.iter().map(|(&bn, &v)| (bn, v)).collect();
+                if !entries.is_empty() {
+                    all_storages.push((key, entries));
+                }
+            }
+        }
+
+        let mut merged_headers: BTreeMap<u64, RecordedTapeHeader> = self
+            .headers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        {
+            let bhs = self.block_hashes.read().unwrap_or_else(|e| e.into_inner());
+            for (&bn, &bh) in bhs.iter() {
+                merged_headers.entry(bn).or_insert_with(|| RecordedTapeHeader {
+                    header: BlockHeaderSummary {
+                        number: bn,
+                        hash: bh,
+                        parent_hash: B256::ZERO,
+                        timestamp_sec: 0,
+                        base_fee_per_gas_wei: 0,
+                        gas_limit: 36_000_000,
+                        gas_used: 0,
+                        slot: None,
+                    },
+                    coinbase: Address::ZERO,
+                    prevrandao: B256::ZERO,
+                });
+            }
+        }
+
+        let base_block = min_read_block
+            .or_else(|| merged_headers.keys().next().copied())
+            .unwrap_or(0);
+
+        let mut bytecodes: BTreeMap<B256, Vec<u8>> = BTreeMap::new();
+        for shard_slot in &self.bytecodes {
+            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
+            for (&ch, raw) in shard.iter() {
+                if ch != KECCAK_EMPTY && ch != B256::ZERO {
+                    bytecodes.insert(ch, raw.clone());
+                }
+            }
+        }
+
+        let mut base_accounts = BTreeMap::new();
+        let mut block_account_deltas = Vec::new();
+        let mut referenced_code_hashes = Vec::new();
+        for (addr, entries) in all_accounts {
+            let mut iter = entries.into_iter();
+            let Some((_, first_state)) = iter.next() else {
+                continue;
+            };
+            if first_state.code_hash != KECCAK_EMPTY && first_state.code_hash != B256::ZERO {
+                referenced_code_hashes.push(first_state.code_hash);
+            }
+            base_accounts.insert(addr, first_state.clone());
+            let mut prev = first_state;
+            for (bn, state) in iter {
+                if state.code_hash != KECCAK_EMPTY && state.code_hash != B256::ZERO {
+                    referenced_code_hashes.push(state.code_hash);
+                }
+                if bn > base_block && state != prev {
+                    block_account_deltas.push((bn, addr, state.clone()));
+                    prev = state;
+                }
+            }
+        }
+        block_account_deltas.sort_by_key(|(bn, addr, _)| (*bn, *addr));
+
+        // Ensure every non-empty account `code_hash` present in the global immutable bytecode
+        // cache is also persisted into `bytecodes` even if no direct `code_by_hash_ref` missed.
+        let global_bc = global_immutable_bytecode_cache();
+        for ch in referenced_code_hashes {
+            if let std::collections::btree_map::Entry::Vacant(e) = bytecodes.entry(ch) {
+                if let Some(bc) = global_bc.get(ch) {
+                    e.insert(bc.original_bytes().to_vec());
+                }
+            }
+        }
+
+        let mut base_storage = BTreeMap::new();
+        let mut block_storage_deltas = Vec::new();
+        for ((addr, slot), entries) in all_storages {
+            let mut iter = entries.into_iter();
+            let Some((_, first_val)) = iter.next() else {
+                continue;
+            };
+            if !first_val.is_zero() {
+                base_storage.insert((addr, slot), first_val);
+            }
+            let mut prev = first_val;
+            for (bn, val) in iter {
+                if bn > base_block && val != prev {
+                    block_storage_deltas.push((bn, addr, slot, val));
+                    prev = val;
+                }
+            }
+        }
+        block_storage_deltas.sort_by_key(|(bn, addr, slot, _)| (*bn, *addr, *slot));
+
+        let headers: Vec<RecordedTapeHeader> = merged_headers.into_values().collect();
+        let metadata = self
+            .metadata
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let stats = RecordedTapeStats {
+            base_block,
+            headers_written: headers.len(),
+            base_accounts_written: base_accounts.len(),
+            account_deltas_written: block_account_deltas.len(),
+            bytecodes_written: bytecodes.len(),
+            base_storage_written: base_storage.len(),
+            storage_deltas_written: block_storage_deltas.len(),
+        };
+        let dump = RecordedTapeStateDump {
+            base_block,
+            metadata,
+            headers,
+            base_accounts,
+            block_account_deltas,
+            bytecodes,
+            base_storage,
+            block_storage_deltas,
+        };
+        write_recorded_sqlite_fixture(path, &dump)?;
+        Ok(stats)
+    }
+}
+
 /// Thread-safe modular 3-tier `StateDb` shared across R1, R2, R3a, and 8-core new-block pricing.
 pub struct StateDb {
     db_instance_id: u64,
     mdbx: Option<MdbxReader>,
+    /// Native read-only offline SQLite backend (`C12.1`) serving point-in-time state through
+    /// `L0Overlay -> BlockReadCache -> ImmutableBytecodeCache -> OfflineSqliteStateFixture`
+    /// without `PreSizingStateSeeder` glue.
+    offline_sqlite: Option<OfflineSqliteBackend>,
+    /// Opt-in read-through tape state recorder (`None` by default = zero overhead in normal Live).
+    read_recorder: OnceLock<Arc<StateDbReadRecorder>>,
     config: StateDbConfig,
     /// Lightweight block header + block hashes + tip_delta (never acquired on hot L1 account/slot reads!).
     l1_header: RwLock<L1Header>,
@@ -3869,6 +4332,8 @@ impl StateDb {
         Ok(Self {
             db_instance_id: NEXT_DB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             mdbx: Some(mdbx),
+            offline_sqlite: None,
+            read_recorder: OnceLock::new(),
             config,
             l1_header: RwLock::new(L1Header::default()),
             l1_seeded_complete: AtomicBool::new(false),
@@ -3887,6 +4352,8 @@ impl StateDb {
         Self {
             db_instance_id: NEXT_DB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             mdbx: None,
+            offline_sqlite: None,
+            read_recorder: OnceLock::new(),
             config,
             l1_header: RwLock::new(L1Header::default()),
             l1_seeded_complete: AtomicBool::new(false),
@@ -3898,6 +4365,82 @@ impl StateDb {
             canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics: StateDbMetrics::default(),
         }
+    }
+
+    /// Open a native read-only offline SQLite-backed `StateDb` (`C12.1`, 0 Alchemy CU).
+    ///
+    /// Pre-indexes all `block_hash -> block_number` headers once at open time so `verify_tip_for_parent`
+    /// resolves in O(1) without querying SQLite per `view()` call, and serves all accounts,
+    /// bytecodes, storage slots, and block hashes through `L0Overlay -> BlockReadCache ->
+    /// ImmutableBytecodeCache -> OfflineSqliteStateFixture` on the exact same pipeline as Live!
+    pub fn open_offline_sqlite(
+        fixture: Arc<OfflineSqliteStateFixture>,
+    ) -> Result<Self, StateDbError> {
+        let mut db = Self::new_memory_only(StateDbConfig::default());
+        db.attach_offline_sqlite(fixture)?;
+        Ok(db)
+    }
+
+    /// Attach a read-only [`OfflineSqliteStateFixture`] backend to this `StateDb`, pre-indexing
+    /// all block headers once for O(1) parent-hash verification.
+    pub fn attach_offline_sqlite(
+        &mut self,
+        fixture: Arc<OfflineSqliteStateFixture>,
+    ) -> Result<(), StateDbError> {
+        let backend = OfflineSqliteBackend::from_fixture(fixture)?;
+        self.offline_sqlite = Some(backend);
+        self.drop_block_read_cache_if_mismatch(B256::ZERO);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_offline_sqlite(&self) -> bool {
+        self.offline_sqlite.is_some()
+    }
+
+    #[inline]
+    pub fn offline_sqlite_fixture(&self) -> Option<&Arc<OfflineSqliteStateFixture>> {
+        self.offline_sqlite.as_ref().map(|b| &b.fixture)
+    }
+
+    /// Returns `Some(block_number)` when this `StateDb` is serving `parent_hash` from its
+    /// native offline SQLite backend (`mdbx.is_none()` and `parent_hash` is indexed in SQLite).
+    #[inline]
+    pub fn is_offline_sqlite_mode(&self, parent_hash: B256) -> Option<u64> {
+        self.offline_sqlite_block_for(parent_hash)
+    }
+
+    #[inline]
+    fn offline_sqlite_block_for(&self, parent_hash: B256) -> Option<u64> {
+        if self.mdbx.is_some() || parent_hash == B256::ZERO {
+            return None;
+        }
+        self.offline_sqlite
+            .as_ref()
+            .and_then(|b| b.hash_to_block.get(&parent_hash).copied())
+    }
+
+    /// Attaches an opt-in [`StateDbReadRecorder`] on `&mut self` (clearing any warm
+    /// `BlockReadCache` so subsequent reads record cleanly).
+    pub fn attach_read_recorder(&mut self, recorder: Arc<StateDbReadRecorder>) {
+        self.read_recorder = OnceLock::from(recorder);
+        self.drop_block_read_cache_if_mismatch(B256::ZERO);
+    }
+
+    /// Installs an opt-in [`StateDbReadRecorder`] on a shared `&self` (e.g., `Arc<StateDb>`),
+    /// returning `true` if installed or `false` if a recorder was already attached.
+    pub fn install_read_recorder(&self, recorder: Arc<StateDbReadRecorder>) -> bool {
+        if self.read_recorder.set(recorder).is_ok() {
+            self.drop_block_read_cache_if_mismatch(B256::ZERO);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn read_recorder(&self) -> Option<&Arc<StateDbReadRecorder>> {
+        self.read_recorder.get()
     }
 
     /// Returns this `StateDb` instance's unique monotonic identity (`>= 1`).
@@ -3929,7 +4472,7 @@ impl StateDb {
         tip_hash: B256,
         meta_txnid: u64,
     ) -> Option<Arc<BlockReadCache>> {
-        if self.mdbx.is_none() || tip_hash == B256::ZERO {
+        if (self.mdbx.is_none() && self.offline_sqlite.is_none()) || tip_hash == B256::ZERO {
             return None;
         }
         {
@@ -4002,8 +4545,15 @@ impl StateDb {
             VerifiedReadMode::DirectMdbxTip { meta_txnid, .. } => {
                 self.get_or_rotate_block_read_cache(parent_hash, *meta_txnid)
             }
-            // Ironclad coherence: NEVER share BlockReadCache with TipDelta, Unwind, or SeedOnly!
-            VerifiedReadMode::MdbxPlusTipDelta { .. }
+            VerifiedReadMode::OfflineSqlite {
+                block_number,
+                block_hash,
+            } if *block_hash == parent_hash && parent_hash != B256::ZERO => {
+                self.get_or_rotate_block_read_cache(parent_hash, *block_number)
+            }
+            // Ironclad coherence: NEVER share BlockReadCache with TipDelta, Unwind, SeedOnly, or mismatched OfflineSqlite!
+            VerifiedReadMode::OfflineSqlite { .. }
+            | VerifiedReadMode::MdbxPlusTipDelta { .. }
             | VerifiedReadMode::MdbxWithUnwind { .. }
             | VerifiedReadMode::VerifiedSeedOnly => None,
         }
@@ -4797,6 +5347,29 @@ impl StateDb {
     ///   nor a hash-verified contiguous `HistoricalUnwindChain` (depth <= 64)
     ///   (unless `parent_hash` has an explicitly seeded complete L1 snapshot).
     pub fn verify_tip_for_parent(&self, parent_hash: B256) -> Result<VerifiedReadMode, StateDbError> {
+        // 0. Native offline SQLite backend (`C12.1`): when attached (and no MDBX is active),
+        //    resolve `parent_hash` in O(1) via pre-indexed `hash_to_block` and fail closed with
+        //    `StateDbError::StaleTip` if `parent_hash` is absent (ZERO silent fallback!).
+        if self.mdbx.is_none() {
+            if let Some(ref backend) = self.offline_sqlite {
+                if let Some(&block_number) = backend.hash_to_block.get(&parent_hash) {
+                    if parent_hash != B256::ZERO {
+                        let _ = self.get_or_rotate_block_read_cache(parent_hash, block_number);
+                        return Ok(VerifiedReadMode::OfflineSqlite {
+                            block_number,
+                            block_hash: parent_hash,
+                        });
+                    }
+                }
+                self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
+                return Err(StateDbError::StaleTip {
+                    requested_hash: parent_hash,
+                    mdbx_persisted_block: backend.fixture.base_block(),
+                    tip_delta_head: None,
+                });
+            }
+        }
+
         // 1. Check if L1 holds a verified complete block seed for this exact parent_hash
         {
             let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
@@ -4877,7 +5450,8 @@ impl StateDb {
     }
 
     /// Release-mode identity check validating that `cache` is strictly bound to THIS `StateDb`
-    /// instance, non-zero `parent_hash`, `DirectMdbxTip`, and exact `meta_txnid` (`C12.0`).
+    /// instance, non-zero `parent_hash`, and exact `meta_txnid` (or `block_number` for native
+    /// offline SQLite) (`C12.0` + `C12.1`).
     #[inline]
     fn is_block_cache_bound(
         &self,
@@ -4893,6 +5467,15 @@ impl StateDb {
                 cache.db_instance_id() == self.db_instance_id
                     && cache.block_hash() == parent_hash
                     && cache.meta_txnid() == *meta_txnid
+            }
+            VerifiedReadMode::OfflineSqlite {
+                block_number,
+                block_hash,
+            } => {
+                *block_hash == parent_hash
+                    && cache.db_instance_id() == self.db_instance_id
+                    && cache.block_hash() == parent_hash
+                    && cache.meta_txnid() == *block_number
             }
             VerifiedReadMode::MdbxPlusTipDelta { .. }
             | VerifiedReadMode::MdbxWithUnwind { .. }
@@ -5161,6 +5744,83 @@ impl StateDb {
         mdbx.read_storage_at_txnid(address, slot, mode.pinned_txnid())
     }
 
+    #[inline]
+    fn block_number_for_recording(&self, parent_hash: B256, mode: &VerifiedReadMode) -> Option<u64> {
+        match mode {
+            VerifiedReadMode::DirectMdbxTip {
+                mdbx_persisted_block,
+                ..
+            } => Some(*mdbx_persisted_block),
+            VerifiedReadMode::OfflineSqlite { block_number, .. } => Some(*block_number),
+            VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } => Some(overlay.head_block_number),
+            VerifiedReadMode::MdbxWithUnwind { overlay, .. } => Some(overlay.target_block_number),
+            VerifiedReadMode::VerifiedSeedOnly => {
+                let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+                (hdr.parent_hash == parent_hash && hdr.parent_number > 0)
+                    .then_some(hdr.parent_number)
+            }
+        }
+    }
+
+    fn read_offline_sqlite_account(
+        &self,
+        block_number: u64,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateDbError> {
+        let backend = self
+            .offline_sqlite
+            .as_ref()
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no offline sqlite backend".into()))?;
+        self.metrics.inc_l2_mdbx_read();
+        let acct_opt = backend
+            .fixture
+            .read_account_at_block(address, block_number)
+            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite account: {e}")))?;
+        let Some(sa) = acct_opt else {
+            return Ok(None);
+        };
+        if let Some(raw_code) = sa.code {
+            if sa.code_hash != KECCAK_EMPTY && sa.code_hash != B256::ZERO {
+                if global_immutable_bytecode_cache().get(sa.code_hash).is_none() {
+                    let bc = if raw_code.is_empty() {
+                        Bytecode::default()
+                    } else {
+                        Bytecode::new_raw_checked(Bytes::from(raw_code)).map_err(|e| {
+                            StateDbError::DecodeError(format!(
+                                "invalid offline sqlite bytecode for {address:#x}: {e}"
+                            ))
+                        })?
+                    };
+                    global_immutable_bytecode_cache().insert(sa.code_hash, bc);
+                }
+            }
+        }
+        Ok(Some(AccountInfo {
+            balance: sa.balance,
+            nonce: sa.nonce,
+            code_hash: sa.code_hash,
+            code: None,
+            account_id: None,
+        }))
+    }
+
+    fn read_offline_sqlite_storage(
+        &self,
+        block_number: u64,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, StateDbError> {
+        let backend = self
+            .offline_sqlite
+            .as_ref()
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no offline sqlite backend".into()))?;
+        self.metrics.inc_l2_mdbx_read();
+        backend
+            .fixture
+            .read_storage_at_block(address, slot, block_number)
+            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite storage: {e}")))
+    }
+
     fn read_base_account(
         &self,
         parent_hash: B256,
@@ -5169,8 +5829,42 @@ impl StateDb {
         batch_tx: Option<&MdbxBatchTx<'_>>,
         block_cache: Option<&BlockReadCache>,
     ) -> Result<Option<AccountInfo>, StateDbError> {
-        // 0. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
-        //    (strictly validated in Release mode on `(db_instance_id, block_hash != ZERO, meta_txnid)`).
+        // 0a. Native offline SQLite backend (`C12.1`): `BlockReadCache -> OfflineSqliteStateFixture`
+        //     (strictly bound to `(db_instance_id, parent_hash, block_number)`, NEVER touches `l1_shards`!).
+        if let VerifiedReadMode::OfflineSqlite {
+            block_number,
+            block_hash,
+        } = mode
+        {
+            if *block_hash != parent_hash || parent_hash == B256::ZERO {
+                return Err(StateDbError::ConcurrentMutation(
+                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                ));
+            }
+            let block_number = *block_number;
+            if let Some(cache) = block_cache {
+                if self.is_block_cache_bound(parent_hash, mode, cache) {
+                    if let Some(acct) = cache.get_account(address) {
+                        self.metrics.inc_l1_hit();
+                        return Ok(acct);
+                    }
+                    let acct = self.read_offline_sqlite_account(block_number, address)?;
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_account(block_number, address, acct.as_ref());
+                    }
+                    cache.insert_account(address, acct.clone());
+                    return Ok(acct);
+                }
+            }
+            let acct = self.read_offline_sqlite_account(block_number, address)?;
+            if let Some(rec) = self.read_recorder.get() {
+                rec.record_account(block_number, address, acct.as_ref());
+            }
+            return Ok(acct);
+        }
+
+        // 0b. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
+        //     (strictly validated in Release mode on `(db_instance_id, block_hash != ZERO, meta_txnid)`).
         if let Some(cache) = block_cache {
             if self.is_block_cache_bound(parent_hash, mode, cache) {
                 if let Some(acct) = cache.get_account(address) {
@@ -5178,6 +5872,11 @@ impl StateDb {
                     return Ok(acct);
                 }
                 let acct = self.read_mdbx_account_direct(mode, address, batch_tx)?;
+                if let Some(rec) = self.read_recorder.get() {
+                    if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
+                        rec.record_account(bn, address, acct.as_ref());
+                    }
+                }
                 cache.insert_account(address, acct.clone());
                 return Ok(acct);
             }
@@ -5187,6 +5886,9 @@ impl StateDb {
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(acct) = overlay.accounts.get(&address) {
                 self.metrics.inc_tip_delta_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_account(overlay.head_block_number, address, acct.as_ref());
+                }
                 return Ok(acct.clone());
             }
         }
@@ -5195,6 +5897,9 @@ impl StateDb {
             if let Some(patch) = overlay.accounts.get(&address) {
                 self.metrics.inc_unwind_hit();
                 if patch.deleted {
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_account(overlay.target_block_number, address, None);
+                    }
                     return Ok(None);
                 }
                 if patch.is_complete() {
@@ -5210,13 +5915,17 @@ impl StateDb {
                     } else {
                         (patch.code_hash.unwrap_or(KECCAK_EMPTY), None)
                     };
-                    return Ok(Some(AccountInfo {
+                    let info = AccountInfo {
                         balance: patch.balance.unwrap_or(U256::ZERO),
                         nonce: patch.nonce.unwrap_or(0),
                         code_hash,
                         code,
                         account_id: None,
-                    }));
+                    };
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_account(overlay.target_block_number, address, Some(&info));
+                    }
+                    return Ok(Some(info));
                 }
                 // Partial patch (e.g. balance/nonce changed, code_hash unchanged on MDBX):
                 // Read base account directly from MDBX (never L1!) and merge non-None fields over it!
@@ -5237,20 +5946,27 @@ impl StateDb {
                 } else {
                     (base.code_hash, base.code)
                 };
-                return Ok(Some(AccountInfo {
+                let info = AccountInfo {
                     balance: patch.balance.unwrap_or(base.balance),
                     nonce: patch.nonce.unwrap_or(base.nonce),
                     code_hash,
                     code,
                     account_id: None,
-                }));
+                };
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_account(overlay.target_block_number, address, Some(&info));
+                }
+                return Ok(Some(info));
             }
         }
 
         // 2. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND non-`DirectMdbxTip`
         //    (`C12.0`: `B256::ZERO` and `DirectMdbxTip` NEVER read or write legacy `l1_shards`).
-        let allow_l1_shards =
-            parent_hash != B256::ZERO && !matches!(mode, VerifiedReadMode::DirectMdbxTip { .. });
+        let allow_l1_shards = parent_hash != B256::ZERO
+            && !matches!(
+                mode,
+                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::OfflineSqlite { .. }
+            );
         let shard_idx = account_shard_idx(address);
         let observed_epoch = if allow_l1_shards {
             let shard = self.l1_shards[shard_idx]
@@ -5291,6 +6007,11 @@ impl StateDb {
 
         // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
         let acct = self.read_mdbx_account_direct(mode, address, batch_tx)?;
+        if let Some(rec) = self.read_recorder.get() {
+            if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
+                rec.record_account(bn, address, acct.as_ref());
+            }
+        }
 
         // 4. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
         if let Some(expected_epoch) = observed_epoch {
@@ -5323,8 +6044,42 @@ impl StateDb {
         batch_tx: Option<&MdbxBatchTx<'_>>,
         block_cache: Option<&BlockReadCache>,
     ) -> Result<U256, StateDbError> {
-        // 0. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
-        //    (strictly validated in Release mode on `(db_instance_id, block_hash != ZERO, meta_txnid)`).
+        // 0a. Native offline SQLite backend (`C12.1`): `BlockReadCache -> OfflineSqliteStateFixture`
+        //     (strictly bound to `(db_instance_id, parent_hash, block_number)`, NEVER touches `l1_shards`!).
+        if let VerifiedReadMode::OfflineSqlite {
+            block_number,
+            block_hash,
+        } = mode
+        {
+            if *block_hash != parent_hash || parent_hash == B256::ZERO {
+                return Err(StateDbError::ConcurrentMutation(
+                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                ));
+            }
+            let block_number = *block_number;
+            if let Some(cache) = block_cache {
+                if self.is_block_cache_bound(parent_hash, mode, cache) {
+                    if let Some(val) = cache.get_storage(address, slot) {
+                        self.metrics.inc_l1_hit();
+                        return Ok(val);
+                    }
+                    let val = self.read_offline_sqlite_storage(block_number, address, slot)?;
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_storage(block_number, address, slot, val);
+                    }
+                    cache.insert_storage(address, slot, val);
+                    return Ok(val);
+                }
+            }
+            let val = self.read_offline_sqlite_storage(block_number, address, slot)?;
+            if let Some(rec) = self.read_recorder.get() {
+                rec.record_storage(block_number, address, slot, val);
+            }
+            return Ok(val);
+        }
+
+        // 0b. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
+        //     (strictly validated in Release mode on `(db_instance_id, block_hash != ZERO, meta_txnid)`).
         if let Some(cache) = block_cache {
             if self.is_block_cache_bound(parent_hash, mode, cache) {
                 if let Some(val) = cache.get_storage(address, slot) {
@@ -5332,6 +6087,11 @@ impl StateDb {
                     return Ok(val);
                 }
                 let val = self.read_mdbx_storage_direct(mode, address, slot, batch_tx)?;
+                if let Some(rec) = self.read_recorder.get() {
+                    if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
+                        rec.record_storage(bn, address, slot, val);
+                    }
+                }
                 cache.insert_storage(address, slot, val);
                 return Ok(val);
             }
@@ -5341,6 +6101,9 @@ impl StateDb {
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(&val) = overlay.storages.get(&(address, slot)) {
                 self.metrics.inc_tip_delta_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_storage(overlay.head_block_number, address, slot, val);
+                }
                 return Ok(val);
             }
         }
@@ -5348,18 +6111,27 @@ impl StateDb {
         if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
             if overlay.accounts.get(&address).is_some_and(|p| p.deleted) {
                 self.metrics.inc_unwind_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_storage(overlay.target_block_number, address, slot, U256::ZERO);
+                }
                 return Ok(U256::ZERO);
             }
             if let Some(&val) = overlay.storages.get(&(address, slot)) {
                 self.metrics.inc_unwind_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_storage(overlay.target_block_number, address, slot, val);
+                }
                 return Ok(val);
             }
         }
 
         // 2. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND non-`DirectMdbxTip`
         //    (`C12.0`: `B256::ZERO` and `DirectMdbxTip` NEVER read or write legacy `l1_shards`).
-        let allow_l1_shards =
-            parent_hash != B256::ZERO && !matches!(mode, VerifiedReadMode::DirectMdbxTip { .. });
+        let allow_l1_shards = parent_hash != B256::ZERO
+            && !matches!(
+                mode,
+                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::OfflineSqlite { .. }
+            );
         let shard_idx = storage_shard_idx(address, slot);
         let observed_epoch = if allow_l1_shards {
             let shard = self.l1_shards[shard_idx]
@@ -5398,6 +6170,11 @@ impl StateDb {
 
         // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
         let val = self.read_mdbx_storage_direct(mode, address, slot, batch_tx)?;
+        if let Some(rec) = self.read_recorder.get() {
+            if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
+                rec.record_storage(bn, address, slot, val);
+            }
+        }
 
         // 4. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
         if let Some(expected_epoch) = observed_epoch {
@@ -5435,6 +6212,9 @@ impl StateDb {
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(code) = overlay.bytecodes.get(&code_hash) {
                 self.metrics.inc_tip_delta_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_bytecode(code_hash, code);
+                }
                 return Ok(code.clone());
             }
         }
@@ -5442,14 +6222,20 @@ impl StateDb {
         if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
             if let Some(code) = overlay.bytecodes.get(&code_hash) {
                 self.metrics.inc_unwind_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_bytecode(code_hash, code);
+                }
                 return Ok(code.clone());
             }
         }
         // Process-wide 64-shard immutable content-addressed bytecode cache (Item #3):
-        // checked BEFORE MDBX `Bytecodes` & unsharded `self.bytecodes` on MDBX-backed StateDb.
-        if self.mdbx.is_some() {
+        // checked BEFORE MDBX/SQLite `bytecodes` & unsharded `self.bytecodes`.
+        if self.mdbx.is_some() || self.offline_sqlite.is_some() {
             if let Some(code) = global_immutable_bytecode_cache().get(code_hash) {
                 self.metrics.inc_l1_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_bytecode(code_hash, &code);
+                }
                 return Ok(code);
             }
         }
@@ -5458,10 +6244,13 @@ impl StateDb {
             let bc = self.bytecodes.read().unwrap_or_else(|e| e.into_inner());
             if let Some(code) = bc.codes.get(&code_hash) {
                 self.metrics.inc_l1_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_bytecode(code_hash, code);
+                }
                 return Ok(code.clone());
             }
         }
-        // Immutable content-addressed Bytecodes read from MDBX (safe even in VerifiedSeedOnly!)
+        // Immutable content-addressed Bytecodes read from MDBX or native OfflineSqliteStateFixture
         let fetched = if let Some(tx) = batch_tx {
             if let Err(mismatch) = self.check_batch_tx_binding(mode, tx) {
                 return Err(mismatch.into_error());
@@ -5471,11 +6260,29 @@ impl StateDb {
         } else if let Some(ref mdbx) = self.mdbx {
             self.metrics.inc_l2_bytecode_read();
             mdbx.read_bytecode_by_hash(code_hash)?
+        } else if let Some(ref backend) = self.offline_sqlite {
+            self.metrics.inc_l2_bytecode_read();
+            let raw_opt = backend
+                .fixture
+                .read_bytecode(code_hash)
+                .map_err(|e| StateDbError::DecodeError(format!("offline sqlite bytecode: {e}")))?;
+            match raw_opt {
+                Some(raw) if raw.is_empty() => Some(Bytecode::default()),
+                Some(raw) => Some(Bytecode::new_raw_checked(Bytes::from(raw)).map_err(|e| {
+                    StateDbError::DecodeError(format!(
+                        "invalid offline sqlite bytecode {code_hash:#x}: {e}"
+                    ))
+                })?),
+                None => None,
+            }
         } else {
             None
         };
         if let Some(code) = fetched {
             global_immutable_bytecode_cache().insert(code_hash, code.clone());
+            if let Some(rec) = self.read_recorder.get() {
+                rec.record_bytecode(code_hash, &code);
+            }
             return Ok(code);
         }
         Err(StateDbError::DecodeError(format!(
@@ -5490,15 +6297,62 @@ impl StateDb {
         number: u64,
         batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<B256, StateDbError> {
+        // Native offline SQLite backend (`C12.1`): serve verified block hashes `<= block_number`
+        // directly from pre-indexed `number_to_hash` (O(1), NEVER touches `l1_shards`).
+        if let VerifiedReadMode::OfflineSqlite {
+            block_number,
+            block_hash,
+        } = mode
+        {
+            if *block_hash != parent_hash || parent_hash == B256::ZERO {
+                return Err(StateDbError::ConcurrentMutation(
+                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                ));
+            }
+            let block_number = *block_number;
+            if number > block_number {
+                return Err(StateDbError::MissingBlockHash(number));
+            }
+            if let Some(ref backend) = self.offline_sqlite {
+                if let Some(&h) = backend.number_to_hash.get(&number) {
+                    if h != B256::ZERO {
+                        self.metrics.inc_l1_hit();
+                        if let Some(rec) = self.read_recorder.get() {
+                            rec.record_block_hash(number, h);
+                        }
+                        return Ok(h);
+                    }
+                }
+            }
+            let map = self
+                .canonical_block_hashes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&h) = map.get(&number) {
+                self.metrics.inc_l1_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_block_hash(number, h);
+                }
+                return Ok(h);
+            }
+            return Err(StateDbError::MissingBlockHash(number));
+        }
+
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(&h) = overlay.block_hashes.get(&number) {
                 self.metrics.inc_tip_delta_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_block_hash(number, h);
+                }
                 return Ok(h);
             }
         }
         if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
             if let Some(&h) = overlay.block_hashes.get(&number) {
                 self.metrics.inc_unwind_hit();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_block_hash(number, h);
+                }
                 return Ok(h);
             }
             if number > overlay.target_block_number {
@@ -5510,6 +6364,9 @@ impl StateDb {
             if hdr.parent_hash == parent_hash {
                 if let Some(&h) = hdr.block_hashes.get(&number) {
                     self.metrics.inc_l1_hit();
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_block_hash(number, h);
+                    }
                     return Ok(h);
                 }
             } else if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
@@ -5531,11 +6388,17 @@ impl StateDb {
             }
             if let Some(h) = tx.canonical_header_hash(number)? {
                 self.metrics.inc_l2_mdbx_read();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_block_hash(number, h);
+                }
                 return Ok(h);
             }
         } else if let Some(ref mdbx) = self.mdbx {
             if let Some(h) = mdbx.canonical_header_hash_at_txnid(number, mode.pinned_txnid())? {
                 self.metrics.inc_l2_mdbx_read();
+                if let Some(rec) = self.read_recorder.get() {
+                    rec.record_block_hash(number, h);
+                }
                 return Ok(h);
             }
         }
@@ -5549,7 +6412,7 @@ impl StateDb {
             } => Some(*mdbx_persisted_block),
             VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } => Some(overlay.head_block_number),
             VerifiedReadMode::MdbxWithUnwind { overlay, .. } => Some(overlay.target_block_number),
-            VerifiedReadMode::VerifiedSeedOnly => None,
+            VerifiedReadMode::VerifiedSeedOnly | VerifiedReadMode::OfflineSqlite { .. } => None,
         };
         if let Some(max_blk) = max_allowed_block {
             if number <= max_blk {
@@ -5559,6 +6422,9 @@ impl StateDb {
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(&h) = map.get(&number) {
                     self.metrics.inc_l1_hit();
+                    if let Some(rec) = self.read_recorder.get() {
+                        rec.record_block_hash(number, h);
+                    }
                     return Ok(h);
                 }
             }
@@ -8436,5 +9302,227 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&v2_dir);
+    }
+
+    #[test]
+    fn c12_1_statedb_offline_sqlite_backend_serves_r2_and_r3a_without_seeder() {
+        let dir = temp_dir("c12_1_statedb_offline_sqlite");
+        let sqlite_path = dir.join("recorded-tape.sqlite");
+
+        let bh100 = B256::repeat_byte(0xa0);
+        let bh101 = B256::repeat_byte(0xa1);
+        let bh102 = B256::repeat_byte(0xa2);
+        let unknown_bh = B256::repeat_byte(0xff);
+
+        let contract = Address::repeat_byte(0x42);
+        let eoa = Address::repeat_byte(0x77);
+        let ephemeral = Address::repeat_byte(0x99);
+        let slot0 = U256::from(0u64);
+        let slot1 = U256::from(1u64);
+        let slot2 = U256::from(2u64);
+
+        let raw_code = vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let code_hash = keccak256(&raw_code);
+        let analyzed = Bytecode::new_raw_checked(Bytes::from(raw_code.clone())).unwrap();
+
+        let recorder = StateDbReadRecorder::new();
+        recorder.set_metadata("schema", "c12.tape.sqlite.v1");
+        let coinbase = Address::repeat_byte(0xcc);
+        let prevrandao = B256::repeat_byte(0xdd);
+        recorder.record_block_header(
+            &BlockHeaderSummary {
+                number: 100,
+                hash: bh100,
+                parent_hash: B256::repeat_byte(0x9f),
+                timestamp_sec: 1_798_500_000,
+                base_fee_per_gas_wei: 1_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 12_000_000,
+                slot: None,
+            },
+            coinbase,
+            prevrandao,
+        );
+        recorder.record_block_header(
+            &BlockHeaderSummary {
+                number: 101,
+                hash: bh101,
+                parent_hash: bh100,
+                timestamp_sec: 1_798_500_012,
+                base_fee_per_gas_wei: 1_200_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 15_000_000,
+                slot: None,
+            },
+            coinbase,
+            prevrandao,
+        );
+        recorder.record_block_header(
+            &BlockHeaderSummary {
+                number: 102,
+                hash: bh102,
+                parent_hash: bh101,
+                timestamp_sec: 1_798_500_024,
+                base_fee_per_gas_wei: 1_500_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                slot: None,
+            },
+            coinbase,
+            prevrandao,
+        );
+
+        // Record multi-block accounts, bytecodes, and storage slots (including cleared-to-zero
+        // slot delta and deleted/created account delta).
+        recorder.record_bytecode(code_hash, &analyzed);
+        let acct_c_100 = AccountInfo {
+            balance: U256::from(1_000u64),
+            nonce: 1,
+            code_hash,
+            code: None,
+            account_id: None,
+        };
+        let acct_c_101 = AccountInfo {
+            balance: U256::from(2_500u64),
+            nonce: 2,
+            code_hash,
+            code: None,
+            account_id: None,
+        };
+        let acct_eoa_100 = AccountInfo {
+            balance: U256::from(9_000u64),
+            nonce: 7,
+            code_hash: KECCAK_EMPTY,
+            code: None,
+            account_id: None,
+        };
+        recorder.record_account(100, contract, Some(&acct_c_100));
+        recorder.record_account(101, contract, Some(&acct_c_101));
+        recorder.record_account(102, contract, Some(&acct_c_101)); // unchanged at 102
+        recorder.record_account(100, eoa, Some(&acct_eoa_100));
+        recorder.record_account(100, ephemeral, None);
+        recorder.record_account(
+            102,
+            ephemeral,
+            Some(&AccountInfo {
+                balance: U256::from(77u64),
+                nonce: 1,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                account_id: None,
+            }),
+        );
+
+        recorder.record_storage(100, contract, slot0, U256::from(111u64));
+        recorder.record_storage(101, contract, slot0, U256::from(222u64));
+        recorder.record_storage(102, contract, slot0, U256::ZERO); // cleared to zero at 102!
+        recorder.record_storage(100, contract, slot1, U256::from(555u64));
+        recorder.record_storage(101, contract, slot2, U256::from(888u64)); // first observed at 101
+
+        let stats = recorder
+            .flush_to_sqlite(&sqlite_path)
+            .expect("flush recorded sqlite fixture");
+        assert_eq!(stats.base_block, 100);
+        assert_eq!(stats.headers_written, 4); // 99 (parent_hash of 100) + 100 + 101 + 102
+        assert_eq!(stats.bytecodes_written, 1);
+        assert!(stats.account_deltas_written >= 2);
+        assert!(stats.storage_deltas_written >= 2);
+
+        // Open native offline SQLite `StateDb` (ZERO PreSizingStateSeeder, ZERO MDBX!).
+        let fixture =
+            Arc::new(OfflineSqliteStateFixture::open_readonly(&sqlite_path).expect("open fixture"));
+        assert!(fixture.all_block_headers().expect("all headers").len() >= 3);
+        let db = StateDb::open_offline_sqlite(Arc::clone(&fixture)).expect("open_offline_sqlite");
+        assert!(db.has_offline_sqlite());
+        assert!(!db.has_mdbx());
+        assert_eq!(db.is_offline_sqlite_mode(bh100), Some(100));
+        assert_eq!(db.is_offline_sqlite_mode(bh101), Some(101));
+        assert_eq!(db.is_offline_sqlite_mode(bh102), Some(102));
+        assert_eq!(db.is_offline_sqlite_mode(unknown_bh), None);
+        assert!(matches!(
+            db.verify_tip_for_parent(bh100),
+            Ok(VerifiedReadMode::OfflineSqlite {
+                block_number: 100,
+                block_hash
+            }) if block_hash == bh100
+        ));
+
+        // Fail closed with `StaleTip` on unknown block hash or B256::ZERO!
+        assert!(matches!(
+            db.verify_tip_for_parent(unknown_bh),
+            Err(StateDbError::StaleTip { .. })
+        ));
+        assert!(matches!(
+            db.verify_tip_for_parent(B256::ZERO),
+            Err(StateDbError::StaleTip { .. })
+        ));
+
+        // Verify exact point-in-time reads across heights 100 -> 101 -> 102 with L0 overlay!
+        let mut l0 = L0Overlay::default();
+        let ov_slot = U256::from(99u64);
+        let mut ov_diff = FastHashMap::default();
+        ov_diff.insert(ov_slot, U256::from(7777u64));
+        l0.accounts.insert(
+            contract,
+            L0AccountOverride {
+                state_diff: ov_diff,
+                ..L0AccountOverride::default()
+            },
+        );
+
+        let v100 = db.view(bh100, &l0).expect("view@100");
+        assert_eq!(v100.basic_ref(contract).unwrap().unwrap().balance, U256::from(1_000u64));
+        assert_eq!(v100.basic_ref(contract).unwrap().unwrap().nonce, 1);
+        assert!(v100.basic_ref(ephemeral).unwrap().is_none());
+        assert_eq!(v100.storage_ref(contract, slot0).unwrap(), U256::from(111u64));
+        assert_eq!(v100.storage_ref(contract, slot1).unwrap(), U256::from(555u64));
+        assert_eq!(v100.storage_ref(contract, ov_slot).unwrap(), U256::from(7777u64));
+        assert_eq!(
+            v100.code_by_hash_ref(code_hash).unwrap().original_bytes().as_ref(),
+            raw_code.as_slice()
+        );
+        assert_eq!(v100.block_hash_ref(100).unwrap(), bh100);
+        // Future block hash must NOT be exposed at height 100!
+        assert!(matches!(
+            v100.block_hash_ref(101),
+            Err(StateDbError::MissingBlockHash(101))
+        ));
+        // BlockReadCache MUST bind to `(db_instance_id, bh100, 100)` and NEVER touch `l1_shards`!
+        let cache100 = db.active_block_read_cache().expect("bound BlockReadCache@100");
+        assert_eq!(cache100.db_instance_id(), db.db_instance_id());
+        assert_eq!(cache100.block_hash(), bh100);
+        assert_eq!(cache100.meta_txnid(), 100);
+        assert!(cache100.account_len() >= 1);
+        assert!(cache100.storage_len() >= 2);
+        for shard in &db.l1_shards {
+            let g = shard.0.read().unwrap();
+            assert!(g.accounts.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.accounts");
+            assert!(g.storages.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.storages");
+        }
+
+        // Advance to block 101: BlockReadCache atomically rotates and delta values apply!
+        let v101 = db.view(bh101, &l0).expect("view@101");
+        assert_eq!(v101.basic_ref(contract).unwrap().unwrap().balance, U256::from(2_500u64));
+        assert_eq!(v101.basic_ref(contract).unwrap().unwrap().nonce, 2);
+        assert_eq!(v101.storage_ref(contract, slot0).unwrap(), U256::from(222u64));
+        assert_eq!(v101.storage_ref(contract, slot2).unwrap(), U256::from(888u64));
+        assert_eq!(v101.block_hash_ref(100).unwrap(), bh100);
+        assert_eq!(v101.block_hash_ref(101).unwrap(), bh101);
+        let cache101 = db.active_block_read_cache().expect("bound BlockReadCache@101");
+        assert_eq!(cache101.block_hash(), bh101);
+        assert_eq!(cache101.meta_txnid(), 101);
+
+        // Advance to block 102: zeroed storage delta + created account delta both reflect cleanly!
+        let v102 = db.view(bh102, &l0).expect("view@102");
+        assert_eq!(v102.storage_ref(contract, slot0).unwrap(), U256::ZERO);
+        assert_eq!(v102.basic_ref(ephemeral).unwrap().unwrap().balance, U256::from(77u64));
+        assert_eq!(v102.basic_ref(eoa).unwrap().unwrap().balance, U256::from(9_000u64));
+        for shard in &db.l1_shards {
+            let g = shard.0.read().unwrap();
+            assert!(g.accounts.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.accounts");
+            assert!(g.storages.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.storages");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,6 +27,8 @@ use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, TelemetryAndJourna
 use mev_core::accept::{
     evaluate_enforce_active_baseline, run_protocol_acceptance, ProtocolAcceptanceConfig,
 };
+use mev_core::evaluator::ReplayDiscipline;
+use mev_core::searcher_core::SearcherRunOptions;
 use mev_core::SearcherCore;
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
@@ -35,7 +37,8 @@ use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 use crate::bootstrap::{
     aggregate_replay_gap_and_recall_metrics, bootstrap_ready_and_telemetry,
     build_production_orderflow_feed_with_r2, build_production_runtime_components,
-    resolve_selector_native_root, SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
+    finalize_recorded_tape, locate_tape_or_fixture_sqlite_path, resolve_selector_native_root,
+    SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
 use crate::env_config::{
@@ -360,6 +363,11 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let claim_provider_attached = components.claim_provider_attached;
     let reference_weth_input_wei = components.reference_weth_input_wei;
     let shared_mdbx_active = components.shared_revm_core.state_db().has_mdbx();
+    let shared_offline_sqlite_active = components
+        .shared_revm_core
+        .state_db()
+        .has_offline_sqlite();
+    let tape_recorder = components.tape_recorder.clone();
     if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices && !shared_mdbx_active {
         return Err(
             "live --fresh-prices fail-closed (P0-01): shared REVM core has no active Reth MDBX handle"
@@ -391,24 +399,20 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 to_block: cfg.replay_to_block,
                 ..ReplayBlockFeedOptions::default()
             };
+            let sqlite_source = locate_tape_or_fixture_sqlite_path(&cfg);
             let header_source = cfg
                 .package_b_state_fixture
                 .as_ref()
+                .or(cfg.tape_dir.as_ref())
                 .or(cfg.corpus_dir.as_ref());
-            let feed = if let Some(src_dir) = header_source {
+            let feed = if let Some(ref sqlite_path) = sqlite_source {
+                ReplayBlockFeed::from_sqlite(sqlite_path, opts)
+                    .map_err(|e| format!("load ReplayBlockFeed sqlite '{}': {e}", sqlite_path.display()))?
+            } else if let Some(src_dir) = header_source {
                 let headers_jsonl = src_dir.join("headers.jsonl");
                 if headers_jsonl.is_file() {
                     ReplayBlockFeed::from_headers_jsonl(&headers_jsonl, opts)
                         .map_err(|e| format!("load ReplayBlockFeed headers.jsonl failed: {e}"))?
-                } else if src_dir.is_file()
-                    && src_dir
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("sqlite"))
-                        .unwrap_or(false)
-                {
-                    ReplayBlockFeed::from_sqlite(src_dir, opts)
-                        .map_err(|e| format!("load ReplayBlockFeed sqlite failed: {e}"))?
                 } else {
                     ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
                 }
@@ -473,8 +477,18 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     };
 
     let hold_ms = cfg.hold_for_signal_ms;
+    let is_live_equivalent_replay = cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_discipline == ReplayDiscipline::LiveEquivalent;
     let async_hot_pool_dispatch = cfg.entry_mode == EntryMode::Live
+        || is_live_equivalent_replay
         || cfg.replay_timing == mev_contracts::ReplayTimingMode::Wall1x;
+    let allow_cutover_preemption =
+        cfg.entry_mode == EntryMode::Live || is_live_equivalent_replay || async_hot_pool_dispatch;
+    let run_options = SearcherRunOptions {
+        async_hot_pool_dispatch,
+        allow_cutover_preemption,
+        max_blocks: cfg.max_blocks,
+    };
     let telemetry_hold = Arc::clone(&telemetry);
     let (trigger, core_summary, shutdown_report) = run_with_ordered_sigterm_shutdown(
         Arc::clone(&telemetry),
@@ -485,11 +499,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         },
         async move {
             maybe_hold_for_signal(&telemetry_hold, hold_ms).await?;
-            core.run_until_complete_with_shared_evaluator_with_dispatch_mode(
-                Arc::clone(&evaluator),
-                async_hot_pool_dispatch,
-            )
-            .await
+            core.run_until_complete_with_options(Arc::clone(&evaluator), run_options)
+                .await
         },
     )
     .await?;
@@ -508,6 +519,22 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let mut onchain_atomic_denominator = 0u64;
     let mut dry_run_signed_ready_waves = eval_gap_summary.dry_run_signed_ready_count;
     let mut verified_onchain_we_won = eval_gap_summary.onchain_we_won_count;
+
+    // C12.1: If `--record-tape-dir <PATH>` was requested, flush the read-through SQLite state
+    // snapshot, link/copy run artifacts, and write `<tape_dir>/manifest.json` after orderly shutdown!
+    let recorded_tape_manifest = if let Some(ref record_dir) = cfg.record_tape_dir {
+        let manifest_path = finalize_recorded_tape(
+            record_dir,
+            &cfg,
+            &boot.ready_report,
+            tape_recorder.as_deref(),
+            block_events,
+            local_evaluated_tasks,
+        )?;
+        Some(manifest_path)
+    } else {
+        None
+    };
     if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
         let agg = aggregate_replay_gap_and_recall_metrics(
             evaluator_for_metrics.metrics(),
@@ -574,6 +601,9 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "claimProviderAttached": claim_provider_attached,
             "referenceWethInputWei": reference_weth_input_wei.to_string(),
             "sharedMdbxActive": shared_mdbx_active,
+            "sharedOfflineSqliteActive": shared_offline_sqlite_active,
+            "replayDiscipline": cfg.replay_discipline.as_str(),
+            "recordedTapeManifest": recorded_tape_manifest,
             "wiredChannels": wired_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
             "syncedOnchainNonce": synced_onchain_nonce,
             "localEvaluatedTasks": local_evaluated_tasks,

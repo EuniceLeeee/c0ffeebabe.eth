@@ -13,12 +13,20 @@
 use std::sync::OnceLock;
 
 use indexmap::IndexMap;
-use mev_contracts::{BlockTimingRecord, EntryMode};
+use mev_contracts::{
+    BlockTimingRecord, CausalStageTelemetry, CutoverSegmentTelemetry, EntryMode,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// Canonical prefix required by `abc-live.ts::fullEvidence` and `latency.py`.
 pub const STATE_STREAM_LOG_PREFIX: &str = "[searcher/state-stream] ";
+
+/// Canonical prefix for Point 1 (`C12.1`) 7-segment cutover timing lines.
+pub const CUTOVER_SEGMENTS_LOG_PREFIX: &str = "[searcher/cutover-segments] ";
+
+/// Canonical prefix for Point 7 (`C12.1`) startup binary identity lines.
+pub const BINARY_IDENTITY_LOG_PREFIX: &str = "[searcher/binary-identity] ";
 
 /// Canonical classified state-stream evaluation outcomes.
 ///
@@ -375,6 +383,103 @@ impl StateStreamLogRecord {
         }
         Ok(out)
     }
+
+    /// Formats the canonical `[searcher/state-stream] ...` line and, when `Some(causal)` is
+    /// provided, appends additive `k=v` fields covering the 7 fixed causal observation points
+    /// (`C12.1`). When `causal` is `None`, returns byte-identical output to [`Self::format_line`].
+    pub fn format_line_with_causal(
+        &self,
+        causal: Option<&CausalStageTelemetry>,
+    ) -> Result<String, String> {
+        let mut out = self.format_line()?;
+        let Some(c) = causal else {
+            return Ok(out);
+        };
+        let tx_open_cnt = c.r2_tx_open_count.saturating_add(c.r3a_tx_open_count);
+        let tx_open_us = c.r2_tx_open_us.saturating_add(c.r3a_tx_open_us);
+        out.push_str(&format!(
+            " admWaitUs={} wkWaitUs={} cpuUs={} syncWaitUs={} cancelWasteUs={} wallUs={} usefulUs={} tierYield={} r2MissProbes={} r2ParseDiffUs={} r2TxOpenCnt={} r2TxOpenUs={} r2CpuUs={} enumOvUs={} enumDeepWaitUs={} enumTimeout={} tplHit={} tplColdMiss={} tplBuildUs={} postCutoverColdMiss={} r3aCpuUs={} r3aTxOpenCnt={} r3aTxOpenUs={} allRevSeats={} sessReused={} txOpenCnt={} txOpenUs={} settleUs={}",
+            c.admission_wait_us,
+            c.worker_wait_us,
+            c.cpu_time_us,
+            c.sync_wait_us,
+            c.cancel_waste_us,
+            c.wall_time_us,
+            c.useful_work_us,
+            c.tier_yield_count,
+            c.r2_missing_probes,
+            c.r2_parse_diff_us,
+            c.r2_tx_open_count,
+            c.r2_tx_open_us,
+            c.r2_cpu_time_us,
+            c.enum_overlay_us,
+            c.enum_base_deep_wait_us,
+            u8::from(c.enum_timed_out),
+            c.tpl_hit,
+            c.tpl_cold_miss,
+            c.tpl_build_us,
+            u8::from(c.post_cutover_cold_miss),
+            c.r3a_cpu_time_us,
+            c.r3a_tx_open_count,
+            c.r3a_tx_open_us,
+            c.r3a_all_revert_seats,
+            c.r3a_session_reused,
+            tx_open_cnt,
+            tx_open_us,
+            c.settle_us,
+        ));
+        if let Some(v) = c.preemption_latency_us {
+            out.push_str(&format!(" preemptUs={v}"));
+        }
+        if let Some(v) = c.e2e_us {
+            out.push_str(&format!(" e2eUs={v}"));
+        }
+        if let Some(v) = c.rss_kb {
+            out.push_str(&format!(" rssKb={v}"));
+        }
+        if let Some(v) = c.eval_records_len {
+            out.push_str(&format!(" evalRecLen={v}"));
+        }
+        Ok(out)
+    }
+}
+
+/// Emits a structured Point 1 (`C12.1`) 7-segment cutover timing line with prefix
+/// `[searcher/cutover-segments] `.
+pub fn format_cutover_segments_line(seg: &CutoverSegmentTelemetry) -> String {
+    format!(
+        "{CUTOVER_SEGMENTS_LOG_PREFIX}block={} mdbxWaitUs={} getLogsUs={} l0PriceUs={} enumTableUs={} probeRefreshUs={} publishUs={} totalUs={} superseded={}",
+        seg.block_number,
+        seg.mdbx_wait_us,
+        seg.get_logs_us,
+        seg.l0_price_us,
+        seg.enum_table_us,
+        seg.probe_refresh_us,
+        seg.publish_us,
+        seg.total_us,
+        seg.superseded,
+    )
+}
+
+/// Emits a structured Point 7 (`C12.1`) startup binary identity line with prefix
+/// `[searcher/binary-identity] binaryGitSha=... readyManifestCommit=...`.
+pub fn format_startup_identity_line(
+    binary_git_sha: &str,
+    ready_manifest_commit: Option<&str>,
+) -> String {
+    let clean_bin = scrub_log_secrets(binary_git_sha.trim()).replace(char::is_whitespace, "_");
+    let bin_sha = if clean_bin.is_empty() {
+        "unknown"
+    } else {
+        clean_bin.as_str()
+    };
+    let manifest_commit = ready_manifest_commit
+        .map(|s| scrub_log_secrets(s.trim()).replace(char::is_whitespace, "_"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{BINARY_IDENTITY_LOG_PREFIX}binaryGitSha={bin_sha} readyManifestCommit={manifest_commit}"
+    )
 }
 
 /// Emits the canonical affirmative dry-run / mode bootstrap line matched by `abc-perf.ts::dry`.

@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use mev_contracts::RunDirContract;
+use mev_contracts::{CutoverSegmentTelemetry, ProfitabilityFourDimSummary, RunDirContract};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1097,6 +1097,83 @@ impl WideCap2000RecallReport {
         assert_not_harness_owned(run_dir, target_path)?;
         let serialized = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize WideCap2000RecallReport failed: {e}"))?;
+        let contents = format!("{serialized}\n");
+        write_atomic_0600(target_path, contents.as_bytes(), nonce)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `causal-telemetry-summary.json` (`C12.1` 7-Point & 4-Dim Profitability Summary)
+// ---------------------------------------------------------------------------
+
+pub const CAUSAL_TELEMETRY_SUMMARY_SCHEMA: &str = "causal-telemetry-summary/v1";
+pub const CAUSAL_TELEMETRY_SUMMARY_FILENAME: &str = "causal-telemetry-summary.json";
+
+/// Searcher-owned machine-readable causal telemetry & 4-dim profitability summary artifact
+/// persisted inside `<run_dir>/causal-telemetry-summary.json` (`0600`, `C12.1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalTelemetrySummaryArtifact {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub generated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_manifest_commit: Option<String>,
+    #[serde(default)]
+    pub profitability_four_dim: ProfitabilityFourDimSummary,
+    #[serde(default)]
+    pub cutover_segments_count: usize,
+    #[serde(default)]
+    pub cutover_superseded_count: usize,
+    #[serde(default)]
+    pub cutover_segments: Vec<CutoverSegmentTelemetry>,
+}
+
+impl CausalTelemetrySummaryArtifact {
+    pub fn build(
+        run_id: &str,
+        generated_at_ms: u64,
+        binary_git_sha: Option<String>,
+        ready_manifest_commit: Option<String>,
+        profitability_four_dim: ProfitabilityFourDimSummary,
+        cutover_segments: Vec<CutoverSegmentTelemetry>,
+    ) -> Self {
+        let cutover_segments_count = cutover_segments.len();
+        let cutover_superseded_count = cutover_segments.iter().filter(|s| s.superseded).count();
+        Self {
+            schema: CAUSAL_TELEMETRY_SUMMARY_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            generated_at_ms,
+            binary_git_sha,
+            ready_manifest_commit,
+            profitability_four_dim,
+            cutover_segments_count,
+            cutover_superseded_count,
+            cutover_segments,
+        }
+    }
+
+    pub fn from_json_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path)
+            .map_err(|e| format!("read causal-telemetry-summary '{}': {e}", path.display()))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse causal-telemetry-summary '{}': {e}", path.display()))
+    }
+
+    pub fn write_to_file(
+        &self,
+        run_dir: &Path,
+        target_path: &Path,
+        nonce: &str,
+    ) -> Result<(), String> {
+        assert_not_harness_owned(run_dir, target_path)?;
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize CausalTelemetrySummaryArtifact failed: {e}"))?;
         let contents = format!("{serialized}\n");
         write_atomic_0600(target_path, contents.as_bytes(), nonce)
     }

@@ -3202,6 +3202,7 @@ mod tests {
 
     #[test]
     fn c11_p0_01_run_full_coarse_grid_decoupled_parity_1_to_28_and_n6_non_monotonic() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         use alloy_primitives::{address, keccak256, KECCAK256_EMPTY};
         use mev_contracts::VirtualClock;
         use mev_revm::state_db::{

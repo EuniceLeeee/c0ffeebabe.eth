@@ -20,10 +20,12 @@ use mev_contracts::{
     EntryMode, LiveSafetyConfig, OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode,
     RuntimeClock, SystemClock, VirtualClock, WaveChannelKind,
 };
+use mev_core::evaluator::ReplayDiscipline;
+use mev_streams::orderflow::replay::{load_tape_manifest, DEFAULT_PERSISTENT_TAPE_DIR};
 use mev_submitter::safety::{assert_pending_bounded_live_session, BoundedLiveSessionMarker};
 use serde::Deserialize;
 
-use crate::cli::{AcceptArgs, CommonBootstrapArgs, LiveArgs, ReplayArgs};
+use crate::cli::{AcceptArgs, CliReplayDiscipline, CommonBootstrapArgs, LiveArgs, ReplayArgs};
 
 /// Default mainnet BotVM executor address (`profile.json` / `PRODUCTION_BOTVM_ADDRESS`).
 pub const CANONICAL_DRY_RUN_EXECUTOR: &str = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9";
@@ -192,6 +194,14 @@ pub struct ResolvedRuntimeConfig {
     pub acceptance_root: Option<PathBuf>,
     pub venues_root: Option<PathBuf>,
     pub corpus_dir: Option<PathBuf>,
+    /// Standardized persistent tape directory (`--tape-dir` / `MEV_TEST_TAPE_DIR`, `C12.1`).
+    pub tape_dir: Option<PathBuf>,
+    /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`, `C12.1`).
+    pub replay_discipline: ReplayDiscipline,
+    /// Optional persistent tape recording directory for `live --dry-run --record-tape-dir <PATH>`.
+    pub record_tape_dir: Option<PathBuf>,
+    /// Optional deterministic committed-block stop cap (`--max-blocks <N>`, `C12.1`).
+    pub max_blocks: Option<u64>,
     pub replay_frames_dir: Option<PathBuf>,
     pub orderflow_journal_dir: Option<PathBuf>,
     pub seed_continuation_dir: Option<PathBuf>,
@@ -257,6 +267,10 @@ impl ResolvedRuntimeConfig {
             "hasExpectedReleaseSha256": self.expected_release_sha256.is_some(),
             "allowUnpinnedRelease": self.allow_unpinned_release,
             "hasCorpusDir": self.corpus_dir.is_some(),
+            "hasTapeDir": self.tape_dir.is_some(),
+            "replayDiscipline": self.replay_discipline.as_str(),
+            "hasRecordTapeDir": self.record_tape_dir.is_some(),
+            "maxBlocks": self.max_blocks,
             "hasReplayFramesDir": self.replay_frames_dir.is_some(),
             "hasOrderflowJournalDir": self.orderflow_journal_dir.is_some(),
             "hasPackageBStateFixture": self.package_b_state_fixture.is_some(),
@@ -1094,6 +1108,13 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         .orderflow_journal_dir
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
+    let record_tape_dir = args
+        .record_tape_dir
+        .clone()
+        .or_else(|| non_empty(env.get("MEV_RECORD_TAPE_DIR")).map(PathBuf::from));
+    if args.max_blocks == Some(0) {
+        return Err("invalid --max-blocks 0 (must be >= 1)".to_string());
+    }
 
     let run_id = bounded_live_session
         .as_ref()
@@ -1122,6 +1143,10 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
+        tape_dir: None,
+        replay_discipline: ReplayDiscipline::LiveEquivalent,
+        record_tape_dir,
+        max_blocks: args.max_blocks,
         replay_frames_dir: None,
         orderflow_journal_dir,
         seed_continuation_dir: None,
@@ -1190,6 +1215,12 @@ pub fn resolve_replay_config(
         }
     }
 
+    let replay_discipline = match args.replay_discipline {
+        Some(CliReplayDiscipline::DeterministicParity) => ReplayDiscipline::DeterministicParity,
+        Some(CliReplayDiscipline::LiveEquivalent) => ReplayDiscipline::LiveEquivalent,
+        None => ReplayDiscipline::DeterministicParity,
+    };
+
     let replay_timing = match (&args.mode, args.state_stream_timing.as_deref()) {
         (Some(cli_mode), Some(raw_timing)) => {
             let m1: ReplayTimingMode = (*cli_mode).into();
@@ -1203,7 +1234,10 @@ pub fn resolve_replay_config(
         }
         (Some(cli_mode), None) => (*cli_mode).into(),
         (None, Some(raw_timing)) => parse_replay_timing_strict(raw_timing)?,
-        (None, None) => ReplayTimingMode::Sequential,
+        (None, None) => match replay_discipline {
+            ReplayDiscipline::LiveEquivalent => ReplayTimingMode::Wall1x,
+            ReplayDiscipline::DeterministicParity => ReplayTimingMode::Sequential,
+        },
     };
 
     let replay_execution_mode = match args.replay_mode.as_deref() {
@@ -1289,14 +1323,117 @@ pub fn resolve_replay_config(
         env,
     )?;
 
-    let ready_dir = args
+    if args.max_blocks == Some(0) {
+        return Err("invalid --max-blocks 0 (must be >= 1)".to_string());
+    }
+
+    let mut ready_dir = args
         .common
         .ready_dir
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from));
+    let mut release_dir = release_dir;
     let acceptance_root = args.common.acceptance_root.clone().or_else(|| {
         non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
     });
+
+    let mut corpus_dir = args.corpus_dir.clone();
+    let mut replay_frames_dir = args
+        .replay_frames_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_REPLAY_FRAMES_DIR")).map(PathBuf::from));
+    let mut orderflow_journal_dir = args
+        .orderflow_journal_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
+    let seed_continuation_dir = args
+        .seed_continuation_dir
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR")).map(PathBuf::from));
+    let mut package_b_state_fixture = args
+        .package_b_state_fixture
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_LIVE_FIXTURE_DIR")).map(PathBuf::from));
+
+    // Standardized Persistent Tape resolution (`C12.1`): honors `--tape-dir`, then
+    // `MEV_TEST_TAPE_DIR`, then `/opt/mev-cloud/golden-stage0/tapes/latest` ONLY when no explicit
+    // legacy sub-paths were provided (never hijacks existing `--corpus-dir` / `--verify-ready-only`).
+    let has_explicit_replay_source = corpus_dir.is_some()
+        || replay_frames_dir.is_some()
+        || orderflow_journal_dir.is_some()
+        || package_b_state_fixture.is_some()
+        || args.stage7a_smoke
+        || args.common.verify_ready_only;
+    let tape_dir = if let Some(ref td) = args.tape_dir {
+        Some(td.clone())
+    } else if !has_explicit_replay_source {
+        if let Some(env_td) = non_empty(env.get("MEV_TEST_TAPE_DIR")) {
+            Some(PathBuf::from(env_td))
+        } else {
+            let default_td = PathBuf::from(DEFAULT_PERSISTENT_TAPE_DIR);
+            default_td.exists().then_some(default_td)
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref td) = tape_dir {
+        if !td.exists() {
+            return Err(format!("--tape-dir path does not exist: {}", td.display()));
+        }
+        let manifest_opt = if td.join("manifest.json").is_file() || td.is_file() {
+            Some(load_tape_manifest(td)?)
+        } else {
+            None
+        };
+        let base_dir = if td.is_file() {
+            td.parent().unwrap_or(td)
+        } else {
+            td.as_path()
+        };
+        if corpus_dir.is_none() {
+            corpus_dir = Some(base_dir.to_path_buf());
+        }
+        if let Some(ref m) = manifest_opt {
+            if package_b_state_fixture.is_none() {
+                package_b_state_fixture = m.resolve_sqlite_path(base_dir);
+            }
+            if replay_frames_dir.is_none() {
+                replay_frames_dir = m.resolve_frames_path(base_dir);
+            }
+            if orderflow_journal_dir.is_none() {
+                orderflow_journal_dir = m.resolve_orderflow_dir(base_dir);
+            }
+            if ready_dir.is_none() {
+                ready_dir = m.resolve_ready_dir(base_dir);
+            }
+            if release_dir.is_none() {
+                release_dir = m.resolve_release_dir(base_dir);
+            }
+        } else {
+            let sqlite_cand = base_dir.join("state-snapshot.sqlite");
+            if package_b_state_fixture.is_none() && sqlite_cand.is_file() {
+                package_b_state_fixture = Some(sqlite_cand);
+            }
+            let frames_cand = base_dir.join("state-stream-frames.jsonl");
+            if replay_frames_dir.is_none() && frames_cand.is_file() {
+                replay_frames_dir = Some(frames_cand);
+            }
+            let of_cand = base_dir.join("orderflow-journal");
+            if orderflow_journal_dir.is_none() && of_cand.is_dir() {
+                orderflow_journal_dir = Some(of_cand);
+            }
+            let ready_cand = base_dir.join("ready");
+            if ready_dir.is_none() && ready_cand.is_dir() {
+                ready_dir = Some(ready_cand);
+            }
+            let rel_cand = base_dir.join("release");
+            if release_dir.is_none() && rel_cand.is_dir() {
+                release_dir = Some(rel_cand);
+            }
+        }
+    }
+
     let has_sealed_replay_pkg = ready_dir.is_some()
         || release_dir.is_some()
         || acceptance_root.is_some()
@@ -1328,23 +1465,6 @@ pub fn resolve_replay_config(
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_ID")))
         .unwrap_or_else(|| format!("replay-{}", mev_core::telemetry::new_run_uuid()));
 
-    let replay_frames_dir = args
-        .replay_frames_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_REPLAY_FRAMES_DIR")).map(PathBuf::from));
-    let orderflow_journal_dir = args
-        .orderflow_journal_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
-    let seed_continuation_dir = args
-        .seed_continuation_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR")).map(PathBuf::from));
-    let package_b_state_fixture = args
-        .package_b_state_fixture
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_LIVE_FIXTURE_DIR")).map(PathBuf::from));
-
     Ok(ResolvedRuntimeConfig {
         entry_mode: EntryMode::Replay,
         run_dir: shared.run_dir,
@@ -1364,7 +1484,11 @@ pub fn resolve_replay_config(
         allow_unpinned_release: shared.allow_unpinned_release,
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
-        corpus_dir: args.corpus_dir.clone(),
+        corpus_dir,
+        tape_dir,
+        replay_discipline,
+        record_tape_dir: None,
+        max_blocks: args.max_blocks,
         replay_frames_dir,
         orderflow_journal_dir,
         seed_continuation_dir,
@@ -1585,6 +1709,10 @@ pub fn resolve_accept_config(
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
         corpus_dir: None,
+        tape_dir: None,
+        replay_discipline: ReplayDiscipline::DeterministicParity,
+        record_tape_dir: None,
+        max_blocks: None,
         replay_frames_dir: None,
         orderflow_journal_dir: None,
         seed_continuation_dir: args.seed_continuation_dir.clone(),

@@ -24,10 +24,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use indexmap::IndexMap;
@@ -45,9 +45,9 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    format_logical_replacement_uuid, BlockSnapshot, EntryMode, FeeRecipientSpec,
-    FrameEdgeOwnership, HotPoolTier, OpportunitySource, OpportunityTask, OrderflowPayload,
-    RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
+    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, EntryMode,
+    FeeRecipientSpec, FrameEdgeOwnership, HotPoolTier, OpportunitySource, OpportunityTask,
+    OrderflowPayload, RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
     RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
     RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
     SubmissionContext, TokenMarkRate, WaveChannelKind, WaveDisposition, WaveDispositionKind,
@@ -61,10 +61,12 @@ use mev_graph_enum::{
 use mev_revm::exec_facts::{
     parse_address_strict, parse_b256_strict, CanonicalStateDiff, OverlayFreshnessQuery,
 };
-use mev_revm::revm_core::{hot_pool_threads, shared_hot_pool, RevmCoreInner};
+use mev_revm::revm_core::{
+    hot_pool_threads, process_rss_kb, shared_hot_pool, BatchExecAccounting, RevmCoreInner,
+};
 use mev_revm::revm_types::{
-    WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxR2CallInput,
-    WireMdbxR2EnvelopeInput, WireMdbxR2Req, WireTargetEnv, WireVictimCallInput, WireVictimTxSimReq,
+    WireBundleId, WireMdbxAccountOverride, WireMdbxR2CallInput, WireMdbxR2EnvelopeInput,
+    WireMdbxR2Req, WireTargetEnv, WireVictimCallInput, WireVictimTxSimReq,
 };
 use mev_revm::{is_hot_in_flight, try_acquire_hot_pool_permit};
 use mev_revm::victim_tx::decode_signed_raw_tx;
@@ -620,8 +622,9 @@ impl Default for FrameR2QuoteBundle {
 }
 
 /// Pluggable R2 quote acquisition boundary for State-Stream frames (default live path runs
-/// `R2OverlayCoordinator::expand_frame_edges` + `R2ProbeExecutor` on `HOT_POOL`; offline replay
-/// harnesses may supply pre-recorded or offline-probed R2 quotes).
+/// `R2OverlayCoordinator::expand_frame_edges` + `R2ProbeExecutor` on `HOT_POOL`; offline
+/// `DeterministicParity` replay harnesses may supply pre-recorded or offline-probed R2 quotes,
+/// whereas `LiveEquivalent` replay hard-rejects injected providers!).
 pub trait FrameR2QuoteProvider: Send + Sync {
     fn resolve_frame_r2_quotes(
         &self,
@@ -632,21 +635,51 @@ pub trait FrameR2QuoteProvider: Send + Sync {
     ) -> Result<FrameR2QuoteBundle, String>;
 }
 
-/// Optional pre-sizing REVM state seeder invoked right before [`SizingEngine::size_and_settle`]
-/// (no-op in live MDBX mode; in offline SQLite replay mode, demand-seeds `RevmCoreInner` from
-/// `state-snapshot-*.sqlite` with 0 Alchemy CU!).
-pub trait PreSizingStateSeeder: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
-    fn seed_before_sizing(
-        &self,
-        parent_block: u64,
-        parent_hash: B256,
-        target_env: &WireTargetEnv,
-        r3a_overrides: &[WireMdbxAccountOverride],
-        revm_core: &RevmCoreInner,
-        seed_inputs: &[WireMdbxDirtyEdgeInput],
-        seed_addresses: &[Address],
-    ) -> Result<(), String>;
+/// Replay execution discipline (`C12.1`):
+/// - `DeterministicParity`: fixed-input offline execution (0 wei parity verification);
+/// - `LiveEquivalent`: enforces exact Live deadlines, queue/preemption, `cutover_in_flight`
+///   preemption, real `R2ProbeExecutor`, and hard-rejects `RecordedFrameR2Provider` /
+///   `warmup_evaluator` shared seat cache / `insert_precomputed_enum_table` shortcuts!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayDiscipline {
+    #[default]
+    DeterministicParity,
+    LiveEquivalent,
+}
+
+impl ReplayDiscipline {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicParity => "deterministic-parity",
+            Self::LiveEquivalent => "live-equivalent",
+        }
+    }
+}
+
+/// Per-frame real monotonic stage timestamps + template cache & R3a execution counters (`C12.1`),
+/// bridged directly into [`mev_contracts::CausalStageTelemetry`] and [`UnifiedTelemetrySink`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvaluatorStageTimingRecord {
+    pub task_id: u64,
+    pub stream_name: String,
+    pub seq: u64,
+    pub target_block: u64,
+    pub r2_start_ns: Option<u64>,
+    pub r2_end_ns: Option<u64>,
+    pub enum_start_ns: Option<u64>,
+    pub enum_end_ns: Option<u64>,
+    pub r3a_start_ns: Option<u64>,
+    pub r3a_end_ns: Option<u64>,
+    pub settle_start_ns: Option<u64>,
+    pub settle_end_ns: Option<u64>,
+    pub tpl_hit: u32,
+    pub tpl_cold_miss: u32,
+    pub tpl_build_us: u64,
+    pub post_cutover_cold_miss: bool,
+    pub r3a_all_revert_seats: u32,
+    pub r3a_session_reused: u32,
+    pub settle_us: u64,
+    pub wall_time_us: u64,
 }
 
 /// Optional provider translating a `Claim` orderflow event into a full [`ClaimOpportunityInput`]
@@ -2982,6 +3015,8 @@ pub struct UnifiedEvaluatorConfig {
     /// - `Some(0)`: skips locking/pushing to `metrics.records` in all modes.
     /// - `Some(cap > 0)`: bounds retained records length to `cap` in non-Live modes.
     pub retain_eval_records_cap: Option<usize>,
+    /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`, `C12.1`).
+    pub replay_discipline: ReplayDiscipline,
 }
 
 impl Default for UnifiedEvaluatorConfig {
@@ -3022,6 +3057,7 @@ impl Default for UnifiedEvaluatorConfig {
             max_cached_enum_tables: 2,
             max_self_heal_suspected_edges_per_frame: 16,
             retain_eval_records_cap: None,
+            replay_discipline: ReplayDiscipline::DeterministicParity,
         }
     }
 }
@@ -3151,7 +3187,14 @@ pub struct UnifiedEvaluatorMetrics {
     pub cancelled_tasks: AtomicU64,
     pub waves_submitted: AtomicU64,
     pub packed_waves: AtomicU64,
+    pub seat_template_hits_total: AtomicU64,
+    pub seat_template_cold_misses_total: AtomicU64,
+    pub r3a_all_revert_seats_total: AtomicU64,
+    pub r3a_session_reused_total: AtomicU64,
     pub records: Mutex<Vec<UnifiedEvalRecord>>,
+    /// Bounded ring (`<= 4,096` entries) of monotonic per-frame causal stage timings (`C12.1`),
+    /// paired with live [`mev_contracts::CausalStageTelemetry`] emission.
+    stage_timings: Mutex<VecDeque<EvaluatorStageTimingRecord>>,
     signed_tx_hashes_by_task_id: Mutex<HashMap<u64, B256>>,
     onchain_win_receipts_by_task_id: Mutex<HashMap<u64, OnchainWinReceiptProof>>,
     wide_cap_replays_by_task_id: Mutex<HashMap<u64, WideCapReplayMeasurement>>,
@@ -3163,6 +3206,28 @@ impl UnifiedEvaluatorMetrics {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Returns a snapshot of recent per-frame monotonic stage timings (bounded to 4,096 entries).
+    pub fn snapshot_stage_timings(&self) -> Vec<EvaluatorStageTimingRecord> {
+        self.stage_timings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn push_stage_timing(&self, rec: EvaluatorStageTimingRecord) {
+        const MAX_STAGE_TIMING_RING: usize = 4_096;
+        let mut ring = self
+            .stage_timings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while ring.len() >= MAX_STAGE_TIMING_RING {
+            ring.pop_front();
+        }
+        ring.push_back(rec);
     }
 
     /// Records the real signed tx hash returned by `WaveSink` for `task_id` (`G-02`).
@@ -3703,8 +3768,8 @@ pub struct UnifiedOpportunityEvaluator {
     telemetry_sink: Option<Arc<UnifiedTelemetrySink>>,
     r2_quote_provider: Option<Arc<dyn FrameR2QuoteProvider>>,
     cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>>,
-    pre_sizing_seeder: Option<Arc<dyn PreSizingStateSeeder>>,
     claim_provider: Option<Arc<dyn ClaimOpportunityProvider>>,
+    external_warmup_cache_attached: bool,
     enum_table_cache: Mutex<HashMap<EnumTableCacheKey, Arc<UnifiedEnumTable>>>,
     enum_table_inflight: Mutex<HashMap<EnumTableCacheKey, EnumTableInflightSlot>>,
     enum_table_builds_total: AtomicU64,
@@ -3713,6 +3778,8 @@ pub struct UnifiedOpportunityEvaluator {
     seat_template_cache: Arc<RwLock<SeatTemplateCacheMap>>,
     seat_template_inflight: Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>,
     seat_template_compiles_total: AtomicU64,
+    /// Tracks the last block hash evaluated to flag first-frame post-cutover template cold misses.
+    last_observed_eval_block_hash: RwLock<Option<B256>>,
     /// Dedicated monotonic sync guard `(block_number, block_hash, graph_generation)` (`P0-5`, `P1-04`).
     /// Held ACROSS check -> `compiler.replace_token_valuation_ratios(&ratios)` -> key update so
     /// concurrent older-block/generation tasks can NEVER regress newer valuation ratios in `compiler`.
@@ -3776,8 +3843,8 @@ impl UnifiedOpportunityEvaluator {
             telemetry_sink: None,
             r2_quote_provider: None,
             cold_probe_compiler: None,
-            pre_sizing_seeder: None,
             claim_provider: None,
+            external_warmup_cache_attached: false,
             enum_table_cache: Mutex::new(HashMap::new()),
             enum_table_inflight: Mutex::new(HashMap::new()),
             enum_table_builds_total: AtomicU64::new(0),
@@ -3786,6 +3853,7 @@ impl UnifiedOpportunityEvaluator {
             seat_template_cache: Arc::new(RwLock::new(HashMap::new())),
             seat_template_inflight: Mutex::new(HashMap::new()),
             seat_template_compiles_total: AtomicU64::new(0),
+            last_observed_eval_block_hash: RwLock::new(None),
             last_synced_marks_key: Mutex::new(None),
             block_token_marks_cache: RwLock::new(HashMap::new()),
             incumbent_routes: RwLock::new(HashMap::new()),
@@ -3828,11 +3896,6 @@ impl UnifiedOpportunityEvaluator {
         self
     }
 
-    pub fn with_pre_sizing_seeder(mut self, seeder: Arc<dyn PreSizingStateSeeder>) -> Self {
-        self.pre_sizing_seeder = Some(seeder);
-        self
-    }
-
     pub fn with_claim_provider(mut self, provider: Arc<dyn ClaimOpportunityProvider>) -> Self {
         self.claim_provider = Some(provider);
         self
@@ -3843,7 +3906,37 @@ impl UnifiedOpportunityEvaluator {
         cache: Arc<RwLock<SeatTemplateCacheMap>>,
     ) -> Self {
         self.seat_template_cache = cache;
+        self.external_warmup_cache_attached = true;
         self
+    }
+
+    /// Fail-closed discipline guard (`C12.1`): in `ReplayDiscipline::LiveEquivalent`, hard-rejects
+    /// ANY precomputed or synthetic offline shortcut (`RecordedFrameR2Provider` / injected
+    /// `FrameR2QuoteProvider`, `warmup_evaluator` shared seat cache, or
+    /// `insert_precomputed_enum_table`).
+    pub fn validate_replay_discipline(&self) -> Result<(), String> {
+        if self.config.replay_discipline != ReplayDiscipline::LiveEquivalent {
+            return Ok(());
+        }
+        if self.r2_quote_provider.is_some() {
+            return Err(
+                "live_equivalent_replay_forbidden: injected FrameR2QuoteProvider / RecordedFrameR2Provider is forbidden in LiveEquivalent discipline (must execute real R2ProbeExecutor)"
+                    .to_string(),
+            );
+        }
+        if self.has_precomputed_tables.load(Ordering::Acquire) {
+            return Err(
+                "live_equivalent_replay_forbidden: insert_precomputed_enum_table is forbidden in LiveEquivalent discipline"
+                    .to_string(),
+            );
+        }
+        if self.external_warmup_cache_attached {
+            return Err(
+                "live_equivalent_replay_forbidden: external pre-warmed seat_template_cache (warmup_evaluator) is forbidden in LiveEquivalent discipline"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn seat_template_cache(&self) -> Arc<RwLock<SeatTemplateCacheMap>> {
@@ -3919,6 +4012,23 @@ impl UnifiedOpportunityEvaluator {
             .unwrap_or_else(|p| p.into_inner())
             .insert(block_number, table);
         self.has_precomputed_tables.store(true, Ordering::Release);
+    }
+
+    /// Checked variant of [`Self::insert_precomputed_enum_table`] that immediately rejects
+    /// precomputed enum table injection under `ReplayDiscipline::LiveEquivalent` (`C12.1`).
+    pub fn try_insert_precomputed_enum_table(
+        &self,
+        block_number: u64,
+        table: Arc<UnifiedEnumTable>,
+    ) -> Result<(), String> {
+        if self.config.replay_discipline == ReplayDiscipline::LiveEquivalent {
+            return Err(
+                "live_equivalent_replay_forbidden: insert_precomputed_enum_table is forbidden in LiveEquivalent discipline"
+                    .to_string(),
+            );
+        }
+        self.insert_precomputed_enum_table(block_number, table);
+        Ok(())
     }
 
     pub fn config(&self) -> &UnifiedEvaluatorConfig {
@@ -5614,6 +5724,72 @@ impl UnifiedOpportunityEvaluator {
         is_state_stream: bool,
         require_non_empty_pinned_venues: bool,
     ) -> Result<WaveDisposition, String> {
+        self.submit_and_record_settled_wave_with_causal(
+            ctx,
+            winner,
+            submission_ctx,
+            task_id,
+            trace_id,
+            parent_block,
+            parent_block_hash,
+            stream_name,
+            connection_epoch,
+            seq,
+            venues_count,
+            slots_count,
+            received_at_ms,
+            eval_started_at_ms,
+            r2_ms,
+            enum_ms,
+            r3a_ms,
+            r3a_build_ms,
+            r2_probed_count,
+            r2_cap_hits,
+            r2_cache_hit,
+            r2_wit_hit,
+            cycles_evaluated,
+            r3a_trials,
+            recording_facts,
+            is_state_stream,
+            require_non_empty_pinned_venues,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_and_record_settled_wave_with_causal(
+        &self,
+        ctx: &OpportunityEvalContext<'_>,
+        winner: &SettledWaveResult,
+        submission_ctx: &SubmissionContext,
+        task_id: u64,
+        trace_id: i64,
+        parent_block: u64,
+        parent_block_hash: B256,
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+        venues_count: u32,
+        slots_count: u32,
+        received_at_ms: u64,
+        eval_started_at_ms: u64,
+        r2_ms: f64,
+        enum_ms: f64,
+        r3a_ms: f64,
+        r3a_build_ms: f64,
+        r2_probed_count: usize,
+        r2_cap_hits: usize,
+        r2_cache_hit: u32,
+        r2_wit_hit: u32,
+        cycles_evaluated: usize,
+        r3a_trials: usize,
+        recording_facts: RecordedEvaluationFacts,
+        is_state_stream: bool,
+        require_non_empty_pinned_venues: bool,
+        eval_mono_start: Option<Instant>,
+        causal: Option<&CausalStageTelemetry>,
+    ) -> Result<WaveDisposition, String> {
         // P0-09 final belt-and-suspenders guard: NEVER submit a State-Stream wave that relies on
         // active quotes / venue provenance with empty `pinned_venue_versions`!
         if is_state_stream
@@ -5741,21 +5917,52 @@ impl UnifiedOpportunityEvaluator {
                     edge_ids: winner.wave_candidate.edge_ids.clone(),
                     eval_ms: total_ms,
                 };
-                let _ = sink.stage_profitable_frame_for_disposition(PendingProfitableFrame {
-                    trace_id,
-                    stream_name: stream_name.to_string(),
-                    connection_epoch,
-                    seq,
-                    target_block: winner.wave_candidate.target_block,
-                    parent_block,
-                    parent_block_hash: format!("{parent_block_hash:#x}"),
-                    is_hot_frame: true,
-                    used_frozen_closure: true,
-                    log_record: log_rec,
-                    recording_facts,
-                    callback_emit_to_ts_enter_ms: Some(0),
-                    shadow_record: Some(shadow),
+                let finalized_causal = causal.map(|base| {
+                    let mut c = base.clone();
+                    if let Some(t0) = eval_mono_start {
+                        let wall_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        c.wall_time_us = wall_us;
+                        c.useful_work_us = wall_us;
+                        c.cancel_waste_us = 0;
+                    }
+                    let ready_ms = disp
+                        .first_wave_ready_at_ms
+                        .unwrap_or_else(|| ctx.clock.now_unix_ms());
+                    c.e2e_us = Some(ready_ms.saturating_sub(received_at_ms).saturating_mul(1_000));
+                    c.rss_kb = process_rss_kb();
+                    c.eval_records_len = Some(
+                        if ctx.entry_mode == EntryMode::Live
+                            || self.config.retain_eval_records_cap == Some(0)
+                        {
+                            0
+                        } else {
+                            self.metrics
+                                .records
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .len() as u64
+                        },
+                    );
+                    c
                 });
+                let _ = sink.stage_profitable_frame_for_disposition_with_causal(
+                    PendingProfitableFrame {
+                        trace_id,
+                        stream_name: stream_name.to_string(),
+                        connection_epoch,
+                        seq,
+                        target_block: winner.wave_candidate.target_block,
+                        parent_block,
+                        parent_block_hash: format!("{parent_block_hash:#x}"),
+                        is_hot_frame: true,
+                        used_frozen_closure: true,
+                        log_record: log_rec,
+                        recording_facts,
+                        callback_emit_to_ts_enter_ms: Some(0),
+                        shadow_record: Some(shadow),
+                    },
+                    finalized_causal.as_ref(),
+                );
             }
         }
 
@@ -5807,6 +6014,7 @@ impl UnifiedOpportunityEvaluator {
         r3a_trials: usize,
         recording_facts: RecordedEvaluationFacts,
         clock: &dyn RuntimeClock,
+        causal: Option<&CausalStageTelemetry>,
     ) {
         let Some(ref sink) = self.telemetry_sink else {
             return;
@@ -5824,7 +6032,8 @@ impl UnifiedOpportunityEvaluator {
         } else {
             u32::try_from(cycles).unwrap_or(u32::MAX)
         };
-        let _ = sink.record_state_stream_frame_complete(&FrameCompletionRecord {
+        let _ = sink.record_completed_frame_with_causal(
+            &FrameCompletionRecord {
             trace_id,
             stream_name: stream_name.to_string(),
             connection_epoch,
@@ -5870,7 +6079,9 @@ impl UnifiedOpportunityEvaluator {
             disposition: None,
             callback_emit_to_ts_enter_ms: None,
             shadow_record: None,
-        });
+        },
+        causal,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6231,6 +6442,46 @@ impl UnifiedOpportunityEvaluator {
         task: &OpportunityTask,
         ctx: &OpportunityEvalContext<'_>,
     ) -> Result<(OpportunityEvalOutcome, UnifiedEvalRecord), String> {
+        // C12.1: Fail closed immediately if `LiveEquivalent` replay has any forbidden shortcut
+        // (`RecordedFrameR2Provider`, `warmup_evaluator` cache, or `insert_precomputed_enum_table`).
+        self.validate_replay_discipline()?;
+        let eval_mono_start = Instant::now();
+        let mut causal = CausalStageTelemetry::default();
+        let finalize_causal = |base: &CausalStageTelemetry,
+                               rec_ms: u64,
+                               outcome: StateStreamEvalOutcome|
+         -> CausalStageTelemetry {
+            let mut c = base.clone();
+            let wall_us = u64::try_from(eval_mono_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            c.wall_time_us = wall_us;
+            if matches!(
+                outcome,
+                StateStreamEvalOutcome::Preempted | StateStreamEvalOutcome::DeadlineOrAborted
+            ) {
+                c.cancel_waste_us = wall_us;
+                c.useful_work_us = 0;
+            } else {
+                c.useful_work_us = wall_us;
+                c.cancel_waste_us = 0;
+            }
+            let done_ms = ctx.clock.now_unix_ms();
+            c.e2e_us = Some(done_ms.saturating_sub(rec_ms).saturating_mul(1_000));
+            c.rss_kb = process_rss_kb();
+            c.eval_records_len = Some(
+                if ctx.entry_mode == EntryMode::Live
+                    || self.config.retain_eval_records_cap == Some(0)
+                {
+                    0
+                } else {
+                    self.metrics
+                        .records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len() as u64
+                },
+            );
+            c
+        };
         self.metrics.total_tasks.fetch_add(1, Ordering::Relaxed);
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed) as i64;
 
@@ -6290,7 +6541,7 @@ impl UnifiedOpportunityEvaluator {
             .target_block
             .unwrap_or_else(|| bundle.snapshot.block_number.saturating_add(1));
         let (frame_venues_count, frame_slots_count) = Self::frame_venue_and_slot_counts(frame_opt);
-        let (received_at_ms, eval_started_at_ms, mut quote_expiry_ms, mut frame_deadline_ms) =
+        let (received_at_ms, eval_started_at_ms, quote_expiry_ms, frame_deadline_ms) =
             match self.effective_timestamps(task.received_at_ms, frame_opt, ctx.entry_mode, ctx.clock)
             {
                 Ok(ts) => ts,
@@ -6303,6 +6554,15 @@ impl UnifiedOpportunityEvaluator {
                         .max(early_received)
                         .min(now_ms);
                     if is_state_stream {
+                        let mut early_causal = causal.clone();
+                        early_causal.admission_wait_us = now_ms
+                            .saturating_sub(early_queued)
+                            .saturating_mul(1_000);
+                        let fin = finalize_causal(
+                            &early_causal,
+                            early_received,
+                            StateStreamEvalOutcome::DeadlineOrAborted,
+                        );
                         self.emit_non_profitable_state_stream_completion(
                             trace_id,
                             &stream_name,
@@ -6330,6 +6590,7 @@ impl UnifiedOpportunityEvaluator {
                             0,
                             empty_recording_facts(),
                             ctx.clock,
+                            Some(&fin),
                         );
                     }
                     let rec = UnifiedEvalRecord {
@@ -6371,6 +6632,19 @@ impl UnifiedOpportunityEvaluator {
             .effective_task_enqueued_at_ms(task)
             .max(received_at_ms)
             .min(eval_started_at_ms);
+        causal.admission_wait_us = eval_started_at_ms
+            .saturating_sub(queued_at_ms)
+            .saturating_mul(1_000);
+        // Unix-epoch-anchored monotonic ns sharing the exact clock domain of `S0_INGRESS`
+        // and `first_wave_ready_at_ms` under SystemClock, VirtualClock, and RebasedWall1xClock!
+        let stage_base_unix_ns = eval_started_at_ms
+            .max(received_at_ms)
+            .saturating_mul(1_000_000);
+        let stage_now_ns = || -> u64 {
+            stage_base_unix_ns.saturating_add(
+                u64::try_from(eval_mono_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            )
+        };
 
         // Emit frame ingress telemetry on `UnifiedTelemetrySink` when handling State-Stream frames
         // (zero deep `StreamFrameSnapshot::clone()` on the hot ingress path).
@@ -6396,6 +6670,7 @@ impl UnifiedOpportunityEvaluator {
                 StateStreamEvalOutcome::DeadlineOrAborted
             };
             if is_state_stream {
+                let fin = finalize_causal(&causal, received_at_ms, cancel_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -6423,6 +6698,7 @@ impl UnifiedOpportunityEvaluator {
                     0,
                     empty_recording_facts(),
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -6518,6 +6794,7 @@ impl UnifiedOpportunityEvaluator {
                         StateStreamEvalOutcome::DeadlineOrAborted
                     };
                     if is_state_stream {
+                        let fin = finalize_causal(&causal, received_at_ms, cancel_ss_outcome);
                         self.emit_non_profitable_state_stream_completion(
                             trace_id,
                             &stream_name,
@@ -6545,6 +6822,7 @@ impl UnifiedOpportunityEvaluator {
                             0,
                             empty_recording_facts(),
                             ctx.clock,
+                            Some(&fin),
                         );
                     }
                     let rec = UnifiedEvalRecord {
@@ -6584,6 +6862,11 @@ impl UnifiedOpportunityEvaluator {
         };
         if table.edge_count() == 0 {
             if is_state_stream {
+                let fin = finalize_causal(
+                    &causal,
+                    received_at_ms,
+                    StateStreamEvalOutcome::NoOverlayCycles,
+                );
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -6611,6 +6894,7 @@ impl UnifiedOpportunityEvaluator {
                     0,
                     empty_recording_facts(),
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -6653,6 +6937,9 @@ impl UnifiedOpportunityEvaluator {
         //   (NEVER falling back to cold BlockScan when victim reverts or touches 0 known edges!);
         // - BlockScan: full base-table scan.
         let r2_t0 = ctx.clock.now_unix_ms();
+        let r2_start_ns = Some(stage_now_ns());
+        let r2_acc_before = self.revm_core.r2_accounting_totals();
+        let mut r2_parse_diff_us = 0u64;
         let is_victim_backrun = matches!(
             task.source,
             OpportunitySource::PublicMempool
@@ -6665,11 +6952,14 @@ impl UnifiedOpportunityEvaluator {
             // (`GuardedOverlayStore::cached_state_diff`, ~10ns), falling back to a single parse
             // only if evicted/absent, and pass it directly into cancellable R2 probes +
             // `effective_state_diff` (NEVER self-merge duplicate `task.state_diff_overlay`!).
+            let parse_t0 = Instant::now();
             let frame_state_diff_arc = ctx
                 .r2_overlay
                 .overlay_store()
                 .cached_state_diff(&frame.stream_name, frame.connection_epoch, frame.seq)
                 .unwrap_or_else(|| Arc::new(parse_canonical_hex_diff(&frame.merged_state_diff)));
+            r2_parse_diff_us =
+                u64::try_from(parse_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             let b = if let Some(ref provider) = self.r2_quote_provider {
                 provider.resolve_frame_r2_quotes(&bundle, frame, &table, ctx)?
             } else {
@@ -6750,6 +7040,29 @@ impl UnifiedOpportunityEvaluator {
             (FrameR2QuoteBundle::default(), sd)
         };
         let r2_ms = ctx.clock.now_unix_ms().saturating_sub(r2_t0) as f64;
+        let r2_end_ns = Some(stage_now_ns());
+        let r2_acc_after = self.revm_core.r2_accounting_totals();
+        causal.r2_start_ns = r2_start_ns;
+        causal.r2_end_ns = r2_end_ns;
+        causal.r2_parse_diff_us = r2_parse_diff_us;
+        causal.r2_missing_probes = u32::try_from(
+            r2_bundle
+                .r2_quote_facts
+                .iter()
+                .filter(|q| q.reason.as_deref() == Some("missing_preregistered_probe_spec"))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        causal.r2_cpu_time_us = r2_acc_after
+            .cpu_time_us
+            .saturating_sub(r2_acc_before.cpu_time_us);
+        causal.r2_tx_open_count = r2_acc_after
+            .tx_open_count
+            .saturating_sub(r2_acc_before.tx_open_count);
+        causal.r2_tx_open_us = r2_acc_after
+            .tx_open_us
+            .saturating_sub(r2_acc_before.tx_open_us);
+        causal.cpu_time_us = causal.r2_cpu_time_us;
         if r2_bundle.r2_cancelled {
             let now_ms = ctx.clock.now_unix_ms();
             let r2_cancel_ss_outcome = if now_ms < frame_deadline_ms {
@@ -6758,6 +7071,7 @@ impl UnifiedOpportunityEvaluator {
                 StateStreamEvalOutcome::DeadlineOrAborted
             };
             if is_state_stream {
+                let fin = finalize_causal(&causal, received_at_ms, r2_cancel_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -6788,6 +7102,7 @@ impl UnifiedOpportunityEvaluator {
                         ..empty_recording_facts()
                     },
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -6849,6 +7164,7 @@ impl UnifiedOpportunityEvaluator {
 
         // Step 3: Build `FrameOverlayLayer` and enumerate via `UnifiedSeedPlanner` + `UnifiedEnumKernel`!
         let enum_t0 = ctx.clock.now_unix_ms();
+        let enum_start_ns = Some(stage_now_ns());
         let effective_enum_budget_ms = if task.source == OpportunitySource::BlockScan {
             self.config
                 .block_scan_enum_budget_ms
@@ -6862,12 +7178,13 @@ impl UnifiedOpportunityEvaluator {
         let funding_ids = table.funding_token_ids(&self.config.funding_tokens);
         let funding_empty = funding_ids.is_empty();
 
-        let (cycles, active_quote_map, effective_disabled, frame_extra_marks) =
+        let (cycles, active_quote_map, effective_disabled, frame_extra_marks, enum_overlay_us, enum_timed_out) =
             if is_state_stream
                 || is_victim_backrun
                 || !r2_bundle.active_quotes.is_empty()
                 || !r2_bundle.passive_quotes.is_empty()
             {
+            let ov_t0 = Instant::now();
             let ov = table.build_frame_overlay(&FrameOverlayInput {
                 active_quotes: r2_bundle.active_quotes.clone(),
                 passive_quotes: r2_bundle.passive_quotes.clone(),
@@ -6879,6 +7196,7 @@ impl UnifiedOpportunityEvaluator {
                 raw_disabled_edge_ids: r2_bundle.raw_disabled_edge_ids.clone(),
                 include_execution_resources: false,
             })?;
+            let ov_us = u64::try_from(ov_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             let required_role_mask = if !r2_bundle.active_quotes.is_empty() {
                 1
             } else {
@@ -6909,6 +7227,8 @@ impl UnifiedOpportunityEvaluator {
                     clock: Some(ctx.clock),
                 },
             )?;
+            let timed_out = (enum_res.cancelled && !task.cancel_token.load(Ordering::Acquire))
+                || ctx.clock.now_unix_ms() >= enum_deadline_ms;
             let mut active_map = HashMap::with_capacity(ov.admitted_edges.len());
             for adm in &ov.admitted_edges {
                 active_map.insert(adm.edge_id.clone(), (adm.amount_in, adm.amount_out));
@@ -6918,6 +7238,8 @@ impl UnifiedOpportunityEvaluator {
                 active_map,
                 ov.effective_disabled,
                 ov.extra_marks,
+                ov_us,
+                timed_out,
             )
         } else {
             let enum_res = UnifiedEnumKernel::enumerate(
@@ -6941,14 +7263,23 @@ impl UnifiedOpportunityEvaluator {
                     clock: Some(ctx.clock),
                 },
             )?;
+            let timed_out = (enum_res.cancelled && !task.cancel_token.load(Ordering::Acquire))
+                || ctx.clock.now_unix_ms() >= enum_deadline_ms;
             (
                 enum_res.cycles,
                 HashMap::new(),
                 BTreeSet::new(),
                 BTreeMap::new(),
+                0u64,
+                timed_out,
             )
         };
         let enum_ms = ctx.clock.now_unix_ms().saturating_sub(enum_t0) as f64;
+        let enum_end_ns = Some(stage_now_ns());
+        causal.enum_start_ns = enum_start_ns;
+        causal.enum_end_ns = enum_end_ns;
+        causal.enum_overlay_us = enum_overlay_us;
+        causal.enum_timed_out = enum_timed_out;
         let enum_cycles_found = cycles.len();
 
         if cycles.is_empty() {
@@ -6964,6 +7295,7 @@ impl UnifiedOpportunityEvaluator {
                 StateStreamEvalOutcome::NoOverlayCycles
             };
             if is_state_stream {
+                let fin = finalize_causal(&causal, received_at_ms, empty_enum_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -6998,6 +7330,7 @@ impl UnifiedOpportunityEvaluator {
                         ..empty_recording_facts()
                     },
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -7113,6 +7446,11 @@ impl UnifiedOpportunityEvaluator {
                 "no_route_compiler"
             };
             if is_state_stream {
+                let fin = finalize_causal(
+                    &causal,
+                    received_at_ms,
+                    StateStreamEvalOutcome::NoOverlayCycles,
+                );
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -7144,6 +7482,7 @@ impl UnifiedOpportunityEvaluator {
                         ..empty_recording_facts()
                     },
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -7181,9 +7520,13 @@ impl UnifiedOpportunityEvaluator {
         }
 
         // Step 5: Compile selected seats via `BackrunRouteCompiler` + `CycleTemplateCache`,
-        // build R-12 clean `r3a_overrides`, optionally demand-seed offline SQLite state, and run
-        // unified `SizingEngine::size_and_settle` (`6-pt coarse + 4-pt fine + whale + 0x16 + 0x17`)!
-        let mut r3a_t0 = ctx.clock.now_unix_ms();
+        // build R-12 clean `r3a_overrides`, and run unified `SizingEngine::size_and_settle`
+        // (`6-pt coarse + 4-pt fine + whale + 0x16 + 0x17`) directly over `StateDb` (MDBX or
+        // native offline SQLite backend — ZERO `PreSizingStateSeeder` glue)!
+        let r3a_t0 = ctx.clock.now_unix_ms();
+        let r3a_start_ns = Some(stage_now_ns());
+        let r3a_acc_before = self.revm_core.r3a_accounting_totals();
+        causal.r3a_start_ns = r3a_start_ns;
         let Some(compiler) = self.route_compiler.as_ref() else {
             return Err("internal: missing route_compiler".to_string());
         };
@@ -7218,31 +7561,6 @@ impl UnifiedOpportunityEvaluator {
         let exec_weth_slot = weth_balance_slot(self.config.executor_address);
 
         let mut sizing_cycles: Vec<SizingCycleInput> = Vec::with_capacity(selected_seats.len());
-        let mut seed_inputs: Vec<WireMdbxDirtyEdgeInput> = Vec::new();
-        let mut seed_addresses: BTreeSet<Address> = BTreeSet::from([
-            self.config.executor_address,
-            self.config.owner_address,
-            self.config.weth_address,
-        ]);
-
-        // Add WETH.balanceOf(executor) seed input when offline SQLite seeder is attached.
-        if self.pre_sizing_seeder.is_some() {
-            let mut bal_of_cd = vec![0x70, 0xa0, 0x82, 0x31];
-            bal_of_cd.extend_from_slice(&[0u8; 12]);
-            bal_of_cd.extend_from_slice(self.config.executor_address.as_slice());
-            seed_inputs.push(WireMdbxDirtyEdgeInput {
-                id: Some("weth-bal-seed".to_string()),
-                from: self.config.owner_address,
-                to: self.config.weth_address,
-                data: Bytes::from(bal_of_cd),
-                value: U256::ZERO,
-                gas_limit: 200_000,
-                gas_price: Some(target_env.base_fee_per_gas),
-                recorder: None,
-                recorder_code_bundle_id: None,
-                extra_overrides: Vec::new(),
-            });
-        }
 
         // P1-04 / C10 P0-1: Fast O(deg(flash_tok)) lookup via `table.compiled_static().all_out()`
         // selecting the best direct `token -> WETH` conversion tail edge for non-WETH cycles using
@@ -7365,6 +7683,24 @@ impl UnifiedOpportunityEvaluator {
             };
 
         let seat_build_t0 = ctx.clock.now_unix_ms();
+        let seat_build_mono_t0 = Instant::now();
+        let is_first_frame_after_cutover = {
+            let cur = *self
+                .last_observed_eval_block_hash
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if cur != Some(bundle.snapshot.block_hash) {
+                let mut w = self
+                    .last_observed_eval_block_hash
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let changed = *w != Some(bundle.snapshot.block_hash);
+                *w = Some(bundle.snapshot.block_hash);
+                changed
+            } else {
+                false
+            }
+        };
         // C11 Lazy `WaveDependencyVersions` Materialization: check frame metadata & capture
         // tracker version snapshot ONCE under a single read lock, validate all 28 seats in memory
         // (zero `format!` / `BTreeMap<String, u64>` churn), and materialize string maps lazily
@@ -7377,10 +7713,8 @@ impl UnifiedOpportunityEvaluator {
         let mut lazy_seat_dep_plans: Vec<Option<LazySeatDepPlan>> =
             vec![None; selected_seats.len()];
         let mut dep_reject_reason: Option<&'static str> = None;
-        // C12.0 Zero-Dual-Track: BOTH Live MDBX AND Offline Replay (`pre_sizing_seeder.is_some()`)
-        // execute the EXACT SAME single `seat_template_cache` + `compile_or_coalesce_seat_template`
-        // path! When `pre_sizing_seeder.is_some()`, step (3) populates `seed_addresses` &
-        // `seed_inputs` directly from `cached_tpl.patch_for_amount(...)`.
+        // C12.1: Live MDBX and native Offline SQLite `StateDb` execute the EXACT SAME single
+        // `seat_template_cache` + `compile_or_coalesce_seat_template` path with ZERO seeder glue!
         //
         // 0) Resolve per-seat `resolved_tail_edge_id` using this frame's valid candidates (fast
         //    O(deg) lookup) BEFORE touching `seat_template_cache` so cross-stream PropAMM tails
@@ -7435,6 +7769,7 @@ impl UnifiedOpportunityEvaluator {
         let mut resolved_seats: Vec<Option<SeatTemplateCacheEntry>> =
             vec![None; selected_seats.len()];
         let mut cold_miss_indices: Vec<usize> = Vec::new();
+        let mut tpl_hit_count = 0u32;
         {
             let sc = self
                 .seat_template_cache
@@ -7449,12 +7784,20 @@ impl UnifiedOpportunityEvaluator {
                         .is_some_and(|tid| effective_disabled.contains(tid));
                     if !tail_disabled {
                         resolved_seats[seat_idx] = Some(Some(hit.clone()));
+                        tpl_hit_count = tpl_hit_count.saturating_add(1);
                     }
                 } else {
                     cold_miss_indices.push(seat_idx);
                 }
             }
         }
+        let tpl_cold_miss_count = u32::try_from(cold_miss_indices.len()).unwrap_or(u32::MAX);
+        self.metrics
+            .seat_template_hits_total
+            .fetch_add(u64::from(tpl_hit_count), Ordering::Relaxed);
+        self.metrics
+            .seat_template_cold_misses_total
+            .fetch_add(u64::from(tpl_cold_miss_count), Ordering::Relaxed);
 
         // 2) Compile cold misses with per-seat single-flight (`seat_template_inflight`),
         //    fanning out in parallel on `shared_hot_pool()` whenever `>= 2` cold misses exist!
@@ -7573,63 +7916,6 @@ impl UnifiedOpportunityEvaluator {
             {
                 continue;
             }
-            if self.pre_sizing_seeder.is_some() {
-                if cached_tpl.profit_token != self.config.weth_address {
-                    let mut p_bal_cd = vec![0x70, 0xa0, 0x82, 0x31];
-                    p_bal_cd.extend_from_slice(&[0u8; 12]);
-                    p_bal_cd.extend_from_slice(self.config.executor_address.as_slice());
-                    seed_inputs.push(WireMdbxDirtyEdgeInput {
-                        id: Some(format!("tok-bal-{:#x}", cached_tpl.profit_token)),
-                        from: self.config.owner_address,
-                        to: cached_tpl.profit_token,
-                        data: Bytes::from(p_bal_cd),
-                        value: U256::ZERO,
-                        gas_limit: 200_000,
-                        gas_price: Some(target_env.base_fee_per_gas),
-                        recorder: None,
-                        recorder_code_bundle_id: None,
-                        extra_overrides: Vec::new(),
-                    });
-                    seed_addresses.insert(cached_tpl.profit_token);
-                }
-                for eid in seat
-                    .edge_ids
-                    .iter()
-                    .chain(cached_tpl.tail_conversion_edge_id.iter())
-                {
-                    if let Some(&eidx) =
-                        bundle.snapshot.static_topology.edge_index_by_id.get(eid)
-                    {
-                        let rec = &bundle.snapshot.static_topology.edges[eidx];
-                        seed_addresses.insert(rec.pool_address);
-                        seed_addresses.insert(rec.token_in);
-                        seed_addresses.insert(rec.token_out);
-                    }
-                }
-                let seed_amts: Vec<U256> = match &seat_custom_coarse_u256 {
-                    Some(v) => v.clone(),
-                    None => COARSE_WETH_AMOUNTS_WEI
-                        .iter()
-                        .map(|&a| U256::from(a))
-                        .collect(),
-                };
-                for amt in &seed_amts {
-                    if let Some(cd) = cached_tpl.patch_for_amount(*amt, None) {
-                        seed_inputs.push(WireMdbxDirtyEdgeInput {
-                            id: Some(format!("s{seat_idx}-{amt}")),
-                            from: self.config.owner_address,
-                            to: self.config.executor_address,
-                            data: Bytes::from(cd),
-                            value: U256::ZERO,
-                            gas_limit: self.config.default_gas_limit,
-                            gas_price: Some(target_env.base_fee_per_gas),
-                            recorder: None,
-                            recorder_code_bundle_id: None,
-                            extra_overrides: Vec::new(),
-                        });
-                    }
-                }
-            }
             let pack_res = collect_seat_pack_resources(
                 &seat.edge_ids,
                 cached_tpl.tail_conversion_edge_id.as_deref(),
@@ -7669,9 +7955,15 @@ impl UnifiedOpportunityEvaluator {
             });
         }
         let seat_template_build_ms = ctx.clock.now_unix_ms().saturating_sub(seat_build_t0) as f64;
+        let tpl_build_us = u64::try_from(seat_build_mono_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        causal.tpl_hit = tpl_hit_count;
+        causal.tpl_cold_miss = tpl_cold_miss_count;
+        causal.tpl_build_us = tpl_build_us;
+        causal.post_cutover_cold_miss = is_first_frame_after_cutover && tpl_cold_miss_count > 0;
 
         if sizing_cycles.is_empty() {
             let r3a_ms = ctx.clock.now_unix_ms().saturating_sub(r3a_t0) as f64;
+            causal.r3a_end_ns = Some(stage_now_ns());
             if task.cancel_token.load(Ordering::Acquire) {
                 self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
                 let cancel_ss_outcome = if ctx.clock.now_unix_ms() < frame_deadline_ms {
@@ -7680,6 +7972,7 @@ impl UnifiedOpportunityEvaluator {
                     StateStreamEvalOutcome::DeadlineOrAborted
                 };
                 if is_state_stream {
+                    let fin = finalize_causal(&causal, received_at_ms, cancel_ss_outcome);
                     self.emit_non_profitable_state_stream_completion(
                         trace_id,
                         &stream_name,
@@ -7711,6 +8004,7 @@ impl UnifiedOpportunityEvaluator {
                             ..empty_recording_facts()
                         },
                         ctx.clock,
+                        Some(&fin),
                     );
                 }
                 let rec = UnifiedEvalRecord {
@@ -7753,6 +8047,7 @@ impl UnifiedOpportunityEvaluator {
                 StateStreamEvalOutcome::NoProfitableAmount
             };
             if is_state_stream {
+                let fin = finalize_causal(&causal, received_at_ms, empty_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -7784,6 +8079,7 @@ impl UnifiedOpportunityEvaluator {
                         ..empty_recording_facts()
                     },
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -7818,27 +8114,6 @@ impl UnifiedOpportunityEvaluator {
                 },
                 rec,
             ));
-        }
-
-        // Optional offline SQLite demand-seeding (0 Alchemy CU).
-        // Shift offline replay deadlines by SQLite disk-seeding duration so offline fixture I/O
-        // never prematurely trips the live evaluation deadline (no-op in live MDBX mode).
-        if let Some(ref seeder) = self.pre_sizing_seeder {
-            let seed_t0 = ctx.clock.now_unix_ms();
-            let addrs: Vec<Address> = seed_addresses.into_iter().collect();
-            seeder.seed_before_sizing(
-                bundle.snapshot.block_number,
-                bundle.snapshot.block_hash,
-                &target_env,
-                &r3a_overrides,
-                &self.revm_core,
-                &seed_inputs,
-                &addrs,
-            )?;
-            let seed_elapsed = ctx.clock.now_unix_ms().saturating_sub(seed_t0);
-            frame_deadline_ms = frame_deadline_ms.saturating_add(seed_elapsed);
-            quote_expiry_ms = quote_expiry_ms.saturating_add(seed_elapsed);
-            r3a_t0 = r3a_t0.saturating_add(seed_elapsed);
         }
 
         let sizing_req = SizingRequest {
@@ -7942,6 +8217,7 @@ impl UnifiedOpportunityEvaluator {
             r3a_session.as_ref(),
             ctx.clock,
         )?;
+        let r3a_end_ns = Some(stage_now_ns());
         // C11 Lazy `WaveDependencyVersions` Materialization: populate `BTreeMap<String, u64>`
         // ONLY for surviving `sizing.settlement_inputs` (`<= 4` seats instead of all 28!) from
         // the exact pre-R3a tracker snapshot (`0 wei` exact, R-07/R-08 exact!).
@@ -7964,6 +8240,12 @@ impl UnifiedOpportunityEvaluator {
                 }
             }
         }
+        let settle_mono_t0 = Instant::now();
+        let settle_start_ns = if sizing.cancelled || sizing.stale_tip || sizing.settlement_inputs.is_empty() {
+            None
+        } else {
+            Some(stage_now_ns())
+        };
         let settlement = if sizing.cancelled || sizing.stale_tip || sizing.settlement_inputs.is_empty()
         {
             None
@@ -7980,6 +8262,12 @@ impl UnifiedOpportunityEvaluator {
                     )?,
             )
         };
+        let settle_end_ns = settle_start_ns.map(|_| stage_now_ns());
+        let settle_us = if settle_start_ns.is_some() {
+            u64::try_from(settle_mono_t0.elapsed().as_micros()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
         let sized_settled = crate::sizing::SizeAndSettleOutcome { sizing, settlement };
         let r3a_ms = ctx.clock.now_unix_ms().saturating_sub(r3a_t0) as f64;
         let sized_cycle_count = sized_settled.sizing.cycles.len();
@@ -7989,6 +8277,83 @@ impl UnifiedOpportunityEvaluator {
             .iter()
             .map(|c| c.trials.len())
             .sum();
+        let r3a_all_revert_seats: u32 = sized_settled
+            .sizing
+            .cycles
+            .iter()
+            .filter(|c| {
+                let mut exec = 0usize;
+                let mut all_rev = true;
+                for t in &c.trials {
+                    if t.not_run || t.timed_out {
+                        continue;
+                    }
+                    exec += 1;
+                    if t.ok && t.status {
+                        all_rev = false;
+                        break;
+                    }
+                }
+                exec > 0 && all_rev
+            })
+            .count() as u32;
+        let r3a_session_reused: u32 = r3a_session
+            .as_ref()
+            .map(|s| s.reuse_count())
+            .unwrap_or(0);
+        let r3a_acc: BatchExecAccounting = if let Some(ref sess) = r3a_session {
+            sess.accounting_snapshot()
+        } else {
+            let after = self.revm_core.r3a_accounting_totals();
+            BatchExecAccounting {
+                cpu_time_us: after.cpu_time_us.saturating_sub(r3a_acc_before.cpu_time_us),
+                tx_open_count: after
+                    .tx_open_count
+                    .saturating_sub(r3a_acc_before.tx_open_count),
+                tx_open_us: after.tx_open_us.saturating_sub(r3a_acc_before.tx_open_us),
+            }
+        };
+        causal.r3a_end_ns = r3a_end_ns;
+        causal.settle_start_ns = settle_start_ns;
+        causal.settle_end_ns = settle_end_ns;
+        causal.settle_us = settle_us;
+        causal.r3a_cpu_time_us = r3a_acc.cpu_time_us;
+        causal.r3a_tx_open_count = r3a_acc.tx_open_count;
+        causal.r3a_tx_open_us = r3a_acc.tx_open_us;
+        causal.r3a_all_revert_seats = r3a_all_revert_seats;
+        causal.r3a_session_reused = r3a_session_reused;
+        // Strictly orthogonal thread CPU sum across R2 + R3a (NEVER mixed with wall time!).
+        causal.cpu_time_us = causal
+            .r2_cpu_time_us
+            .saturating_add(causal.r3a_cpu_time_us);
+        self.metrics
+            .r3a_all_revert_seats_total
+            .fetch_add(u64::from(r3a_all_revert_seats), Ordering::Relaxed);
+        self.metrics
+            .r3a_session_reused_total
+            .fetch_add(u64::from(r3a_session_reused), Ordering::Relaxed);
+        self.metrics.push_stage_timing(EvaluatorStageTimingRecord {
+            task_id: task.task_id,
+            stream_name: stream_name.clone(),
+            seq,
+            target_block,
+            r2_start_ns,
+            r2_end_ns,
+            enum_start_ns,
+            enum_end_ns,
+            r3a_start_ns,
+            r3a_end_ns,
+            settle_start_ns,
+            settle_end_ns,
+            tpl_hit: tpl_hit_count,
+            tpl_cold_miss: tpl_cold_miss_count,
+            tpl_build_us,
+            post_cutover_cold_miss: is_first_frame_after_cutover && tpl_cold_miss_count > 0,
+            r3a_all_revert_seats,
+            r3a_session_reused,
+            settle_us,
+            wall_time_us: u64::try_from(eval_mono_start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        });
 
         // B2: Collect R3a proven-positive edges vs all-reverting suspected edges for `SingleLegSelfHealer`.
         let sizing_cancelled = sized_settled.sizing.cancelled
@@ -8160,6 +8525,7 @@ impl UnifiedOpportunityEvaluator {
                 StateStreamEvalOutcome::DeadlineOrAborted
             };
             if is_state_stream {
+                let fin = finalize_causal(&causal, received_at_ms, sizing_cancel_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
                     trace_id,
                     &stream_name,
@@ -8187,6 +8553,7 @@ impl UnifiedOpportunityEvaluator {
                     total_r3a_trials,
                     recording_facts,
                     ctx.clock,
+                    Some(&fin),
                 );
             }
             let rec = UnifiedEvalRecord {
@@ -8251,7 +8618,7 @@ impl UnifiedOpportunityEvaluator {
                     || !r2_bundle.ownership.venue_keys_by_edge.is_empty()
             });
             let sub_ctx = Self::build_submission_context_for_task(task);
-            let disp = self.submit_and_record_settled_wave(
+            let disp = self.submit_and_record_settled_wave_with_causal(
                 ctx,
                 &winner,
                 &sub_ctx,
@@ -8279,6 +8646,8 @@ impl UnifiedOpportunityEvaluator {
                 recording_facts,
                 is_state_stream,
                 has_active_or_venue_provenance,
+                Some(eval_mono_start),
+                Some(&causal),
             )?;
             if !suspected_self_heal_edges.is_empty() {
                 let on_missing_probes: Option<crate::r2_overlay::MissingProbesCallback> =
@@ -8391,6 +8760,7 @@ impl UnifiedOpportunityEvaluator {
             StateStreamEvalOutcome::NoProfitableAmount
         };
         if is_state_stream {
+            let fin = finalize_causal(&causal, received_at_ms, ss_outcome);
             self.emit_non_profitable_state_stream_completion(
                 trace_id,
                 &stream_name,
@@ -8418,6 +8788,7 @@ impl UnifiedOpportunityEvaluator {
                 total_r3a_trials,
                 recording_facts,
                 ctx.clock,
+                Some(&fin),
             );
         }
         let outcome_label = match &settlement_reject_reason {
@@ -10791,6 +11162,7 @@ mod tests {
     /// `graph_generation` MUST abort cleanly with `stale_committed_bundle` — ZERO bundle splicing!
     #[test]
     fn test_p0_06_mismatched_committed_bundle_aborts_stale_zero_splicing() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_230_000_000);
         let tok_a = address!("8100000000000000000000000000000000000001");
         let pool_1 = address!("8100000000000000000000000000000000000011");
@@ -11326,6 +11698,7 @@ mod tests {
     #[test]
     fn test_p0_09_ttl_never_inflated_expired_rejected_and_missing_deps_fail_closed(
     ) -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let now_ms = 1_798_232_000_000u64;
         let clock = VirtualClock::new(now_ms);
         let tok_a = address!("8400000000000000000000000000000000000001");
@@ -12036,6 +12409,7 @@ mod tests {
     #[test]
     fn test_p1_04_same_height_reorg_clears_vanished_mark_and_exact_tail_ratio(
     ) -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = VirtualClock::new(1_798_234_000_000);
         let tok_x = address!("8700000000000000000000000000000000000001");
         let tok_y = address!("8700000000000000000000000000000000000002");
@@ -12477,6 +12851,7 @@ mod tests {
     #[test]
     fn test_p0_14_servo_nested_txs_populates_submission_context_identically_to_r1(
     ) -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let to1 = address!("1111111111111111111111111111111111111111");
         let to2 = address!("2222222222222222222222222222222222222222");
         let (_, raw1) = sign_eip1559_raw_tx(
@@ -13117,6 +13492,7 @@ mod tests {
     /// `winner.optimal_amount_in_raw` rather than erroneously duplicating `gross_profit_wei`.
     #[test]
     fn c63_shadow_record_logs_optimal_amount_in_raw_not_gross_profit() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = Arc::new(VirtualClock::new(1_798_340_042_000));
         let run_dir = std::env::temp_dir().join(format!(
             "mev_eval_c63_shadow_amt_{}",
@@ -13939,6 +14315,7 @@ mod tests {
     /// coalesce via single-flight `Condvar` -> `enum_table_build_count() == 1` and `Arc::ptr_eq == true`!
     #[test]
     fn c9_p0_1_single_flight_get_or_build_enum_table_4_concurrent_threads() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(2)?);
         let evaluator = Arc::new(UnifiedOpportunityEvaluator::new(
             UnifiedEvaluatorConfig {
@@ -17659,8 +18036,8 @@ mod tests {
 
     #[test]
     fn c12_0_recording_facts_real_flash_token() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         use mev_contracts::ShardedQuoteMap;
-        use std::sync::atomic::AtomicUsize;
 
         let clock = Arc::new(VirtualClock::new(1_798_500_000_000));
         let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
@@ -17930,40 +18307,10 @@ mod tests {
         tcfg.enable_flight_recorder_bin = false;
         let telemetry_sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
 
-        // Also attach a counting `PreSizingStateSeeder` to verify Zero-Dual-Track (#823):
-        // frame 2 on the same `(block_hash, graph_generation, edge_ids)` MUST hit
-        // `seat_template_cache` (`seat_template_compiles_total == 1`) while still populating
-        // `seed_inputs` & `seed_addresses` from `cached_tpl.patch_for_amount(...)`!
-        struct CountingSeeder {
-            calls: AtomicUsize,
-            last_seed_inputs_len: AtomicUsize,
-            last_seed_addrs_len: AtomicUsize,
-        }
-        impl PreSizingStateSeeder for CountingSeeder {
-            fn seed_before_sizing(
-                &self,
-                _parent_block: u64,
-                _parent_hash: B256,
-                _target_env: &WireTargetEnv,
-                _r3a_overrides: &[WireMdbxAccountOverride],
-                _revm_core: &RevmCoreInner,
-                seed_inputs: &[WireMdbxDirtyEdgeInput],
-                seed_addresses: &[Address],
-            ) -> Result<(), String> {
-                self.calls.fetch_add(1, Ordering::AcqRel);
-                self.last_seed_inputs_len
-                    .store(seed_inputs.len(), Ordering::Release);
-                self.last_seed_addrs_len
-                    .store(seed_addresses.len(), Ordering::Release);
-                Ok(())
-            }
-        }
-        let seeder = Arc::new(CountingSeeder {
-            calls: AtomicUsize::new(0),
-            last_seed_inputs_len: AtomicUsize::new(0),
-            last_seed_addrs_len: AtomicUsize::new(0),
-        });
-
+        // C12.1: `PreSizingStateSeeder` deleted — offline & live share the exact same
+        // `seat_template_cache` + `StateDb` pipeline! Verify frame 2 on the same
+        // `(block_hash, graph_generation, edge_ids)` hits `seat_template_cache`
+        // (`seat_template_compiles_total == 1`)!
         let evaluator = UnifiedOpportunityEvaluator::new(
             UnifiedEvaluatorConfig {
                 chain_id: 1,
@@ -17986,7 +18333,6 @@ mod tests {
                 U256::from(1_050_000u64),
             )],
         }))
-        .with_pre_sizing_seeder(Arc::clone(&seeder) as Arc<dyn PreSizingStateSeeder>)
         .with_telemetry_sink(Arc::clone(&telemetry_sink));
 
         let now_ms = clock.now_unix_ms();
@@ -18041,20 +18387,23 @@ mod tests {
         };
         let _ = evaluator.evaluate_opportunity_task_detailed(&mk_task(1), &ctx)?;
         assert_eq!(evaluator.seat_template_compile_count(), 1);
-        assert_eq!(seeder.calls.load(Ordering::Acquire), 1);
-        assert!(seeder.last_seed_inputs_len.load(Ordering::Acquire) > 1);
-        assert!(seeder.last_seed_addrs_len.load(Ordering::Acquire) >= 5);
 
-        // Second frame on identical `(block_hash, graph_generation, edge_ids)` with
-        // `pre_sizing_seeder.is_some()` MUST hit `seat_template_cache` (0 extra compiles)!
+        // Second frame on identical `(block_hash, graph_generation, edge_ids)` MUST hit
+        // `seat_template_cache` (0 extra compiles)!
         let _ = evaluator.evaluate_opportunity_task_detailed(&mk_task(2), &ctx)?;
         assert_eq!(
             evaluator.seat_template_compile_count(),
             1,
-            "Zero-Dual-Track (#823): second frame with pre_sizing_seeder MUST hit seat_template_cache!"
+            "Zero-Dual-Track (#823/C12.1): second frame MUST hit seat_template_cache!"
         );
-        assert_eq!(seeder.calls.load(Ordering::Acquire), 2);
-        assert!(seeder.last_seed_inputs_len.load(Ordering::Acquire) > 1);
+        assert!(
+            evaluator.metrics().seat_template_hits_total.load(Ordering::Relaxed) >= 1,
+            "second frame must increment seat_template_hits_total"
+        );
+        assert!(
+            !evaluator.metrics().snapshot_stage_timings().is_empty(),
+            "monotonic stage timings must be captured"
+        );
 
         let _ = telemetry_sink.execute_ordered_shutdown(false)?;
 
@@ -18470,6 +18819,7 @@ mod tests {
 
     #[test]
     fn c12_0_live_metrics_records_bounded_zero_unbounded_growth() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let clock = Arc::new(VirtualClock::new(1_798_500_000_000));
         let bh = B256::repeat_byte(0xe1);
         let topo = StaticTopology::build(1, "c12-0-metrics-cap", bh, Vec::new());
@@ -18597,6 +18947,346 @@ mod tests {
         assert_eq!(retained_ids, vec![6, 7, 8]);
         assert_eq!(bounded_eval.metrics().total_tasks.load(Ordering::Acquire), 8);
 
+        Ok(())
+    }
+
+    #[test]
+    fn c12_1_live_equivalent_replay_enforces_real_deadlines_and_preemption() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        use alloy_primitives::KECCAK256_EMPTY;
+        use mev_contracts::{BlockHeaderSummary, ShardedQuoteMap};
+        use mev_revm::sqlite_fixture::{
+            write_recorded_sqlite_fixture, RecordedTapeAccountState, RecordedTapeHeader,
+            RecordedTapeStateDump,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c12_1_live_equiv_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        let sqlite_path = dir.join("tape-state.sqlite");
+
+        let bh = B256::repeat_byte(0x88);
+        let blk_num = 26_800_500u64;
+        let pool_a = address!("1111111111111111111111111111111111111111");
+        let weth = WETH_ADDRESS;
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+
+        // 1. Write a minimal self-contained SQLite state fixture via `write_recorded_sqlite_fixture`
+        //    and open `StateDb::open_offline_sqlite` directly on `RevmCoreInner` (ZERO
+        //    `PreSizingStateSeeder`!).
+        let exec_code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
+        let exec_hash = alloy_primitives::keccak256(&exec_code);
+        let mut dump = RecordedTapeStateDump {
+            base_block: blk_num,
+            headers: vec![RecordedTapeHeader {
+                header: BlockHeaderSummary {
+                    number: blk_num,
+                    hash: bh,
+                    parent_hash: B256::repeat_byte(0x87),
+                    timestamp_sec: 1_798_500_000,
+                    base_fee_per_gas_wei: 1_000_000_000,
+                    gas_limit: 36_000_000,
+                    gas_used: 15_000_000,
+                    slot: None,
+                },
+                coinbase: Address::ZERO,
+                prevrandao: B256::ZERO,
+            }],
+            ..RecordedTapeStateDump::default()
+        };
+        dump.bytecodes.insert(exec_hash, exec_code);
+        dump.base_accounts.insert(
+            BOTVM_EXECUTOR,
+            RecordedTapeAccountState {
+                exists: true,
+                nonce: 1,
+                balance: U256::ZERO,
+                code_hash: exec_hash,
+            },
+        );
+        dump.base_accounts.insert(
+            BOTVM_OWNER,
+            RecordedTapeAccountState {
+                exists: true,
+                nonce: 5,
+                balance: U256::from(10_000_000_000_000_000_000u128),
+                code_hash: KECCAK256_EMPTY,
+            },
+        );
+        write_recorded_sqlite_fixture(&sqlite_path, &dump)
+            .map_err(|e| format!("write_recorded_sqlite_fixture: {e}"))?;
+
+        let fixture = Arc::new(
+            mev_revm::OfflineSqliteStateFixture::open_readonly(&sqlite_path)
+                .map_err(|e| format!("open fixture: {e}"))?,
+        );
+        let state_db = Arc::new(
+            mev_revm::StateDb::open_offline_sqlite(Arc::clone(&fixture))
+                .map_err(|e| format!("open_offline_sqlite: {e}"))?,
+        );
+        assert!(state_db.has_offline_sqlite());
+        assert!(!state_db.has_mdbx());
+        let revm = Arc::new(RevmCoreInner::new_inproc(Arc::clone(&state_db), 2)?);
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-1-live-equiv",
+            bh,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "e_weth_usdc".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("pool:{pool_a:#x}:a"),
+                    token_in: weth,
+                    token_out: usdc,
+                    state_resource_key: format!("pool:{pool_a:#x}"),
+                    conflict_resources: vec![format!("pool:{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "e_usdc_weth".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("pool:{pool_a:#x}:b"),
+                    token_in: usdc,
+                    token_out: weth,
+                    state_resource_key: format!("pool:{pool_a:#x}"),
+                    conflict_resources: vec![format!("pool:{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            "e_weth_usdc".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(20_000_000_000_000_000u128),
+                amount_out_raw: U256::from(40_000_000u64),
+            },
+        );
+        quotes.insert(
+            "e_usdc_weth".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(40_000_000u64),
+                amount_out_raw: U256::from(21_000_000_000_000_000u128),
+            },
+        );
+        let mut marks = BTreeMap::new();
+        marks.insert(weth, TokenMarkRate::one());
+        marks.insert(
+            usdc,
+            TokenMarkRate::from_u128(20_000_000_000_000_000, 40_000_000).unwrap(),
+        );
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: blk_num,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x87),
+            timestamp_sec: 1_798_500_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 15_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: blk_num,
+                block_hash: bh,
+                quotes,
+                changed_edge_ids: BTreeSet::new(),
+                removed_edge_ids: BTreeSet::new(),
+                disabled_edge_ids: BTreeSet::new(),
+                token_to_weth_ratios: marks,
+                force_refresh_edge_ids: BTreeSet::new(),
+            }),
+        });
+        let store = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&store),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())?;
+
+        let clock = Arc::new(VirtualClock::new(1_798_500_000_500));
+        let rec_sink = RecordingWaveSink::new();
+        let noop_tel = NoopTestTelemetry::new("c12_1_live_equiv");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &rec_sink,
+            telemetry: &noop_tel,
+        };
+
+        let live_equiv_cfg = UnifiedEvaluatorConfig {
+            chain_id: 1,
+            executor_address: BOTVM_EXECUTOR,
+            owner_address: BOTVM_OWNER,
+            weth_address: weth,
+            eval_budget_ms: 280,
+            require_trusted_metadata_for_wave: false,
+            replay_discipline: ReplayDiscipline::LiveEquivalent,
+            ..UnifiedEvaluatorConfig::default()
+        };
+
+        let mk_ss_task = |seq: u64, received_at_ms: u64, expires_at_ms: u64, cancelled: bool| {
+            let frame = StreamFrameSnapshot {
+                stream_name: "bombora".into(),
+                ws_url: "wss://local.invalid".into(),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(blk_num + 1),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: received_at_ms as f64,
+                earliest_expires_at_ms: expires_at_ms as f64,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: vec![format!("{pool_a:#x}")],
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("{:#x}", B256::repeat_byte(seq as u8)),
+                slot_count: 0,
+                venue_input_digests: None,
+            };
+            OpportunityTask {
+                task_id: seq,
+                source: OpportunitySource::StateStream,
+                stream_name: "bombora".into(),
+                tier: HotPoolTier::HighPriority,
+                block_snapshot: Arc::clone(&snap),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: Some(OrderflowPayload::StateStream(Box::new(frame))),
+                channel_hint: None,
+                target_block: Some(blk_num + 1),
+                received_at_ms,
+                cancel_token: Arc::new(AtomicBool::new(cancelled)),
+            }
+        };
+
+        // 2. Hard-reject forbidden shortcuts in `LiveEquivalent` discipline:
+        //    (a) Injected `FrameR2QuoteProvider` (`RecordedFrameR2Provider`)
+        struct DummyR2;
+        impl FrameR2QuoteProvider for DummyR2 {
+            fn resolve_frame_r2_quotes(
+                &self,
+                _: &CommittedBlockBundle,
+                _: &StreamFrameSnapshot,
+                _: &UnifiedEnumTable,
+                _: &OpportunityEvalContext<'_>,
+            ) -> Result<FrameR2QuoteBundle, String> {
+                Ok(FrameR2QuoteBundle::default())
+            }
+        }
+        let bad_r2 = UnifiedOpportunityEvaluator::new(
+            live_equiv_cfg.clone(),
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_r2_quote_provider(Arc::new(DummyR2));
+        let err_r2 = bad_r2
+            .evaluate_opportunity_task_detailed(&mk_ss_task(1, 1_798_500_000_500, 1_798_500_005_000, false), &ctx)
+            .expect_err("LiveEquivalent MUST hard-reject injected FrameR2QuoteProvider");
+        assert!(err_r2.contains("live_equivalent_replay_forbidden"), "err={err_r2}");
+
+        //    (b) `insert_precomputed_enum_table` / `try_insert_precomputed_enum_table`
+        let bad_tbl = UnifiedOpportunityEvaluator::new(
+            live_equiv_cfg.clone(),
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let dummy_table = Arc::new(
+            UnifiedEnumTable::from_block_snapshot(snap.as_ref(), weth, true)
+                .map_err(|e| format!("build table: {e}"))?,
+        );
+        let err_try = bad_tbl
+            .try_insert_precomputed_enum_table(blk_num, Arc::clone(&dummy_table))
+            .expect_err("try_insert_precomputed_enum_table MUST reject LiveEquivalent");
+        assert!(err_try.contains("live_equivalent_replay_forbidden"), "err={err_try}");
+        bad_tbl.insert_precomputed_enum_table(blk_num, dummy_table);
+        let err_eval_tbl = bad_tbl
+            .evaluate_opportunity_task_detailed(&mk_ss_task(2, 1_798_500_000_500, 1_798_500_005_000, false), &ctx)
+            .expect_err("LiveEquivalent MUST hard-reject injected precomputed enum table on eval");
+        assert!(err_eval_tbl.contains("live_equivalent_replay_forbidden"), "err={err_eval_tbl}");
+
+        //    (c) External pre-warmed `seat_template_cache` (`warmup_evaluator`)
+        let warmup_cache = Arc::new(RwLock::new(HashMap::new()));
+        let bad_warm = UnifiedOpportunityEvaluator::new(
+            live_equiv_cfg.clone(),
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_shared_seat_template_cache(warmup_cache);
+        let err_warm = bad_warm
+            .evaluate_opportunity_task_detailed(&mk_ss_task(3, 1_798_500_000_500, 1_798_500_005_000, false), &ctx)
+            .expect_err("LiveEquivalent MUST hard-reject warmup_evaluator shared cache");
+        assert!(err_warm.contains("live_equivalent_replay_forbidden"), "err={err_warm}");
+
+        // 3. Clean `LiveEquivalent` evaluator backed natively by `StateDb::open_offline_sqlite`:
+        let clean_eval = UnifiedOpportunityEvaluator::new(
+            live_equiv_cfg,
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        clean_eval.validate_replay_discipline()?;
+
+        //    (a) Real deadline enforcement: frame whose `earliest_expires_at_ms <= now_ms` is
+        //        immediately rejected with `quote_expired` (never extended!).
+        let now = clock.now_unix_ms();
+        let (exp_out, exp_rec) = clean_eval
+            .evaluate_opportunity_task_detailed(&mk_ss_task(10, now - 500, now - 10, false), &ctx)?;
+        assert_eq!(exp_rec.outcome_label, "quote_expired");
+        assert_eq!(exp_out.waves_submitted, 0);
+
+        //    (b) Real preemption enforcement: pre-cancelled token immediately skips evaluation.
+        let (preempt_out, preempt_rec) = clean_eval
+            .evaluate_opportunity_task_detailed(&mk_ss_task(11, now, now + 2_000, true), &ctx)?;
+        assert!(preempt_out.skipped_cancelled);
+        assert!(preempt_rec.cancelled);
+        assert_eq!(preempt_rec.outcome_label, "cancelled_before_eval");
+
+        //    (c) Live frame evaluates end-to-end through offline SQLite `StateDb` (no seeder!)
+        //        and confirms `StateDb` serves owner balance cleanly via native SQLite backend.
+        let (ok_out, ok_rec) = clean_eval
+            .evaluate_opportunity_task_detailed(&mk_ss_task(12, now, now + 2_000, false), &ctx)?;
+        assert!(ok_out.evaluated);
+        assert!(!ok_rec.cancelled);
+        let owner_bal = revm
+            .read_owner_eth_balance_inproc(bh, BOTVM_OWNER)
+            .map_err(|e| format!("read owner balance from offline sqlite StateDb: {e}"))?;
+        assert_eq!(
+            owner_bal,
+            Some(U256::from(10_000_000_000_000_000_000u128))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -124,6 +124,55 @@ pub struct HeadPricingRequest<'a> {
     pub force_refresh_keys: &'a ForceRefreshSnapshot,
 }
 
+/// 7-segment block-cutover timing breakdown (`C12.1`), matching
+/// [`mev_contracts::CutoverSegmentTelemetry`] 1:1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CutoverSegmentTimings {
+    pub block_number: u64,
+    pub mdbx_wait_us: u64,
+    pub get_logs_us: u64,
+    pub l0_price_us: u64,
+    pub enum_table_us: u64,
+    pub probe_refresh_us: u64,
+    pub publish_us: u64,
+    pub total_us: u64,
+    pub superseded: bool,
+}
+
+impl CutoverSegmentTimings {
+    /// Converts directly into the canonical [`mev_contracts::CutoverSegmentTelemetry`] contract.
+    #[inline]
+    pub fn to_telemetry(&self) -> mev_contracts::CutoverSegmentTelemetry {
+        mev_contracts::CutoverSegmentTelemetry {
+            block_number: self.block_number,
+            mdbx_wait_us: self.mdbx_wait_us,
+            get_logs_us: self.get_logs_us,
+            l0_price_us: self.l0_price_us,
+            enum_table_us: self.enum_table_us,
+            probe_refresh_us: self.probe_refresh_us,
+            publish_us: self.publish_us,
+            total_us: self.total_us,
+            superseded: self.superseded,
+        }
+    }
+
+    /// Formats the canonical Point 1 `[searcher/cutover-segments]` log line via `live_log`.
+    pub fn format_log_line(&self) -> String {
+        crate::telemetry::format_cutover_segments_line(&self.to_telemetry())
+    }
+}
+
+/// Runtime dispatch & termination options for [`SearcherCore::run_until_complete_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearcherRunOptions {
+    pub async_hot_pool_dispatch: bool,
+    pub allow_cutover_preemption: bool,
+    /// Optional deterministic stop cap on committed blocks (`--max-blocks <N>`).
+    /// When `Some(n)` (`n > 0`), once `n` blocks have committed and the next head arrives,
+    /// `SearcherCore` stops ingress cleanly and executes orderly 5-step shutdown!
+    pub max_blocks: Option<u64>,
+}
+
 /// Output produced by [`BlockHeadPricer::price_block`] for atomic publication via
 /// [`R2OverlayCoordinator::commit_block_snapshot`].
 pub struct HeadPricingResult {
@@ -146,6 +195,12 @@ pub trait BlockHeadPricer: Send + Sync {
     /// allowing stateful pricers to keep incremental `DeltaPatch` baselines aligned with the
     /// last actually committed bundle.
     fn on_snapshot_committed(&mut self, _block_hash: B256, _graph_generation: u64) {}
+
+    /// Optional per-segment monotonic timing breakdown from the most recent `price_block` call
+    /// (`mdbx_wait_us`, `get_logs_us`, `l0_price_us`, `probe_refresh_us`) (`C12.1`).
+    fn last_cutover_segment_timings(&self) -> Option<CutoverSegmentTimings> {
+        None
+    }
 }
 
 /// Private fail-closed ZST sentinel occupying `SearcherCore::block_pricer` strictly while
@@ -2178,6 +2233,7 @@ struct PendingCutoverHead {
     replaced_hash: Option<B256>,
     force_refresh_keys: ForceRefreshSnapshot,
     started_at_ms: u64,
+    started_mono: Instant,
     dispatch_latency_ms: f64,
 }
 
@@ -2187,7 +2243,9 @@ struct CutoverJobCompletion {
     execution_epoch: u64,
     is_reorg: bool,
     started_at_ms: u64,
+    started_mono: Instant,
     dispatch_latency_ms: f64,
+    segments: CutoverSegmentTimings,
     result: Result<(HeadPricingResult, Option<Arc<UnifiedEnumTable>>), String>,
 }
 
@@ -2210,52 +2268,66 @@ fn spawn_single_flight_cutover(
 ) {
     tokio::task::spawn_blocking(move || {
         let mut pricer = pricer;
-        let result = pricer
-            .price_block(
-                &HeadPricingRequest {
-                    prev_snapshot: &prev_snapshot,
-                    header: &req.header,
-                    execution_epoch: req.execution_epoch,
-                    is_reorg: req.is_reorg,
-                    replaced_hash: req.replaced_hash,
-                    force_refresh_keys: &req.force_refresh_keys,
-                },
-                clock.as_ref(),
-            )
-            .map(|priced| {
-                let prebuilt_table = if !priced.next_snapshot.quote_overlay.quotes.is_empty()
-                    && r2_overlay.current_execution_epoch() == req.execution_epoch
-                {
-                    let snap_ref = Arc::clone(&priced.next_snapshot);
-                    let build_table = move || {
-                        UnifiedEnumTable::from_block_snapshot(
-                            snap_ref.as_ref(),
-                            crate::ready::WETH_ADDRESS,
-                            true,
-                        )
-                        .ok()
-                        .map(Arc::new)
-                    };
-                    // C11: During cutover (`!is_context_committed()`), old-block frames were just
-                    // cancelled and all 4 `mev-hot-*` cores are idle — use 4-core `shared_hot_pool()`
-                    // instead of 2-core `shared_bulk_pool()`!
-                    if !r2_overlay.is_context_committed() {
-                        shared_hot_pool().install(build_table)
-                    } else {
-                        shared_bulk_pool().install(build_table)
-                    }
-                } else {
-                    None
-                };
-                (priced, prebuilt_table)
+        let price_t0 = Instant::now();
+        let priced_res = pricer.price_block(
+            &HeadPricingRequest {
+                prev_snapshot: &prev_snapshot,
+                header: &req.header,
+                execution_epoch: req.execution_epoch,
+                is_reorg: req.is_reorg,
+                replaced_hash: req.replaced_hash,
+                force_refresh_keys: &req.force_refresh_keys,
+            },
+            clock.as_ref(),
+        );
+        let price_wall_us = u64::try_from(price_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let mut segments = pricer
+            .last_cutover_segment_timings()
+            .unwrap_or_else(|| CutoverSegmentTimings {
+                block_number: req.header.number,
+                l0_price_us: price_wall_us,
+                ..CutoverSegmentTimings::default()
             });
+        segments.block_number = req.header.number;
+        let result = priced_res.map(|priced| {
+            let enum_t0 = Instant::now();
+            let prebuilt_table = if !priced.next_snapshot.quote_overlay.quotes.is_empty()
+                && r2_overlay.current_execution_epoch() == req.execution_epoch
+            {
+                let snap_ref = Arc::clone(&priced.next_snapshot);
+                let build_table = move || {
+                    UnifiedEnumTable::from_block_snapshot(
+                        snap_ref.as_ref(),
+                        crate::ready::WETH_ADDRESS,
+                        true,
+                    )
+                    .ok()
+                    .map(Arc::new)
+                };
+                // C11: During cutover (`!is_context_committed()`), old-block frames were just
+                // cancelled and all 4 `mev-hot-*` cores are idle — use 4-core `shared_hot_pool()`
+                // instead of 2-core `shared_bulk_pool()`!
+                if !r2_overlay.is_context_committed() {
+                    shared_hot_pool().install(build_table)
+                } else {
+                    shared_bulk_pool().install(build_table)
+                }
+            } else {
+                None
+            };
+            segments.enum_table_us =
+                u64::try_from(enum_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            (priced, prebuilt_table)
+        });
         let _ = tx.send(CutoverJobCompletion {
             pricer,
             header: req.header,
             execution_epoch: req.execution_epoch,
             is_reorg: req.is_reorg,
             started_at_ms: req.started_at_ms,
+            started_mono: req.started_mono,
             dispatch_latency_ms: req.dispatch_latency_ms,
+            segments,
             result,
         });
     });
@@ -2336,11 +2408,33 @@ impl SearcherCore {
     where
         E: OpportunityEvaluator + ?Sized + 'static,
     {
-        if !async_hot_pool_dispatch {
+        self.run_until_complete_with_options(
+            evaluator,
+            SearcherRunOptions {
+                async_hot_pool_dispatch,
+                allow_cutover_preemption,
+                max_blocks: None,
+            },
+        )
+        .await
+    }
+
+    /// Full options variant supporting explicit `async_hot_pool_dispatch`,
+    /// `allow_cutover_preemption`, and deterministic `--max-blocks <N>` stop (`C12.1`).
+    pub async fn run_until_complete_with_options<E>(
+        &mut self,
+        evaluator: Arc<E>,
+        options: SearcherRunOptions,
+    ) -> Result<SearcherRunSummary, String>
+    where
+        E: OpportunityEvaluator + ?Sized + 'static,
+    {
+        if !options.async_hot_pool_dispatch {
             return self
                 .run_event_loop::<E, NoopOpportunityEvaluator>(
                     EvalDispatchBackend::Inline(evaluator.as_ref()),
-                    allow_cutover_preemption,
+                    options.allow_cutover_preemption,
+                    options.max_blocks,
                 )
                 .await;
         }
@@ -2358,7 +2452,8 @@ impl SearcherCore {
                 dispatcher,
                 shutdown_guard,
             },
-            allow_cutover_preemption,
+            options.allow_cutover_preemption,
+            options.max_blocks,
         )
         .await
     }
@@ -2379,6 +2474,7 @@ impl SearcherCore {
         self.run_event_loop::<_, NoopOpportunityEvaluator>(
             EvalDispatchBackend::Inline(evaluator),
             false,
+            None,
         )
         .await
     }
@@ -2390,6 +2486,7 @@ impl SearcherCore {
         &mut self,
         mut backend: EvalDispatchBackend<'_, I, E>,
         allow_cutover_preemption: bool,
+        max_blocks: Option<u64>,
     ) -> Result<SearcherRunSummary, String> {
         self.safety_config
             .validate()
@@ -2667,6 +2764,7 @@ impl SearcherCore {
                     if is_current {
                         match completed.result {
                             Ok((priced, prebuilt_table)) => {
+                                let publish_t0 = Instant::now();
                                 let committed_snap = Arc::clone(&priced.next_snapshot);
                                 match self.r2_overlay.commit_block_snapshot_with_enum_table(
                                     priced.next_snapshot,
@@ -2674,6 +2772,9 @@ impl SearcherCore {
                                     prebuilt_table,
                                 ) {
                                     Ok(commit) => {
+                                        let publish_us =
+                                            u64::try_from(publish_t0.elapsed().as_micros())
+                                                .unwrap_or(u64::MAX);
                                         if let Some(ref mut pricer) = pricer_slot {
                                             pricer.on_snapshot_committed(
                                                 committed_snap.block_hash,
@@ -2687,6 +2788,17 @@ impl SearcherCore {
                                             reorgs_processed += 1;
                                         }
                                         block_events_processed += 1;
+
+                                        let mut segs = completed.segments;
+                                        segs.publish_us = publish_us;
+                                        segs.total_us = u64::try_from(
+                                            completed.started_mono.elapsed().as_micros(),
+                                        )
+                                        .unwrap_or(u64::MAX);
+                                        segs.superseded = false;
+                                        let _ = self
+                                            .telemetry
+                                            .record_cutover_segments(&segs.to_telemetry());
 
                                         let now_ms = self.clock.now_unix_ms();
                                         let wall_ms = now_ms
@@ -2772,6 +2884,12 @@ impl SearcherCore {
                                 break;
                             }
                         }
+                        let mut segs = completed.segments;
+                        segs.total_us =
+                            u64::try_from(completed.started_mono.elapsed().as_micros())
+                                .unwrap_or(u64::MAX);
+                        segs.superseded = true;
+                        let _ = self.telemetry.record_cutover_segments(&segs.to_telemetry());
                         let now_ms = self.clock.now_unix_ms();
                         let wall_ms = now_ms.saturating_sub(completed.started_at_ms) as f64;
                         let _ = self.telemetry.record_block_timing(&BlockTimingRecord {
@@ -2806,6 +2924,19 @@ impl SearcherCore {
                 }
                 NextFeedEvent::Block(block_ev) => match block_ev {
                     Some(BlockEvent::NewHead { header, .. }) => {
+                        if max_blocks.is_some_and(|cap| cap > 0 && snapshots_committed >= cap) {
+                            block_done = true;
+                            orderflow_done = true;
+                            pending_cutover_head = None;
+                            self.orderflow_feed.stop_ingress();
+                            let _ = self.telemetry.emit_live_log_line(&format!(
+                                "[searcher/max-blocks] reached max_blocks={} snapshots_committed={} next_head={} initiating orderly shutdown",
+                                max_blocks.unwrap_or(0),
+                                snapshots_committed,
+                                header.number,
+                            ));
+                            continue;
+                        }
                         let loop_t0 = Instant::now();
                         let _ = self
                             .block_feed
@@ -2828,6 +2959,7 @@ impl SearcherCore {
                                     replaced_hash: None,
                                     force_refresh_keys: transition.force_refresh_keys,
                                     started_at_ms: t0_ms,
+                                    started_mono: loop_t0,
                                     dispatch_latency_ms,
                                 };
                                 if cutover_in_flight {
@@ -2884,6 +3016,7 @@ impl SearcherCore {
                                     }
                                 };
                                 let committed_snap = Arc::clone(&priced.next_snapshot);
+                                let publish_t0 = Instant::now();
                                 let commit = match self.r2_overlay.commit_block_snapshot(
                                     priced.next_snapshot,
                                     priced.commit_meta,
@@ -2896,6 +3029,22 @@ impl SearcherCore {
                                         return Err(err);
                                     }
                                 };
+                                let publish_us =
+                                    u64::try_from(publish_t0.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX);
+                                let mut segs = pricer_slot
+                                    .as_ref()
+                                    .and_then(|p| p.last_cutover_segment_timings())
+                                    .unwrap_or_else(|| CutoverSegmentTimings {
+                                        block_number: committed_snap.block_number,
+                                        ..CutoverSegmentTimings::default()
+                                    });
+                                segs.block_number = committed_snap.block_number;
+                                segs.publish_us = publish_us;
+                                segs.total_us =
+                                    u64::try_from(loop_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                segs.superseded = false;
+                                let _ = self.telemetry.record_cutover_segments(&segs.to_telemetry());
                                 if let Some(ref mut pricer) = pricer_slot {
                                     pricer.on_snapshot_committed(
                                         committed_snap.block_hash,
@@ -2950,6 +3099,19 @@ impl SearcherCore {
                         new_head,
                         ..
                     }) => {
+                        if max_blocks.is_some_and(|cap| cap > 0 && snapshots_committed >= cap) {
+                            block_done = true;
+                            orderflow_done = true;
+                            pending_cutover_head = None;
+                            self.orderflow_feed.stop_ingress();
+                            let _ = self.telemetry.emit_live_log_line(&format!(
+                                "[searcher/max-blocks] reached max_blocks={} snapshots_committed={} next_reorg={} initiating orderly shutdown",
+                                max_blocks.unwrap_or(0),
+                                snapshots_committed,
+                                new_head.number,
+                            ));
+                            continue;
+                        }
                         let loop_t0 = Instant::now();
                         let _ = self
                             .block_feed
@@ -2969,6 +3131,7 @@ impl SearcherCore {
                                     replaced_hash: Some(old_head_hash),
                                     force_refresh_keys: transition.force_refresh_keys,
                                     started_at_ms: t0_ms,
+                                    started_mono: loop_t0,
                                     dispatch_latency_ms,
                                 };
                                 if cutover_in_flight {
@@ -3025,6 +3188,7 @@ impl SearcherCore {
                                     }
                                 };
                                 let committed_snap = Arc::clone(&priced.next_snapshot);
+                                let publish_t0 = Instant::now();
                                 let commit = match self.r2_overlay.commit_block_snapshot(
                                     priced.next_snapshot,
                                     priced.commit_meta,
@@ -3037,6 +3201,22 @@ impl SearcherCore {
                                         return Err(err);
                                     }
                                 };
+                                let publish_us =
+                                    u64::try_from(publish_t0.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX);
+                                let mut segs = pricer_slot
+                                    .as_ref()
+                                    .and_then(|p| p.last_cutover_segment_timings())
+                                    .unwrap_or_else(|| CutoverSegmentTimings {
+                                        block_number: committed_snap.block_number,
+                                        ..CutoverSegmentTimings::default()
+                                    });
+                                segs.block_number = committed_snap.block_number;
+                                segs.publish_us = publish_us;
+                                segs.total_us =
+                                    u64::try_from(loop_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                segs.superseded = false;
+                                let _ = self.telemetry.record_cutover_segments(&segs.to_telemetry());
                                 if let Some(ref mut pricer) = pricer_slot {
                                     pricer.on_snapshot_committed(
                                         committed_snap.block_hash,

@@ -189,6 +189,21 @@ pub struct LiveArgs {
     /// Comma-separated selector hexes to force-refresh
     #[arg(long)]
     pub refresh_selectors: Option<String>,
+    /// Record a self-contained persistent tape directory (`state-snapshot.sqlite`,
+    /// `state-stream-frames*.jsonl`, `orderflow-journal/`, `live.log`, `manifest.json`)
+    #[arg(long)]
+    pub record_tape_dir: Option<PathBuf>,
+    /// Deterministic stop cap on committed blocks (runs orderly 5-step shutdown after N blocks)
+    #[arg(long)]
+    pub max_blocks: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliReplayDiscipline {
+    #[value(name = "deterministic-parity")]
+    DeterministicParity,
+    #[value(name = "live-equivalent")]
+    LiveEquivalent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -217,6 +232,13 @@ pub struct ReplayArgs {
     /// Replay timing discipline (`sequential`, `wall-1x`, or `event-overlap`)
     #[arg(long, value_enum)]
     pub mode: Option<CliReplayMode>,
+    /// Standardized persistent tape directory (honors `MEV_TEST_TAPE_DIR`, defaulting to
+    /// `/opt/mev-cloud/golden-stage0/tapes/latest` when invoked without explicit sub-paths)
+    #[arg(long)]
+    pub tape_dir: Option<PathBuf>,
+    /// Replay execution discipline (`deterministic-parity` | `live-equivalent`)
+    #[arg(long, value_enum)]
+    pub replay_discipline: Option<CliReplayDiscipline>,
     /// Alias matching TS `--state-stream-timing` (`sequential`, `wall-1x`, or `event-overlap`)
     #[arg(long)]
     pub state_stream_timing: Option<String>,

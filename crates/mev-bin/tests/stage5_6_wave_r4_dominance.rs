@@ -32,7 +32,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use alloy_primitives::{address, hex, Address, B256, U256};
 use mev_contracts::{
@@ -45,11 +45,10 @@ use mev_contracts::{
 };
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, FrameR2QuoteBundle, FrameR2QuoteProvider,
-    PreSizingStateSeeder, UnifiedEvaluatorConfig, UnifiedOpportunityEvaluator,
+    UnifiedEvaluatorConfig, UnifiedOpportunityEvaluator,
 };
 use mev_core::r2_overlay::{
-    CommitSnapshotMeta, CommittedBlockBundle, OfflineSqliteBlockSnapshot,
-    OfflineSqliteStateFixture, R2OverlayCoordinator,
+    CommitSnapshotMeta, CommittedBlockBundle, OfflineSqliteStateFixture, R2OverlayCoordinator,
 };
 use mev_core::ready::{load_ready_runtime, LoadedReadyRuntime, SealedPackageLoadOptions, WETH_ADDRESS};
 use mev_core::searcher_core::{
@@ -66,7 +65,8 @@ use mev_graph_enum::{
     DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::revm_types::{WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv};
+use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedSqliteFixture;
+use mev_revm::state_db::StateDb;
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{ReplayBlockFeed, ReplayBlockFeedOptions};
 use mev_streams::orderflow::{ReplayOrderflowFeed, ReplayOrderflowOptions, UnifiedOrderflowFeed};
@@ -1346,59 +1346,19 @@ impl FrameR2QuoteProvider for RecordedFrameR2Provider {
     }
 }
 
-/// Shared read-only SQLite demand seeder reusing ONE open connection + per-block probe dedup (0 Alchemy CU).
-struct SharedSqliteSeeder {
-    sqlite: Mutex<OfflineSqliteStateFixture>,
-    seeded_probes_by_block: Mutex<HashMap<u64, HashSet<B256>>>,
-}
-
-impl PreSizingStateSeeder for SharedSqliteSeeder {
-    fn seed_before_sizing(
-        &self,
-        parent_block: u64,
-        _parent_hash: B256,
-        target_env: &WireTargetEnv,
-        r3a_overrides: &[WireMdbxAccountOverride],
-        revm_core: &RevmCoreInner,
-        seed_inputs: &[WireMdbxDirtyEdgeInput],
-        seed_addresses: &[Address],
-    ) -> Result<(), String> {
-        if !(SQLITE_MIN_BLOCK..=SQLITE_MAX_BLOCK).contains(&parent_block) {
-            return Ok(());
-        }
-        let filtered_inputs: Vec<WireMdbxDirtyEdgeInput> = {
-            let mut seen_map = self
-                .seeded_probes_by_block
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let seen_for_block = seen_map.entry(parent_block).or_default();
-            let mut novel = Vec::new();
-            for inp in seed_inputs {
-                let mut buf = Vec::with_capacity(20 + inp.data.len());
-                buf.extend_from_slice(inp.to.as_slice());
-                buf.extend_from_slice(&inp.data);
-                let digest = alloy_primitives::keccak256(&buf);
-                if seen_for_block.insert(digest) {
-                    novel.push(inp.clone());
-                }
-            }
-            novel
-        };
-        if filtered_inputs.is_empty() {
-            return Ok(());
-        }
-        let guard = self.sqlite.lock().unwrap_or_else(|p| p.into_inner());
-        let _stats = guard.demand_seed_revm_core(
-            parent_block,
-            revm_core,
-            target_env,
-            r3a_overrides,
-            &[],
-            &filtered_inputs,
-            seed_addresses,
-        )?;
-        Ok(())
-    }
+fn open_stage0_offline_sqlite_revm_core() -> Result<Arc<RevmCoreInner>, String> {
+    let shared_fixture = Arc::new(
+        SharedSqliteFixture::open_readonly_with_base_block(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)
+            .map_err(|e| format!("open Stage 0 SQLite fixture: {e}"))?,
+    );
+    let state_db = Arc::new(
+        StateDb::open_offline_sqlite(shared_fixture)
+            .map_err(|e| format!("open StateDb offline SQLite backend: {e}"))?,
+    );
+    Ok(Arc::new(RevmCoreInner::new_inproc(
+        state_db,
+        hot_pool_threads(),
+    )?))
 }
 
 fn build_unified_table_for_block(
@@ -1482,7 +1442,9 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
         || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
         || !Path::new(PACKAGE_B_DIR).is_dir()
     {
-        return Err("Stage 0 golden fixtures missing on host".to_string());
+        return Err(format!(
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+        ));
     }
 
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -1563,11 +1525,9 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
     let wave_sink = Arc::new(DryRunWaveSink::new(1, DRY_RUN_PK, safety_cfg.clone()));
 
-    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
-    let seeder = Arc::new(SharedSqliteSeeder {
-        sqlite: Mutex::new(sqlite_probe),
-        seeded_probes_by_block: Mutex::new(HashMap::new()),
-    });
+    // C12.1: Native `StateDb::open_offline_sqlite` backend serves R2/R3a directly without
+    // `PreSizingStateSeeder` glue!
+    let revm_core = open_stage0_offline_sqlite_revm_core()?;
 
     // Group frames by parent_block for clean per-block UnifiedEnumTable reuse & SQLite caching.
     let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
@@ -1618,8 +1578,7 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
         Some(Arc::clone(&leg_session)),
         Some(Arc::clone(&catalog)),
     )
-    .with_r2_quote_provider(r2_provider)
-    .with_pre_sizing_seeder(Arc::clone(&seeder) as Arc<dyn PreSizingStateSeeder>);
+    .with_r2_quote_provider(r2_provider);
 
     // Totals & counters (G-04: exact target-route recall vs alternative-higher-net reported separately)
     let mut total_enum_checked = 0usize;
@@ -2077,48 +2036,9 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
 // Gate B — `wall-1x` Real-Speed Preemption Replay E2E (`RebasedWall1xClock`)
 // ============================================================================
 
-/// Pre-collection SQLite seeder used strictly BEFORE timed `Wall1x` replay starts to capture
-/// verified in-memory [`OfflineSqliteBlockSnapshot`]s (simulating hot local Reth MDBX RAM cache).
-struct CollectingSqliteSeeder {
-    sqlite: Mutex<OfflineSqliteStateFixture>,
-    collected: Mutex<HashMap<u64, OfflineSqliteBlockSnapshot>>,
-}
-
-impl PreSizingStateSeeder for CollectingSqliteSeeder {
-    fn seed_before_sizing(
-        &self,
-        parent_block: u64,
-        _parent_hash: B256,
-        target_env: &WireTargetEnv,
-        r3a_overrides: &[WireMdbxAccountOverride],
-        revm_core: &RevmCoreInner,
-        seed_inputs: &[WireMdbxDirtyEdgeInput],
-        seed_addresses: &[Address],
-    ) -> Result<(), String> {
-        let snap = {
-            let guard = self.sqlite.lock().unwrap_or_else(|p| p.into_inner());
-            guard.demand_collect_block_snapshot(
-                parent_block,
-                target_env,
-                r3a_overrides,
-                &[],
-                seed_inputs,
-                seed_addresses,
-            )?
-        };
-        let _ = snap.apply_to_revm_core(revm_core)?;
-        let mut map = self.collected.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(parent_block)
-            .and_modify(|existing| existing.merge_from(snap.clone()))
-            .or_insert(snap);
-        Ok(())
-    }
-}
-
 struct Stage0ReplayBlockPricer {
     block_states: BTreeMap<u64, BlockPriceState>,
     revm_core: Arc<RevmCoreInner>,
-    preseeded_snapshots: HashMap<u64, OfflineSqliteBlockSnapshot>,
 }
 
 impl BlockHeadPricer for Stage0ReplayBlockPricer {
@@ -2137,9 +2057,6 @@ impl BlockHeadPricer for Stage0ReplayBlockPricer {
             )
             .and_then(|v| u128::try_from(v).ok())
             .unwrap_or(req.header.base_fee_per_gas_wei);
-        if let Some(preseeded) = self.preseeded_snapshots.get(&req.header.number) {
-            let _ = preseeded.apply_to_revm_core(&self.revm_core)?;
-        }
         let (disabled, marks) = self
             .block_states
             .get(&req.header.number)
@@ -2187,7 +2104,9 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
         || !Path::new(PACKAGE_B_DIR).is_dir()
     {
-        return Err("Stage 0 golden fixtures missing on host".to_string());
+        return Err(format!(
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+        ));
     }
 
     let wall_clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -2295,7 +2214,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         quote_overlay: Arc::new(QuoteOverlay::default()),
     });
     let snapshots = Arc::new(BlockSnapshotStore::new(init_snap));
-    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    let revm_core = open_stage0_offline_sqlite_revm_core()?;
     let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
         Arc::clone(&snapshots),
         Arc::clone(&revm_core),
@@ -2411,10 +2330,6 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         warmup_store,
         Arc::clone(&revm_core),
     ));
-    let collecting_seeder = Arc::new(CollectingSqliteSeeder {
-        sqlite: Mutex::new(sqlite),
-        collected: Mutex::new(HashMap::new()),
-    });
     let warmup_evaluator = UnifiedOpportunityEvaluator::new(
         eval_cfg.clone(),
         Arc::clone(&revm_core),
@@ -2422,8 +2337,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         Some(Arc::clone(&leg_session)),
         Some(Arc::clone(&catalog)),
     )
-    .with_r2_quote_provider(Arc::clone(&r2_provider) as Arc<dyn FrameR2QuoteProvider>)
-    .with_pre_sizing_seeder(Arc::clone(&collecting_seeder) as Arc<dyn PreSizingStateSeeder>);
+    .with_r2_quote_provider(Arc::clone(&r2_provider) as Arc<dyn FrameR2QuoteProvider>);
 
     let mut precomputed_tables: HashMap<u64, Arc<UnifiedEnumTable>> = HashMap::new();
     for (&blk, st) in &block_states {
@@ -2513,11 +2427,6 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             let _ = warmup_evaluator.evaluate_opportunity_task_detailed(&warm_t, &wctx)?;
         }
     }
-    let preseeded_snapshots = collecting_seeder
-        .collected
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
 
     // NOW start `RebasedWall1xClock` cleanly at `t = 0` with warm RAM snapshots & templates!
     let base_orig_ts = chosen[0].received_at_ms;
@@ -2691,7 +2600,6 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         block_pricer: Box::new(Stage0ReplayBlockPricer {
             block_states,
             revm_core: Arc::clone(&revm_core),
-            preseeded_snapshots,
         }),
         block_feed: Box::new(block_feed),
         orderflow_feed: Box::new(orderflow_feed),
@@ -3046,7 +2954,9 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
         || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
         || !Path::new(PACKAGE_B_DIR).is_dir()
     {
-        return Err("Stage 0 golden fixtures missing on host".to_string());
+        return Err(format!(
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+        ));
     }
 
     let wall_clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -3206,16 +3116,12 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
         })
     };
 
-    let warmup_revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    let warmup_revm = open_stage0_offline_sqlite_revm_core()?;
     let warmup_store = Arc::new(BlockSnapshotStore::new(make_init_snap()));
     let warmup_r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
         warmup_store,
         Arc::clone(&warmup_revm),
     ));
-    let collecting_seeder = Arc::new(CollectingSqliteSeeder {
-        sqlite: Mutex::new(sqlite),
-        collected: Mutex::new(HashMap::new()),
-    });
     let warmup_evaluator = UnifiedOpportunityEvaluator::new(
         eval_cfg.clone(),
         Arc::clone(&warmup_revm),
@@ -3223,8 +3129,7 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
         Some(Arc::clone(&leg_session)),
         Some(Arc::clone(&catalog)),
     )
-    .with_r2_quote_provider(Arc::clone(&r2_provider) as Arc<dyn FrameR2QuoteProvider>)
-    .with_pre_sizing_seeder(Arc::clone(&collecting_seeder) as Arc<dyn PreSizingStateSeeder>);
+    .with_r2_quote_provider(Arc::clone(&r2_provider) as Arc<dyn FrameR2QuoteProvider>);
 
     let mut precomputed_tables: HashMap<u64, Arc<UnifiedEnumTable>> = HashMap::new();
     for (&blk, st) in &block_states {
@@ -3318,11 +3223,6 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
             let _ = warmup_evaluator.evaluate_opportunity_task_detailed(&warm_t, &wctx)?;
         }
     }
-    let preseeded_snapshots = collecting_seeder
-        .collected
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
     let shared_seat_cache = warmup_evaluator.seat_template_cache();
 
     struct GateBAsyncParityFeed {
@@ -3409,7 +3309,6 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
             })
             .collect();
         let precomputed_tables = precomputed_tables.clone();
-        let preseeded_snapshots = preseeded_snapshots.clone();
         let shared_seat_cache = Arc::clone(&shared_seat_cache);
         let mode_label = mode_label.to_string();
 
@@ -3436,7 +3335,7 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
                 static_topology: Arc::clone(&ready_rt.topology.static_topology),
                 quote_overlay: Arc::new(QuoteOverlay::default()),
             })));
-            let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+            let revm_core = open_stage0_offline_sqlite_revm_core()?;
             let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
                 Arc::clone(&snapshots),
                 Arc::clone(&revm_core),
@@ -3602,7 +3501,6 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
                 block_pricer: Box::new(Stage0ReplayBlockPricer {
                     block_states,
                     revm_core: Arc::clone(&revm_core),
-                    preseeded_snapshots,
                 }),
                 block_feed: Box::new(block_feed),
                 orderflow_feed: Box::new(orderflow_feed),

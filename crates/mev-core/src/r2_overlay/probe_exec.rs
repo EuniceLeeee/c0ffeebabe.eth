@@ -3471,6 +3471,7 @@ mod tests {
 
     #[test]
     fn c12_0_r2_stale_frame_cannot_wipe_new_scope() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
         let revm = Arc::new(
             RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("memory revm"),
         );

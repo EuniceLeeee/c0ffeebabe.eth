@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -373,6 +374,24 @@ pub trait TelemetryAndJournal: Send + Sync {
     /// Emits a `publication-observer` or `endpoint-prewarm` timing record.
     fn record_block_timing(&self, timing: &BlockTimingRecord) -> Result<(), String>;
 
+    /// Records a Point 1 (`C12.1`) 7-segment block cutover timing observation into `live.log`
+    /// (`[searcher/cutover-segments] ...`) and retains it in the run summary artifact.
+    fn record_cutover_segments(&self, seg: &CutoverSegmentTelemetry) -> Result<(), String> {
+        let line = format!(
+            "[searcher/cutover-segments] block={} mdbxWaitUs={} getLogsUs={} l0PriceUs={} enumTableUs={} probeRefreshUs={} publishUs={} totalUs={} superseded={}",
+            seg.block_number,
+            seg.mdbx_wait_us,
+            seg.get_logs_us,
+            seg.l0_price_us,
+            seg.enum_table_us,
+            seg.probe_refresh_us,
+            seg.publish_us,
+            seg.total_us,
+            seg.superseded,
+        );
+        self.emit_live_log_line(&line)
+    }
+
     /// Records the single-owner [`WaveDisposition`] terminal lifecycle event.
     fn record_wave_disposition(&self, disposition: &WaveDisposition) -> Result<(), String>;
 
@@ -392,4 +411,158 @@ pub trait TelemetryAndJournal: Send + Sync {
 
     /// Executes the exact 5-step Stage 6.5.4 ordered shutdown sequence and returns completed phases.
     fn execute_ordered_shutdown(&self, had_gap: bool) -> Result<Vec<ShutdownPhase>, String>;
+}
+
+/// Additive 7-point causal stage telemetry (`C12.1`) capturing real monotonic stage timestamps
+/// and 7 strictly orthogonal accounting axes (NEVER summed together across multi-core workers!).
+///
+/// All fields carry `#[serde(default)]` to preserve forward/backward JSON compatibility.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalStageTelemetry {
+    // Monotonic stage timestamps (ns)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2_start_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2_end_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_start_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_end_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r3a_start_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r3a_end_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_start_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_end_ns: Option<u64>,
+
+    // 7 orthogonal accounting axes (NEVER summed together across multi-core!)
+    #[serde(default)]
+    pub admission_wait_us: u64,
+    #[serde(default)]
+    pub worker_wait_us: u64,
+    #[serde(default)]
+    pub cpu_time_us: u64,
+    #[serde(default)]
+    pub sync_wait_us: u64,
+    #[serde(default)]
+    pub cancel_waste_us: u64,
+    #[serde(default)]
+    pub wall_time_us: u64,
+    #[serde(default)]
+    pub useful_work_us: u64,
+
+    // Point 2: Scheduler & contention
+    #[serde(default)]
+    pub tier_yield_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemption_latency_us: Option<u64>,
+
+    // Point 3: Real R2
+    #[serde(default)]
+    pub r2_missing_probes: u32,
+    #[serde(default)]
+    pub r2_parse_diff_us: u64,
+    #[serde(default)]
+    pub r2_tx_open_count: u32,
+    #[serde(default)]
+    pub r2_tx_open_us: u64,
+    #[serde(default)]
+    pub r2_cpu_time_us: u64,
+
+    // Point 4: Enum
+    #[serde(default)]
+    pub enum_overlay_us: u64,
+    #[serde(default)]
+    pub enum_base_deep_wait_us: u64,
+    #[serde(default)]
+    pub enum_timed_out: bool,
+
+    // Point 5: Template cache
+    #[serde(default)]
+    pub tpl_hit: u32,
+    #[serde(default)]
+    pub tpl_cold_miss: u32,
+    #[serde(default)]
+    pub tpl_build_us: u64,
+    #[serde(default)]
+    pub post_cutover_cold_miss: bool,
+
+    // Point 6: R3a
+    #[serde(default)]
+    pub r3a_cpu_time_us: u64,
+    #[serde(default)]
+    pub r3a_tx_open_count: u32,
+    #[serde(default)]
+    pub r3a_tx_open_us: u64,
+    #[serde(default)]
+    pub r3a_all_revert_seats: u32,
+    #[serde(default)]
+    pub r3a_session_reused: u32,
+
+    // Point 7: Settlement & health
+    #[serde(default)]
+    pub settle_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_records_len: Option<u64>,
+}
+
+/// Point 1 (`C12.1`): 7-segment block cutover timing record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutoverSegmentTelemetry {
+    #[serde(default)]
+    pub block_number: u64,
+    #[serde(default)]
+    pub mdbx_wait_us: u64,
+    #[serde(default)]
+    pub get_logs_us: u64,
+    #[serde(default)]
+    pub l0_price_us: u64,
+    #[serde(default)]
+    pub enum_table_us: u64,
+    #[serde(default)]
+    pub probe_refresh_us: u64,
+    #[serde(default)]
+    pub publish_us: u64,
+    #[serde(default)]
+    pub total_us: u64,
+    #[serde(default)]
+    pub superseded: bool,
+}
+
+/// Per-stream 4-dimensional profitability counts (`C12.1`, Point 7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfitabilityFourDimCounts {
+    #[serde(default)]
+    pub profitable_waves: u64,
+    #[serde(default)]
+    pub logical_replacement_groups: u64,
+    #[serde(default)]
+    pub profitable_target_blocks: u64,
+    #[serde(default)]
+    pub unique_route_opportunities: u64,
+}
+
+/// Point 7 (`C12.1`): 4-dimensional profitability rollup (overall + per-stream).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfitabilityFourDimSummary {
+    #[serde(default)]
+    pub profitable_waves: u64,
+    #[serde(default)]
+    pub logical_replacement_groups: u64,
+    #[serde(default)]
+    pub profitable_target_blocks: u64,
+    #[serde(default)]
+    pub unique_route_opportunities: u64,
+    #[serde(default)]
+    pub by_stream: BTreeMap<String, ProfitabilityFourDimCounts>,
 }
