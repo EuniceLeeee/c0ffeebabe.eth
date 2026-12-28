@@ -38,6 +38,12 @@ pub const CANONICAL_DRY_RUN_TIPPER: &str = "0x7777777777777777777777777777777777
 pub trait EnvSource {
     fn get(&self, key: &str) -> Option<String>;
     fn keys_with_prefix(&self, prefix: &str) -> Vec<(String, String)>;
+    /// Whether host default filesystem paths (e.g. `/opt/mev-cloud/golden-stage0/tapes/latest`)
+    /// may be auto-discovered when neither CLI nor env specifies `--tape-dir` / `MEV_TEST_TAPE_DIR`.
+    /// `ProcessEnv` returns `true`; isolated test `MapEnv` returns `false` for host hermeticity.
+    fn allow_host_default_tape_probe(&self) -> bool {
+        true
+    }
 }
 
 /// Real OS process environment.
@@ -80,6 +86,10 @@ impl EnvSource for MapEnv {
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    fn allow_host_default_tape_probe(&self) -> bool {
+        false
     }
 }
 
@@ -1354,6 +1364,7 @@ pub fn resolve_replay_config(
         .package_b_state_fixture
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_FIXTURE_DIR")).map(PathBuf::from));
+    let mut recent_100b_logs_fixture: Option<PathBuf> = None;
 
     // Standardized Persistent Tape resolution (`C12.1`): honors `--tape-dir`, then
     // `MEV_TEST_TAPE_DIR`, then `/opt/mev-cloud/golden-stage0/tapes/latest` ONLY when no explicit
@@ -1369,9 +1380,11 @@ pub fn resolve_replay_config(
     } else if !has_explicit_replay_source {
         if let Some(env_td) = non_empty(env.get("MEV_TEST_TAPE_DIR")) {
             Some(PathBuf::from(env_td))
-        } else {
+        } else if env.allow_host_default_tape_probe() {
             let default_td = PathBuf::from(DEFAULT_PERSISTENT_TAPE_DIR);
             default_td.exists().then_some(default_td)
+        } else {
+            None
         }
     } else {
         None
@@ -1410,6 +1423,9 @@ pub fn resolve_replay_config(
             if release_dir.is_none() {
                 release_dir = m.resolve_release_dir(base_dir);
             }
+            if recent_100b_logs_fixture.is_none() {
+                recent_100b_logs_fixture = m.resolve_logs_path(base_dir);
+            }
         } else {
             let sqlite_cand = base_dir.join("state-snapshot.sqlite");
             if package_b_state_fixture.is_none() && sqlite_cand.is_file() {
@@ -1430,6 +1446,10 @@ pub fn resolve_replay_config(
             let rel_cand = base_dir.join("release");
             if release_dir.is_none() && rel_cand.is_dir() {
                 release_dir = Some(rel_cand);
+            }
+            let logs_cand = base_dir.join("logs.jsonl");
+            if recent_100b_logs_fixture.is_none() && logs_cand.is_file() {
+                recent_100b_logs_fixture = Some(logs_cand);
             }
         }
     }
@@ -1493,7 +1513,7 @@ pub fn resolve_replay_config(
         orderflow_journal_dir,
         seed_continuation_dir,
         package_b_state_fixture,
-        recent_100b_logs_fixture: None,
+        recent_100b_logs_fixture,
         mdbx_path: None,
         enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
         enabled_channels: vec![WaveChannelKind::DryRun],

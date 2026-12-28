@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/tape-ab-compare.sh <baseline_bin> <candidate_bin> [tape_dir] \
-#       [--mode deterministic-parity|live-equivalent] [--allow-strategy-diff]
+#       [--mode deterministic-parity|live-equivalent] [--from-block <N>] [--to-block <N>] [--allow-strategy-diff]
 #
 # Hard invariants:
 # - Strictly 100% offline (unsets all RPC/WS/MDBX/Alchemy env vars and NEVER passes --rpc-url).
@@ -17,7 +17,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/tape-ab-compare.sh <baseline_bin> <candidate_bin> [tape_dir] [--mode deterministic-parity|live-equivalent] [--allow-strategy-diff]
+Usage: scripts/tape-ab-compare.sh <baseline_bin> <candidate_bin> [tape_dir] [--mode deterministic-parity|live-equivalent] [--from-block <N>] [--to-block <N>] [--allow-strategy-diff]
 
 Environment:
   MEV_TEST_TAPE_DIR   Default tape directory (fallback: /opt/mev-cloud/golden-stage0/tapes/latest)
@@ -38,6 +38,8 @@ TAPE_DIR="${MEV_TEST_TAPE_DIR:-/opt/mev-cloud/golden-stage0/tapes/latest}"
 MODE="deterministic-parity"
 ALLOW_STRATEGY_DIFF=0
 TAPE_DIR_SET=0
+FROM_BLOCK=""
+TO_BLOCK=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,6 +53,30 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mode=*)
       MODE="${1#*=}"
+      shift
+      ;;
+    --from-block)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --from-block requires a block number" >&2
+        exit 2
+      fi
+      FROM_BLOCK="$2"
+      shift 2
+      ;;
+    --from-block=*)
+      FROM_BLOCK="${1#*=}"
+      shift
+      ;;
+    --to-block)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --to-block requires a block number" >&2
+        exit 2
+      fi
+      TO_BLOCK="$2"
+      shift 2
+      ;;
+    --to-block=*)
+      TO_BLOCK="${1#*=}"
       shift
       ;;
     --allow-strategy-diff)
@@ -132,6 +158,12 @@ if [[ -n "${MEV_EXPECTED_RELEASE_SHA256:-}" ]]; then
   EXTRA_RELEASE_FLAGS+=(--expected-release-sha256 "$MEV_EXPECTED_RELEASE_SHA256")
 else
   EXTRA_RELEASE_FLAGS+=(--allow-unpinned-release)
+fi
+if [[ -n "$FROM_BLOCK" ]]; then
+  EXTRA_RELEASE_FLAGS+=(--from-block "$FROM_BLOCK")
+fi
+if [[ -n "$TO_BLOCK" ]]; then
+  EXTRA_RELEASE_FLAGS+=(--to-block "$TO_BLOCK")
 fi
 
 run_offline_bin() {

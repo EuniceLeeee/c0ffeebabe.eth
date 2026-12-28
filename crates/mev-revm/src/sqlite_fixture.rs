@@ -171,8 +171,16 @@ pub fn write_recorded_sqlite_fixture(
             for rec in &dump.headers {
                 let hdr = &rec.header;
                 let header_json = format!(
-                    r#"{{"gasUsed":"0x{:x}","miner":"{:#x}","mixHash":"{:#x}"}}"#,
-                    hdr.gas_used, rec.coinbase, rec.prevrandao
+                    r#"{{"number":"0x{:x}","hash":"{:#x}","parentHash":"{:#x}","timestamp":"0x{:x}","gasLimit":"0x{:x}","baseFeePerGas":"0x{:x}","gasUsed":"0x{:x}","miner":"{:#x}","mixHash":"{:#x}"}}"#,
+                    hdr.number,
+                    hdr.hash,
+                    hdr.parent_hash,
+                    hdr.timestamp_sec,
+                    hdr.gas_limit,
+                    hdr.base_fee_per_gas_wei,
+                    hdr.gas_used,
+                    rec.coinbase,
+                    rec.prevrandao
                 );
                 stmt.execute(params![
                     hdr.number as i64,

@@ -3516,8 +3516,13 @@ pub fn build_shared_revm_core(
                     )
                 })?,
             );
+            let exec_lookup_block = fixture
+                .all_block_headers()
+                .ok()
+                .and_then(|hs| hs.last().map(|h| h.number))
+                .unwrap_or_else(|| fixture.base_block());
             let exec_code = fixture
-                .read_account_at_block(executor_addr, fixture.base_block())
+                .read_account_at_block(executor_addr, exec_lookup_block)
                 .ok()
                 .flatten()
                 .and_then(|a| a.code)
@@ -3553,8 +3558,13 @@ pub fn build_shared_revm_core(
                 )
             })?,
         );
+        let exec_lookup_block = fixture
+            .all_block_headers()
+            .ok()
+            .and_then(|hs| hs.last().map(|h| h.number))
+            .unwrap_or_else(|| fixture.base_block());
         let exec_code = fixture
-            .read_account_at_block(executor_addr, fixture.base_block())
+            .read_account_at_block(executor_addr, exec_lookup_block)
             .ok()
             .flatten()
             .and_then(|a| a.code)
@@ -3800,6 +3810,15 @@ pub fn finalize_recorded_tape(
         .or(ready_report.package_root.as_ref())
         .map(|p| p.display().to_string());
 
+    let initial_quote_overlay_rel = tape_dir
+        .join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME)
+        .is_file()
+        .then(|| TAPE_INITIAL_QUOTE_OVERLAY_FILENAME.to_string());
+    let logs_rel = tape_dir
+        .join(TAPE_LOGS_FILENAME)
+        .is_file()
+        .then(|| TAPE_LOGS_FILENAME.to_string());
+
     let manifest = TapeManifest {
         schema: TAPE_MANIFEST_SCHEMA_V1.to_string(),
         created_at_utc,
@@ -3814,6 +3833,8 @@ pub fn finalize_recorded_tape(
         orderflow_dir: orderflow_rel,
         ready_dir: ready_dir_str,
         release_dir: release_dir_str,
+        initial_quote_overlay_path: initial_quote_overlay_rel,
+        logs_path: logs_rel,
     };
     write_tape_manifest(tape_dir, &manifest)
 }
@@ -3901,14 +3922,203 @@ fn load_continuation_deltas_by_block(
     Ok(by_block)
 }
 
-#[derive(Debug, Deserialize)]
+const TAPE_INITIAL_QUOTE_OVERLAY_SCHEMA_V1: &str = "c12.tape.initial-quote-overlay.v1";
+const TAPE_INITIAL_QUOTE_OVERLAY_FILENAME: &str = "initial-quote-overlay.json";
+const TAPE_LOGS_FILENAME: &str = "logs.jsonl";
+const MAX_REPLAY_L0_CATCHUP_BLOCKS: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedInitialQuoteEntry {
+    edge_id: String,
+    amount_in_raw: String,
+    amount_out_raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedTokenMarkRate {
+    numerator: String,
+    denominator: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedInitialQuoteOverlay {
+    schema: String,
+    block_number: u64,
+    block_hash: String,
+    parent_hash: String,
+    timestamp_sec: u64,
+    base_fee_per_gas_wei: String,
+    next_base_fee_wei: String,
+    gas_limit: u64,
+    gas_used: u64,
+    graph_generation: u64,
+    quotes: Vec<RecordedInitialQuoteEntry>,
+    #[serde(default)]
+    disabled_edge_ids: Vec<String>,
+    #[serde(default)]
+    token_to_weth_ratios: BTreeMap<String, RecordedTokenMarkRate>,
+}
+
+fn write_recorded_initial_quote_overlay(
+    tape_dir: &Path,
+    snap: &BlockSnapshot,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(tape_dir)
+        .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
+    let mut quotes: Vec<RecordedInitialQuoteEntry> = Vec::with_capacity(snap.quote_overlay.quotes.len());
+    for (eid, q) in snap.quote_overlay.quotes.to_btree_map() {
+        if !q.amount_in_raw.is_zero() && !q.amount_out_raw.is_zero() {
+            quotes.push(RecordedInitialQuoteEntry {
+                edge_id: eid,
+                amount_in_raw: q.amount_in_raw.to_string(),
+                amount_out_raw: q.amount_out_raw.to_string(),
+            });
+        }
+    }
+    let disabled_edge_ids: Vec<String> = snap.quote_overlay.disabled_edge_ids.iter().cloned().collect();
+    let mut token_to_weth_ratios = BTreeMap::new();
+    for (addr, mark) in &snap.quote_overlay.token_to_weth_ratios {
+        token_to_weth_ratios.insert(
+            format!("{addr:#x}"),
+            RecordedTokenMarkRate {
+                numerator: mark.num.to_string(),
+                denominator: mark.den.to_string(),
+            },
+        );
+    }
+    let payload = RecordedInitialQuoteOverlay {
+        schema: TAPE_INITIAL_QUOTE_OVERLAY_SCHEMA_V1.to_string(),
+        block_number: snap.block_number,
+        block_hash: format!("{:#x}", snap.block_hash),
+        parent_hash: format!("{:#x}", snap.parent_hash),
+        timestamp_sec: snap.timestamp_sec,
+        base_fee_per_gas_wei: snap.base_fee_per_gas_wei.to_string(),
+        next_base_fee_wei: snap.next_base_fee_wei.to_string(),
+        gas_limit: snap.gas_limit,
+        gas_used: snap.gas_used,
+        graph_generation: snap.graph_generation,
+        quotes,
+        disabled_edge_ids,
+        token_to_weth_ratios,
+    };
+    let dst = tape_dir.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
+    let tmp = tape_dir.join(format!(
+        ".{TAPE_INITIAL_QUOTE_OVERLAY_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp initial-quote-overlay '{}': {e}", tmp.display()))?;
+    serde_json::to_writer(&mut f, &payload)
+        .map_err(|e| format!("serialize initial-quote-overlay '{}': {e}", tmp.display()))?;
+    f.write_all(b"\n")
+        .and_then(|_| f.flush())
+        .map_err(|e| format!("flush initial-quote-overlay '{}': {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename initial-quote-overlay '{}': {e}", dst.display())
+    })?;
+    Ok(dst)
+}
+
+fn load_recorded_initial_quote_overlay(path: &Path) -> Result<RecordedInitialQuoteOverlay, String> {
+    let f = File::open(path)
+        .map_err(|e| format!("open initial-quote-overlay '{}': {e}", path.display()))?;
+    let reader = BufReader::with_capacity(256 * 1024, f);
+    serde_json::from_reader(reader)
+        .map_err(|e| format!("parse initial-quote-overlay '{}': {e}", path.display()))
+}
+
+fn resolve_tape_initial_quote_overlay_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
+    if let Some(ref td) = cfg.tape_dir {
+        let base_dir = if td.is_file() {
+            td.parent().unwrap_or(td)
+        } else {
+            td.as_path()
+        };
+        if td.join("manifest.json").is_file() || td.is_file() {
+            if let Ok(m) = load_tape_manifest(td) {
+                if let Some(p) = m.resolve_initial_quote_overlay_path(base_dir) {
+                    return Some(p);
+                }
+            }
+        }
+        let direct = base_dir.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    if let Some(ref corpus) = cfg.corpus_dir {
+        let direct = corpus.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
+}
+
+/// Append-only per-block `logs.jsonl` recorder for `--record-tape-dir` (`C12.1.1`), writing the
+/// exact [`ReplayLogsJsonlLine`] schema consumed by `load_replay_logs_by_block`.
+struct TapeLogsWriter {
+    file: Mutex<File>,
+}
+
+impl TapeLogsWriter {
+    fn open(tape_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(tape_dir)
+            .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
+        let path = tape_dir.join(TAPE_LOGS_FILENAME);
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("open tape logs writer '{}': {e}", path.display()))?;
+        Ok(Self {
+            file: Mutex::new(file),
+        })
+    }
+
+    fn append_block_logs(&self, block_number: u64, raw_logs: &[RawEthLog]) -> Result<(), String> {
+        let line_rec = ReplayLogsJsonlLine {
+            block_number,
+            logs: raw_logs
+                .iter()
+                .map(|l| ReplayRawJsonLog {
+                    address: format!("{:#x}", l.address),
+                    topics: l.topics.iter().map(|t| format!("{t:#x}")).collect(),
+                    data: format!("0x{}", hex::encode(&l.data)),
+                })
+                .collect(),
+        };
+        let encoded = serde_json::to_string(&line_rec)
+            .map_err(|e| format!("serialize tape logs for block {block_number}: {e}"))?;
+        let mut guard = self.file.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .write_all(encoded.as_bytes())
+            .and_then(|_| guard.write_all(b"\n"))
+            .and_then(|_| guard.flush())
+            .map_err(|e| format!("write tape logs for block {block_number}: {e}"))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct ReplayLogsJsonlLine {
     #[serde(rename = "blockNumber")]
     block_number: u64,
     logs: Vec<ReplayRawJsonLog>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ReplayRawJsonLog {
     address: String,
     topics: Vec<String>,
@@ -4003,6 +4213,24 @@ fn resolve_replay_logs_fixture_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBu
     if let Some(ref p) = cfg.recent_100b_logs_fixture {
         if p.exists() {
             return Some(p.clone());
+        }
+    }
+    if let Some(ref td) = cfg.tape_dir {
+        let base_dir = if td.is_file() {
+            td.parent().unwrap_or(td)
+        } else {
+            td.as_path()
+        };
+        if td.join("manifest.json").is_file() || td.is_file() {
+            if let Ok(m) = load_tape_manifest(td) {
+                if let Some(p) = m.resolve_logs_path(base_dir) {
+                    return Some(p);
+                }
+            }
+        }
+        let cand = base_dir.join(TAPE_LOGS_FILENAME);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     if let Some(ref corpus) = cfg.corpus_dir {
@@ -6320,9 +6548,11 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     live_mdbx_state_db: Option<Arc<StateDb>>,
     replay_logs_by_block: BTreeMap<u64, Vec<RawEthLog>>,
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
+    offline_headers_by_hash: HashMap<B256, BlockHeaderSummary>,
     probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
     telemetry: Arc<UnifiedTelemetrySink>,
     tape_recorder: Option<Arc<StateDbReadRecorder>>,
+    tape_logs_writer: Option<Arc<TapeLogsWriter>>,
     last_cutover_segments: Option<CutoverSegmentTimings>,
 }
 
@@ -6410,6 +6640,14 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
                             header.number, header.hash
                         )
                     })?;
+                    if let Some(ref writer) = self.tape_logs_writer {
+                        if let Err(err) = writer.append_block_logs(header.number, &raw_logs) {
+                            let _ = self.telemetry.emit_live_log_line(&format!(
+                                "[searcher/tape-logs] WARN failed appending block={} logs: {err}",
+                                header.number
+                            ));
+                        }
+                    }
                     let matched = rt.touch_index.match_block_logs_canonical_l0(&raw_logs, None);
                     let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
                     touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
@@ -6518,25 +6756,36 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         }
     }
 
-    /// Attempts contiguous parent catch-up (`<= MAX_L0_CATCHUP_BLOCKS`) by walking canonical
-    /// parent headers via loopback Reth RPC `eth_getBlockByHash` back to a known ancestor in
-    /// `L0PricingEngine`'s history (`P0-03`).
+    /// Attempts contiguous parent catch-up (`<= MAX_L0_CATCHUP_BLOCKS` in Live via loopback Reth
+    /// RPC, or `<= MAX_REPLAY_L0_CATCHUP_BLOCKS` in Offline Replay via pre-indexed SQLite headers)
+    /// back to a known ancestor in `L0PricingEngine`'s history (`P0-03` + `C12.1.1`).
     fn resolve_contiguous_catchup_headers(
         &self,
         target: &BlockHeaderSummary,
     ) -> Result<Option<Vec<BlockHeaderSummary>>, String> {
-        let Some(ref rpc) = self.live_loopback_rpc else {
+        let max_depth = if self.live_loopback_rpc.is_some() {
+            MAX_L0_CATCHUP_BLOCKS
+        } else if !self.offline_headers_by_hash.is_empty() {
+            MAX_REPLAY_L0_CATCHUP_BLOCKS
+        } else {
             return Ok(None);
         };
         let mut rev_chain: Vec<BlockHeaderSummary> = vec![target.clone()];
         let mut cursor = target.clone();
-        for _ in 0..MAX_L0_CATCHUP_BLOCKS {
+        for _ in 0..max_depth {
             if cursor.parent_hash == B256::ZERO || cursor.number == 0 {
                 return Ok(None);
             }
-            let parent = match fetch_block_header_by_hash_loopback_rpc(rpc, cursor.parent_hash) {
-                Ok(hdr) => hdr,
-                Err(_) => return Ok(None),
+            let parent = if let Some(ref rpc) = self.live_loopback_rpc {
+                match fetch_block_header_by_hash_loopback_rpc(rpc, cursor.parent_hash) {
+                    Ok(hdr) => hdr,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                match self.offline_headers_by_hash.get(&cursor.parent_hash) {
+                    Some(hdr) => hdr.clone(),
+                    None => return Ok(None),
+                }
             };
             if parent.number.checked_add(1) != Some(cursor.number) {
                 return Err(format!(
@@ -6781,6 +7030,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                         && self.live_mdbx_state_db.is_some()
                         && total_blocks >= 2
                     {
+                        if let Some(ref rec) = self.tape_recorder {
+                            for hdr in &catchup_headers {
+                                rec.record_block_header(hdr, Address::ZERO, B256::ZERO);
+                            }
+                        }
                         if let Some(ref db) = self.live_mdbx_state_db {
                             for hdr in &catchup_headers {
                                 db.register_canonical_block_hash(hdr.number, hdr.hash);
@@ -7279,6 +7533,132 @@ fn seed_initial_quote_overlay(
     let cont_identity = boot.ready_report.identity.l0_pricing_kernel_id.clone();
     let persisted_fp = boot.ready_report.cutoff_hash;
 
+    // C12.1.1: In `Replay` mode, if `--tape-dir` provides `<tape_dir>/initial-quote-overlay.json`,
+    // load the exact converged cold-start `QuoteOverlay` (exact ~44k public-AMM base quotes,
+    // disabled set, and token-to-WETH ratios) so offline replay starts 100% identical to Live!
+    if cfg.entry_mode == EntryMode::Replay {
+        if let Some(overlay_path) = resolve_tape_initial_quote_overlay_path(cfg) {
+            let rec = load_recorded_initial_quote_overlay(&overlay_path)?;
+            let block_hash = rec
+                .block_hash
+                .trim()
+                .parse::<B256>()
+                .map_err(|e| format!("parse initial-quote-overlay blockHash: {e}"))?;
+            let parent_hash = rec
+                .parent_hash
+                .trim()
+                .parse::<B256>()
+                .map_err(|e| format!("parse initial-quote-overlay parentHash: {e}"))?;
+            let base_fee_per_gas_wei = rec
+                .base_fee_per_gas_wei
+                .trim()
+                .parse::<u128>()
+                .unwrap_or(0);
+            let next_base_fee_wei = rec.next_base_fee_wei.trim().parse::<u128>().unwrap_or(0);
+
+            let mut quote_map = BTreeMap::new();
+            for row in &rec.quotes {
+                if !topo.edges.is_empty() && !topo.edge_index_by_id.contains_key(&row.edge_id) {
+                    continue;
+                }
+                let Ok(amount_in_raw) = U256::from_str_radix(row.amount_in_raw.trim(), 10) else {
+                    continue;
+                };
+                let Ok(amount_out_raw) = U256::from_str_radix(row.amount_out_raw.trim(), 10) else {
+                    continue;
+                };
+                if !amount_in_raw.is_zero() && !amount_out_raw.is_zero() {
+                    quote_map.insert(
+                        row.edge_id.clone(),
+                        EdgeQuoteEntry {
+                            amount_in_raw,
+                            amount_out_raw,
+                        },
+                    );
+                }
+            }
+            let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
+            if has_non_standby && quote_map.is_empty() {
+                return Err(format!(
+                    "tape initial-quote-overlay '{}' yielded 0 admitted quotes for non-empty topology",
+                    overlay_path.display()
+                ));
+            }
+            let disabled_edge_ids: BTreeSet<String> = rec.disabled_edge_ids.into_iter().collect();
+            let mut token_to_weth_ratios = BTreeMap::new();
+            for (addr_hex, mark) in &rec.token_to_weth_ratios {
+                if let (Ok(addr), Some(rate)) = (
+                    addr_hex.trim().parse::<Address>(),
+                    TokenMarkRate::from_decimal_pair(&mark.numerator, &mark.denominator),
+                ) {
+                    token_to_weth_ratios.insert(addr, rate);
+                }
+            }
+            let loaded_count = quote_map.len();
+            let cur = boot.snapshots.load();
+            let pre_snap = Arc::new(BlockSnapshot {
+                execution_epoch: cur.execution_epoch,
+                graph_generation: cur.graph_generation.max(rec.graph_generation),
+                block_number: rec.block_number,
+                block_hash,
+                parent_hash,
+                timestamp_sec: rec.timestamp_sec,
+                base_fee_per_gas_wei,
+                next_base_fee_wei,
+                gas_limit: rec.gas_limit,
+                gas_used: rec.gas_used,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: rec.block_number,
+                    block_hash,
+                    quotes: ShardedQuoteMap::from_btree_map(&quote_map),
+                    changed_edge_ids: quote_map.keys().cloned().collect(),
+                    removed_edge_ids: BTreeSet::new(),
+                    disabled_edge_ids: disabled_edge_ids.clone(),
+                    token_to_weth_ratios: token_to_weth_ratios.clone(),
+                    force_refresh_edge_ids: BTreeSet::new(),
+                }),
+            });
+            let ratios = if token_to_weth_ratios.is_empty() {
+                build_overlay_ratios_from_engine(
+                    l0_cfg,
+                    &cont_identity,
+                    persisted_fp,
+                    Arc::clone(&pre_snap),
+                    pricing_state_keys.clone(),
+                )
+            } else {
+                token_to_weth_ratios
+            };
+            let seeded_snap = Arc::new(BlockSnapshot {
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: rec.block_number,
+                    block_hash,
+                    quotes: pre_snap.quote_overlay.quotes.clone(),
+                    changed_edge_ids: pre_snap.quote_overlay.changed_edge_ids.clone(),
+                    removed_edge_ids: BTreeSet::new(),
+                    disabled_edge_ids,
+                    token_to_weth_ratios: ratios,
+                    force_refresh_edge_ids: BTreeSet::new(),
+                }),
+                ..(*pre_snap).clone()
+            });
+            let _ = boot.snapshots.publish(seeded_snap);
+            let _ = boot.telemetry.emit_live_log_line(&format!(
+                "[searcher/l0-cold-start] source=tape-initial-quote-overlay path={} block={} hash={:#x} quotedEdges={}",
+                overlay_path.display(),
+                rec.block_number,
+                block_hash,
+                loaded_count,
+            ));
+            return Ok(ColdStartSeedOutcome {
+                initial_quotes_loaded: loaded_count,
+                replay_deltas_by_block: BTreeMap::new(),
+                pool_state_cache: Arc::new(PoolStateCache::new(B256::ZERO, 16_384)),
+            });
+        }
+    }
+
     // Resolve continuation directory (explicit `--seed-continuation-dir`, or `live --no-fresh-prices`
     // fallback to `<run_dir>/price-continuation` if `current.bin` is present).
     let continuation_dir = cfg.seed_continuation_dir.clone().or_else(|| {
@@ -7660,6 +8040,32 @@ fn seed_initial_quote_overlay(
         }
 
         let final_quoted = final_snap.quote_overlay.quotes.len();
+        if let Some(ref tape_dir) = cfg.record_tape_dir {
+            if let Some(ref rec) = shared_revm.tape_recorder {
+                rec.record_block_header(
+                    &BlockHeaderSummary {
+                        number: final_snap.block_number,
+                        hash: final_snap.block_hash,
+                        parent_hash: final_snap.parent_hash,
+                        timestamp_sec: final_snap.timestamp_sec,
+                        base_fee_per_gas_wei: final_snap.base_fee_per_gas_wei,
+                        gas_limit: final_snap.gas_limit,
+                        gas_used: final_snap.gas_used,
+                        slot: None,
+                    },
+                    Address::ZERO,
+                    B256::ZERO,
+                );
+            }
+            let saved_path = write_recorded_initial_quote_overlay(tape_dir, final_snap.as_ref())?;
+            let _ = boot.telemetry.emit_live_log_line(&format!(
+                "[searcher/tape-initial-quote-overlay] path={} block={} hash={:#x} quotedEdges={}",
+                saved_path.display(),
+                final_snap.block_number,
+                final_snap.block_hash,
+                final_quoted,
+            ));
+        }
         let _ = boot.snapshots.publish(final_snap);
         return Ok(ColdStartSeedOutcome {
             initial_quotes_loaded: final_quoted,
@@ -7765,6 +8171,22 @@ fn build_production_block_pricer(
     );
     let inner = L0EngineBlockPricer::new(engine, quoter);
 
+    let offline_headers_by_hash: HashMap<B256, BlockHeaderSummary> = shared_revm
+        .revm_core
+        .state_db()
+        .offline_sqlite_fixture()
+        .and_then(|fix| fix.all_block_headers().ok())
+        .map(|hs| hs.into_iter().map(|h| (h.hash, h)).collect())
+        .unwrap_or_default();
+    let tape_logs_writer = if cfg.entry_mode == EntryMode::Live {
+        match cfg.record_tape_dir {
+            Some(ref tape_dir) => Some(Arc::new(TapeLogsWriter::open(tape_dir)?)),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let pricer = ProductionBlockPricer {
         entry_mode: cfg.entry_mode,
         inner,
@@ -7776,9 +8198,11 @@ fn build_production_block_pricer(
             .then(|| Arc::clone(shared_revm.revm_core.state_db())),
         replay_logs_by_block,
         replay_deltas_by_block,
+        offline_headers_by_hash,
         probe_manager,
         telemetry: Arc::clone(&boot.telemetry),
         tape_recorder: shared_revm.tape_recorder.clone(),
+        tape_logs_writer,
         last_cutover_segments: None,
     };
     let _ = boot.telemetry.emit_live_log_line(&format!(
@@ -9684,9 +10108,11 @@ mod tests {
             live_mdbx_state_db: None,
             replay_logs_by_block: BTreeMap::new(),
             replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
             probe_manager: None,
             telemetry,
             tape_recorder: None,
+            tape_logs_writer: None,
             last_cutover_segments: None,
         };
 
@@ -13636,9 +14062,11 @@ mod tests {
             live_mdbx_state_db: None,
             replay_logs_by_block: BTreeMap::new(),
             replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
             probe_manager: Some(Arc::clone(&probe_mgr_arc)),
             telemetry,
             tape_recorder: None,
+            tape_logs_writer: None,
             last_cutover_segments: None,
         };
 
@@ -14243,9 +14671,11 @@ mod tests {
             live_mdbx_state_db: None,
             replay_logs_by_block: BTreeMap::new(),
             replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
             probe_manager: None,
             telemetry,
             tape_recorder: None,
+            tape_logs_writer: None,
             last_cutover_segments: None,
         };
 
@@ -14288,5 +14718,196 @@ mod tests {
         assert!(pricer.inner.engine.native_eth_edges().contains("eth-weth"));
         assert_eq!(pricer.inner.engine.recent_snapshots_len(), 2);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c12_1_1_recorded_tape_header_json_overlay_and_logs_roundtrip() {
+        use mev_revm::sqlite_fixture::{
+            write_recorded_sqlite_fixture, RecordedTapeHeader, RecordedTapeStateDump,
+        };
+        use mev_streams::block_feed::replay::{
+            load_headers_from_sqlite, ReplayBlockFeed, ReplayBlockFeedOptions,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c12_1_1_tape_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Full RPC `header_json` round-trip via `write_recorded_sqlite_fixture` -> `ReplayBlockFeed::from_sqlite`
+        let h100 = B256::repeat_byte(0xa0);
+        let h101 = B256::repeat_byte(0xa1);
+        let h99 = B256::repeat_byte(0x99);
+        let sqlite_path = dir.join("state-snapshot.sqlite");
+        let dump = RecordedTapeStateDump {
+            base_block: 100,
+            headers: vec![
+                RecordedTapeHeader {
+                    header: BlockHeaderSummary {
+                        number: 100,
+                        hash: h100,
+                        parent_hash: h99,
+                        timestamp_sec: 1_798_437_000,
+                        base_fee_per_gas_wei: 12_345_678_900,
+                        gas_limit: 36_000_000,
+                        gas_used: 18_111_222,
+                        slot: None,
+                    },
+                    coinbase: Address::repeat_byte(0x11),
+                    prevrandao: B256::repeat_byte(0x22),
+                },
+                RecordedTapeHeader {
+                    header: BlockHeaderSummary {
+                        number: 101,
+                        hash: h101,
+                        parent_hash: h100,
+                        timestamp_sec: 1_798_437_012,
+                        base_fee_per_gas_wei: 12_500_000_000,
+                        gas_limit: 36_000_000,
+                        gas_used: 19_222_333,
+                        slot: None,
+                    },
+                    coinbase: Address::repeat_byte(0x11),
+                    prevrandao: B256::repeat_byte(0x33),
+                },
+            ],
+            metadata: BTreeMap::from([("schema".to_string(), "c12.tape.sqlite.v1".to_string())]),
+            ..RecordedTapeStateDump::default()
+        };
+        write_recorded_sqlite_fixture(&sqlite_path, &dump).expect("write sqlite");
+        let headers = load_headers_from_sqlite(&sqlite_path, None, None)
+            .expect("decode full header_json sqlite");
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].number, 100);
+        assert_eq!(headers[0].hash, h100);
+        assert_eq!(headers[0].gas_used, 18_111_222);
+        assert_eq!(headers[1].parent_hash, h100);
+        assert_eq!(headers[1].gas_used, 19_222_333);
+        let feed_full =
+            ReplayBlockFeed::from_sqlite(&sqlite_path, ReplayBlockFeedOptions::default())
+                .expect("ReplayBlockFeed::from_sqlite full header_json");
+        assert_eq!(feed_full.remaining_headers(), 2);
+
+        // 2. `initial-quote-overlay.json` + `logs.jsonl` + `TapeManifest` write & auto-discovery
+        let tok_usdc = Address::repeat_byte(0xaa);
+        let topo = StaticTopology::build(1, "c12-1-1-fp", h100, Vec::new());
+        let mut quotes = BTreeMap::new();
+        quotes.insert(
+            "edge-1".to_string(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(20_000_000_000_000_000u128),
+                amount_out_raw: U256::from(55_000_000u64),
+            },
+        );
+        let mut ratios = BTreeMap::new();
+        ratios.insert(
+            tok_usdc,
+            TokenMarkRate::from_u256(
+                U256::from(20_000_000_000_000_000u128),
+                U256::from(55_000_000u64),
+            )
+            .expect("ratio"),
+        );
+        let snap = BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 7,
+            block_number: 100,
+            block_hash: h100,
+            parent_hash: h99,
+            timestamp_sec: 1_798_437_000,
+            base_fee_per_gas_wei: 12_345_678_900,
+            next_base_fee_wei: 12_500_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_111_222,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 100,
+                block_hash: h100,
+                quotes: ShardedQuoteMap::from_btree_map(&quotes),
+                changed_edge_ids: BTreeSet::from(["edge-1".to_string()]),
+                removed_edge_ids: BTreeSet::new(),
+                disabled_edge_ids: BTreeSet::from(["edge-dead".to_string()]),
+                token_to_weth_ratios: ratios,
+                force_refresh_edge_ids: BTreeSet::new(),
+            }),
+        };
+        let ov_path =
+            write_recorded_initial_quote_overlay(&dir, &snap).expect("write initial overlay");
+        let loaded_ov = load_recorded_initial_quote_overlay(&ov_path).expect("load initial overlay");
+        assert_eq!(loaded_ov.block_number, 100);
+        assert_eq!(loaded_ov.quotes.len(), 1);
+        assert_eq!(loaded_ov.quotes[0].edge_id, "edge-1");
+        assert_eq!(loaded_ov.disabled_edge_ids, vec!["edge-dead".to_string()]);
+        assert_eq!(loaded_ov.token_to_weth_ratios.len(), 1);
+
+        let logs_writer = TapeLogsWriter::open(&dir).expect("open tape logs writer");
+        logs_writer
+            .append_block_logs(
+                101,
+                &[RawEthLog {
+                    address: Address::repeat_byte(0xbb),
+                    topics: vec![B256::repeat_byte(0xcc)],
+                    data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
+                }],
+            )
+            .expect("append block 101 logs");
+        drop(logs_writer);
+
+        let manifest = TapeManifest {
+            schema: TAPE_MANIFEST_SCHEMA_V1.to_string(),
+            created_at_utc: "unix-ms:1798437000000".to_string(),
+            binary_git_sha: "52a23e9391f0".to_string(),
+            ready_manifest_commit: Some("729c7db18cdd".to_string()),
+            block_min: 100,
+            block_max: 101,
+            blocks_count: 2,
+            frames_count: 42,
+            sqlite_path: Some("state-snapshot.sqlite".to_string()),
+            frames_path: None,
+            orderflow_dir: None,
+            ready_dir: None,
+            release_dir: None,
+            initial_quote_overlay_path: Some(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME.to_string()),
+            logs_path: Some(TAPE_LOGS_FILENAME.to_string()),
+        };
+        write_tape_manifest(&dir, &manifest).expect("write manifest");
+        let loaded_manifest = load_tape_manifest(&dir).expect("load manifest");
+        assert_eq!(
+            loaded_manifest.resolve_initial_quote_overlay_path(&dir),
+            Some(ov_path.clone())
+        );
+        let logs_path = loaded_manifest
+            .resolve_logs_path(&dir)
+            .expect("resolve logs.jsonl");
+        let loaded_logs = load_replay_logs_by_block(&logs_path).expect("load logs.jsonl");
+        assert_eq!(loaded_logs.len(), 1);
+        assert_eq!(loaded_logs[&101].len(), 1);
+        assert_eq!(loaded_logs[&101][0].address, Address::repeat_byte(0xbb));
+        assert_eq!(loaded_logs[&101][0].data.as_ref(), &[0xde, 0xad, 0xbe, 0xef]);
+
+        let run_dir = dir.join("replay-run");
+        let cli = Cli::parse_from([
+            "mev-searcher",
+            "replay",
+            "--tape-dir",
+            dir.to_str().unwrap(),
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--from-block",
+            "100",
+            "--to-block",
+            "101",
+        ]);
+        let Command::Replay(args) = cli.command else {
+            unreachable!()
+        };
+        let cfg = resolve_replay_config(&args, &MapEnv::default()).expect("resolve replay cfg");
+        assert_eq!(resolve_tape_initial_quote_overlay_path(&cfg), Some(ov_path));
+        assert_eq!(resolve_replay_logs_fixture_dir(&cfg), Some(logs_path.clone()));
+        assert_eq!(cfg.recent_100b_logs_fixture, Some(logs_path));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

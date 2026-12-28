@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::block_feed::header_parse::{
-    parse_b256, parse_eth_header_value, parse_u128_quantity, BlockFeedError,
+    parse_b256, parse_eth_header_value, parse_u128_quantity, parse_u64_quantity, BlockFeedError,
 };
 
 /// Configuration controlling Stage 0 header loading, chain validation, and timing pacing.
@@ -425,6 +425,34 @@ pub(crate) fn decode_sqlite_header_row(
     let val: Value = serde_json::from_str(header_json).map_err(|e| {
         BlockFeedError::JsonParseError(format!("sqlite header_json for block {number}: {e}"))
     })?;
+    // C12.1.1: Support both full RPC `header_json` (validated strictly against SQL columns) and
+    // partial `header_json` (e.g., `{"gasUsed":"0x...","miner":"...","mixHash":"..."}` emitted by
+    // early C12.1 tapes) by populating core header fields from the SQL columns when absent in JSON.
+    let has_full_rpc_fields = val.get("number").is_some()
+        && val.get("hash").is_some()
+        && val.get("parentHash").is_some();
+    if !has_full_rpc_fields {
+        let gas_used = match val.get("gasUsed").and_then(|v| v.as_str()) {
+            Some(raw) if !raw.trim().is_empty() => parse_u64_quantity(raw).map_err(|detail| {
+                BlockFeedError::InvalidHeaderField {
+                    field: "gasUsed",
+                    detail,
+                }
+            })?,
+            _ => 0u64,
+        };
+        return Ok(BlockHeaderSummary {
+            number,
+            hash,
+            parent_hash,
+            timestamp_sec,
+            base_fee_per_gas_wei: base_fee_col,
+            gas_limit,
+            gas_used,
+            slot: None,
+        });
+    }
+
     let parsed = parse_eth_header_value(&val)?;
     if parsed.number != number
         || parsed.hash != hash
@@ -575,4 +603,92 @@ pub fn is_recoverable_snapshot_incompatibility_error(message: &str) -> bool {
     .any(|k| lower.contains(k));
 
     mentions_snapshot_or_cont && mentions_corruption
+}
+
+#[cfg(test)]
+mod c12_1_1_tests {
+    use super::*;
+
+    #[test]
+    fn c12_1_1_sqlite_partial_header_json_fallback_and_full_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c12_1_1_sqlite_hdr_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let h99 = B256::repeat_byte(0x99);
+        let h100 = B256::repeat_byte(0xa0);
+        let h101 = B256::repeat_byte(0xa1);
+
+        let sqlite_path = dir.join("headers.sqlite");
+        let conn = Connection::open(&sqlite_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE headers (
+                block_number INTEGER PRIMARY KEY,
+                block_hash TEXT NOT NULL,
+                parent_hash TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                base_fee_per_gas TEXT NOT NULL,
+                gas_limit INTEGER NOT NULL,
+                header_json TEXT NOT NULL
+            );",
+        )
+        .expect("create headers");
+        // Row 1: partial legacy C12.1 `header_json` (only gasUsed/miner/mixHash)
+        conn.execute(
+            "INSERT INTO headers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                100i64,
+                format!("{h100:#x}"),
+                format!("{h99:#x}"),
+                1_798_437_000i64,
+                "0x2dfd1c04c",
+                36_000_000i64,
+                r#"{"gasUsed":"0x114567","miner":"0x1111111111111111111111111111111111111111","mixHash":"0x2222222222222222222222222222222222222222222222222222222222222222"}"#,
+            ],
+        )
+        .expect("insert partial header");
+        // Row 2: full 9-field RPC `header_json` (C12.1.1)
+        let full_json = serde_json::json!({
+            "number": "0x65",
+            "hash": format!("{h101:#x}"),
+            "parentHash": format!("{h100:#x}"),
+            "timestamp": "0x6b32964c",
+            "gasLimit": "0x2255100",
+            "baseFeePerGas": "0x2e90edd00",
+            "gasUsed": "0x123456",
+            "miner": "0x1111111111111111111111111111111111111111",
+            "mixHash": "0x3333333333333333333333333333333333333333333333333333333333333333"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO headers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                101i64,
+                format!("{h101:#x}"),
+                format!("{h100:#x}"),
+                1_798_477_388i64,
+                "0x2e90edd00",
+                36_000_000i64,
+                full_json,
+            ],
+        )
+        .expect("insert full header");
+        drop(conn);
+
+        let feed = ReplayBlockFeed::from_sqlite(&sqlite_path, ReplayBlockFeedOptions::default())
+            .expect("decode mixed partial + full sqlite headers");
+        assert_eq!(feed.headers.len(), 2);
+        assert_eq!(feed.headers[0].number, 100);
+        assert_eq!(feed.headers[0].hash, h100);
+        assert_eq!(feed.headers[0].parent_hash, h99);
+        assert_eq!(feed.headers[0].gas_used, 0x114567);
+        assert_eq!(feed.headers[1].number, 101);
+        assert_eq!(feed.headers[1].hash, h101);
+        assert_eq!(feed.headers[1].parent_hash, h100);
+        assert_eq!(feed.headers[1].gas_used, 0x123456);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -3185,6 +3185,10 @@ fn is_unresolved_or_non_adapted_outcome(rec: &UnifiedEvalRecord) -> bool {
 pub struct UnifiedEvaluatorMetrics {
     pub total_tasks: AtomicU64,
     pub cancelled_tasks: AtomicU64,
+    pub evaluated_tasks_total: AtomicU64,
+    pub profitable_waves_total: AtomicU64,
+    pub dry_run_signed_ready_total: AtomicU64,
+    pub submitted_live_total: AtomicU64,
     pub waves_submitted: AtomicU64,
     pub packed_waves: AtomicU64,
     pub seat_template_hits_total: AtomicU64,
@@ -3331,6 +3335,23 @@ impl UnifiedEvaluatorMetrics {
                     summary.missed_or_non_profitable.saturating_add(1);
             }
         }
+        // C12.1.1: Preserve accurate summary counts even when `records` is intentionally skipped
+        // in `EntryMode::Live` (or `retain_eval_records_cap == Some(0)`)!
+        summary.cancelled_tasks = summary
+            .cancelled_tasks
+            .max(self.cancelled_tasks.load(Ordering::Relaxed));
+        summary.local_evaluated_tasks = summary
+            .local_evaluated_tasks
+            .max(self.evaluated_tasks_total.load(Ordering::Relaxed));
+        summary.profitable_waves = summary
+            .profitable_waves
+            .max(self.profitable_waves_total.load(Ordering::Relaxed));
+        summary.dry_run_signed_ready_count = summary
+            .dry_run_signed_ready_count
+            .max(self.dry_run_signed_ready_total.load(Ordering::Relaxed));
+        summary.submitted_live_count = summary
+            .submitted_live_count
+            .max(self.submitted_live_total.load(Ordering::Relaxed));
         summary
     }
 
@@ -4048,6 +4069,29 @@ impl UnifiedOpportunityEvaluator {
     ///   `self.metrics.records.len()` to at most `cap`.
     #[inline]
     fn record_eval_metric(&self, rec: &UnifiedEvalRecord, entry_mode: EntryMode) {
+        if !rec.cancelled {
+            self.metrics
+                .evaluated_tasks_total
+                .fetch_add(1, Ordering::Relaxed);
+            if rec.profitable {
+                self.metrics
+                    .profitable_waves_total
+                    .fetch_add(1, Ordering::Relaxed);
+                match rec.disposition_kind {
+                    Some(WaveDispositionKind::DryRunSignedReady) => {
+                        self.metrics
+                            .dry_run_signed_ready_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(WaveDispositionKind::Submitted) => {
+                        self.metrics
+                            .submitted_live_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
         if entry_mode == EntryMode::Live || self.config.retain_eval_records_cap == Some(0) {
             return;
         }

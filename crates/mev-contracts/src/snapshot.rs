@@ -73,6 +73,15 @@ impl TokenMarkRate {
         })
     }
 
+    pub fn from_decimal_pair(num_str: &str, den_str: &str) -> Option<Self> {
+        let num = BigUint::parse_bytes(num_str.trim().as_bytes(), 10)?;
+        let den = BigUint::parse_bytes(den_str.trim().as_bytes(), 10)?;
+        if num.bits() == 0 || den.bits() == 0 {
+            return None;
+        }
+        Some(Self { num, den })
+    }
+
     pub fn as_u256_pair(&self) -> Option<(U256, U256)> {
         if !self.is_valid() {
             return None;

@@ -1792,6 +1792,10 @@ pub struct TapeManifest {
     pub ready_dir: Option<String>,
     #[serde(alias = "release_dir")]
     pub release_dir: Option<String>,
+    #[serde(default, alias = "initial_quote_overlay_path")]
+    pub initial_quote_overlay_path: Option<String>,
+    #[serde(default, alias = "logs_path")]
+    pub logs_path: Option<String>,
 }
 
 impl TapeManifest {
@@ -1841,6 +1845,18 @@ impl TapeManifest {
 
     pub fn resolve_release_dir(&self, tape_dir: &Path) -> Option<PathBuf> {
         Self::resolve_member_path(tape_dir, self.release_dir.as_deref(), "release")
+    }
+
+    pub fn resolve_initial_quote_overlay_path(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(
+            tape_dir,
+            self.initial_quote_overlay_path.as_deref(),
+            "initial-quote-overlay.json",
+        )
+    }
+
+    pub fn resolve_logs_path(&self, tape_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_member_path(tape_dir, self.logs_path.as_deref(), "logs.jsonl")
     }
 }
 

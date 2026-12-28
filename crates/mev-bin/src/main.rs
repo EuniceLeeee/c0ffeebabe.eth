@@ -522,6 +522,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
 
     // C12.1: If `--record-tape-dir <PATH>` was requested, flush the read-through SQLite state
     // snapshot, link/copy run artifacts, and write `<tape_dir>/manifest.json` after orderly shutdown!
+    let total_frames_observed = eval_gap_summary.total_tasks.max(local_evaluated_tasks);
     let recorded_tape_manifest = if let Some(ref record_dir) = cfg.record_tape_dir {
         let manifest_path = finalize_recorded_tape(
             record_dir,
@@ -529,7 +530,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             &boot.ready_report,
             tape_recorder.as_deref(),
             block_events,
-            local_evaluated_tasks,
+            total_frames_observed,
         )?;
         Some(manifest_path)
     } else {
