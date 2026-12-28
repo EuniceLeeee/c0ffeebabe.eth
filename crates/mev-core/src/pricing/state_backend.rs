@@ -908,10 +908,11 @@ fn execute_envelope_demand_fetch<P: PinnedStateProvider>(
     }
 }
 
-/// Demand-fetched single-leg BotVM `execSubscript(bytes)` executor over any [`PinnedStateProvider`]
-/// (including [`OfflineSqliteStateBackend`] and [`OverlayStateDb`]), measuring BOTH exact
-/// `amount_out` (`0 wei`) AND exact `amount_spent` (`<99%` partial-fill detection) and validating
-/// via `mev_selector_vm::runtime::quote_single_leg_botvm_revm`.
+/// Legacy demand-fetched single-leg BotVM `execSubscript(bytes)` executor over any
+/// [`PinnedStateProvider`] (retired from production L0/cutover in `C12.3A`, where
+/// `ProductionL0EdgeQuoter` executes exclusively on `mev_revm::RevmCoreInner` `DirtyEvm` +
+/// `StateDb::BlockReadCache`; retained strictly for offline `accept/{rule2_funnel,rule3_witness}`
+/// and `tests/stage2a_l0_pricing.rs` backward compatibility).
 pub struct PinnedRevmExecutor {
     cache: Arc<PoolStateCache>,
 }
@@ -1421,9 +1422,10 @@ enum ViewQuoteAttempt {
     Fatal(PricingStateError),
 }
 
-/// Live pinned Reth MDBX state backend strictly enforcing R-29 fixed-thread-slot discipline:
-/// MDBX RO transactions are permitted ONLY inside `mev-hot-*` (`HOT_POOL`) and `mev-bulk-*`
-/// (`BULK_POOL`) worker threads; Tokio/Journal/SQLite threads are rejected fail-closed!
+/// Legacy pinned Reth MDBX state backend strictly enforcing R-29 fixed-thread-slot discipline
+/// (retired from production L0/cutover in `C12.3A`, where `ProductionL0EdgeQuoter` routes directly
+/// through `mev_revm::RevmCoreInner` `DirtyEvm` + `StateDb::BlockReadCache`; retained strictly for
+/// `tests/stage2a_l0_pricing.rs` and `C12.2C` unit tests).
 #[derive(Clone)]
 pub struct LiveMdbxStateBackend {
     state_db: Arc<StateDb>,
@@ -2407,8 +2409,10 @@ pub struct PinnedCallCacheKey {
     pub calldata_hash: B256,
 }
 
-/// Bounded pass/block-scoped memoization cache for deterministic pinned `eth_call`, storage slots,
-/// and immutable ERC-20 `balanceOf` storage slot coordinates.
+/// Legacy bounded pass/block-scoped memoization cache for deterministic pinned `eth_call`,
+/// storage slots, and ERC-20 `balanceOf` storage slot coordinates (retired from production
+/// L0/cutover in `C12.3A` in favor of `StateDb::BlockReadCache`; retained strictly for offline
+/// `accept/{rule2_funnel,rule3_witness}` and `tests/stage2a_l0_pricing.rs` backward compatibility).
 pub struct PoolStateCache {
     max_entries: usize,
     pinned_hash: RwLock<B256>,

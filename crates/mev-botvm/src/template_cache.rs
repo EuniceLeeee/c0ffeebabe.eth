@@ -4,17 +4,25 @@
 #![forbid(unsafe_code)]
 
 use crate::encoder::{checked_uint256_add_one, hex_to_bytes, uint128_to_bytes, uint256_to_bytes};
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use mev_contracts::RuntimeClock;
 use num_bigint::{BigInt, BigUint, Sign};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|p| p.into_inner())
+}
+
+fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|p| p.into_inner())
 }
 
 fn normalize_key_lower(s: &str) -> String {
@@ -450,12 +458,268 @@ struct InFlightSlot {
     cv: Condvar,
 }
 
+/// Seat-scoped template cache key pinning `(block_hash, graph_generation, edge_ids, tail_edge_id)`
+/// (`C10 P0-1`, `C12.3A`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SeatTemplateKey {
+    pub block_hash: B256,
+    pub graph_generation: u64,
+    pub edge_ids: Vec<String>,
+    pub tail_edge_id: Option<String>,
+}
+
+impl SeatTemplateKey {
+    pub fn new(
+        block_hash: B256,
+        graph_generation: u64,
+        edge_ids: Vec<String>,
+        tail_edge_id: Option<String>,
+    ) -> Self {
+        Self {
+            block_hash,
+            graph_generation,
+            edge_ids,
+            tail_edge_id,
+        }
+    }
+}
+
+impl From<(B256, u64, Vec<String>, Option<String>)> for SeatTemplateKey {
+    fn from(v: (B256, u64, Vec<String>, Option<String>)) -> Self {
+        Self {
+            block_hash: v.0,
+            graph_generation: v.1,
+            edge_ids: v.2,
+            tail_edge_id: v.3,
+        }
+    }
+}
+
+/// Cached seat template entry sharing `Arc<CachedCycleTemplate>` zero-copy with
+/// [`CycleTemplateCache`]'s primary 6D store (`C12.3A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatTemplateValue {
+    pub template: Arc<CachedCycleTemplate>,
+    pub custom_coarse_amounts: Option<Arc<Vec<U256>>>,
+}
+
+/// Panic-safe, cancel-aware single-flight slot for seat-scoped cold template compilation (`C12.3A`).
+pub struct SeatInFlightSlot {
+    done: AtomicBool,
+    state: Mutex<Option<Result<Option<SeatTemplateValue>, ()>>>,
+    cv: Condvar,
+}
+
+impl SeatInFlightSlot {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Waits on this single-flight slot until the leader completes/aborts or `cancel_token` fires.
+    /// Callers MUST NOT invoke this from inside a `FlatComputePool` worker thread (`C12.2C`).
+    pub fn wait_with_cancel(&self, cancel_token: &AtomicBool) -> Option<SeatTemplateValue> {
+        self.wait_with_cancel_and_yield(cancel_token, || false)
+    }
+
+    /// Cooperative wait variant allowing test/pool callers to yield (`yield_fn() == true`)
+    /// instead of sleeping on `Condvar` while still honoring immediate `cancel_token` wakeup.
+    pub fn wait_with_cancel_and_yield<FYield>(
+        &self,
+        cancel_token: &AtomicBool,
+        mut yield_fn: FYield,
+    ) -> Option<SeatTemplateValue>
+    where
+        FYield: FnMut() -> bool,
+    {
+        loop {
+            if self.done.load(Ordering::Acquire) {
+                let st = lock_unpoisoned(&self.state);
+                if let Some(ref outcome) = *st {
+                    return match outcome {
+                        Ok(entry) => entry.clone(),
+                        Err(()) => None,
+                    };
+                }
+            }
+            if cancel_token.load(Ordering::Acquire) {
+                return None;
+            }
+            if yield_fn() {
+                continue;
+            }
+            let st = lock_unpoisoned(&self.state);
+            if let Some(ref outcome) = *st {
+                return match outcome {
+                    Ok(entry) => entry.clone(),
+                    Err(()) => None,
+                };
+            }
+            if cancel_token.load(Ordering::Acquire) {
+                return None;
+            }
+            let _ = self
+                .cv
+                .wait_timeout(st, Duration::from_millis(1))
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+/// Result of claiming a seat key on [`CycleTemplateCache`]'s unified single-flight table.
+pub enum SeatFlightClaim {
+    Hit(SeatTemplateValue),
+    Leader(Arc<SeatInFlightSlot>),
+    Follower(Arc<SeatInFlightSlot>),
+}
+
+/// Panic-safe Drop guard for seat single-flight leaders (`C10 P0-1`, `C12.3A`):
+/// if dropped before [`Self::complete`], removes the in-flight slot without caching `None`
+/// and notifies all waiting followers immediately.
+pub struct SeatSingleFlightGuard {
+    cache: Arc<CycleTemplateCache>,
+    key: SeatTemplateKey,
+    slot: Arc<SeatInFlightSlot>,
+    completed: bool,
+}
+
+impl SeatSingleFlightGuard {
+    pub fn new(
+        cache: Arc<CycleTemplateCache>,
+        key: SeatTemplateKey,
+        slot: Arc<SeatInFlightSlot>,
+    ) -> Self {
+        Self {
+            cache,
+            key,
+            slot,
+            completed: false,
+        }
+    }
+
+    pub fn complete(
+        mut self,
+        compiled: Option<(CachedCycleTemplate, Option<Vec<U256>>)>,
+    ) -> Option<SeatTemplateValue> {
+        self.completed = true;
+        self.cache
+            .complete_seat_single_flight(&self.key, &self.slot, compiled)
+    }
+}
+
+impl Drop for SeatSingleFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cache.abort_seat_single_flight(&self.key, &self.slot);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UnifiedInFlightKey {
+    Route6D(CycleTemplateKey),
+    Seat(SeatTemplateKey),
+}
+
+enum UnifiedInFlightSlot {
+    Route6D(Arc<InFlightSlot>),
+    Seat(Arc<SeatInFlightSlot>),
+}
+
+struct SeatIndexEntry {
+    template: Arc<CachedCycleTemplate>,
+    primary_key: CycleTemplateKey,
+    custom_coarse_amounts: Option<Arc<Vec<U256>>>,
+}
+
 struct CycleTemplateCacheInner {
     max_entries: usize,
-    by_key: HashMap<CycleTemplateKey, CachedCycleTemplate>,
+    by_key: HashMap<CycleTemplateKey, Arc<CachedCycleTemplate>>,
     keys_by_route: HashMap<String, Vec<CycleTemplateKey>>,
     lru_order: VecDeque<CycleTemplateKey>,
-    in_flight: HashMap<CycleTemplateKey, Arc<InFlightSlot>>,
+    seat_index: HashMap<SeatTemplateKey, SeatIndexEntry>,
+    seat_lru: VecDeque<SeatTemplateKey>,
+    in_flight: HashMap<UnifiedInFlightKey, UnifiedInFlightSlot>,
+}
+
+impl CycleTemplateCacheInner {
+    fn insert_by_key_locked(&mut self, cached_arc: Arc<CachedCycleTemplate>) -> u64 {
+        let key = cached_arc.key.clone();
+        if let std::collections::hash_map::Entry::Occupied(mut occ) =
+            self.by_key.entry(key.clone())
+        {
+            occ.insert(cached_arc);
+            return 0;
+        }
+        let mut evicted = 0u64;
+        while self.by_key.len() >= self.max_entries {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            if self.by_key.remove(&oldest).is_some() {
+                if let Some(list) = self.keys_by_route.get_mut(&oldest.route_key) {
+                    list.retain(|k| k != &oldest);
+                    if list.is_empty() {
+                        self.keys_by_route.remove(&oldest.route_key);
+                    }
+                }
+                evicted += 1;
+            }
+        }
+        self.lru_order.push_back(key.clone());
+        self.keys_by_route
+            .entry(key.route_key.clone())
+            .or_default()
+            .push(key.clone());
+        self.by_key.insert(key, cached_arc);
+        evicted
+    }
+
+    fn insert_seat_locked(
+        &mut self,
+        seat_key: SeatTemplateKey,
+        template: CachedCycleTemplate,
+        custom_coarse_amounts: Option<Vec<U256>>,
+    ) -> (SeatTemplateValue, u64) {
+        let primary_key = template.key.clone();
+        let tpl_arc = Arc::new(template);
+        let mut evicted = self.insert_by_key_locked(Arc::clone(&tpl_arc));
+        let custom_arc = custom_coarse_amounts.map(Arc::new);
+        let value = SeatTemplateValue {
+            template: Arc::clone(&tpl_arc),
+            custom_coarse_amounts: custom_arc.clone(),
+        };
+        let seat_entry = SeatIndexEntry {
+            template: tpl_arc,
+            primary_key,
+            custom_coarse_amounts: custom_arc,
+        };
+        if let std::collections::hash_map::Entry::Occupied(mut occ) =
+            self.seat_index.entry(seat_key.clone())
+        {
+            occ.insert(seat_entry);
+            return (value, evicted);
+        }
+        while self.seat_index.len() >= self.max_entries {
+            let Some(oldest) = self.seat_lru.pop_front() else {
+                break;
+            };
+            if self.seat_index.remove(&oldest).is_some() {
+                evicted += 1;
+            }
+        }
+        self.seat_lru.push_back(seat_key.clone());
+        self.seat_index.insert(seat_key, seat_entry);
+        (value, evicted)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -468,17 +732,20 @@ pub struct CycleTemplateCacheStats {
     pub single_flight_coalesced: u64,
 }
 
-/// Thread-safe R-27 Single-Flight 6D `CycleTemplateCache`.
+/// Unified Thread-Safe R-27 Single-Flight 6D + Seat-Scoped `CycleTemplateCache` (`C12.3A`).
 ///
 /// Guarantees:
-/// - Dynamic signed / RFQ / standing-position routes NEVER enter the static cache;
-/// - Any mutation in the 6D key (authority epoch, leg version, funding source, adapter,
-///   block identity, disabled tail/route edge) immediately invalidates stale entries;
+/// - ONE single authoritative cache store, lock, and single-flight table shared across
+///   `mev-botvm::BackrunRouteCompiler`, `mev-core::sizing::SizingEngine`, and
+///   `mev-core::evaluator::UnifiedOpportunityEvaluator` (ZERO duplicate `template_bytes` memory);
+/// - Dynamic signed / RFQ / standing-position routes and failed/cancelled compiles (`None`)
+///   NEVER enter the static cache (`C10 P0-1`);
+/// - Preserves strict `block_hash` + `graph_generation` + tail-dependency pinning + 6D invalidation
+///   + bounded block-cutover pruning (`wave_r5`);
 /// - Under N concurrent cold requests for the same key (e.g. 25 hot threads on block
-///   cutover), ONLY 1 leader compiles while all peers coalesce via `Condvar` without
-///   stampeding `HOT_POOL`.
+///   cutover), ONLY 1 leader compiles while all peers coalesce without stampeding `HOT_POOL`.
 pub struct CycleTemplateCache {
-    inner: Mutex<CycleTemplateCacheInner>,
+    inner: RwLock<CycleTemplateCacheInner>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -490,11 +757,13 @@ impl CycleTemplateCache {
     pub fn new(max_entries: usize) -> Self {
         let cap = max_entries.max(16);
         Self {
-            inner: Mutex::new(CycleTemplateCacheInner {
+            inner: RwLock::new(CycleTemplateCacheInner {
                 max_entries: cap,
                 by_key: HashMap::with_capacity(cap.min(1024)),
                 keys_by_route: HashMap::with_capacity(cap.min(1024)),
                 lru_order: VecDeque::with_capacity(cap.min(1024)),
+                seat_index: HashMap::with_capacity(cap.min(1024)),
+                seat_lru: VecDeque::with_capacity(cap.min(1024)),
                 in_flight: HashMap::new(),
             }),
             hits: AtomicU64::new(0),
@@ -656,42 +925,314 @@ impl CycleTemplateCache {
     }
 
     pub fn insert_cached(&self, cached: CachedCycleTemplate) {
-        let mut g = lock_unpoisoned(&self.inner);
-        let key = cached.key.clone();
-        if let std::collections::hash_map::Entry::Occupied(mut occ) = g.by_key.entry(key.clone()) {
-            occ.insert(cached);
-            return;
+        let mut g = write_unpoisoned(&self.inner);
+        let evicted = g.insert_by_key_locked(Arc::new(cached));
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
         }
-        while g.by_key.len() >= g.max_entries {
-            let Some(oldest) = g.lru_order.pop_front() else {
-                break;
-            };
-            if g.by_key.remove(&oldest).is_some() {
-                if let Some(list) = g.keys_by_route.get_mut(&oldest.route_key) {
-                    list.retain(|k| k != &oldest);
-                    if list.is_empty() {
-                        g.keys_by_route.remove(&oldest.route_key);
-                    }
-                }
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        g.lru_order.push_back(key.clone());
-        g.keys_by_route
-            .entry(key.route_key.clone())
-            .or_default()
-            .push(key.clone());
-        g.by_key.insert(key, cached);
     }
 
     pub fn get(&self, key: &CycleTemplateKey) -> Option<CachedCycleTemplate> {
-        let res = lock_unpoisoned(&self.inner).by_key.get(key).cloned();
+        let res = read_unpoisoned(&self.inner)
+            .by_key
+            .get(key)
+            .map(|a| (**a).clone());
         if res.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
         }
         res
+    }
+
+    /// Zero-copy `Arc` lookup on the primary 6D template store.
+    pub fn get_arc(&self, key: &CycleTemplateKey) -> Option<Arc<CachedCycleTemplate>> {
+        let res = read_unpoisoned(&self.inner).by_key.get(key).cloned();
+        if res.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Inserts a validated seat template into BOTH the primary 6D store and the seat-scoped
+    /// index sharing ONE `Arc<CachedCycleTemplate>` (`C12.3A`, ZERO double memory).
+    pub fn insert_seat_cached(
+        &self,
+        key: SeatTemplateKey,
+        template: CachedCycleTemplate,
+        custom_coarse_amounts: Option<Vec<U256>>,
+    ) -> SeatTemplateValue {
+        let mut g = write_unpoisoned(&self.inner);
+        let (val, evicted) = g.insert_seat_locked(key, template, custom_coarse_amounts);
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+        val
+    }
+
+    /// Looks up a single seat-scoped template entry sharing `Arc<CachedCycleTemplate>` zero-copy.
+    pub fn get_seat(&self, key: &SeatTemplateKey) -> Option<SeatTemplateValue> {
+        let res = read_unpoisoned(&self.inner).seat_index.get(key).map(|e| {
+            SeatTemplateValue {
+                template: Arc::clone(&e.template),
+                custom_coarse_amounts: e.custom_coarse_amounts.clone(),
+            }
+        });
+        if res.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Fast-checks a batch of seat keys (`<= 28`) under ONE read lock (`C12.3A`).
+    pub fn lookup_seats_batch(&self, keys: &[SeatTemplateKey]) -> Vec<Option<SeatTemplateValue>> {
+        let g = read_unpoisoned(&self.inner);
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let out = keys
+            .iter()
+            .map(|k| {
+                if let Some(e) = g.seat_index.get(k) {
+                    hits += 1;
+                    Some(SeatTemplateValue {
+                        template: Arc::clone(&e.template),
+                        custom_coarse_amounts: e.custom_coarse_amounts.clone(),
+                    })
+                } else {
+                    misses += 1;
+                    None
+                }
+            })
+            .collect();
+        if hits > 0 {
+            self.hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.misses.fetch_add(misses, Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Claims a seat single-flight slot on the unified `in_flight` table under ONE write lock.
+    pub fn claim_seat_single_flight(&self, key: &SeatTemplateKey) -> SeatFlightClaim {
+        let mut g = write_unpoisoned(&self.inner);
+        if let Some(e) = g.seat_index.get(key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return SeatFlightClaim::Hit(SeatTemplateValue {
+                template: Arc::clone(&e.template),
+                custom_coarse_amounts: e.custom_coarse_amounts.clone(),
+            });
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let ukey = UnifiedInFlightKey::Seat(key.clone());
+        if let Some(UnifiedInFlightSlot::Seat(existing)) = g.in_flight.get(&ukey) {
+            self.single_flight_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            return SeatFlightClaim::Follower(Arc::clone(existing));
+        }
+        let new_slot = Arc::new(SeatInFlightSlot::new());
+        g.in_flight
+            .insert(ukey, UnifiedInFlightSlot::Seat(Arc::clone(&new_slot)));
+        self.single_flight_leaders.fetch_add(1, Ordering::Relaxed);
+        SeatFlightClaim::Leader(new_slot)
+    }
+
+    /// Claims a batch of cold seat keys under ONE write lock for pre-submission single-flight
+    /// coordination (`C12.2C`, `C12.3A`).
+    pub fn claim_seats_single_flight_batch(
+        &self,
+        keys: &[SeatTemplateKey],
+    ) -> Vec<SeatFlightClaim> {
+        let mut g = write_unpoisoned(&self.inner);
+        let mut claims = Vec::with_capacity(keys.len());
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut leaders = 0u64;
+        let mut coalesced = 0u64;
+        for key in keys {
+            if let Some(e) = g.seat_index.get(key) {
+                hits += 1;
+                claims.push(SeatFlightClaim::Hit(SeatTemplateValue {
+                    template: Arc::clone(&e.template),
+                    custom_coarse_amounts: e.custom_coarse_amounts.clone(),
+                }));
+                continue;
+            }
+            misses += 1;
+            let ukey = UnifiedInFlightKey::Seat(key.clone());
+            if let Some(UnifiedInFlightSlot::Seat(existing)) = g.in_flight.get(&ukey) {
+                coalesced += 1;
+                claims.push(SeatFlightClaim::Follower(Arc::clone(existing)));
+            } else {
+                let new_slot = Arc::new(SeatInFlightSlot::new());
+                g.in_flight
+                    .insert(ukey, UnifiedInFlightSlot::Seat(Arc::clone(&new_slot)));
+                leaders += 1;
+                claims.push(SeatFlightClaim::Leader(new_slot));
+            }
+        }
+        if hits > 0 {
+            self.hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.misses.fetch_add(misses, Ordering::Relaxed);
+        }
+        if leaders > 0 {
+            self.single_flight_leaders
+                .fetch_add(leaders, Ordering::Relaxed);
+        }
+        if coalesced > 0 {
+            self.single_flight_coalesced
+                .fetch_add(coalesced, Ordering::Relaxed);
+        }
+        claims
+    }
+
+    /// Completes a claimed seat single-flight leader (`C10 P0-1`, `C12.3A`).
+    ///
+    /// Strict invariants:
+    /// - NEVER inserts `None` into the cache (`C10 P0-1`);
+    /// - Strict lock order: `inner` (insert valid + remove in-flight) -> release -> `slot.state` + `notify_all()`.
+    pub fn complete_seat_single_flight(
+        &self,
+        key: &SeatTemplateKey,
+        slot: &Arc<SeatInFlightSlot>,
+        compiled: Option<(CachedCycleTemplate, Option<Vec<U256>>)>,
+    ) -> Option<SeatTemplateValue> {
+        let ukey = UnifiedInFlightKey::Seat(key.clone());
+        let (stored_val, evicted) = {
+            let mut g = write_unpoisoned(&self.inner);
+            let (val, ev) = if let Some((tpl, custom)) = compiled {
+                let (v, e) = g.insert_seat_locked(key.clone(), tpl, custom);
+                (Some(v), e)
+            } else {
+                (None, 0)
+            };
+            if matches!(
+                g.in_flight.get(&ukey),
+                Some(UnifiedInFlightSlot::Seat(cur)) if Arc::ptr_eq(cur, slot)
+            ) {
+                g.in_flight.remove(&ukey);
+            }
+            (val, ev)
+        };
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+        {
+            let mut st = lock_unpoisoned(&slot.state);
+            *st = Some(Ok(stored_val.clone()));
+            slot.done.store(true, Ordering::Release);
+            slot.cv.notify_all();
+        }
+        stored_val
+    }
+
+    /// Panic-safe / cancel-safe abort cleanup for a claimed seat single-flight leader (`C10 P0-1`).
+    /// Idempotent if `slot` has already completed. NEVER caches `None`!
+    pub fn abort_seat_single_flight(&self, key: &SeatTemplateKey, slot: &Arc<SeatInFlightSlot>) {
+        if slot.done.load(Ordering::Acquire) {
+            return;
+        }
+        let ukey = UnifiedInFlightKey::Seat(key.clone());
+        {
+            let mut g = write_unpoisoned(&self.inner);
+            if matches!(
+                g.in_flight.get(&ukey),
+                Some(UnifiedInFlightSlot::Seat(cur)) if Arc::ptr_eq(cur, slot)
+            ) {
+                g.in_flight.remove(&ukey);
+            }
+        }
+        let mut st = lock_unpoisoned(&slot.state);
+        if st.is_none() {
+            *st = Some(Err(()));
+        }
+        slot.done.store(true, Ordering::Release);
+        slot.cv.notify_all();
+    }
+
+    /// Bounded block-cutover pruning (`wave_r5`, `C12.3A`): retains ONLY entries matching
+    /// `(block_hash, graph_generation)` in the seat index and `block_hash` in the 6D store
+    /// so memory never grows unboundedly across live blocks.
+    pub fn prune_for_block(&self, block_hash: B256, graph_generation: u64) -> usize {
+        let keep_block_id = format!("{block_hash:#x}");
+        let mut g = write_unpoisoned(&self.inner);
+        let before_by_key = g.by_key.len();
+        let before_seat = g.seat_index.len();
+
+        g.seat_index
+            .retain(|k, _| k.block_hash == block_hash && k.graph_generation == graph_generation);
+        if g.seat_index.len() != before_seat {
+            let live_seats: HashSet<SeatTemplateKey> = g.seat_index.keys().cloned().collect();
+            g.seat_lru.retain(|k| live_seats.contains(k));
+        }
+
+        let mut drops = Vec::new();
+        for k in g.by_key.keys() {
+            if k.block_identity != keep_block_id {
+                drops.push(k.clone());
+            }
+        }
+        for dk in &drops {
+            g.by_key.remove(dk);
+            if let Some(list) = g.keys_by_route.get_mut(&dk.route_key) {
+                list.retain(|k| k != dk);
+                if list.is_empty() {
+                    g.keys_by_route.remove(&dk.route_key);
+                }
+            }
+        }
+        if !drops.is_empty() {
+            let drop_set: HashSet<&CycleTemplateKey> = drops.iter().collect();
+            g.lru_order.retain(|k| !drop_set.contains(k));
+        }
+
+        let removed_by_key = before_by_key.saturating_sub(g.by_key.len());
+        let removed_seat = before_seat.saturating_sub(g.seat_index.len());
+        let total_removed = removed_by_key.max(removed_seat);
+        if total_removed > 0 {
+            self.evictions
+                .fetch_add(total_removed as u64, Ordering::Relaxed);
+        }
+        total_removed
+    }
+
+    pub fn contains_seat_key(&self, key: &SeatTemplateKey) -> bool {
+        read_unpoisoned(&self.inner).seat_index.contains_key(key)
+    }
+
+    pub fn seat_keys(&self) -> Vec<SeatTemplateKey> {
+        read_unpoisoned(&self.inner)
+            .seat_index
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn seat_len(&self) -> usize {
+        read_unpoisoned(&self.inner).seat_index.len()
+    }
+
+    pub fn by_key_len(&self) -> usize {
+        read_unpoisoned(&self.inner).by_key.len()
+    }
+
+    pub fn in_flight_len(&self) -> usize {
+        read_unpoisoned(&self.inner).in_flight.len()
+    }
+
+    pub fn clear(&self) {
+        let mut g = write_unpoisoned(&self.inner);
+        g.by_key.clear();
+        g.keys_by_route.clear();
+        g.lru_order.clear();
+        g.seat_index.clear();
+        g.seat_lru.clear();
     }
 
     /// Strict 6-dimensional route lookup rejecting stale authority epochs, changed leg versions,
@@ -707,13 +1248,13 @@ impl CycleTemplateCache {
         let norm_aid = f.action_adapter_id.map(normalize_key_lower).filter(|s| !s.is_empty());
         let norm_bi = f.block_identity.map(normalize_key_lower).filter(|s| !s.is_empty());
 
-        let g = lock_unpoisoned(&self.inner);
+        let g = read_unpoisoned(&self.inner);
         let Some(keys) = g.keys_by_route.get(&route_key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Err("cache_miss");
         };
 
-        let mut best: Option<&CachedCycleTemplate> = None;
+        let mut best: Option<&Arc<CachedCycleTemplate>> = None;
         let mut best_reject: (u8, &'static str) = (0, "cache_miss");
         let mut note_rej = |prio: u8, rsn: &'static str| {
             if prio >= best_reject.0 {
@@ -797,7 +1338,7 @@ impl CycleTemplateCache {
 
         if let Some(found) = best {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Ok(found.clone())
+            Ok((**found).clone())
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             Err(best_reject.1)
@@ -814,29 +1355,37 @@ impl CycleTemplateCache {
         weth_address: Address,
     ) -> usize {
         let norm_adapter = normalize_key_lower(execution_adapter);
-        let mut g = lock_unpoisoned(&self.inner);
+        let mut g = write_unpoisoned(&self.inner);
         let before = g.by_key.len();
         let mut drops = Vec::new();
-        for (k, t) in &mut g.by_key {
+        let mut updated_arcs: HashMap<CycleTemplateKey, Arc<CachedCycleTemplate>> = HashMap::new();
+        for (k, t_arc) in &mut g.by_key {
             let valid = (norm_adapter.is_empty() || k.execution_adapter == norm_adapter)
                 && k.compiler_authority_epoch == compiler_authority_epoch
                 && (active_leg_versions.is_empty()
-                    || t.leg_version_pairs
+                    || t_arc
+                        .leg_version_pairs
                         .iter()
                         .all(|(e, v)| active_leg_versions.get(e).is_some_and(|c| c == v)));
             if !valid {
                 drops.push(k.clone());
                 continue;
             }
-            if t.profit_token != weth_address {
-                if let Some(rate) = token_marks.get(&t.profit_token).filter(|r| r.is_valid()) {
-                    t.profit_to_weth_num = Some(rate.num.clone());
-                    t.profit_to_weth_den = Some(rate.den.clone());
-                } else {
-                    // P1-03: NEVER retain stale prior-block non-WETH valuation rates when a
-                    // mark disappears or becomes invalid on commit!
-                    t.profit_to_weth_num = None;
-                    t.profit_to_weth_den = None;
+            if t_arc.profit_token != weth_address {
+                let (next_num, next_den) =
+                    if let Some(rate) = token_marks.get(&t_arc.profit_token).filter(|r| r.is_valid())
+                    {
+                        (Some(rate.num.clone()), Some(rate.den.clone()))
+                    } else {
+                        // P1-03: NEVER retain stale prior-block non-WETH valuation rates when a
+                        // mark disappears or becomes invalid on commit!
+                        (None, None)
+                    };
+                if t_arc.profit_to_weth_num != next_num || t_arc.profit_to_weth_den != next_den {
+                    let t = Arc::make_mut(t_arc);
+                    t.profit_to_weth_num = next_num;
+                    t.profit_to_weth_den = next_den;
+                    updated_arcs.insert(k.clone(), Arc::clone(t_arc));
                 }
             }
         }
@@ -852,8 +1401,22 @@ impl CycleTemplateCache {
         if !drops.is_empty() {
             let drop_set: HashSet<&CycleTemplateKey> = drops.iter().collect();
             g.lru_order.retain(|k| !drop_set.contains(k));
+            let seat_before = g.seat_index.len();
+            g.seat_index
+                .retain(|_, entry| !drop_set.contains(&entry.primary_key));
+            if g.seat_index.len() != seat_before {
+                let live_seats: HashSet<SeatTemplateKey> = g.seat_index.keys().cloned().collect();
+                g.seat_lru.retain(|k| live_seats.contains(k));
+            }
             self.evictions
                 .fetch_add(drops.len() as u64, Ordering::Relaxed);
+        }
+        if !updated_arcs.is_empty() {
+            for entry in g.seat_index.values_mut() {
+                if let Some(next_arc) = updated_arcs.get(&entry.primary_key) {
+                    entry.template = Arc::clone(next_arc);
+                }
+            }
         }
         before.saturating_sub(g.by_key.len())
     }
@@ -873,9 +1436,10 @@ impl CycleTemplateCache {
         FCompile: FnOnce(&CycleTemplateKey) -> Result<Option<CompiledCycleTemplateEntry>, String>,
     {
         let key = raw_key.normalized()?;
+        let ukey = UnifiedInFlightKey::Route6D(key.clone());
         let (slot, is_leader) = {
-            let mut g = lock_unpoisoned(&self.inner);
-            if let Some(existing) = g.by_key.get(&key).cloned() {
+            let mut g = write_unpoisoned(&self.inner);
+            if let Some(existing) = g.by_key.get(&key).map(|a| (**a).clone()) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(SingleFlightOutcome {
                     kind: ColdWaitOutcomeKind::Hit,
@@ -884,7 +1448,7 @@ impl CycleTemplateCache {
                 });
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
-            if let Some(existing_slot) = g.in_flight.get(&key) {
+            if let Some(UnifiedInFlightSlot::Route6D(existing_slot)) = g.in_flight.get(&ukey) {
                 self.single_flight_coalesced
                     .fetch_add(1, Ordering::Relaxed);
                 (Arc::clone(existing_slot), false)
@@ -893,7 +1457,8 @@ impl CycleTemplateCache {
                     state: Mutex::new(None),
                     cv: Condvar::new(),
                 });
-                g.in_flight.insert(key.clone(), Arc::clone(&new_slot));
+                g.in_flight
+                    .insert(ukey.clone(), UnifiedInFlightSlot::Route6D(Arc::clone(&new_slot)));
                 self.single_flight_leaders.fetch_add(1, Ordering::Relaxed);
                 (new_slot, true)
             }
@@ -902,7 +1467,7 @@ impl CycleTemplateCache {
         if is_leader {
             struct LeaderCleanupGuard<'a> {
                 cache: &'a CycleTemplateCache,
-                key: &'a CycleTemplateKey,
+                ukey: &'a UnifiedInFlightKey,
                 slot: &'a Arc<InFlightSlot>,
                 completed: bool,
             }
@@ -917,13 +1482,15 @@ impl CycleTemplateCache {
                             self.slot.cv.notify_all();
                         }
                         drop(st);
-                        lock_unpoisoned(&self.cache.inner).in_flight.remove(self.key);
+                        write_unpoisoned(&self.cache.inner)
+                            .in_flight
+                            .remove(self.ukey);
                     }
                 }
             }
             let mut guard = LeaderCleanupGuard {
                 cache: self,
-                key: &key,
+                ukey: &ukey,
                 slot: &slot,
                 completed: false,
             };
@@ -955,7 +1522,7 @@ impl CycleTemplateCache {
                 *st = Some(outcome.clone());
                 slot.cv.notify_all();
             }
-            lock_unpoisoned(&self.inner).in_flight.remove(&key);
+            write_unpoisoned(&self.inner).in_flight.remove(&ukey);
             guard.completed = true;
 
             return match outcome {
@@ -1016,8 +1583,9 @@ impl CycleTemplateCache {
     }
 
     pub fn stats(&self) -> CycleTemplateCacheStats {
+        let g = read_unpoisoned(&self.inner);
         CycleTemplateCacheStats {
-            entries: lock_unpoisoned(&self.inner).by_key.len(),
+            entries: g.by_key.len().max(g.seat_index.len()),
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
@@ -1027,11 +1595,13 @@ impl CycleTemplateCache {
     }
 
     pub fn len(&self) -> usize {
-        lock_unpoisoned(&self.inner).by_key.len()
+        let g = read_unpoisoned(&self.inner);
+        g.by_key.len().max(g.seat_index.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        let g = read_unpoisoned(&self.inner);
+        g.by_key.is_empty() && g.seat_index.is_empty()
     }
 }
 

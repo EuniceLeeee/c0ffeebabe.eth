@@ -3794,12 +3794,6 @@ fn storage_shard_idx(addr: Address, slot: U256) -> usize {
     ((addr.as_slice()[19] ^ slot_low) & 0x0f) as usize
 }
 
-#[derive(Default)]
-struct PersistentBytecodeCache {
-    codes: HashMap<B256, Bytecode>,
-    total_bytes: usize,
-}
-
 /// Verified read strategy locked for the duration of one execution / batch.
 #[derive(Debug, Clone)]
 pub enum VerifiedReadMode {
@@ -4314,8 +4308,6 @@ pub struct StateDb {
     block_read_cache: RwLock<Option<Arc<BlockReadCache>>>,
     /// Bounded (max 64 blocks) hash-verified historical pre-state unwind chain.
     unwind_chain: RwLock<HistoricalUnwindChain>,
-    /// Content-addressed immutable bytecode cache (keyed by keccak256 code_hash, never stale!).
-    bytecodes: RwLock<PersistentBytecodeCache>,
     /// Bounded sliding window (max 512 blocks) of verified canonical `block_number -> block_hash`
     /// entries supporting EVM `BLOCKHASH(n)` on Reth 2.12.1+ V2 nodes where `CanonicalHeaders`
     /// lives in `static_files/` rather than MDBX.
@@ -4348,7 +4340,6 @@ impl StateDb {
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             block_read_cache: RwLock::new(None),
             unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
-            bytecodes: RwLock::new(PersistentBytecodeCache::default()),
             canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics,
         })
@@ -4368,7 +4359,6 @@ impl StateDb {
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             block_read_cache: RwLock::new(None),
             unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
-            bytecodes: RwLock::new(PersistentBytecodeCache::default()),
             canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics: StateDbMetrics::default(),
         }
@@ -4790,9 +4780,9 @@ impl StateDb {
         block_hashes: &[(u64, B256)],
     ) {
         {
-            let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            let global_bc = global_immutable_bytecode_cache();
             for (h, bc) in bytecodes {
-                self.insert_bytecode_locked(&mut bc_cache, h, bc);
+                global_bc.insert(h, bc);
             }
         }
         let mut acc_by_shard: [Vec<(Address, Option<AccountInfo>)>; L1_NUM_SHARDS] =
@@ -4893,16 +4883,16 @@ impl StateDb {
     ) -> Result<(), StateDbError> {
         if let Some(bc) = bytecode {
             let computed = bc.hash_slow();
-            let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            let global_bc = global_immutable_bytecode_cache();
             if let Some(ref info) = account {
                 if info.code_hash != KECCAK_EMPTY
                     && info.code_hash != B256::ZERO
                     && info.code_hash != computed
                 {
-                    self.insert_bytecode_locked(&mut bc_cache, info.code_hash, bc.clone());
+                    global_bc.insert(info.code_hash, bc.clone());
                 }
             }
-            self.insert_bytecode_locked(&mut bc_cache, computed, bc);
+            global_bc.insert(computed, bc);
         }
         let mut shard = self.l1_shards[account_shard_idx(address)]
             .0
@@ -4996,9 +4986,9 @@ impl StateDb {
         }
 
         if !codes_to_cache.is_empty() {
-            let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            let global_bc = global_immutable_bytecode_cache();
             for (h, bc) in codes_to_cache {
-                self.insert_bytecode_locked(&mut bc_cache, h, bc);
+                global_bc.insert(h, bc);
             }
         }
 
@@ -5119,10 +5109,9 @@ impl StateDb {
         if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
             return Ok(Bytecode::default());
         }
-        let bc = self.bytecodes.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(code) = bc.codes.get(&code_hash) {
+        if let Some(code) = global_immutable_bytecode_cache().get(code_hash) {
             self.metrics.inc_l1_hit();
-            return Ok(code.clone());
+            return Ok(code);
         }
         Err(StateDbError::MissingSeededState {
             kind: "code",
@@ -5157,28 +5146,9 @@ impl StateDb {
     }
 
     /// Cache an immutable bytecode with an already-computed `code_hash` (avoids redundant `hash_slow`).
+    /// Unified directly onto the process-wide 64-shard [`ImmutableBytecodeCache`] (`Dedup #6`).
     pub fn cache_bytecode_with_hash(&self, hash: B256, code: Bytecode) {
-        global_immutable_bytecode_cache().insert(hash, code.clone());
-        let mut bc_cache = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
-        self.insert_bytecode_locked(&mut bc_cache, hash, code);
-    }
-
-    fn insert_bytecode_locked(
-        &self,
-        cache: &mut PersistentBytecodeCache,
-        hash: B256,
-        code: Bytecode,
-    ) {
-        if cache.codes.contains_key(&hash) {
-            return;
-        }
-        let sz = code.len();
-        if cache.total_bytes + sz > self.config.l1_max_bytecode_bytes && !cache.codes.is_empty() {
-            cache.codes.clear();
-            cache.total_bytes = 0;
-        }
-        cache.total_bytes += sz;
-        cache.codes.insert(hash, code);
+        global_immutable_bytecode_cache().insert(hash, code);
     }
 
     fn try_resolve_historical_unwind(
@@ -6235,27 +6205,14 @@ impl StateDb {
                 return Ok(code.clone());
             }
         }
-        // Process-wide 64-shard immutable content-addressed bytecode cache (Item #3):
-        // checked BEFORE MDBX/SQLite `bytecodes` & unsharded `self.bytecodes`.
-        if self.mdbx.is_some() || self.offline_sqlite.is_some() {
-            if let Some(code) = global_immutable_bytecode_cache().get(code_hash) {
-                self.metrics.inc_l1_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_bytecode(code_hash, &code);
-                }
-                return Ok(code);
+        // Unified process-wide 64-shard immutable content-addressed bytecode cache (`Dedup #6`):
+        // serves Live MDBX, OfflineSqlite, and memory-only / seeded views with zero single-lock contention.
+        if let Some(code) = global_immutable_bytecode_cache().get(code_hash) {
+            self.metrics.inc_l1_hit();
+            if let Some(rec) = self.read_recorder.get() {
+                rec.record_bytecode(code_hash, &code);
             }
-        }
-        // Check per-StateDb persistent content-addressed bytecode cache (memory-only / seeded views)
-        {
-            let bc = self.bytecodes.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(code) = bc.codes.get(&code_hash) {
-                self.metrics.inc_l1_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_bytecode(code_hash, code);
-                }
-                return Ok(code.clone());
-            }
+            return Ok(code);
         }
         // Immutable content-addressed Bytecodes read from MDBX or native OfflineSqliteStateFixture
         let fetched = if let Some(tx) = batch_tx {
@@ -9531,5 +9488,160 @@ pub(crate) mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c12_3a_state_db_uses_sharded_immutable_bytecode_cache_without_persistent_rwlock() {
+        // Verify Dedup #6: ALL StateDb bytecode paths (cache_bytecode_with_hash,
+        // seed_verified_block_state, insert_memory_account, merge_memory_state_batch,
+        // view, and strict_seeded_view) unify onto the single 64-shard ImmutableBytecodeCache
+        // with zero per-StateDb single-lock RwLock<PersistentBytecodeCache>.
+        let make_unique_code = |tag: &[u8]| -> (B256, Bytecode, Vec<u8>) {
+            let mut raw = vec![0x7f];
+            let mut padded = [0x42u8; 32];
+            let copy_len = tag.len().min(32);
+            padded[..copy_len].copy_from_slice(&tag[..copy_len]);
+            raw.extend_from_slice(&padded);
+            raw.extend_from_slice(&[0x50, 0x5b, 0x00]); // POP JUMPDEST STOP
+            let hash = keccak256(&raw);
+            let bc = Bytecode::new_raw_checked(Bytes::from(raw.clone())).expect("valid bytecode");
+            (hash, bc, raw)
+        };
+
+        let db_a = StateDb::new_memory_only(StateDbConfig::default());
+        let db_b = StateDb::new_memory_only(StateDbConfig::default());
+        let parent_a = B256::repeat_byte(0xc1);
+        let parent_b = B256::repeat_byte(0xc2);
+        let l0 = L0Overlay::new();
+
+        // 1. `cache_bytecode_with_hash` populates global 64-shard ImmutableBytecodeCache directly.
+        let (h1, bc1, raw1) = make_unique_code(b"c12_3a_dedup6_cache_bc_1");
+        assert!(global_immutable_bytecode_cache().get(h1).is_none());
+        db_a.cache_bytecode_with_hash(h1, bc1.clone());
+        let hit1 = global_immutable_bytecode_cache()
+            .get(h1)
+            .expect("cache_bytecode_with_hash must populate global sharded cache");
+        assert_eq!(hit1.original_bytes().as_ref(), raw1.as_slice());
+
+        // 2. `seed_verified_block_state` on db_a makes bytecode immediately visible in
+        //    `global_immutable_bytecode_cache()` AND readable via a separate `db_b` instance!
+        let (h2, bc2, raw2) = make_unique_code(b"c12_3a_dedup6_seeded_bc_2");
+        let addr_a = Address::repeat_byte(0xa1);
+        db_a.seed_verified_block_state(
+            100,
+            parent_a,
+            [(
+                addr_a,
+                Some(AccountInfo {
+                    balance: U256::from(1u64),
+                    nonce: 1,
+                    code_hash: h2,
+                    code: None,
+                    account_id: None,
+                }),
+            )],
+            [],
+            [(h2, bc2.clone())],
+            &[],
+        );
+        assert_eq!(
+            global_immutable_bytecode_cache()
+                .get(h2)
+                .expect("seeded bytecode must live in global sharded cache")
+                .original_bytes()
+                .as_ref(),
+            raw2.as_slice()
+        );
+        db_b.init_memory_block_state(101, parent_b, &[]);
+        let view_b = db_b.view(parent_b, &l0).expect("db_b view");
+        assert_eq!(
+            view_b
+                .code_by_hash_ref(h2)
+                .expect("db_b must read unified sharded bytecode without duplicating RAM")
+                .original_bytes()
+                .as_ref(),
+            raw2.as_slice()
+        );
+
+        // 3. `insert_memory_account` and `merge_memory_state_batch` populate the exact same
+        //    64-shard cache, while an uncached hash still fails closed on `strict_seeded_view`.
+        let (h3, bc3, raw3) = make_unique_code(b"c12_3a_dedup6_mem_acct_3");
+        let (h4, bc4, raw4) = make_unique_code(b"c12_3a_dedup6_batch_bc_4");
+        let (h_missing, _, _) = make_unique_code(b"c12_3a_dedup6_missing_5");
+        let addr_3 = Address::repeat_byte(0xa3);
+        let addr_4 = Address::repeat_byte(0xa4);
+        db_b.insert_memory_account(
+            parent_b,
+            addr_3,
+            Some(AccountInfo {
+                balance: U256::ZERO,
+                nonce: 1,
+                code_hash: h3,
+                code: None,
+                account_id: None,
+            }),
+            Some(bc3),
+        )
+        .expect("insert_memory_account");
+        db_b.merge_memory_state_batch(
+            parent_b,
+            [(
+                addr_4,
+                Some(AccountInfo {
+                    balance: U256::ZERO,
+                    nonce: 1,
+                    code_hash: h4,
+                    code: None,
+                    account_id: None,
+                }),
+                Some(bc4),
+            )],
+            [],
+            &[],
+        )
+        .expect("merge_memory_state_batch");
+
+        let strict_b = db_b.strict_seeded_view(parent_b, &l0).expect("strict view");
+        assert_eq!(
+            strict_b
+                .code_by_hash_ref(h3)
+                .expect("strict view hits sharded cache for h3")
+                .original_bytes()
+                .as_ref(),
+            raw3.as_slice()
+        );
+        assert_eq!(
+            strict_b
+                .code_by_hash_ref(h4)
+                .expect("strict view hits sharded cache for h4")
+                .original_bytes()
+                .as_ref(),
+            raw4.as_slice()
+        );
+        assert!(matches!(
+            strict_b.code_by_hash_ref(h_missing),
+            Err(StateDbError::MissingSeededState { kind: "code", .. })
+        ));
+
+        // 4. Concurrent multi-thread inserts/reads across shards on shared StateDb succeed cleanly.
+        let shared_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let db_ref = Arc::clone(&shared_db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..16usize {
+                    let tag = format!("c12_3a_mt_shard_{t}_{i}");
+                    let (h, bc, raw) = make_unique_code(tag.as_bytes());
+                    db_ref.cache_bytecode_with_hash(h, bc);
+                    let got = global_immutable_bytecode_cache()
+                        .get(h)
+                        .expect("concurrent sharded cache hit");
+                    assert_eq!(got.original_bytes().as_ref(), raw.as_slice());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
     }
 }

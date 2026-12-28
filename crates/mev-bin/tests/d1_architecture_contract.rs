@@ -487,6 +487,39 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         !boot_joined.contains("unverified-local-frame:"),
         "G-02 lock-out: synthetic unverified-local-frame placeholders MUST NOT be emitted into wide-cap-2000-recall"
     );
+    // C12.3A permanent lock-out guards in `bootstrap.rs` & `pricing/coordinator.rs`:
+    assert!(
+        !boot_joined.contains("leg_program_cache")
+            && !boot_joined.contains("fn compile_edge_subscript_calldata"),
+        "C12.3A Dedup #2 lock-out: duplicate leg_program_cache / compile_edge_subscript_calldata MUST remain deleted in favor of shared ReadySelectorExecutionLegSession"
+    );
+    for retired_l0_type in [
+        "PoolStateCache",
+        "MdbxSingleLegQuoter",
+        "RevmSingleLegQuoter",
+        "PinnedRevmExecutor",
+        "LiveMdbxStateBackend",
+    ] {
+        assert!(
+            !boot_joined.contains(retired_l0_type),
+            "C12.3A Dedup #1/#3 lock-out: production bootstrap.rs MUST NOT instantiate or reference retired {retired_l0_type}; route strictly through mev-revm DirtyEvm + StateDb::BlockReadCache"
+        );
+    }
+    assert!(
+        boot_joined.contains("run_dirty_edges_inproc_with_hint(")
+            && boot_joined.contains("build_token_to_weth_ratios("),
+        "C12.3A lock-out: bootstrap.rs must route L0 quoting through run_dirty_edges_inproc_with_hint and TokenMarkRate conversion through build_token_to_weth_ratios"
+    );
+    let coord_joined: String =
+        production_code_lines(&root.join("crates/mev-core/src/pricing/coordinator.rs"))
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(
+        coord_joined.contains("pub fn build_token_to_weth_ratios("),
+        "C12.3A Dedup #7 lock-out: pricing/coordinator.rs must expose canonical build_token_to_weth_ratios"
+    );
     let main_joined: String = production_code_lines(&root.join("crates/mev-bin/src/main.rs"))
         .iter()
         .map(|(_, l)| l.as_str())

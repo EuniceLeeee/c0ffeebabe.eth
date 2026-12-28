@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use alloy_primitives::{Address, Bytes, B256, U256};
+use serde::{Deserialize, Serialize};
 
 pub const R2_FLAG_SKIP_WITNESS: u8 = 1 << 0;
 pub const R2_FLAG_FRAME_DIFF: u8 = 1 << 1;
@@ -348,7 +349,7 @@ pub struct WireR3aTemplateDef {
     pub template_calldata: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireR3aAmount {
     U256(U256),
     Text(String),
@@ -407,7 +408,7 @@ pub struct WireRunR3aReq {
     pub cycles: Vec<WireR3aCycleInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireR3aExecFields {
     pub status_ok: bool,
     pub gas_used: u64,
@@ -652,7 +653,7 @@ pub struct WireMdbxR3aTwoStageConfig {
     pub fine_count: Option<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum WireMdbxR3aPrunedStage {
     StageA = 1,
@@ -679,7 +680,7 @@ impl WireMdbxR3aPrunedStage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMdbxR3aBestSummary {
     pub best_amount: U256,
     pub best_gross_negative: bool,
@@ -689,7 +690,7 @@ pub struct WireMdbxR3aBestSummary {
     pub best_post_balance: U256,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WireMdbxR3aTwoStageSummary {
     pub pruned_stage: Option<WireMdbxR3aPrunedStage>,
     pub best: Option<WireMdbxR3aBestSummary>,
@@ -757,7 +758,7 @@ pub struct WireMdbxR3aReq {
     pub two_stage: Option<WireMdbxR3aTwoStageConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMdbxR3aTrialOutcome {
     pub amount: WireR3aAmount,
     pub ok: bool,
@@ -767,7 +768,7 @@ pub struct WireMdbxR3aTrialOutcome {
     pub exec: Option<WireR3aExecFields>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMdbxR3aCycleOutcome {
     pub id: Option<String>,
     pub ok: bool,
@@ -775,7 +776,7 @@ pub struct WireMdbxR3aCycleOutcome {
     pub two_stage: Option<WireMdbxR3aTwoStageSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct WireMdbxR3aResp {
     pub ok: bool,
     pub stale_tip: bool,
@@ -786,6 +787,15 @@ pub struct WireMdbxR3aResp {
     pub cycles: Vec<WireMdbxR3aCycleOutcome>,
     pub l2_mdbx_reads: u64,
     pub exec_ms: f64,
+    /// Exact number of R3a EVM trials executed prior to cancellation/preemption (`C12.3A`).
+    #[serde(default)]
+    pub executed_trials_before_cancel: u32,
+    /// Cumulative worker thread CPU microseconds (`CLOCK_THREAD_CPUTIME_ID`) before cancel was first observed (`C12.3A`).
+    #[serde(default)]
+    pub pre_cancel_cpu_us: u64,
+    /// Cumulative worker thread CPU microseconds (`CLOCK_THREAD_CPUTIME_ID`) spent in teardown/cleanup after cancel was observed (`C12.3A`).
+    #[serde(default)]
+    pub post_cancel_cpu_us: u64,
 }
 
 /// Exact native ETH balances of `(owner, executor)` captured directly from a single final-tx

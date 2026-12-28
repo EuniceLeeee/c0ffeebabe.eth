@@ -306,6 +306,11 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     r3a_cpu_us_vals = []
     r3a_trials_vals = []
     all_rev_seats_sum = 0
+    probe3_all_rev_seats_sum = 0
+    full6_all_rev_seats_sum = 0
+    r3a_cancel_trials_sum = 0
+    r3a_pre_cancel_cpu_us_vals = []
+    r3a_post_cancel_cpu_us_vals = []
     sess_reused_sum = 0
     r3a_tx_open_cnt_sum = 0
     r3a_tx_open_us_sum = 0
@@ -495,6 +500,21 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 ars = parse_int(kv.get("allRevSeats"))
                 if ars is not None:
                     all_rev_seats_sum += ars
+                p3_ars = parse_int(kv.get("probe3AllRevSeats"))
+                if p3_ars is not None:
+                    probe3_all_rev_seats_sum += p3_ars
+                f6_ars = parse_int(kv.get("full6AllRevSeats"))
+                if f6_ars is not None:
+                    full6_all_rev_seats_sum += f6_ars
+                r3_ct = parse_int(kv.get("r3aCancelTrials"))
+                if r3_ct is not None:
+                    r3a_cancel_trials_sum += r3_ct
+                r3_pre_cpu = parse_int(kv.get("r3aPreCancelCpuUs"))
+                if r3_pre_cpu is not None:
+                    r3a_pre_cancel_cpu_us_vals.append(r3_pre_cpu)
+                r3_post_cpu = parse_int(kv.get("r3aPostCancelCpuUs"))
+                if r3_post_cpu is not None:
+                    r3a_post_cancel_cpu_us_vals.append(r3_post_cpu)
                 sr = parse_int(kv.get("sessReused"))
                 if sr is not None:
                     sess_reused_sum += sr
@@ -649,6 +669,13 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
             "r3aTrials": quantiles(r3a_trials_vals),
             "r3aTrialsSum": sum(r3a_trials_vals),
             "allRevSeatsSum": all_rev_seats_sum,
+            "probe3AllRevSeatsSum": probe3_all_rev_seats_sum,
+            "full6AllRevSeatsSum": full6_all_rev_seats_sum,
+            "r3aCancelTrialsSum": r3a_cancel_trials_sum,
+            "r3aPreCancelCpuUsSum": sum(r3a_pre_cancel_cpu_us_vals),
+            "r3aPreCancelCpuUs": quantiles(r3a_pre_cancel_cpu_us_vals),
+            "r3aPostCancelCpuUsSum": sum(r3a_post_cancel_cpu_us_vals),
+            "r3aPostCancelCpuUs": quantiles(r3a_post_cancel_cpu_us_vals),
             "sessReusedSum": sess_reused_sum,
             "r3aTxOpenCntSum": r3a_tx_open_cnt_sum,
             "r3aTxOpenUsSum": r3a_tx_open_us_sum,
@@ -711,6 +738,11 @@ def extract_delta_metrics(report: dict) -> dict:
         "r3aP50Ms": p6.get("r3aMs", {}).get("p50"),
         "r3aP90Ms": p6.get("r3aMs", {}).get("p90"),
         "r3aCpuUsSum": p6.get("r3aCpuUsSum"),
+        "probe3AllRevSeatsSum": p6.get("probe3AllRevSeatsSum"),
+        "full6AllRevSeatsSum": p6.get("full6AllRevSeatsSum"),
+        "r3aCancelTrialsSum": p6.get("r3aCancelTrialsSum"),
+        "r3aPreCancelCpuUsSum": p6.get("r3aPreCancelCpuUsSum"),
+        "r3aPostCancelCpuUsSum": p6.get("r3aPostCancelCpuUsSum"),
         "e2eP50Ms": p7.get("e2eMs", {}).get("p50"),
         "e2eP90Ms": p7.get("e2eMs", {}).get("p90"),
         "e2eLe100msRatioPct": p7.get("e2eLe100msRatioPct"),
@@ -826,7 +858,13 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
     )
     print(
         f"    trials        : sum={p6['r3aTrialsSum']} ({fmt_q(p6['r3aTrials'])}) "
-        f"| allRevSeats={p6['allRevSeatsSum']} sessReused={p6['sessReusedSum']}"
+        f"| allRevSeats={p6['allRevSeatsSum']} (probe3={p6.get('probe3AllRevSeatsSum', 0)} full6={p6.get('full6AllRevSeatsSum', 0)}) "
+        f"sessReused={p6['sessReusedSum']}"
+    )
+    print(
+        f"    cancelObs     : r3aCancelTrials={p6.get('r3aCancelTrialsSum', 0)} "
+        f"| preCancelCpuUs={p6.get('r3aPreCancelCpuUsSum', 0)}us "
+        f"postCancelCpuUs={p6.get('r3aPostCancelCpuUsSum', 0)}us"
     )
 
     print("[7] Settlement & Health")

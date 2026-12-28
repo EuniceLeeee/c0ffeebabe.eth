@@ -26,7 +26,7 @@ use mev_contracts::{ComputePoolError, ComputePriorityTier, ComputeStage};
 
 use crate::compute_pool::{
     current_flat_exec_hint, shared_flat_bulk_pool, shared_flat_hot_pool,
-    shared_hot_activity_tracker, FlatComputePool, FlatExecHint, FlatJobSummary,
+    shared_hot_activity_tracker, FlatComputePool, FlatExecHint, FlatJobSummary, FlatWorkerScope,
 };
 
 use alloy_primitives::map::{
@@ -238,6 +238,123 @@ impl Drop for WorkerCpuGuard<'_> {
     fn drop(&mut self) {
         if let (Some(start), Some(end)) = (self.start_ns, thread_cpu_time_ns()) {
             self.acc.record_cpu_delta_ns(end.saturating_sub(start));
+        }
+    }
+}
+
+/// Pure-observability per-batch R3a cancellation metrics (`C12.3A`):
+/// preserves exact count of EVM trials executed before cancel and splits cumulative worker thread
+/// CPU (`CLOCK_THREAD_CPUTIME_ID`) into `pre_cancel_cpu_us` (before cancel is first observed) vs
+/// `post_cancel_cpu_us` (teardown/cleanup after cancel is observed), even on early cancel abort.
+#[derive(Debug, Default)]
+struct R3aCancelObsAccumulator {
+    executed_trials_before_cancel: AtomicU64,
+    pre_cancel_cpu_ns: AtomicU64,
+    post_cancel_cpu_ns: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct R3aCancelObsSnapshot {
+    executed_trials_before_cancel: u32,
+    pre_cancel_cpu_us: u64,
+    post_cancel_cpu_us: u64,
+}
+
+impl R3aCancelObsAccumulator {
+    #[inline]
+    fn inc_executed_trial(&self) {
+        self.executed_trials_before_cancel
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_pre_cancel_cpu_ns(&self, delta_ns: u64) {
+        if delta_ns > 0 {
+            self.pre_cancel_cpu_ns
+                .fetch_add(delta_ns, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_post_cancel_cpu_ns(&self, delta_ns: u64) {
+        if delta_ns > 0 {
+            self.post_cancel_cpu_ns
+                .fetch_add(delta_ns, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> R3aCancelObsSnapshot {
+        R3aCancelObsSnapshot {
+            executed_trials_before_cancel: u32::try_from(
+                self.executed_trials_before_cancel.load(Ordering::Relaxed),
+            )
+            .unwrap_or(u32::MAX),
+            pre_cancel_cpu_us: self.pre_cancel_cpu_ns.load(Ordering::Relaxed) / 1_000,
+            post_cancel_cpu_us: self.post_cancel_cpu_ns.load(Ordering::Relaxed) / 1_000,
+        }
+    }
+}
+
+/// Worker-scoped RAII thread CPU guard for R3a stages (`C12.3A`).
+/// Declared FIRST in each worker scope so it drops LAST — after `R3aEvm`, `WorkerFxCache`, and
+/// `MdbxBatchTx` drop — attributing all post-cancel teardown CPU accurately to `post_cancel_cpu_us`
+/// while conserving exact `pre_ns + post_ns == total_ns`.
+struct R3aWorkerCpuSplitGuard<'a> {
+    acc: &'a BatchExecAccumulator,
+    cancel_obs: &'a R3aCancelObsAccumulator,
+    start_ns: Option<u64>,
+    cancel_observed_ns: Cell<Option<u64>>,
+}
+
+impl<'a> R3aWorkerCpuSplitGuard<'a> {
+    #[inline]
+    fn enter(
+        acc: &'a BatchExecAccumulator,
+        cancel_obs: &'a R3aCancelObsAccumulator,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Self {
+        let start_ns = thread_cpu_time_ns();
+        let initially_cancelled = is_cancelled(cancel_flag);
+        Self {
+            acc,
+            cancel_obs,
+            start_ns,
+            cancel_observed_ns: Cell::new(if initially_cancelled { start_ns } else { None }),
+        }
+    }
+
+    #[inline]
+    fn mark_cancel_observed(&self) {
+        if self.cancel_observed_ns.get().is_none() {
+            self.cancel_observed_ns.set(thread_cpu_time_ns());
+        }
+    }
+
+    #[inline]
+    fn mark_cancel_observed_at(&self, observed_ns: Option<u64>) {
+        if self.cancel_observed_ns.get().is_none() {
+            self.cancel_observed_ns
+                .set(observed_ns.or_else(thread_cpu_time_ns));
+        }
+    }
+}
+
+impl Drop for R3aWorkerCpuSplitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let (Some(start), Some(end)) = (self.start_ns, thread_cpu_time_ns()) {
+            let total_ns = end.saturating_sub(start);
+            self.acc.record_cpu_delta_ns(total_ns);
+            if let Some(obs_raw) = self.cancel_observed_ns.get() {
+                let obs = obs_raw.clamp(start, end);
+                self.cancel_obs
+                    .record_pre_cancel_cpu_ns(obs.saturating_sub(start));
+                self.cancel_obs
+                    .record_post_cancel_cpu_ns(end.saturating_sub(obs));
+            } else {
+                self.cancel_obs.record_pre_cancel_cpu_ns(total_ns);
+            }
         }
     }
 }
@@ -510,6 +627,71 @@ fn flat_run_range_chunks(
         move |start, end| {
             work_fn(start, end, cancel_for_work.as_ref());
         },
+    )
+}
+
+/// Executes contiguous flat range micro-chunks `[0..total_units)` using a **job-scoped
+/// worker-persistent workspace** (`C12.3A`) on `pool` (or inline via [`FlatWorkerScope::run_inline`]
+/// if the caller is ALREADY inside `pool`, preventing nested-submission deadlock even at
+/// `HOT=1, BULK=1`!).
+///
+/// Each worker thread joining the job initializes its stack-scoped `MdbxBatchTx + CacheDB +
+/// DirtyEvm/R3aEvm + WorkerFxCache` ONCE, loops claiming micro-chunks via `scope.claim_next_chunk()`
+/// while `!cancelled && !deadline && !has_higher_priority_pending`, and deterministically drops its
+/// workspace on job exit, cancel, deadline, or higher-priority yield (ZERO TLS leaks!).
+#[allow(clippy::too_many_arguments)]
+fn flat_run_range_worker_scoped(
+    pool: &Arc<FlatComputePool>,
+    hint: FlatExecHint,
+    label: &'static str,
+    total_units: usize,
+    chunk_size: usize,
+    max_concurrency: usize,
+    cancel_flag: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    work_fn: impl Fn(&FlatWorkerScope<'_>) + Send + Sync + 'static,
+) -> std::result::Result<FlatJobSummary, ComputePoolError> {
+    if is_cancelled(cancel_flag) {
+        return Err(ComputePoolError::Cancelled);
+    }
+    if total_units == 0 {
+        return Ok(FlatJobSummary {
+            job_id: 0,
+            total_units: 0,
+            completed_units: 0,
+            cancelled: false,
+            deadline_expired: deadline.is_some_and(|d| Instant::now() >= d),
+            worker_wait_us: 0,
+            exec_wall_us: 0,
+            cancel_waste_us: 0,
+            tier_yield_count: 0,
+        });
+    }
+    let step = chunk_size.max(1);
+    if pool.is_current_thread_in_pool() {
+        let inline_cancel = AtomicBool::new(false);
+        let flag = cancel_flag.unwrap_or(&inline_cancel);
+        return Ok(FlatWorkerScope::run_inline(
+            total_units,
+            step,
+            flag,
+            deadline,
+            work_fn,
+        ));
+    }
+
+    let cancel_arc = Arc::new(AtomicBool::new(false));
+    let spec = hint
+        .to_job_spec(label)
+        .with_max_concurrency(max_concurrency.max(1));
+    pool.submit_flat_range_worker_scoped_with_external_cancel(
+        spec,
+        total_units,
+        step,
+        cancel_arc,
+        cancel_flag,
+        deadline,
+        work_fn,
     )
 }
 
@@ -1810,6 +1992,9 @@ pub struct R3aSizingResponse {
     pub cpu_time_us: u64,
     pub tx_open_count: u32,
     pub tx_open_us: u64,
+    pub executed_trials_before_cancel: u32,
+    pub pre_cancel_cpu_us: u64,
+    pub post_cancel_cpu_us: u64,
 }
 
 // --- 8-Core New-Block Dirty-Edge Pricing Types ---
@@ -3498,6 +3683,7 @@ struct R3aCancelState<'a> {
     cancel_flag: Option<&'a AtomicBool>,
     jump_steps: u32,
     cancelled: bool,
+    cancel_observed_ns: Option<u64>,
 }
 
 impl<'a> R3aCancelState<'a> {
@@ -3507,6 +3693,7 @@ impl<'a> R3aCancelState<'a> {
             cancel_flag,
             jump_steps: 0,
             cancelled: false,
+            cancel_observed_ns: None,
         }
     }
 
@@ -3515,6 +3702,7 @@ impl<'a> R3aCancelState<'a> {
         self.cancel_flag = cancel_flag;
         self.jump_steps = 0;
         self.cancelled = false;
+        self.cancel_observed_ns = None;
     }
 
     #[inline(always)]
@@ -3525,6 +3713,7 @@ impl<'a> R3aCancelState<'a> {
         if let Some(flag) = self.cancel_flag {
             if flag.load(Ordering::Relaxed) {
                 self.cancelled = true;
+                self.cancel_observed_ns = thread_cpu_time_ns();
                 return true;
             }
         }
@@ -3543,6 +3732,7 @@ impl<'a> R3aCancelState<'a> {
         self.jump_steps = step.wrapping_add(1);
         if (step & R3A_CANCEL_JUMP_CHECK_MASK) == 0 && flag.load(Ordering::Relaxed) {
             self.cancelled = true;
+            self.cancel_observed_ns = thread_cpu_time_ns();
             return true;
         }
         false
@@ -4542,6 +4732,7 @@ impl R3aFrameSession {
             cycles: Vec::new(),
             l2_mdbx_reads: 0,
             exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            ..Default::default()
         }
     }
 }
@@ -4609,6 +4800,7 @@ fn precompute_shared_pre_balances_for_session_flat(
     cycle_l0s: &[Option<L0Overlay>],
     cycle_has_trials: &[bool],
     acc: &Arc<BatchExecAccumulator>,
+    cancel_obs: &Arc<R3aCancelObsAccumulator>,
 ) -> Result<(FastHashMap<PreBalanceKey, U256>, u64)> {
     if is_cancelled(cancel_flag) {
         return Ok((FastHashMap::default(), 0));
@@ -4649,6 +4841,7 @@ fn precompute_shared_pre_balances_for_session_flat(
     let snap_w = session.snapshot_reads();
     let concurrent_w = Arc::clone(concurrent_mutation);
     let acc_w = Arc::clone(acc);
+    let cancel_obs_w = Arc::clone(cancel_obs);
 
     let leaf_res = flat_run_single_leaf(
         pool,
@@ -4656,8 +4849,9 @@ fn precompute_shared_pre_balances_for_session_flat(
         "r3a-pre-balances",
         cancel_flag,
         move |leaf_cancel| -> Result<Vec<(PreBalanceKey, U256)>> {
-            let _cpu_guard = WorkerCpuGuard::enter(&acc_w);
+            let cpu_guard = R3aWorkerCpuSplitGuard::enter(&acc_w, &cancel_obs_w, leaf_cancel);
             if is_cancelled(leaf_cancel) {
+                cpu_guard.mark_cancel_observed();
                 return Ok(Vec::new());
             }
             let batch_tx = match open_batch_tx_accounted(&state_db_w, &mode_w, &acc_w) {
@@ -4675,6 +4869,7 @@ fn precompute_shared_pre_balances_for_session_flat(
                 Vec::with_capacity(missing_keys.len());
             for key in missing_keys {
                 if is_cancelled(leaf_cancel) {
+                    cpu_guard.mark_cancel_observed();
                     break;
                 }
                 let (profit_token, executor, owner, pre_balance_slot) = key;
@@ -5783,13 +5978,18 @@ impl RevmCoreInner {
             hint,
             "r2-probes-verify-tip",
             None,
-            move |_| state_db_setup.verify_tip_for_parent(parent_hash),
+            move |_| {
+                state_db_setup.verify_tip_for_parent(parent_hash).map(|mode| {
+                    let cache = state_db_setup.block_cache_for_verified_mode(parent_hash, &mode);
+                    (mode, cache)
+                })
+            },
         )
         .map_err(|e| format!("compute_pool_error:r2_probes_setup:{e}"))?;
         self.record_r2_worker_wait_us(setup_wait_us);
 
-        let mode = match verify_res {
-            Ok(m) => m,
+        let (mode, hoisted_block_cache) = match verify_res {
+            Ok(pair) => pair,
             Err(e) if is_fatal_state_db_infra_err(&e) => {
                 return Err(format_state_db_err(&e));
             }
@@ -5879,19 +6079,170 @@ impl RevmCoreInner {
             (0..env_count).map(|_| Mutex::new(None)).collect(),
         );
 
-        // Phase 2 (Flat Unit Batch): submit owned chunks directly onto `FlatComputePool::Hot`!
+        /// Job-scoped worker-persistent `DatabaseRef` for R2 probe batches (`C12.3A`):
+        /// caches strictly immutable pre-tx `shared_l0` base reads across all chunks claimed by a
+        /// worker while bypassing the cache for envelopes carrying per-envelope `state_overrides`.
+        struct R2WorkerDb<'a> {
+            state_db: &'a StateDb,
+            parent_hash: B256,
+            mode: VerifiedReadMode,
+            shared_l0: &'a L0Overlay,
+            parsed_envs: &'a [(WireMdbxR2EnvelopeInput, Option<L0Overlay>)],
+            batch_tx: Option<&'a MdbxBatchTx<'a>>,
+            block_cache: Option<Arc<BlockReadCache>>,
+            active_custom_env_idx: Cell<Option<usize>>,
+            worker_cache: RefCell<WorkerFxCache>,
+        }
+
+        impl<'a> R2WorkerDb<'a> {
+            #[inline]
+            fn new(
+                state_db: &'a StateDb,
+                parent_hash: B256,
+                mode: VerifiedReadMode,
+                shared_l0: &'a L0Overlay,
+                parsed_envs: &'a [(WireMdbxR2EnvelopeInput, Option<L0Overlay>)],
+                batch_tx: Option<&'a MdbxBatchTx<'a>>,
+                block_cache: Option<Arc<BlockReadCache>>,
+            ) -> Self {
+                Self {
+                    state_db,
+                    parent_hash,
+                    mode,
+                    shared_l0,
+                    parsed_envs,
+                    batch_tx,
+                    block_cache,
+                    active_custom_env_idx: Cell::new(None),
+                    worker_cache: RefCell::new(WorkerFxCache::with_default_capacity()),
+                }
+            }
+
+            #[inline]
+            fn set_active_env(&self, env_idx: usize) {
+                let custom = self
+                    .parsed_envs
+                    .get(env_idx)
+                    .and_then(|(_, l0)| l0.as_ref().map(|_| env_idx));
+                self.active_custom_env_idx.set(custom);
+            }
+
+            #[inline]
+            fn active_custom_l0(&self) -> Option<&'a L0Overlay> {
+                let idx = self.active_custom_env_idx.get()?;
+                self.parsed_envs.get(idx)?.1.as_ref()
+            }
+
+            #[inline]
+            fn view_for<'b>(&'b self, l0: &'b L0Overlay) -> StateDbView<'b> {
+                self.state_db.view_with_verified_mode_tx_and_cache(
+                    self.parent_hash,
+                    self.mode.clone(),
+                    l0,
+                    self.batch_tx,
+                    self.block_cache.clone(),
+                )
+            }
+        }
+
+        impl DatabaseRef for R2WorkerDb<'_> {
+            type Error = StateDbError;
+
+            #[inline]
+            fn basic_ref(
+                &self,
+                address: Address,
+            ) -> std::result::Result<Option<AccountInfo>, Self::Error> {
+                if let Some(custom_l0) = self.active_custom_l0() {
+                    return self.view_for(custom_l0).basic_ref(address);
+                }
+                if let Some(hit) = self.worker_cache.borrow().accounts.get(&address) {
+                    return Ok(hit.clone());
+                }
+                let val = self.view_for(self.shared_l0).basic_ref(address)?;
+                self.worker_cache
+                    .borrow_mut()
+                    .accounts
+                    .insert(address, val.clone());
+                Ok(val)
+            }
+
+            #[inline]
+            fn code_by_hash_ref(
+                &self,
+                code_hash: B256,
+            ) -> std::result::Result<Bytecode, Self::Error> {
+                if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+                    return Ok(Bytecode::default());
+                }
+                if let Some(custom_l0) = self.active_custom_l0() {
+                    return self.view_for(custom_l0).code_by_hash_ref(code_hash);
+                }
+                if let Some(hit) = self.worker_cache.borrow().bytecodes.get(&code_hash) {
+                    return Ok(hit.clone());
+                }
+                let val = self.view_for(self.shared_l0).code_by_hash_ref(code_hash)?;
+                self.worker_cache
+                    .borrow_mut()
+                    .bytecodes
+                    .insert(code_hash, val.clone());
+                Ok(val)
+            }
+
+            #[inline]
+            fn storage_ref(
+                &self,
+                address: Address,
+                index: U256,
+            ) -> std::result::Result<U256, Self::Error> {
+                if let Some(custom_l0) = self.active_custom_l0() {
+                    return self.view_for(custom_l0).storage_ref(address, index);
+                }
+                if let Some(&hit) = self.worker_cache.borrow().storages.get(&(address, index)) {
+                    return Ok(hit);
+                }
+                let val = self.view_for(self.shared_l0).storage_ref(address, index)?;
+                self.worker_cache
+                    .borrow_mut()
+                    .storages
+                    .insert((address, index), val);
+                Ok(val)
+            }
+
+            #[inline]
+            fn block_hash_ref(&self, number: u64) -> std::result::Result<B256, Self::Error> {
+                if let Some(custom_l0) = self.active_custom_l0() {
+                    return self.view_for(custom_l0).block_hash_ref(number);
+                }
+                if let Some(&hit) = self.worker_cache.borrow().block_hashes.get(&number) {
+                    return Ok(hit);
+                }
+                let val = self.view_for(self.shared_l0).block_hash_ref(number)?;
+                self.worker_cache
+                    .borrow_mut()
+                    .block_hashes
+                    .insert(number, val);
+                Ok(val)
+            }
+        }
+
+        // Phase 2 (Job-Scoped Worker-Persistent Batch, `C12.3A`): each worker joining the job
+        // opens ONE `MdbxBatchTx` + ONE `CacheDB<R2WorkerDb>` (`WorkerFxCache`) and loops over
+        // micro-chunks (`chunk_size = 1..=4`), dropping its workspace deterministically on exit
+        // or higher-priority yield (`r2TxOpenCnt <= num_workers`).
         let chunk_size = adaptive_flat_chunk_size(env_count, threads_used, 4);
         let state_db_w = Arc::clone(&state_db);
         let shared_l0_w = Arc::clone(&shared_l0);
         let parsed_envs_w = Arc::clone(&parsed_envs);
         let mode_w = mode.clone();
+        let hoisted_cache_w = hoisted_block_cache.clone();
         let block_env_w = block_env.clone();
         let batch_acc_w = Arc::clone(&batch_acc);
         let concurrent_w = Arc::clone(&concurrent_mutation);
         let fatal_w = Arc::clone(&fatal_infra);
         let slots_w = Arc::clone(&slots);
 
-        let summary = flat_run_range_chunks(
+        let summary = flat_run_range_worker_scoped(
             pool,
             hint,
             "r2-probes-batch",
@@ -5900,161 +6251,183 @@ impl RevmCoreInner {
             threads_used,
             None,
             None,
-            move |start, end, _cancel| {
+            move |scope| {
                 let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
+                if scope.is_cancelled() {
+                    return;
+                }
                 let batch_tx_res = open_batch_tx_accounted(&state_db_w, &mode_w, &batch_acc_w);
-                for env_idx in start..end {
-                    let (env, env_l0) = &parsed_envs_w[env_idx];
-                    let outcome = if concurrent_w.load(Ordering::Relaxed) {
-                        WireMdbxR2EnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: false,
-                            timed_out: false,
-                            evm_error: Some("concurrent_mdbx_commit".to_string()),
-                            calls: Vec::new(),
+                let mut db_opt = match &batch_tx_res {
+                    Ok(opt) => Some(CacheDB::new(R2WorkerDb::new(
+                        &state_db_w,
+                        parent_hash,
+                        mode_w.clone(),
+                        shared_l0_w.as_ref(),
+                        parsed_envs_w.as_slice(),
+                        opt.as_ref(),
+                        hoisted_cache_w.clone(),
+                    ))),
+                    Err(_) => None,
+                };
+                while let Some((start, end)) = scope.claim_next_chunk() {
+                    for env_idx in start..end {
+                        if scope.is_cancelled() {
+                            break;
                         }
-                    } else if fatal_w.is_triggered() {
-                        WireMdbxR2EnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: false,
-                            timed_out: false,
-                            evm_error: Some("mdbx_infra_error".to_string()),
-                            calls: Vec::new(),
-                        }
-                    } else if let Err(err) = &batch_tx_res {
-                        if matches!(err, StateDbError::ConcurrentMutation(_)) {
-                            concurrent_w.store(true, Ordering::Relaxed);
+                        let (env, _) = &parsed_envs_w[env_idx];
+                        let outcome = if concurrent_w.load(Ordering::Relaxed) {
+                            WireMdbxR2EnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: false,
+                                evm_error: Some("concurrent_mdbx_commit".to_string()),
+                                calls: Vec::new(),
+                            }
+                        } else if fatal_w.is_triggered() {
+                            WireMdbxR2EnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: false,
+                                evm_error: Some("mdbx_infra_error".to_string()),
+                                calls: Vec::new(),
+                            }
+                        } else if let Err(err) = &batch_tx_res {
+                            if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                concurrent_w.store(true, Ordering::Relaxed);
+                            } else {
+                                fatal_w.record_state_db_err(err);
+                            }
+                            WireMdbxR2EnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: false,
+                                evm_error: Some(format_state_db_err(err)),
+                                calls: Vec::new(),
+                            }
+                        } else if deadline.is_some_and(|d| Instant::now() >= d) {
+                            WireMdbxR2EnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: false,
+                                timed_out: true,
+                                evm_error: None,
+                                calls: Vec::new(),
+                            }
                         } else {
-                            fatal_w.record_state_db_err(err);
-                        }
-                        WireMdbxR2EnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: false,
-                            timed_out: false,
-                            evm_error: Some(format_state_db_err(err)),
-                            calls: Vec::new(),
-                        }
-                    } else if deadline.is_some_and(|d| Instant::now() >= d) {
-                        WireMdbxR2EnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: false,
-                            timed_out: true,
-                            evm_error: None,
-                            calls: Vec::new(),
-                        }
-                    } else {
-                        let batch_tx = batch_tx_res
-                            .as_ref()
-                            .ok()
-                            .and_then(|opt| opt.as_ref());
-                        let base_l0 = env_l0.as_ref().unwrap_or(shared_l0_w.as_ref());
-                        let view = state_db_w.view_with_verified_mode_and_tx(
-                            parent_hash,
-                            mode_w.clone(),
-                            base_l0,
-                            batch_tx,
-                        );
-                        let mut db = CacheDB::new(view);
-                        let mut out_calls = Vec::with_capacity(env.calls.len());
-                        let mut err_outcome: Option<WireMdbxR2EnvelopeOutcome> = None;
-                        for c in &env.calls {
-                            let intrinsic_gas = tx_intrinsic_gas(c.data.as_ref());
-                            let gas_price =
-                                u128::from(c.gas_price.unwrap_or(block_env_w.basefee));
-                            let tx = TxEnv::builder()
-                                .tx_type(Some(0))
-                                .caller(c.from)
-                                .to(c.to)
-                                .gas_limit(c.gas_limit)
-                                .gas_price(gas_price)
-                                .gas_priority_fee(None)
-                                .value(c.value)
-                                .data(c.data.clone())
-                                .chain_id(Some(chain_id))
-                                .build_fill();
-                            let ctx = Context::mainnet()
-                                .modify_cfg_chained(|cfg| {
-                                    cfg.chain_id = chain_id;
-                                    cfg.set_spec_and_mainnet_gas_params(profile.spec);
-                                    cfg.blob_base_fee_update_fraction =
-                                        Some(profile.blob_fraction);
-                                    cfg.max_blobs_per_tx = Some(if profile.spec == SpecId::OSAKA {
-                                        6
-                                    } else {
-                                        9
-                                    });
-                                    cfg.disable_eip3607 = true;
-                                    cfg.disable_nonce_check = true;
-                                    cfg.tx_chain_id_check = false;
-                                })
-                                .with_block(block_env_w.clone())
-                                .with_db(&mut db);
-                            let mut evm = ctx.build_mainnet();
-                            match evm.transact(tx) {
-                                Ok(res_and_state) => {
-                                    let gas_used = res_and_state.result.tx_gas_used();
-                                    let pre_refund_inner = res_and_state
-                                        .result
-                                        .gas()
-                                        .total_gas_spent()
-                                        .saturating_sub(intrinsic_gas);
-                                    let co = match &res_and_state.result {
-                                        ExecutionResult::Success { output, .. } => {
-                                            WireCallOutcome {
-                                                status_ok: true,
-                                                gas_used,
-                                                pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                                return_data: output.data().clone(),
-                                                error: None,
+                            let db = db_opt.as_mut().expect("db initialized when batch_tx Ok");
+                            reset_cache_db_keep_capacity(db);
+                            db.db.set_active_env(env_idx);
+                            let mut out_calls = Vec::with_capacity(env.calls.len());
+                            let mut err_outcome: Option<WireMdbxR2EnvelopeOutcome> = None;
+                            for c in &env.calls {
+                                let intrinsic_gas = tx_intrinsic_gas(c.data.as_ref());
+                                let gas_price =
+                                    u128::from(c.gas_price.unwrap_or(block_env_w.basefee));
+                                let tx = TxEnv::builder()
+                                    .tx_type(Some(0))
+                                    .caller(c.from)
+                                    .to(c.to)
+                                    .gas_limit(c.gas_limit)
+                                    .gas_price(gas_price)
+                                    .gas_priority_fee(None)
+                                    .value(c.value)
+                                    .data(c.data.clone())
+                                    .chain_id(Some(chain_id))
+                                    .build_fill();
+                                let ctx = Context::mainnet()
+                                    .modify_cfg_chained(|cfg| {
+                                        cfg.chain_id = chain_id;
+                                        cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                                        cfg.blob_base_fee_update_fraction =
+                                            Some(profile.blob_fraction);
+                                        cfg.max_blobs_per_tx =
+                                            Some(if profile.spec == SpecId::OSAKA {
+                                                6
+                                            } else {
+                                                9
+                                            });
+                                        cfg.disable_eip3607 = true;
+                                        cfg.disable_nonce_check = true;
+                                        cfg.tx_chain_id_check = false;
+                                    })
+                                    .with_block(block_env_w.clone())
+                                    .with_db(&mut *db);
+                                let mut evm = ctx.build_mainnet();
+                                match evm.transact(tx) {
+                                    Ok(res_and_state) => {
+                                        let gas_used = res_and_state.result.tx_gas_used();
+                                        let pre_refund_inner = res_and_state
+                                            .result
+                                            .gas()
+                                            .total_gas_spent()
+                                            .saturating_sub(intrinsic_gas);
+                                        let co = match &res_and_state.result {
+                                            ExecutionResult::Success { output, .. } => {
+                                                WireCallOutcome {
+                                                    status_ok: true,
+                                                    gas_used,
+                                                    pre_refund_inner_gas_used: Some(
+                                                        pre_refund_inner,
+                                                    ),
+                                                    return_data: output.data().clone(),
+                                                    error: None,
+                                                }
                                             }
-                                        }
-                                        ExecutionResult::Revert { output, .. } => WireCallOutcome {
-                                            status_ok: false,
-                                            gas_used,
-                                            pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                            return_data: output.clone(),
-                                            error: Some("revert".to_string()),
-                                        },
-                                        ExecutionResult::Halt { reason, .. } => WireCallOutcome {
-                                            status_ok: false,
-                                            gas_used,
-                                            pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                            return_data: Bytes::new(),
-                                            error: Some(format!("halt: {reason:?}")),
-                                        },
-                                    };
-                                    db.commit(res_and_state.state);
-                                    out_calls.push(co);
-                                }
-                                Err(err) => {
-                                    if matches!(
-                                        err,
-                                        EVMError::Database(StateDbError::ConcurrentMutation(_))
-                                    ) {
-                                        concurrent_w.store(true, Ordering::Relaxed);
-                                    } else if let EVMError::Database(ref db_err) = err {
-                                        fatal_w.record_state_db_err(db_err);
+                                            ExecutionResult::Revert { output, .. } => {
+                                                WireCallOutcome {
+                                                    status_ok: false,
+                                                    gas_used,
+                                                    pre_refund_inner_gas_used: Some(
+                                                        pre_refund_inner,
+                                                    ),
+                                                    return_data: output.clone(),
+                                                    error: Some("revert".to_string()),
+                                                }
+                                            }
+                                            ExecutionResult::Halt { reason, .. } => {
+                                                WireCallOutcome {
+                                                    status_ok: false,
+                                                    gas_used,
+                                                    pre_refund_inner_gas_used: Some(
+                                                        pre_refund_inner,
+                                                    ),
+                                                    return_data: Bytes::new(),
+                                                    error: Some(format!("halt: {reason:?}")),
+                                                }
+                                            }
+                                        };
+                                        db.commit(res_and_state.state);
+                                        out_calls.push(co);
                                     }
-                                    err_outcome = Some(WireMdbxR2EnvelopeOutcome {
-                                        id: env.id.clone(),
-                                        ok: false,
-                                        timed_out: false,
-                                        evm_error: Some(format_evm_err(&err)),
-                                        calls: std::mem::take(&mut out_calls),
-                                    });
-                                    break;
+                                    Err(err) => {
+                                        if matches!(
+                                            err,
+                                            EVMError::Database(StateDbError::ConcurrentMutation(_))
+                                        ) {
+                                            concurrent_w.store(true, Ordering::Relaxed);
+                                        } else if let EVMError::Database(ref db_err) = err {
+                                            fatal_w.record_state_db_err(db_err);
+                                        }
+                                        err_outcome = Some(WireMdbxR2EnvelopeOutcome {
+                                            id: env.id.clone(),
+                                            ok: false,
+                                            timed_out: false,
+                                            evm_error: Some(format_evm_err(&err)),
+                                            calls: std::mem::take(&mut out_calls),
+                                        });
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        err_outcome.unwrap_or_else(|| WireMdbxR2EnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: true,
-                            timed_out: false,
-                            evm_error: None,
-                            calls: out_calls,
-                        })
-                    };
-                    *slots_w[env_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                            err_outcome.unwrap_or_else(|| WireMdbxR2EnvelopeOutcome {
+                                id: env.id.clone(),
+                                ok: true,
+                                timed_out: false,
+                                evm_error: None,
+                                calls: out_calls,
+                            })
+                        };
+                        *slots_w[env_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    }
                 }
             },
         )
@@ -6347,6 +6720,9 @@ impl RevmCoreInner {
             cpu_time_us: acc.cpu_time_us,
             tx_open_count: acc.tx_open_count,
             tx_open_us: acc.tx_open_us,
+            executed_trials_before_cancel: resp.executed_trials_before_cancel,
+            pre_cancel_cpu_us: resp.pre_cancel_cpu_us,
+            post_cancel_cpu_us: resp.post_cancel_cpu_us,
         })
     }
 
@@ -7235,6 +7611,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 BatchExecAccounting::default(),
             ));
@@ -7309,6 +7686,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 eth_balances: None,
             });
@@ -7394,6 +7772,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 BatchExecAccounting::default(),
             ));
@@ -7459,6 +7838,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 eth_balances: None,
             });
@@ -7500,6 +7880,7 @@ impl RevmCoreInner {
         hint: FlatExecHint,
     ) -> Result<(WireFinalTxVerifyResp, BatchExecAccounting)> {
         let batch_acc = Arc::new(BatchExecAccumulator::default());
+        let cancel_obs = Arc::new(R3aCancelObsAccumulator::default());
         if is_cancelled(cancel_flag) {
             return Ok((
                 WireFinalTxVerifyResp {
@@ -7513,6 +7894,7 @@ impl RevmCoreInner {
                         cycles: Vec::new(),
                         l2_mdbx_reads: 0,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        ..Default::default()
                     },
                     eth_balances: None,
                 },
@@ -7651,6 +8033,7 @@ impl RevmCoreInner {
                         cycles: Vec::new(),
                         l2_mdbx_reads: 0,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        ..Default::default()
                     },
                     eth_balances: None,
                 },
@@ -7672,6 +8055,7 @@ impl RevmCoreInner {
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
             let snap = finalize_acc(&batch_acc);
+            let obs = cancel_obs.snapshot();
             (
                 WireFinalTxVerifyResp {
                     r3a: WireMdbxR3aResp {
@@ -7684,6 +8068,9 @@ impl RevmCoreInner {
                         cycles: Vec::new(),
                         l2_mdbx_reads: l2_reads,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                        pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                        post_cancel_cpu_us: obs.post_cancel_cpu_us,
                     },
                     eth_balances: None,
                 },
@@ -7729,6 +8116,7 @@ impl RevmCoreInner {
             let frame_snapshot_w = Arc::clone(&frame_snapshot);
             let block_env_w = block_env.clone();
             let batch_acc_w = Arc::clone(&batch_acc);
+            let cancel_obs_w = Arc::clone(&cancel_obs);
             let concurrent_w = Arc::clone(&concurrent_mutation);
             let fatal_w = Arc::clone(&fatal_infra);
             let tr_w = tr.clone();
@@ -7742,8 +8130,10 @@ impl RevmCoreInner {
                     Option<(WireMdbxR3aTrialOutcome, Option<WireEthBalanceSnapshot>)>,
                     Option<WorkerFxCache>,
                 ) {
-                    let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
+                    let cpu_guard =
+                        R3aWorkerCpuSplitGuard::enter(&batch_acc_w, &cancel_obs_w, leaf_cancel);
                     if is_cancelled(leaf_cancel) {
+                        cpu_guard.mark_cancel_observed();
                         return (None, None);
                     }
                     let batch_tx = match open_batch_tx_accounted(&state_db_w, &mode_w, &batch_acc_w)
@@ -7797,8 +8187,17 @@ impl RevmCoreInner {
                         tr_w.gas_price,
                         true,
                     );
+                    if !res_pair.0.not_run {
+                        cancel_obs_w.inc_executed_trial();
+                    }
+                    if evm.ctx.chain.cancelled
+                        || res_pair.0.evm_error.as_deref() == Some("cancelled")
+                        || is_cancelled(leaf_cancel)
+                    {
+                        cpu_guard.mark_cancel_observed_at(evm.ctx.chain.cancel_observed_ns);
+                    }
                     let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
-                    let delta_opt = (!delta.is_empty()).then_some(delta);
+                    let delta_opt = (!delta.is_empty() && !is_cancelled(leaf_cancel)).then_some(delta);
                     (Some(res_pair), delta_opt)
                 },
             );
@@ -7826,6 +8225,7 @@ impl RevmCoreInner {
             }
             if concurrent_mutation.load(Ordering::Relaxed) {
                 let snap = finalize_acc(&batch_acc);
+                let obs = cancel_obs.snapshot();
                 return Ok((
                     WireFinalTxVerifyResp {
                         r3a: WireMdbxR3aResp {
@@ -7838,6 +8238,9 @@ impl RevmCoreInner {
                             cycles: Vec::new(),
                             l2_mdbx_reads: l2_reads,
                             exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                            pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                            post_cancel_cpu_us: obs.post_cancel_cpu_us,
                         },
                         eth_balances: None,
                     },
@@ -7851,6 +8254,7 @@ impl RevmCoreInner {
                 return Ok(make_cancelled_resp());
             }
             let snap = finalize_acc(&batch_acc);
+            let obs = cancel_obs.snapshot();
             let mut grouped: Vec<Vec<Option<WireMdbxR3aTrialOutcome>>> = trial_counts
                 .iter()
                 .map(|&n| vec![None; n])
@@ -7886,6 +8290,9 @@ impl RevmCoreInner {
                         cycles,
                         l2_mdbx_reads: l2_reads,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                        pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                        post_cancel_cpu_us: obs.post_cancel_cpu_us,
                     },
                     eth_balances,
                 },
@@ -7907,6 +8314,7 @@ impl RevmCoreInner {
                 cycle_l0s_arc.as_slice(),
                 &cycle_has_trials,
                 &batch_acc,
+                &cancel_obs,
             )?;
         session.record_worker_wait_us(prebal_wait_us);
         self.record_r3a_worker_wait_us(prebal_wait_us);
@@ -7920,6 +8328,7 @@ impl RevmCoreInner {
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
             let snap = finalize_acc(&batch_acc);
+            let obs = cancel_obs.snapshot();
             return Ok((
                 WireFinalTxVerifyResp {
                     r3a: WireMdbxR3aResp {
@@ -7932,6 +8341,9 @@ impl RevmCoreInner {
                         cycles: Vec::new(),
                         l2_mdbx_reads: l2_reads,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                        pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                        post_cancel_cpu_us: obs.post_cancel_cpu_us,
                     },
                     eth_balances: None,
                 },
@@ -7960,6 +8372,7 @@ impl RevmCoreInner {
                 let frame_snapshot_w = Arc::clone(&frame_snapshot);
                 let block_env_w = block_env.clone();
                 let batch_acc_w = Arc::clone(&batch_acc);
+                let cancel_obs_w = Arc::clone(&cancel_obs);
                 let concurrent_w = Arc::clone(&concurrent_mutation);
                 let fatal_w = Arc::clone(&fatal_infra);
                 let flat_trials_w = Arc::clone(&flat_trials_arc);
@@ -7967,7 +8380,7 @@ impl RevmCoreInner {
                 let slots_w = Arc::clone(&slots);
                 let worker_deltas_w = Arc::clone(&worker_deltas);
 
-                let summary_res = flat_run_range_chunks(
+                let summary_res = flat_run_range_worker_scoped(
                     pool,
                     hint,
                     "r3a-single-stage-trials",
@@ -7976,9 +8389,15 @@ impl RevmCoreInner {
                     workers,
                     cancel_flag,
                     None,
-                    move |start, end, chunk_cancel| {
-                        let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
-                        if chunk_cancel.load(Ordering::Acquire) {
+                    move |scope| {
+                        // Declared FIRST so it drops LAST (capturing teardown CPU in post_cancel_cpu_us).
+                        let cpu_guard = R3aWorkerCpuSplitGuard::enter(
+                            &batch_acc_w,
+                            &cancel_obs_w,
+                            Some(scope.cancel_flag()),
+                        );
+                        if scope.is_cancelled() {
+                            cpu_guard.mark_cancel_observed();
                             return;
                         }
                         let batch_tx_res =
@@ -8000,90 +8419,117 @@ impl RevmCoreInner {
                                     chain_id,
                                     &block_env_w,
                                     profile,
-                                    Some(chunk_cancel),
+                                    Some(scope.cancel_flag()),
                                 ))
                             }
                             Err(_) => None,
                         };
-                        for flat_idx in start..end {
-                            if chunk_cancel.load(Ordering::Acquire) {
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            for flat_idx in start..end {
+                                if scope.is_cancelled() {
+                                    cpu_guard.mark_cancel_observed();
+                                    break;
+                                }
+                                let tr = &flat_trials_w[flat_idx];
+                                let out = match evm_opt.as_mut() {
+                                    Some(evm) => {
+                                        evm.ctx
+                                            .journaled_state
+                                            .database
+                                            .0
+                                            .set_active_cycle(tr.cycle_idx);
+                                        let pre_bal = if cycle_l0s_w[tr.cycle_idx].is_none() {
+                                            prebal_w
+                                                .get(&(
+                                                    tr.profit_token,
+                                                    tr.executor,
+                                                    tr.owner,
+                                                    tr.pre_balance_slot,
+                                                ))
+                                                .copied()
+                                        } else {
+                                            None
+                                        };
+                                        let res = Self::run_single_r3a_trial_on_reused_evm_with_eth(
+                                            evm,
+                                            pre_bal,
+                                            chain_id,
+                                            &block_env_w,
+                                            profile,
+                                            deadline,
+                                            &concurrent_w,
+                                            Some(scope.cancel_flag()),
+                                            &fatal_w,
+                                            &tr.amount,
+                                            tr.profit_token,
+                                            tr.executor,
+                                            tr.owner,
+                                            tr.pre_balance_slot,
+                                            &tr.calldata,
+                                            tr.value,
+                                            tr.gas_limit,
+                                            tr.gas_price,
+                                            false,
+                                        )
+                                        .0;
+                                        if !res.not_run {
+                                            cancel_obs_w.inc_executed_trial();
+                                        }
+                                        if evm.ctx.chain.cancelled
+                                            || res.evm_error.as_deref() == Some("cancelled")
+                                            || scope.is_cancelled()
+                                        {
+                                            cpu_guard.mark_cancel_observed_at(
+                                                evm.ctx.chain.cancel_observed_ns,
+                                            );
+                                        }
+                                        res
+                                    }
+                                    None => {
+                                        let err = batch_tx_res
+                                            .as_ref()
+                                            .err()
+                                            .expect("evm_opt is None only on batch_tx err");
+                                        if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                            concurrent_w.store(true, Ordering::Relaxed);
+                                        } else {
+                                            fatal_w.record_state_db_err(err);
+                                        }
+                                        WireMdbxR3aTrialOutcome {
+                                            amount: tr.amount.clone(),
+                                            ok: false,
+                                            timed_out: false,
+                                            not_run: true,
+                                            evm_error: Some(format_state_db_err(err)),
+                                            exec: None,
+                                        }
+                                    }
+                                };
+                                *slots_w[flat_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((tr.cycle_idx, tr.trial_idx, out));
+                                if scope.is_cancelled() {
+                                    cpu_guard.mark_cancel_observed();
+                                    break;
+                                }
+                            }
+                            if scope.is_cancelled() {
+                                cpu_guard.mark_cancel_observed();
                                 break;
                             }
-                            let tr = &flat_trials_w[flat_idx];
-                            let out = match evm_opt.as_mut() {
-                                Some(evm) => {
-                                    evm.ctx
-                                        .journaled_state
-                                        .database
-                                        .0
-                                        .set_active_cycle(tr.cycle_idx);
-                                    let pre_bal = if cycle_l0s_w[tr.cycle_idx].is_none() {
-                                        prebal_w
-                                            .get(&(
-                                                tr.profit_token,
-                                                tr.executor,
-                                                tr.owner,
-                                                tr.pre_balance_slot,
-                                            ))
-                                            .copied()
-                                    } else {
-                                        None
-                                    };
-                                    Self::run_single_r3a_trial_on_reused_evm_with_eth(
-                                        evm,
-                                        pre_bal,
-                                        chain_id,
-                                        &block_env_w,
-                                        profile,
-                                        deadline,
-                                        &concurrent_w,
-                                        Some(chunk_cancel),
-                                        &fatal_w,
-                                        &tr.amount,
-                                        tr.profit_token,
-                                        tr.executor,
-                                        tr.owner,
-                                        tr.pre_balance_slot,
-                                        &tr.calldata,
-                                        tr.value,
-                                        tr.gas_limit,
-                                        tr.gas_price,
-                                        false,
-                                    )
-                                    .0
-                                }
-                                None => {
-                                    let err = batch_tx_res
-                                        .as_ref()
-                                        .err()
-                                        .expect("evm_opt is None only on batch_tx err");
-                                    if matches!(err, StateDbError::ConcurrentMutation(_)) {
-                                        concurrent_w.store(true, Ordering::Relaxed);
-                                    } else {
-                                        fatal_w.record_state_db_err(err);
-                                    }
-                                    WireMdbxR3aTrialOutcome {
-                                        amount: tr.amount.clone(),
-                                        ok: false,
-                                        timed_out: false,
-                                        not_run: true,
-                                        evm_error: Some(format_state_db_err(err)),
-                                        exec: None,
-                                    }
-                                }
-                            };
-                            *slots_w[flat_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some((tr.cycle_idx, tr.trial_idx, out));
+                        }
+                        if scope.is_cancelled() {
+                            cpu_guard.mark_cancel_observed();
                         }
                         if let Some(evm) = evm_opt {
                             let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
-                            if !delta.is_empty() {
+                            if !delta.is_empty() && !scope.is_cancelled() {
                                 worker_deltas_w
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(delta);
                             }
                         }
+                        drop(batch_tx_res);
                     },
                 );
 
@@ -8092,6 +8538,11 @@ impl RevmCoreInner {
                         session.record_worker_wait_us(summary.worker_wait_us);
                         self.record_r3a_worker_wait_us(summary.worker_wait_us);
                         if summary.cancelled || is_cancelled(cancel_flag) {
+                            let teardown_t0 = thread_cpu_time_ns();
+                            drop(slots);
+                            if let (Some(t0), Some(t1)) = (teardown_t0, thread_cpu_time_ns()) {
+                                cancel_obs.record_post_cancel_cpu_ns(t1.saturating_sub(t0));
+                            }
                             None
                         } else {
                             let mut out = Vec::with_capacity(total_trials);
@@ -8136,6 +8587,7 @@ impl RevmCoreInner {
             return Err(fatal_err);
         }
         let acc_snap = finalize_acc(&batch_acc);
+        let obs = cancel_obs.snapshot();
         if concurrent_mutation.load(Ordering::Relaxed) {
             return Ok((
                 WireFinalTxVerifyResp {
@@ -8149,6 +8601,9 @@ impl RevmCoreInner {
                         cycles: Vec::new(),
                         l2_mdbx_reads: l2_reads,
                         exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                        pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                        post_cancel_cpu_us: obs.post_cancel_cpu_us,
                     },
                     eth_balances: None,
                 },
@@ -8194,6 +8649,9 @@ impl RevmCoreInner {
                     cycles,
                     l2_mdbx_reads: l2_reads,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                    pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                    post_cancel_cpu_us: obs.post_cancel_cpu_us,
                 },
                 eth_balances: None,
             },
@@ -8214,6 +8672,7 @@ impl RevmCoreInner {
         hint: FlatExecHint,
     ) -> Result<(WireMdbxR3aResp, BatchExecAccounting)> {
         let batch_acc = Arc::new(BatchExecAccumulator::default());
+        let cancel_obs = Arc::new(R3aCancelObsAccumulator::default());
         if is_cancelled(cancel_flag) {
             return Ok((
                 WireMdbxR3aResp {
@@ -8226,6 +8685,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 BatchExecAccounting::default(),
             ));
@@ -8442,6 +8902,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 },
                 BatchExecAccounting::default(),
             ));
@@ -8470,6 +8931,7 @@ impl RevmCoreInner {
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
             let snap = finalize_acc(&batch_acc);
+            let obs = cancel_obs.snapshot();
             (
                 WireMdbxR3aResp {
                     ok: false,
@@ -8481,6 +8943,9 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: l2_reads,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                    pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                    post_cancel_cpu_us: obs.post_cancel_cpu_us,
                 },
                 snap,
             )
@@ -8493,6 +8958,7 @@ impl RevmCoreInner {
                 .load_l2_mdbx_reads()
                 .saturating_sub(l2_before);
             let snap = finalize_acc(&batch_acc);
+            let obs = cancel_obs.snapshot();
             (
                 WireMdbxR3aResp {
                     ok: false,
@@ -8504,6 +8970,9 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: l2_reads,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                    pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                    post_cancel_cpu_us: obs.post_cancel_cpu_us,
                 },
                 snap,
             )
@@ -8532,6 +9001,7 @@ impl RevmCoreInner {
                 cycle_l0s_arc.as_slice(),
                 &cycle_has_trials,
                 &batch_acc,
+                &cancel_obs,
             )?;
         session.record_worker_wait_us(prebal_wait_us);
         self.record_r3a_worker_wait_us(prebal_wait_us);
@@ -8607,12 +9077,13 @@ impl RevmCoreInner {
             let coarse_snapshot_w = Arc::clone(&coarse_snapshot);
             let block_env_w = block_env.clone();
             let batch_acc_w = Arc::clone(&batch_acc);
+            let cancel_obs_w = Arc::clone(&cancel_obs);
             let concurrent_w = Arc::clone(&concurrent_mutation);
             let fatal_w = Arc::clone(&fatal_infra);
             let slots_w = Arc::clone(&slots);
             let coarse_deltas_w = Arc::clone(&coarse_deltas);
 
-            let summary_res = flat_run_range_chunks(
+            let summary_res = flat_run_range_worker_scoped(
                 pool,
                 hint,
                 "r3a-two-stage-coarse",
@@ -8621,9 +9092,15 @@ impl RevmCoreInner {
                 workers,
                 cancel_flag,
                 None,
-                move |start, end, chunk_cancel| {
-                    let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
-                    if chunk_cancel.load(Ordering::Acquire) {
+                move |scope| {
+                    // Declared FIRST so it drops LAST (attributing workspace teardown to post_cancel_cpu_us).
+                    let cpu_guard = R3aWorkerCpuSplitGuard::enter(
+                        &batch_acc_w,
+                        &cancel_obs_w,
+                        Some(scope.cancel_flag()),
+                    );
+                    if scope.is_cancelled() {
+                        cpu_guard.mark_cancel_observed();
                         return;
                     }
                     let batch_tx_res = open_batch_tx_accounted(&state_db_w, &mode_w, &batch_acc_w);
@@ -8644,534 +9121,573 @@ impl RevmCoreInner {
                                 chain_id,
                                 &block_env_w,
                                 profile,
-                                Some(chunk_cancel),
+                                Some(scope.cancel_flag()),
                             ))
                         }
                         Err(_) => None,
                     };
 
-                    for c_idx in start..end {
-                        if chunk_cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        #[cfg(test)]
-                        if c_idx == 0 {
-                            let name = std::thread::current().name().unwrap_or("").to_string();
-                            let cell = LAST_R3A_WORKER_THREAD
-                                .get_or_init(|| Mutex::new(String::new()));
-                            *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
-                        }
-                        let meta = &prepared_cycles_w[c_idx];
-                        let cyc = meta.spec;
-                        let k = meta.body.coarse_len();
-                        if k == 0
-                            || chunk_cancel.load(Ordering::Acquire)
-                            || fatal_w.is_triggered()
-                        {
-                            *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(PerCycleCoarseResult {
-                                    ok: k == 0
-                                        && !chunk_cancel.load(Ordering::Acquire)
-                                        && !fatal_w.is_triggered(),
-                                    trials: Vec::new(),
-                                    pruned_stage: None,
-                                    best: None,
-                                    fine_probes: Vec::new(),
-                                    x_vertex: None,
-                                    ev_rank: None,
-                                    non_weth_fine_eligible: false,
-                                    fine_plan: None,
-                                });
-                            continue;
-                        }
-                        let Some(evm) = evm_opt.as_mut() else {
-                            let err = batch_tx_res
-                                .as_ref()
-                                .err()
-                                .expect("evm_opt is None only on batch_tx err");
-                            if matches!(err, StateDbError::ConcurrentMutation(_)) {
-                                concurrent_w.store(true, Ordering::Relaxed);
-                            } else {
-                                fatal_w.record_state_db_err(err);
+                    while let Some((start, end)) = scope.claim_next_chunk() {
+                        for c_idx in start..end {
+                            if scope.is_cancelled() {
+                                cpu_guard.mark_cancel_observed();
+                                break;
                             }
-                            let mut trials = Vec::with_capacity(k);
-                            for t_idx in 0..k {
-                                trials.push(WireMdbxR3aTrialOutcome {
-                                    amount: meta.body.amount_at(t_idx),
-                                    ok: false,
-                                    timed_out: false,
-                                    not_run: true,
-                                    evm_error: Some(format_state_db_err(err)),
-                                    exec: None,
-                                });
+                            #[cfg(test)]
+                            if c_idx == 0 {
+                                let name = std::thread::current().name().unwrap_or("").to_string();
+                                let cell = LAST_R3A_WORKER_THREAD
+                                    .get_or_init(|| Mutex::new(String::new()));
+                                *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
                             }
-                            *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(PerCycleCoarseResult {
-                                    ok: false,
-                                    trials,
-                                    pruned_stage: None,
-                                    best: None,
-                                    fine_probes: Vec::new(),
-                                    x_vertex: None,
-                                    ev_rank: None,
-                                    non_weth_fine_eligible: false,
-                                    fine_plan: None,
-                                });
-                            continue;
-                        };
-
-                        evm.ctx
-                            .journaled_state
-                            .database
-                            .0
-                            .set_active_cycle(c_idx);
-
-                        let mut pre_bal = if cycle_l0s_w[c_idx].is_none() {
-                            prebal_w
-                                .get(&(
-                                    cyc.profit_token,
-                                    cyc.executor,
-                                    cyc.owner,
-                                    cyc.pre_balance_slot,
-                                ))
-                                .copied()
-                        } else {
-                            None
-                        };
-
-                        let mut exec_slot = |t_idx: usize,
-                                             pre_bal_slot: &mut Option<U256>|
-                         -> WireMdbxR3aTrialOutcome {
-                            let (amt, cd, val, gl, gp) = match meta.body.trial_spec(t_idx) {
-                                Ok(spec) => spec,
-                                Err(e) => {
-                                    return WireMdbxR3aTrialOutcome {
+                            let meta = &prepared_cycles_w[c_idx];
+                            let cyc = meta.spec;
+                            let k = meta.body.coarse_len();
+                            if k == 0 || scope.is_cancelled() || fatal_w.is_triggered() {
+                                if scope.is_cancelled() {
+                                    cpu_guard.mark_cancel_observed();
+                                }
+                                *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(PerCycleCoarseResult {
+                                        ok: k == 0
+                                            && !scope.is_cancelled()
+                                            && !fatal_w.is_triggered(),
+                                        trials: Vec::new(),
+                                        pruned_stage: None,
+                                        best: None,
+                                        fine_probes: Vec::new(),
+                                        x_vertex: None,
+                                        ev_rank: None,
+                                        non_weth_fine_eligible: false,
+                                        fine_plan: None,
+                                    });
+                                continue;
+                            }
+                            let Some(evm) = evm_opt.as_mut() else {
+                                let err = batch_tx_res
+                                    .as_ref()
+                                    .err()
+                                    .expect("evm_opt is None only on batch_tx err");
+                                if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                    concurrent_w.store(true, Ordering::Relaxed);
+                                } else {
+                                    fatal_w.record_state_db_err(err);
+                                }
+                                let mut trials = Vec::with_capacity(k);
+                                for t_idx in 0..k {
+                                    trials.push(WireMdbxR3aTrialOutcome {
                                         amount: meta.body.amount_at(t_idx),
                                         ok: false,
                                         timed_out: false,
                                         not_run: true,
-                                        evm_error: Some(ensure_non_empty_reason(
-                                            "trial_spec_error",
-                                            e.to_string(),
-                                        )),
+                                        evm_error: Some(format_state_db_err(err)),
                                         exec: None,
-                                    };
+                                    });
+                                }
+                                *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(PerCycleCoarseResult {
+                                        ok: false,
+                                        trials,
+                                        pruned_stage: None,
+                                        best: None,
+                                        fine_probes: Vec::new(),
+                                        x_vertex: None,
+                                        ev_rank: None,
+                                        non_weth_fine_eligible: false,
+                                        fine_plan: None,
+                                    });
+                                continue;
+                            };
+
+                            evm.ctx
+                                .journaled_state
+                                .database
+                                .0
+                                .set_active_cycle(c_idx);
+
+                            let mut pre_bal = if cycle_l0s_w[c_idx].is_none() {
+                                prebal_w
+                                    .get(&(
+                                        cyc.profit_token,
+                                        cyc.executor,
+                                        cyc.owner,
+                                        cyc.pre_balance_slot,
+                                    ))
+                                    .copied()
+                            } else {
+                                None
+                            };
+
+                            let mut exec_slot = |t_idx: usize,
+                                                 pre_bal_slot: &mut Option<U256>|
+                             -> WireMdbxR3aTrialOutcome {
+                                let (amt, cd, val, gl, gp) = match meta.body.trial_spec(t_idx) {
+                                    Ok(spec) => spec,
+                                    Err(e) => {
+                                        return WireMdbxR3aTrialOutcome {
+                                            amount: meta.body.amount_at(t_idx),
+                                            ok: false,
+                                            timed_out: false,
+                                            not_run: true,
+                                            evm_error: Some(ensure_non_empty_reason(
+                                                "trial_spec_error",
+                                                e.to_string(),
+                                            )),
+                                            exec: None,
+                                        };
+                                    }
+                                };
+                                let out = Self::run_single_r3a_trial_on_reused_evm_with_eth(
+                                    evm,
+                                    *pre_bal_slot,
+                                    chain_id,
+                                    &block_env_w,
+                                    profile,
+                                    deadline,
+                                    &concurrent_w,
+                                    Some(scope.cancel_flag()),
+                                    &fatal_w,
+                                    &amt,
+                                    cyc.profit_token,
+                                    cyc.executor,
+                                    cyc.owner,
+                                    cyc.pre_balance_slot,
+                                    &cd,
+                                    val,
+                                    gl,
+                                    gp,
+                                    false,
+                                )
+                                .0;
+                                if !out.not_run {
+                                    cancel_obs_w.inc_executed_trial();
+                                }
+                                if evm.ctx.chain.cancelled
+                                    || out.evm_error.as_deref() == Some("cancelled")
+                                    || scope.is_cancelled()
+                                {
+                                    cpu_guard
+                                        .mark_cancel_observed_at(evm.ctx.chain.cancel_observed_ns);
+                                }
+                                if pre_bal_slot.is_none() {
+                                    if let Some(ref ex) = out.exec {
+                                        *pre_bal_slot = Some(ex.pre_balance);
+                                    }
+                                }
+                                out
+                            };
+
+                            let mut coarse_slots: Vec<Option<WireMdbxR3aTrialOutcome>> =
+                                vec![None; k];
+                            let mut cyc_ok = true;
+                            let mut pruned_stage: Option<WireMdbxR3aPrunedStage> = None;
+                            let mut survived_step_a = false;
+                            let mut saw_nonpos = false;
+                            let mut highest_known_pos = 0usize;
+
+                            let mut probe_step_a = |idx: usize,
+                                                    slots_arr: &mut [Option<
+                                                        WireMdbxR3aTrialOutcome,
+                                                    >],
+                                                    ok_flag: &mut bool,
+                                                    survived: &mut bool,
+                                                    saw_np: &mut bool,
+                                                    max_pos: &mut usize|
+                             -> bool {
+                                let out = exec_slot(idx, &mut pre_bal);
+                                let class = classify_r3a_trial(&out);
+                                slots_arr[idx] = Some(out);
+                                match class {
+                                    R3aTrialClass::InfraOrHaltError => {
+                                        *ok_flag = false;
+                                        true
+                                    }
+                                    R3aTrialClass::Positive(_) => {
+                                        *survived = true;
+                                        if idx > *max_pos {
+                                            *max_pos = idx;
+                                        }
+                                        true
+                                    }
+                                    R3aTrialClass::NonPositive => {
+                                        *saw_np = true;
+                                        false
+                                    }
+                                    R3aTrialClass::AuthenticRevert => false,
                                 }
                             };
-                            let out = Self::run_single_r3a_trial_on_reused_evm_with_eth(
-                                evm,
-                                *pre_bal_slot,
-                                chain_id,
-                                &block_env_w,
-                                profile,
-                                deadline,
-                                &concurrent_w,
-                                Some(chunk_cancel),
-                                &fatal_w,
-                                &amt,
-                                cyc.profit_token,
-                                cyc.executor,
-                                cyc.owner,
-                                cyc.pre_balance_slot,
-                                &cd,
-                                val,
-                                gl,
-                                gp,
-                                false,
-                            )
-                            .0;
-                            if pre_bal_slot.is_none() {
-                                if let Some(ref ex) = out.exec {
-                                    *pre_bal_slot = Some(ex.pre_balance);
-                                }
-                            }
-                            out
-                        };
 
-                        let mut coarse_slots: Vec<Option<WireMdbxR3aTrialOutcome>> = vec![None; k];
-                        let mut cyc_ok = true;
-                        let mut pruned_stage: Option<WireMdbxR3aPrunedStage> = None;
-                        let mut survived_step_a = false;
-                        let mut saw_nonpos = false;
-                        let mut highest_known_pos = 0usize;
-
-                        let mut probe_step_a = |idx: usize,
-                                                slots_arr: &mut [Option<
-                                                    WireMdbxR3aTrialOutcome,
-                                                >],
-                                                ok_flag: &mut bool,
-                                                survived: &mut bool,
-                                                saw_np: &mut bool,
-                                                max_pos: &mut usize|
-                         -> bool {
-                            let out = exec_slot(idx, &mut pre_bal);
-                            let class = classify_r3a_trial(&out);
-                            slots_arr[idx] = Some(out);
-                            match class {
-                                R3aTrialClass::InfraOrHaltError => {
-                                    *ok_flag = false;
-                                    true
-                                }
-                                R3aTrialClass::Positive(_) => {
-                                    *survived = true;
-                                    if idx > *max_pos {
-                                        *max_pos = idx;
-                                    }
-                                    true
-                                }
-                                R3aTrialClass::NonPositive => {
-                                    *saw_np = true;
-                                    false
-                                }
-                                R3aTrialClass::AuthenticRevert => false,
-                            }
-                        };
-
-                        let mut step_a_done = probe_step_a(
-                            0,
-                            &mut coarse_slots,
-                            &mut cyc_ok,
-                            &mut survived_step_a,
-                            &mut saw_nonpos,
-                            &mut highest_known_pos,
-                        );
-                        if !step_a_done {
-                            if k >= 2 {
-                                let mid_idx = k / 2;
-                                step_a_done = probe_step_a(
-                                    mid_idx,
-                                    &mut coarse_slots,
-                                    &mut cyc_ok,
-                                    &mut survived_step_a,
-                                    &mut saw_nonpos,
-                                    &mut highest_known_pos,
-                                );
-                                if !step_a_done {
-                                    let last_idx = k - 1;
-                                    if k >= 3 && last_idx != mid_idx {
-                                        step_a_done = probe_step_a(
-                                            last_idx,
-                                            &mut coarse_slots,
-                                            &mut cyc_ok,
-                                            &mut survived_step_a,
-                                            &mut saw_nonpos,
-                                            &mut highest_known_pos,
-                                        );
-                                        if !step_a_done {
-                                            if saw_nonpos && k >= 4 && coarse_slots[1].is_none() {
-                                                step_a_done = probe_step_a(
-                                                    1,
-                                                    &mut coarse_slots,
-                                                    &mut cyc_ok,
-                                                    &mut survived_step_a,
-                                                    &mut saw_nonpos,
-                                                    &mut highest_known_pos,
-                                                );
-                                                if !step_a_done {
-                                                    if k >= 5 && coarse_slots[2].is_none() {
-                                                        step_a_done = probe_step_a(
-                                                            2,
-                                                            &mut coarse_slots,
-                                                            &mut cyc_ok,
-                                                            &mut survived_step_a,
-                                                            &mut saw_nonpos,
-                                                            &mut highest_known_pos,
-                                                        );
-                                                        if !step_a_done {
+                            let mut step_a_done = probe_step_a(
+                                0,
+                                &mut coarse_slots,
+                                &mut cyc_ok,
+                                &mut survived_step_a,
+                                &mut saw_nonpos,
+                                &mut highest_known_pos,
+                            );
+                            if !step_a_done {
+                                if k >= 2 {
+                                    let mid_idx = k / 2;
+                                    step_a_done = probe_step_a(
+                                        mid_idx,
+                                        &mut coarse_slots,
+                                        &mut cyc_ok,
+                                        &mut survived_step_a,
+                                        &mut saw_nonpos,
+                                        &mut highest_known_pos,
+                                    );
+                                    if !step_a_done {
+                                        let last_idx = k - 1;
+                                        if k >= 3 && last_idx != mid_idx {
+                                            step_a_done = probe_step_a(
+                                                last_idx,
+                                                &mut coarse_slots,
+                                                &mut cyc_ok,
+                                                &mut survived_step_a,
+                                                &mut saw_nonpos,
+                                                &mut highest_known_pos,
+                                            );
+                                            if !step_a_done {
+                                                if saw_nonpos && k >= 4 && coarse_slots[1].is_none()
+                                                {
+                                                    step_a_done = probe_step_a(
+                                                        1,
+                                                        &mut coarse_slots,
+                                                        &mut cyc_ok,
+                                                        &mut survived_step_a,
+                                                        &mut saw_nonpos,
+                                                        &mut highest_known_pos,
+                                                    );
+                                                    if !step_a_done {
+                                                        if k >= 5 && coarse_slots[2].is_none() {
+                                                            step_a_done = probe_step_a(
+                                                                2,
+                                                                &mut coarse_slots,
+                                                                &mut cyc_ok,
+                                                                &mut survived_step_a,
+                                                                &mut saw_nonpos,
+                                                                &mut highest_known_pos,
+                                                            );
+                                                            if !step_a_done {
+                                                                pruned_stage = Some(
+                                                                    WireMdbxR3aPrunedStage::StageA,
+                                                                );
+                                                            }
+                                                        } else {
                                                             pruned_stage = Some(
                                                                 WireMdbxR3aPrunedStage::StageA,
                                                             );
                                                         }
-                                                    } else {
-                                                        pruned_stage =
-                                                            Some(WireMdbxR3aPrunedStage::StageA);
                                                     }
+                                                } else {
+                                                    pruned_stage =
+                                                        Some(WireMdbxR3aPrunedStage::StageA);
                                                 }
-                                            } else {
-                                                pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                                            }
+                                        } else {
+                                            pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                                        }
+                                    }
+                                } else {
+                                    pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                                }
+                            }
+
+                            // Step B-1: Coarse grid scan immediately on same worker & warm `WorkerFxCache`!
+                            let cyc_run_full_coarse_grid = cyc
+                                .run_full_coarse_grid
+                                .unwrap_or(default_run_full_coarse_grid);
+                            if survived_step_a
+                                && cyc_ok
+                                && k > 1
+                                && !scope.is_cancelled()
+                                && !fatal_w.is_triggered()
+                            {
+                                let mut seen_positive = false;
+                                for t_idx in 0..k {
+                                    if scope.is_cancelled() || fatal_w.is_triggered() {
+                                        if scope.is_cancelled() {
+                                            cpu_guard.mark_cancel_observed();
+                                        }
+                                        break;
+                                    }
+                                    if let Some(ref existing) = coarse_slots[t_idx] {
+                                        if matches!(
+                                            classify_r3a_trial(existing),
+                                            R3aTrialClass::Positive(_)
+                                        ) {
+                                            seen_positive = true;
+                                        }
+                                        continue;
+                                    }
+                                    let out = exec_slot(t_idx, &mut pre_bal);
+                                    let class = classify_r3a_trial(&out);
+                                    coarse_slots[t_idx] = Some(out);
+                                    match class {
+                                        R3aTrialClass::InfraOrHaltError => {
+                                            cyc_ok = false;
+                                            if !cyc_run_full_coarse_grid
+                                                || scope.is_cancelled()
+                                                || fatal_w.is_triggered()
+                                            {
+                                                break;
                                             }
                                         }
-                                    } else {
-                                        pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
-                                    }
-                                }
-                            } else {
-                                pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
-                            }
-                        }
-
-                        // Step B-1: Coarse grid scan immediately on same worker & warm `WorkerFxCache`!
-                        let cyc_run_full_coarse_grid = cyc
-                            .run_full_coarse_grid
-                            .unwrap_or(default_run_full_coarse_grid);
-                        if survived_step_a
-                            && cyc_ok
-                            && k > 1
-                            && !chunk_cancel.load(Ordering::Acquire)
-                            && !fatal_w.is_triggered()
-                        {
-                            let mut seen_positive = false;
-                            for t_idx in 0..k {
-                                if chunk_cancel.load(Ordering::Acquire) || fatal_w.is_triggered() {
-                                    break;
-                                }
-                                if let Some(ref existing) = coarse_slots[t_idx] {
-                                    if matches!(
-                                        classify_r3a_trial(existing),
-                                        R3aTrialClass::Positive(_)
-                                    ) {
-                                        seen_positive = true;
-                                    }
-                                    continue;
-                                }
-                                let out = exec_slot(t_idx, &mut pre_bal);
-                                let class = classify_r3a_trial(&out);
-                                coarse_slots[t_idx] = Some(out);
-                                match class {
-                                    R3aTrialClass::InfraOrHaltError => {
-                                        cyc_ok = false;
-                                        if !cyc_run_full_coarse_grid
-                                            || chunk_cancel.load(Ordering::Acquire)
-                                            || fatal_w.is_triggered()
-                                        {
-                                            break;
+                                        R3aTrialClass::AuthenticRevert
+                                        | R3aTrialClass::NonPositive => {
+                                            if !cyc_run_full_coarse_grid
+                                                && seen_positive
+                                                && t_idx > highest_known_pos
+                                            {
+                                                break;
+                                            }
                                         }
-                                    }
-                                    R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
-                                        if !cyc_run_full_coarse_grid
-                                            && seen_positive
-                                            && t_idx > highest_known_pos
-                                        {
-                                            break;
+                                        R3aTrialClass::Positive(_) => {
+                                            seen_positive = true;
                                         }
-                                    }
-                                    R3aTrialClass::Positive(_) => {
-                                        seen_positive = true;
                                     }
                                 }
                             }
-                        }
 
-                        // Materialize coarse trials & compute best coarse trial.
-                        let hit_timeout = coarse_slots
-                            .iter()
-                            .any(|slot| slot.as_ref().is_some_and(|t| t.timed_out));
-                        let mut trials = Vec::with_capacity(k);
-                        let mut best_coarse_idx: Option<usize> = None;
-                        let mut best: Option<WireMdbxR3aBestSummary> = None;
-                        for (t_idx, slot) in coarse_slots.into_iter().enumerate() {
-                            let out = match slot {
-                                Some(t) => t,
-                                None => {
-                                    let amt = meta.body.amount_at(t_idx);
-                                    if hit_timeout {
-                                        make_timed_out_not_run_trial(amt)
-                                    } else {
-                                        make_not_run_trial(amt)
+                            if scope.is_cancelled() {
+                                cpu_guard.mark_cancel_observed();
+                                break;
+                            }
+
+                            // Materialize coarse trials & compute best coarse trial.
+                            let hit_timeout = coarse_slots
+                                .iter()
+                                .any(|slot| slot.as_ref().is_some_and(|t| t.timed_out));
+                            let mut trials = Vec::with_capacity(k);
+                            let mut best_coarse_idx: Option<usize> = None;
+                            let mut best: Option<WireMdbxR3aBestSummary> = None;
+                            for (t_idx, slot) in coarse_slots.into_iter().enumerate() {
+                                let out = match slot {
+                                    Some(t) => t,
+                                    None => {
+                                        let amt = meta.body.amount_at(t_idx);
+                                        if hit_timeout {
+                                            make_timed_out_not_run_trial(amt)
+                                        } else {
+                                            make_not_run_trial(amt)
+                                        }
                                     }
-                                }
-                            };
-                            if let R3aTrialClass::Positive(g) = classify_r3a_trial(&out) {
-                                let is_better = match &best {
-                                    Some(prev) => g > prev.best_gross_abs,
-                                    None => true,
                                 };
-                                if is_better {
-                                    let ex = out.exec.as_ref().expect("positive trial has exec");
-                                    let best_amt = match &out.amount {
-                                        WireR3aAmount::U256(a) => *a,
-                                        WireR3aAmount::Text(_) => U256::ZERO,
+                                if let R3aTrialClass::Positive(g) = classify_r3a_trial(&out) {
+                                    let is_better = match &best {
+                                        Some(prev) => g > prev.best_gross_abs,
+                                        None => true,
                                     };
-                                    best_coarse_idx = Some(t_idx);
-                                    best = Some(WireMdbxR3aBestSummary {
-                                        best_amount: best_amt,
-                                        best_gross_negative: false,
-                                        best_gross_abs: g,
-                                        best_gas_used: ex.gas_used,
-                                        best_pre_balance: ex.pre_balance,
-                                        best_post_balance: ex.post_balance,
-                                    });
-                                }
-                            }
-                            trials.push(out);
-                        }
-
-                        // Step B-2: Concave-envelope EV gate & Parabolic peak estimation!
-                        let mut ev_rank: Option<(SignedU256, U256)> = None;
-                        let mut non_weth_fine_eligible = false;
-                        let mut fine_plan: Option<FineBracketPlan> = None;
-
-                        let build_local_fine_plan = |best_idx: usize,
-                                                     best_sum: &WireMdbxR3aBestSummary,
-                                                     trs: &[WireMdbxR3aTrialOutcome]|
-                         -> Option<FineBracketPlan> {
-                            let PreparedCycleBody::Template { ref p16, .. } = meta.body else {
-                                return None;
-                            };
-                            let cur_best = best_sum.best_amount;
-                            if cur_best.is_zero() || k == 0 {
-                                return None;
-                            }
-                            let cur_lo = if best_idx > 0 {
-                                match trs[best_idx - 1].amount {
-                                    WireR3aAmount::U256(a) => a,
-                                    WireR3aAmount::Text(_) => cur_best / U256::from(3u64),
-                                }
-                            } else {
-                                cur_best / U256::from(3u64)
-                            };
-                            let mut cur_hi = if best_idx + 1 < k {
-                                match trs[best_idx + 1].amount {
-                                    WireR3aAmount::U256(a) => a,
-                                    WireR3aAmount::Text(_) => {
-                                        cur_best.saturating_mul(U256::from(3u64))
+                                    if is_better {
+                                        let ex =
+                                            out.exec.as_ref().expect("positive trial has exec");
+                                        let best_amt = match &out.amount {
+                                            WireR3aAmount::U256(a) => *a,
+                                            WireR3aAmount::Text(_) => U256::ZERO,
+                                        };
+                                        best_coarse_idx = Some(t_idx);
+                                        best = Some(WireMdbxR3aBestSummary {
+                                            best_amount: best_amt,
+                                            best_gross_negative: false,
+                                            best_gross_abs: g,
+                                            best_gas_used: ex.gas_used,
+                                            best_pre_balance: ex.pre_balance,
+                                            best_post_balance: ex.post_balance,
+                                        });
                                     }
                                 }
-                            } else {
-                                cur_best.saturating_mul(U256::from(3u64))
+                                trials.push(out);
+                            }
+
+                            // Step B-2: Concave-envelope EV gate & Parabolic peak estimation!
+                            let mut ev_rank: Option<(SignedU256, U256)> = None;
+                            let mut non_weth_fine_eligible = false;
+                            let mut fine_plan: Option<FineBracketPlan> = None;
+
+                            let build_local_fine_plan = |best_idx: usize,
+                                                         best_sum: &WireMdbxR3aBestSummary,
+                                                         trs: &[WireMdbxR3aTrialOutcome]|
+                             -> Option<FineBracketPlan> {
+                                let PreparedCycleBody::Template { ref p16, .. } = meta.body else {
+                                    return None;
+                                };
+                                let cur_best = best_sum.best_amount;
+                                if cur_best.is_zero() || k == 0 {
+                                    return None;
+                                }
+                                let cur_lo = if best_idx > 0 {
+                                    match trs[best_idx - 1].amount {
+                                        WireR3aAmount::U256(a) => a,
+                                        WireR3aAmount::Text(_) => cur_best / U256::from(3u64),
+                                    }
+                                } else {
+                                    cur_best / U256::from(3u64)
+                                };
+                                let mut cur_hi = if best_idx + 1 < k {
+                                    match trs[best_idx + 1].amount {
+                                        WireR3aAmount::U256(a) => a,
+                                        WireR3aAmount::Text(_) => {
+                                            cur_best.saturating_mul(U256::from(3u64))
+                                        }
+                                    }
+                                } else {
+                                    cur_best.saturating_mul(U256::from(3u64))
+                                };
+                                if !p16.is_empty() && cur_hi > U256::from(u128::MAX) {
+                                    cur_hi = U256::from(u128::MAX);
+                                }
+                                if let Some(max_amt) = cyc.max_amount_in {
+                                    if !max_amt.is_zero() && cur_hi > max_amt {
+                                        cur_hi = max_amt;
+                                    }
+                                }
+                                let mut evaluated: HashSet<U256> = HashSet::with_capacity(k);
+                                let mut by_amt: BTreeMap<U256, U256> = BTreeMap::new();
+                                for t in trs.iter().take(k) {
+                                    if t.not_run {
+                                        continue;
+                                    }
+                                    if let WireR3aAmount::U256(a) = t.amount {
+                                        evaluated.insert(a);
+                                        if !a.is_zero() {
+                                            if let R3aTrialClass::Positive(p) =
+                                                classify_r3a_trial(t)
+                                            {
+                                                by_amt
+                                                    .entry(a)
+                                                    .and_modify(|prev| {
+                                                        if p > *prev {
+                                                            *prev = p;
+                                                        }
+                                                    })
+                                                    .or_insert(p);
+                                            }
+                                        }
+                                    }
+                                }
+                                let positives: Vec<(U256, U256)> = by_amt.into_iter().collect();
+                                let mut vertex_and_peak = estimate_parabolic_vertex_and_peak_u256(
+                                    &positives, cur_lo, cur_hi, cur_best,
+                                );
+                                if vertex_and_peak.is_none()
+                                    && positives.len() == 1
+                                    && best_idx + 1 < k
+                                    && matches!(
+                                        classify_r3a_trial(&trs[best_idx + 1]),
+                                        R3aTrialClass::NonPositive
+                                    )
+                                {
+                                    if let (WireR3aAmount::U256(x2), Some(ex2)) = (
+                                        &trs[best_idx + 1].amount,
+                                        trs[best_idx + 1].exec.as_ref(),
+                                    ) {
+                                        let neg_y2_abs = if ex2.gross_profit_negative {
+                                            ex2.gross_profit_abs
+                                        } else {
+                                            U256::ZERO
+                                        };
+                                        vertex_and_peak = estimate_signed_zero_anchored_peak_u256(
+                                            cur_best,
+                                            best_sum.best_gross_abs,
+                                            *x2,
+                                            neg_y2_abs,
+                                            cur_lo,
+                                            cur_hi,
+                                        );
+                                    }
+                                }
+                                Some(FineBracketPlan {
+                                    cur_lo,
+                                    cur_hi,
+                                    cur_best,
+                                    evaluated,
+                                    positives,
+                                    vertex_and_peak,
+                                })
                             };
-                            if !p16.is_empty() && cur_hi > U256::from(u128::MAX) {
-                                cur_hi = U256::from(u128::MAX);
-                            }
-                            if let Some(max_amt) = cyc.max_amount_in {
-                                if !max_amt.is_zero() && cur_hi > max_amt {
-                                    cur_hi = max_amt;
-                                }
-                            }
-                            let mut evaluated: HashSet<U256> = HashSet::with_capacity(k);
-                            let mut by_amt: BTreeMap<U256, U256> = BTreeMap::new();
-                            for t in trs.iter().take(k) {
-                                if t.not_run {
-                                    continue;
-                                }
-                                if let WireR3aAmount::U256(a) = t.amount {
-                                    evaluated.insert(a);
-                                    if !a.is_zero() {
-                                        if let R3aTrialClass::Positive(p) = classify_r3a_trial(t) {
-                                            by_amt
-                                                .entry(a)
-                                                .and_modify(|prev| {
-                                                    if p > *prev {
-                                                        *prev = p;
-                                                    }
+
+                            if survived_step_a && cyc_ok {
+                                if let (Some(best_idx), Some(ref best_sum)) =
+                                    (best_coarse_idx, best.as_ref())
+                                {
+                                    let is_weth = cyc.profit_token == weth_address;
+                                    if is_weth {
+                                        let gas_floor = compute_conservative_gas_floor_wei(
+                                            &trials,
+                                            best_idx,
+                                            best_sum.best_gas_used,
+                                            basefee,
+                                            min_net_profit_wei,
+                                        );
+                                        let u_concave =
+                                            compute_concave_upper_bound(&trials, best_idx);
+                                        if let Some(u) = u_concave {
+                                            if u < gas_floor {
+                                                pruned_stage =
+                                                    Some(WireMdbxR3aPrunedStage::StageBEv);
+                                            }
+                                        }
+                                        if need_fine_plan
+                                            && pruned_stage.is_none()
+                                            && matches!(meta.body, PreparedCycleBody::Template { .. })
+                                        {
+                                            let plan =
+                                                build_local_fine_plan(best_idx, best_sum, &trials);
+                                            let est_peak = plan
+                                                .as_ref()
+                                                .and_then(|p| p.vertex_and_peak.map(|(_, yp)| yp))
+                                                .map(|yp| match u_concave {
+                                                    Some(u) => yp.min(u),
+                                                    None => yp,
                                                 })
-                                                .or_insert(p);
+                                                .unwrap_or(best_sum.best_gross_abs);
+                                            let rank_gross = best_sum.best_gross_abs.max(est_peak);
+                                            let rank = SignedU256::diff(rank_gross, gas_floor);
+                                            fine_plan = plan;
+                                            ev_rank = Some((rank, best_sum.best_gross_abs));
                                         }
-                                    }
-                                }
-                            }
-                            let positives: Vec<(U256, U256)> = by_amt.into_iter().collect();
-                            let mut vertex_and_peak = estimate_parabolic_vertex_and_peak_u256(
-                                &positives, cur_lo, cur_hi, cur_best,
-                            );
-                            if vertex_and_peak.is_none()
-                                && positives.len() == 1
-                                && best_idx + 1 < k
-                                && matches!(
-                                    classify_r3a_trial(&trs[best_idx + 1]),
-                                    R3aTrialClass::NonPositive
-                                )
-                            {
-                                if let (WireR3aAmount::U256(x2), Some(ex2)) = (
-                                    &trs[best_idx + 1].amount,
-                                    trs[best_idx + 1].exec.as_ref(),
-                                ) {
-                                    let neg_y2_abs = if ex2.gross_profit_negative {
-                                        ex2.gross_profit_abs
-                                    } else {
-                                        U256::ZERO
-                                    };
-                                    vertex_and_peak = estimate_signed_zero_anchored_peak_u256(
-                                        cur_best,
-                                        best_sum.best_gross_abs,
-                                        *x2,
-                                        neg_y2_abs,
-                                        cur_lo,
-                                        cur_hi,
-                                    );
-                                }
-                            }
-                            Some(FineBracketPlan {
-                                cur_lo,
-                                cur_hi,
-                                cur_best,
-                                evaluated,
-                                positives,
-                                vertex_and_peak,
-                            })
-                        };
-
-                        if survived_step_a && cyc_ok {
-                            if let (Some(best_idx), Some(ref best_sum)) =
-                                (best_coarse_idx, best.as_ref())
-                            {
-                                let is_weth = cyc.profit_token == weth_address;
-                                if is_weth {
-                                    let gas_floor = compute_conservative_gas_floor_wei(
-                                        &trials,
-                                        best_idx,
-                                        best_sum.best_gas_used,
-                                        basefee,
-                                        min_net_profit_wei,
-                                    );
-                                    let u_concave =
-                                        compute_concave_upper_bound(&trials, best_idx);
-                                    if let Some(u) = u_concave {
-                                        if u < gas_floor {
-                                            pruned_stage = Some(WireMdbxR3aPrunedStage::StageBEv);
-                                        }
-                                    }
-                                    if need_fine_plan
-                                        && pruned_stage.is_none()
+                                    } else if need_fine_plan
                                         && matches!(meta.body, PreparedCycleBody::Template { .. })
                                     {
-                                        let plan =
+                                        non_weth_fine_eligible = true;
+                                        fine_plan =
                                             build_local_fine_plan(best_idx, best_sum, &trials);
-                                        let est_peak = plan
-                                            .as_ref()
-                                            .and_then(|p| p.vertex_and_peak.map(|(_, yp)| yp))
-                                            .map(|yp| match u_concave {
-                                                Some(u) => yp.min(u),
-                                                None => yp,
-                                            })
-                                            .unwrap_or(best_sum.best_gross_abs);
-                                        let rank_gross = best_sum.best_gross_abs.max(est_peak);
-                                        let rank = SignedU256::diff(rank_gross, gas_floor);
-                                        fine_plan = plan;
-                                        ev_rank = Some((rank, best_sum.best_gross_abs));
                                     }
-                                } else if need_fine_plan
-                                    && matches!(meta.body, PreparedCycleBody::Template { .. })
-                                {
-                                    non_weth_fine_eligible = true;
-                                    fine_plan = build_local_fine_plan(best_idx, best_sum, &trials);
                                 }
                             }
-                        }
 
-                        *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(PerCycleCoarseResult {
-                                ok: cyc_ok,
-                                trials,
-                                pruned_stage,
-                                best,
-                                fine_probes: Vec::new(),
-                                x_vertex: None,
-                                ev_rank,
-                                non_weth_fine_eligible,
-                                fine_plan,
-                            });
+                            *slots_w[c_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(PerCycleCoarseResult {
+                                    ok: cyc_ok,
+                                    trials,
+                                    pruned_stage,
+                                    best,
+                                    fine_probes: Vec::new(),
+                                    x_vertex: None,
+                                    ev_rank,
+                                    non_weth_fine_eligible,
+                                    fine_plan,
+                                });
+                        }
+                        if scope.is_cancelled() {
+                            cpu_guard.mark_cancel_observed();
+                            break;
+                        }
                     }
 
+                    if scope.is_cancelled() {
+                        cpu_guard.mark_cancel_observed();
+                    }
                     if let Some(evm) = evm_opt {
                         let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
-                        if !delta.is_empty() {
+                        if !delta.is_empty() && !scope.is_cancelled() {
                             coarse_deltas_w
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push(delta);
                         }
                     }
+                    drop(batch_tx_res);
                 },
             );
 
@@ -9180,6 +9696,11 @@ impl RevmCoreInner {
                     session.record_worker_wait_us(summary.worker_wait_us);
                     self.record_r3a_worker_wait_us(summary.worker_wait_us);
                     if summary.cancelled || is_cancelled(cancel_flag) {
+                        let teardown_t0 = thread_cpu_time_ns();
+                        drop(slots);
+                        if let (Some(t0), Some(t1)) = (teardown_t0, thread_cpu_time_ns()) {
+                            cancel_obs.record_post_cancel_cpu_ns(t1.saturating_sub(t0));
+                        }
                         None
                     } else {
                         let mut out = Vec::with_capacity(total_cycles);
@@ -9302,13 +9823,14 @@ impl RevmCoreInner {
                 let stage_snapshot_w = Arc::clone(&stage_snapshot);
                 let block_env_w = block_env.clone();
                 let batch_acc_w = Arc::clone(&batch_acc);
+                let cancel_obs_w = Arc::clone(&cancel_obs);
                 let concurrent_w = Arc::clone(&concurrent_mutation);
                 let fatal_w = Arc::clone(&fatal_infra);
                 let owned_items_w = Arc::clone(&owned_items);
                 let slots_w = Arc::clone(&slots);
                 let stage_deltas_w = Arc::clone(&stage_deltas);
 
-                let summary_res = flat_run_range_chunks(
+                let summary_res = flat_run_range_worker_scoped(
                     pool,
                     hint,
                     "r3a-two-stage-fine-trials",
@@ -9317,9 +9839,15 @@ impl RevmCoreInner {
                     workers,
                     cancel_flag,
                     None,
-                    move |start, end, chunk_cancel| {
-                        let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
-                        if chunk_cancel.load(Ordering::Acquire) {
+                    move |scope| {
+                        // Declared FIRST so it drops LAST (attributing teardown to post_cancel_cpu_us).
+                        let cpu_guard = R3aWorkerCpuSplitGuard::enter(
+                            &batch_acc_w,
+                            &cancel_obs_w,
+                            Some(scope.cancel_flag()),
+                        );
+                        if scope.is_cancelled() {
+                            cpu_guard.mark_cancel_observed();
                             return;
                         }
                         let batch_tx_res =
@@ -9341,88 +9869,115 @@ impl RevmCoreInner {
                                     chain_id,
                                     &block_env_w,
                                     profile,
-                                    Some(chunk_cancel),
+                                    Some(scope.cancel_flag()),
                                 ))
                             }
                             Err(_) => None,
                         };
-                        for idx in start..end {
-                            if chunk_cancel.load(Ordering::Acquire) {
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            for idx in start..end {
+                                if scope.is_cancelled() {
+                                    cpu_guard.mark_cancel_observed();
+                                    break;
+                                }
+                                let (
+                                    c_idx,
+                                    sub_idx,
+                                    ref amt,
+                                    ref cd,
+                                    val,
+                                    gl,
+                                    gp,
+                                    cyc_spec,
+                                    pre_bal,
+                                ) = owned_items_w[idx];
+                                let out = match evm_opt.as_mut() {
+                                    Some(evm) => {
+                                        evm.ctx
+                                            .journaled_state
+                                            .database
+                                            .0
+                                            .set_active_cycle(c_idx);
+                                        let res = Self::run_single_r3a_trial_on_reused_evm_with_eth(
+                                            evm,
+                                            pre_bal,
+                                            chain_id,
+                                            &block_env_w,
+                                            profile,
+                                            deadline,
+                                            &concurrent_w,
+                                            Some(scope.cancel_flag()),
+                                            &fatal_w,
+                                            amt,
+                                            cyc_spec.profit_token,
+                                            cyc_spec.executor,
+                                            cyc_spec.owner,
+                                            cyc_spec.pre_balance_slot,
+                                            cd,
+                                            val,
+                                            gl,
+                                            gp,
+                                            false,
+                                        )
+                                        .0;
+                                        if !res.not_run {
+                                            cancel_obs_w.inc_executed_trial();
+                                        }
+                                        if evm.ctx.chain.cancelled
+                                            || res.evm_error.as_deref() == Some("cancelled")
+                                            || scope.is_cancelled()
+                                        {
+                                            cpu_guard.mark_cancel_observed_at(
+                                                evm.ctx.chain.cancel_observed_ns,
+                                            );
+                                        }
+                                        res
+                                    }
+                                    None => {
+                                        let err = batch_tx_res
+                                            .as_ref()
+                                            .err()
+                                            .expect("evm_opt is None only on batch_tx err");
+                                        if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                            concurrent_w.store(true, Ordering::Relaxed);
+                                        } else {
+                                            fatal_w.record_state_db_err(err);
+                                        }
+                                        WireMdbxR3aTrialOutcome {
+                                            amount: amt.clone(),
+                                            ok: false,
+                                            timed_out: false,
+                                            not_run: true,
+                                            evm_error: Some(format_state_db_err(err)),
+                                            exec: None,
+                                        }
+                                    }
+                                };
+                                *slots_w[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((c_idx, sub_idx, out));
+                                if scope.is_cancelled() {
+                                    cpu_guard.mark_cancel_observed();
+                                    break;
+                                }
+                            }
+                            if scope.is_cancelled() {
+                                cpu_guard.mark_cancel_observed();
                                 break;
                             }
-                            let (
-                                c_idx,
-                                sub_idx,
-                                ref amt,
-                                ref cd,
-                                val,
-                                gl,
-                                gp,
-                                cyc_spec,
-                                pre_bal,
-                            ) = owned_items_w[idx];
-                            let out = match evm_opt.as_mut() {
-                                Some(evm) => {
-                                    evm.ctx
-                                        .journaled_state
-                                        .database
-                                        .0
-                                        .set_active_cycle(c_idx);
-                                    Self::run_single_r3a_trial_on_reused_evm_with_eth(
-                                        evm,
-                                        pre_bal,
-                                        chain_id,
-                                        &block_env_w,
-                                        profile,
-                                        deadline,
-                                        &concurrent_w,
-                                        Some(chunk_cancel),
-                                        &fatal_w,
-                                        amt,
-                                        cyc_spec.profit_token,
-                                        cyc_spec.executor,
-                                        cyc_spec.owner,
-                                        cyc_spec.pre_balance_slot,
-                                        cd,
-                                        val,
-                                        gl,
-                                        gp,
-                                        false,
-                                    )
-                                    .0
-                                }
-                                None => {
-                                    let err = batch_tx_res
-                                        .as_ref()
-                                        .err()
-                                        .expect("evm_opt is None only on batch_tx err");
-                                    if matches!(err, StateDbError::ConcurrentMutation(_)) {
-                                        concurrent_w.store(true, Ordering::Relaxed);
-                                    } else {
-                                        fatal_w.record_state_db_err(err);
-                                    }
-                                    WireMdbxR3aTrialOutcome {
-                                        amount: amt.clone(),
-                                        ok: false,
-                                        timed_out: false,
-                                        not_run: true,
-                                        evm_error: Some(format_state_db_err(err)),
-                                        exec: None,
-                                    }
-                                }
-                            };
-                            *slots_w[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some((c_idx, sub_idx, out));
+                        }
+                        if scope.is_cancelled() {
+                            cpu_guard.mark_cancel_observed();
                         }
                         if let Some(evm) = evm_opt {
                             let delta = evm.ctx.journaled_state.database.0.into_worker_cache();
-                            if !delta.is_empty() {
+                            if !delta.is_empty() && !scope.is_cancelled() {
                                 stage_deltas_w
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push(delta);
                             }
                         }
+                        drop(batch_tx_res);
                     },
                 );
 
@@ -9445,6 +10000,11 @@ impl RevmCoreInner {
                 session.record_worker_wait_us(summary.worker_wait_us);
                 self.record_r3a_worker_wait_us(summary.worker_wait_us);
                 if summary.cancelled || is_cancelled(cancel_flag) {
+                    let teardown_t0 = thread_cpu_time_ns();
+                    drop(slots);
+                    if let (Some(t0), Some(t1)) = (teardown_t0, thread_cpu_time_ns()) {
+                        cancel_obs.record_post_cancel_cpu_ns(t1.saturating_sub(t0));
+                    }
                     return None;
                 }
                 let mut out = Vec::with_capacity(total_items);
@@ -9913,6 +10473,7 @@ impl RevmCoreInner {
             })
             .collect();
         let acc_snap = finalize_acc(&batch_acc);
+        let obs = cancel_obs.snapshot();
         Ok((
             WireMdbxR3aResp {
                 ok: true,
@@ -9924,6 +10485,9 @@ impl RevmCoreInner {
                 cycles,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                executed_trials_before_cancel: obs.executed_trials_before_cancel,
+                pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+                post_cancel_cpu_us: obs.post_cancel_cpu_us,
             },
             acc_snap,
         ))
@@ -10005,6 +10569,7 @@ impl RevmCoreInner {
                     cycles: Vec::new(),
                     l2_mdbx_reads: 0,
                     exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
                 });
             }
         };
@@ -10199,6 +10764,7 @@ impl RevmCoreInner {
                 cycles: Vec::new(),
                 l2_mdbx_reads: 0,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
             });
         }
 
@@ -10227,6 +10793,7 @@ impl RevmCoreInner {
                 cycles: Vec::new(),
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
             }
         };
 
@@ -10657,6 +11224,7 @@ impl RevmCoreInner {
                 cycles,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
             }
         };
 
@@ -12058,7 +12626,7 @@ impl RevmCoreInner {
                 let slots_w = Arc::clone(&slots);
                 let worker_name_w = Arc::clone(&captured_worker_thread);
 
-                let summary_res = flat_run_range_chunks(
+                let summary_res = flat_run_range_worker_scoped(
                     target_pool,
                     hint,
                     if is_bulk {
@@ -12071,9 +12639,9 @@ impl RevmCoreInner {
                     workers,
                     cancel_flag,
                     if is_bulk { deadline } else { None },
-                    move |start, end, chunk_cancel| {
+                    move |scope| {
                         let _cpu_guard = WorkerCpuGuard::enter(&batch_acc_w);
-                        if chunk_cancel.load(Ordering::Acquire) {
+                        if scope.is_cancelled() {
                             return;
                         }
                         if is_bulk
@@ -12097,8 +12665,10 @@ impl RevmCoreInner {
                             }
                         }
 
-                        // Open ONE chunk-scoped short-lived `MdbxBatchTx` + ONE reusable
-                        // zero-Inspector `DirtyEvm` (drops immediately at chunk end — ARCH-07!).
+                        // Open ONE job-scoped worker-persistent `MdbxBatchTx` + ONE reusable
+                        // zero-Inspector `DirtyEvm` (`CacheDB<DirtyWorkerDb>`), reused across all
+                        // micro-chunks claimed by this worker and deterministically dropped on job
+                        // exit, cancellation, deadline expiry, or higher-priority yield (`C12.3A`).
                         let batch_tx_res =
                             open_batch_tx_accounted(&state_db_w, &mode_w, &batch_acc_w);
                         let mut evm_opt = match &batch_tx_res {
@@ -12120,268 +12690,288 @@ impl RevmCoreInner {
                                     chain_id,
                                     &block_env_w,
                                     profile,
-                                    Some(chunk_cancel),
+                                    Some(scope.cancel_flag()),
                                 ))
                             }
                             Err(_) => None,
                         };
                         let batch_tx_err = batch_tx_res.as_ref().err();
 
-                        for edge_idx in start..end {
-                            if chunk_cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if is_bulk
-                                && (bulk_timed_out_w.load(Ordering::Acquire)
-                                    || deadline.is_some_and(|d| Instant::now() >= d))
-                            {
-                                bulk_timed_out_w.store(true, Ordering::Release);
-                                break;
-                            }
-                            #[cfg(test)]
-                            if edge_idx == 0 {
-                                let name =
-                                    std::thread::current().name().unwrap_or("").to_string();
-                                if is_bulk {
-                                    let cell = LAST_BULK_DIRTY_EDGE_WORKER_THREAD
-                                        .get_or_init(|| Mutex::new(String::new()));
-                                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
-                                } else {
-                                    let cell = LAST_DIRTY_EDGE_WORKER_THREAD
-                                        .get_or_init(|| Mutex::new(String::new()));
-                                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
-                                    LAST_DIRTY_EDGE_HOT_IN_FLIGHT.store(
-                                        shared_hot_activity_tracker().active_count(),
-                                        Ordering::Release,
-                                    );
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            let mut aborted = false;
+                            for edge_idx in start..end {
+                                if scope.is_cancelled() {
+                                    aborted = true;
+                                    break;
                                 }
-                            }
-                            let prep = &prepared_w[edge_idx];
-                            let edge = &prep.edge;
-                            let val_opt: Option<DirtyEdgeDetailedOutcome> =
-                                if concurrent_w.load(Ordering::Relaxed) {
-                                    Some(make_dirty_fail_outcome(
-                                        edge,
-                                        "concurrent_mdbx_commit".to_string(),
-                                    ))
-                                } else if fatal_w.is_triggered() {
-                                    Some(make_dirty_fail_outcome(
-                                        edge,
-                                        "mdbx_infra_error".to_string(),
-                                    ))
-                                } else if let Some(err) = batch_tx_err {
-                                    if matches!(err, StateDbError::ConcurrentMutation(_)) {
-                                        concurrent_w.store(true, Ordering::Relaxed);
-                                    } else {
-                                        fatal_w.record_state_db_err(err);
-                                    }
-                                    Some(make_dirty_fail_outcome(edge, format_state_db_err(err)))
-                                } else if deadline.is_some_and(|d| Instant::now() >= d) {
+                                if is_bulk
+                                    && (bulk_timed_out_w.load(Ordering::Acquire)
+                                        || deadline.is_some_and(|d| Instant::now() >= d))
+                                {
+                                    bulk_timed_out_w.store(true, Ordering::Release);
+                                    aborted = true;
+                                    break;
+                                }
+                                #[cfg(test)]
+                                if edge_idx == 0 {
+                                    let name =
+                                        std::thread::current().name().unwrap_or("").to_string();
                                     if is_bulk {
-                                        bulk_timed_out_w.store(true, Ordering::Release);
+                                        let cell = LAST_BULK_DIRTY_EDGE_WORKER_THREAD
+                                            .get_or_init(|| Mutex::new(String::new()));
+                                        *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                                    } else {
+                                        let cell = LAST_DIRTY_EDGE_WORKER_THREAD
+                                            .get_or_init(|| Mutex::new(String::new()));
+                                        *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                                        LAST_DIRTY_EDGE_HOT_IN_FLIGHT.store(
+                                            shared_hot_activity_tracker().active_count(),
+                                            Ordering::Release,
+                                        );
+                                    }
+                                }
+                                let prep = &prepared_w[edge_idx];
+                                let edge = &prep.edge;
+                                let val_opt: Option<DirtyEdgeDetailedOutcome> =
+                                    if concurrent_w.load(Ordering::Relaxed) {
                                         Some(make_dirty_fail_outcome(
                                             edge,
-                                            "deadline_expired".to_string(),
+                                            "concurrent_mdbx_commit".to_string(),
                                         ))
-                                    } else {
-                                        Some(make_dirty_fail_outcome(edge, "timeout".to_string()))
-                                    }
-                                } else {
-                                    let evm = evm_opt
-                                        .as_mut()
-                                        .expect("evm initialized when batch_tx Ok");
-                                    evm.ctx.journaled_state.database.db.prepare_edge(
-                                        prep.extra_l0_idx,
-                                        edge.from,
-                                        edge.recorder,
-                                    );
-                                    let rec_ref = prep
-                                        .recorder_code
-                                        .as_ref()
-                                        .map(|(a, h, bc)| (*a, *h, bc));
-                                    let exec_res = execute_dirty_edge_tx_reused(
-                                        evm,
-                                        rec_ref,
-                                        edge,
-                                        prep.gas_price,
-                                        chain_id,
-                                        Some(chunk_cancel),
-                                    );
-                                    let recorded_opt =
-                                        evm.ctx.journaled_state.database.db.take_recorded();
-                                    match exec_res {
-                                        Err(R3aCancelError::Cancelled) => {
-                                            // Preempted at call-frame boundary — leave slot empty
-                                            // so outer abort classifies cleanly as `"cancelled"`
-                                            // with ZERO negative cache / witness pollution!
-                                            None
+                                    } else if fatal_w.is_triggered() {
+                                        Some(make_dirty_fail_outcome(
+                                            edge,
+                                            "mdbx_infra_error".to_string(),
+                                        ))
+                                    } else if let Some(err) = batch_tx_err {
+                                        if matches!(err, StateDbError::ConcurrentMutation(_)) {
+                                            concurrent_w.store(true, Ordering::Relaxed);
+                                        } else {
+                                            fatal_w.record_state_db_err(err);
                                         }
-                                        Ok(exec_result) => {
-                                            let gas_used = exec_result.tx_gas_used();
-                                            Some(match &exec_result {
-                                                ExecutionResult::Success { output, .. } => {
-                                                    let (
-                                                        witnessed_slots,
-                                                        touched_accounts,
-                                                        unwitnessed_account_read,
-                                                        any_non_harness_basic_read,
-                                                    ) = match recorded_opt {
-                                                        Some(rec)
-                                                            if !rec.unwitnessed_account_read =>
-                                                        {
-                                                            (
-                                                                rec.witnessed_slots,
-                                                                rec.touched_accounts,
-                                                                false,
-                                                                rec.any_non_harness_basic_read,
-                                                            )
-                                                        }
-                                                        Some(rec) => (
-                                                            Vec::new(),
-                                                            Vec::new(),
-                                                            true,
-                                                            rec.any_non_harness_basic_read,
-                                                        ),
-                                                        None => {
-                                                            (Vec::new(), Vec::new(), true, false)
-                                                        }
-                                                    };
-                                                    let wire_touched =
-                                                        if !unwitnessed_account_read
-                                                            && !witnessed_slots.is_empty()
-                                                        {
-                                                            touched_accounts.clone()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                    DirtyEdgeDetailedOutcome {
-                                                        wire: WireMdbxDirtyEdgeOutcome {
-                                                            id: edge.id.clone(),
-                                                            ok: true,
-                                                            status_ok: true,
-                                                            gas_used,
-                                                            return_data: output.data().clone(),
-                                                            error: None,
+                                        Some(make_dirty_fail_outcome(
+                                            edge,
+                                            format_state_db_err(err),
+                                        ))
+                                    } else if deadline.is_some_and(|d| Instant::now() >= d) {
+                                        if is_bulk {
+                                            bulk_timed_out_w.store(true, Ordering::Release);
+                                            Some(make_dirty_fail_outcome(
+                                                edge,
+                                                "deadline_expired".to_string(),
+                                            ))
+                                        } else {
+                                            Some(make_dirty_fail_outcome(
+                                                edge,
+                                                "timeout".to_string(),
+                                            ))
+                                        }
+                                    } else {
+                                        let evm = evm_opt
+                                            .as_mut()
+                                            .expect("evm initialized when batch_tx Ok");
+                                        evm.ctx.journaled_state.database.db.prepare_edge(
+                                            prep.extra_l0_idx,
+                                            edge.from,
+                                            edge.recorder,
+                                        );
+                                        let rec_ref = prep
+                                            .recorder_code
+                                            .as_ref()
+                                            .map(|(a, h, bc)| (*a, *h, bc));
+                                        let exec_res = execute_dirty_edge_tx_reused(
+                                            evm,
+                                            rec_ref,
+                                            edge,
+                                            prep.gas_price,
+                                            chain_id,
+                                            Some(scope.cancel_flag()),
+                                        );
+                                        let recorded_opt =
+                                            evm.ctx.journaled_state.database.db.take_recorded();
+                                        match exec_res {
+                                            Err(R3aCancelError::Cancelled) => {
+                                                // Preempted at call-frame boundary — leave slot empty
+                                                // so outer abort classifies cleanly as `"cancelled"`
+                                                // with ZERO negative cache / witness pollution!
+                                                None
+                                            }
+                                            Ok(exec_result) => {
+                                                let gas_used = exec_result.tx_gas_used();
+                                                Some(match &exec_result {
+                                                    ExecutionResult::Success { output, .. } => {
+                                                        let (
                                                             witnessed_slots,
-                                                            touched_accounts: wire_touched,
+                                                            touched_accounts,
                                                             unwitnessed_account_read,
-                                                            revert_witness_eligible: false,
-                                                        },
-                                                        touched_accounts,
-                                                        any_non_harness_basic_read,
-                                                        revert_witness_eligible: false,
-                                                    }
-                                                }
-                                                ExecutionResult::Revert { output, .. } => {
-                                                    let (
-                                                        witnessed_slots,
-                                                        touched_accounts,
-                                                        unwitnessed_account_read,
-                                                        any_non_harness_basic_read,
-                                                        revert_witness_eligible,
-                                                    ) = match recorded_opt {
-                                                        Some(rec) => {
-                                                            let guardrail_2_ok =
-                                                                !rec.unwitnessed_account_read
-                                                                    && !rec
-                                                                        .witnessed_slots
-                                                                        .is_empty();
-                                                            let guardrail_3_ok =
-                                                                if touched_accounts_aware {
-                                                                    !rec.touched_accounts.is_empty()
-                                                                } else {
-                                                                    !rec.any_non_harness_basic_read
-                                                                };
-                                                            if guardrail_2_ok && guardrail_3_ok {
+                                                            any_non_harness_basic_read,
+                                                        ) = match recorded_opt {
+                                                            Some(rec)
+                                                                if !rec.unwitnessed_account_read =>
+                                                            {
                                                                 (
                                                                     rec.witnessed_slots,
                                                                     rec.touched_accounts,
                                                                     false,
                                                                     rec.any_non_harness_basic_read,
-                                                                    true,
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    Vec::new(),
-                                                                    Vec::new(),
-                                                                    true,
-                                                                    rec.any_non_harness_basic_read,
-                                                                    false,
                                                                 )
                                                             }
-                                                        }
-                                                        None => (
-                                                            Vec::new(),
-                                                            Vec::new(),
-                                                            true,
-                                                            false,
-                                                            false,
-                                                        ),
-                                                    };
-                                                    let wire_touched = touched_accounts.clone();
-                                                    DirtyEdgeDetailedOutcome {
-                                                        wire: WireMdbxDirtyEdgeOutcome {
-                                                            id: edge.id.clone(),
-                                                            ok: true,
-                                                            status_ok: false,
-                                                            gas_used,
-                                                            return_data: output.clone(),
-                                                            error: Some("revert".to_string()),
-                                                            witnessed_slots,
-                                                            touched_accounts: wire_touched,
-                                                            unwitnessed_account_read,
-                                                            revert_witness_eligible,
-                                                        },
-                                                        touched_accounts,
-                                                        any_non_harness_basic_read,
-                                                        revert_witness_eligible,
-                                                    }
-                                                }
-                                                ExecutionResult::Halt { reason, .. } => {
-                                                    DirtyEdgeDetailedOutcome {
-                                                        wire: WireMdbxDirtyEdgeOutcome {
-                                                            id: edge.id.clone(),
-                                                            ok: true,
-                                                            status_ok: false,
-                                                            gas_used,
-                                                            return_data: Bytes::new(),
-                                                            error: Some(format!(
-                                                                "halt: {reason:?}"
-                                                            )),
-                                                            witnessed_slots: Vec::new(),
-                                                            touched_accounts: Vec::new(),
-                                                            unwitnessed_account_read: true,
+                                                            Some(rec) => (
+                                                                Vec::new(),
+                                                                Vec::new(),
+                                                                true,
+                                                                rec.any_non_harness_basic_read,
+                                                            ),
+                                                            None => (
+                                                                Vec::new(),
+                                                                Vec::new(),
+                                                                true,
+                                                                false,
+                                                            ),
+                                                        };
+                                                        let wire_touched =
+                                                            if !unwitnessed_account_read
+                                                                && !witnessed_slots.is_empty()
+                                                            {
+                                                                touched_accounts.clone()
+                                                            } else {
+                                                                Vec::new()
+                                                            };
+                                                        DirtyEdgeDetailedOutcome {
+                                                            wire: WireMdbxDirtyEdgeOutcome {
+                                                                id: edge.id.clone(),
+                                                                ok: true,
+                                                                status_ok: true,
+                                                                gas_used,
+                                                                return_data: output.data().clone(),
+                                                                error: None,
+                                                                witnessed_slots,
+                                                                touched_accounts: wire_touched,
+                                                                unwitnessed_account_read,
+                                                                revert_witness_eligible: false,
+                                                            },
+                                                            touched_accounts,
+                                                            any_non_harness_basic_read,
                                                             revert_witness_eligible: false,
-                                                        },
-                                                        touched_accounts: Vec::new(),
-                                                        any_non_harness_basic_read: true,
-                                                        revert_witness_eligible: false,
+                                                        }
                                                     }
-                                                }
-                                            })
-                                        }
-                                        Err(R3aCancelError::Evm(err)) => {
-                                            if matches!(
-                                                err,
-                                                EVMError::Database(
-                                                    StateDbError::ConcurrentMutation(_)
-                                                )
-                                            ) {
-                                                concurrent_w.store(true, Ordering::Relaxed);
-                                            } else if let EVMError::Database(ref db_err) = err {
-                                                fatal_w.record_state_db_err(db_err);
+                                                    ExecutionResult::Revert { output, .. } => {
+                                                        let (
+                                                            witnessed_slots,
+                                                            touched_accounts,
+                                                            unwitnessed_account_read,
+                                                            any_non_harness_basic_read,
+                                                            revert_witness_eligible,
+                                                        ) = match recorded_opt {
+                                                            Some(rec) => {
+                                                                let guardrail_2_ok =
+                                                                    !rec.unwitnessed_account_read
+                                                                        && !rec
+                                                                            .witnessed_slots
+                                                                            .is_empty();
+                                                                let guardrail_3_ok =
+                                                                    if touched_accounts_aware {
+                                                                        !rec.touched_accounts
+                                                                            .is_empty()
+                                                                    } else {
+                                                                        !rec.any_non_harness_basic_read
+                                                                    };
+                                                                if guardrail_2_ok && guardrail_3_ok
+                                                                {
+                                                                    (
+                                                                        rec.witnessed_slots,
+                                                                        rec.touched_accounts,
+                                                                        false,
+                                                                        rec.any_non_harness_basic_read,
+                                                                        true,
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        Vec::new(),
+                                                                        Vec::new(),
+                                                                        true,
+                                                                        rec.any_non_harness_basic_read,
+                                                                        false,
+                                                                    )
+                                                                }
+                                                            }
+                                                            None => (
+                                                                Vec::new(),
+                                                                Vec::new(),
+                                                                true,
+                                                                false,
+                                                                false,
+                                                            ),
+                                                        };
+                                                        let wire_touched = touched_accounts.clone();
+                                                        DirtyEdgeDetailedOutcome {
+                                                            wire: WireMdbxDirtyEdgeOutcome {
+                                                                id: edge.id.clone(),
+                                                                ok: true,
+                                                                status_ok: false,
+                                                                gas_used,
+                                                                return_data: output.clone(),
+                                                                error: Some("revert".to_string()),
+                                                                witnessed_slots,
+                                                                touched_accounts: wire_touched,
+                                                                unwitnessed_account_read,
+                                                                revert_witness_eligible,
+                                                            },
+                                                            touched_accounts,
+                                                            any_non_harness_basic_read,
+                                                            revert_witness_eligible,
+                                                        }
+                                                    }
+                                                    ExecutionResult::Halt { reason, .. } => {
+                                                        DirtyEdgeDetailedOutcome {
+                                                            wire: WireMdbxDirtyEdgeOutcome {
+                                                                id: edge.id.clone(),
+                                                                ok: true,
+                                                                status_ok: false,
+                                                                gas_used,
+                                                                return_data: Bytes::new(),
+                                                                error: Some(format!(
+                                                                    "halt: {reason:?}"
+                                                                )),
+                                                                witnessed_slots: Vec::new(),
+                                                                touched_accounts: Vec::new(),
+                                                                unwitnessed_account_read: true,
+                                                                revert_witness_eligible: false,
+                                                            },
+                                                            touched_accounts: Vec::new(),
+                                                            any_non_harness_basic_read: true,
+                                                            revert_witness_eligible: false,
+                                                        }
+                                                    }
+                                                })
                                             }
-                                            Some(make_dirty_fail_outcome(
-                                                edge,
-                                                format_evm_err(&err),
-                                            ))
+                                            Err(R3aCancelError::Evm(err)) => {
+                                                if matches!(
+                                                    err,
+                                                    EVMError::Database(
+                                                        StateDbError::ConcurrentMutation(_)
+                                                    )
+                                                ) {
+                                                    concurrent_w.store(true, Ordering::Relaxed);
+                                                } else if let EVMError::Database(ref db_err) = err {
+                                                    fatal_w.record_state_db_err(db_err);
+                                                }
+                                                Some(make_dirty_fail_outcome(
+                                                    edge,
+                                                    format_evm_err(&err),
+                                                ))
+                                            }
                                         }
-                                    }
-                                };
-                            if let Some(val) = val_opt {
-                                *slots_w[edge_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(val);
-                            } else {
+                                    };
+                                if let Some(val) = val_opt {
+                                    *slots_w[edge_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(val);
+                                } else {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            if aborted {
                                 break;
                             }
                         }
@@ -12693,7 +13283,7 @@ impl RevmCoreInner {
         let block_env_w = block_env.clone();
         let slots_w = Arc::clone(&slots);
 
-        let _summary = flat_run_range_chunks(
+        let _summary = flat_run_range_worker_scoped(
             self.flat_hot_pool(),
             hint,
             "r2-demand-fetch-envelopes",
@@ -12702,162 +13292,171 @@ impl RevmCoreInner {
             threads_used,
             None,
             None,
-            move |start, end, _cancel| {
-                for env_idx in start..end {
-                    let (env, env_l0) = &parsed_envs_w[env_idx];
-                    let outcome = if deadline.is_some_and(|d| Instant::now() >= d) {
-                        WireEnvelopeOutcome {
-                            id: env.id.clone(),
-                            ok: false,
-                            timed_out: true,
-                            miss: None,
-                            evm_error: None,
-                            calls: Vec::new(),
+            move |scope| {
+                while let Some((start, end)) = scope.claim_next_chunk() {
+                    for env_idx in start..end {
+                        if scope.is_cancelled() {
+                            break;
                         }
-                    } else {
-                        let base_l0 = env_l0.as_ref().unwrap_or(shared_l0_w.as_ref());
-                        match state_db_w.strict_seeded_view(parent_hash, base_l0) {
-                            Err(err) => WireEnvelopeOutcome {
+                        let (env, env_l0) = &parsed_envs_w[env_idx];
+                        let outcome = if deadline.is_some_and(|d| Instant::now() >= d) {
+                            WireEnvelopeOutcome {
                                 id: env.id.clone(),
                                 ok: false,
-                                timed_out: false,
-                                miss: state_db_error_to_wire_miss(&err),
-                                evm_error: Some(format_state_db_err(&err)),
+                                timed_out: true,
+                                miss: None,
+                                evm_error: None,
                                 calls: Vec::new(),
-                            },
-                            Ok(view) => {
-                                let mut db = CacheDB::new(view);
-                                let mut out_calls = Vec::with_capacity(env.calls.len());
-                                let mut early: Option<WireEnvelopeOutcome> = None;
-                                for c in &env.calls {
-                                    let intrinsic_gas = tx_intrinsic_gas(c.data.as_ref());
-                                    let gas_price =
-                                        u128::from(c.gas_price.unwrap_or(block_env_w.basefee));
-                                    let tx = TxEnv::builder()
-                                        .tx_type(Some(0))
-                                        .caller(c.from)
-                                        .to(c.to)
-                                        .gas_limit(c.gas_limit)
-                                        .gas_price(gas_price)
-                                        .gas_priority_fee(None)
-                                        .value(c.value)
-                                        .data(c.data.clone())
-                                        .chain_id(Some(chain_id))
-                                        .build_fill();
-                                    let ctx = Context::mainnet()
-                                        .modify_cfg_chained(|cfg| {
-                                            cfg.chain_id = chain_id;
-                                            cfg.set_spec_and_mainnet_gas_params(profile.spec);
-                                            cfg.blob_base_fee_update_fraction =
-                                                Some(profile.blob_fraction);
-                                            cfg.max_blobs_per_tx =
-                                                Some(if profile.spec == SpecId::OSAKA {
-                                                    6
+                            }
+                        } else {
+                            let base_l0 = env_l0.as_ref().unwrap_or(shared_l0_w.as_ref());
+                            match state_db_w.strict_seeded_view(parent_hash, base_l0) {
+                                Err(err) => WireEnvelopeOutcome {
+                                    id: env.id.clone(),
+                                    ok: false,
+                                    timed_out: false,
+                                    miss: state_db_error_to_wire_miss(&err),
+                                    evm_error: Some(format_state_db_err(&err)),
+                                    calls: Vec::new(),
+                                },
+                                Ok(view) => {
+                                    let mut db = CacheDB::new(view);
+                                    let mut out_calls = Vec::with_capacity(env.calls.len());
+                                    let mut early: Option<WireEnvelopeOutcome> = None;
+                                    for c in &env.calls {
+                                        let intrinsic_gas = tx_intrinsic_gas(c.data.as_ref());
+                                        let gas_price =
+                                            u128::from(c.gas_price.unwrap_or(block_env_w.basefee));
+                                        let tx = TxEnv::builder()
+                                            .tx_type(Some(0))
+                                            .caller(c.from)
+                                            .to(c.to)
+                                            .gas_limit(c.gas_limit)
+                                            .gas_price(gas_price)
+                                            .gas_priority_fee(None)
+                                            .value(c.value)
+                                            .data(c.data.clone())
+                                            .chain_id(Some(chain_id))
+                                            .build_fill();
+                                        let ctx = Context::mainnet()
+                                            .modify_cfg_chained(|cfg| {
+                                                cfg.chain_id = chain_id;
+                                                cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                                                cfg.blob_base_fee_update_fraction =
+                                                    Some(profile.blob_fraction);
+                                                cfg.max_blobs_per_tx =
+                                                    Some(if profile.spec == SpecId::OSAKA {
+                                                        6
+                                                    } else {
+                                                        9
+                                                    });
+                                                cfg.disable_eip3607 = true;
+                                                cfg.disable_nonce_check = true;
+                                                cfg.tx_chain_id_check = false;
+                                            })
+                                            .with_block(block_env_w.clone())
+                                            .with_db(&mut db);
+                                        let mut evm = ctx.build_mainnet();
+                                        match evm.transact(tx) {
+                                            Ok(res_and_state) => {
+                                                let gas_used = res_and_state.result.tx_gas_used();
+                                                let pre_refund_inner = res_and_state
+                                                    .result
+                                                    .gas()
+                                                    .total_gas_spent()
+                                                    .saturating_sub(intrinsic_gas);
+                                                let co = match &res_and_state.result {
+                                                    ExecutionResult::Success { output, .. } => {
+                                                        WireCallOutcome {
+                                                            status_ok: true,
+                                                            gas_used,
+                                                            pre_refund_inner_gas_used: Some(
+                                                                pre_refund_inner,
+                                                            ),
+                                                            return_data: output.data().clone(),
+                                                            error: None,
+                                                        }
+                                                    }
+                                                    ExecutionResult::Revert { output, .. } => {
+                                                        WireCallOutcome {
+                                                            status_ok: false,
+                                                            gas_used,
+                                                            pre_refund_inner_gas_used: Some(
+                                                                pre_refund_inner,
+                                                            ),
+                                                            return_data: output.clone(),
+                                                            error: Some("revert".to_string()),
+                                                        }
+                                                    }
+                                                    ExecutionResult::Halt { reason, .. } => {
+                                                        WireCallOutcome {
+                                                            status_ok: false,
+                                                            gas_used,
+                                                            pre_refund_inner_gas_used: Some(
+                                                                pre_refund_inner,
+                                                            ),
+                                                            return_data: Bytes::new(),
+                                                            error: Some(format!(
+                                                                "halt: {reason:?}"
+                                                            )),
+                                                        }
+                                                    }
+                                                };
+                                                db.commit(res_and_state.state);
+                                                out_calls.push(co);
+                                            }
+                                            Err(EVMError::Database(db_err)) => {
+                                                if let Some(miss) =
+                                                    state_db_error_to_wire_miss(&db_err)
+                                                {
+                                                    early = Some(WireEnvelopeOutcome {
+                                                        id: env.id.clone(),
+                                                        ok: false,
+                                                        timed_out: false,
+                                                        miss: Some(miss),
+                                                        evm_error: None,
+                                                        calls: Vec::new(),
+                                                    });
                                                 } else {
-                                                    9
-                                                });
-                                            cfg.disable_eip3607 = true;
-                                            cfg.disable_nonce_check = true;
-                                            cfg.tx_chain_id_check = false;
-                                        })
-                                        .with_block(block_env_w.clone())
-                                        .with_db(&mut db);
-                                    let mut evm = ctx.build_mainnet();
-                                    match evm.transact(tx) {
-                                        Ok(res_and_state) => {
-                                            let gas_used = res_and_state.result.tx_gas_used();
-                                            let pre_refund_inner = res_and_state
-                                                .result
-                                                .gas()
-                                                .total_gas_spent()
-                                                .saturating_sub(intrinsic_gas);
-                                            let co = match &res_and_state.result {
-                                                ExecutionResult::Success { output, .. } => {
-                                                    WireCallOutcome {
-                                                        status_ok: true,
-                                                        gas_used,
-                                                        pre_refund_inner_gas_used: Some(
-                                                            pre_refund_inner,
-                                                        ),
-                                                        return_data: output.data().clone(),
-                                                        error: None,
-                                                    }
+                                                    early = Some(WireEnvelopeOutcome {
+                                                        id: env.id.clone(),
+                                                        ok: false,
+                                                        timed_out: false,
+                                                        miss: None,
+                                                        evm_error: Some(format_state_db_err(
+                                                            &db_err,
+                                                        )),
+                                                        calls: std::mem::take(&mut out_calls),
+                                                    });
                                                 }
-                                                ExecutionResult::Revert { output, .. } => {
-                                                    WireCallOutcome {
-                                                        status_ok: false,
-                                                        gas_used,
-                                                        pre_refund_inner_gas_used: Some(
-                                                            pre_refund_inner,
-                                                        ),
-                                                        return_data: output.clone(),
-                                                        error: Some("revert".to_string()),
-                                                    }
-                                                }
-                                                ExecutionResult::Halt { reason, .. } => {
-                                                    WireCallOutcome {
-                                                        status_ok: false,
-                                                        gas_used,
-                                                        pre_refund_inner_gas_used: Some(
-                                                            pre_refund_inner,
-                                                        ),
-                                                        return_data: Bytes::new(),
-                                                        error: Some(format!("halt: {reason:?}")),
-                                                    }
-                                                }
-                                            };
-                                            db.commit(res_and_state.state);
-                                            out_calls.push(co);
-                                        }
-                                        Err(EVMError::Database(db_err)) => {
-                                            if let Some(miss) =
-                                                state_db_error_to_wire_miss(&db_err)
-                                            {
-                                                early = Some(WireEnvelopeOutcome {
-                                                    id: env.id.clone(),
-                                                    ok: false,
-                                                    timed_out: false,
-                                                    miss: Some(miss),
-                                                    evm_error: None,
-                                                    calls: Vec::new(),
-                                                });
-                                            } else {
+                                                break;
+                                            }
+                                            Err(err) => {
                                                 early = Some(WireEnvelopeOutcome {
                                                     id: env.id.clone(),
                                                     ok: false,
                                                     timed_out: false,
                                                     miss: None,
-                                                    evm_error: Some(format_state_db_err(&db_err)),
+                                                    evm_error: Some(format_evm_err(&err)),
                                                     calls: std::mem::take(&mut out_calls),
                                                 });
+                                                break;
                                             }
-                                            break;
-                                        }
-                                        Err(err) => {
-                                            early = Some(WireEnvelopeOutcome {
-                                                id: env.id.clone(),
-                                                ok: false,
-                                                timed_out: false,
-                                                miss: None,
-                                                evm_error: Some(format_evm_err(&err)),
-                                                calls: std::mem::take(&mut out_calls),
-                                            });
-                                            break;
                                         }
                                     }
+                                    early.unwrap_or_else(|| WireEnvelopeOutcome {
+                                        id: env.id.clone(),
+                                        ok: true,
+                                        timed_out: false,
+                                        miss: None,
+                                        evm_error: None,
+                                        calls: out_calls,
+                                    })
                                 }
-                                early.unwrap_or_else(|| WireEnvelopeOutcome {
-                                    id: env.id.clone(),
-                                    ok: true,
-                                    timed_out: false,
-                                    miss: None,
-                                    evm_error: None,
-                                    calls: out_calls,
-                                })
                             }
-                        }
-                    };
-                    *slots_w[env_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                        };
+                        *slots_w[env_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    }
                 }
             },
         )
@@ -24824,6 +25423,1005 @@ mod tests {
         );
         assert_eq!(hot1.nested_reject_count(), 0);
         assert_eq!(bulk1.nested_reject_count(), 0);
+
+        hot1.shutdown();
+        bulk1.shutdown();
+    }
+
+    #[test]
+    fn c12_3a_worker_persistent_workspace_reduces_tx_opens_with_exact_parity() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::compute_pool::{BulkYieldPolicy, FlatJobSpec, HotActivityTracker};
+        use crate::state_db::RethAccount;
+        use mev_contracts::ComputePoolKind;
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_revm_c12_3a_ws_tx_opens_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tip_num = 26_750_000u64;
+        let tip_hash = B256::repeat_byte(0x3a);
+        let owner = Address::repeat_byte(0x11);
+        let pool = Address::repeat_byte(0x22);
+        let weth = Address::repeat_byte(0xc0);
+        let executor = Address::repeat_byte(0xee);
+
+        // Pool contract: SLOAD(calldata[0..32]), ADD 7, RETURN(32)
+        let pool_code = vec![
+            0x60, 0x00, 0x35, // CALLDATALOAD(0)
+            0x54, // SLOAD
+            0x60, 0x07, 0x01, // ADD 7
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ];
+        let pool_ch = build_bytecode(pool_code.clone()).unwrap().hash_slow();
+
+        // Simple profit-generating R3a executor: writes `pre_balance + amount * 2` to WETH slot 0
+        // via direct SSTORE on WETH? Better: profit_token == executor, pre_balance_slot == 0!
+        // Executor bytecode:
+        //   amt = CALLDATALOAD(0)
+        //   slot = amt % 16 + 1 -> SLOAD(slot)
+        //   if amt > 500 -> REVERT
+        //   new_bal = SLOAD(0) + (amt * (600 - amt))
+        //   SSTORE(0, new_bal)
+        //   STOP
+        // Keep it simple & deterministic:
+        //   amt = CALLDATALOAD(0)
+        //   base = SLOAD(0)
+        //   profit = amt + 100
+        //   SSTORE(0, base + profit)
+        //   STOP
+        let exec_code = vec![
+            0x60, 0x00, 0x35, // amt = CALLDATALOAD(0)
+            0x60, 0x64, 0x01, // amt + 100
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x01, // ADD
+            0x60, 0x00, 0x55, // SSTORE(0)
+            0x00, // STOP
+        ];
+        let exec_ch = build_bytecode(exec_code.clone()).unwrap().hash_slow();
+
+        let mut storage_entries = Vec::new();
+        for i in 0u64..32 {
+            storage_entries.push((pool, U256::from(i), U256::from(1_000 + i * 13)));
+        }
+        storage_entries.push((executor, U256::ZERO, U256::from(1_000_000u64)));
+        storage_entries.push((weth, U256::ZERO, U256::from(1_000_000u64)));
+
+        crate::state_db::tests::build_synthetic_reth_v2_mdbx(
+            &dir,
+            tip_num,
+            tip_hash,
+            false,
+            &[
+                (
+                    owner,
+                    RethAccount {
+                        nonce: 1,
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        code_hash: KECCAK_EMPTY,
+                    },
+                ),
+                (
+                    pool,
+                    RethAccount {
+                        nonce: 1,
+                        balance: U256::ZERO,
+                        code_hash: pool_ch,
+                    },
+                ),
+                (
+                    executor,
+                    RethAccount {
+                        nonce: 1,
+                        balance: U256::ZERO,
+                        code_hash: exec_ch,
+                    },
+                ),
+                (
+                    weth,
+                    RethAccount {
+                        nonce: 1,
+                        balance: U256::ZERO,
+                        code_hash: KECCAK_EMPTY,
+                    },
+                ),
+            ],
+            &storage_entries,
+            &[(pool_ch, pool_code), (exec_ch, exec_code)],
+        );
+
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_700_036,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: Some(B256::ZERO),
+            excess_blob_gas: 0,
+        };
+
+        // 1. Multi-chunk R2 dirty-edge batch (32 edges -> 8 chunks of 4) across 1, 2, 4, 8 workers:
+        //    tx_open_count MUST stay `<= num_workers` (NOT 8 chunk opens!) with exact bit parity.
+        let edges: Vec<WireMdbxDirtyEdgeInput> = (0u64..32)
+            .map(|i| WireMdbxDirtyEdgeInput {
+                id: Some(format!("edge-{i}")),
+                from: owner,
+                to: pool,
+                data: Bytes::copy_from_slice(&U256::from(i).to_be_bytes::<32>()),
+                value: U256::ZERO,
+                gas_limit: 200_000,
+                gas_price: Some(1_000_000_000),
+                recorder: None,
+                recorder_code_bundle_id: None,
+                extra_overrides: Vec::new(),
+            })
+            .collect();
+
+        // 2. Multi-chunk R2 probes batch (24 envelopes -> 6 chunks of 4).
+        let envelopes: Vec<WireMdbxR2EnvelopeInput> = (0u64..24)
+            .map(|i| WireMdbxR2EnvelopeInput {
+                id: Some(format!("env-{i}")),
+                state_overrides: Vec::new(),
+                calls: vec![WireMdbxR2CallInput {
+                    from: owner,
+                    to: pool,
+                    data: Bytes::copy_from_slice(&U256::from(i).to_be_bytes::<32>()),
+                    value: U256::ZERO,
+                    gas_limit: 200_000,
+                    gas_price: Some(1_000_000_000),
+                }],
+            })
+            .collect();
+
+        // 3. Multi-chunk R3a two-stage sizing batch (16 cycles -> 8 chunks of 2).
+        let r3a_cycles: Vec<WireMdbxR3aCycleInput> = (0u64..16)
+            .map(|c| WireMdbxR3aCycleInput {
+                id: Some(format!("cyc-{c}")),
+                profit_token: executor,
+                executor,
+                owner,
+                pre_balance_slot: Some(U256::ZERO),
+                gas_limit: 300_000,
+                gas_price: Some(1_000_000_000),
+                value: U256::ZERO,
+                max_amount_in: Some(U256::from(1_000_000u64)),
+                state_overrides: Vec::new(),
+                conflict_resources: Vec::new(),
+                run_full_coarse_grid: Some(false),
+                body: WireMdbxR3aCycleBody::InlineTemplate {
+                    patch_offsets16: Vec::new(),
+                    patch_offsets32: vec![0],
+                    min_return_offsets32: Vec::new(),
+                    template_calldata: vec![0u8; 32],
+                    amounts: vec![
+                        U256::from(10 + c),
+                        U256::from(20 + c),
+                        U256::from(40 + c),
+                        U256::from(80 + c),
+                        U256::from(160 + c),
+                        U256::from(320 + c),
+                    ],
+                },
+            })
+            .collect();
+
+        let mut baseline_probes: Option<Vec<WireMdbxR2EnvelopeOutcome>> = None;
+
+        // 0. Explicit `chunk = 1` single-item reference baseline for BOTH dirty edges & R3a cycles!
+        let (baseline_dirty, baseline_r3a) = {
+            let state_db_ref = Arc::new(
+                StateDb::open_mdbx(
+                    &dir,
+                    MdbxOpenMode::CooperativeLibMdbx,
+                    StateDbConfig::production_strict(),
+                )
+                .unwrap(),
+            );
+            let tracker_ref = HotActivityTracker::new();
+            let hot_ref = FlatComputePool::new_custom_with_bulk_policy(
+                "mev-hot-chunk1-",
+                ComputePoolKind::Hot,
+                1,
+                Arc::clone(&tracker_ref),
+                BulkYieldPolicy::default(),
+            );
+            let bulk_ref = FlatComputePool::new_custom_with_bulk_policy(
+                "mev-bulk-chunk1-",
+                ComputePoolKind::Bulk,
+                1,
+                Arc::clone(&tracker_ref),
+                BulkYieldPolicy::default(),
+            );
+            let core_ref = RevmCoreInner::with_custom_flat_pools(
+                state_db_ref,
+                Arc::clone(&hot_ref),
+                Arc::clone(&bulk_ref),
+            )
+            .unwrap();
+            let mut chunk1_dirty = Vec::with_capacity(edges.len());
+            for edge in &edges {
+                let req1 = WireMdbxDirtyEdgeReq {
+                    chain_id: 1,
+                    parent_hash: tip_hash,
+                    target_env: target_env.clone(),
+                    blob_base_fee: None,
+                    required_code_bundle_ids: Vec::new(),
+                    shared_state_overrides: Vec::new(),
+                    default_recorder_code_bundle_id: None,
+                    harness_addresses: vec![owner],
+                    edges: vec![edge.clone()],
+                    max_threads: Some(1),
+                    deadline_ms_from_now: Some(10_000),
+                    skip_witness: false,
+                    touched_accounts_aware: true,
+                };
+                let r1 = core_ref
+                    .run_dirty_edges_inproc_with_state_diff_and_cancel(&req1, None, None)
+                    .unwrap();
+                assert!(r1.ok && r1.results.len() == 1);
+                chunk1_dirty.push(r1.results.into_iter().next().unwrap().wire);
+            }
+
+            let mut chunk1_r3a = Vec::with_capacity(r3a_cycles.len());
+            for cyc in &r3a_cycles {
+                let req1 = WireMdbxR3aReq {
+                    chain_id: 1,
+                    parent_hash: tip_hash,
+                    target_env: target_env.clone(),
+                    blob_base_fee: None,
+                    required_code_bundle_ids: Vec::new(),
+                    state_overrides: Vec::new(),
+                    cycles: vec![cyc.clone()],
+                    max_threads: Some(1),
+                    deadline_ms_from_now: Some(10_000),
+                    two_stage: Some(WireMdbxR3aTwoStageConfig {
+                        enabled: true,
+                        weth_address: weth,
+                        min_net_profit_wei: Some(U256::ZERO),
+                        fine_top_k: Some(0),
+                        fine_count: Some(0),
+                    }),
+                };
+                let r1 = core_ref.run_r3a_sizing_inproc(&req1).unwrap();
+                assert!(r1.ok && r1.cycles.len() == 1);
+                chunk1_r3a.push(r1.cycles.into_iter().next().unwrap());
+            }
+
+            hot_ref.shutdown();
+            bulk_ref.shutdown();
+            (chunk1_dirty, chunk1_r3a)
+        };
+
+        for workers in [1usize, 2, 4, 8] {
+            let state_db = Arc::new(
+                StateDb::open_mdbx(
+                    &dir,
+                    MdbxOpenMode::CooperativeLibMdbx,
+                    StateDbConfig::production_strict(),
+                )
+                .unwrap(),
+            );
+            let tracker = HotActivityTracker::new();
+            let hot = FlatComputePool::new_custom_with_bulk_policy(
+                format!("mev-hot-ws{workers}-"),
+                ComputePoolKind::Hot,
+                workers,
+                Arc::clone(&tracker),
+                BulkYieldPolicy::default(),
+            );
+            let bulk = FlatComputePool::new_custom_with_bulk_policy(
+                format!("mev-bulk-ws{workers}-"),
+                ComputePoolKind::Bulk,
+                1,
+                Arc::clone(&tracker),
+                BulkYieldPolicy::default(),
+            );
+            let core =
+                RevmCoreInner::with_custom_flat_pools(state_db, Arc::clone(&hot), Arc::clone(&bulk))
+                    .unwrap();
+
+            // (a) R2 dirty edges: 32 edges across multiple chunks
+            let dirty_req = WireMdbxDirtyEdgeReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: Vec::new(),
+                default_recorder_code_bundle_id: None,
+                harness_addresses: vec![owner],
+                edges: edges.clone(),
+                max_threads: Some(workers),
+                deadline_ms_from_now: Some(10_000),
+                skip_witness: false,
+                touched_accounts_aware: true,
+            };
+            let dirty_resp = core
+                .run_dirty_edges_inproc_with_state_diff_and_cancel(&dirty_req, None, None)
+                .unwrap();
+            assert!(dirty_resp.ok);
+            assert_eq!(dirty_resp.results.len(), 32);
+            assert!(
+                dirty_resp.tx_open_count >= 1 && (dirty_resp.tx_open_count as usize) <= workers,
+                "dirty-edges tx_open_count={} must be in 1..={workers} (not per-chunk 8+!)",
+                dirty_resp.tx_open_count
+            );
+            if workers == 1 {
+                assert_eq!(dirty_resp.tx_open_count, 1);
+            }
+            let dirty_wires: Vec<WireMdbxDirtyEdgeOutcome> =
+                dirty_resp.results.into_iter().map(|d| d.wire).collect();
+            assert_eq!(
+                dirty_wires, baseline_dirty,
+                "dirty-edges parity vs chunk=1 failed at workers={workers}"
+            );
+
+            // (b) R2 probes: 24 envelopes across multiple chunks
+            let probes_req = WireMdbxR2Req {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: Vec::new(),
+                envelopes: envelopes.clone(),
+                max_threads: Some(workers),
+                deadline_ms_from_now: Some(10_000),
+            };
+            let (probes_resp, probes_acc) =
+                core.execute_r2_probes_core_with_accounting(&probes_req).unwrap();
+            assert!(probes_resp.ok);
+            assert_eq!(probes_resp.outcomes.len(), 24);
+            assert!(
+                probes_acc.tx_open_count >= 1 && (probes_acc.tx_open_count as usize) <= workers,
+                "r2-probes tx_open_count={} must be in 1..={workers}",
+                probes_acc.tx_open_count
+            );
+            if let Some(ref exp) = baseline_probes {
+                assert_eq!(
+                    &probes_resp.outcomes, exp,
+                    "r2-probes parity failed at workers={workers}"
+                );
+            } else {
+                baseline_probes = Some(probes_resp.outcomes);
+            }
+
+            // (c) R3a two-stage coarse (fine_count=0 so strictly 1 pre-balance + 1 coarse pass):
+            //     16 cycles -> 8 chunks of 2; coarse tx opens MUST stay `<= workers` (total <= workers + 1)!
+            let r3a_req = WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                state_overrides: Vec::new(),
+                cycles: r3a_cycles.clone(),
+                max_threads: Some(workers),
+                deadline_ms_from_now: Some(10_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: weth,
+                    min_net_profit_wei: Some(U256::ZERO),
+                    fine_top_k: Some(0),
+                    fine_count: Some(0),
+                }),
+            };
+            let sess = core
+                .open_r3a_frame_session(
+                    1,
+                    tip_hash,
+                    &target_env,
+                    None,
+                    &[],
+                    &[],
+                    Some(owner),
+                )
+                .unwrap();
+            let (r3a_resp, r3a_acc) = core
+                .run_r3a_sizing_on_session_with_accounting(&sess, &r3a_req, None)
+                .unwrap();
+            assert!(r3a_resp.ok);
+            assert_eq!(r3a_resp.cycles.len(), 16);
+            // 1 pre-balance leaf + <= workers worker-scoped coarse opens!
+            assert!(
+                r3a_acc.tx_open_count >= 1
+                    && (r3a_acc.tx_open_count as usize) <= workers + 1,
+                "r3a two-stage tx_open_count={} must be <= workers+1 ({}) across 16 cycles",
+                r3a_acc.tx_open_count,
+                workers + 1
+            );
+            // Repeat on the SAME session (pre_balances already warm -> strictly <= workers tx opens!)
+            let (r3a_resp2, r3a_acc2) = core
+                .run_r3a_sizing_on_session_with_accounting(&sess, &r3a_req, None)
+                .unwrap();
+            assert!(r3a_resp2.ok);
+            assert!(
+                r3a_acc2.tx_open_count >= 1 && (r3a_acc2.tx_open_count as usize) <= workers,
+                "warm-session r3a tx_open_count={} must be <= {workers}",
+                r3a_acc2.tx_open_count
+            );
+            assert_eq!(
+                r3a_resp.cycles, baseline_r3a,
+                "r3a two-stage 0-wei parity vs chunk=1 failed at workers={workers}"
+            );
+
+            hot.shutdown();
+            bulk.shutdown();
+        }
+
+        // 4. Higher-priority yield safety & deterministic workspace drop on 1-worker pool!
+        //    Low-priority Tier 2 worker-scoped job claims chunk 0, waits for Tier 0 CriticalCutover
+        //    job to enqueue, yields after chunk 0 (dropping its workspace so live_workspaces == 0
+        //    BEFORE Tier 0 starts!), lets Tier 0 finish, then resumes and finishes chunks 1..5!
+        let pool1 = FlatComputePool::new_custom("mev-hot-yield-", ComputePoolKind::Hot, 1);
+        let live_workspaces = Arc::new(AtomicUsize::new(0));
+        let workspace_inits = Arc::new(AtomicUsize::new(0));
+        let low_chunks_before_high = Arc::new(AtomicUsize::new(0));
+        let high_saw_live_workspaces = Arc::new(AtomicUsize::new(usize::MAX));
+        let high_ran = Arc::new(AtomicBool::new(false));
+        let chunk0_entered = Arc::new(Barrier::new(2));
+        let high_queued_gate = Arc::new(Barrier::new(2));
+        let outputs: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(vec![0usize; 12]));
+
+        struct WorkspaceDropGuard(Arc<AtomicUsize>);
+        impl Drop for WorkspaceDropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let pool_low = Arc::clone(&pool1);
+        let live_low = Arc::clone(&live_workspaces);
+        let inits_low = Arc::clone(&workspace_inits);
+        let chunks_before_high_w = Arc::clone(&low_chunks_before_high);
+        let high_ran_low = Arc::clone(&high_ran);
+        let entered_w = Arc::clone(&chunk0_entered);
+        let gate_w = Arc::clone(&high_queued_gate);
+        let out_w = Arc::clone(&outputs);
+
+        let low_handle = std::thread::spawn(move || {
+            pool_low
+                .submit_flat_range_worker_scoped(
+                    FlatJobSpec::new("low-ws", ComputePriorityTier::BestEffort, ComputeStage::R2),
+                    12,
+                    2,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    move |scope| {
+                        inits_low.fetch_add(1, Ordering::AcqRel);
+                        live_low.fetch_add(1, Ordering::AcqRel);
+                        let _ws_guard = WorkspaceDropGuard(Arc::clone(&live_low));
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            if start == 0 {
+                                entered_w.wait();
+                                gate_w.wait();
+                                assert!(
+                                    scope.has_higher_priority_pending(),
+                                    "scope must observe queued CriticalCutover job"
+                                );
+                            }
+                            if !high_ran_low.load(Ordering::Acquire) {
+                                chunks_before_high_w.fetch_add(1, Ordering::AcqRel);
+                            }
+                            let mut guard = out_w.lock().unwrap();
+                            for idx in start..end {
+                                guard[idx] = idx * 10 + 1;
+                            }
+                        }
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait until low-priority worker has opened its workspace and entered chunk 0.
+        chunk0_entered.wait();
+
+        // Spawn Tier 0 CriticalCutover job while low-priority worker is inside chunk 0.
+        let pool_high = Arc::clone(&pool1);
+        let live_high = Arc::clone(&live_workspaces);
+        let high_saw_w = Arc::clone(&high_saw_live_workspaces);
+        let high_ran_w = Arc::clone(&high_ran);
+        let high_handle = std::thread::spawn(move || {
+            pool_high
+                .run_single(
+                    FlatJobSpec::new(
+                        "high-cutover",
+                        ComputePriorityTier::CriticalCutover,
+                        ComputeStage::Cutover,
+                    ),
+                    Arc::new(AtomicBool::new(false)),
+                    move || {
+                        high_saw_w.store(live_high.load(Ordering::Acquire), Ordering::Release);
+                        high_ran_w.store(true, Ordering::Release);
+                        99usize
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait until Tier 0 job is visibly pending in the priority queue, then release chunk 0.
+        let wait_q = Instant::now();
+        while !pool1.has_higher_priority_pending(
+            ComputePriorityTier::BestEffort,
+            ComputeStage::R2,
+            100,
+        ) && wait_q.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(pool1.has_higher_priority_pending(
+            ComputePriorityTier::BestEffort,
+            ComputeStage::R2,
+            100,
+        ));
+        high_queued_gate.wait();
+
+        assert_eq!(high_handle.join().unwrap(), 99);
+        let low_summary = low_handle.join().unwrap();
+        assert_eq!(low_summary.completed_units, 12);
+        assert!(
+            low_summary.tier_yield_count >= 1,
+            "low-priority worker-scoped job must record >= 1 yield to CriticalCutover"
+        );
+        assert_eq!(
+            high_saw_live_workspaces.load(Ordering::Acquire),
+            0,
+            "low-priority workspace MUST be deterministically dropped BEFORE CriticalCutover runs!"
+        );
+        assert_eq!(
+            low_chunks_before_high.load(Ordering::Acquire),
+            1,
+            "low-priority job must yield immediately after chunk 0 without claiming chunks 1..5 first"
+        );
+        assert_eq!(
+            workspace_inits.load(Ordering::Acquire),
+            2,
+            "low-priority job should open workspace once before yield and once on resume (2 total, not 6!)"
+        );
+        assert_eq!(live_workspaces.load(Ordering::Acquire), 0);
+        let expected_out: Vec<usize> = (0..12).map(|i| i * 10 + 1).collect();
+        assert_eq!(*outputs.lock().unwrap(), expected_out);
+
+        pool1.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c12_3a_r3a_cancelled_batch_preserves_executed_trials_and_pre_post_cancel_cpu() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::compute_pool::{BulkYieldPolicy, HotActivityTracker};
+        use mev_contracts::ComputePoolKind;
+
+        let tip_num = 26_760_000u64;
+        let tip_hash = B256::repeat_byte(0xca);
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0xee);
+        let weth = Address::repeat_byte(0xc0);
+
+        // Executor bytecode:
+        //   amt = CALLDATALOAD(0)
+        //   SLOAD(amt)        -> distinct slot per trial so StateDb L1 hits track exact trial progress!
+        //   loop 8,000 times  -> burns measurable real thread CPU time (~0.5-1ms per trial)
+        //   SSTORE(0, SLOAD(0) + amt + 10)
+        //   STOP
+        let mut exec_code = vec![
+            0x60, 0x00, 0x35, // amt
+            0x80, // dup amt
+            0x54, // SLOAD(amt)
+            0x50, // POP
+            0x60, 0x00, // cnt = 0
+        ];
+        let loop_head = exec_code.len() as u8;
+        exec_code.extend_from_slice(&[
+            0x5b, // JUMPDEST
+            0x60, 0x01, 0x01, // cnt += 1
+            0x80, // dup cnt
+            0x61, 0x1f, 0x40, // PUSH2 8000
+            0x10, // LT (8000 < cnt)
+        ]);
+        let exit_patch = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x57, 0x60, loop_head, 0x56]);
+        let after_loop = exec_code.len() as u8;
+        exec_code[exit_patch] = after_loop;
+        exec_code.extend_from_slice(&[
+            0x5b, // JUMPDEST
+            0x50, // POP cnt
+            0x60, 0x0a, 0x01, // amt + 10
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x01, // ADD
+            0x60, 0x00, 0x55, // SSTORE(0)
+            0x00, // STOP
+        ]);
+        let exec_bc = build_bytecode(exec_code).unwrap();
+        let exec_ch = exec_bc.hash_slow();
+
+        let build_db = || {
+            let db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+            let mut storages = vec![((executor, U256::ZERO), U256::from(1_000_000u64))];
+            for s in 1u64..=200 {
+                storages.push(((executor, U256::from(s)), U256::from(s * 7)));
+            }
+            db.seed_verified_block_state(
+                tip_num,
+                tip_hash,
+                [
+                    (
+                        owner,
+                        Some(AccountInfo {
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            nonce: 1,
+                            code_hash: KECCAK_EMPTY,
+                            code: None,
+                            account_id: None,
+                        }),
+                    ),
+                    (
+                        executor,
+                        Some(AccountInfo {
+                            balance: U256::ZERO,
+                            nonce: 1,
+                            code_hash: exec_ch,
+                            code: None,
+                            account_id: None,
+                        }),
+                    ),
+                    (
+                        weth,
+                        Some(AccountInfo {
+                            balance: U256::ZERO,
+                            nonce: 1,
+                            code_hash: KECCAK_EMPTY,
+                            code: None,
+                            account_id: None,
+                        }),
+                    ),
+                ],
+                storages,
+                [(exec_ch, exec_bc.clone())],
+                &[],
+            );
+            db
+        };
+
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_700_048,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: Some(B256::ZERO),
+            excess_blob_gas: 0,
+        };
+
+        let tracker = HotActivityTracker::new();
+        let hot1 = FlatComputePool::new_custom_with_bulk_policy(
+            "mev-hot-r3a-obs-",
+            ComputePoolKind::Hot,
+            1,
+            Arc::clone(&tracker),
+            BulkYieldPolicy::default(),
+        );
+        let bulk1 = FlatComputePool::new_custom_with_bulk_policy(
+            "mev-bulk-r3a-obs-",
+            ComputePoolKind::Bulk,
+            1,
+            Arc::clone(&tracker),
+            BulkYieldPolicy::default(),
+        );
+        let core = Arc::new(
+            RevmCoreInner::with_custom_flat_pools(build_db(), Arc::clone(&hot1), Arc::clone(&bulk1))
+                .unwrap(),
+        );
+
+        // 1. Non-cancelled baseline batch (4 trials): records exact executed_trials_before_cancel == 4,
+        //    positive pre_cancel_cpu_us on Linux, and post_cancel_cpu_us == 0.
+        let small_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: target_env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            state_overrides: Vec::new(),
+            cycles: vec![WireMdbxR3aCycleInput {
+                id: Some("r3a-baseline".to_string()),
+                profit_token: executor,
+                executor,
+                owner,
+                pre_balance_slot: Some(U256::ZERO),
+                gas_limit: 5_000_000,
+                gas_price: Some(1_000_000_000),
+                value: U256::ZERO,
+                max_amount_in: None,
+                state_overrides: Vec::new(),
+                conflict_resources: Vec::new(),
+                run_full_coarse_grid: None,
+                body: WireMdbxR3aCycleBody::ExplicitCalls(
+                    (1u64..=4)
+                        .map(|i| WireR3aExplicitCall {
+                            amount: Some(WireR3aAmount::U256(U256::from(i))),
+                            value: None,
+                            gas_limit: None,
+                            gas_price: None,
+                            data: Bytes::copy_from_slice(&U256::from(i).to_be_bytes::<32>()),
+                        })
+                        .collect(),
+                ),
+            }],
+            max_threads: Some(1),
+            deadline_ms_from_now: Some(30_000),
+            two_stage: None,
+        };
+        let (ok_resp, ok_acc) = core
+            .execute_r3a_sizing_core_with_cancel_and_accounting(&small_req, None)
+            .unwrap();
+        assert!(ok_resp.ok && !ok_resp.cancelled);
+        assert_eq!(ok_resp.executed_trials_before_cancel, 4);
+        assert_eq!(ok_resp.post_cancel_cpu_us, 0);
+        #[cfg(target_os = "linux")]
+        assert!(
+            ok_resp.pre_cancel_cpu_us > 0,
+            "non-cancelled R3a batch must record positive pre_cancel_cpu_us, got {ok_resp:?}"
+        );
+        assert!(
+            ok_resp.pre_cancel_cpu_us.abs_diff(ok_acc.cpu_time_us) <= 2,
+            "pre_cancel_cpu_us={} must align with acc.cpu_time_us={}",
+            ok_resp.pre_cancel_cpu_us,
+            ok_acc.cpu_time_us
+        );
+
+        // 2. Single-stage R3a batch (24 trials, distinct slots 11..=34) cancelled mid-flight
+        //    after several trials have executed -> MUST preserve executed_trials_before_cancel > 0
+        //    and exact pre_cancel_cpu_us / post_cancel_cpu_us even though cycles is empty!
+        let single_cancel_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: target_env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            state_overrides: Vec::new(),
+            cycles: vec![WireMdbxR3aCycleInput {
+                id: Some("r3a-single-cancel".to_string()),
+                profit_token: executor,
+                executor,
+                owner,
+                pre_balance_slot: Some(U256::ZERO),
+                gas_limit: 5_000_000,
+                gas_price: Some(1_000_000_000),
+                value: U256::ZERO,
+                max_amount_in: None,
+                state_overrides: Vec::new(),
+                conflict_resources: Vec::new(),
+                run_full_coarse_grid: None,
+                body: WireMdbxR3aCycleBody::ExplicitCalls(
+                    (11u64..=34)
+                        .map(|i| WireR3aExplicitCall {
+                            amount: Some(WireR3aAmount::U256(U256::from(i))),
+                            value: None,
+                            gas_limit: None,
+                            gas_price: None,
+                            data: Bytes::copy_from_slice(&U256::from(i).to_be_bytes::<32>()),
+                        })
+                        .collect(),
+                ),
+            }],
+            max_threads: Some(1),
+            deadline_ms_from_now: Some(30_000),
+            two_stage: None,
+        };
+        let cancel_single = Arc::new(AtomicBool::new(false));
+        let cancel_single_w = Arc::clone(&cancel_single);
+        let core_single_w = Arc::clone(&core);
+        let base_hits_1 = core.state_db().metrics.load_l1_hits();
+        let h_single = std::thread::spawn(move || {
+            core_single_w
+                .execute_r3a_sizing_core_with_cancel_and_accounting(
+                    &single_cancel_req,
+                    Some(cancel_single_w.as_ref()),
+                )
+                .unwrap()
+        });
+        let wait_t0 = Instant::now();
+        // Pre-balance + Trial 0 setup reads (`slot 0`, `owner`, `executor`, `coinbase`, `code`,
+        // `slot 11`, etc.) account for ~7-8 L1 hits; each subsequent trial reads one fresh storage
+        // slot (`12..=34`), so `base_hits_1 + 14` deterministically guarantees >= 6 trials completed!
+        while core.state_db().metrics.load_l1_hits() < base_hits_1 + 14
+            && wait_t0.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        cancel_single.store(true, Ordering::Release);
+        let (single_resp, single_acc) = h_single.join().unwrap();
+        assert!(single_resp.cancelled && !single_resp.ok);
+        assert_eq!(single_resp.fallback_reason.as_deref(), Some("cancelled"));
+        assert!(single_resp.cycles.is_empty());
+        assert!(
+            single_resp.executed_trials_before_cancel >= 2
+                && single_resp.executed_trials_before_cancel < 24,
+            "single-stage cancelled R3a must preserve executed_trials_before_cancel in 2..24, got {}",
+            single_resp.executed_trials_before_cancel
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            single_resp.pre_cancel_cpu_us > 0,
+            "single-stage cancelled R3a must preserve positive pre_cancel_cpu_us, got {single_resp:?}"
+        );
+        let single_split_sum = single_resp
+            .pre_cancel_cpu_us
+            .saturating_add(single_resp.post_cancel_cpu_us);
+        assert!(
+            single_split_sum >= single_acc.cpu_time_us.saturating_sub(4),
+            "pre+post ({single_split_sum}) must preserve worker cpu_time_us ({})",
+            single_acc.cpu_time_us
+        );
+
+        // 3. Two-stage R3a batch (12 cycles x 6 distinct slots 41..=112) cancelled mid-flight
+        //    -> MUST preserve executed_trials_before_cancel > 0 and pre/post cancel CPU!
+        let two_stage_cycles: Vec<WireMdbxR3aCycleInput> = (0u64..12)
+            .map(|c| {
+                let base = 41 + c * 6;
+                WireMdbxR3aCycleInput {
+                    id: Some(format!("ts-cancel-{c}")),
+                    profit_token: executor,
+                    executor,
+                    owner,
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 5_000_000,
+                    gas_price: Some(1_000_000_000),
+                    value: U256::ZERO,
+                    max_amount_in: Some(U256::from(1_000_000u64)),
+                    state_overrides: Vec::new(),
+                    conflict_resources: Vec::new(),
+                    run_full_coarse_grid: Some(true),
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: Vec::new(),
+                        patch_offsets32: vec![0],
+                        min_return_offsets32: Vec::new(),
+                        template_calldata: vec![0u8; 32],
+                        amounts: (0..6).map(|j| U256::from(base + j)).collect(),
+                    },
+                }
+            })
+            .collect();
+        let ts_cancel_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env,
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            state_overrides: Vec::new(),
+            cycles: two_stage_cycles,
+            max_threads: Some(1),
+            deadline_ms_from_now: Some(30_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::ZERO),
+                fine_top_k: Some(0),
+                fine_count: Some(0),
+            }),
+        };
+        let cancel_ts = Arc::new(AtomicBool::new(false));
+        let cancel_ts_w = Arc::clone(&cancel_ts);
+        let core_ts_w = Arc::clone(&core);
+        let base_hits_2 = core.state_db().metrics.load_l1_hits();
+        let h_ts = std::thread::spawn(move || {
+            core_ts_w
+                .execute_r3a_sizing_core_with_cancel_and_accounting(
+                    &ts_cancel_req,
+                    Some(cancel_ts_w.as_ref()),
+                )
+                .unwrap()
+        });
+        let wait_t1 = Instant::now();
+        // Wait until >= 16 L1 hits (pre-balance + setup + >= 8 distinct trial storage slots).
+        while core.state_db().metrics.load_l1_hits() < base_hits_2 + 16
+            && wait_t1.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        cancel_ts.store(true, Ordering::Release);
+        let (ts_resp, ts_acc) = h_ts.join().unwrap();
+        assert!(ts_resp.cancelled && !ts_resp.ok);
+        assert_eq!(ts_resp.fallback_reason.as_deref(), Some("cancelled"));
+        assert!(ts_resp.cycles.is_empty());
+        assert!(
+            ts_resp.executed_trials_before_cancel >= 2
+                && ts_resp.executed_trials_before_cancel < 72,
+            "two-stage cancelled R3a must preserve executed_trials_before_cancel in 2..72, got {}",
+            ts_resp.executed_trials_before_cancel
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            ts_resp.pre_cancel_cpu_us > 0,
+            "two-stage cancelled R3a must preserve positive pre_cancel_cpu_us, got {ts_resp:?}"
+        );
+        let ts_split_sum = ts_resp
+            .pre_cancel_cpu_us
+            .saturating_add(ts_resp.post_cancel_cpu_us);
+        assert!(
+            ts_split_sum >= ts_acc.cpu_time_us.saturating_sub(4),
+            "two-stage pre+post ({ts_split_sum}) must preserve worker cpu_time_us ({})",
+            ts_acc.cpu_time_us
+        );
+
+        // 4. Direct R3aWorkerCpuSplitGuard pre/post CPU split conservation check!
+        let guard_acc = BatchExecAccumulator::default();
+        let guard_obs = R3aCancelObsAccumulator::default();
+        {
+            let g = R3aWorkerCpuSplitGuard::enter(&guard_acc, &guard_obs, None);
+            let mut acc_pre = 0u64;
+            for i in 1..=300_000u64 {
+                acc_pre = acc_pre.wrapping_add(i.wrapping_mul(17));
+            }
+            std::hint::black_box(acc_pre);
+            g.mark_cancel_observed();
+            let mut acc_post = 0u64;
+            for i in 1..=300_000u64 {
+                acc_post = acc_post.wrapping_add(i.wrapping_mul(29));
+            }
+            std::hint::black_box(acc_post);
+        }
+        let guard_snap = guard_obs.snapshot();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                guard_snap.pre_cancel_cpu_us > 0,
+                "expected positive pre_cancel_cpu_us, got {guard_snap:?}"
+            );
+            assert!(
+                guard_snap.post_cancel_cpu_us > 0,
+                "expected positive post_cancel_cpu_us, got {guard_snap:?}"
+            );
+            let total = guard_acc.snapshot().cpu_time_us;
+            let sum = guard_snap.pre_cancel_cpu_us + guard_snap.post_cancel_cpu_us;
+            assert!(
+                sum.abs_diff(total) <= 2,
+                "pre ({}) + post ({}) must equal total cpu_time_us ({total})",
+                guard_snap.pre_cancel_cpu_us,
+                guard_snap.post_cancel_cpu_us
+            );
+        }
+
+        // 5. `#[serde(default)]` backward-compatibility on WireMdbxR3aResp!
+        let legacy_json = serde_json::json!({
+            "ok": false,
+            "stale_tip": false,
+            "state_masking_active": false,
+            "cancelled": true,
+            "fallback_reason": "cancelled",
+            "missing_code_bundle_ids": [],
+            "cycles": [],
+            "l2_mdbx_reads": 0,
+            "exec_ms": 1.25
+        });
+        let decoded: WireMdbxR3aResp =
+            serde_json::from_value(legacy_json).expect("legacy WireMdbxR3aResp must deserialize");
+        assert_eq!(decoded.executed_trials_before_cancel, 0);
+        assert_eq!(decoded.pre_cancel_cpu_us, 0);
+        assert_eq!(decoded.post_cancel_cpu_us, 0);
+
+        let rt_json = serde_json::to_string(&ts_resp).expect("serialize WireMdbxR3aResp");
+        let rt_decoded: WireMdbxR3aResp =
+            serde_json::from_str(&rt_json).expect("round-trip WireMdbxR3aResp");
+        assert_eq!(
+            rt_decoded.executed_trials_before_cancel,
+            ts_resp.executed_trials_before_cancel
+        );
+        assert_eq!(rt_decoded.pre_cancel_cpu_us, ts_resp.pre_cancel_cpu_us);
+        assert_eq!(rt_decoded.post_cancel_cpu_us, ts_resp.post_cancel_cpu_us);
 
         hot1.shutdown();
         bulk1.shutdown();

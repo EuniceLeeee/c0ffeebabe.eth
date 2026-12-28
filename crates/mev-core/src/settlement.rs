@@ -29,8 +29,8 @@ use std::sync::{Arc, RwLock};
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use mev_contracts::{
-    pin_venues_for_wave, ComputePriorityTier, ComputeStage, FrameEdgeOwnership, RuntimeClock,
-    StreamFrameSnapshot, TokenMarkRate, WaveCandidate, DEFAULT_STREAM_WEIGHT,
+    pin_venues_for_wave, ComputePriorityTier, ComputeStage, FrameEdgeOwnership, QuoteOverlay,
+    RuntimeClock, StreamFrameSnapshot, TokenMarkRate, WaveCandidate, DEFAULT_STREAM_WEIGHT,
 };
 use mev_revm::compute_pool::{shared_flat_hot_pool, FlatJobSpec};
 use mev_revm::revm_core::{R3aFrameSession, RevmCoreInner};
@@ -607,11 +607,46 @@ pub fn value_token_amount_in_weth_exact(raw_amount: U256, mark: &TokenMarkRate) 
 }
 
 #[derive(Debug, Clone)]
+enum BlockTokenMarksSource {
+    Overlay(Arc<QuoteOverlay>),
+    Map(Arc<BTreeMap<Address, TokenMarkRate>>),
+}
+
+impl BlockTokenMarksSource {
+    #[inline]
+    fn get(&self, token: &Address) -> Option<&TokenMarkRate> {
+        match self {
+            Self::Overlay(ov) => ov.token_to_weth_ratios.get(token),
+            Self::Map(map) => map.get(token),
+        }
+    }
+
+    #[inline]
+    fn same_arc(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Overlay(a), Self::Overlay(b)) => Arc::ptr_eq(a, b),
+            (Self::Map(a), Self::Map(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn ptr_eq_map(&self, other: &Arc<BTreeMap<Address, TokenMarkRate>>) -> bool {
+        matches!(self, Self::Map(m) if Arc::ptr_eq(m, other))
+    }
+
+    #[cfg(test)]
+    fn ptr_eq_overlay(&self, other: &Arc<QuoteOverlay>) -> bool {
+        matches!(self, Self::Overlay(ov) if Arc::ptr_eq(ov, other))
+    }
+}
+
+#[derive(Debug, Clone)]
 struct BlockScopedTokenMarks {
     block_number: Option<u64>,
     head_hash: B256,
     graph_generation: u64,
-    marks: Arc<BTreeMap<Address, TokenMarkRate>>,
+    marks: BlockTokenMarksSource,
 }
 
 /// Pure-Rust unified `0x16` / `0x17` settlement and multi-cycle packing engine.
@@ -639,17 +674,34 @@ impl SettlementAndPacker {
         self
     }
 
-    /// Publishes block-number, block-hash, and graph-generation bound token->WETH marks zero-clone
-    /// via `Arc` (`P0-5`), enforcing a monotonic guard so stale concurrent tasks from an older
-    /// block or an older graph generation on the same `(block_number, head_hash)` NEVER overwrite
-    /// newer marks! Same-height reorgs (`existing.head_hash != head_hash`) are accepted cleanly.
-    pub fn set_block_token_marks_arc(
+    fn set_block_token_marks_source_monotonic(
         &self,
         block_number: u64,
         head_hash: B256,
         graph_generation: u64,
-        marks: Arc<BTreeMap<Address, TokenMarkRate>>,
+        marks: BlockTokenMarksSource,
     ) {
+        // Fast-path read check: steady-state frames in the same block with identical `Arc` avoid
+        // taking a write lock altogether (`C12.3A` Dedup `#7`).
+        {
+            let r = self
+                .block_token_marks
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref existing) = *r {
+                if existing.block_number > Some(block_number) {
+                    return;
+                }
+                if existing.block_number == Some(block_number)
+                    && existing.head_hash == head_hash
+                    && (existing.graph_generation > graph_generation
+                        || (existing.graph_generation == graph_generation
+                            && existing.marks.same_arc(&marks)))
+                {
+                    return;
+                }
+            }
+        }
         let mut guard = self
             .block_token_marks
             .write()
@@ -673,6 +725,43 @@ impl SettlementAndPacker {
         });
     }
 
+    /// Publishes block-number, block-hash, and graph-generation bound token->WETH marks zero-copy
+    /// directly via `Arc<QuoteOverlay>` (`C12.3A` Dedup `#7`: `O(1)` `Arc::clone`, ZERO map clones),
+    /// enforcing the exact monotonic block/generation guard (while accepting same-height reorgs).
+    pub fn set_block_quote_overlay_marks(
+        &self,
+        block_number: u64,
+        head_hash: B256,
+        graph_generation: u64,
+        quote_overlay: Arc<QuoteOverlay>,
+    ) {
+        self.set_block_token_marks_source_monotonic(
+            block_number,
+            head_hash,
+            graph_generation,
+            BlockTokenMarksSource::Overlay(quote_overlay),
+        );
+    }
+
+    /// Publishes block-number, block-hash, and graph-generation bound token->WETH marks zero-clone
+    /// via `Arc` (`P0-5`), enforcing a monotonic guard so stale concurrent tasks from an older
+    /// block or an older graph generation on the same `(block_number, head_hash)` NEVER overwrite
+    /// newer marks! Same-height reorgs (`existing.head_hash != head_hash`) are accepted cleanly.
+    pub fn set_block_token_marks_arc(
+        &self,
+        block_number: u64,
+        head_hash: B256,
+        graph_generation: u64,
+        marks: Arc<BTreeMap<Address, TokenMarkRate>>,
+    ) {
+        self.set_block_token_marks_source_monotonic(
+            block_number,
+            head_hash,
+            graph_generation,
+            BlockTokenMarksSource::Map(marks),
+        );
+    }
+
     /// Publishes block-hash & graph-generation bound token->WETH marks (`P0-11`, `P1-04`) so
     /// final REVM verification re-values measured non-WETH deltas strictly from the active block's
     /// marks (never reusing stale marks from another block/generation!).
@@ -690,7 +779,7 @@ impl SettlementAndPacker {
             block_number: None,
             head_hash,
             graph_generation,
-            marks: Arc::new(marks),
+            marks: BlockTokenMarksSource::Map(Arc::new(marks)),
         });
     }
 
@@ -3541,7 +3630,7 @@ mod tests {
             assert_eq!(scoped.block_number, Some(101));
             assert_eq!(scoped.head_hash, h101);
             assert_eq!(scoped.graph_generation, 2);
-            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+            assert!(scoped.marks.ptr_eq_map(&m101_g2));
         }
 
         // 2. Monotonic block-number guard: older block 100 MUST be ignored even with higher gen!
@@ -3553,7 +3642,7 @@ mod tests {
             assert_eq!(scoped.block_number, Some(101));
             assert_eq!(scoped.head_hash, h101);
             assert_eq!(scoped.graph_generation, 2);
-            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+            assert!(scoped.marks.ptr_eq_map(&m101_g2));
         }
 
         // 3. Monotonic generation guard: same (block 101, h101) with older gen=1 MUST be ignored!
@@ -3563,7 +3652,7 @@ mod tests {
             let g = packer.block_token_marks.read().unwrap();
             let scoped = g.as_ref().unwrap();
             assert_eq!(scoped.graph_generation, 2);
-            assert!(Arc::ptr_eq(&scoped.marks, &m101_g2));
+            assert!(scoped.marks.ptr_eq_map(&m101_g2));
         }
 
         // 4. Same (block 101, h101) with newer gen=3 MUST be accepted zero-clone!
@@ -3573,7 +3662,7 @@ mod tests {
             let g = packer.block_token_marks.read().unwrap();
             let scoped = g.as_ref().unwrap();
             assert_eq!(scoped.graph_generation, 3);
-            assert!(Arc::ptr_eq(&scoped.marks, &m101_g3));
+            assert!(scoped.marks.ptr_eq_map(&m101_g3));
         }
 
         // 5. Same-height reorg (block 101, h101_reorg) MUST be accepted even if gen resets!
@@ -3585,7 +3674,7 @@ mod tests {
             assert_eq!(scoped.block_number, Some(101));
             assert_eq!(scoped.head_hash, h101_reorg);
             assert_eq!(scoped.graph_generation, 1);
-            assert!(Arc::ptr_eq(&scoped.marks, &m101_reorg));
+            assert!(scoped.marks.ptr_eq_map(&m101_reorg));
         }
 
         // 6. Newer block 102 MUST be accepted zero-clone!
@@ -3596,7 +3685,7 @@ mod tests {
             let scoped = g.as_ref().unwrap();
             assert_eq!(scoped.block_number, Some(102));
             assert_eq!(scoped.head_hash, h102);
-            assert!(Arc::ptr_eq(&scoped.marks, &m102));
+            assert!(scoped.marks.ptr_eq_map(&m102));
         }
 
         // 7. Legacy set_block_token_marks still works and resolves cleanly via Arc wrapper.
@@ -3609,6 +3698,128 @@ mod tests {
         ctx_103.head_hash = h103;
         ctx_103.graph_generation = 7;
         assert_eq!(packer.resolve_token_mark(&ctx_103, tok), Some(legacy_rate));
+    }
+
+    #[test]
+    fn c12_3a_settlement_uses_zero_copy_quote_overlay_token_marks() {
+        let tok_usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let tok_missing = address!("6b175474e89094c44da98b954eedeac495271d0f");
+        let h200 = B256::repeat_byte(0x20);
+        let h201 = B256::repeat_byte(0x21);
+        let h201_reorg = B256::repeat_byte(0x22);
+        let h202 = B256::repeat_byte(0x23);
+
+        let mk_overlay = |blk: u64, hash: B256, num: u64| -> Arc<QuoteOverlay> {
+            let mut ov = QuoteOverlay {
+                block_number: blk,
+                block_hash: hash,
+                ..QuoteOverlay::default()
+            };
+            ov.token_to_weth_ratios.insert(
+                tok_usdc,
+                TokenMarkRate::from_u256(U256::from(num), U256::from(1_000u64)).unwrap(),
+            );
+            Arc::new(ov)
+        };
+
+        let packer = SettlementAndPacker::new(SettlementConfig::default());
+
+        // 1. Publish Arc<QuoteOverlay> zero-copy: stored directly via Arc::ptr_eq with ZERO map clones!
+        let ov201_g2 = mk_overlay(201, h201, 250);
+        packer.set_block_quote_overlay_marks(201, h201, 2, Arc::clone(&ov201_g2));
+        {
+            let g = packer.block_token_marks.read().unwrap();
+            let scoped = g.as_ref().expect("overlay marks stored");
+            assert_eq!(scoped.block_number, Some(201));
+            assert_eq!(scoped.head_hash, h201);
+            assert_eq!(scoped.graph_generation, 2);
+            assert!(
+                scoped.marks.ptr_eq_overlay(&ov201_g2),
+                "C12.3A Dedup #7: BlockScopedTokenMarks MUST hold the exact Arc<QuoteOverlay> pointer zero-copy!"
+            );
+        }
+
+        // Exact token mark resolution for matching (head_hash, graph_generation), fail-closed for mismatched block/gen or missing token.
+        let mut ctx_201_g2 = mk_test_ctx(10_000_000_000, U256::from(1_000_000_000_000_000_000u128));
+        ctx_201_g2.head_hash = h201;
+        ctx_201_g2.graph_generation = 2;
+        assert_eq!(
+            packer.resolve_token_mark(&ctx_201_g2, tok_usdc),
+            Some(TokenMarkRate::from_u256(U256::from(250u64), U256::from(1_000u64)).unwrap())
+        );
+        assert_eq!(packer.resolve_token_mark(&ctx_201_g2, tok_missing), None);
+
+        let mut ctx_stale = ctx_201_g2.clone();
+        ctx_stale.graph_generation = 1;
+        assert_eq!(
+            packer.resolve_token_mark(&ctx_stale, tok_usdc),
+            None,
+            "mismatched graph_generation must not resolve active block overlay marks"
+        );
+
+        // 2. Repeated same-Arc publication stays pointer-identical (read-lock fast path).
+        packer.set_block_quote_overlay_marks(201, h201, 2, Arc::clone(&ov201_g2));
+        assert!(packer
+            .block_token_marks
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .marks
+            .ptr_eq_overlay(&ov201_g2));
+
+        // 3. Monotonic guards reject older block 200 and older gen 1 on same (201, h201).
+        let ov200_stale = mk_overlay(200, h200, 100);
+        packer.set_block_quote_overlay_marks(200, h200, 99, Arc::clone(&ov200_stale));
+        assert!(packer
+            .block_token_marks
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .marks
+            .ptr_eq_overlay(&ov201_g2));
+
+        let ov201_g1_stale = mk_overlay(201, h201, 150);
+        packer.set_block_quote_overlay_marks(201, h201, 1, Arc::clone(&ov201_g1_stale));
+        assert!(packer
+            .block_token_marks
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .marks
+            .ptr_eq_overlay(&ov201_g2));
+
+        // 4. Same-height reorg (201, h201_reorg) and newer block 202 advance cleanly zero-copy!
+        let ov201_reorg = mk_overlay(201, h201_reorg, 310);
+        packer.set_block_quote_overlay_marks(201, h201_reorg, 1, Arc::clone(&ov201_reorg));
+        assert!(packer
+            .block_token_marks
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .marks
+            .ptr_eq_overlay(&ov201_reorg));
+
+        let ov202 = mk_overlay(202, h202, 420);
+        packer.set_block_quote_overlay_marks(202, h202, 1, Arc::clone(&ov202));
+        assert!(packer
+            .block_token_marks
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .marks
+            .ptr_eq_overlay(&ov202));
+        let mut ctx_202 = ctx_201_g2;
+        ctx_202.head_hash = h202;
+        ctx_202.graph_generation = 1;
+        assert_eq!(
+            packer.resolve_token_mark(&ctx_202, tok_usdc),
+            Some(TokenMarkRate::from_u256(U256::from(420u64), U256::from(1_000u64)).unwrap())
+        );
     }
 
     #[test]

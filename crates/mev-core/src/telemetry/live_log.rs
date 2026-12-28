@@ -398,7 +398,7 @@ impl StateStreamLogRecord {
         let tx_open_cnt = c.r2_tx_open_count.saturating_add(c.r3a_tx_open_count);
         let tx_open_us = c.r2_tx_open_us.saturating_add(c.r3a_tx_open_us);
         out.push_str(&format!(
-            " admWaitUs={} wkWaitUs={} cpuUs={} syncWaitUs={} cancelWasteUs={} wallUs={} usefulUs={} tierYield={} r2MissProbes={} r2ParseDiffUs={} r2TxOpenCnt={} r2TxOpenUs={} r2CpuUs={} enumOvUs={} enumDeepWaitUs={} enumTimeout={} tplHit={} tplColdMiss={} tplBuildUs={} postCutoverColdMiss={} r3aCpuUs={} r3aTxOpenCnt={} r3aTxOpenUs={} allRevSeats={} sessReused={} txOpenCnt={} txOpenUs={} settleUs={}",
+            " admWaitUs={} wkWaitUs={} cpuUs={} syncWaitUs={} cancelWasteUs={} wallUs={} usefulUs={} tierYield={} r2MissProbes={} r2ParseDiffUs={} r2TxOpenCnt={} r2TxOpenUs={} r2CpuUs={} enumOvUs={} enumDeepWaitUs={} enumTimeout={} tplHit={} tplColdMiss={} tplBuildUs={} postCutoverColdMiss={} r3aCpuUs={} r3aTxOpenCnt={} r3aTxOpenUs={} allRevSeats={} probe3AllRevSeats={} full6AllRevSeats={} r3aCancelTrials={} r3aPreCancelCpuUs={} r3aPostCancelCpuUs={} sessReused={} txOpenCnt={} txOpenUs={} settleUs={}",
             c.admission_wait_us,
             c.worker_wait_us,
             c.cpu_time_us,
@@ -423,6 +423,11 @@ impl StateStreamLogRecord {
             c.r3a_tx_open_count,
             c.r3a_tx_open_us,
             c.r3a_all_revert_seats,
+            c.r3a_probe3_all_revert_seats,
+            c.r3a_full6_all_revert_seats,
+            c.r3a_cancelled_trials_executed,
+            c.r3a_pre_cancel_cpu_us,
+            c.r3a_post_cancel_cpu_us,
             c.r3a_session_reused,
             tx_open_cnt,
             tx_open_us,

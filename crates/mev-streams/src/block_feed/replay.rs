@@ -18,7 +18,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::B256;
@@ -71,6 +72,62 @@ impl Default for ReplayBlockFeedOptions {
     }
 }
 
+/// Cancel-safe one-shot readiness gate allowing an async consumer (such as `ProductionBlockPricer`
+/// `on_snapshot_committed`) to signal when Block 1 cutover warmup has completed so
+/// [`ReplayBlockFeed`] in `ReplayTimingMode::Wall1x` anchors the Block 1 -> Block 2 timer strictly
+/// AFTER first-block readiness instead of truncating Block 1's replay window (`C12.3A`).
+#[derive(Debug, Default)]
+pub struct Wall1xFirstBlockReadyGate {
+    ready: AtomicBool,
+    ready_clock_ms: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl Wall1xFirstBlockReadyGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Marks Block 1 ready at `clock.now_unix_ms()` (idempotent: only the first call records the
+    /// anchor timestamp and wakes any waiting `ReplayBlockFeed::next_event` future).
+    pub fn mark_ready(&self, clock: &dyn RuntimeClock) {
+        self.mark_ready_at_ms(clock.now_unix_ms());
+    }
+
+    /// Marks Block 1 ready at an explicit UNIX millisecond timestamp (idempotent).
+    pub fn mark_ready_at_ms(&self, clock_ms: u64) {
+        if !self.ready.swap(true, Ordering::AcqRel) {
+            self.ready_clock_ms.store(clock_ms, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ready_clock_ms(&self) -> Option<u64> {
+        self.ready
+            .load(Ordering::Acquire)
+            .then(|| self.ready_clock_ms.load(Ordering::Acquire))
+    }
+
+    /// Cancel-safely waits until [`Self::mark_ready`] has been invoked.
+    pub async fn wait_ready(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ready.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Offline disk / SQLite fixture block feed for `mev-searcher replay` implementing `BlockFeed`.
 pub struct ReplayBlockFeed {
     execution_epoch: AtomicU64,
@@ -81,6 +138,9 @@ pub struct ReplayBlockFeed {
     event_overlap_delay_ms: u64,
     last_emitted_header: Option<BlockHeaderSummary>,
     last_emitted_clock_ms: Option<u64>,
+    emitted_count: u64,
+    wall1x_first_block_anchored: bool,
+    first_block_ready_gate: Option<Arc<Wall1xFirstBlockReadyGate>>,
     last_invalidation_at_ms: AtomicU64,
     finished: bool,
 }
@@ -97,6 +157,9 @@ impl ReplayBlockFeed {
             event_overlap_delay_ms: 0,
             last_emitted_header: None,
             last_emitted_clock_ms: None,
+            emitted_count: 0,
+            wall1x_first_block_anchored: false,
+            first_block_ready_gate: None,
             last_invalidation_at_ms: AtomicU64::new(0),
             finished: false,
         }
@@ -121,6 +184,9 @@ impl ReplayBlockFeed {
             event_overlap_delay_ms: options.event_overlap_delay_ms,
             last_emitted_header: None,
             last_emitted_clock_ms: None,
+            emitted_count: 0,
+            wall1x_first_block_anchored: false,
+            first_block_ready_gate: None,
             last_invalidation_at_ms: AtomicU64::new(0),
             finished: false,
         })
@@ -160,6 +226,23 @@ impl ReplayBlockFeed {
     pub fn with_synthetic_reorgs(mut self, enabled: bool) -> Self {
         self.allow_synthetic_reorgs = enabled;
         self
+    }
+
+    /// Attaches a cancel-safe [`Wall1xFirstBlockReadyGate`] so concurrent `Wall1x` consumers
+    /// (e.g. `tokio::select!` polling Block 2 while Block 1's first-block cutover warmup is still
+    /// running) anchor Block 1 -> Block 2 pacing strictly AFTER Block 1 readiness (`C12.3A`).
+    pub fn with_first_block_ready_gate(mut self, gate: Arc<Wall1xFirstBlockReadyGate>) -> Self {
+        self.first_block_ready_gate = Some(gate);
+        self
+    }
+
+    /// Explicitly rebases the `Wall1x` inter-block anchor timestamp (e.g. immediately after
+    /// first-block warmup completes) so the current block receives its full `block_delta_ms` window.
+    pub fn rebase_wall1x_anchor(&mut self, clock_ms: u64) {
+        if self.last_emitted_header.is_some() {
+            self.last_emitted_clock_ms = Some(clock_ms);
+            self.wall1x_first_block_anchored = true;
+        }
     }
 
     pub fn timing_mode(&self) -> ReplayTimingMode {
@@ -215,9 +298,29 @@ impl BlockFeed for ReplayBlockFeed {
                     }
                 }
                 ReplayTimingMode::Wall1x => {
-                    if let (Some(prev_hdr), Some(prev_clock_ms)) =
-                        (&self.last_emitted_header, self.last_emitted_clock_ms)
-                    {
+                    if let Some(prev_hdr) = self.last_emitted_header.as_ref() {
+                        // C12.3A first-block warmup fix: Block 1 emission intentionally leaves
+                        // `last_emitted_clock_ms = None` (`wall1x_first_block_anchored = false`) so
+                        // multi-second first-block cutover warmup does NOT eat into Block 1's
+                        // `block_delta_ms` window! If an async `Wall1xFirstBlockReadyGate` is
+                        // attached, wait cancel-safely for Block 1 readiness first; otherwise anchor
+                        // cleanly on the first entry into Block 2's wait (preserving exact N01
+                        // cancel-safety on subsequent re-polls during the sleep).
+                        let prev_clock_ms = if let Some(existing_ms) = self.last_emitted_clock_ms {
+                            existing_ms
+                        } else {
+                            if let Some(ref gate) = self.first_block_ready_gate {
+                                gate.wait_ready().await;
+                            }
+                            let anchor_ms = self
+                                .first_block_ready_gate
+                                .as_ref()
+                                .and_then(|g| g.ready_clock_ms())
+                                .unwrap_or_else(|| clock.now_unix_ms());
+                            self.last_emitted_clock_ms = Some(anchor_ms);
+                            self.wall1x_first_block_anchored = true;
+                            anchor_ms
+                        };
                         let block_delta_ms = header_peek
                             .timestamp_sec
                             .saturating_sub(prev_hdr.timestamp_sec)
@@ -260,8 +363,16 @@ impl BlockFeed for ReplayBlockFeed {
                 },
             };
 
+            let is_first_block = self.emitted_count == 0;
+            self.emitted_count = self.emitted_count.saturating_add(1);
             self.last_emitted_header = Some(header);
-            self.last_emitted_clock_ms = Some(received_at_ms);
+            if is_first_block && self.timing_mode == ReplayTimingMode::Wall1x {
+                // Defer anchoring Block 1's Wall1x clock until after first-block readiness/warmup.
+                self.last_emitted_clock_ms = None;
+                self.wall1x_first_block_anchored = false;
+            } else {
+                self.last_emitted_clock_ms = Some(received_at_ms);
+            }
             Some(event)
         })
     }
@@ -690,5 +801,137 @@ mod c12_1_1_tests {
         assert_eq!(feed.headers[1].gas_used, 0x123456);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c12_3a_replay_block_feed_wall1x_does_not_truncate_first_block_during_warmup() {
+        use mev_contracts::{RebasedWall1xClock, VirtualClock};
+        use std::time::Instant;
+
+        let mk_hdr = |num: u64, h: u8, ph: u8, ts: u64| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(h),
+            parent_hash: B256::repeat_byte(ph),
+            timestamp_sec: ts,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(num),
+        };
+        let headers = vec![
+            mk_hdr(100, 0x10, 0x0f, 1_798_200_000),
+            mk_hdr(101, 0x11, 0x10, 1_798_200_012),
+            mk_hdr(102, 0x12, 0x11, 1_798_200_024),
+        ];
+
+        // 1. Default Wall1x (lazy first-block anchor): simulate a 65ms first-block cutover warmup
+        //    with `max_gap_ms = 80ms` (analogous to 10.5s warmup inside a 12s slot!).
+        //    Before C12.3A, Block 2 fired after only ~15ms (80 - 65ms); after C12.3A, Block 2
+        //    honors the FULL 80ms `block_delta_ms` window after warmup AND Block 3 honors 80ms!
+        let mut feed = ReplayBlockFeed::from_headers_with_options(
+            headers.clone(),
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::Wall1x,
+                max_gap_ms: 80,
+                ..ReplayBlockFeedOptions::default()
+            },
+        )
+        .expect("wall1x feed");
+        let clock = RebasedWall1xClock::new(1_798_200_000_000, 80);
+
+        let ev1 = feed.next_event(&clock).await.expect("block 1");
+        assert!(matches!(ev1, BlockEvent::NewHead { ref header, .. } if header.number == 100));
+
+        // Simulate first-block cutover warmup consuming > 80% of a slot (65ms of 80ms).
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        let after_warmup = Instant::now();
+
+        let ev2 = feed.next_event(&clock).await.expect("block 2");
+        let blk1_window = after_warmup.elapsed();
+        assert!(matches!(ev2, BlockEvent::NewHead { ref header, .. } if header.number == 101));
+        assert!(
+            blk1_window >= Duration::from_millis(70),
+            "Block 1 window MUST NOT be truncated by warmup (expected >=70ms of 80ms, got {blk1_window:?})"
+        );
+
+        let after_b2 = Instant::now();
+        let ev3 = feed.next_event(&clock).await.expect("block 3");
+        let blk2_window = after_b2.elapsed();
+        assert!(matches!(ev3, BlockEvent::NewHead { ref header, .. } if header.number == 102));
+        assert!(
+            blk2_window >= Duration::from_millis(70),
+            "Block 2 -> Block 3 Wall1x pacing must remain intact (expected >=70ms of 80ms, got {blk2_window:?})"
+        );
+
+        // 2. Concurrent `tokio::select!` + `Wall1xFirstBlockReadyGate` (polling Block 2 immediately
+        //    while Block 1 warmup runs in background AND testing cancel-safety mid-sleep):
+        let gate = Wall1xFirstBlockReadyGate::new();
+        let mut gated_feed = ReplayBlockFeed::from_headers_with_options(
+            headers.clone(),
+            ReplayBlockFeedOptions {
+                timing_mode: ReplayTimingMode::Wall1x,
+                max_gap_ms: 80,
+                ..ReplayBlockFeedOptions::default()
+            },
+        )
+        .expect("gated wall1x feed")
+        .with_first_block_ready_gate(Arc::clone(&gate));
+        let clock2 = Arc::new(RebasedWall1xClock::new(1_798_200_000_000, 80));
+
+        let g_ev1 = gated_feed.next_event(clock2.as_ref()).await.expect("gated block 1");
+        assert!(matches!(g_ev1, BlockEvent::NewHead { ref header, .. } if header.number == 100));
+
+        let gate_bg = Arc::clone(&gate);
+        let clock2_bg = Arc::clone(&clock2);
+        let warmup_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            let ready_at = Instant::now();
+            gate_bg.mark_ready(clock2_bg.as_ref());
+            ready_at
+        });
+
+        // Cancel `next_event` once mid-warmup to prove N01 cancel-safety never drops Block 2.
+        tokio::select! {
+            _ = gated_feed.next_event(clock2.as_ref()) => {
+                panic!("Block 2 MUST NOT fire before Wall1xFirstBlockReadyGate marks Block 1 ready");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        assert_eq!(gated_feed.remaining_headers(), 2, "Block 2 must not be consumed on cancel");
+
+        let g_ev2 = gated_feed.next_event(clock2.as_ref()).await.expect("gated block 2");
+        let b2_emitted_at = Instant::now();
+        let ready_at = warmup_task.await.expect("warmup task");
+        assert!(matches!(g_ev2, BlockEvent::NewHead { ref header, .. } if header.number == 101));
+        let post_ready_window = b2_emitted_at.saturating_duration_since(ready_at);
+        assert!(
+            post_ready_window >= Duration::from_millis(70),
+            "gated Wall1x Block 1 window after readiness must be >=70ms of 80ms, got {post_ready_window:?}"
+        );
+
+        // 3. `Sequential` and `EventOverlap` remain 100% unchanged and immediate.
+        let vclock = VirtualClock::new(1_798_200_000_000);
+        for mode in [ReplayTimingMode::Sequential, ReplayTimingMode::EventOverlap] {
+            let mut f = ReplayBlockFeed::from_headers_with_options(
+                headers.clone(),
+                ReplayBlockFeedOptions {
+                    timing_mode: mode,
+                    ..ReplayBlockFeedOptions::default()
+                },
+            )
+            .expect("seq/overlap feed");
+            let t0 = Instant::now();
+            let mut count = 0usize;
+            while let Some(ev) = f.next_event(&vclock).await {
+                if matches!(ev, BlockEvent::NewHead { .. }) {
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 3);
+            assert!(
+                t0.elapsed() < Duration::from_millis(50),
+                "{mode:?} must remain immediate without Wall1x delay"
+            );
+        }
     }
 }

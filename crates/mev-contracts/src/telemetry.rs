@@ -500,6 +500,16 @@ pub struct CausalStageTelemetry {
     #[serde(default)]
     pub r3a_all_revert_seats: u32,
     #[serde(default)]
+    pub r3a_probe3_all_revert_seats: u32,
+    #[serde(default)]
+    pub r3a_full6_all_revert_seats: u32,
+    #[serde(default)]
+    pub r3a_cancelled_trials_executed: u32,
+    #[serde(default)]
+    pub r3a_pre_cancel_cpu_us: u64,
+    #[serde(default)]
+    pub r3a_post_cancel_cpu_us: u64,
+    #[serde(default)]
     pub r3a_session_reused: u32,
 
     // Point 7: Settlement & health

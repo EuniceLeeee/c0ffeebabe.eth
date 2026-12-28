@@ -822,10 +822,313 @@ struct ChunkDescriptor {
     end: usize,
 }
 
+/// Packs `(tier_rank, stage_finish_rank, stream_weight)` into a monotone `u64` priority rank where
+/// strictly larger values have strictly higher dispatch priority (`tier_rank ASC`,
+/// `stage_finish_rank DESC`, `stream_weight DESC`). `0` denotes an empty queue.
+#[inline]
+const fn pack_priority_rank(tier_rank: u8, stage_finish_rank: u8, stream_weight: u32) -> u64 {
+    (((255u64 - tier_rank as u64) << 40)
+        | ((stage_finish_rank as u64) << 32)
+        | (stream_weight as u64))
+        + 1
+}
+
 type FlatRangeWorkFn = dyn Fn(usize, usize) + Send + Sync + 'static;
+type FlatWorkerScopedWorkFn = dyn Fn(&FlatWorkerScope<'_>) + Send + Sync + 'static;
 type ChunkOutputSlots<R> = Arc<Vec<Mutex<Vec<(usize, R)>>>>;
 type DelayedRetryResultSlot<R> = Arc<(Mutex<Option<Result<R, ComputePoolError>>>, Condvar)>;
 type DelayedRetryDispatchFn = Box<dyn FnOnce(Result<(), ComputePoolError>) + Send + 'static>;
+
+enum FlatJobWork {
+    PerChunk(Arc<FlatRangeWorkFn>),
+    WorkerScoped(Arc<FlatWorkerScopedWorkFn>),
+}
+
+enum WorkerScopeBackend<'a> {
+    Pooled {
+        pool: &'a FlatPoolInner,
+        job: &'a FlatJob,
+        first_chunk: Cell<Option<ChunkDescriptor>>,
+    },
+    Inline {
+        total_units: usize,
+        step: usize,
+        next_start: Cell<usize>,
+        deadline: Option<Instant>,
+        completed_units: Cell<usize>,
+        cancelled: Cell<bool>,
+        deadline_expired: Cell<bool>,
+    },
+}
+
+/// Job-scoped worker chunk claimer passed to [`FlatComputePool::submit_flat_range_worker_scoped`]
+/// closures (`C12.3A`).
+///
+/// Allows each joining worker thread to initialize a stack-scoped workspace ONCE (`MdbxBatchTx`,
+/// `CacheDB`, `DirtyEvm`/`R3aEvm`, `WorkerFxCache`) and reuse it across contiguous micro-chunks
+/// while `!cancelled && !deadline_expired && !has_higher_priority_pending()`. On job exit,
+/// cancellation, deadline expiry, or higher-priority yield, [`Self::claim_next_chunk`] returns
+/// `None` so the worker deterministically drops its workspace immediately (ZERO TLS leaks!).
+pub struct FlatWorkerScope<'a> {
+    backend: WorkerScopeBackend<'a>,
+    cancel: &'a AtomicBool,
+    pending_units: Cell<usize>,
+    last_chunk_start: Cell<Option<Instant>>,
+    yielded_to_higher_priority: Cell<bool>,
+}
+
+impl<'a> FlatWorkerScope<'a> {
+    fn new_pooled(
+        pool: &'a FlatPoolInner,
+        job: &'a FlatJob,
+        first_chunk: ChunkDescriptor,
+    ) -> Self {
+        Self {
+            backend: WorkerScopeBackend::Pooled {
+                pool,
+                job,
+                first_chunk: Cell::new(Some(first_chunk)),
+            },
+            cancel: job.cancel.as_ref(),
+            pending_units: Cell::new(0),
+            last_chunk_start: Cell::new(None),
+            yielded_to_higher_priority: Cell::new(false),
+        }
+    }
+
+    /// Runs a worker-scoped closure inline on the calling thread (used when the caller is ALREADY
+    /// inside the target `FlatComputePool` to prevent nested-submission deadlocks while still
+    /// reusing ONE workspace across all micro-chunks).
+    pub fn run_inline(
+        total_units: usize,
+        chunk_size: usize,
+        cancel: &'a AtomicBool,
+        deadline: Option<Instant>,
+        work_fn: impl FnOnce(&FlatWorkerScope<'_>),
+    ) -> FlatJobSummary {
+        let started = Instant::now();
+        let step = chunk_size.max(1);
+        let scope = Self {
+            backend: WorkerScopeBackend::Inline {
+                total_units,
+                step,
+                next_start: Cell::new(0),
+                deadline,
+                completed_units: Cell::new(0),
+                cancelled: Cell::new(false),
+                deadline_expired: Cell::new(false),
+            },
+            cancel,
+            pending_units: Cell::new(0),
+            last_chunk_start: Cell::new(None),
+            yielded_to_higher_priority: Cell::new(false),
+        };
+        if total_units > 0 && !cancel.load(Ordering::Acquire) {
+            work_fn(&scope);
+        }
+        scope.flush_pending_chunk();
+        let (completed_units, cancelled, deadline_expired) = match &scope.backend {
+            WorkerScopeBackend::Inline {
+                completed_units,
+                cancelled,
+                deadline_expired,
+                ..
+            } => (
+                completed_units.get(),
+                cancelled.get() || cancel.load(Ordering::Acquire),
+                deadline_expired.get() || deadline.is_some_and(|d| Instant::now() >= d),
+            ),
+            WorkerScopeBackend::Pooled { .. } => unreachable!(),
+        };
+        FlatJobSummary {
+            job_id: 0,
+            total_units,
+            completed_units,
+            cancelled,
+            deadline_expired,
+            worker_wait_us: 0,
+            exec_wall_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            cancel_waste_us: 0,
+            tier_yield_count: 0,
+        }
+    }
+
+    /// Returns the shared cancellation flag with lifetime `'a` (does not borrow `&self`, so
+    /// stack-scoped workspaces such as `R3aEvm<'a, _>` can hold it across [`Self::claim_next_chunk`]).
+    #[inline]
+    pub fn cancel_flag(&self) -> &'a AtomicBool {
+        self.cancel
+    }
+
+    /// Returns `true` iff cancellation has been requested (`O(1)` atomic load).
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff the job deadline has expired.
+    #[inline]
+    pub fn is_deadline_expired(&self) -> bool {
+        match &self.backend {
+            WorkerScopeBackend::Pooled { job, .. } => job.is_deadline_expired(),
+            WorkerScopeBackend::Inline { deadline, .. } => {
+                deadline.is_some_and(|d| Instant::now() >= d)
+            }
+        }
+    }
+
+    /// Returns `true` iff strictly higher-priority work (or active `Hot` work for `Bulk` pools)
+    /// is pending on this pool and requires yielding after the current micro-chunk.
+    #[inline]
+    pub fn has_higher_priority_pending(&self) -> bool {
+        match &self.backend {
+            WorkerScopeBackend::Pooled { pool, job, .. } => pool.has_higher_priority_pending_for(
+                job.priority.tier_rank,
+                job.priority.stage_finish_rank,
+                job.priority.stream_weight,
+            ),
+            WorkerScopeBackend::Inline { .. } => false,
+        }
+    }
+
+    /// Returns `true` iff this worker exited its loop because it yielded to higher-priority work.
+    #[inline]
+    pub fn yielded_to_higher_priority(&self) -> bool {
+        self.yielded_to_higher_priority.get()
+    }
+
+    #[inline]
+    fn flush_pending_chunk(&self) {
+        let units = self.pending_units.replace(0);
+        let chunk_started = self.last_chunk_start.replace(None);
+        if units == 0 {
+            return;
+        }
+        match &self.backend {
+            WorkerScopeBackend::Pooled { job, .. } => {
+                job.completed_units.fetch_add(units, Ordering::AcqRel);
+                if job.is_cancelled() {
+                    job.cancelled.store(true, Ordering::Release);
+                    if let Some(t0) = chunk_started {
+                        let elapsed_us =
+                            u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        job.cancel_waste_us.fetch_add(elapsed_us, Ordering::Relaxed);
+                    }
+                }
+            }
+            WorkerScopeBackend::Inline {
+                completed_units,
+                cancelled,
+                ..
+            } => {
+                completed_units.set(completed_units.get() + units);
+                if self.is_cancelled() {
+                    cancelled.set(true);
+                }
+            }
+        }
+    }
+
+    /// Claims the next contiguous micro-chunk `(start, end)` for this worker, or returns `None`
+    /// when all chunks are exhausted, cancelled, deadline-expired, shut down, or preempted by
+    /// strictly higher-priority pending work so the worker drops its workspace cleanly.
+    pub fn claim_next_chunk(&self) -> Option<(usize, usize)> {
+        self.flush_pending_chunk();
+
+        if self.is_cancelled() {
+            match &self.backend {
+                WorkerScopeBackend::Pooled { job, .. } => {
+                    job.cancelled.store(true, Ordering::Release);
+                }
+                WorkerScopeBackend::Inline { cancelled, .. } => {
+                    cancelled.set(true);
+                }
+            }
+            return None;
+        }
+
+        if self.is_deadline_expired() {
+            match &self.backend {
+                WorkerScopeBackend::Pooled { job, .. } => {
+                    job.deadline_expired.store(true, Ordering::Release);
+                }
+                WorkerScopeBackend::Inline {
+                    deadline_expired, ..
+                } => {
+                    deadline_expired.set(true);
+                }
+            }
+            return None;
+        }
+
+        match &self.backend {
+            WorkerScopeBackend::Pooled {
+                pool,
+                job,
+                first_chunk,
+            } => {
+                if let Some(desc) = first_chunk.take() {
+                    self.pending_units
+                        .set(desc.end.saturating_sub(desc.start));
+                    self.last_chunk_start.set(Some(Instant::now()));
+                    return Some((desc.start, desc.end));
+                }
+
+                if pool.shutdown_flag.load(Ordering::Acquire) {
+                    return None;
+                }
+
+                if pool.has_higher_priority_pending_for(
+                    job.priority.tier_rank,
+                    job.priority.stage_finish_rank,
+                    job.priority.stream_weight,
+                ) {
+                    self.yielded_to_higher_priority.set(true);
+                    job.tier_yield_count.fetch_add(1, Ordering::Relaxed);
+                    pool.tier_yield_count.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+
+                let desc_idx = job.next_descriptor.fetch_add(1, Ordering::AcqRel);
+                if let Some(&desc) = job.descriptors.get(desc_idx) {
+                    if desc_idx + 1 >= job.descriptors.len() {
+                        job.closed_for_claims.store(true, Ordering::Release);
+                    }
+                    self.pending_units
+                        .set(desc.end.saturating_sub(desc.start));
+                    self.last_chunk_start.set(Some(Instant::now()));
+                    Some((desc.start, desc.end))
+                } else {
+                    job.closed_for_claims.store(true, Ordering::Release);
+                    None
+                }
+            }
+            WorkerScopeBackend::Inline {
+                total_units,
+                step,
+                next_start,
+                ..
+            } => {
+                let start = next_start.get();
+                if start >= *total_units {
+                    return None;
+                }
+                let end = (start + *step).min(*total_units);
+                next_start.set(end);
+                self.pending_units.set(end - start);
+                self.last_chunk_start.set(Some(Instant::now()));
+                Some((start, end))
+            }
+        }
+    }
+}
+
+impl Drop for FlatWorkerScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush_pending_chunk();
+    }
+}
 
 struct FlatJob {
     job_id: u64,
@@ -848,7 +1151,7 @@ struct FlatJob {
     tier_yield_count: AtomicU64,
     completion_lock: Mutex<bool>,
     completion_cv: Condvar,
-    work_fn: Arc<FlatRangeWorkFn>,
+    work: FlatJobWork,
 }
 
 impl FlatJob {
@@ -861,7 +1164,7 @@ impl FlatJob {
         max_concurrency: Option<usize>,
         cancel: Arc<AtomicBool>,
         deadline: Option<Instant>,
-        work_fn: Arc<FlatRangeWorkFn>,
+        work: FlatJobWork,
     ) -> Arc<Self> {
         let step = chunk_size.max(1);
         let num_chunks = if total_units == 0 {
@@ -897,7 +1200,7 @@ impl FlatJob {
             tier_yield_count: AtomicU64::new(0),
             completion_lock: Mutex::new(false),
             completion_cv: Condvar::new(),
-            work_fn,
+            work,
         })
     }
 
@@ -993,6 +1296,8 @@ struct FlatPoolInner {
     thread_count: usize,
     queue_lock: Mutex<PoolQueueState>,
     queue_cv: Condvar,
+    top_queued_priority_rank: AtomicU64,
+    shutdown_flag: AtomicBool,
     next_submit_seq: AtomicU64,
     hot_tracker: Arc<HotActivityTracker>,
     bulk_policy: BulkYieldPolicy,
@@ -1002,6 +1307,51 @@ struct FlatPoolInner {
 }
 
 impl FlatPoolInner {
+    #[inline]
+    fn refresh_top_priority_hint(&self, q: &PoolQueueState) {
+        let rank = q
+            .runnable
+            .peek()
+            .map(|PrioritizedJob(j)| {
+                pack_priority_rank(
+                    j.priority.tier_rank,
+                    j.priority.stage_finish_rank,
+                    j.priority.stream_weight,
+                )
+            })
+            .unwrap_or(0);
+        self.top_queued_priority_rank.store(rank, Ordering::Release);
+    }
+
+    #[inline]
+    fn has_higher_priority_pending_for(
+        &self,
+        tier_rank: u8,
+        stage_finish_rank: u8,
+        stream_weight: u32,
+    ) -> bool {
+        if self.kind == ComputePoolKind::Bulk && self.hot_tracker.is_hot_active() {
+            return true;
+        }
+        let my_rank = pack_priority_rank(tier_rank, stage_finish_rank, stream_weight.max(1));
+        if self.top_queued_priority_rank.load(Ordering::Acquire) <= my_rank {
+            return false;
+        }
+        let q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.runnable.iter().any(|PrioritizedJob(other)| {
+            let other_rank = pack_priority_rank(
+                other.priority.tier_rank,
+                other.priority.stage_finish_rank,
+                other.priority.stream_weight,
+            );
+            other_rank > my_rank
+                && !other.closed_for_claims.load(Ordering::Acquire)
+                && !other.is_cancelled()
+                && !other.is_deadline_expired()
+                && other.in_flight_chunks.load(Ordering::Acquire) < other.max_concurrency
+        })
+    }
+
     fn worker_loop(self: Arc<Self>) {
         let _identity = PoolThreadIdentityGuard::enter(self.pool_id, self.kind);
         let mut last_bulk_progress = Instant::now();
@@ -1076,7 +1426,7 @@ impl FlatPoolInner {
             // Pop highest-priority runnable chunk under the queue lock.
             let claimed: Option<(Arc<FlatJob>, ChunkDescriptor)> = {
                 let mut q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
+                let res = loop {
                     if let Some(PrioritizedJob(job)) = q.runnable.pop() {
                         job.queued_in_heap.store(false, Ordering::Release);
                         if job.closed_for_claims.load(Ordering::Acquire) {
@@ -1108,8 +1458,8 @@ impl FlatPoolInner {
 
                         let desc_idx = job.next_descriptor.fetch_add(1, Ordering::AcqRel);
                         if let Some(&desc) = job.descriptors.get(desc_idx) {
-                            let new_in_flight = cur_in_flight + 1;
-                            job.in_flight_chunks.store(new_in_flight, Ordering::Release);
+                            let new_in_flight =
+                                job.in_flight_chunks.fetch_add(1, Ordering::AcqRel) + 1;
                             job.mark_started_if_first();
                             if desc_idx + 1 < job.descriptors.len() {
                                 if new_in_flight < job.max_concurrency {
@@ -1130,17 +1480,19 @@ impl FlatPoolInner {
                     }
 
                     break None;
-                }
+                };
+                self.refresh_top_priority_hint(&q);
+                res
             };
 
             let Some((job, desc)) = claimed else {
                 continue;
             };
 
-            // Execute claimed chunk outside the queue lock, tracking hot activity strictly for
-            // Tier 0 (`CriticalCutover`) and Tier 1 (`HighPriority`) on `Hot` pools so Tier 2
-            // (`BestEffort`: PublicMempool & Claim) and Tier 3 (`BlockScan`) never self-shed
-            // each other under R-29 `is_hot_in_flight()` checks.
+            // Execute claimed chunk (or worker-scoped chunk loop) outside the queue lock, tracking
+            // hot activity strictly for Tier 0 (`CriticalCutover`) and Tier 1 (`HighPriority`) on
+            // `Hot` pools so Tier 2 (`BestEffort`: PublicMempool & Claim) and Tier 3 (`BlockScan`)
+            // never self-shed each other under R-29 `is_hot_in_flight()` checks.
             let _hot_guard = if self.kind == ComputePoolKind::Hot
                 && job.priority.tier_rank <= ComputePriorityTier::HighPriority.rank()
             {
@@ -1148,19 +1500,29 @@ impl FlatPoolInner {
             } else {
                 None
             };
-            let chunk_start = Instant::now();
             let was_cancelled_before = job.is_cancelled();
             if !was_cancelled_before {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (job.work_fn)(desc.start, desc.end);
-                }));
-                let units = desc.end.saturating_sub(desc.start);
-                job.completed_units.fetch_add(units, Ordering::AcqRel);
-                if job.is_cancelled() {
-                    job.cancelled.store(true, Ordering::Release);
-                    let elapsed_us =
-                        u64::try_from(chunk_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    job.cancel_waste_us.fetch_add(elapsed_us, Ordering::Relaxed);
+                match &job.work {
+                    FlatJobWork::PerChunk(work_fn) => {
+                        let chunk_start = Instant::now();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            work_fn(desc.start, desc.end);
+                        }));
+                        let units = desc.end.saturating_sub(desc.start);
+                        job.completed_units.fetch_add(units, Ordering::AcqRel);
+                        if job.is_cancelled() {
+                            job.cancelled.store(true, Ordering::Release);
+                            let elapsed_us = u64::try_from(chunk_start.elapsed().as_micros())
+                                .unwrap_or(u64::MAX);
+                            job.cancel_waste_us.fetch_add(elapsed_us, Ordering::Relaxed);
+                        }
+                    }
+                    FlatJobWork::WorkerScoped(scoped_fn) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let scope = FlatWorkerScope::new_pooled(self.as_ref(), job.as_ref(), desc);
+                            scoped_fn(&scope);
+                        }));
+                    }
                 }
             } else {
                 job.cancelled.store(true, Ordering::Release);
@@ -1171,7 +1533,7 @@ impl FlatPoolInner {
                 last_bulk_progress = Instant::now();
             }
 
-            // Release in-flight chunk; re-enqueue capped jobs when concurrency frees or notify on finish.
+            // Release in-flight chunk; re-enqueue capped/yielded jobs when concurrency frees or notify on finish.
             let should_notify = {
                 let mut q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = job.in_flight_chunks.fetch_sub(1, Ordering::AcqRel);
@@ -1196,6 +1558,7 @@ impl FlatPoolInner {
                             && !job.queued_in_heap.swap(true, Ordering::AcqRel)
                         {
                             q.runnable.push(PrioritizedJob(Arc::clone(&job)));
+                            self.refresh_top_priority_hint(&q);
                             self.queue_cv.notify_one();
                         }
                         false
@@ -1218,6 +1581,7 @@ impl FlatPoolInner {
         }
         job.queued_in_heap.store(true, Ordering::Release);
         q.runnable.push(PrioritizedJob(job));
+        self.refresh_top_priority_hint(&q);
         self.queue_cv.notify_all();
         Ok(())
     }
@@ -1331,6 +1695,8 @@ impl FlatComputePool {
                 shutdown: false,
             }),
             queue_cv: Condvar::new(),
+            top_queued_priority_rank: AtomicU64::new(0),
+            shutdown_flag: AtomicBool::new(false),
             next_submit_seq: AtomicU64::new(1),
             hot_tracker,
             bulk_policy,
@@ -1401,6 +1767,31 @@ impl FlatComputePool {
             .unwrap_or_else(|e| e.into_inner())
             .runnable
             .len()
+    }
+
+    /// Returns `true` iff a strictly higher-priority runnable job is pending in this pool's
+    /// priority queue (or active `Hot` work requires a `Bulk` worker to yield).
+    ///
+    /// Uses a lock-free atomic fast-path (`top_queued_priority_rank`) so steady-state chunk loops
+    /// incur zero mutex overhead when no higher-priority work is pending (`C12.3A`).
+    #[inline]
+    pub fn has_higher_priority_pending(
+        &self,
+        tier: ComputePriorityTier,
+        stage: ComputeStage,
+        stream_weight: u32,
+    ) -> bool {
+        self.inner.has_higher_priority_pending_for(
+            tier.rank(),
+            stage.finish_rank(),
+            stream_weight.max(1),
+        )
+    }
+
+    /// Convenience wrapper around [`Self::has_higher_priority_pending`] accepting a [`FlatExecHint`].
+    #[inline]
+    pub fn has_higher_priority_pending_for_hint(&self, hint: FlatExecHint) -> bool {
+        self.has_higher_priority_pending(hint.tier, hint.stage, hint.stream_weight)
     }
 
     /// Returns `true` iff the calling OS thread is a worker belonging to THIS pool instance.
@@ -1504,7 +1895,103 @@ impl FlatComputePool {
             spec.max_concurrency,
             cancel,
             deadline,
-            Arc::new(work_fn),
+            FlatJobWork::PerChunk(Arc::new(work_fn)),
+        );
+        self.inner.enqueue_job(Arc::clone(&job))?;
+        Ok(self
+            .inner
+            .wait_for_job_completion(&job, external_cancel))
+    }
+
+    /// Submits a contiguous range `[0..total_units)` using a **job-scoped worker-persistent
+    /// workspace** (`C12.3A`): each worker thread joining the job invokes `work_fn(&scope)` ONCE,
+    /// initializes its stack-scoped workspace (`MdbxBatchTx`, `CacheDB`, `DirtyEvm`/`R3aEvm`,
+    /// `WorkerFxCache`) once, and loops claiming contiguous micro-chunks via
+    /// `scope.claim_next_chunk()` while `!cancelled && !deadline && !has_higher_priority_pending`.
+    ///
+    /// On job exit, cancellation, deadline expiry, or higher-priority yield, `claim_next_chunk()`
+    /// returns `None` so the worker deterministically drops its workspace immediately (ZERO TLS
+    /// leaks and ZERO pinned MDBX read txns across jobs/blocks!).
+    pub fn submit_flat_range_worker_scoped(
+        &self,
+        spec: FlatJobSpec,
+        total_units: usize,
+        chunk_size: usize,
+        cancel: Arc<AtomicBool>,
+        deadline: Option<Instant>,
+        work_fn: impl Fn(&FlatWorkerScope<'_>) + Send + Sync + 'static,
+    ) -> Result<FlatJobSummary, ComputePoolError> {
+        self.submit_flat_range_worker_scoped_with_external_cancel(
+            spec,
+            total_units,
+            chunk_size,
+            cancel,
+            None,
+            deadline,
+            work_fn,
+        )
+    }
+
+    /// Same as [`Self::submit_flat_range_worker_scoped`], additionally forwarding a borrowed
+    /// caller-side `external_cancel` flag into the owned `cancel` token (`<= 50µs` wake).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_flat_range_worker_scoped_with_external_cancel(
+        &self,
+        spec: FlatJobSpec,
+        total_units: usize,
+        chunk_size: usize,
+        cancel: Arc<AtomicBool>,
+        external_cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        work_fn: impl Fn(&FlatWorkerScope<'_>) + Send + Sync + 'static,
+    ) -> Result<FlatJobSummary, ComputePoolError> {
+        self.check_no_nesting()?;
+        {
+            let q = self
+                .inner
+                .queue_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.shutdown {
+                return Err(ComputePoolError::PoolShutdown);
+            }
+        }
+        if external_cancel.is_some_and(|ext| ext.load(Ordering::Acquire)) {
+            cancel.store(true, Ordering::Release);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(ComputePoolError::Cancelled);
+        }
+        if total_units == 0 {
+            return Ok(FlatJobSummary {
+                job_id: spec.job_id,
+                total_units: 0,
+                completed_units: 0,
+                cancelled: false,
+                deadline_expired: deadline.is_some_and(|d| Instant::now() >= d),
+                worker_wait_us: 0,
+                exec_wall_us: 0,
+                cancel_waste_us: 0,
+                tier_yield_count: 0,
+            });
+        }
+
+        let seq = self.inner.next_submit_seq.fetch_add(1, Ordering::Relaxed);
+        let priority = JobPriorityKey {
+            tier_rank: spec.tier.rank(),
+            stage_finish_rank: spec.stage.finish_rank(),
+            stream_weight: spec.stream_weight.max(1),
+            submit_seq: seq,
+        };
+        let job = FlatJob::new(
+            spec.job_id,
+            priority,
+            total_units,
+            chunk_size.max(1),
+            spec.max_concurrency,
+            cancel,
+            deadline,
+            FlatJobWork::WorkerScoped(Arc::new(work_fn)),
         );
         self.inner.enqueue_job(Arc::clone(&job))?;
         Ok(self
@@ -1724,7 +2211,7 @@ impl FlatComputePool {
             spec.max_concurrency,
             cancel,
             None,
-            Arc::new(move |_, _| {
+            FlatJobWork::PerChunk(Arc::new(move |_, _| {
                 if let Some(f) = work_slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1732,7 +2219,7 @@ impl FlatComputePool {
                 {
                     f();
                 }
-            }),
+            })),
         );
         self.inner.enqueue_job(job)
     }
@@ -1764,12 +2251,14 @@ impl FlatComputePool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             q.shutdown = true;
+            self.inner.shutdown_flag.store(true, Ordering::Release);
             while let Some(PrioritizedJob(job)) = q.runnable.pop() {
                 job.closed_for_claims.store(true, Ordering::Release);
                 if job.in_flight_chunks.load(Ordering::Acquire) == 0 {
                     job.signal_complete();
                 }
             }
+            self.inner.refresh_top_priority_hint(&q);
             self.inner.queue_cv.notify_all();
         }
         let handles: Vec<JoinHandle<()>> = {

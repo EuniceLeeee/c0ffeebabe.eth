@@ -3988,6 +3988,11 @@ mod tests {
             r3a_tx_open_count: 4,
             r3a_tx_open_us: 95,
             r3a_all_revert_seats: 12,
+            r3a_probe3_all_revert_seats: 8,
+            r3a_full6_all_revert_seats: 4,
+            r3a_cancelled_trials_executed: 0,
+            r3a_pre_cancel_cpu_us: 0,
+            r3a_post_cancel_cpu_us: 0,
             r3a_session_reused: 3,
             settle_us: 3_300,
             e2e_us: Some(41_400),
@@ -4257,6 +4262,11 @@ mod tests {
                 r3a_tx_open_count: 4,
                 r3a_tx_open_us: 110,
                 r3a_all_revert_seats: 9,
+                r3a_probe3_all_revert_seats: 6,
+                r3a_full6_all_revert_seats: 3,
+                r3a_cancelled_trials_executed: 0,
+                r3a_pre_cancel_cpu_us: 0,
+                r3a_post_cancel_cpu_us: 0,
                 r3a_session_reused: 2,
                 settle_us: 4_000,
                 e2e_us: Some(38_000),
@@ -4434,6 +4444,12 @@ mod tests {
         assert!(live_log.contains("cpuUs=64000"));
         assert!(live_log.contains("r2CpuUs=18000"));
         assert!(live_log.contains("r3aCpuUs=46000"));
+        assert!(live_log.contains("allRevSeats=9"));
+        assert!(live_log.contains("probe3AllRevSeats=6"));
+        assert!(live_log.contains("full6AllRevSeats=3"));
+        assert!(live_log.contains("r3aCancelTrials=0"));
+        assert!(live_log.contains("r3aPreCancelCpuUs=0"));
+        assert!(live_log.contains("r3aPostCancelCpuUs=0"));
         assert!(live_log.contains("txOpenCnt=8"));
         assert!(live_log.contains("rssKb=403000"));
 
@@ -4463,6 +4479,12 @@ mod tests {
             &fs::read(&json_out).expect("read scorecard.json"),
         )
         .expect("parse scorecard.json");
+        assert_eq!(scorecard["point6R3a"]["allRevSeatsSum"], 36);
+        assert_eq!(scorecard["point6R3a"]["probe3AllRevSeatsSum"], 24);
+        assert_eq!(scorecard["point6R3a"]["full6AllRevSeatsSum"], 12);
+        assert_eq!(scorecard["point6R3a"]["r3aCancelTrialsSum"], 0);
+        assert_eq!(scorecard["point6R3a"]["r3aPreCancelCpuUsSum"], 0);
+        assert_eq!(scorecard["point6R3a"]["r3aPostCancelCpuUsSum"], 0);
         assert_eq!(scorecard["point7SettlementHealth"]["validFrames"], 4);
         assert_eq!(scorecard["point7SettlementHealth"]["unclassifiedCount"], 0);
         assert_eq!(

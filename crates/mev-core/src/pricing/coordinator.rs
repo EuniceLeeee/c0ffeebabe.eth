@@ -234,6 +234,17 @@ pub enum L0ProbeAdmission {
     },
 }
 
+/// Canonical producer-side conversion from raw `(numerator, denominator)` WETH mark pairs into
+/// [`BTreeMap<Address, TokenMarkRate>`] (`C12.3A` Dedup #7).
+pub fn build_token_to_weth_ratios(
+    ratios: impl IntoIterator<Item = (Address, (U256, U256))>,
+) -> BTreeMap<Address, TokenMarkRate> {
+    ratios
+        .into_iter()
+        .filter_map(|(tok, (num, den))| TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate)))
+        .collect()
+}
+
 /// Shared canonical L0 quote admission rule (`P0-01`).
 ///
 /// Enforces identical partial-fill (`is_partial_fill_quote_u256`), `amount_spent_raw` evidence,
@@ -476,8 +487,10 @@ impl<Q: L0EdgeQuoter + ?Sized> L0EdgeQuoter for &Q {
     }
 }
 
-/// Real in-process REVM + `mev-selector-vm` single-leg BotVM `execSubscript` edge quoter
-/// executing over any [`PinnedStateProvider`] (offline SQLite fixture or `OverlayStateDb`).
+/// Legacy offline/test-only single-leg BotVM `execSubscript` edge quoter executing over a
+/// [`PinnedStateProvider`] (retired from production L0/cutover in `C12.3A`, where
+/// `ProductionL0EdgeQuoter` executes exclusively on `mev_revm::RevmCoreInner` `DirtyEvm`;
+/// retained strictly for `tests/stage2a_l0_pricing.rs` backward compatibility).
 pub struct RevmSingleLegQuoter<P, F>
 where
     P: PinnedStateProvider,
@@ -620,7 +633,10 @@ fn map_single_leg_outcome_to_probe_result_typed(
     })
 }
 
-/// Real pinned Reth MDBX single-leg BotVM `execSubscript` edge quoter enforcing R-29 & R-03.
+/// Legacy test-only pinned Reth MDBX single-leg BotVM `execSubscript` edge quoter (retired from
+/// production L0/cutover in `C12.3A`, where `ProductionL0EdgeQuoter` executes exclusively on
+/// `mev_revm::RevmCoreInner` `DirtyEvm` + `StateDb::BlockReadCache`; retained strictly for
+/// `tests/stage2a_l0_pricing.rs` backward compatibility).
 pub struct MdbxSingleLegQuoter<F>
 where
     F: Fn(&EdgeProbeRequest) -> Result<Vec<u8>, String> + Send + Sync,
@@ -2248,12 +2264,7 @@ impl L0PricingEngine {
         ));
         let ratios = self.recompute_token_to_weth_ratios();
         let ratio_count = ratios.len();
-        let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
-            .into_iter()
-            .filter_map(|(tok, (num, den))| {
-                TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate))
-            })
-            .collect();
+        let overlay_ratios = build_token_to_weth_ratios(ratios);
 
         let active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
         self.active_quotes = active_quotes.clone();
@@ -2706,12 +2717,7 @@ impl L0PricingEngine {
         ));
         let ratios = self.recompute_token_to_weth_ratios();
         let ratio_count = ratios.len();
-        let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
-            .into_iter()
-            .filter_map(|(tok, (num, den))| {
-                TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate))
-            })
-            .collect();
+        let overlay_ratios = build_token_to_weth_ratios(ratios);
 
         let active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
         self.active_quotes = active_quotes.clone();
@@ -4494,12 +4500,7 @@ impl L0PricingEngine {
             }
         };
 
-        let overlay_ratios: BTreeMap<Address, TokenMarkRate> = ratios
-            .into_iter()
-            .filter_map(|(tok, (num, den))| {
-                TokenMarkRate::from_u256(num, den).map(|rate| (tok, rate))
-            })
-            .collect();
+        let overlay_ratios = build_token_to_weth_ratios(ratios);
 
         let next_overlay = Arc::new(QuoteOverlay {
             block_number: input.header.number,

@@ -393,9 +393,66 @@ pub struct SizingOutcome {
     pub template_cache_misses: usize,
     pub fine_top_k_resolved: usize,
     pub selected_fine_cycle_indices: Vec<u32>,
+    /// Executed trials observed across R3a coarse/fine/whale batches prior to cancellation (`C12.3A`).
+    pub executed_trials_before_cancel: u32,
+    /// Aggregated R3a CPU time (us) accrued before cancellation (`C12.3A`).
+    pub pre_cancel_cpu_us: u64,
+    /// Aggregated R3a CPU time (us) accrued after cancellation fired (`C12.3A`).
+    pub post_cancel_cpu_us: u64,
     pub cycles: Vec<SizedCycleReport>,
     pub best_candidates: Vec<SizingCandidateResult>,
     pub settlement_inputs: Vec<SettlementCandidateInput>,
+}
+
+/// Pure-observability accumulator for executed trials and pre/post-cancel CPU across R3a batches (`C12.3A`).
+#[derive(Debug, Clone, Copy, Default)]
+struct R3aCancelObsAcc {
+    executed_trials_before_cancel: u32,
+    pre_cancel_cpu_us: u64,
+    post_cancel_cpu_us: u64,
+}
+
+impl R3aCancelObsAcc {
+    fn record_batch_response(&mut self, resp: &WireMdbxR3aResp, was_cancelled: bool) {
+        let visible_executed: u32 = resp
+            .cycles
+            .iter()
+            .flat_map(|c| c.trials.iter())
+            .filter(|t| !t.not_run && !t.timed_out)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX);
+        // C12.3A: Prefer authoritative `mev-revm` `WireMdbxR3aResp` cancel observability
+        // (`executed_trials_before_cancel`, `pre_cancel_cpu_us`, `post_cancel_cpu_us`), which
+        // remain populated even when a cancelled batch returns early with empty `cycles`.
+        let batch_trials = if resp.executed_trials_before_cancel > 0 {
+            resp.executed_trials_before_cancel
+        } else {
+            visible_executed
+        };
+        self.executed_trials_before_cancel = self
+            .executed_trials_before_cancel
+            .saturating_add(batch_trials);
+        if resp.pre_cancel_cpu_us > 0 || resp.post_cancel_cpu_us > 0 {
+            self.pre_cancel_cpu_us = self
+                .pre_cancel_cpu_us
+                .saturating_add(resp.pre_cancel_cpu_us);
+            self.post_cancel_cpu_us = self
+                .post_cancel_cpu_us
+                .saturating_add(resp.post_cancel_cpu_us);
+        } else {
+            let batch_exec_us = if resp.exec_ms.is_finite() && resp.exec_ms > 0.0 {
+                (resp.exec_ms * 1_000.0).round() as u64
+            } else {
+                0
+            };
+            if was_cancelled {
+                self.post_cancel_cpu_us = self.post_cancel_cpu_us.saturating_add(batch_exec_us);
+            } else {
+                self.pre_cancel_cpu_us = self.pre_cancel_cpu_us.saturating_add(batch_exec_us);
+            }
+        }
+    }
 }
 
 /// Combined outcome of [`SizingEngine::size_and_settle`].
@@ -1431,6 +1488,7 @@ impl SizingEngine {
         session: Option<&R3aFrameSession>,
         exec_ctx: R3aExecutionContext,
         cancel_flag: &AtomicBool,
+        obs: &mut R3aCancelObsAcc,
     ) -> Result<Option<WireMdbxR3aResp>, String> {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
@@ -1452,13 +1510,14 @@ impl SizingEngine {
             }
         })
         .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
-        if resp.cancelled
+        let was_cancelled = resp.cancelled
             || cancel_flag.load(Ordering::Acquire)
             || resp
                 .fallback_reason
                 .as_deref()
-                .is_some_and(|r| r.contains("cancel"))
-        {
+                .is_some_and(|r| r.contains("cancel"));
+        obs.record_batch_response(&resp, was_cancelled);
+        if was_cancelled {
             return Ok(None);
         }
         if !resp.stale_tip {
@@ -1521,11 +1580,13 @@ impl SizingEngine {
             self.config.requested_fine_top_k,
         );
 
+        let mut cancel_obs = R3aCancelObsAcc::default();
         let make_cancelled = |coarse_chunks_run,
                               fine_chunks_run,
                               whale_cycles_run,
                               template_cache_hits,
-                              template_cache_misses| SizingOutcome {
+                              template_cache_misses,
+                              obs: R3aCancelObsAcc| SizingOutcome {
             source: req.source,
             cancelled: true,
             stale_tip: false,
@@ -1537,6 +1598,9 @@ impl SizingEngine {
             template_cache_misses,
             fine_top_k_resolved,
             selected_fine_cycle_indices: Vec::new(),
+            executed_trials_before_cancel: obs.executed_trials_before_cancel,
+            pre_cancel_cpu_us: obs.pre_cancel_cpu_us,
+            post_cancel_cpu_us: obs.post_cancel_cpu_us,
             cycles: Vec::new(),
             best_candidates: Vec::new(),
             settlement_inputs: Vec::new(),
@@ -1544,7 +1608,7 @@ impl SizingEngine {
 
         // R-21 immediate pre-flight cancel check (< 1 ms)
         if req.is_cancelled_or_expired(clock) {
-            return Ok(make_cancelled(0, 0, 0, 0, 0));
+            return Ok(make_cancelled(0, 0, 0, 0, 0, cancel_obs));
         }
 
         // R-12 strict separation check — fail closed if ANY R2 harness leaked into R3a!
@@ -1576,6 +1640,7 @@ impl SizingEngine {
                     0,
                     template_cache_hits,
                     template_cache_misses,
+                    cancel_obs,
                 ));
             }
             let mut conflict_resources = cyc.conflict_resources.clone();
@@ -1817,6 +1882,9 @@ impl SizingEngine {
                 template_cache_misses,
                 fine_top_k_resolved,
                 selected_fine_cycle_indices: Vec::new(),
+                executed_trials_before_cancel: 0,
+                pre_cancel_cpu_us: 0,
+                post_cancel_cpu_us: 0,
                 cycles: Vec::new(),
                 best_candidates: Vec::new(),
                 settlement_inputs: Vec::new(),
@@ -1833,6 +1901,7 @@ impl SizingEngine {
                 0,
                 template_cache_hits,
                 template_cache_misses,
+                cancel_obs,
             ));
         }
         let owned_session = if external_session.is_none() {
@@ -1904,6 +1973,7 @@ impl SizingEngine {
                     0,
                     template_cache_hits,
                     template_cache_misses,
+                    cancel_obs,
                 ));
             }
             let mut wire_cycles = Vec::with_capacity(group_chunk.len());
@@ -1915,6 +1985,7 @@ impl SizingEngine {
                         0,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 }
                 let p = &prepared[group.leader_idx];
@@ -1937,6 +2008,7 @@ impl SizingEngine {
                                 0,
                                 template_cache_hits,
                                 template_cache_misses,
+                                cancel_obs,
                             ));
                         }
                         explicit_calls.push(WireR3aExplicitCall {
@@ -1995,6 +2067,7 @@ impl SizingEngine {
                 active_session,
                 exec_ctx,
                 req.cancel_flag.as_ref(),
+                &mut cancel_obs,
             )?
             else {
                 return Ok(make_cancelled(
@@ -2003,6 +2076,7 @@ impl SizingEngine {
                     0,
                     template_cache_hits,
                     template_cache_misses,
+                    cancel_obs,
                 ));
             };
             coarse_chunks_run += 1;
@@ -2019,6 +2093,7 @@ impl SizingEngine {
                         0,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 }
                 let mut converted = Some(
@@ -2057,6 +2132,9 @@ impl SizingEngine {
                 template_cache_misses,
                 fine_top_k_resolved,
                 selected_fine_cycle_indices: Vec::new(),
+                executed_trials_before_cancel: cancel_obs.executed_trials_before_cancel,
+                pre_cancel_cpu_us: cancel_obs.pre_cancel_cpu_us,
+                post_cancel_cpu_us: cancel_obs.post_cancel_cpu_us,
                 cycles: Vec::new(),
                 best_candidates: Vec::new(),
                 settlement_inputs: Vec::new(),
@@ -2071,6 +2149,7 @@ impl SizingEngine {
                 0,
                 template_cache_hits,
                 template_cache_misses,
+                cancel_obs,
             ));
         }
 
@@ -2183,6 +2262,7 @@ impl SizingEngine {
                         0,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 }
                 fine_selected_flags[idx] = true;
@@ -2245,6 +2325,7 @@ impl SizingEngine {
                         0,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 }
                 let mut wire_cycles = Vec::with_capacity(group_chunk.len());
@@ -2258,6 +2339,7 @@ impl SizingEngine {
                             0,
                             template_cache_hits,
                             template_cache_misses,
+                            cancel_obs,
                         ));
                     }
                     let (idx, ref probes) = planned_fine_jobs[group.leader_job_pos];
@@ -2309,6 +2391,7 @@ impl SizingEngine {
                     active_session,
                     exec_ctx,
                     req.cancel_flag.as_ref(),
+                    &mut cancel_obs,
                 )?
                 else {
                     return Ok(make_cancelled(
@@ -2317,6 +2400,7 @@ impl SizingEngine {
                         0,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 };
                 fine_chunks_run += 1;
@@ -2332,6 +2416,7 @@ impl SizingEngine {
                             0,
                             template_cache_hits,
                             template_cache_misses,
+                            cancel_obs,
                         ));
                     }
                     let mut converted = Some(
@@ -2366,6 +2451,9 @@ impl SizingEngine {
                 template_cache_misses,
                 fine_top_k_resolved,
                 selected_fine_cycle_indices,
+                executed_trials_before_cancel: cancel_obs.executed_trials_before_cancel,
+                pre_cancel_cpu_us: cancel_obs.pre_cancel_cpu_us,
+                post_cancel_cpu_us: cancel_obs.post_cancel_cpu_us,
                 cycles: Vec::new(),
                 best_candidates: Vec::new(),
                 settlement_inputs: Vec::new(),
@@ -2389,6 +2477,7 @@ impl SizingEngine {
                         whale_cycles_run,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 }
                 if pruned_stages[idx].is_some() {
@@ -2485,6 +2574,7 @@ impl SizingEngine {
                     active_session,
                     exec_ctx,
                     req.cancel_flag.as_ref(),
+                    &mut cancel_obs,
                 )?
                 else {
                     return Ok(make_cancelled(
@@ -2493,6 +2583,7 @@ impl SizingEngine {
                         whale_cycles_run,
                         template_cache_hits,
                         template_cache_misses,
+                        cancel_obs,
                     ));
                 };
                 whale_cycles_run += 1;
@@ -2568,6 +2659,7 @@ impl SizingEngine {
                                 active_session,
                                 exec_ctx,
                                 req.cancel_flag.as_ref(),
+                                &mut cancel_obs,
                             )?
                             else {
                                 return Ok(make_cancelled(
@@ -2576,6 +2668,7 @@ impl SizingEngine {
                                     whale_cycles_run,
                                     template_cache_hits,
                                     template_cache_misses,
+                                    cancel_obs,
                                 ));
                             };
                             if wf_resp.stale_tip {
@@ -2757,6 +2850,9 @@ impl SizingEngine {
             template_cache_misses,
             fine_top_k_resolved,
             selected_fine_cycle_indices,
+            executed_trials_before_cancel: cancel_obs.executed_trials_before_cancel,
+            pre_cancel_cpu_us: cancel_obs.pre_cancel_cpu_us,
+            post_cancel_cpu_us: cancel_obs.post_cancel_cpu_us,
             cycles: reports,
             best_candidates,
             settlement_inputs,
@@ -2866,6 +2962,7 @@ mod tests {
             cycles: Vec::new(),
             l2_mdbx_reads: 0,
             exec_ms: 0.1,
+            ..Default::default()
         };
         let err = classify_r3a_resp_infra_error("coarse", &thread_policy_resp)
             .expect_err("ok=false with MdbxThreadPolicy must fail closed");
@@ -2883,6 +2980,7 @@ mod tests {
             cycles: Vec::new(),
             l2_mdbx_reads: 0,
             exec_ms: 0.1,
+            ..Default::default()
         };
         assert!(classify_r3a_resp_infra_error("coarse", &stale_resp).is_ok());
 
@@ -2910,6 +3008,7 @@ mod tests {
             }],
             l2_mdbx_reads: 0,
             exec_ms: 0.1,
+            ..Default::default()
         };
         let trial_err = classify_r3a_resp_infra_error("fine", &trial_mdbx_resp)
             .expect_err("mdbx_read_txn_error inside trial must fail closed");
@@ -2937,8 +3036,67 @@ mod tests {
             }],
             l2_mdbx_reads: 0,
             exec_ms: 0.1,
+            ..Default::default()
         };
         assert!(classify_r3a_resp_infra_error("coarse", &normal_revert_resp).is_ok());
+    }
+
+    #[test]
+    fn c12_3a_r3a_cancel_obs_propagates_wire_resp_fields_into_sizing_outcome() {
+        let mut acc = R3aCancelObsAcc::default();
+        // Batch 1 completes normally with authoritative `mev-revm` CPU/trial counts.
+        let batch1 = WireMdbxR3aResp {
+            ok: true,
+            cancelled: false,
+            executed_trials_before_cancel: 6,
+            pre_cancel_cpu_us: 1_820,
+            post_cancel_cpu_us: 0,
+            exec_ms: 0.9,
+            ..Default::default()
+        };
+        acc.record_batch_response(&batch1, false);
+        // Batch 2 aborts early on cancel with empty `cycles` but real pre/post-cancel CPU & trials!
+        let batch2 = WireMdbxR3aResp {
+            ok: false,
+            cancelled: true,
+            fallback_reason: Some("cancelled".to_string()),
+            cycles: Vec::new(),
+            executed_trials_before_cancel: 4,
+            pre_cancel_cpu_us: 1_240,
+            post_cancel_cpu_us: 95,
+            exec_ms: 0.5,
+            ..Default::default()
+        };
+        acc.record_batch_response(&batch2, true);
+
+        let outcome = SizingOutcome {
+            source: OpportunitySource::StateStream,
+            cancelled: true,
+            stale_tip: false,
+            elapsed_ms: 2,
+            coarse_chunks_run: 2,
+            fine_chunks_run: 0,
+            whale_cycles_run: 0,
+            template_cache_hits: 0,
+            template_cache_misses: 0,
+            fine_top_k_resolved: 0,
+            selected_fine_cycle_indices: Vec::new(),
+            executed_trials_before_cancel: acc.executed_trials_before_cancel,
+            pre_cancel_cpu_us: acc.pre_cancel_cpu_us,
+            post_cancel_cpu_us: acc.post_cancel_cpu_us,
+            cycles: Vec::new(),
+            best_candidates: Vec::new(),
+            settlement_inputs: Vec::new(),
+        };
+        let causal = mev_contracts::CausalStageTelemetry {
+            r3a_cancelled_trials_executed: outcome.executed_trials_before_cancel,
+            r3a_pre_cancel_cpu_us: outcome.pre_cancel_cpu_us,
+            r3a_post_cancel_cpu_us: outcome.post_cancel_cpu_us,
+            ..Default::default()
+        };
+        assert_eq!(causal.r3a_cancelled_trials_executed, 10);
+        assert_eq!(causal.r3a_pre_cancel_cpu_us, 3_060);
+        assert_eq!(causal.r3a_post_cancel_cpu_us, 95);
     }
 
     #[test]

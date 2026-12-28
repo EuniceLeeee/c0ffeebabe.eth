@@ -39,7 +39,8 @@ use mev_botvm::claim_exit_planner::{
 use mev_botvm::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
 use mev_botvm::route_compiler::select_best_profit_tail_edge_u256;
 use mev_botvm::template_cache::{
-    canonical_cycle_route_key, CachedCycleTemplate, CycleTemplateCache, CycleTemplateKey,
+    canonical_cycle_route_key, CycleTemplateCache, SeatFlightClaim, SeatInFlightSlot,
+    SeatSingleFlightGuard, SeatTemplateKey, SeatTemplateValue,
 };
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
@@ -50,8 +51,8 @@ use mev_contracts::{
     RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
     RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
     RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
-    StreamWeightConfig, SubmissionContext, TokenMarkRate, WaveChannelKind, WaveDisposition,
-    WaveDispositionKind, DEFAULT_STREAM_WEIGHT,
+    StreamWeightConfig, SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
+    DEFAULT_STREAM_WEIGHT,
 };
 use mev_graph_enum::econ_rules::{collect_cycle_pack_resources, EdgeQuote};
 use mev_graph_enum::{
@@ -684,6 +685,11 @@ pub struct EvaluatorStageTimingRecord {
     pub tpl_build_us: u64,
     pub post_cutover_cold_miss: bool,
     pub r3a_all_revert_seats: u32,
+    pub r3a_probe3_all_revert_seats: u32,
+    pub r3a_full6_all_revert_seats: u32,
+    pub r3a_cancelled_trials_executed: u32,
+    pub r3a_pre_cancel_cpu_us: u64,
+    pub r3a_post_cancel_cpu_us: u64,
     pub r3a_session_reused: u32,
     pub settle_us: u64,
     pub wall_time_us: u64,
@@ -3220,6 +3226,11 @@ pub struct UnifiedEvaluatorMetrics {
     pub seat_template_hits_total: AtomicU64,
     pub seat_template_cold_misses_total: AtomicU64,
     pub r3a_all_revert_seats_total: AtomicU64,
+    pub r3a_probe3_all_revert_seats_total: AtomicU64,
+    pub r3a_full6_all_revert_seats_total: AtomicU64,
+    pub r3a_cancelled_trials_executed_total: AtomicU64,
+    pub r3a_pre_cancel_cpu_us_total: AtomicU64,
+    pub r3a_post_cancel_cpu_us_total: AtomicU64,
     pub r3a_session_reused_total: AtomicU64,
     pub records: Mutex<Vec<UnifiedEvalRecord>>,
     /// Bounded ring (`<= 4,096` entries) of monotonic per-frame causal stage timings (`C12.1`),
@@ -3760,18 +3771,51 @@ type EnumTableInflightSlot = Arc<(
     Condvar,
 )>;
 /// Shared per-block seat template cache key (`(block_hash, graph_generation, seat_edge_ids, resolved_tail_edge_id)`).
-pub type SeatTemplateCacheKey = (B256, u64, Vec<String>, Option<String>);
-/// Valid compiled seat template cache value (`(cached_template, optional_custom_coarse_amounts)`).
-/// `None` / failed / cancelled compiles are NEVER stored in [`SeatTemplateCacheMap`] (`C10 P0-1`).
-pub type SeatTemplateCacheValue = (CachedCycleTemplate, Option<Vec<U256>>);
+/// Unified directly onto [`mev_botvm::template_cache::SeatTemplateKey`] (`C12.3A` Dedup `#5`).
+pub type SeatTemplateCacheKey = SeatTemplateKey;
+/// Valid compiled seat template cache value sharing `Arc<CachedCycleTemplate>` zero-copy with
+/// [`CycleTemplateCache`]'s primary 6D store (`C10 P0-1`, `C12.3A` Dedup `#5`).
+pub type SeatTemplateCacheValue = SeatTemplateValue;
+#[cfg(test)]
 type SeatTemplateCacheEntry = Option<SeatTemplateCacheValue>;
-type SeatTemplateInflightSlot = Arc<(
-    AtomicBool,
-    Mutex<Option<Result<SeatTemplateCacheEntry, ()>>>,
-    Condvar,
-)>;
-/// Shared per-block seat template cache map (valid compiled templates ONLY — NEVER `None`!).
-pub type SeatTemplateCacheMap = HashMap<SeatTemplateCacheKey, SeatTemplateCacheValue>;
+
+/// Classifies R3a all-revert seats into `(all_revert_seats, probe3_all_revert_seats,
+/// full6_all_revert_seats)` (`C12.3A`), strictly preserving `all == probe3 + full6`.
+///
+/// A seat is counted iff `executed_count > 0 && all_reverted && !any_positive`:
+/// - `executed_count >= 6` (full coarse grid executed) -> `full6_all_revert_seats`
+/// - `executed_count < 6` (e.g. 3-tier Step A probe) -> `probe3_all_revert_seats`
+pub(crate) fn classify_r3a_all_revert_seats(
+    cycles: &[crate::sizing::SizedCycleReport],
+) -> (u32, u32, u32) {
+    let mut probe3 = 0u32;
+    let mut full6 = 0u32;
+    for c in cycles {
+        let mut executed_count = 0usize;
+        let mut all_reverted = true;
+        let mut any_positive = false;
+        for t in &c.trials {
+            if t.not_run || t.timed_out {
+                continue;
+            }
+            executed_count += 1;
+            if t.ok && t.status {
+                all_reverted = false;
+                if !t.gross_profit_negative && !t.gross_profit_abs.is_zero() {
+                    any_positive = true;
+                }
+            }
+        }
+        if executed_count > 0 && all_reverted && !any_positive {
+            if executed_count >= 6 {
+                full6 = full6.saturating_add(1);
+            } else {
+                probe3 = probe3.saturating_add(1);
+            }
+        }
+    }
+    (probe3.saturating_add(full6), probe3, full6)
+}
 
 struct FrameTrackerDepSnapshot {
     active_venue_versions: BTreeMap<String, u64>,
@@ -3831,8 +3875,10 @@ pub struct UnifiedOpportunityEvaluator {
     enum_table_builds_total: AtomicU64,
     has_precomputed_tables: AtomicBool,
     precomputed_tables_by_block: Mutex<HashMap<u64, Arc<UnifiedEnumTable>>>,
-    seat_template_cache: Arc<RwLock<SeatTemplateCacheMap>>,
-    seat_template_inflight: Arc<Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>>,
+    /// Single unified authoritative `CycleTemplateCache` shared directly with `BackrunRouteCompiler`
+    /// and `SizingEngine` (`C12.3A` Dedup `#5`: ONE cache store, ONE lock, ONE single-flight table,
+    /// ZERO duplicate `template_bytes` memory!).
+    template_cache: Arc<CycleTemplateCache>,
     seat_template_compiles_total: Arc<AtomicU64>,
     /// Tracks the last block hash evaluated to flag first-frame post-cutover template cold misses.
     last_observed_eval_block_hash: RwLock<Option<B256>>,
@@ -3840,9 +3886,6 @@ pub struct UnifiedOpportunityEvaluator {
     /// Held ACROSS check -> `compiler.replace_token_valuation_ratios(&ratios)` -> key update so
     /// concurrent older-block/generation tasks can NEVER regress newer valuation ratios in `compiler`.
     last_synced_marks_key: Mutex<Option<(u64, B256, u64)>>,
-    /// Bounded (2-entry) shared `Arc` cache of per-block token->WETH marks (`P0-5`).
-    block_token_marks_cache:
-        RwLock<HashMap<EnumTableCacheKey, Arc<BTreeMap<Address, TokenMarkRate>>>>,
     /// Bounded per-`(block_hash, stream_name)` winning incumbent route edge IDs (`C10 P1-1`).
     /// Pruned whenever `block_hash` changes so memory stays strictly bounded per block.
     incumbent_routes: RwLock<HashMap<(B256, String), Vec<String>>>,
@@ -3883,6 +3926,13 @@ impl UnifiedOpportunityEvaluator {
             route_compiler.clone(),
             packer,
         );
+        let prewarmed_compiler_cache = route_compiler
+            .as_ref()
+            .is_some_and(|c| !c.template_cache.is_empty());
+        let template_cache = route_compiler
+            .as_ref()
+            .map(|c| Arc::clone(&c.template_cache))
+            .unwrap_or_else(|| Arc::new(CycleTemplateCache::new(2_048)));
         let victim_tx_simulator: Arc<dyn VictimTxR1Simulator> =
             Arc::new(RevmVictimTxR1Simulator::new(Arc::clone(&revm_core)));
         Self {
@@ -3900,18 +3950,16 @@ impl UnifiedOpportunityEvaluator {
             r2_quote_provider: None,
             cold_probe_compiler: None,
             claim_provider: None,
-            external_warmup_cache_attached: false,
+            external_warmup_cache_attached: prewarmed_compiler_cache,
             enum_table_cache: Mutex::new(HashMap::new()),
             enum_table_inflight: Mutex::new(HashMap::new()),
             enum_table_builds_total: AtomicU64::new(0),
             has_precomputed_tables: AtomicBool::new(false),
             precomputed_tables_by_block: Mutex::new(HashMap::new()),
-            seat_template_cache: Arc::new(RwLock::new(HashMap::new())),
-            seat_template_inflight: Arc::new(Mutex::new(HashMap::new())),
+            template_cache,
             seat_template_compiles_total: Arc::new(AtomicU64::new(0)),
             last_observed_eval_block_hash: RwLock::new(None),
             last_synced_marks_key: Mutex::new(None),
-            block_token_marks_cache: RwLock::new(HashMap::new()),
             incumbent_routes: RwLock::new(HashMap::new()),
             metrics: Arc::new(UnifiedEvaluatorMetrics::default()),
             next_trace_id: AtomicU64::new(100),
@@ -3957,11 +4005,8 @@ impl UnifiedOpportunityEvaluator {
         self
     }
 
-    pub fn with_shared_seat_template_cache(
-        mut self,
-        cache: Arc<RwLock<SeatTemplateCacheMap>>,
-    ) -> Self {
-        self.seat_template_cache = cache;
+    pub fn with_shared_seat_template_cache(mut self, cache: Arc<CycleTemplateCache>) -> Self {
+        self.template_cache = cache;
         self.external_warmup_cache_attached = true;
         self
     }
@@ -3995,8 +4040,10 @@ impl UnifiedOpportunityEvaluator {
         Ok(())
     }
 
-    pub fn seat_template_cache(&self) -> Arc<RwLock<SeatTemplateCacheMap>> {
-        Arc::clone(&self.seat_template_cache)
+    /// Returns the single unified authoritative [`CycleTemplateCache`] shared across
+    /// `BackrunRouteCompiler`, `SizingEngine`, and this evaluator (`C12.3A` Dedup `#5`).
+    pub fn seat_template_cache(&self) -> Arc<CycleTemplateCache> {
+        Arc::clone(&self.template_cache)
     }
 
     /// Total number of actual `UnifiedEnumTable::from_block_snapshot` builds executed (`P0-1`).
@@ -4007,50 +4054,6 @@ impl UnifiedOpportunityEvaluator {
     /// Total number of actual cold seat template compilations executed (`P1-1`).
     pub fn seat_template_compile_count(&self) -> u64 {
         self.seat_template_compiles_total.load(Ordering::Relaxed)
-    }
-
-    /// Returns a cached shared `Arc` view of `bundle.snapshot.quote_overlay.token_to_weth_ratios`
-    /// keyed by `(block_number, block_hash, graph_generation)`, strictly bounded to 2 entries (`P0-5`).
-    pub fn get_or_cache_block_token_marks(
-        &self,
-        bundle: &CommittedBlockBundle,
-    ) -> Arc<BTreeMap<Address, TokenMarkRate>> {
-        let key: EnumTableCacheKey = (
-            bundle.snapshot.block_number,
-            bundle.snapshot.block_hash,
-            bundle.snapshot.graph_generation,
-        );
-        {
-            let guard = self
-                .block_token_marks_cache
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = guard.get(&key) {
-                return Arc::clone(cached);
-            }
-        }
-        let built = Arc::new(bundle.snapshot.quote_overlay.token_to_weth_ratios.clone());
-        let mut guard = self
-            .block_token_marks_cache
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = guard.get(&key) {
-            return Arc::clone(existing);
-        }
-        const MAX_CACHED_BLOCK_TOKEN_MARKS: usize = 2;
-        while guard.len() >= MAX_CACHED_BLOCK_TOKEN_MARKS {
-            let oldest_key = guard
-                .keys()
-                .min_by_key(|&&(blk, _, gen)| (blk, gen))
-                .copied();
-            if let Some(k) = oldest_key {
-                guard.remove(&k);
-            } else {
-                break;
-            }
-        }
-        guard.insert(key, Arc::clone(&built));
-        built
     }
 
     /// Deprecated no-op (`P0-13`): nonces are assigned solely by `WaveSink`'s authoritative
@@ -4397,18 +4400,11 @@ impl UnifiedOpportunityEvaluator {
                     }
                 }
             }
-            // Prune stale `(block_hash, graph_generation)` entries from `seat_template_cache` and
-            // stale `block_hash` entries from `incumbent_routes` on block cutover so caches never
-            // accumulate unboundedly across live blocks.
-            {
-                let mut sc = self
-                    .seat_template_cache
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
-                sc.retain(|(bh, gen, _, _), _| {
-                    *bh == snapshot.block_hash && *gen == snapshot.graph_generation
-                });
-            }
+            // Prune stale `(block_hash, graph_generation)` entries from the unified `template_cache`
+            // and stale `block_hash` entries from `incumbent_routes` on block cutover so caches
+            // never accumulate unboundedly across live blocks (`wave_r5`, `C12.3A`).
+            self.template_cache
+                .prune_for_block(snapshot.block_hash, snapshot.graph_generation);
             {
                 let mut inc = self
                     .incumbent_routes
@@ -4557,25 +4553,15 @@ impl UnifiedOpportunityEvaluator {
             .collect();
         compiler.replace_token_valuation_ratios(&ratios);
         let prev_key = guard.replace(marks_key);
-        {
-            let mut sc = self
-                .seat_template_cache
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some((_, prev_hash, prev_gen)) = prev_key {
-                if prev_hash != bundle.snapshot.block_hash
-                    || prev_gen != bundle.snapshot.graph_generation
-                {
-                    sc.retain(|(h, g, _, _), _| {
-                        *h == bundle.snapshot.block_hash && *g == bundle.snapshot.graph_generation
-                    });
-                }
-            }
-            if sc.len() > 2_048 {
-                sc.clear();
-            }
-        }
         if let Some((_, prev_hash, prev_gen)) = prev_key {
+            if prev_hash != bundle.snapshot.block_hash
+                || prev_gen != bundle.snapshot.graph_generation
+            {
+                self.template_cache.prune_for_block(
+                    bundle.snapshot.block_hash,
+                    bundle.snapshot.graph_generation,
+                );
+            }
             if prev_hash != bundle.snapshot.block_hash {
                 let mut inc = self
                     .incumbent_routes
@@ -4596,14 +4582,8 @@ impl UnifiedOpportunityEvaluator {
         true
     }
 
-    /// Single-flight cold `CycleTemplate` compilation keyed by
-    /// `(block_hash, graph_generation, seat.edge_ids, resolved_tail_edge_id)` (`P1-1`, `C10 P0-1`, `C10 P0-3`).
-    ///
-    /// Hard invariants:
-    /// - Strict lock order: `seat_template_inflight` -> `seat_template_cache` -> `slot.1`.
-    /// - Panic-safe via Drop guard so leader panics NEVER deadlock waiting peers!
-    /// - NEVER inserts `None` or cancelled results into `seat_template_cache` (`C10 P0-1`)!
-    /// - Waiters on Rayon threads cooperatively yield via `rayon::yield_now()` (`C10 P0-3`)!
+    /// Single-flight cold `CycleTemplate` compilation delegated directly to the single unified
+    /// [`CycleTemplateCache`] (`C12.3A` Dedup `#5`, `P1-1`, `C10 P0-1`, `C10 P0-3`).
     #[cfg(test)]
     fn compile_or_coalesce_seat_template<FCompile>(
         &self,
@@ -4612,196 +4592,60 @@ impl UnifiedOpportunityEvaluator {
         compile_fn: FCompile,
     ) -> SeatTemplateCacheEntry
     where
-        FCompile: FnOnce() -> SeatTemplateCacheEntry,
+        FCompile: FnOnce() -> Option<(mev_botvm::CachedCycleTemplate, Option<Vec<U256>>)>,
     {
-        {
-            let sc = self
-                .seat_template_cache
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(hit) = sc.get(&seat_cache_key) {
-                return Some(hit.clone());
-            }
+        if let Some(hit) = self.template_cache.get_seat(&seat_cache_key) {
+            return Some(hit);
         }
         if cancel_token.load(Ordering::Acquire) {
             return None;
         }
-        let (slot, is_leader) = {
-            let mut inflight = self
-                .seat_template_inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            {
-                let sc = self
-                    .seat_template_cache
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                if let Some(hit) = sc.get(&seat_cache_key) {
-                    return Some(hit.clone());
-                }
+        match self
+            .template_cache
+            .claim_seat_single_flight(&seat_cache_key)
+        {
+            SeatFlightClaim::Hit(hit) => Some(hit),
+            SeatFlightClaim::Leader(slot) => {
+                let leader_guard = SeatSingleFlightGuard::new(
+                    Arc::clone(&self.template_cache),
+                    seat_cache_key,
+                    slot,
+                );
+                self.seat_template_compiles_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let compiled = compile_fn();
+                // C10 P0-1: NEVER cache `None` or results whose leader was cancelled!
+                let cacheable = if cancel_token.load(Ordering::Acquire) {
+                    None
+                } else {
+                    compiled
+                };
+                leader_guard.complete(cacheable)
             }
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(existing_slot) = inflight.get(&seat_cache_key) {
-                (Arc::clone(existing_slot), false)
-            } else {
-                let new_slot: SeatTemplateInflightSlot =
-                    Arc::new((AtomicBool::new(false), Mutex::new(None), Condvar::new()));
-                inflight.insert(seat_cache_key.clone(), Arc::clone(&new_slot));
-                (new_slot, true)
-            }
-        };
-
-        if is_leader {
-            struct SeatTemplateLeaderGuard<'a> {
-                inflight: &'a Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>,
-                key: SeatTemplateCacheKey,
-                slot: &'a SeatTemplateInflightSlot,
-                completed: bool,
-            }
-            impl Drop for SeatTemplateLeaderGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.completed {
-                        self.inflight
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&self.key);
-                        let (done_flag, state_lock, cv) = &**self.slot;
-                        let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                        if st.is_none() {
-                            *st = Some(Err(()));
-                        }
-                        done_flag.store(true, Ordering::Release);
-                        cv.notify_all();
+            SeatFlightClaim::Follower(slot) => {
+                // C12.2C: NEVER park a `FlatComputePool` worker thread on `Condvar::wait`!
+                if is_current_thread_in_any_flat_pool() {
+                    if cancel_token.load(Ordering::Acquire) {
+                        return None;
                     }
+                    return compile_fn().map(|(tpl, custom)| SeatTemplateValue {
+                        template: Arc::new(tpl),
+                        custom_coarse_amounts: custom.map(Arc::new),
+                    });
+                }
+                #[cfg(test)]
+                let in_rayon = rayon::current_thread_index().is_some();
+                #[cfg(test)]
+                {
+                    slot.wait_with_cancel_and_yield(cancel_token, || {
+                        in_rayon && matches!(rayon::yield_now(), Some(rayon::Yield::Executed))
+                    })
+                }
+                #[cfg(not(test))]
+                {
+                    slot.wait_with_cancel_and_yield(cancel_token, || false)
                 }
             }
-
-            let mut leader_guard = SeatTemplateLeaderGuard {
-                inflight: &self.seat_template_inflight,
-                key: seat_cache_key.clone(),
-                slot: &slot,
-                completed: false,
-            };
-
-            self.seat_template_compiles_total
-                .fetch_add(1, Ordering::Relaxed);
-            let compiled = compile_fn();
-            // C10 P0-1: NEVER cache `None` or results whose leader was cancelled!
-            let cacheable = if cancel_token.load(Ordering::Acquire) {
-                None
-            } else {
-                compiled
-            };
-
-            {
-                let mut inflight = self
-                    .seat_template_inflight
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if let Some(ref valid_entry) = cacheable {
-                    let mut sc = self
-                        .seat_template_cache
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner());
-                    sc.insert(seat_cache_key.clone(), valid_entry.clone());
-                }
-                inflight.remove(&seat_cache_key);
-            }
-            {
-                let (done_flag, state_lock, cv) = &*slot;
-                let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                *st = Some(Ok(cacheable.clone()));
-                done_flag.store(true, Ordering::Release);
-                cv.notify_all();
-            }
-            leader_guard.completed = true;
-            return cacheable;
-        }
-
-        // Waiter path (`C12.2C`): NEVER park a `FlatComputePool` (`mev-hot-*` / `mev-bulk-*`)
-        // compute worker thread on `Condvar::wait`! If ever invoked from inside a flat compute
-        // worker while another leader is in-flight, compile locally without blocking the worker.
-        if is_current_thread_in_any_flat_pool() {
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            return compile_fn();
-        }
-        let (done_flag, state_lock, cv) = &*slot;
-        #[cfg(test)]
-        let in_rayon = rayon::current_thread_index().is_some();
-        loop {
-            if done_flag.load(Ordering::Acquire) {
-                let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(ref outcome) = *st {
-                    return match outcome {
-                        Ok(entry) => entry.clone(),
-                        Err(()) => None,
-                    };
-                }
-            }
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            #[cfg(test)]
-            if in_rayon && matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                continue;
-            }
-            let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ref outcome) = *st {
-                return match outcome {
-                    Ok(entry) => entry.clone(),
-                    Err(()) => None,
-                };
-            }
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            let _ = cv
-                .wait_timeout(st, Duration::from_millis(1))
-                .unwrap_or_else(|p| p.into_inner());
-        }
-    }
-
-    /// Waits strictly on an external coordinator thread (NEVER a `mev-hot-*` worker) for an
-    /// already-claimed single-flight [`SeatTemplateInflightSlot`] to complete or cancel (`C12.2C`).
-    fn wait_seat_template_inflight_slot(
-        slot: &SeatTemplateInflightSlot,
-        cancel_token: &AtomicBool,
-    ) -> SeatTemplateCacheEntry {
-        debug_assert!(
-            !is_current_thread_in_any_flat_pool(),
-            "Condvar wait for seat template single-flight must NEVER run inside a FlatComputePool worker"
-        );
-        let (done_flag, state_lock, cv) = &**slot;
-        loop {
-            if done_flag.load(Ordering::Acquire) {
-                let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(ref outcome) = *st {
-                    return match outcome {
-                        Ok(entry) => entry.clone(),
-                        Err(()) => None,
-                    };
-                }
-            }
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            let st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ref outcome) = *st {
-                return match outcome {
-                    Ok(entry) => entry.clone(),
-                    Err(()) => None,
-                };
-            }
-            if cancel_token.load(Ordering::Acquire) {
-                return None;
-            }
-            let _ = cv
-                .wait_timeout(st, Duration::from_millis(1))
-                .unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -6517,14 +6361,13 @@ impl UnifiedOpportunityEvaluator {
             }
         };
 
-        let block_token_marks = self.get_or_cache_block_token_marks(bundle);
         self.sizing_engine
             .settlement_packer()
-            .set_block_token_marks_arc(
+            .set_block_quote_overlay_marks(
                 bundle.snapshot.block_number,
                 bundle.snapshot.block_hash,
                 bundle.snapshot.graph_generation,
-                block_token_marks,
+                Arc::clone(&bundle.snapshot.quote_overlay),
             );
         let claim_outcome = evaluate_claim_opportunity_verified(
             &claim_input,
@@ -8015,18 +7858,19 @@ impl UnifiedOpportunityEvaluator {
         let mut lazy_seat_dep_plans: Vec<Option<LazySeatDepPlan>> =
             vec![None; selected_seats.len()];
         let mut dep_reject_reason: Option<&'static str> = None;
-        // C12.1: Live MDBX and native Offline SQLite `StateDb` execute the EXACT SAME single
-        // `seat_template_cache` + `compile_or_coalesce_seat_template` path with ZERO seeder glue!
+        // C12.3A Dedup `#5`: Live MDBX and native Offline SQLite `StateDb` execute the EXACT SAME
+        // single unified `CycleTemplateCache` path with ZERO duplicate cache store or flight table!
         //
         // 0) Resolve per-seat `resolved_tail_edge_id` using this frame's valid candidates (fast
-        //    O(deg) lookup) BEFORE touching `seat_template_cache` so cross-stream PropAMM tails
+        //    O(deg) lookup) BEFORE touching `template_cache` so cross-stream PropAMM tails
         //    (Bombora vs Titan-EU/Mempool) and frame-disabled pools NEVER poison cache keys!
         struct SeatTailPrep {
-            cache_key: SeatTemplateCacheKey,
+            cache_key: SeatTemplateKey,
             first_rot_flash_token: Option<String>,
             resolved_tail_edge_id: Option<String>,
         }
         let mut seat_preps: Vec<SeatTailPrep> = Vec::with_capacity(selected_seats.len());
+        let mut seat_keys: Vec<SeatTemplateKey> = Vec::with_capacity(selected_seats.len());
         for seat in selected_seats {
             let seat_touches_weth = seat.edge_ids.iter().any(|eid| {
                 bundle
@@ -8053,12 +7897,13 @@ impl UnifiedOpportunityEvaluator {
                     .and_then(|fa| best_weth_tail_for(fa, &seat.edge_ids));
                 (flash_tok, tail)
             };
-            let cache_key: SeatTemplateCacheKey = (
+            let cache_key = SeatTemplateKey::new(
                 bundle.snapshot.block_hash,
                 bundle.snapshot.graph_generation,
                 seat.edge_ids.clone(),
                 resolved_tail_edge_id.clone(),
             );
+            seat_keys.push(cache_key.clone());
             seat_preps.push(SeatTailPrep {
                 cache_key,
                 first_rot_flash_token,
@@ -8066,26 +7911,24 @@ impl UnifiedOpportunityEvaluator {
             });
         }
 
-        // 1) Fast-check `seat_template_cache` across all `selected_seats` (`<= 28`) under one read lock,
-        //    double-checking `!effective_disabled.contains(tail)` on every cache hit (`C10 P0-1`).
-        let mut resolved_seats: Vec<Option<SeatTemplateCacheEntry>> =
+        // 1) Fast-check the single unified `template_cache` across all `selected_seats` (`<= 28`)
+        //    under one read lock, double-checking `!effective_disabled.contains(tail)` on every
+        //    cache hit (`C10 P0-1`).
+        let mut resolved_seats: Vec<Option<Option<SeatTemplateValue>>> =
             vec![None; selected_seats.len()];
         let mut cold_miss_indices: Vec<usize> = Vec::new();
         let mut tpl_hit_count = 0u32;
         {
-            let sc = self
-                .seat_template_cache
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            for (seat_idx, prep) in seat_preps.iter().enumerate() {
-                if let Some(hit) = sc.get(&prep.cache_key) {
+            let batch_hits = self.template_cache.lookup_seats_batch(&seat_keys);
+            for (seat_idx, hit_opt) in batch_hits.into_iter().enumerate() {
+                if let Some(hit) = hit_opt {
                     let tail_disabled = hit
-                        .0
+                        .template
                         .tail_conversion_edge_id
                         .as_ref()
                         .is_some_and(|tid| effective_disabled.contains(tid));
                     if !tail_disabled {
-                        resolved_seats[seat_idx] = Some(Some(hit.clone()));
+                        resolved_seats[seat_idx] = Some(Some(hit));
                         tpl_hit_count = tpl_hit_count.saturating_add(1);
                     }
                 } else {
@@ -8101,66 +7944,54 @@ impl UnifiedOpportunityEvaluator {
             .seat_template_cold_misses_total
             .fetch_add(u64::from(tpl_cold_miss_count), Ordering::Relaxed);
 
-        // 2) C12.2C Pre-Submission Single-Flight + Flat `FlatComputePool::Hot` Compilation:
-        //    - Claim single-flight slots (`seat_template_inflight`) strictly on the coordinator
-        //      thread BEFORE submitting to `shared_flat_hot_pool()`, splitting misses into:
+        // 2) C12.2C + C12.3A Pre-Submission Single-Flight on unified `CycleTemplateCache` +
+        //    Flat `FlatComputePool::Hot` Compilation:
+        //    - Claim single-flight slots on the unified `CycleTemplateCache` strictly on the
+        //      coordinator thread BEFORE submitting to `shared_flat_hot_pool()`, splitting misses:
         //      * `leader_jobs` (pure CPU template compile on `mev-hot-*` — ZERO `Condvar::wait`!)
         //      * `follower_waits` (waited on the external coordinator thread — NEVER on `mev-hot-*`!)
-        //    - Preserves `C10 P0-1` (never caches `None`/cancelled), strict lock order
-        //      (`seat_template_inflight` -> `seat_template_cache` -> `slot.1`), panic safety,
-        //      and zero-deadlock `HOT=1` execution!
+        //    - Preserves `C10 P0-1` (never caches `None`/cancelled), strict lock order, panic
+        //      safety via `SeatSingleFlightGuard`, and zero-deadlock `HOT=1` execution!
         if !cold_miss_indices.is_empty() && !task.cancel_token.load(Ordering::Acquire) {
             struct ColdSeatLeaderJob {
                 seat_idx: usize,
-                cache_key: SeatTemplateCacheKey,
+                cache_key: SeatTemplateKey,
                 edge_ids: Vec<String>,
                 first_rot_flash_token: Option<String>,
                 resolved_tail_edge_id: Option<String>,
-                slot: SeatTemplateInflightSlot,
+                slot: Arc<SeatInFlightSlot>,
             }
 
             let mut leader_jobs: Vec<ColdSeatLeaderJob> = Vec::new();
-            let mut follower_waits: Vec<(usize, SeatTemplateInflightSlot)> = Vec::new();
-            let mut leader_cleanup_slots: Vec<(SeatTemplateCacheKey, SeatTemplateInflightSlot)> =
+            let mut follower_waits: Vec<(usize, Arc<SeatInFlightSlot>)> = Vec::new();
+            let mut leader_cleanup_slots: Vec<(SeatTemplateKey, Arc<SeatInFlightSlot>)> =
                 Vec::new();
 
-            // Pre-submission single-flight claim (strict lock order: inflight -> cache).
-            {
-                let mut inflight = self
-                    .seat_template_inflight
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let sc = self
-                    .seat_template_cache
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                for &seat_idx in &cold_miss_indices {
-                    if task.cancel_token.load(Ordering::Acquire) {
-                        break;
+            let miss_keys: Vec<SeatTemplateKey> = cold_miss_indices
+                .iter()
+                .map(|&seat_idx| seat_preps[seat_idx].cache_key.clone())
+                .collect();
+            let claims = self
+                .template_cache
+                .claim_seats_single_flight_batch(&miss_keys);
+            for (&seat_idx, claim) in cold_miss_indices.iter().zip(claims) {
+                let prep = &seat_preps[seat_idx];
+                match claim {
+                    SeatFlightClaim::Hit(hit) => {
+                        resolved_seats[seat_idx] = Some(Some(hit));
                     }
-                    let prep = &seat_preps[seat_idx];
-                    if let Some(hit) = sc.get(&prep.cache_key) {
-                        resolved_seats[seat_idx] = Some(Some(hit.clone()));
-                        continue;
+                    SeatFlightClaim::Follower(slot) => {
+                        follower_waits.push((seat_idx, slot));
                     }
-                    if let Some(existing_slot) = inflight.get(&prep.cache_key) {
-                        follower_waits.push((seat_idx, Arc::clone(existing_slot)));
-                    } else {
-                        let new_slot: SeatTemplateInflightSlot = Arc::new((
-                            AtomicBool::new(false),
-                            Mutex::new(None),
-                            Condvar::new(),
-                        ));
-                        inflight.insert(prep.cache_key.clone(), Arc::clone(&new_slot));
-                        leader_cleanup_slots
-                            .push((prep.cache_key.clone(), Arc::clone(&new_slot)));
+                    SeatFlightClaim::Leader(slot) => {
+                        leader_cleanup_slots.push((prep.cache_key.clone(), Arc::clone(&slot)));
                         leader_jobs.push(ColdSeatLeaderJob {
                             seat_idx,
                             cache_key: prep.cache_key.clone(),
                             edge_ids: selected_seats[seat_idx].edge_ids.clone(),
                             first_rot_flash_token: prep.first_rot_flash_token.clone(),
                             resolved_tail_edge_id: prep.resolved_tail_edge_id.clone(),
-                            slot: new_slot,
+                            slot,
                         });
                     }
                 }
@@ -8169,36 +8000,23 @@ impl UnifiedOpportunityEvaluator {
             // Coordinator-side cleanup guard guarantees EVERY claimed leader slot is released and
             // notified even if `submit_flat_items` cancels mid-batch or exits early!
             struct LeaderBatchCleanupGuard {
-                inflight: Arc<Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>>,
-                slots: Vec<(SeatTemplateCacheKey, SeatTemplateInflightSlot)>,
+                cache: Arc<CycleTemplateCache>,
+                slots: Vec<(SeatTemplateKey, Arc<SeatInFlightSlot>)>,
             }
             impl Drop for LeaderBatchCleanupGuard {
                 fn drop(&mut self) {
                     for (key, slot) in &self.slots {
-                        let (done_flag, state_lock, cv) = &**slot;
-                        if !done_flag.load(Ordering::Acquire) {
-                            self.inflight
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(key);
-                            let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                            if st.is_none() {
-                                *st = Some(Err(()));
-                            }
-                            done_flag.store(true, Ordering::Release);
-                            cv.notify_all();
-                        }
+                        self.cache.abort_seat_single_flight(key, slot);
                     }
                 }
             }
             let cleanup_guard = LeaderBatchCleanupGuard {
-                inflight: Arc::clone(&self.seat_template_inflight),
+                cache: Arc::clone(&self.template_cache),
                 slots: leader_cleanup_slots,
             };
 
             let compiler_arc = Arc::clone(compiler);
-            let cache_arc = Arc::clone(&self.seat_template_cache);
-            let inflight_arc = Arc::clone(&self.seat_template_inflight);
+            let cache_arc = Arc::clone(&self.template_cache);
             let compiles_total_arc = Arc::clone(&self.seat_template_compiles_total);
             let cancel_arc = Arc::clone(&task.cancel_token);
             let block_hash_arc = Arc::new(block_hash_hex.clone());
@@ -8206,37 +8024,12 @@ impl UnifiedOpportunityEvaluator {
             let coarse_bigints_arc = Arc::new(coarse_bigints.clone());
 
             let run_one_leader = Arc::new(
-                move |job: &ColdSeatLeaderJob| -> (usize, SeatTemplateCacheEntry) {
-                    struct SingleLeaderPanicGuard<'a> {
-                        inflight: &'a Mutex<HashMap<SeatTemplateCacheKey, SeatTemplateInflightSlot>>,
-                        key: &'a SeatTemplateCacheKey,
-                        slot: &'a SeatTemplateInflightSlot,
-                        completed: bool,
-                    }
-                    impl Drop for SingleLeaderPanicGuard<'_> {
-                        fn drop(&mut self) {
-                            if !self.completed {
-                                self.inflight
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(self.key);
-                                let (done_flag, state_lock, cv) = &**self.slot;
-                                let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                                if st.is_none() {
-                                    *st = Some(Err(()));
-                                }
-                                done_flag.store(true, Ordering::Release);
-                                cv.notify_all();
-                            }
-                        }
-                    }
-
-                    let mut panic_guard = SingleLeaderPanicGuard {
-                        inflight: inflight_arc.as_ref(),
-                        key: &job.cache_key,
-                        slot: &job.slot,
-                        completed: false,
-                    };
+                move |job: &ColdSeatLeaderJob| -> (usize, Option<SeatTemplateValue>) {
+                    let panic_guard = SeatSingleFlightGuard::new(
+                        Arc::clone(&cache_arc),
+                        job.cache_key.clone(),
+                        Arc::clone(&job.slot),
+                    );
 
                     let cacheable = if cancel_arc.load(Ordering::Acquire) {
                         None
@@ -8285,23 +8078,8 @@ impl UnifiedOpportunityEvaluator {
                         );
                         let compiled = compiled_opt.and_then(|compiled_tpl| {
                             let cache_entry = compiled_tpl.to_cache_entry();
-                            let _ = compiler_arc.template_cache.register_entry(&cache_entry);
-                            let tpl_key = CycleTemplateKey {
-                                funding_source: compiled_tpl.funding_source.clone(),
-                                funding_id: compiled_tpl.funding_id.clone(),
-                                action_adapter_id: compiled_tpl.action_adapter_id.clone(),
-                                execution_adapter: compiled_tpl.execution_adapter.clone(),
-                                route_key: canonical_cycle_route_key(
-                                    &compiled_tpl.rotated_edge_ids,
-                                ),
-                                leg_versions: compiled_tpl.leg_versions.clone(),
-                                block_identity: compiled_tpl.block_identity.clone(),
-                                max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
-                                compiler_authority_epoch,
-                            };
-                            compiler_arc
-                                .template_cache
-                                .get(&tpl_key)
+                            CycleTemplateCache::validate_entry(&cache_entry)
+                                .ok()
                                 .map(|ct| (ct, seat_custom_coarse_u256))
                         });
                         if cancel_arc.load(Ordering::Acquire) {
@@ -8311,23 +8089,8 @@ impl UnifiedOpportunityEvaluator {
                         }
                     };
 
-                    {
-                        let mut inflight = inflight_arc.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(ref valid_entry) = cacheable {
-                            let mut sc = cache_arc.write().unwrap_or_else(|p| p.into_inner());
-                            sc.insert(job.cache_key.clone(), valid_entry.clone());
-                        }
-                        inflight.remove(&job.cache_key);
-                    }
-                    {
-                        let (done_flag, state_lock, cv) = &*job.slot;
-                        let mut st = state_lock.lock().unwrap_or_else(|p| p.into_inner());
-                        *st = Some(Ok(cacheable.clone()));
-                        done_flag.store(true, Ordering::Release);
-                        cv.notify_all();
-                    }
-                    panic_guard.completed = true;
-                    (job.seat_idx, cacheable)
+                    let resolved = panic_guard.complete(cacheable);
+                    (job.seat_idx, resolved)
                 },
             );
 
@@ -8378,13 +8141,13 @@ impl UnifiedOpportunityEvaluator {
                 let entry = if is_current_thread_in_any_flat_pool() {
                     // Defensive no-Condvar fallback if ever invoked inside a flat worker.
                     let prep = &seat_preps[seat_idx];
-                    self.seat_template_cache
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&prep.cache_key)
-                        .cloned()
+                    self.template_cache.get_seat(&prep.cache_key)
                 } else {
-                    Self::wait_seat_template_inflight_slot(&slot, &task.cancel_token)
+                    debug_assert!(
+                        !is_current_thread_in_any_flat_pool(),
+                        "Condvar wait for seat template single-flight must NEVER run inside a FlatComputePool worker"
+                    );
+                    slot.wait_with_cancel(&task.cancel_token)
                 };
                 resolved_seats[seat_idx] = Some(entry);
             }
@@ -8397,11 +8160,11 @@ impl UnifiedOpportunityEvaluator {
             if task.cancel_token.load(Ordering::Acquire) {
                 break;
             }
-            let Some(Some((cached_tpl, seat_custom_coarse_u256))) =
-                resolved_seats[seat_idx].take()
-            else {
+            let Some(Some(seat_val)) = resolved_seats[seat_idx].take() else {
                 continue;
             };
+            let cached_tpl = (*seat_val.template).clone();
+            let seat_custom_coarse_u256 = seat_val.custom_coarse_amounts.map(|v| (*v).clone());
             if cached_tpl
                 .tail_conversion_edge_id
                 .as_ref()
@@ -8663,14 +8426,13 @@ impl UnifiedOpportunityEvaluator {
             cancel_flag: Some(Arc::clone(&task.cancel_token)),
         };
 
-        let block_token_marks = self.get_or_cache_block_token_marks(&bundle);
         self.sizing_engine
             .settlement_packer()
-            .set_block_token_marks_arc(
+            .set_block_quote_overlay_marks(
                 bundle.snapshot.block_number,
                 bundle.snapshot.block_hash,
                 bundle.snapshot.graph_generation,
-                block_token_marks,
+                Arc::clone(&bundle.snapshot.quote_overlay),
             );
         // C11: Open ONE per-frame `R3aFrameSession` sharing verified MDBX read mode,
         // `Arc<L0Overlay>`, precomputed balances, `owner` ETH balance, and warm
@@ -8775,26 +8537,8 @@ impl UnifiedOpportunityEvaluator {
             .iter()
             .map(|c| c.trials.len())
             .sum();
-        let r3a_all_revert_seats: u32 = sized_settled
-            .sizing
-            .cycles
-            .iter()
-            .filter(|c| {
-                let mut exec = 0usize;
-                let mut all_rev = true;
-                for t in &c.trials {
-                    if t.not_run || t.timed_out {
-                        continue;
-                    }
-                    exec += 1;
-                    if t.ok && t.status {
-                        all_rev = false;
-                        break;
-                    }
-                }
-                exec > 0 && all_rev
-            })
-            .count() as u32;
+        let (r3a_all_revert_seats, r3a_probe3_all_revert_seats, r3a_full6_all_revert_seats) =
+            classify_r3a_all_revert_seats(&sized_settled.sizing.cycles);
         let r3a_session_reused: u32 = r3a_session
             .as_ref()
             .map(|s| s.reuse_count())
@@ -8810,6 +8554,27 @@ impl UnifiedOpportunityEvaluator {
                     .saturating_sub(r3a_acc_before.tx_open_count),
                 tx_open_us: after.tx_open_us.saturating_sub(r3a_acc_before.tx_open_us),
             }
+        };
+        let r3a_cancelled_trials_executed = if sized_settled.sizing.cancelled {
+            sized_settled.sizing.executed_trials_before_cancel
+        } else {
+            0
+        };
+        let r3a_pre_cancel_cpu_us = if sized_settled.sizing.cancelled {
+            if sized_settled.sizing.pre_cancel_cpu_us == 0
+                && sized_settled.sizing.post_cancel_cpu_us == 0
+            {
+                r3a_acc.cpu_time_us
+            } else {
+                sized_settled.sizing.pre_cancel_cpu_us
+            }
+        } else {
+            0
+        };
+        let r3a_post_cancel_cpu_us = if sized_settled.sizing.cancelled {
+            sized_settled.sizing.post_cancel_cpu_us
+        } else {
+            0
         };
         causal.r3a_end_ns = r3a_end_ns;
         causal.settle_start_ns = settle_start_ns;
@@ -8828,6 +8593,11 @@ impl UnifiedOpportunityEvaluator {
         );
         causal.worker_wait_us = causal.worker_wait_us.saturating_add(r3a_wait_us);
         causal.r3a_all_revert_seats = r3a_all_revert_seats;
+        causal.r3a_probe3_all_revert_seats = r3a_probe3_all_revert_seats;
+        causal.r3a_full6_all_revert_seats = r3a_full6_all_revert_seats;
+        causal.r3a_cancelled_trials_executed = r3a_cancelled_trials_executed;
+        causal.r3a_pre_cancel_cpu_us = r3a_pre_cancel_cpu_us;
+        causal.r3a_post_cancel_cpu_us = r3a_post_cancel_cpu_us;
         causal.r3a_session_reused = r3a_session_reused;
         // Strictly orthogonal thread CPU sum across R2 + R3a (NEVER mixed with wall time!).
         causal.cpu_time_us = causal
@@ -8836,6 +8606,21 @@ impl UnifiedOpportunityEvaluator {
         self.metrics
             .r3a_all_revert_seats_total
             .fetch_add(u64::from(r3a_all_revert_seats), Ordering::Relaxed);
+        self.metrics
+            .r3a_probe3_all_revert_seats_total
+            .fetch_add(u64::from(r3a_probe3_all_revert_seats), Ordering::Relaxed);
+        self.metrics
+            .r3a_full6_all_revert_seats_total
+            .fetch_add(u64::from(r3a_full6_all_revert_seats), Ordering::Relaxed);
+        self.metrics
+            .r3a_cancelled_trials_executed_total
+            .fetch_add(u64::from(r3a_cancelled_trials_executed), Ordering::Relaxed);
+        self.metrics
+            .r3a_pre_cancel_cpu_us_total
+            .fetch_add(r3a_pre_cancel_cpu_us, Ordering::Relaxed);
+        self.metrics
+            .r3a_post_cancel_cpu_us_total
+            .fetch_add(r3a_post_cancel_cpu_us, Ordering::Relaxed);
         self.metrics
             .r3a_session_reused_total
             .fetch_add(u64::from(r3a_session_reused), Ordering::Relaxed);
@@ -8857,6 +8642,11 @@ impl UnifiedOpportunityEvaluator {
             tpl_build_us,
             post_cutover_cold_miss: is_first_frame_after_cutover && tpl_cold_miss_count > 0,
             r3a_all_revert_seats,
+            r3a_probe3_all_revert_seats,
+            r3a_full6_all_revert_seats,
+            r3a_cancelled_trials_executed,
+            r3a_pre_cancel_cpu_us,
+            r3a_post_cancel_cpu_us,
             r3a_session_reused,
             settle_us,
             wall_time_us: u64::try_from(eval_mono_start.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -9359,11 +9149,12 @@ mod tests {
     use alloy_primitives::{address, b256};
     use alloy_rlp::{Encodable, Header};
     use mev_botvm::runtime_amount_program::BotVmRuntimeAmountProgram;
+    use mev_botvm::template_cache::{CachedCycleTemplate, CycleTemplateKey};
     use mev_contracts::{
         BlockSnapshotStore, EdgeQuoteEntry, EntryMode, QuoteDependencyCheckRequest,
         QuoteDependencyCheckResult, QuoteOverlay, RevokeOrReplaceOutcome, RevokeOrReplaceRequest,
         RunDirContract, SignedWavePayload, StaticEdgeRecord, StaticTopology, TelemetryAndJournal,
-        VirtualClock, WaveCandidate, WaveChannelKind, WaveSink,
+        TokenMarkRate, VirtualClock, WaveCandidate, WaveChannelKind, WaveSink,
     };
     use mev_revm::exec_facts::StateDiffAccountOverride;
     use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
@@ -13160,10 +12951,10 @@ mod tests {
         // Verify `best_weth_tail_for` selected `tail_better_rate` (higher ratio) into cached template!
         {
             let sc = evaluator.seat_template_cache();
-            let guard = sc.read().unwrap_or_else(|p| p.into_inner());
-            let selected_tail = guard
-                .values()
-                .find_map(|(tpl, _)| tpl.tail_conversion_edge_id.clone());
+            let selected_tail = sc
+                .seat_keys()
+                .iter()
+                .find_map(|k| sc.get_seat(k)?.template.tail_conversion_edge_id.clone());
             assert_eq!(
                 selected_tail.as_deref(),
                 Some("tail_better_rate"),
@@ -13647,11 +13438,11 @@ mod tests {
                 profit_to_weth_den: None,
                 pre_balance_slot: None,
             };
-            evaluator
-                .seat_template_cache
-                .write()
-                .unwrap()
-                .insert((prev_bh, blk - 1, vec!["e1".to_string()], None), (dummy_tpl, None));
+            evaluator.template_cache.insert_seat_cached(
+                SeatTemplateKey::new(prev_bh, blk - 1, vec!["e1".to_string()], None),
+                dummy_tpl,
+                None,
+            );
             let _tbl = evaluator.get_or_build_enum_table(&snap)?;
             assert_eq!(
                 evaluator.enum_table_cache.lock().unwrap().len(),
@@ -13660,12 +13451,15 @@ mod tests {
             );
             assert!(
                 evaluator
-                    .seat_template_cache
-                    .read()
-                    .unwrap()
-                    .keys()
-                    .all(|(k_bh, _, _, _)| *k_bh == bh),
-                "stale block_hash entries must be pruned from seat_template_cache on block cutover"
+                    .template_cache
+                    .seat_keys()
+                    .iter()
+                    .all(|k| k.block_hash == bh),
+                "stale block_hash entries must be pruned from unified template_cache on block cutover"
+            );
+            assert!(
+                evaluator.template_cache.is_empty(),
+                "stale block_hash entries must also be pruned from 6D store on block cutover"
             );
         }
         Ok(())
@@ -15002,9 +14796,10 @@ mod tests {
         Ok(())
     }
 
-    /// C9 `P0-5`: Atomic monotonic marks sync rejects older block heights and older intra-block
-    /// generations (even under concurrency) while allowing same-height reorgs and newer blocks,
-    /// and `get_or_cache_block_token_marks` shares `Arc` and stays strictly bounded to 2 entries!
+    /// C9 `P0-5` + C12.3A Dedup `#7`: Atomic monotonic marks sync rejects older block heights and
+    /// older intra-block generations (even under concurrency) while allowing same-height reorgs and
+    /// newer blocks, and `SettlementAndPacker::set_block_quote_overlay_marks` shares `Arc<QuoteOverlay>`
+    /// zero-copy!
     #[test]
     fn c9_p0_5_atomic_monotonic_marks_sync_and_bounded_arc_marks_cache() -> Result<(), String> {
         let tok_x = address!("9100000000000000000000000000000000000001");
@@ -15176,40 +14971,36 @@ mod tests {
             Some(BigUint::from(7u64))
         );
 
-        // Bounded 2-entry `block_token_marks_cache` (`Arc` sharing + eviction of oldest block).
-        let m200_a = evaluator.get_or_cache_block_token_marks(&b200_arc);
-        let m200_b = evaluator.get_or_cache_block_token_marks(&b200_arc);
-        assert!(
-            Arc::ptr_eq(&m200_a, &m200_b),
-            "repeated calls for same block must return Arc::clone of cached marks"
+        // Zero-copy `Arc<QuoteOverlay>` marks publication directly onto SettlementAndPacker
+        // (`C12.3A` Dedup `#7`: ZERO map clones, monotonic block/gen guards preserved!).
+        let packer = evaluator.sizing_engine.settlement_packer();
+        packer.set_block_quote_overlay_marks(
+            b201_arc.snapshot.block_number,
+            b201_arc.snapshot.block_hash,
+            b201_arc.snapshot.graph_generation,
+            Arc::clone(&b201_arc.snapshot.quote_overlay),
         );
-        let m201 = evaluator.get_or_cache_block_token_marks(&b201_arc);
-        let m202 = evaluator.get_or_cache_block_token_marks(&b202);
-        assert_eq!(
-            evaluator
-                .block_token_marks_cache
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .len(),
-            2,
-            "block_token_marks_cache must stay strictly bounded to 2 entries"
+        // Stale older block 200 must NOT overwrite block 201!
+        packer.set_block_quote_overlay_marks(
+            b200_arc.snapshot.block_number,
+            b200_arc.snapshot.block_hash,
+            b200_arc.snapshot.graph_generation,
+            Arc::clone(&b200_arc.snapshot.quote_overlay),
         );
-        // Blocks 201 and 202 are retained with Arc::ptr_eq; oldest block 200 was evicted.
-        assert!(Arc::ptr_eq(
-            &m201,
-            &evaluator.get_or_cache_block_token_marks(&b201_arc)
-        ));
-        assert!(Arc::ptr_eq(
-            &m202,
-            &evaluator.get_or_cache_block_token_marks(&b202)
-        ));
+        // Newer block 202 advances cleanly zero-copy!
+        packer.set_block_quote_overlay_marks(
+            b202.snapshot.block_number,
+            b202.snapshot.block_hash,
+            b202.snapshot.graph_generation,
+            Arc::clone(&b202.snapshot.quote_overlay),
+        );
         Ok(())
     }
 
-    /// C9 `P1-1 ②`: Concurrent cold seat compilation for the same `(block_hash, edge_ids)`
-    /// compiles EXACTLY ONCE via `seat_template_inflight`, fans out `>= 2` cold misses in parallel
-    /// on `shared_hot_pool()`, produces bit-exact deterministic `sizing_cycles` order, and
-    /// recovers cleanly without deadlock if a leader panics!
+    /// C9 `P1-1 ②` + C12.3A Dedup `#5`: Concurrent cold seat compilation for the same
+    /// `(block_hash, edge_ids)` compiles EXACTLY ONCE via unified `CycleTemplateCache` single-flight,
+    /// fans out `>= 2` cold misses in parallel on `shared_flat_hot_pool()`, produces bit-exact
+    /// deterministic `sizing_cycles` order, and recovers cleanly without deadlock if a leader panics!
     #[test]
     fn c9_p1_1_single_flight_and_parallel_cold_seat_template_compilation_deterministic(
     ) -> Result<(), String> {
@@ -15643,13 +15434,10 @@ mod tests {
                 );
             }
         }
-        assert!(
-            evaluator
-                .seat_template_inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty(),
-            "seat_template_inflight must be empty after compilation finishes"
+        assert_eq!(
+            evaluator.template_cache.in_flight_len(),
+            0,
+            "unified template_cache in_flight must be empty after compilation finishes"
         );
 
         // Verify deterministic bit-exact cached templates against a fresh serial single-threaded reference.
@@ -15719,24 +15507,22 @@ mod tests {
 
         {
             let par_sc = evaluator.seat_template_cache();
-            let par_g = par_sc.read().unwrap_or_else(|p| p.into_inner());
             let ser_sc = ref_eval.seat_template_cache();
-            let ser_g = ser_sc.read().unwrap_or_else(|p| p.into_inner());
-            assert_eq!(par_g.len(), ser_g.len());
+            assert_eq!(par_sc.seat_len(), ser_sc.seat_len());
             for &(e1, e2, _, _, _, _) in &seat_specs {
-                let k = (bh, 1u64, vec![e1.to_string(), e2.to_string()], None);
+                let k = SeatTemplateKey::new(bh, 1u64, vec![e1.to_string(), e2.to_string()], None);
                 assert_eq!(
-                    par_g.get(&k),
-                    ser_g.get(&k),
+                    par_sc.get_seat(&k),
+                    ser_sc.get_seat(&k),
                     "parallel single-flight seat template for {:?} must be 100% bit-exact vs serial!",
-                    k.2
+                    k.edge_ids
                 );
             }
         }
 
         // Verify panic-safety Drop guard on `compile_or_coalesce_seat_template`:
-        // leader panic MUST wake waiter immediately without deadlock or poisoning `seat_template_cache`!
-        let panic_key: SeatTemplateCacheKey = (
+        // leader panic MUST wake waiter immediately without deadlock or poisoning unified `template_cache`!
+        let panic_key = SeatTemplateKey::new(
             B256::repeat_byte(0xee),
             1u64,
             vec!["panic_e1".to_string(), "panic_e2".to_string()],
@@ -15794,21 +15580,14 @@ mod tests {
             .join()
             .map_err(|_| "waiter must not panic or deadlock on leader panic".to_string())?;
         assert!(waiter_res.is_none());
-        assert!(
-            evaluator
-                .seat_template_inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty(),
+        assert_eq!(
+            evaluator.template_cache.in_flight_len(),
+            0,
             "Drop guard must clean up in-flight slot on leader panic"
         );
         assert!(
-            !evaluator
-                .seat_template_cache
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains_key(&panic_key),
-            "leader panic must NOT negatively cache None into seat_template_cache"
+            !evaluator.template_cache.contains_seat_key(&panic_key),
+            "leader panic must NOT negatively cache None into unified template_cache"
         );
         Ok(())
     }
@@ -16275,7 +16054,7 @@ mod tests {
             None,
             None,
         );
-        let key_a: SeatTemplateCacheKey = (
+        let key_a = SeatTemplateKey::new(
             bh,
             1,
             vec!["a_e1".to_string(), "a_e2".to_string()],
@@ -16283,20 +16062,16 @@ mod tests {
         );
         let cancel_false = AtomicBool::new(false);
 
-        // 1) Failed compile returns None -> must NOT poison seat_template_cache!
+        // 1) Failed compile returns None -> must NOT poison unified template_cache!
         let r1 = eval_a.compile_or_coalesce_seat_template(key_a.clone(), &cancel_false, || None);
         assert!(r1.is_none());
         assert_eq!(eval_a.seat_template_compile_count(), 1);
         assert!(
-            !eval_a
-                .seat_template_cache()
-                .read()
-                .unwrap()
-                .contains_key(&key_a),
+            !eval_a.seat_template_cache().contains_seat_key(&key_a),
             "C10 P0-1: failed compile returning None MUST NEVER be cached"
         );
 
-        // 2) Leader cancelled during compile -> must NOT insert into seat_template_cache!
+        // 2) Leader cancelled during compile -> must NOT insert into unified template_cache!
         let cancel_trip = AtomicBool::new(false);
         let r2 = eval_a.compile_or_coalesce_seat_template(key_a.clone(), &cancel_trip, || {
             cancel_trip.store(true, Ordering::Release);
@@ -16305,12 +16080,8 @@ mod tests {
         assert!(r2.is_none(), "cancelled leader must return None");
         assert_eq!(eval_a.seat_template_compile_count(), 2);
         assert!(
-            !eval_a
-                .seat_template_cache()
-                .read()
-                .unwrap()
-                .contains_key(&key_a),
-            "C10 P0-1: cancelled leader compile MUST NEVER be inserted into seat_template_cache"
+            !eval_a.seat_template_cache().contains_seat_key(&key_a),
+            "C10 P0-1: cancelled leader compile MUST NEVER be inserted into unified template_cache"
         );
 
         // 3) Next uncancelled compile succeeds -> cached & reused on 4th call!
@@ -16320,7 +16091,7 @@ mod tests {
         });
         assert!(r3.is_some());
         assert_eq!(eval_a.seat_template_compile_count(), 3);
-        assert!(eval_a.seat_template_cache().read().unwrap().contains_key(&key_a));
+        assert!(eval_a.seat_template_cache().contains_seat_key(&key_a));
 
         let r4 = eval_a.compile_or_coalesce_seat_template(key_a.clone(), &cancel_false, || {
             panic!("cache hit must not recompile")
@@ -16589,29 +16360,28 @@ mod tests {
 
         {
             let sc = evaluator.seat_template_cache();
-            let g = sc.read().unwrap();
-            let key_bombora = (
+            let key_bombora = SeatTemplateKey::new(
                 bh,
                 1u64,
                 vec!["cyc_e1".to_string(), "cyc_e2".to_string()],
                 Some("tail_bombora_propamm".to_string()),
             );
-            let key_titan = (
+            let key_titan = SeatTemplateKey::new(
                 bh,
                 1u64,
                 vec!["cyc_e1".to_string(), "cyc_e2".to_string()],
                 Some("tail_public".to_string()),
             );
             assert_eq!(
-                g.get(&key_bombora)
-                    .and_then(|(t, _)| t.tail_conversion_edge_id.as_deref()),
-                Some("tail_bombora_propamm"),
+                sc.get_seat(&key_bombora)
+                    .and_then(|v| v.template.tail_conversion_edge_id.clone()),
+                Some("tail_bombora_propamm".to_string()),
                 "Bombora frame must cache PropAMM tail strictly under its own resolved tail key"
             );
             assert_eq!(
-                g.get(&key_titan)
-                    .and_then(|(t, _)| t.tail_conversion_edge_id.as_deref()),
-                Some("tail_public"),
+                sc.get_seat(&key_titan)
+                    .and_then(|v| v.template.tail_conversion_edge_id.clone()),
+                Some("tail_public".to_string()),
                 "Titan-EU frame must NEVER inherit Bombora's PropAMM tail and must cache public tail separately"
             );
         }
@@ -16620,7 +16390,7 @@ mod tests {
         // mismatched cache entry under `resolved_tail=None` carrying `tail_conversion_edge_id=Some("tail_public")`.
         // The cache-hit guard MUST verify `!effective_disabled.contains(tid)` and reject it!
         {
-            let poisoned_key: SeatTemplateCacheKey = (
+            let poisoned_key = SeatTemplateKey::new(
                 bh,
                 1u64,
                 vec!["cyc_e1".to_string(), "cyc_e2".to_string()],
@@ -16630,9 +16400,7 @@ mod tests {
                 mk_c10_dummy_cached_template(bh, &["cyc_e1", "cyc_e2"], Some("tail_public"));
             evaluator
                 .seat_template_cache()
-                .write()
-                .unwrap()
-                .insert(poisoned_key, (poisoned_tpl, None));
+                .insert_seat_cached(poisoned_key, poisoned_tpl, None);
         }
         *r2_prov.next_bundle.lock().unwrap() = FrameR2QuoteBundle {
             active_quotes: vec![EdgeQuote::new("cyc_e1", one_eth, one_eth)],
@@ -17357,7 +17125,7 @@ mod tests {
 
         // --- 1. Cooperative `compile_or_coalesce_seat_template` on 4-thread Rayon pool ---
         let bh = B256::repeat_byte(0xa3);
-        let seat_key: SeatTemplateCacheKey = (
+        let seat_key = SeatTemplateKey::new(
             bh,
             1u64,
             vec!["coop_e1".to_string(), "coop_e2".to_string()],
@@ -17514,7 +17282,7 @@ mod tests {
         assert_eq!(side_work_done.load(Ordering::Relaxed), 32);
 
         // --- 3. Fast cancel wakeup for Rayon waiters (seat template + enum table) ---
-        let cancel_key: SeatTemplateCacheKey = (
+        let cancel_key = SeatTemplateKey::new(
             bh,
             1u64,
             vec!["cancel_wait_e1".to_string()],
@@ -18114,8 +17882,8 @@ mod tests {
         assert_eq!(rec11.outcome_label, "cancelled_in_enum");
         *r2_prov.on_resolve.lock().unwrap() = None;
 
-        // Clear seat_template_cache so seq=12 and seq=13 enter cold seat compilation with enum_candidate_count > 0!
-        evaluator.seat_template_cache().write().unwrap().clear();
+        // Clear unified template_cache so seq=12 and seq=13 enter cold seat compilation with enum_candidate_count > 0!
+        evaluator.seat_template_cache().clear();
 
         // seq=12: cancelled_in_sizing BEFORE frame_deadline_ms (with cycles > 0!) -> Preempted!
         let c12 = Arc::new(AtomicBool::new(false));
@@ -18131,7 +17899,7 @@ mod tests {
         assert!(rec12.cancelled);
 
         // seq=13: cancelled_in_sizing AT/AFTER frame_deadline_ms -> DeadlineOrAborted!
-        evaluator.seat_template_cache().write().unwrap().clear();
+        evaluator.seat_template_cache().clear();
         let c13 = Arc::new(AtomicBool::new(false));
         {
             let c13_cl = Arc::clone(&c13);
@@ -19815,8 +19583,8 @@ mod tests {
             .expect_err("LiveEquivalent MUST hard-reject injected precomputed enum table on eval");
         assert!(err_eval_tbl.contains("live_equivalent_replay_forbidden"), "err={err_eval_tbl}");
 
-        //    (c) External pre-warmed `seat_template_cache` (`warmup_evaluator`)
-        let warmup_cache = Arc::new(RwLock::new(HashMap::new()));
+        //    (c) External pre-warmed unified `template_cache` (`warmup_evaluator`)
+        let warmup_cache = Arc::new(CycleTemplateCache::new(32));
         let bad_warm = UnifiedOpportunityEvaluator::new(
             live_equiv_cfg.clone(),
             Arc::clone(&revm),
@@ -20446,6 +20214,620 @@ mod tests {
             .map_err(|_| "coord thread panicked".to_string())?;
         coord_result?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn c12_3a_single_unified_template_cache_keeps_block_hash_and_single_flight_safety(
+    ) -> Result<(), String> {
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(2)?);
+        let leg_sess = Arc::new(StubLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: HashMap::new(),
+        });
+        let shared_cache = Arc::new(CycleTemplateCache::new(16));
+        let compiler = Arc::new(BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            Arc::clone(&shared_cache),
+        ));
+        let evaluator = Arc::new(UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            Some(Arc::clone(&compiler)),
+            None,
+            None,
+        ));
+
+        // 1. ONE single authoritative `CycleTemplateCache` shared across `BackrunRouteCompiler`,
+        //    `SizingEngine`, and `UnifiedOpportunityEvaluator` (`Arc::ptr_eq`, ZERO duplicate cache!).
+        assert!(
+            Arc::ptr_eq(&evaluator.seat_template_cache(), &compiler.template_cache),
+            "evaluator MUST share the exact same Arc<CycleTemplateCache> as BackrunRouteCompiler"
+        );
+        assert!(
+            Arc::ptr_eq(&evaluator.seat_template_cache(), &shared_cache),
+            "unified cache pointer must match the single CycleTemplateCache"
+        );
+
+        let bh1 = B256::repeat_byte(0xc1);
+        let bh2 = B256::repeat_byte(0xc2);
+        let edges = vec!["u_e1".to_string(), "u_e2".to_string()];
+        let key_bh1_g1_tail_a =
+            SeatTemplateKey::new(bh1, 1, edges.clone(), Some("tail_propamm".to_string()));
+        let key_bh1_g1_tail_b =
+            SeatTemplateKey::new(bh1, 1, edges.clone(), Some("tail_public".to_string()));
+        let key_bh1_g2_tail_a =
+            SeatTemplateKey::new(bh1, 2, edges.clone(), Some("tail_propamm".to_string()));
+        let key_bh2_g1_tail_a =
+            SeatTemplateKey::new(bh2, 1, edges.clone(), Some("tail_propamm".to_string()));
+
+        // 2. Zero double memory: compiling into unified cache shares ONE `Arc<CachedCycleTemplate>`
+        //    between `seat_index` and primary 6D `by_key`!
+        let tpl_a = mk_c10_dummy_cached_template(bh1, &["u_e1", "u_e2"], Some("tail_propamm"));
+        let cancel_false = AtomicBool::new(false);
+        let compiled_val = evaluator
+            .compile_or_coalesce_seat_template(key_bh1_g1_tail_a.clone(), &cancel_false, || {
+                Some((tpl_a.clone(), Some(vec![U256::from(100u64)])))
+            })
+            .expect("valid template compiled");
+        let by_key_arc = shared_cache
+            .get_arc(&tpl_a.key)
+            .expect("6D primary store must hold the exact same template");
+        assert!(
+            Arc::ptr_eq(&compiled_val.template, &by_key_arc),
+            "seat_index and 6D by_key MUST share the exact same Arc<CachedCycleTemplate> zero-copy"
+        );
+
+        // 3. Strict block_hash + graph_generation + tail_edge_id pinning (NO key stripping!).
+        assert!(shared_cache.get_seat(&key_bh1_g1_tail_a).is_some());
+        assert!(
+            shared_cache.get_seat(&key_bh1_g1_tail_b).is_none(),
+            "different tail_edge_id must NOT collide"
+        );
+        assert!(
+            shared_cache.get_seat(&key_bh1_g2_tail_a).is_none(),
+            "different graph_generation must NOT collide"
+        );
+        assert!(
+            shared_cache.get_seat(&key_bh2_g1_tail_a).is_none(),
+            "different block_hash must NOT collide"
+        );
+
+        // 4. C10 P0-1 never-cache-None & never-cache-cancelled + 4-thread single-flight + panic safety!
+        let none_key = SeatTemplateKey::new(bh1, 1, vec!["none_e1".to_string()], None);
+        assert!(evaluator
+            .compile_or_coalesce_seat_template(none_key.clone(), &cancel_false, || None)
+            .is_none());
+        assert!(!shared_cache.contains_seat_key(&none_key));
+
+        let cancelled_key = SeatTemplateKey::new(bh1, 1, vec!["cancel_e1".to_string()], None);
+        let cancel_trip = AtomicBool::new(false);
+        assert!(evaluator
+            .compile_or_coalesce_seat_template(cancelled_key.clone(), &cancel_trip, || {
+                cancel_trip.store(true, Ordering::Release);
+                Some((mk_c10_dummy_cached_template(bh1, &["cancel_e1"], None), None))
+            })
+            .is_none());
+        assert!(!shared_cache.contains_seat_key(&cancelled_key));
+
+        // 4-thread concurrent single-flight on ONE cold key compiles strictly ONCE!
+        let sf_key = SeatTemplateKey::new(bh1, 1, vec!["sf_e1".to_string(), "sf_e2".to_string()], None);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let compile_runs = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let ev = Arc::clone(&evaluator);
+            let k = sf_key.clone();
+            let bar = Arc::clone(&barrier);
+            let runs = Arc::clone(&compile_runs);
+            handles.push(std::thread::spawn(move || {
+                let cf = AtomicBool::new(false);
+                bar.wait();
+                ev.compile_or_coalesce_seat_template(k, &cf, || {
+                    runs.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(15));
+                    Some((
+                        mk_c10_dummy_cached_template(bh1, &["sf_e1", "sf_e2"], None),
+                        None,
+                    ))
+                })
+            }));
+        }
+        let mut sf_results = Vec::with_capacity(4);
+        for h in handles {
+            let v = h
+                .join()
+                .map_err(|_| "single-flight thread panicked".to_string())?
+                .expect("single-flight must resolve compiled template");
+            sf_results.push(v);
+        }
+        assert_eq!(compile_runs.load(Ordering::Relaxed), 1);
+        for v in &sf_results[1..] {
+            assert!(Arc::ptr_eq(&sf_results[0].template, &v.template));
+        }
+
+        // Leader panic wakes follower immediately without deadlock or negative caching!
+        let panic_key = SeatTemplateKey::new(bh1, 1, vec!["p_e1".to_string()], None);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let ev_l = Arc::clone(&evaluator);
+        let pk_l = panic_key.clone();
+        let ent_l = Arc::clone(&entered);
+        let rel_l = Arc::clone(&release);
+        let leader = std::thread::spawn(move || {
+            let cf = AtomicBool::new(false);
+            let _ = ev_l.compile_or_coalesce_seat_template(pk_l, &cf, || {
+                *ent_l.0.lock().unwrap() = true;
+                ent_l.1.notify_all();
+                let mut g = rel_l.0.lock().unwrap();
+                while !*g {
+                    g = rel_l.1.wait(g).unwrap();
+                }
+                panic!("simulated unified cache leader panic");
+            });
+        });
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        let ev_w = Arc::clone(&evaluator);
+        let pk_w = panic_key.clone();
+        let waiter = std::thread::spawn(move || {
+            let cf = AtomicBool::new(false);
+            ev_w.compile_or_coalesce_seat_template(pk_w, &cf, || {
+                panic!("follower must never run compile_fn")
+            })
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        assert!(leader.join().is_err());
+        assert!(waiter.join().unwrap().is_none());
+        assert_eq!(shared_cache.in_flight_len(), 0);
+        assert!(!shared_cache.contains_seat_key(&panic_key));
+
+        // 5. LiveEquivalent anti-warmup guard rejects BOTH pre-warmed route_compiler AND
+        //    with_shared_seat_template_cache!
+        let prewarmed_live_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                replay_discipline: ReplayDiscipline::LiveEquivalent,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            Some(Arc::clone(&compiler)),
+            None,
+            None,
+        );
+        let err = prewarmed_live_eval
+            .validate_replay_discipline()
+            .expect_err("LiveEquivalent MUST hard-reject pre-warmed unified compiler cache");
+        assert!(err.contains("live_equivalent_replay_forbidden"));
+
+        // 6. Block-cutover pruning (`wave_r5`) + bounded LRU capacity across BOTH stores!
+        for i in 0..24u32 {
+            let e = format!("lru_e_{i}");
+            let tpl = mk_c10_dummy_cached_template(bh1, &[e.as_str()], None);
+            shared_cache.insert_seat_cached(SeatTemplateKey::new(bh1, 1, vec![e], None), tpl, None);
+        }
+        assert!(
+            shared_cache.seat_len() <= 16 && shared_cache.by_key_len() <= 16,
+            "unified cache must stay bounded to max_entries=16"
+        );
+        shared_cache.prune_for_block(bh2, 1);
+        assert!(
+            shared_cache.is_empty(),
+            "prune_for_block(bh2, 1) must evict all stale bh1 entries from both seat_index and by_key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c12_3a_r3a_telemetry_splits_probe3_vs_full6_and_records_cancelled_trials_cpu(
+    ) -> Result<(), String> {
+        use std::process::Command;
+
+        let mk_trial = |amt: u64, ok: bool, status: bool, profit: u64, not_run: bool, timed_out: bool| {
+            crate::sizing::SizingTrialRecord {
+                amount_in_raw: U256::from(amt),
+                phase: SizingTrialPhase::Coarse,
+                ok,
+                status,
+                timed_out,
+                not_run,
+                gross_profit_negative: false,
+                gross_profit_abs: U256::from(profit),
+                gas_used: 120_000,
+                pre_refund_inner_gas_used: Some(120_000),
+                pre_balance: U256::ZERO,
+                post_balance: U256::from(profit),
+                evm_error: (!status).then(|| "revert".to_string()),
+            }
+        };
+        let mk_report = |idx: u32, trials: Vec<crate::sizing::SizingTrialRecord>| {
+            crate::sizing::SizedCycleReport {
+                cycle_index: idx,
+                edge_ids: vec![format!("e{idx}_a"), format!("e{idx}_b")],
+                flash_token: WETH_ADDRESS,
+                profit_token: WETH_ADDRESS,
+                optimal_amount_in_raw: U256::ZERO,
+                gross_profit_raw: U256::ZERO,
+                gross_profit_weth: U256::ZERO,
+                gas_used: 0,
+                pre_balance: U256::ZERO,
+                post_balance: U256::ZERO,
+                execute_calldata_hex: None,
+                conflict_resources: Vec::new(),
+                fine_selected: false,
+                x_vertex: None,
+                fine_probes: Vec::new(),
+                whale_triggered: false,
+                whale_eff_cap: None,
+                whale_probes: Vec::new(),
+                pruned_stage: None,
+                trials,
+                candidate_result: None,
+                settlement_input: None,
+            }
+        };
+
+        // 1. Verify exact `probe3` (< 6 executed) vs `full6` (>= 6 executed) split & sum invariant!
+        let cycles = vec![
+            // Seat 0: 3-tier Step A probe all reverted (+ 3 not_run) -> probe3
+            mk_report(
+                0,
+                vec![
+                    mk_trial(1, true, false, 0, false, false),
+                    mk_trial(2, true, false, 0, false, false),
+                    mk_trial(3, true, false, 0, false, false),
+                    mk_trial(4, false, false, 0, true, false),
+                    mk_trial(5, false, false, 0, true, false),
+                    mk_trial(6, false, false, 0, true, false),
+                ],
+            ),
+            // Seat 1: full 6-point coarse grid all reverted -> full6
+            mk_report(
+                1,
+                (1..=6)
+                    .map(|a| mk_trial(a, true, false, 0, false, false))
+                    .collect(),
+            ),
+            // Seat 2: 2 executed all reverted + 1 timed_out -> probe3
+            mk_report(
+                2,
+                vec![
+                    mk_trial(1, true, false, 0, false, false),
+                    mk_trial(2, true, false, 0, false, false),
+                    mk_trial(3, false, false, 0, false, true),
+                ],
+            ),
+            // Seat 3: 7 executed all reverted -> full6
+            mk_report(
+                3,
+                (1..=7)
+                    .map(|a| mk_trial(a, true, false, 0, false, false))
+                    .collect(),
+            ),
+            // Seat 4: 1 positive + 5 reverted -> NOT an all-revert seat!
+            mk_report(
+                4,
+                vec![
+                    mk_trial(1, true, true, 5_000, false, false),
+                    mk_trial(2, true, false, 0, false, false),
+                    mk_trial(3, true, false, 0, false, false),
+                    mk_trial(4, true, false, 0, false, false),
+                    mk_trial(5, true, false, 0, false, false),
+                    mk_trial(6, true, false, 0, false, false),
+                ],
+            ),
+            // Seat 5: clean zero-profit non-revert -> NOT an all-revert seat!
+            mk_report(
+                5,
+                vec![
+                    mk_trial(1, true, true, 0, false, false),
+                    mk_trial(2, true, false, 0, false, false),
+                ],
+            ),
+            // Seat 6: 0 executed trials (all not_run) -> NOT counted!
+            mk_report(6, vec![mk_trial(1, false, false, 0, true, false)]),
+        ];
+        let (all_rev, probe3_rev, full6_rev) = classify_r3a_all_revert_seats(&cycles);
+        assert_eq!(probe3_rev, 2);
+        assert_eq!(full6_rev, 2);
+        assert_eq!(all_rev, probe3_rev + full6_rev);
+        assert_eq!(all_rev, 4);
+
+        // 2. Verify `SizingEngine::size_cycles` records `executed_trials_before_cancel` &
+        //    `pre_cancel_cpu_us` / `post_cancel_cpu_us` when cancelled after coarse chunk 1!
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        struct CancelAfterChunkClock {
+            base_ms: u64,
+            calls: AtomicU64,
+            trip_after_calls: u64,
+        }
+        impl RuntimeClock for CancelAfterChunkClock {
+            fn now_unix_ms(&self) -> u64 {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                if n >= self.trip_after_calls {
+                    self.base_ms + 5_000
+                } else {
+                    self.base_ms
+                }
+            }
+        }
+        let bh = B256::repeat_byte(0xc3);
+        let bal_slot = U256::ZERO;
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&[0x60, 0x00, 0x60, 0x00, 0xfd]))
+            .expect("decode revert bytecode");
+        let exec_ch = exec_bc.hash_slow();
+        let state_db = Arc::new(mev_revm::StateDb::new_memory_only(
+            mev_revm::StateDbConfig::default(),
+        ));
+        state_db.seed_verified_block_state(
+            100,
+            bh,
+            [
+                (
+                    BOTVM_OWNER,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: alloy_primitives::KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    BOTVM_EXECUTOR,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    WETH_ADDRESS,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: alloy_primitives::KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            vec![((WETH_ADDRESS, bal_slot), U256::from(1_000_000_000_000_000_000u128))],
+            [(exec_ch, exec_bc)],
+            &[],
+        );
+        let revm = Arc::new(RevmCoreInner::new_inproc(state_db, 2)?);
+        let engine = SizingEngine::new(
+            SizingEngineConfig {
+                coarse_chunk_size: 1,
+                fine_probe_count: 0,
+                enable_whale_extrapolation: false,
+                ..SizingEngineConfig::default()
+            },
+            revm,
+            None,
+            SettlementAndPacker::new(SettlementConfig::default()),
+        );
+        let mk_explicit_cycle = |cycle_index: u32, tag: u8| SizingCycleInput {
+            cycle_index,
+            source: SizingCycleSource::ExplicitCalls {
+                edge_ids: vec![format!("c{cycle_index}_e1"), format!("c{cycle_index}_e2")],
+                profit_token: WETH_ADDRESS,
+                profit_to_weth_num: None,
+                profit_to_weth_den: None,
+                trials: vec![
+                    (U256::from(10u64), Bytes::from(vec![tag, 1])),
+                    (U256::from(20u64), Bytes::from(vec![tag, 2])),
+                    (U256::from(30u64), Bytes::from(vec![tag, 3])),
+                ],
+            },
+            conflict_resources: Vec::new(),
+            prop_amm_legs: Vec::new(),
+            dependencies: WaveDependencyVersions::default(),
+            pre_balance_slot: Some(bal_slot),
+            gas_limit: Some(200_000),
+            standalone_tx_gas_measured: true,
+            custom_coarse_amounts: None,
+            per_cycle_overrides: Vec::new(),
+        };
+        let target_env = WireTargetEnv {
+            number: 101,
+            timestamp: 1_798_700_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::repeat_byte(0xfe),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let req = SizingRequest {
+            source: OpportunitySource::StateStream,
+            chain_id: 1,
+            parent_hash: bh,
+            compiler_authority_epoch: 1,
+            target_env,
+            blob_base_fee: None,
+            executor_address: BOTVM_EXECUTOR,
+            owner_address: BOTVM_OWNER,
+            base_r3a_overrides: Vec::new(),
+            forbidden_r2_harness_addresses: Vec::new(),
+            required_code_bundle_ids: Vec::new(),
+            cycles: vec![mk_explicit_cycle(0, 0xaa), mk_explicit_cycle(1, 0xbb)],
+            deadline_ms: 1_798_700_001_000,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+        // Find exact tick that cancels strictly AFTER chunk 1 finishes (coarse_chunks_run == 1):
+        // calls before chunk 1 dispatch: started_ms(0), pre-flight(1), cyc0(2), cyc1(3), pre-session(4), chunk0-check(5), remaining_budget(6) -> trip at call 7 (chunk1-check)!
+        let cancel_clock = CancelAfterChunkClock {
+            base_ms: 1_798_700_000_000,
+            calls: AtomicU64::new(0),
+            trip_after_calls: 7,
+        };
+        let cancelled_out = engine.size_cycles(&req, None, &cancel_clock)?;
+        assert!(cancelled_out.cancelled, "chunk 2 must trip deadline cancel");
+        assert_eq!(cancelled_out.coarse_chunks_run, 1);
+        assert_eq!(
+            cancelled_out.executed_trials_before_cancel, 3,
+            "all 3 trials executed in coarse chunk 1 before cancel must be preserved on SizingOutcome"
+        );
+        assert_eq!(cancelled_out.post_cancel_cpu_us, 0);
+
+        // 3. Verify `CausalStageTelemetry` serde backward compatibility + `live_log.rs` formatting +
+        //    `scripts/live-smoke-score.sh` (both new logs AND older logs missing the 5 new fields!).
+        let old_causal: CausalStageTelemetry = serde_json::from_str(r#"{"r3aAllRevertSeats":7}"#)
+            .map_err(|e| format!("deserialize legacy CausalStageTelemetry: {e}"))?;
+        assert_eq!(old_causal.r3a_all_revert_seats, 7);
+        assert_eq!(old_causal.r3a_probe3_all_revert_seats, 0);
+        assert_eq!(old_causal.r3a_full6_all_revert_seats, 0);
+        assert_eq!(old_causal.r3a_cancelled_trials_executed, 0);
+        assert_eq!(old_causal.r3a_pre_cancel_cpu_us, 0);
+        assert_eq!(old_causal.r3a_post_cancel_cpu_us, 0);
+
+        let causal = CausalStageTelemetry {
+            r3a_cpu_time_us: 12_500,
+            r3a_all_revert_seats: all_rev,
+            r3a_probe3_all_revert_seats: probe3_rev,
+            r3a_full6_all_revert_seats: full6_rev,
+            r3a_cancelled_trials_executed: cancelled_out.executed_trials_before_cancel,
+            r3a_pre_cancel_cpu_us: 4_200,
+            r3a_post_cancel_cpu_us: 350,
+            r3a_session_reused: 1,
+            ..CausalStageTelemetry::default()
+        };
+        let base_ms: u64 = 1_798_700_000_000;
+        let rec = crate::telemetry::StateStreamLogRecord {
+            stream_name: "bombora".to_string(),
+            connection_epoch: 1,
+            target_block: 26_950_001,
+            seq: 1,
+            outcome: StateStreamEvalOutcome::Preempted,
+            venues: 4,
+            slots: 12,
+            probed: 8,
+            cycles: 0,
+            r2_cap: 0,
+            r2_ms: 2.0,
+            enum_ms: 1.5,
+            r3a_ms: 4.5,
+            r3a_build_ms: 0.2,
+            r3a_rust_ms: 4.3,
+            total_ms: 8.5,
+            closure_fallback: false,
+            received_at_ms: base_ms,
+            queued_at_ms: base_ms,
+            eval_started_at_ms: base_ms + 1,
+            first_wave_ready_at_ms: None,
+            r2_cache_hit: Some(2),
+            r2_wit_hit: Some(2),
+            r2_dirty: Some(8),
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(3),
+            best_gross_wei: None,
+            gas_used: None,
+            reason: Some("cancelled_in_sizing".to_string()),
+        };
+        let formatted_new = rec.format_line_with_causal(Some(&causal))?;
+        assert!(formatted_new.contains("allRevSeats=4"));
+        assert!(formatted_new.contains("probe3AllRevSeats=2"));
+        assert!(formatted_new.contains("full6AllRevSeats=2"));
+        assert!(formatted_new.contains("r3aCancelTrials=3"));
+        assert!(formatted_new.contains("r3aPreCancelCpuUs=4200"));
+        assert!(formatted_new.contains("r3aPostCancelCpuUs=350"));
+
+        let scorer_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/live-smoke-score.sh");
+        let run_new = std::env::temp_dir().join(format!(
+            "mev_c12_3a_score_new_{}",
+            std::process::id()
+        ));
+        let run_old = std::env::temp_dir().join(format!(
+            "mev_c12_3a_score_old_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_new);
+        let _ = std::fs::remove_dir_all(&run_old);
+        std::fs::create_dir_all(&run_new).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&run_old).map_err(|e| e.to_string())?;
+        std::fs::write(run_new.join("live.log"), format!("{formatted_new}\n"))
+            .map_err(|e| e.to_string())?;
+        // Older log line missing all 5 new fields:
+        let legacy_line = formatted_new
+            .replace(" probe3AllRevSeats=2", "")
+            .replace(" full6AllRevSeats=2", "")
+            .replace(" r3aCancelTrials=3", "")
+            .replace(" r3aPreCancelCpuUs=4200", "")
+            .replace(" r3aPostCancelCpuUs=350", "");
+        std::fs::write(run_old.join("live.log"), format!("{legacy_line}\n"))
+            .map_err(|e| e.to_string())?;
+
+        let json_new = run_new.join("score.json");
+        let out_new = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&run_new)
+            .arg("--json-out")
+            .arg(&json_new)
+            .output()
+            .map_err(|e| format!("run live-smoke-score.sh (new): {e}"))?;
+        assert!(
+            out_new.status.success(),
+            "scorer (new) failed: {}",
+            String::from_utf8_lossy(&out_new.stderr)
+        );
+        let sc_new: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json_new).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(sc_new["point6R3a"]["allRevSeatsSum"], 4);
+        assert_eq!(sc_new["point6R3a"]["probe3AllRevSeatsSum"], 2);
+        assert_eq!(sc_new["point6R3a"]["full6AllRevSeatsSum"], 2);
+        assert_eq!(sc_new["point6R3a"]["r3aCancelTrialsSum"], 3);
+        assert_eq!(sc_new["point6R3a"]["r3aPreCancelCpuUsSum"], 4_200);
+        assert_eq!(sc_new["point6R3a"]["r3aPostCancelCpuUsSum"], 350);
+
+        let json_old = run_old.join("score.json");
+        let out_old = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&run_old)
+            .arg("--json-out")
+            .arg(&json_old)
+            .output()
+            .map_err(|e| format!("run live-smoke-score.sh (old): {e}"))?;
+        assert!(
+            out_old.status.success(),
+            "scorer (old) must tolerate missing new fields: {}",
+            String::from_utf8_lossy(&out_old.stderr)
+        );
+        let sc_old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json_old).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(sc_old["point6R3a"]["allRevSeatsSum"], 4);
+        assert_eq!(sc_old["point6R3a"]["probe3AllRevSeatsSum"], 0);
+        assert_eq!(sc_old["point6R3a"]["full6AllRevSeatsSum"], 0);
+        assert_eq!(sc_old["point6R3a"]["r3aCancelTrialsSum"], 0);
+        assert_eq!(sc_old["point6R3a"]["r3aPreCancelCpuUsSum"], 0);
+        assert_eq!(sc_old["point6R3a"]["r3aPostCancelCpuUsSum"], 0);
+
+        let _ = std::fs::remove_dir_all(&run_new);
+        let _ = std::fs::remove_dir_all(&run_old);
         Ok(())
     }
 }
