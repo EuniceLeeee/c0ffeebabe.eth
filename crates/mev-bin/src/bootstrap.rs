@@ -4364,12 +4364,28 @@ pub struct L0RawEdgeReadSet {
     pub witnessed_contracts: BTreeSet<Address>,
 }
 
-/// Complete exclusion and fanout-guard context for filtering L0 `DirtyEvm` read-sets (`C12.3B`).
+/// Canonical stateless peripheral infrastructure addresses excluded from third-party L0 read-set
+/// auto-binding (`Permit2`, `Multicall3`, `Create2Deployer` — ZERO blacklisting of pools or hooks!).
+const CANONICAL_PERIPHERAL_INFRA_ADDRS: [Address; 3] = [
+    alloy_primitives::address!("000000000022d473030f116ddee9f6b43ac78ba3"), // Permit2
+    alloy_primitives::address!("ca11bde05977b3631167028862be2a173976ca11"), // Multicall3
+    alloy_primitives::address!("4e59b44847b379578588920ca78fbf26c0b4956c"), // Create2Deployer
+];
+
+/// Complete exclusion and fanout-guard context for filtering L0 `DirtyEvm` read-sets (`C12.3B`, `C12.3C`).
 #[derive(Debug, Clone)]
 pub struct L0ReadSetFilterContext {
     pub known_token_addresses: HashSet<Address>,
     pub harness_addresses: HashSet<Address>,
     pub fallback_only_managers: HashSet<Address>,
+    /// Explicit set of targeted singleton-manager / wrapper-hook edge IDs eligible for third-party
+    /// read-set auto-binding (`C12.3C`). When non-empty, ONLY edges in this set are considered;
+    /// when empty (e.g. minimal unit-test contexts), edges whose `pool_address` is in
+    /// `fallback_only_managers` are considered (never ordinary direct-pool AMMs!).
+    pub targeted_edge_ids: HashSet<String>,
+    /// Known peripheral / stateless / non-price external contract addresses excluded from binding
+    /// (stateless routers, folding routers/wrappers, non-price scopes, Permit2/Multicall3).
+    pub excluded_peripheral_addresses: HashSet<Address>,
     pub max_contracts_per_edge: usize,
     pub max_edges_per_contract: usize,
 }
@@ -4380,6 +4396,8 @@ impl Default for L0ReadSetFilterContext {
             known_token_addresses: HashSet::from([WETH_ADDRESS, NATIVE_ETH_SENTINEL]),
             harness_addresses: HashSet::new(),
             fallback_only_managers: HashSet::new(),
+            targeted_edge_ids: HashSet::new(),
+            excluded_peripheral_addresses: HashSet::new(),
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
         }
@@ -4388,7 +4406,8 @@ impl Default for L0ReadSetFilterContext {
 
 impl L0ReadSetFilterContext {
     /// Builds the full production read-set filter context from topology tokens, funding tokens,
-    /// harness addresses, singleton managers (`fallback_only_managers`), and stateless routers.
+    /// harness addresses, singleton managers (`fallback_only_managers`), targeted manager/hook
+    /// edges, and stateless/peripheral routers (`C12.3B`, `C12.3C`).
     pub fn from_boot_and_ready(
         boot: &BootstrappedRuntime,
         ready_rt: Option<&LoadedReadyRuntime>,
@@ -4404,6 +4423,23 @@ impl L0ReadSetFilterContext {
             }
         }
         let mut fallback_only_managers: HashSet<Address> = HashSet::new();
+        let mut excluded_peripheral_addresses: HashSet<Address> =
+            CANONICAL_PERIPHERAL_INFRA_ADDRS.into_iter().collect();
+        if let Some(ref folding) = boot.selector_report.folding_policy {
+            for raw in folding
+                .stateless_routers
+                .iter()
+                .chain(folding.wrapper_targets.iter())
+            {
+                if let Ok(addr) = raw.trim().parse::<Address>() {
+                    if !addr.is_zero() {
+                        excluded_peripheral_addresses.insert(addr);
+                    }
+                }
+            }
+        }
+
+        let mut targeted_edge_ids: HashSet<String> = HashSet::new();
         if let Some(rt) = ready_rt {
             for &tok in &rt.topology.funding_tokens {
                 if !tok.is_zero() {
@@ -4430,6 +4466,7 @@ impl L0ReadSetFilterContext {
                 fallback_only_managers.insert(mgr);
             }
             for &router in &rt.touch_index.aggregate_scopes.stateless_routers {
+                excluded_peripheral_addresses.insert(router);
                 fallback_only_managers.insert(router);
             }
             for (&addr, scope) in &rt.touch_index.aggregate_scopes.contracts_by_addr {
@@ -4440,9 +4477,12 @@ impl L0ReadSetFilterContext {
                         | LogScopeKind::ImmutableZeroLogAdapter
                         | LogScopeKind::ConstantRateRail
                 ) {
+                    excluded_peripheral_addresses.insert(addr);
                     fallback_only_managers.insert(addr);
                 }
             }
+            let (_, target_edges) = collect_readset_capture_targets(rt);
+            targeted_edge_ids = target_edges;
         }
 
         let mut harness_addresses: HashSet<Address> = HashSet::new();
@@ -4464,18 +4504,24 @@ impl L0ReadSetFilterContext {
             known_token_addresses,
             harness_addresses,
             fallback_only_managers,
+            targeted_edge_ids,
+            excluded_peripheral_addresses,
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
         }
     }
 }
 
-/// Filtered third-party read-set binding table and startup diagnostic counters (`C12.3B`).
+/// Filtered third-party read-set binding table and startup diagnostic counters (`C12.3B`, `C12.3C`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilteredL0ReadSetBindings {
     pub bindings: BTreeMap<Address, BTreeSet<String>>,
+    pub targeted_manager_edges: usize,
     pub auto_bound_contracts: usize,
     pub auto_bound_edges: usize,
+    pub skipped_already_bound: usize,
+    pub skipped_non_target_edges: usize,
+    pub skipped_peripheral_contracts: usize,
     pub filtered_high_fanout: usize,
     pub filtered_noisy_edges: usize,
     pub raw_edges_observed: usize,
@@ -4489,19 +4535,50 @@ fn is_precompile_or_low_reserved_address(addr: Address) -> bool {
 }
 
 /// Filters captured L0 `DirtyEvm` per-edge read-sets into safe third-party state-contract bindings
-/// (`discovered_contract -> dependent_edge_ids`) with strict token, harness, singleton-manager,
-/// per-edge noise (`<= 16`), and global fanout (`<= 512`) guards (`C12.3B`, ZERO blacklisting!).
+/// (`discovered_contract -> dependent_edge_ids`) with strict target-edge scoping (singleton-manager
+/// & wrapper-hook edges ONLY — never ordinary direct-pool AMMs), pre-dedup against existing
+/// `TouchIndex` bindings, peripheral/stateless/token/harness/manager exclusions, per-edge noise
+/// (`<= 16`), and global fanout (`<= 512`) guards (`C12.3B`, `C12.3C`, ZERO blacklisting!).
+#[allow(dead_code)]
 pub fn filter_discovered_l0_readsets(
     raw_edges: &[L0RawEdgeReadSet],
     ctx: &L0ReadSetFilterContext,
 ) -> FilteredL0ReadSetBindings {
+    filter_discovered_l0_readsets_with_touch_index(raw_edges, ctx, None)
+}
+
+/// Same as [`filter_discovered_l0_readsets`], additionally skipping any `(addr, edge_id)` pair
+/// ALREADY bound in `existing_touch_index` (primary OR existing extra bindings) BEFORE adding to
+/// `StateStreamAddressIndex` & `TouchIndex` (`C12.3C`).
+pub fn filter_discovered_l0_readsets_with_touch_index(
+    raw_edges: &[L0RawEdgeReadSet],
+    ctx: &L0ReadSetFilterContext,
+    existing_touch_index: Option<&TouchIndex>,
+) -> FilteredL0ReadSetBindings {
     let mut by_contract: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut targeted_manager_edges = 0usize;
+    let mut skipped_non_target_edges = 0usize;
+    let mut skipped_already_bound = 0usize;
+    let mut skipped_peripheral_contracts = 0usize;
     let mut filtered_noisy_edges = 0usize;
 
     for obs in raw_edges {
         if obs.edge_id.is_empty() || obs.witnessed_contracts.is_empty() {
             continue;
         }
+        // 1. Target ONLY actual singleton-manager / wrapper-hook edges, NEVER ordinary
+        //    direct-pool AMMs that already emit price logs directly on their own `pool_address`!
+        let is_target_edge = if !ctx.targeted_edge_ids.is_empty() {
+            ctx.targeted_edge_ids.contains(&obs.edge_id)
+        } else {
+            ctx.fallback_only_managers.contains(&obs.pool_address)
+        };
+        if !is_target_edge {
+            skipped_non_target_edges = skipped_non_target_edges.saturating_add(1);
+            continue;
+        }
+        targeted_manager_edges = targeted_manager_edges.saturating_add(1);
+
         let mut candidate_contracts: Vec<Address> = Vec::new();
         for &addr in &obs.witnessed_contracts {
             if is_precompile_or_low_reserved_address(addr)
@@ -4512,6 +4589,25 @@ pub fn filter_discovered_l0_readsets(
                 || ctx.harness_addresses.contains(&addr)
                 || ctx.fallback_only_managers.contains(&addr)
             {
+                continue;
+            }
+            if ctx.excluded_peripheral_addresses.contains(&addr)
+                || existing_touch_index.is_some_and(|tidx| {
+                    tidx.is_known_manager(addr) || tidx.is_stateless_or_non_price_address(addr)
+                })
+            {
+                skipped_peripheral_contracts = skipped_peripheral_contracts.saturating_add(1);
+                continue;
+            }
+            // 2. Dedup BEFORE adding to StateStreamAddressIndex & TouchIndex: skip any address
+            //    ALREADY bound for this exact edge in TouchIndex's primary or existing extra
+            //    bindings (e.g. a V4 hook's own contract or Balancer pool contract), while 100%
+            //    preserving genuine hidden third-party underlying pools (like UniV3 0x88e6...
+            //    bound to its UniV3 edge, NOT to the V4 wrapper hook edge!).
+            if existing_touch_index
+                .is_some_and(|tidx| tidx.has_existing_binding(addr, &obs.edge_id))
+            {
+                skipped_already_bound = skipped_already_bound.saturating_add(1);
                 continue;
             }
             candidate_contracts.push(addr);
@@ -4546,8 +4642,12 @@ pub fn filter_discovered_l0_readsets(
     }
 
     FilteredL0ReadSetBindings {
+        targeted_manager_edges,
         auto_bound_contracts: bindings.len(),
         auto_bound_edges: unique_edges.len(),
+        skipped_already_bound,
+        skipped_non_target_edges,
+        skipped_peripheral_contracts,
         bindings,
         filtered_high_fanout,
         filtered_noisy_edges,
@@ -4557,11 +4657,12 @@ pub fn filter_discovered_l0_readsets(
 
 /// Converts persisted `initial-quote-overlay.json` `discoveredReadsetBindings` back into
 /// per-edge [`L0RawEdgeReadSet`] observations and passes them through the exact same
-/// [`filter_discovered_l0_readsets`] safety guards (`C12.3B`).
+/// [`filter_discovered_l0_readsets_with_touch_index`] safety guards (`C12.3B`, `C12.3C`).
 fn filter_persisted_readset_bindings(
     persisted: &BTreeMap<String, Vec<String>>,
     topo: &StaticTopology,
     ctx: &L0ReadSetFilterContext,
+    existing_touch_index: Option<&TouchIndex>,
 ) -> FilteredL0ReadSetBindings {
     if persisted.is_empty() {
         return FilteredL0ReadSetBindings::default();
@@ -4590,7 +4691,7 @@ fn filter_persisted_readset_bindings(
         }
     }
     let raw: Vec<L0RawEdgeReadSet> = by_edge.into_values().collect();
-    filter_discovered_l0_readsets(&raw, ctx)
+    filter_discovered_l0_readsets_with_touch_index(&raw, ctx, existing_touch_index)
 }
 
 /// Builds a compact `Vec<SqlPriceEdge>` containing ONLY edges referenced in `bindings` so
@@ -4632,9 +4733,62 @@ fn build_referenced_sql_price_edges_from_ready(
     out
 }
 
+#[inline]
+fn has_non_empty_hook_data(hook_data: Option<&str>) -> bool {
+    hook_data.is_some_and(|raw| {
+        let t = raw.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("0x")
+    })
+}
+
+/// Returns `true` iff `meta` is provably an unhooked singleton-manager pool (e.g. plain UniV4
+/// `PoolManager` edge with explicit `descriptor.poolKey.hooks == Address::ZERO` and empty
+/// `hook_data`). NEVER blacklists any hooked pool or custom wrapper!
+fn is_explicitly_unhooked_singleton_edge(meta: &ReadyEdgeMeta) -> bool {
+    if has_non_empty_hook_data(meta.hook_data.as_deref()) {
+        return false;
+    }
+    let mut saw_zero_hook = false;
+    for (k, v) in &meta.observed_params {
+        if k.to_ascii_lowercase().contains("hook") {
+            if let Ok(addr) = v.trim().parse::<Address>() {
+                if addr.is_zero() {
+                    saw_zero_hook = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_zero_hook
+}
+
+/// Returns `true` iff `meta` carries a non-empty hook payload, a non-zero hook contract address,
+/// or belongs to a hook / custom-accounting / wrapper adapter family.
+fn is_wrapper_or_hook_edge(meta: &ReadyEdgeMeta) -> bool {
+    if has_non_empty_hook_data(meta.hook_data.as_deref()) {
+        return true;
+    }
+    for (k, v) in &meta.observed_params {
+        if k.to_ascii_lowercase().contains("hook") {
+            if let Ok(addr) = v.trim().parse::<Address>() {
+                if !addr.is_zero() {
+                    return true;
+                }
+            }
+        }
+    }
+    let adapter_low = meta.adapter_id.to_ascii_lowercase();
+    adapter_low.contains("hook")
+        || adapter_low.contains("wrapper")
+        || adapter_low.contains("custom-accounting")
+        || adapter_low.contains("custom_accounting")
+}
+
 /// Collects singleton-manager pool addresses (`pool_id.is_some()` + known `TouchIndex` managers)
-/// and hook-bearing edge IDs targeted for `skip_witness: false` read-set capture during cold-start
-/// so non-manager standard AMM cold-start pays zero witness-recording overhead (`C12.3B`).
+/// and the exact set of targeted singleton-manager / wrapper-hook edge IDs for `skip_witness: false`
+/// read-set capture (`C12.3B`, `C12.3C` — excludes ordinary direct-pool AMMs and provably unhooked
+/// `hooks == address(0)` pools with ZERO blacklisting!).
 fn collect_readset_capture_targets(
     ready_rt: &LoadedReadyRuntime,
 ) -> (HashSet<Address>, HashSet<String>) {
@@ -4643,19 +4797,25 @@ fn collect_readset_capture_targets(
         .known_manager_addresses()
         .into_iter()
         .collect();
-    let mut hook_edges: HashSet<String> = HashSet::new();
     for meta in &ready_rt.topology.edge_meta {
         if meta.pool_id.is_some() && !meta.pool_address.is_zero() {
             managers.insert(meta.pool_address);
         }
-        if meta.hook_data.is_some() {
-            hook_edges.insert(meta.edge_id.clone());
+    }
+    let mut target_edges: HashSet<String> = HashSet::new();
+    for meta in &ready_rt.topology.edge_meta {
+        let is_manager_edge =
+            meta.pool_id.is_some() || managers.contains(&meta.pool_address);
+        if (is_manager_edge && !is_explicitly_unhooked_singleton_edge(meta))
+            || is_wrapper_or_hook_edge(meta)
+        {
+            target_edges.insert(meta.edge_id.clone());
         }
     }
-    (managers, hook_edges)
+    (managers, target_edges)
 }
 
-/// Thread-safe per-edge read-set collector attached to [`ProductionL0EdgeQuoter`] (`C12.3B`).
+/// Thread-safe per-edge read-set collector attached to [`ProductionL0EdgeQuoter`] (`C12.3B`, `C12.3C`).
 pub struct L0ReadSetCollector {
     target_pool_managers: HashSet<Address>,
     target_edge_ids: HashSet<String>,
@@ -4697,9 +4857,14 @@ impl L0ReadSetCollector {
 
     #[inline]
     fn is_target_edge(&self, req: &EdgeProbeRequest) -> bool {
-        self.capture_all_edges
-            || self.target_pool_managers.contains(&req.pool_address)
-            || self.target_edge_ids.contains(&req.edge_id)
+        if self.capture_all_edges {
+            return true;
+        }
+        if !self.target_edge_ids.is_empty() {
+            self.target_edge_ids.contains(&req.edge_id)
+        } else {
+            self.target_pool_managers.contains(&req.pool_address)
+        }
     }
 
     #[inline]
@@ -7014,7 +7179,20 @@ struct CachedTwoHopPrefix {
     second_idx: usize,
 }
 
-/// Persistent incremental per-token best 1-hop / 2-hop WETH prefix cache (`C12.3A` Dedup #4).
+/// Zero-allocation compact prefix selection identity for O(1) probe dependency comparison (`C12.3C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixSelectionKey {
+    DirectWeth,
+    OneHop(usize),
+    TwoHop(usize, usize),
+    Unavailable,
+}
+
+/// Persistent incremental per-token best 1-hop / 2-hop WETH prefix cache (`C12.3A`, `C12.3C`).
+///
+/// Tracks `watched_disabled_1hop` / `watched_disabled_2hop` STRICTLY for tokens actually cached
+/// in `one_hop` / `two_hop` (typically ~150–300 probe target tokens, ZERO scan of the 134k
+/// cumulative `disabled_edge_ids` set or 75k global disabled prefix edges!).
 #[derive(Debug, Clone, Default)]
 struct IncrementalPrefixCacheState {
     initialized: bool,
@@ -7022,13 +7200,18 @@ struct IncrementalPrefixCacheState {
     snapshot_graph_generation: u64,
     one_hop: HashMap<Address, Option<CachedOneHopPrefix>>,
     two_hop: HashMap<Address, Option<CachedTwoHopPrefix>>,
-    disabled_prefix_edges: HashSet<String>,
+    /// Per cached 1-hop token: indices into `edge_meta` of candidate `WETH -> token` edges that
+    /// were in `disabled_edge_ids` when `one_hop[token]` was last computed.
+    watched_disabled_1hop: HashMap<Address, Vec<usize>>,
+    /// Per cached 2-hop token: indices into `edge_meta` of candidate `mid -> token` edges that
+    /// were in `disabled_edge_ids` when `two_hop[token]` was last computed.
+    watched_disabled_2hop: HashMap<Address, Vec<usize>>,
     removed_prefix_edges: HashSet<String>,
 }
 
 /// Bounded delta rollback log tying candidate prefix cache mutations strictly to the committed
-/// baseline (`C12.0` + `C12.3A`): O(1) commit via dropping the log, and exact bit-for-bit
-/// rollback if a candidate cutover is superseded without calling `confirm_snapshot_committed`.
+/// baseline (`C12.0` + `C12.3A` + `C12.3C`): O(1) commit via dropping the log, and exact
+/// bit-for-bit rollback if a candidate cutover is superseded without `confirm_snapshot_committed`.
 #[derive(Debug, Clone, Default)]
 struct PrefixCacheRollbackLog {
     force_clear_on_rollback: bool,
@@ -7039,21 +7222,37 @@ struct PrefixCacheRollbackLog {
     prev_one_hop: HashMap<Address, Option<Option<CachedOneHopPrefix>>>,
     /// Maps each mutated token -> its prior `Option<Option<CachedTwoHopPrefix>>` (`None` = absent).
     prev_two_hop: HashMap<Address, Option<Option<CachedTwoHopPrefix>>>,
-    added_disabled_prefix_edges: Vec<String>,
-    removed_disabled_prefix_edges: Vec<String>,
+    prev_watched_disabled_1hop: HashMap<Address, Option<Vec<usize>>>,
+    prev_watched_disabled_2hop: HashMap<Address, Option<Vec<usize>>>,
     prev_removed_prefix_edges: HashSet<String>,
 }
 
 impl PrefixCacheRollbackLog {
-    fn record_one_hop(&mut self, token: Address, prev: Option<Option<CachedOneHopPrefix>>) {
+    fn record_one_hop(
+        &mut self,
+        token: Address,
+        prev: Option<Option<CachedOneHopPrefix>>,
+        prev_watched: Option<Vec<usize>>,
+    ) {
         if !self.force_clear_on_rollback {
             self.prev_one_hop.entry(token).or_insert(prev);
+            self.prev_watched_disabled_1hop
+                .entry(token)
+                .or_insert(prev_watched);
         }
     }
 
-    fn record_two_hop(&mut self, token: Address, prev: Option<Option<CachedTwoHopPrefix>>) {
+    fn record_two_hop(
+        &mut self,
+        token: Address,
+        prev: Option<Option<CachedTwoHopPrefix>>,
+        prev_watched: Option<Vec<usize>>,
+    ) {
         if !self.force_clear_on_rollback {
             self.prev_two_hop.entry(token).or_insert(prev);
+            self.prev_watched_disabled_2hop
+                .entry(token)
+                .or_insert(prev_watched);
         }
     }
 
@@ -7085,11 +7284,25 @@ impl PrefixCacheRollbackLog {
                 }
             }
         }
-        for eid in self.added_disabled_prefix_edges {
-            cache.disabled_prefix_edges.remove(&eid);
+        for (tok, prev_opt) in self.prev_watched_disabled_1hop {
+            match prev_opt {
+                Some(v) => {
+                    cache.watched_disabled_1hop.insert(tok, v);
+                }
+                None => {
+                    cache.watched_disabled_1hop.remove(&tok);
+                }
+            }
         }
-        for eid in self.removed_disabled_prefix_edges {
-            cache.disabled_prefix_edges.insert(eid);
+        for (tok, prev_opt) in self.prev_watched_disabled_2hop {
+            match prev_opt {
+                Some(v) => {
+                    cache.watched_disabled_2hop.insert(tok, v);
+                }
+                None => {
+                    cache.watched_disabled_2hop.remove(&tok);
+                }
+            }
         }
         cache.removed_prefix_edges = self.prev_removed_prefix_edges;
     }
@@ -7162,10 +7375,10 @@ pub struct PropAmmR2ProbeTableManager {
     /// Dynamic probe removals drained since the last confirmed commit (retained until commit so
     /// a superseded cutover never drops an evicted dynamic probe removal).
     uncommitted_dynamic_removals: BTreeSet<String>,
-    /// Exact `(resolved_prefix_edge_id, resolved_amount_in)` key each currently-compiled probe was
-    /// built with, enabling exact O(1) prefix-change detection without false positives from
-    /// cumulative `disabled_edge_ids` / `removed_edge_ids`.
-    compiled_key_by_edge: HashMap<String, (Option<String>, U256)>,
+    /// Exact zero-allocation `(PrefixSelectionKey, resolved_amount_in)` key each currently-compiled
+    /// probe was built with, enabling O(1) prefix-change detection without false positives from
+    /// cumulative `disabled_edge_ids` / `removed_edge_ids` or unchanged-winner prefix reprices.
+    compiled_key_by_edge: HashMap<String, (PrefixSelectionKey, U256)>,
     prefix_edge_by_probe_edge: HashMap<String, String>,
     second_prefix_edge_by_probe_edge: HashMap<String, String>,
     current_failed_reasons: BTreeMap<String, String>,
@@ -7365,16 +7578,21 @@ impl PropAmmR2ProbeTableManager {
     }
 
     fn best_1hop_cached_from_indices(
-        &self,
+        edge_meta: &[ReadyEdgeMeta],
         indices: &[usize],
         snapshot: &BlockSnapshot,
+        watched_disabled: &mut Vec<usize>,
     ) -> Option<CachedOneHopPrefix> {
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let mut best: Option<CachedOneHopPrefix> = None;
         for &idx in indices {
-            let meta = &self.ready_rt.topology.edge_meta[idx];
-            if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
+            let meta = &edge_meta[idx];
+            if disabled.contains(&meta.edge_id) {
+                watched_disabled.push(idx);
+                continue;
+            }
+            if removed.contains(&meta.edge_id) {
                 continue;
             }
             let (has_quote, out_amt) = match snapshot.quote_overlay.quotes.get(&meta.edge_id) {
@@ -7405,29 +7623,53 @@ impl PropAmmR2ProbeTableManager {
         best
     }
 
-    fn compute_1hop_weth_prefix(
-        &self,
+    fn compute_1hop_weth_prefix_with_watched(
+        edge_meta: &[ReadyEdgeMeta],
+        weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        fallback_weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
         token: Address,
         snapshot: &BlockSnapshot,
-    ) -> Option<CachedOneHopPrefix> {
-        let primary = self
-            .weth_out_edges_by_token
-            .get(&token)
-            .and_then(|indices| self.best_1hop_cached_from_indices(indices, snapshot));
-        match primary {
+    ) -> (Option<CachedOneHopPrefix>, Vec<usize>) {
+        let mut watched_disabled = Vec::new();
+        let primary = weth_out_edges_by_token.get(&token).and_then(|indices| {
+            Self::best_1hop_cached_from_indices(edge_meta, indices, snapshot, &mut watched_disabled)
+        });
+        let best = match primary {
             Some(found) if found.has_quote => Some(found),
             unquoted_or_none => {
-                let fallback = self
-                    .fallback_weth_out_edges_by_token
+                let fallback = fallback_weth_out_edges_by_token
                     .get(&token)
-                    .and_then(|indices| self.best_1hop_cached_from_indices(indices, snapshot));
+                    .and_then(|indices| {
+                        Self::best_1hop_cached_from_indices(
+                            edge_meta,
+                            indices,
+                            snapshot,
+                            &mut watched_disabled,
+                        )
+                    });
                 match (unquoted_or_none, fallback) {
                     (_, Some(fb)) if fb.has_quote => Some(fb),
                     (Some(prim), _) => Some(prim),
                     (None, fb) => fb,
                 }
             }
-        }
+        };
+        (best, watched_disabled)
+    }
+
+    fn compute_1hop_weth_prefix(
+        &self,
+        token: Address,
+        snapshot: &BlockSnapshot,
+    ) -> Option<CachedOneHopPrefix> {
+        Self::compute_1hop_weth_prefix_with_watched(
+            &self.ready_rt.topology.edge_meta,
+            &self.weth_out_edges_by_token,
+            &self.fallback_weth_out_edges_by_token,
+            token,
+            snapshot,
+        )
+        .0
     }
 
     /// Resolves the best 1-hop (`WETH -> token`) prefix edge strictly preferring quoted static
@@ -7455,6 +7697,57 @@ impl PropAmmR2ProbeTableManager {
         best
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_1hop_in_cache_split(
+        edge_meta: &[ReadyEdgeMeta],
+        weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        fallback_weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        prefix_cache: &mut IncrementalPrefixCacheState,
+        uncommitted_prefix_rollback: &mut Option<PrefixCacheRollbackLog>,
+        prefix_cache_hits: &mut u64,
+        prefix_cache_recomputes: &mut u64,
+        token: Address,
+        snapshot: &BlockSnapshot,
+        use_persistent_cache: bool,
+        local_cache: &mut IncrementalPrefixCacheState,
+    ) -> Option<CachedOneHopPrefix> {
+        if use_persistent_cache {
+            if let Some(&hit) = prefix_cache.one_hop.get(&token) {
+                *prefix_cache_hits = prefix_cache_hits.saturating_add(1);
+                return hit;
+            }
+            let (computed, watched) = Self::compute_1hop_weth_prefix_with_watched(
+                edge_meta,
+                weth_out_edges_by_token,
+                fallback_weth_out_edges_by_token,
+                token,
+                snapshot,
+            );
+            *prefix_cache_recomputes = prefix_cache_recomputes.saturating_add(1);
+            if let Some(ref mut rb) = uncommitted_prefix_rollback {
+                rb.record_one_hop(token, None, None);
+            }
+            prefix_cache.one_hop.insert(token, computed);
+            if !watched.is_empty() {
+                prefix_cache.watched_disabled_1hop.insert(token, watched);
+            }
+            computed
+        } else {
+            if let Some(&hit) = local_cache.one_hop.get(&token) {
+                return hit;
+            }
+            let (computed, _) = Self::compute_1hop_weth_prefix_with_watched(
+                edge_meta,
+                weth_out_edges_by_token,
+                fallback_weth_out_edges_by_token,
+                token,
+                snapshot,
+            );
+            local_cache.one_hop.insert(token, computed);
+            computed
+        }
+    }
+
     fn resolve_1hop_in_cache(
         &mut self,
         token: Address,
@@ -7462,55 +7755,68 @@ impl PropAmmR2ProbeTableManager {
         use_persistent_cache: bool,
         local_cache: &mut IncrementalPrefixCacheState,
     ) -> Option<CachedOneHopPrefix> {
-        if use_persistent_cache {
-            if let Some(&hit) = self.prefix_cache.one_hop.get(&token) {
-                self.prefix_cache_hits = self.prefix_cache_hits.saturating_add(1);
-                return hit;
-            }
-            let computed = self.compute_1hop_weth_prefix(token, snapshot);
-            self.prefix_cache_recomputes = self.prefix_cache_recomputes.saturating_add(1);
-            if let Some(ref mut rb) = self.uncommitted_prefix_rollback {
-                rb.record_one_hop(token, None);
-            }
-            self.prefix_cache.one_hop.insert(token, computed);
-            computed
-        } else {
-            if let Some(&hit) = local_cache.one_hop.get(&token) {
-                return hit;
-            }
-            let computed = self.compute_1hop_weth_prefix(token, snapshot);
-            local_cache.one_hop.insert(token, computed);
-            computed
-        }
+        Self::resolve_1hop_in_cache_split(
+            &self.ready_rt.topology.edge_meta,
+            &self.weth_out_edges_by_token,
+            &self.fallback_weth_out_edges_by_token,
+            &mut self.prefix_cache,
+            &mut self.uncommitted_prefix_rollback,
+            &mut self.prefix_cache_hits,
+            &mut self.prefix_cache_recomputes,
+            token,
+            snapshot,
+            use_persistent_cache,
+            local_cache,
+        )
     }
 
-    fn best_2hop_in_cache_from_indices(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn best_2hop_in_cache_from_indices_split(
+        edge_meta: &[ReadyEdgeMeta],
+        weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        fallback_weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        prefix_cache: &mut IncrementalPrefixCacheState,
+        uncommitted_prefix_rollback: &mut Option<PrefixCacheRollbackLog>,
+        prefix_cache_hits: &mut u64,
+        prefix_cache_recomputes: &mut u64,
         indices: &[usize],
         snapshot: &BlockSnapshot,
         use_persistent_cache: bool,
         local_cache: &mut IncrementalPrefixCacheState,
+        watched_disabled: &mut Vec<usize>,
     ) -> Option<CachedTwoHopPrefix> {
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let mut best: Option<(usize, usize, U256)> = None;
         for &idx in indices {
-            let (token_in, out_amt) = {
-                let meta = &self.ready_rt.topology.edge_meta[idx];
-                if disabled.contains(&meta.edge_id) || removed.contains(&meta.edge_id) {
-                    continue;
-                }
-                let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) else {
-                    continue;
-                };
-                if q2.amount_out_raw.is_zero() {
-                    continue;
-                }
-                (meta.token_in, q2.amount_out_raw)
+            let meta = &edge_meta[idx];
+            if disabled.contains(&meta.edge_id) {
+                watched_disabled.push(idx);
+                continue;
+            }
+            if removed.contains(&meta.edge_id) {
+                continue;
+            }
+            let Some(q2) = snapshot.quote_overlay.quotes.get(&meta.edge_id) else {
+                continue;
             };
-            if let Some(first) =
-                self.resolve_1hop_in_cache(token_in, snapshot, use_persistent_cache, local_cache)
-            {
+            if q2.amount_out_raw.is_zero() {
+                continue;
+            }
+            let (token_in, out_amt) = (meta.token_in, q2.amount_out_raw);
+            if let Some(first) = Self::resolve_1hop_in_cache_split(
+                edge_meta,
+                weth_out_edges_by_token,
+                fallback_weth_out_edges_by_token,
+                prefix_cache,
+                uncommitted_prefix_rollback,
+                prefix_cache_hits,
+                prefix_cache_recomputes,
+                token_in,
+                snapshot,
+                use_persistent_cache,
+                local_cache,
+            ) {
                 if first.has_quote {
                     let replace = match best {
                         None => true,
@@ -7530,7 +7836,91 @@ impl PropAmmR2ProbeTableManager {
 
     /// Resolves the best 2-hop (`WETH -> mid -> token`) prefix pair strictly preferring static
     /// base-chain public AMM pools (`two_hop_candidates_by_token_out`), falling back to PropAMM
-    /// pools (`fallback_two_hop_candidates_by_token_out`) ONLY when zero static public paths exist.
+    /// pools (`fallback_two_hop_candidates_by_token_out`) ONLY when zero static public paths exist,
+    /// with ZERO `Vec<usize>` cloning (`C12.3C`).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_2hop_in_cache_split(
+        edge_meta: &[ReadyEdgeMeta],
+        weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        fallback_weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        two_hop_candidates_by_token_out: &HashMap<Address, Vec<usize>>,
+        fallback_two_hop_candidates_by_token_out: &HashMap<Address, Vec<usize>>,
+        prefix_cache: &mut IncrementalPrefixCacheState,
+        uncommitted_prefix_rollback: &mut Option<PrefixCacheRollbackLog>,
+        prefix_cache_hits: &mut u64,
+        prefix_cache_recomputes: &mut u64,
+        token: Address,
+        snapshot: &BlockSnapshot,
+        use_persistent_cache: bool,
+        local_cache: &mut IncrementalPrefixCacheState,
+    ) -> Option<CachedTwoHopPrefix> {
+        if use_persistent_cache {
+            if let Some(&hit) = prefix_cache.two_hop.get(&token) {
+                *prefix_cache_hits = prefix_cache_hits.saturating_add(1);
+                return hit;
+            }
+        } else if let Some(&hit) = local_cache.two_hop.get(&token) {
+            return hit;
+        }
+
+        let mut watched_disabled = Vec::new();
+        let primary = two_hop_candidates_by_token_out
+            .get(&token)
+            .and_then(|indices| {
+                Self::best_2hop_in_cache_from_indices_split(
+                    edge_meta,
+                    weth_out_edges_by_token,
+                    fallback_weth_out_edges_by_token,
+                    prefix_cache,
+                    uncommitted_prefix_rollback,
+                    prefix_cache_hits,
+                    prefix_cache_recomputes,
+                    indices,
+                    snapshot,
+                    use_persistent_cache,
+                    local_cache,
+                    &mut watched_disabled,
+                )
+            });
+        let resolved = match primary {
+            Some(found) => Some(found),
+            None => fallback_two_hop_candidates_by_token_out
+                .get(&token)
+                .and_then(|indices| {
+                    Self::best_2hop_in_cache_from_indices_split(
+                        edge_meta,
+                        weth_out_edges_by_token,
+                        fallback_weth_out_edges_by_token,
+                        prefix_cache,
+                        uncommitted_prefix_rollback,
+                        prefix_cache_hits,
+                        prefix_cache_recomputes,
+                        indices,
+                        snapshot,
+                        use_persistent_cache,
+                        local_cache,
+                        &mut watched_disabled,
+                    )
+                }),
+        };
+
+        if use_persistent_cache {
+            *prefix_cache_recomputes = prefix_cache_recomputes.saturating_add(1);
+            if let Some(ref mut rb) = uncommitted_prefix_rollback {
+                rb.record_two_hop(token, None, None);
+            }
+            prefix_cache.two_hop.insert(token, resolved);
+            if !watched_disabled.is_empty() {
+                prefix_cache
+                    .watched_disabled_2hop
+                    .insert(token, watched_disabled);
+            }
+        } else {
+            local_cache.two_hop.insert(token, resolved);
+        }
+        resolved
+    }
+
     fn resolve_2hop_in_cache(
         &mut self,
         token: Address,
@@ -7538,48 +7928,21 @@ impl PropAmmR2ProbeTableManager {
         use_persistent_cache: bool,
         local_cache: &mut IncrementalPrefixCacheState,
     ) -> Option<CachedTwoHopPrefix> {
-        if use_persistent_cache {
-            if let Some(&hit) = self.prefix_cache.two_hop.get(&token) {
-                self.prefix_cache_hits = self.prefix_cache_hits.saturating_add(1);
-                return hit;
-            }
-        } else if let Some(&hit) = local_cache.two_hop.get(&token) {
-            return hit;
-        }
-
-        let primary_indices: Option<Vec<usize>> =
-            self.two_hop_candidates_by_token_out.get(&token).cloned();
-        let primary = primary_indices.as_deref().and_then(|indices| {
-            self.best_2hop_in_cache_from_indices(indices, snapshot, use_persistent_cache, local_cache)
-        });
-        let resolved = match primary {
-            Some(found) => Some(found),
-            None => {
-                let fb_indices: Option<Vec<usize>> = self
-                    .fallback_two_hop_candidates_by_token_out
-                    .get(&token)
-                    .cloned();
-                fb_indices.as_deref().and_then(|indices| {
-                    self.best_2hop_in_cache_from_indices(
-                        indices,
-                        snapshot,
-                        use_persistent_cache,
-                        local_cache,
-                    )
-                })
-            }
-        };
-
-        if use_persistent_cache {
-            self.prefix_cache_recomputes = self.prefix_cache_recomputes.saturating_add(1);
-            if let Some(ref mut rb) = self.uncommitted_prefix_rollback {
-                rb.record_two_hop(token, None);
-            }
-            self.prefix_cache.two_hop.insert(token, resolved);
-        } else {
-            local_cache.two_hop.insert(token, resolved);
-        }
-        resolved
+        Self::resolve_2hop_in_cache_split(
+            &self.ready_rt.topology.edge_meta,
+            &self.weth_out_edges_by_token,
+            &self.fallback_weth_out_edges_by_token,
+            &self.two_hop_candidates_by_token_out,
+            &self.fallback_two_hop_candidates_by_token_out,
+            &mut self.prefix_cache,
+            &mut self.uncommitted_prefix_rollback,
+            &mut self.prefix_cache_hits,
+            &mut self.prefix_cache_recomputes,
+            token,
+            snapshot,
+            use_persistent_cache,
+            local_cache,
+        )
     }
 
     fn reset_prefix_cache_for_snapshot(
@@ -7587,14 +7950,6 @@ impl PropAmmR2ProbeTableManager {
         snapshot: &BlockSnapshot,
         record_force_clear_rollback: bool,
     ) {
-        let mut disabled_prefix_edges = HashSet::new();
-        for eid in &snapshot.quote_overlay.disabled_edge_ids {
-            if self.prefix_1hop_token_by_edge.contains_key(eid)
-                || self.prefix_2hop_token_by_edge.contains_key(eid)
-            {
-                disabled_prefix_edges.insert(eid.clone());
-            }
-        }
         let mut removed_prefix_edges = HashSet::new();
         for eid in &snapshot.quote_overlay.removed_edge_ids {
             if self.prefix_1hop_token_by_edge.contains_key(eid)
@@ -7609,7 +7964,8 @@ impl PropAmmR2ProbeTableManager {
             snapshot_graph_generation: snapshot.graph_generation,
             one_hop: HashMap::new(),
             two_hop: HashMap::new(),
-            disabled_prefix_edges,
+            watched_disabled_1hop: HashMap::new(),
+            watched_disabled_2hop: HashMap::new(),
             removed_prefix_edges,
         };
         if record_force_clear_rollback {
@@ -7621,8 +7977,9 @@ impl PropAmmR2ProbeTableManager {
     }
 
     /// Incrementally invalidates ONLY tokens whose 1-hop or 2-hop prefix edges changed between
-    /// the prior snapshot and `snapshot` (`C12.3A` Dedup #4), preserving strict `C12.0`
-    /// committed-baseline / superseded-cutover rollback guarantees!
+    /// the prior snapshot and `snapshot` in TRUE `O(|changed| + |removed| + |cached_tokens|)`
+    /// time (ZERO scans of the 134k cumulative `disabled_edge_ids` set or 75k global disabled
+    /// prefix edges — `C12.3C` Fix B), preserving strict `C12.0` rollback & 100% bit-exact parity!
     fn prepare_prefix_cache_for_delta(
         &mut self,
         snapshot: &BlockSnapshot,
@@ -7669,14 +8026,15 @@ impl PropAmmR2ProbeTableManager {
             prev_graph_generation: self.prefix_cache.snapshot_graph_generation,
             prev_one_hop: HashMap::new(),
             prev_two_hop: HashMap::new(),
-            added_disabled_prefix_edges: Vec::new(),
-            removed_disabled_prefix_edges: Vec::new(),
+            prev_watched_disabled_1hop: HashMap::new(),
+            prev_watched_disabled_2hop: HashMap::new(),
             prev_removed_prefix_edges: self.prefix_cache.removed_prefix_edges.clone(),
         };
 
         let changed = &snapshot.quote_overlay.changed_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
+        let edge_meta = &self.ready_rt.topology.edge_meta;
 
         let mut dirty_1hop_tokens: HashSet<Address> = HashSet::new();
         let mut dirty_2hop_tokens: HashSet<Address> = HashSet::new();
@@ -7693,6 +8051,7 @@ impl PropAmmR2ProbeTableManager {
             }
         };
 
+        // 1. O(|changed| + |removed|): mark tokens touched by newly repriced or removed edges.
         for eid in changed {
             mark_edge_dirty(
                 eid,
@@ -7728,56 +8087,72 @@ impl PropAmmR2ProbeTableManager {
                 );
             }
         }
-
-        // Symmetric diff on `disabled_prefix_edges`: catches both newly disabled AND newly
-        // re-enabled prefix edges (even when not listed in `changed_edge_ids`!).
-        let mut newly_disabled: Vec<String> = Vec::new();
-        for eid in disabled {
-            if !self.prefix_cache.disabled_prefix_edges.contains(eid)
-                && (self.prefix_1hop_token_by_edge.contains_key(eid)
-                    || self.prefix_2hop_token_by_edge.contains_key(eid))
-            {
-                newly_disabled.push(eid.clone());
-            }
-        }
-        let mut newly_reenabled: Vec<String> = Vec::new();
-        for eid in &self.prefix_cache.disabled_prefix_edges {
-            if !disabled.contains(eid) {
-                newly_reenabled.push(eid.clone());
-            }
-        }
-        for eid in &newly_disabled {
-            self.prefix_cache.disabled_prefix_edges.insert(eid.clone());
-            mark_edge_dirty(
-                eid,
-                &self.prefix_1hop_token_by_edge,
-                &self.prefix_2hop_token_by_edge,
-                &mut dirty_1hop_tokens,
-                &mut dirty_2hop_tokens,
-            );
-        }
-        for eid in &newly_reenabled {
-            self.prefix_cache.disabled_prefix_edges.remove(eid);
-            mark_edge_dirty(
-                eid,
-                &self.prefix_1hop_token_by_edge,
-                &self.prefix_2hop_token_by_edge,
-                &mut dirty_1hop_tokens,
-                &mut dirty_2hop_tokens,
-            );
-        }
-        rollback_log.added_disabled_prefix_edges = newly_disabled;
-        rollback_log.removed_disabled_prefix_edges = newly_reenabled;
         self.prefix_cache.removed_prefix_edges = next_removed_prefix_edges;
 
-        // Recompute ONLY affected cached 1-hop tokens first; propagate invalidation to cached
-        // 2-hop dependent tokens ONLY when `(edge_meta_idx, has_quote)` actually changed!
+        // 2. O(|cached_tokens|): catch any silent disable of a currently-cached 1-hop / 2-hop
+        //    winning edge (even if absent from `removed_edge_ids`) AND any silent re-enable of a
+        //    watched disabled candidate edge of a cached token (even if absent from `changed`)!
+        for (&tok, cached_opt) in &self.prefix_cache.one_hop {
+            if dirty_1hop_tokens.contains(&tok) {
+                continue;
+            }
+            if let Some(c) = cached_opt {
+                if disabled.contains(&edge_meta[c.edge_meta_idx].edge_id) {
+                    dirty_1hop_tokens.insert(tok);
+                    continue;
+                }
+            }
+            if let Some(watched) = self.prefix_cache.watched_disabled_1hop.get(&tok) {
+                if watched
+                    .iter()
+                    .any(|&idx| !disabled.contains(&edge_meta[idx].edge_id))
+                {
+                    dirty_1hop_tokens.insert(tok);
+                }
+            }
+        }
+        for (&tok, cached_opt) in &self.prefix_cache.two_hop {
+            if dirty_2hop_tokens.contains(&tok) {
+                continue;
+            }
+            if let Some(c) = cached_opt {
+                if disabled.contains(&edge_meta[c.first_idx].edge_id)
+                    || disabled.contains(&edge_meta[c.second_idx].edge_id)
+                {
+                    dirty_2hop_tokens.insert(tok);
+                    continue;
+                }
+            }
+            if let Some(watched) = self.prefix_cache.watched_disabled_2hop.get(&tok) {
+                if watched
+                    .iter()
+                    .any(|&idx| !disabled.contains(&edge_meta[idx].edge_id))
+                {
+                    dirty_2hop_tokens.insert(tok);
+                }
+            }
+        }
+
+        // 3. Recompute ONLY affected cached 1-hop tokens first; propagate invalidation to cached
+        //    2-hop dependent tokens ONLY when `(edge_meta_idx, has_quote)` actually changed!
         for mid in dirty_1hop_tokens {
             if let Some(&old_val) = self.prefix_cache.one_hop.get(&mid) {
-                rollback_log.record_one_hop(mid, Some(old_val));
-                let new_val = self.compute_1hop_weth_prefix(mid, snapshot);
+                let old_watched = self.prefix_cache.watched_disabled_1hop.remove(&mid);
+                rollback_log.record_one_hop(mid, Some(old_val), old_watched);
+                let (new_val, new_watched) = Self::compute_1hop_weth_prefix_with_watched(
+                    &self.ready_rt.topology.edge_meta,
+                    &self.weth_out_edges_by_token,
+                    &self.fallback_weth_out_edges_by_token,
+                    mid,
+                    snapshot,
+                );
                 self.prefix_cache_recomputes = self.prefix_cache_recomputes.saturating_add(1);
                 self.prefix_cache.one_hop.insert(mid, new_val);
+                if !new_watched.is_empty() {
+                    self.prefix_cache
+                        .watched_disabled_1hop
+                        .insert(mid, new_watched);
+                }
                 let old_sig = old_val.map(|v| (v.edge_meta_idx, v.has_quote));
                 let new_sig = new_val.map(|v| (v.edge_meta_idx, v.has_quote));
                 if old_sig != new_sig {
@@ -7792,10 +8167,11 @@ impl PropAmmR2ProbeTableManager {
             }
         }
 
-        // Evict ONLY invalidated cached 2-hop tokens so they recompute lazily if queried.
+        // 4. Evict ONLY invalidated cached 2-hop tokens so they recompute lazily if queried.
         for tok in dirty_2hop_tokens {
             if let Some(old_val) = self.prefix_cache.two_hop.remove(&tok) {
-                rollback_log.record_two_hop(tok, Some(old_val));
+                let old_watched = self.prefix_cache.watched_disabled_2hop.remove(&tok);
+                rollback_log.record_two_hop(tok, Some(old_val), old_watched);
             }
         }
 
@@ -7804,17 +8180,68 @@ impl PropAmmR2ProbeTableManager {
         self.uncommitted_prefix_rollback = Some(rollback_log);
     }
 
-    /// Computes the exact dependency key `(resolved_prefix_edge_id, resolved_amount_in)` for
-    /// `eid` against `snapshot` using the persistent incremental prefix cache.
-    fn resolve_compile_dependency_key_in_cache(
-        &mut self,
+    #[inline]
+    fn prefix_selection_to_string(&self, sel: PrefixSelectionKey) -> Option<String> {
+        match sel {
+            PrefixSelectionKey::DirectWeth | PrefixSelectionKey::Unavailable => None,
+            PrefixSelectionKey::OneHop(idx) => {
+                Some(self.ready_rt.topology.edge_meta[idx].edge_id.clone())
+            }
+            PrefixSelectionKey::TwoHop(i1, i2) => Some(format!(
+                "{}|{}",
+                self.ready_rt.topology.edge_meta[i1].edge_id,
+                self.ready_rt.topology.edge_meta[i2].edge_id
+            )),
+        }
+    }
+
+    #[inline]
+    fn failed_dep_key_matches(
+        edge_meta: &[ReadyEdgeMeta],
+        stored: &(Option<String>, U256),
+        sel: PrefixSelectionKey,
+        amount_in: U256,
+    ) -> bool {
+        if stored.1 != amount_in {
+            return false;
+        }
+        match (sel, stored.0.as_deref()) {
+            (PrefixSelectionKey::DirectWeth | PrefixSelectionKey::Unavailable, None) => true,
+            (PrefixSelectionKey::OneHop(idx), Some(s)) => s == edge_meta[idx].edge_id,
+            (PrefixSelectionKey::TwoHop(i1, i2), Some(s)) => {
+                let e1 = edge_meta[i1].edge_id.as_str();
+                let e2 = edge_meta[i2].edge_id.as_str();
+                s.len() == e1.len() + 1 + e2.len()
+                    && s.as_bytes().get(e1.len()) == Some(&b'|')
+                    && s.starts_with(e1)
+                    && s.ends_with(e2)
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes the exact zero-allocation dependency key `(PrefixSelectionKey, resolved_amount_in)`
+    /// for `eid` against `snapshot` using the persistent incremental prefix cache (`C12.3C`).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_compile_dependency_key_compact_split(
+        edge_meta: &[ReadyEdgeMeta],
+        leg_session: &ReadySelectorExecutionLegSession,
+        reference_weth_input: U256,
+        weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        fallback_weth_out_edges_by_token: &HashMap<Address, Vec<usize>>,
+        two_hop_candidates_by_token_out: &HashMap<Address, Vec<usize>>,
+        fallback_two_hop_candidates_by_token_out: &HashMap<Address, Vec<usize>>,
+        prefix_cache: &mut IncrementalPrefixCacheState,
+        uncommitted_prefix_rollback: &mut Option<PrefixCacheRollbackLog>,
+        prefix_cache_hits: &mut u64,
+        prefix_cache_recomputes: &mut u64,
         eid: &str,
         snapshot: &BlockSnapshot,
         use_persistent_cache: bool,
         local_cache: &mut IncrementalPrefixCacheState,
-    ) -> (Option<String>, U256) {
-        let Some(token_in) = self.leg_session.edge_meta(eid).map(|m| m.token_in) else {
-            return (None, self.reference_weth_input);
+    ) -> (PrefixSelectionKey, U256) {
+        let Some(token_in) = leg_session.edge_meta(eid).map(|m| m.token_in) else {
+            return (PrefixSelectionKey::Unavailable, reference_weth_input);
         };
         if token_in == WETH_ADDRESS {
             let amount_in = snapshot
@@ -7823,37 +8250,99 @@ impl PropAmmR2ProbeTableManager {
                 .get(eid)
                 .filter(|q| !q.amount_in_raw.is_zero())
                 .map(|q| q.amount_in_raw)
-                .unwrap_or(self.reference_weth_input);
-            return (None, amount_in);
+                .unwrap_or(reference_weth_input);
+            return (PrefixSelectionKey::DirectWeth, amount_in);
         }
-        if let Some(cached_1hop) =
-            self.resolve_1hop_in_cache(token_in, snapshot, use_persistent_cache, local_cache)
-        {
-            let prefix_eid = &self.ready_rt.topology.edge_meta[cached_1hop.edge_meta_idx].edge_id;
+        if let Some(cached_1hop) = Self::resolve_1hop_in_cache_split(
+            edge_meta,
+            weth_out_edges_by_token,
+            fallback_weth_out_edges_by_token,
+            prefix_cache,
+            uncommitted_prefix_rollback,
+            prefix_cache_hits,
+            prefix_cache_recomputes,
+            token_in,
+            snapshot,
+            use_persistent_cache,
+            local_cache,
+        ) {
+            let prefix_eid = &edge_meta[cached_1hop.edge_meta_idx].edge_id;
             let amount_in = snapshot
                 .quote_overlay
                 .quotes
                 .get(prefix_eid)
                 .filter(|q| !q.amount_in_raw.is_zero())
                 .map(|q| q.amount_in_raw)
-                .unwrap_or(self.reference_weth_input);
-            return (Some(prefix_eid.clone()), amount_in);
+                .unwrap_or(reference_weth_input);
+            return (PrefixSelectionKey::OneHop(cached_1hop.edge_meta_idx), amount_in);
         }
-        if let Some(cached_2hop) =
-            self.resolve_2hop_in_cache(token_in, snapshot, use_persistent_cache, local_cache)
-        {
-            let first_eid = &self.ready_rt.topology.edge_meta[cached_2hop.first_idx].edge_id;
-            let second_eid = &self.ready_rt.topology.edge_meta[cached_2hop.second_idx].edge_id;
+        if let Some(cached_2hop) = Self::resolve_2hop_in_cache_split(
+            edge_meta,
+            weth_out_edges_by_token,
+            fallback_weth_out_edges_by_token,
+            two_hop_candidates_by_token_out,
+            fallback_two_hop_candidates_by_token_out,
+            prefix_cache,
+            uncommitted_prefix_rollback,
+            prefix_cache_hits,
+            prefix_cache_recomputes,
+            token_in,
+            snapshot,
+            use_persistent_cache,
+            local_cache,
+        ) {
+            let first_eid = &edge_meta[cached_2hop.first_idx].edge_id;
             let amount_in = snapshot
                 .quote_overlay
                 .quotes
                 .get(first_eid)
                 .filter(|q| !q.amount_in_raw.is_zero())
                 .map(|q| q.amount_in_raw)
-                .unwrap_or(self.reference_weth_input);
-            return (Some(format!("{first_eid}|{second_eid}")), amount_in);
+                .unwrap_or(reference_weth_input);
+            return (
+                PrefixSelectionKey::TwoHop(cached_2hop.first_idx, cached_2hop.second_idx),
+                amount_in,
+            );
         }
-        (None, self.reference_weth_input)
+        (PrefixSelectionKey::Unavailable, reference_weth_input)
+    }
+
+    fn resolve_compile_dependency_key_compact(
+        &mut self,
+        eid: &str,
+        snapshot: &BlockSnapshot,
+        use_persistent_cache: bool,
+        local_cache: &mut IncrementalPrefixCacheState,
+    ) -> (PrefixSelectionKey, U256) {
+        Self::resolve_compile_dependency_key_compact_split(
+            &self.ready_rt.topology.edge_meta,
+            &self.leg_session,
+            self.reference_weth_input,
+            &self.weth_out_edges_by_token,
+            &self.fallback_weth_out_edges_by_token,
+            &self.two_hop_candidates_by_token_out,
+            &self.fallback_two_hop_candidates_by_token_out,
+            &mut self.prefix_cache,
+            &mut self.uncommitted_prefix_rollback,
+            &mut self.prefix_cache_hits,
+            &mut self.prefix_cache_recomputes,
+            eid,
+            snapshot,
+            use_persistent_cache,
+            local_cache,
+        )
+    }
+
+    fn resolve_compile_dependency_key_in_cache(
+        &mut self,
+        eid: &str,
+        snapshot: &BlockSnapshot,
+        use_persistent_cache: bool,
+        local_cache: &mut IncrementalPrefixCacheState,
+    ) -> (Option<String>, U256) {
+        let (sel, amount_in) =
+            self.resolve_compile_dependency_key_compact(eid, snapshot, use_persistent_cache, local_cache);
+        (self.prefix_selection_to_string(sel), amount_in)
     }
 
     #[allow(clippy::type_complexity)]
@@ -8179,7 +8668,7 @@ impl PropAmmR2ProbeTableManager {
         );
         let mut compiled_keys = Vec::with_capacity(specs.len());
         for spec in &specs {
-            let key = self.resolve_compile_dependency_key_in_cache(
+            let key = self.resolve_compile_dependency_key_compact(
                 &spec.edge_id,
                 snapshot,
                 use_persistent_cache,
@@ -8264,7 +8753,7 @@ impl PropAmmR2ProbeTableManager {
         );
         let mut compiled_keys = Vec::with_capacity(specs.len());
         for spec in &specs {
-            let key = self.resolve_compile_dependency_key_in_cache(
+            let key = self.resolve_compile_dependency_key_compact(
                 &spec.edge_id,
                 snapshot,
                 true,
@@ -8392,8 +8881,9 @@ impl PropAmmR2ProbeTableManager {
             .extend(drained_dyn_removals.iter().cloned());
         let mut removals: BTreeSet<String> = drained_dyn_removals;
 
-        // 1. Prune removed edges unconditionally, and prune newly disabled static edges (`P0-05`),
-        //    while keeping dynamically observed live overlay/PropAMM edges warm across cutovers!
+        // 1. Prune removed edges unconditionally (`O(|removed|)`), and prune newly disabled live
+        //    tracked probes STRICTLY over our small live probe tables (~1.5k keys) instead of
+        //    scanning all ~134k cumulative `disabled_edge_ids` on every block (`C12.3C` Fix B)!
         for eid in removed {
             if self.current_specs_by_edge.remove(eid).is_some() {
                 removals.insert(eid.clone());
@@ -8405,103 +8895,115 @@ impl PropAmmR2ProbeTableManager {
             self.current_failed_reasons.remove(eid);
             self.failed_compile_key_by_edge.remove(eid);
         }
-        for eid in disabled {
-            if !self.dynamic_disabled_exempt.contains(eid) {
-                if self.current_specs_by_edge.remove(eid).is_some() {
-                    removals.insert(eid.clone());
-                }
-                self.compiled_key_by_edge.remove(eid);
-                self.pending_dynamic_upserts.remove(eid);
-                self.prefix_edge_by_probe_edge.remove(eid);
-                self.second_prefix_edge_by_probe_edge.remove(eid);
-                self.current_failed_reasons.remove(eid);
-                self.failed_compile_key_by_edge.remove(eid);
-            }
-        }
-
-        // 2. Collect tokens whose `WETH -> token` prefix edge was actively repriced in `changed`
-        //    (NOTE: `disabled` / `removed` are cumulative across blocks and are handled exactly
-        //    via `prefix_invalidated` + O(1) persistent incremental prefix cache lookups below!).
-        let mut changed_weth_prefix_tokens: HashSet<Address> = HashSet::new();
-        for eid in changed {
-            if let Some(meta) = self.leg_session.edge_meta(eid) {
-                if meta.token_in == WETH_ADDRESS && meta.token_out != WETH_ADDRESS {
-                    changed_weth_prefix_tokens.insert(meta.token_out);
+        let mut newly_disabled_tracked: Vec<String> = Vec::new();
+        {
+            let mut seen_disabled: HashSet<&str> = HashSet::new();
+            for eid in self
+                .current_specs_by_edge
+                .keys()
+                .chain(self.current_failed_reasons.keys())
+                .chain(self.compiled_key_by_edge.keys())
+                .chain(self.failed_compile_key_by_edge.keys())
+                .chain(self.pending_dynamic_upserts.iter())
+            {
+                if seen_disabled.insert(eid.as_str())
+                    && !self.dynamic_disabled_exempt.contains(eid)
+                    && disabled.contains(eid)
+                {
+                    newly_disabled_tracked.push(eid.clone());
                 }
             }
         }
+        for eid in newly_disabled_tracked {
+            if self.current_specs_by_edge.remove(&eid).is_some() {
+                removals.insert(eid.clone());
+            }
+            self.compiled_key_by_edge.remove(&eid);
+            self.pending_dynamic_upserts.remove(&eid);
+            self.prefix_edge_by_probe_edge.remove(&eid);
+            self.second_prefix_edge_by_probe_edge.remove(&eid);
+            self.current_failed_reasons.remove(&eid);
+            self.failed_compile_key_by_edge.remove(&eid);
+        }
 
-        // 3. Identify target static + dynamic PropAMM edges needing incremental recompilation,
-        //    consulting the persistent incremental prefix cache in O(1) per token instead of
-        //    rebuilding empty caches and rescanning all 44k edges on every block!
-        let all_candidates: Vec<String> = self
-            .target_edge_ids
-            .iter()
-            .chain(self.dynamic_observed_order.iter())
-            .cloned()
-            .collect();
+        // 2. Identify target static + dynamic PropAMM edges needing incremental recompilation in
+        //    O(|target_edges|) with ZERO `Vec<String>` cloning and ZERO false recompiles when a
+        //    prefix edge repriced without changing the winning `(PrefixSelectionKey, amount_in)`!
         let mut local_cache = IncrementalPrefixCacheState::default();
         let mut affected: Vec<String> = Vec::new();
         let mut skipped_cached_failed_count = 0usize;
 
-        for eid in &all_candidates {
-            if removed.contains(eid) {
-                continue;
-            }
-            if disabled.contains(eid) && !self.dynamic_disabled_exempt.contains(eid) {
-                continue;
-            }
-            let prefix_invalidated = self
-                .prefix_edge_by_probe_edge
-                .get(eid)
-                .is_some_and(|p| {
-                    changed.contains(p) || removed.contains(p) || disabled.contains(p)
-                })
-                || self
-                    .second_prefix_edge_by_probe_edge
-                    .get(eid)
-                    .is_some_and(|p| {
-                        changed.contains(p) || removed.contains(p) || disabled.contains(p)
-                    });
-            let token_prefix_changed = self.leg_session.edge_meta(eid).is_some_and(|m| {
-                m.token_in != WETH_ADDRESS && changed_weth_prefix_tokens.contains(&m.token_in)
-            });
-            let is_changed = changed.contains(eid);
-            let has_current_spec = self.current_specs_by_edge.contains_key(eid);
-            if has_current_spec {
-                if is_changed || prefix_invalidated || token_prefix_changed {
-                    affected.push(eid.clone());
+        {
+            let edge_meta = &self.ready_rt.topology.edge_meta;
+            let leg_session = &self.leg_session;
+            let reference_weth_input = self.reference_weth_input;
+            let weth_out = &self.weth_out_edges_by_token;
+            let fb_weth_out = &self.fallback_weth_out_edges_by_token;
+            let two_hop_cands = &self.two_hop_candidates_by_token_out;
+            let fb_two_hop_cands = &self.fallback_two_hop_candidates_by_token_out;
+            let prefix_cache = &mut self.prefix_cache;
+            let uncommitted_rb = &mut self.uncommitted_prefix_rollback;
+            let hits = &mut self.prefix_cache_hits;
+            let recomputes = &mut self.prefix_cache_recomputes;
+            let dyn_exempt = &self.dynamic_disabled_exempt;
+            let cur_specs = &self.current_specs_by_edge;
+            let compiled_keys_map = &self.compiled_key_by_edge;
+            let failed_keys_map = &self.failed_compile_key_by_edge;
+
+            for eid in self
+                .target_edge_ids
+                .iter()
+                .chain(self.dynamic_observed_order.iter())
+            {
+                if removed.contains(eid) {
                     continue;
                 }
-                let current_key = self.resolve_compile_dependency_key_in_cache(
+                if disabled.contains(eid) && !dyn_exempt.contains(eid) {
+                    continue;
+                }
+                let current_key = Self::resolve_compile_dependency_key_compact_split(
+                    edge_meta,
+                    leg_session,
+                    reference_weth_input,
+                    weth_out,
+                    fb_weth_out,
+                    two_hop_cands,
+                    fb_two_hop_cands,
+                    prefix_cache,
+                    uncommitted_rb,
+                    hits,
+                    recomputes,
                     eid,
                     snapshot,
                     true,
                     &mut local_cache,
                 );
-                if self.compiled_key_by_edge.get(eid) != Some(&current_key) {
-                    affected.push(eid.clone());
+                if cur_specs.contains_key(eid) {
+                    // Compiled probe bytecode is a pure deterministic function of
+                    // `(eid, PrefixSelectionKey, amount_in)` -> skip bit-identical recompiles!
+                    if compiled_keys_map.get(eid) != Some(&current_key) {
+                        affected.push(eid.clone());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Not currently in `current_specs_by_edge`: skip ONLY when previously failed with
-            // unchanged edge, unchanged WETH prefix token, AND exact matching dependency key!
-            if !is_changed && !prefix_invalidated && !token_prefix_changed {
-                if let Some(cached_fail_key) = self.failed_compile_key_by_edge.get(eid).cloned() {
-                    let current_key = self.resolve_compile_dependency_key_in_cache(
-                        eid,
-                        snapshot,
-                        true,
-                        &mut local_cache,
-                    );
-                    if current_key == cached_fail_key {
-                        skipped_cached_failed_count =
-                            skipped_cached_failed_count.saturating_add(1);
-                        continue;
+                // Not currently in `current_specs_by_edge`: skip ONLY when previously failed with
+                // unchanged edge AND exact matching `(PrefixSelectionKey, amount_in)` key!
+                if !changed.contains(eid) {
+                    if let Some(cached_fail_key) = failed_keys_map.get(eid) {
+                        if Self::failed_dep_key_matches(
+                            edge_meta,
+                            cached_fail_key,
+                            current_key.0,
+                            current_key.1,
+                        ) {
+                            skipped_cached_failed_count =
+                                skipped_cached_failed_count.saturating_add(1);
+                            continue;
+                        }
                     }
                 }
+                affected.push(eid.clone());
             }
-            affected.push(eid.clone());
         }
 
         let (recompiled, used_map, second_used_map, audit, compiled_keys, failed_keys) =
@@ -8525,7 +9027,7 @@ impl PropAmmR2ProbeTableManager {
                     );
                 let mut compiled_keys = Vec::with_capacity(recompiled.len());
                 for spec in &recompiled {
-                    let key = self.resolve_compile_dependency_key_in_cache(
+                    let key = self.resolve_compile_dependency_key_compact(
                         &spec.edge_id,
                         snapshot,
                         true,
@@ -8944,7 +9446,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             return;
         };
         let raw = dyn_rs.collector.snapshot_raw_readsets();
-        let filtered = filter_discovered_l0_readsets(&raw, &dyn_rs.filter_ctx);
+        let filtered = filter_discovered_l0_readsets_with_touch_index(
+            &raw,
+            &dyn_rs.filter_ctx,
+            Some(&rt.touch_index),
+        );
         if filtered.bindings == dyn_rs.applied_bindings {
             return;
         }
@@ -8956,11 +9462,15 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             self.touch_index_override = Some(Arc::new(enriched));
             dyn_rs.applied_bindings = filtered.bindings;
             let _ = self.telemetry.emit_live_log_line(&format!(
-                "[l0-readset] dynamic_update=true auto_bound_contracts={} auto_bound_edges={} filtered_high_fanout={} filtered_noisy_edges={}",
+                "[l0-readset] dynamic_update=true targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+                filtered.targeted_manager_edges,
                 filtered.auto_bound_contracts,
                 filtered.auto_bound_edges,
+                filtered.skipped_already_bound,
+                filtered.skipped_non_target_edges,
                 filtered.filtered_high_fanout,
                 filtered.filtered_noisy_edges,
+                filtered.raw_edges_observed,
             ));
         }
     }
@@ -9070,12 +9580,10 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
                 });
             }
         }
-        for eid in next_snapshot
-            .quote_overlay
-            .removed_edge_ids
-            .iter()
-            .chain(next_snapshot.quote_overlay.disabled_edge_ids.iter())
-        {
+        // C12.3C Fix B: `block_touched_state_keys` MUST contain ONLY edges actually changed or
+        // removed in THIS block (`changed_edge_ids` + `removed_edge_ids`), NEVER the ~134k
+        // cumulative `disabled_edge_ids` set (which inflated both `probeRefreshUs` and `publishUs`!).
+        for eid in &next_snapshot.quote_overlay.removed_edge_ids {
             if let Some(&idx) = next_snapshot.static_topology.edge_index_by_id.get(eid) {
                 touched_state_keys.insert(
                     next_snapshot.static_topology.edges[idx]
@@ -10015,21 +10523,24 @@ fn seed_initial_quote_overlay(
             let mut discovered_readset_bindings = BTreeMap::new();
             let mut enriched_touch_index = None;
             if !rec.discovered_readset_bindings.is_empty() {
-                let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(
-                    boot,
-                    boot.ready_report.loaded_runtime.as_deref(),
-                );
+                let ready_rt_opt = boot.ready_report.loaded_runtime.as_deref();
+                let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, ready_rt_opt);
                 let filtered = filter_persisted_readset_bindings(
                     &rec.discovered_readset_bindings,
                     topo.as_ref(),
                     &filter_ctx,
+                    ready_rt_opt.map(|rt| &rt.touch_index),
                 );
                 let _ = boot.telemetry.emit_live_log_line(&format!(
-                    "[l0-readset] source=tape-initial-quote-overlay auto_bound_contracts={} auto_bound_edges={} filtered_high_fanout={} filtered_noisy_edges={}",
+                    "[l0-readset] source=tape-initial-quote-overlay targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+                    filtered.targeted_manager_edges,
                     filtered.auto_bound_contracts,
                     filtered.auto_bound_edges,
+                    filtered.skipped_already_bound,
+                    filtered.skipped_non_target_edges,
                     filtered.filtered_high_fanout,
                     filtered.filtered_noisy_edges,
+                    filtered.raw_edges_observed,
                 ));
                 if !filtered.bindings.is_empty() {
                     if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_deref() {
@@ -10239,7 +10750,7 @@ fn seed_initial_quote_overlay(
             target_pool_managers,
             target_hook_edges,
             false,
-            false,
+            true,
             true,
         ));
         let quoter = ProductionL0EdgeQuoter::new(
@@ -10279,11 +10790,18 @@ fn seed_initial_quote_overlay(
         // moved during cold-start immediately get repriced during convergence too!
         let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, Some(ready_rt));
         let raw_readsets = cold_readset_collector.snapshot_raw_readsets();
-        let filtered_readsets = filter_discovered_l0_readsets(&raw_readsets, &filter_ctx);
+        let filtered_readsets = filter_discovered_l0_readsets_with_touch_index(
+            &raw_readsets,
+            &filter_ctx,
+            Some(&ready_rt.touch_index),
+        );
         let _ = boot.telemetry.emit_live_log_line(&format!(
-            "[l0-readset] auto_bound_contracts={} auto_bound_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+            "[l0-readset] targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+            filtered_readsets.targeted_manager_edges,
             filtered_readsets.auto_bound_contracts,
             filtered_readsets.auto_bound_edges,
+            filtered_readsets.skipped_already_bound,
+            filtered_readsets.skipped_non_target_edges,
             filtered_readsets.filtered_high_fanout,
             filtered_readsets.filtered_noisy_edges,
             filtered_readsets.raw_edges_observed,
@@ -18120,6 +18638,7 @@ mod tests {
             fallback_only_managers: HashSet::from([pool_manager, balancer_vault]),
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
+            ..L0ReadSetFilterContext::default()
         };
 
         let mut raw_edges: Vec<L0RawEdgeReadSet> = Vec::new();
@@ -18510,6 +19029,7 @@ mod tests {
             fallback_only_managers: HashSet::from([pool_manager]),
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
+            ..L0ReadSetFilterContext::default()
         };
         let filtered = filter_discovered_l0_readsets(&raw_readsets, &filter_ctx);
         assert_eq!(filtered.filtered_high_fanout, 1);
@@ -18669,6 +19189,7 @@ mod tests {
             &loaded.discovered_readset_bindings,
             ready_rt.topology.static_topology.as_ref(),
             &filter_ctx,
+            Some(&base_touch),
         );
         assert_eq!(reloaded_filtered.bindings, filtered.bindings);
         // Legacy overlay without `discoveredReadsetBindings` must still deserialize cleanly!
@@ -18989,6 +19510,792 @@ mod tests {
             quoter.take_recorded_dirty_batch_sizes(),
             vec![1, 600],
             "tip_following=false pinned hot cutover must remain unchunked"
+        );
+    }
+
+    #[test]
+    fn c12_3c_l0_readset_only_binds_singleton_manager_wrapper_hooks_and_skips_already_bound() {
+        use mev_core::touch::{
+            ActivityKind, CompiledContractScope, CompiledPoolLogScopes, LogScopeKind,
+            PoolActivityRule, PoolLegBinding, PoolLegRefreshIndex, ScopedPoolLegDispatcher,
+            ScopedPoolLegSlice, UnknownTopicBehavior,
+        };
+
+        let venues_dir = selector_native_venues_dir();
+        let mut ready_rt =
+            (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool_manager: Address = "0x000000000004444c5dc75cb358380d2e3de08a90"
+            .parse()
+            .expect("pool_manager");
+        let v4_hook_addr: Address = "0x29ecd85ad43e57457e54046b6609d8e527aa8088"
+            .parse()
+            .expect("v4_hook");
+        let univ3_usdc_weth: Address = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"
+            .parse()
+            .expect("univ3");
+        let direct_amm_pool = Address::repeat_byte(0x41);
+        let direct_amm_dep = Address::repeat_byte(0x42);
+        let custom_wrapper_pool = Address::repeat_byte(0x51);
+        let custom_wrapper_dep = Address::repeat_byte(0x52);
+        let stateless_router = Address::repeat_byte(0x61);
+        let unhooked_dep = Address::repeat_byte(0x71);
+
+        let v4_wrapper_eid = "edge:v4-wrapper-hook".to_string();
+        let v4_unhooked_eid = "edge:v4-plain-unhooked".to_string();
+        let direct_amm_eid = "edge:univ2-direct-amm".to_string();
+        let custom_wrapper_eid = "edge:custom-accounting-wrapper".to_string();
+        let univ3_eid = "edge:univ3-0x88e6".to_string();
+
+        let mk_pair = |eid: &str,
+                       sel: &str,
+                       adapter: &str,
+                       pool: Address,
+                       pool_id: Option<String>,
+                       hook_data: Option<String>,
+                       obs_params: Vec<(String, String)>| {
+            let srk = match &pool_id {
+                Some(pid) => format!("1:{pool:#x}:{pid}"),
+                None => format!("1:{pool:#x}"),
+            };
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: srk.clone(),
+                state_resource_key: srk.clone(),
+                conflict_resources: vec![srk.clone()],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: sel.to_string(),
+                adapter_id: adapter.to_string(),
+                pool_address: pool,
+                pool_id,
+                pool_namespace: None,
+                token_in: weth,
+                token_out: usdc,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: srk.clone(),
+                resources: vec![srk.clone()],
+                instance_key: srk.clone(),
+                conflict_key: srk.clone(),
+                conflict_resources: vec![srk],
+                is_standby: false,
+                hook_data,
+                observed_params: obs_params,
+            };
+            (stat, meta)
+        };
+
+        let pid_wrapper =
+            "0x551ea65ff7f5f40f07bfd08e973db064cae5ecee2c180aec70dca49d99cd92d7".to_string();
+        let pid_unhooked =
+            "0x0000b6dc3fa99f1e287a233c50edc6f1668e0ac6500c80d429f442a03449ca51".to_string();
+
+        let built = vec![
+            mk_pair(
+                &v4_wrapper_eid,
+                "0x48c89491",
+                "selector-native-0x48c89491",
+                pool_manager,
+                Some(pid_wrapper.clone()),
+                Some("0x".to_string()),
+                vec![(
+                    "descriptor.poolKey.hooks".to_string(),
+                    format!("{v4_hook_addr:#x}"),
+                )],
+            ),
+            mk_pair(
+                &v4_unhooked_eid,
+                "0x48c89491",
+                "selector-native-0x48c89491",
+                pool_manager,
+                Some(pid_unhooked.clone()),
+                Some("0x".to_string()),
+                vec![(
+                    "descriptor.poolKey.hooks".to_string(),
+                    format!("{:#x}", Address::ZERO),
+                )],
+            ),
+            mk_pair(
+                &direct_amm_eid,
+                "0x022c0d9f",
+                "selector-native-0x022c0d9f",
+                direct_amm_pool,
+                None,
+                None,
+                Vec::new(),
+            ),
+            mk_pair(
+                &custom_wrapper_eid,
+                "0xaaaaaaaa",
+                "selector-native-custom-accounting-wrapper",
+                custom_wrapper_pool,
+                None,
+                Some("0x1234".to_string()),
+                Vec::new(),
+            ),
+            mk_pair(
+                &univ3_eid,
+                "0x128acb08",
+                "selector-native-0x128acb08",
+                univ3_usdc_weth,
+                None,
+                None,
+                Vec::new(),
+            ),
+        ];
+
+        ready_rt.topology.edge_meta = built.iter().map(|(_, m)| m.clone()).collect();
+        ready_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "c12-3c-readset-tightening",
+            B256::repeat_byte(0x3c),
+            built.into_iter().map(|(s, _)| s).collect(),
+        );
+        ready_rt.topology.standby_edge_keys.clear();
+        ready_rt.topology.standby_edges_by_pool.clear();
+        ready_rt.topology.verified_call_targets.clear();
+
+        // Build TouchIndex where:
+        // - `PoolManager` is primary scoped manager for both V4 edges;
+        // - `univ3_usdc_weth` is primary pool ONLY for `univ3_eid` (NOT for `v4_wrapper_eid`);
+        // - `v4_hook_addr` is ALREADY bound in `extra_dispatcher` for `v4_wrapper_eid`;
+        // - `stateless_router` is declared `LogScopeKind::StatelessRouter`.
+        let primary_idx = PoolLegRefreshIndex::build_published(&[
+            PoolLegBinding {
+                pool_address: pool_manager,
+                pool_id: Some(pid_wrapper.clone()),
+                pool_namespace: None,
+                leg_id: v4_wrapper_eid.clone(),
+                state_key: format!("1:{pool_manager:#x}:{pid_wrapper}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::PoolIdEvent],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: pool_manager,
+                pool_id: Some(pid_unhooked.clone()),
+                pool_namespace: None,
+                leg_id: v4_unhooked_eid.clone(),
+                state_key: format!("1:{pool_manager:#x}:{pid_unhooked}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::PoolIdEvent],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: direct_amm_pool,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: direct_amm_eid.clone(),
+                state_key: format!("1:{direct_amm_pool:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: custom_wrapper_pool,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: custom_wrapper_eid.clone(),
+                state_key: format!("1:{custom_wrapper_pool:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: univ3_usdc_weth,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: univ3_eid.clone(),
+                state_key: format!("1:{univ3_usdc_weth:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            },
+        ])
+        .expect("primary");
+        let extra_idx = PoolLegRefreshIndex::build(
+            &[PoolLegBinding {
+                pool_address: v4_hook_addr,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: v4_wrapper_eid.clone(),
+                state_key: format!("1:{pool_manager:#x}:{pid_wrapper}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            }],
+            false,
+        )
+        .expect("extra");
+        let mut scopes = CompiledPoolLogScopes::default();
+        scopes.stateless_routers.insert(stateless_router);
+        scopes.contracts_by_addr.insert(
+            stateless_router,
+            CompiledContractScope {
+                address: stateless_router,
+                scope_kind: LogScopeKind::StatelessRouter,
+                id_format: None,
+                settlement_balance_only: false,
+                unknown_topic_behavior: UnknownTopicBehavior::Ignore,
+                ignore_pool_id_calldata_selectors: HashSet::new(),
+                binding_check_lookup_selector: None,
+                topic_rules: HashMap::new(),
+                anonymous_rules: Vec::new(),
+            },
+        );
+        let scopes = Arc::new(scopes);
+        ready_rt.touch_index = TouchIndex::from_dispatchers(
+            ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "primary".into(),
+                index: primary_idx,
+                pool_log_scopes: Arc::clone(&scopes),
+            }]),
+            Some(ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "extra".into(),
+                index: extra_idx,
+                pool_log_scopes: Arc::clone(&scopes),
+            }])),
+            scopes,
+        );
+
+        // 1. Verify `collect_readset_capture_targets` targets ONLY the hooked V4 manager edge and
+        //    the custom wrapper edge — NEVER the ordinary direct-pool AMM or unhooked hooks==0 V4!
+        let (target_mgrs, target_edges) = collect_readset_capture_targets(&ready_rt);
+        assert!(target_mgrs.contains(&pool_manager));
+        assert!(target_edges.contains(&v4_wrapper_eid));
+        assert!(target_edges.contains(&custom_wrapper_eid));
+        assert!(
+            !target_edges.contains(&direct_amm_eid),
+            "ordinary direct-pool AMM must NOT be targeted for third-party read-set capture"
+        );
+        assert!(
+            !target_edges.contains(&v4_unhooked_eid),
+            "provably unhooked hooks==0 V4 pool must NOT be targeted for witness capture"
+        );
+
+        // 2. Verify `L0ReadSetCollector` with `record_only_targets = true` drops direct AMM & unhooked V4!
+        let collector = L0ReadSetCollector::new(target_mgrs, target_edges.clone(), false, true, true);
+        let mk_req = |eid: &str, pool: Address| EdgeProbeRequest {
+            edge_id: eid.to_string(),
+            instance_key: eid.to_string(),
+            pool_address: pool,
+            token_in: weth,
+            token_out: usdc,
+            amount_in_raw: U256::from(1_000u64),
+            block_number: 26_708_900,
+            block_hash: B256::repeat_byte(0x11),
+        };
+        assert!(collector.should_force_witness_for_edge(&mk_req(&v4_wrapper_eid, pool_manager)));
+        assert!(collector.should_force_witness_for_edge(&mk_req(
+            &custom_wrapper_eid,
+            custom_wrapper_pool
+        )));
+        assert!(!collector.should_force_witness_for_edge(&mk_req(&direct_amm_eid, direct_amm_pool)));
+        assert!(!collector.should_force_witness_for_edge(&mk_req(&v4_unhooked_eid, pool_manager)));
+
+        collector.record_edge_witnessed_slots(
+            &mk_req(&direct_amm_eid, direct_amm_pool),
+            &[(direct_amm_dep, B256::ZERO)],
+        );
+        collector.record_edge_witnessed_slots(
+            &mk_req(&v4_wrapper_eid, pool_manager),
+            &[
+                (pool_manager, B256::ZERO),
+                (v4_hook_addr, B256::ZERO),
+                (stateless_router, B256::ZERO),
+                (univ3_usdc_weth, B256::ZERO),
+            ],
+        );
+        let snap_raw = collector.snapshot_raw_readsets();
+        assert_eq!(snap_raw.len(), 1);
+        assert_eq!(snap_raw[0].edge_id, v4_wrapper_eid);
+
+        // 3. Even if ALL 4 raw observations are fed directly into `filter_discovered_l0_readsets_with_touch_index`:
+        //    - Ordinary direct-pool AMM & unhooked V4 are skipped (`skipped_non_target_edges == 2`);
+        //    - `v4_hook_addr` (ALREADY bound in TouchIndex extra!) is skipped (`skipped_already_bound == 1`);
+        //    - `stateless_router` is skipped (`skipped_peripheral_contracts == 1`);
+        //    - Genuine hidden underlying UniV3 `0x88e6...` and `custom_wrapper_dep` are 100% PRESERVED!
+        let all_raw = vec![
+            L0RawEdgeReadSet {
+                edge_id: v4_wrapper_eid.clone(),
+                pool_address: pool_manager,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([
+                    pool_manager,
+                    v4_hook_addr,
+                    stateless_router,
+                    univ3_usdc_weth,
+                ]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: v4_unhooked_eid.clone(),
+                pool_address: pool_manager,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([unhooked_dep]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: direct_amm_eid.clone(),
+                pool_address: direct_amm_pool,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([direct_amm_dep]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: custom_wrapper_eid.clone(),
+                pool_address: custom_wrapper_pool,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([custom_wrapper_dep]),
+            },
+        ];
+        let ctx = L0ReadSetFilterContext {
+            known_token_addresses: HashSet::from([weth, usdc, NATIVE_ETH_SENTINEL]),
+            harness_addresses: HashSet::new(),
+            fallback_only_managers: HashSet::from([pool_manager]),
+            targeted_edge_ids: target_edges,
+            excluded_peripheral_addresses: HashSet::from([stateless_router]),
+            max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
+            max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
+        };
+        let filtered =
+            filter_discovered_l0_readsets_with_touch_index(&all_raw, &ctx, Some(&ready_rt.touch_index));
+        assert_eq!(filtered.targeted_manager_edges, 2);
+        assert_eq!(filtered.skipped_non_target_edges, 2);
+        assert_eq!(filtered.skipped_already_bound, 1);
+        assert_eq!(filtered.skipped_peripheral_contracts, 1);
+        assert_eq!(filtered.auto_bound_contracts, 2);
+        assert_eq!(filtered.auto_bound_edges, 2);
+        assert_eq!(
+            filtered.bindings.get(&univ3_usdc_weth),
+            Some(&BTreeSet::from([v4_wrapper_eid.clone()]))
+        );
+        assert_eq!(
+            filtered.bindings.get(&custom_wrapper_dep),
+            Some(&BTreeSet::from([custom_wrapper_eid.clone()]))
+        );
+        assert!(!filtered.bindings.contains_key(&v4_hook_addr));
+        assert!(!filtered.bindings.contains_key(&direct_amm_dep));
+        assert!(!filtered.bindings.contains_key(&unhooked_dep));
+        assert!(!filtered.bindings.contains_key(&stateless_router));
+
+        // 4. Verify StateStreamAddressIndex receives ONLY the new genuine bindings (ZERO bloat from
+        //    direct AMM or already-bound hook)!
+        let addr_idx = StateStreamAddressIndex::from_ready_bundle(
+            &ready_rt.topology,
+            Some(&ready_rt.touch_index),
+        )
+        .with_extra_verified_call_targets(&filtered.bindings);
+        assert!(addr_idx
+            .edges_for_state_diff_address(univ3_usdc_weth)
+            .contains(&v4_wrapper_eid));
+        assert!(addr_idx
+            .edges_for_state_diff_address(custom_wrapper_dep)
+            .contains(&custom_wrapper_eid));
+        assert!(addr_idx.edges_for_state_diff_address(direct_amm_dep).is_empty());
+        assert!(addr_idx.edges_for_state_diff_address(stateless_router).is_empty());
+    }
+
+    #[test]
+    fn c12_3c_probe_refresh_incremental_delta_is_fast_and_bit_exact_with_full_rebuild() {
+        let venues_dir = selector_native_venues_dir();
+        let mut base_rt =
+            (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let usdt: Address = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            .parse()
+            .expect("usdt");
+        let dai: Address = "0x6b175474e89094c44da98b954eedeac495271d0f"
+            .parse()
+            .expect("dai");
+        let wbtc: Address = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+            .parse()
+            .expect("wbtc");
+
+        let mk_edge = |eid: String,
+                       pool: Address,
+                       tin: Address,
+                       tout: Address,
+                       is_standby: bool| {
+            let ik = format!("0x9908fc8b:{pool:#x}:{tin:#x}:{tout:#x}");
+            let stat = StaticEdgeRecord {
+                edge_id: eid.clone(),
+                pool_address: pool,
+                token_in: tin,
+                token_out: tout,
+                instance_key: ik.clone(),
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid,
+                selector: "0x9908fc8b".to_string(),
+                adapter_id: "selector-native-0x9908fc8b".to_string(),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: tin,
+                token_out: tout,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: ik,
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{tin:#x}")),
+                    ("descriptor.token1".to_string(), format!("{tout:#x}")),
+                ],
+            };
+            (stat, meta)
+        };
+
+        let mk_addr = |prefix: u8, idx: u32| -> Address {
+            let mut b = [0u8; 20];
+            b[0] = prefix;
+            b[16..20].copy_from_slice(&idx.to_be_bytes());
+            Address::from(b)
+        };
+
+        let mut static_edges = base_rt.topology.static_topology.edges.clone();
+        let ref_in = U256::from(20_000_000_000_000_000u128);
+        let mut quotes: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
+        let mut disabled_set: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Core active 1-hop & 2-hop public prefixes (USDC, USDT, WBTC + 2-hop DAI).
+        let e_weth_usdc_1 = "c123c:pub:weth->usdc:1".to_string();
+        let e_weth_usdc_2 = "c123c:pub:weth->usdc:2".to_string();
+        let e_weth_usdc_3_dis = "c123c:pub:weth->usdc:3-initially-disabled".to_string();
+        let e_weth_usdt_1 = "c123c:pub:weth->usdt:1".to_string();
+        let e_weth_wbtc_1 = "c123c:pub:weth->wbtc:1".to_string();
+        let e_usdc_dai = "c123c:pub:usdc->dai".to_string();
+        let e_usdt_dai = "c123c:pub:usdt->dai".to_string();
+
+        for (eid, pool, tin, tout, out_opt) in [
+            (e_weth_usdc_1.clone(), mk_addr(0x11, 1), weth, usdc, Some(U256::from(60_000_000u64))),
+            (e_weth_usdc_2.clone(), mk_addr(0x11, 2), weth, usdc, Some(U256::from(50_000_000u64))),
+            (
+                e_weth_usdc_3_dis.clone(),
+                mk_addr(0x11, 3),
+                weth,
+                usdc,
+                Some(U256::from(95_000_000u64)),
+            ),
+            (e_weth_usdt_1.clone(), mk_addr(0x11, 4), weth, usdt, Some(U256::from(58_000_000u64))),
+            (e_weth_wbtc_1.clone(), mk_addr(0x11, 5), weth, wbtc, Some(U256::from(70_000u64))),
+            (
+                e_usdc_dai.clone(),
+                mk_addr(0x11, 6),
+                usdc,
+                dai,
+                Some(U256::from(59_000_000_000_000_000_000u128)),
+            ),
+            (
+                e_usdt_dai.clone(),
+                mk_addr(0x11, 7),
+                usdt,
+                dai,
+                Some(U256::from(57_000_000_000_000_000_000u128)),
+            ),
+        ] {
+            let (s, m) = mk_edge(eid.clone(), pool, tin, tout, false);
+            static_edges.push(s);
+            base_rt.topology.edge_meta.push(m);
+            if let Some(out) = out_opt {
+                quotes.insert(
+                    eid,
+                    EdgeQuoteEntry {
+                        amount_in_raw: ref_in,
+                        amount_out_raw: out,
+                    },
+                );
+            }
+        }
+        disabled_set.insert(e_weth_usdc_3_dis.clone());
+
+        // 2. High-cardinality cumulative disabled prefix/public edges (15,000 edges, mirroring
+        //    mainnet's ~134k cumulative `disabled_edge_ids` that previously caused +45ms in C12.3A
+        //    and ~150ms total in C12.2!).
+        for i in 0..15_000u32 {
+            let tok = mk_addr(0x22, i);
+            let eid = format!("c123c:disabled:weth->t{i}");
+            let (s, m) = mk_edge(eid.clone(), mk_addr(0x23, i), weth, tok, false);
+            static_edges.push(s);
+            base_rt.topology.edge_meta.push(m);
+            disabled_set.insert(eid);
+        }
+
+        // 3. 180 standby PropAMM target edges across WETH, USDC, USDT, WBTC, and 2-hop DAI.
+        let target_tokens = [weth, usdc, usdt, wbtc, dai];
+        for i in 0..180u32 {
+            let tin = target_tokens[(i as usize) % target_tokens.len()];
+            let tout = if tin == weth { usdc } else { weth };
+            let eid = format!("c123c:target:prop:{i}");
+            let (s, m) = mk_edge(eid.clone(), mk_addr(0x33, i), tin, tout, true);
+            static_edges.push(s);
+            base_rt.topology.edge_meta.push(m);
+            base_rt.topology.standby_edge_keys.insert(eid);
+        }
+
+        base_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "c12-3c-probe-refresh-perf-fp",
+            B256::repeat_byte(0xc3),
+            static_edges,
+        );
+        let ready_rt = Arc::new(base_rt);
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 256);
+        let fixed_diag = Some(format!("{:#x}", B256::repeat_byte(0x77)));
+
+        let mk_snap = |blk: u64,
+                       bh: B256,
+                       ph: B256,
+                       gen: u64,
+                       qmap: &BTreeMap<String, EdgeQuoteEntry>,
+                       changed: BTreeSet<String>,
+                       removed: BTreeSet<String>,
+                       disabled: &BTreeSet<String>| {
+            Arc::new(BlockSnapshot {
+                execution_epoch: gen,
+                graph_generation: gen,
+                block_number: blk,
+                block_hash: bh,
+                parent_hash: ph,
+                timestamp_sec: 1_798_200_000 + blk * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&ready_rt.topology.static_topology),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: blk,
+                    block_hash: bh,
+                    quotes: ShardedQuoteMap::from_btree_map(qmap),
+                    changed_edge_ids: changed,
+                    removed_edge_ids: removed,
+                    disabled_edge_ids: disabled.clone(),
+                    ..QuoteOverlay::default()
+                }),
+            })
+        };
+
+        let assert_parity = |label: &str, mgr: &PropAmmR2ProbeTableManager, snap: &BlockSnapshot| {
+            let mut fresh = PropAmmR2ProbeTableManager::new(
+                Arc::clone(&ready_rt),
+                Arc::clone(&leg_session),
+                exec,
+                owner,
+                ref_in,
+            )
+            .with_diagnostic_key_hex(fixed_diag.clone());
+            let (full_specs, _) = fresh.build_initial_specs(snap);
+            let full_map: BTreeMap<String, PropAmmR2ProbeSpec> = full_specs
+                .into_iter()
+                .map(|s| (s.edge_id.clone(), s))
+                .collect();
+            assert_eq!(
+                mgr.current_specs_by_edge, full_map,
+                "{label}: incremental delta refresh MUST be 100% bit-exact with full rebuild"
+            );
+            assert_eq!(mgr.prefix_edge_by_probe_edge, fresh.prefix_edge_by_probe_edge);
+            assert_eq!(
+                mgr.second_prefix_edge_by_probe_edge,
+                fresh.second_prefix_edge_by_probe_edge
+            );
+        };
+
+        // Block 100: initial full build + commit
+        let h100 = B256::repeat_byte(0x01);
+        let snap100 = mk_snap(
+            100,
+            h100,
+            B256::ZERO,
+            1,
+            &quotes,
+            quotes.keys().cloned().collect(),
+            BTreeSet::new(),
+            &disabled_set,
+        );
+        let mut mgr = PropAmmR2ProbeTableManager::new(
+            Arc::clone(&ready_rt),
+            Arc::clone(&leg_session),
+            exec,
+            owner,
+            ref_in,
+        )
+        .with_diagnostic_key_hex(fixed_diag.clone());
+        let (init_specs, _) = mgr.build_initial_specs(&snap100);
+        assert!(init_specs.len() >= 180);
+        mgr.confirm_snapshot_committed(h100, 1);
+        assert_parity("block100", &mgr, &snap100);
+
+        // Block 101: USDC winning prefix reprices slightly (60M -> 61M) WITHOUT switching winner.
+        // MUST trigger 0 unnecessary probe recompiles AND match full rebuild bit-for-bit!
+        quotes.get_mut(&e_weth_usdc_1).unwrap().amount_out_raw = U256::from(61_000_000u64);
+        let h101 = B256::repeat_byte(0x02);
+        let snap101 = mk_snap(
+            101,
+            h101,
+            h100,
+            2,
+            &quotes,
+            BTreeSet::from([e_weth_usdc_1.clone()]),
+            BTreeSet::new(),
+            &disabled_set,
+        );
+        let out101 = mgr.refresh_for_snapshot_delta(&snap101, false);
+        assert_eq!(
+            out101.compiled_edge_count, 0,
+            "unchanged winning prefix (same edge_id & amount_in) must trigger 0 false recompiles"
+        );
+        mgr.confirm_snapshot_committed(h101, 2);
+        assert_parity("block101_unchanged_winner", &mgr, &snap101);
+
+        // Block 102: `e_weth_usdc_2` outbids `e_weth_usdc_1` (50M -> 75M) -> USDC 1-hop AND DAI
+        // 2-hop probes switch to `e_weth_usdc_2` with 100% bit-exact parity!
+        quotes.get_mut(&e_weth_usdc_2).unwrap().amount_out_raw = U256::from(75_000_000u64);
+        let h102 = B256::repeat_byte(0x03);
+        let snap102 = mk_snap(
+            102,
+            h102,
+            h101,
+            3,
+            &quotes,
+            BTreeSet::from([e_weth_usdc_2.clone()]),
+            BTreeSet::new(),
+            &disabled_set,
+        );
+        let out102 = mgr.refresh_for_snapshot_delta(&snap102, false);
+        assert!(out102.compiled_edge_count > 0);
+        mgr.confirm_snapshot_committed(h102, 3);
+        assert_parity("block102_winner_switch", &mgr, &snap102);
+
+        // Block 103: `e_weth_usdc_3_dis` (quote 95M) silently leaves `disabled_edge_ids` WITHOUT
+        // appearing in `changed_edge_ids`! `watched_disabled_1hop` MUST catch it immediately!
+        disabled_set.remove(&e_weth_usdc_3_dis);
+        let h103 = B256::repeat_byte(0x04);
+        let snap103 = mk_snap(
+            103,
+            h103,
+            h102,
+            4,
+            &quotes,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            &disabled_set,
+        );
+        let out103 = mgr.refresh_for_snapshot_delta(&snap103, false);
+        assert!(
+            out103.compiled_edge_count > 0,
+            "silent re-enable of watched disabled prefix edge must immediately invalidate & recompile"
+        );
+        mgr.confirm_snapshot_committed(h103, 4);
+        assert_parity("block103_silent_reenable", &mgr, &snap103);
+
+        // Timing benchmark: 10 sequential incremental delta blocks (each with 15,000 cumulative
+        // `disabled_edge_ids`) vs 10 full rebuilds (`force_full_rebuild = true`)!
+        let mut delta_snaps = Vec::with_capacity(10);
+        let mut prev_h = h103;
+        for step in 0..10u64 {
+            let blk = 104 + step;
+            let h = B256::repeat_byte(0x10 + step as u8);
+            quotes.get_mut(&e_weth_usdt_1).unwrap().amount_out_raw =
+                U256::from(58_000_000u64 + (step + 1) * 1_000);
+            delta_snaps.push(mk_snap(
+                blk,
+                h,
+                prev_h,
+                5 + step,
+                &quotes,
+                BTreeSet::from([e_weth_usdt_1.clone()]),
+                BTreeSet::new(),
+                &disabled_set,
+            ));
+            prev_h = h;
+        }
+
+        let inc_t0 = std::time::Instant::now();
+        for snap in &delta_snaps {
+            let out = mgr.refresh_for_snapshot_delta(snap, false);
+            assert!(matches!(out.policy, ProbeCommitPolicy::DeltaPatch { .. }));
+            mgr.confirm_snapshot_committed(snap.block_hash, snap.graph_generation);
+        }
+        let inc_elapsed = inc_t0.elapsed();
+
+        let mut full_mgr = PropAmmR2ProbeTableManager::new(
+            Arc::clone(&ready_rt),
+            Arc::clone(&leg_session),
+            exec,
+            owner,
+            ref_in,
+        )
+        .with_diagnostic_key_hex(fixed_diag);
+        let full_t0 = std::time::Instant::now();
+        for snap in &delta_snaps {
+            let out = full_mgr.refresh_for_snapshot_delta(snap, true);
+            assert!(matches!(out.policy, ProbeCommitPolicy::ReplaceAll));
+            full_mgr.confirm_snapshot_committed(snap.block_hash, snap.graph_generation);
+        }
+        let full_elapsed = full_t0.elapsed();
+
+        assert_eq!(
+            mgr.current_specs_by_edge, full_mgr.current_specs_by_edge,
+            "final incremental probe table must be 100% bit-exact identical to full rebuild"
+        );
+        assert!(
+            inc_elapsed.as_micros().saturating_mul(5) < full_elapsed.as_micros(),
+            "incremental delta refresh must be dramatically (>=5x) faster than full rebuild: inc={inc_elapsed:?} vs full={full_elapsed:?}"
         );
     }
 }

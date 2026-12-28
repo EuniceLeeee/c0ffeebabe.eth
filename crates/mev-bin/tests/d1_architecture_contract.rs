@@ -510,6 +510,31 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
             && boot_joined.contains("build_token_to_weth_ratios("),
         "C12.3A lock-out: bootstrap.rs must route L0 quoting through run_dirty_edges_inproc_with_hint and TokenMarkRate conversion through build_token_to_weth_ratios"
     );
+    // C12.3C permanent lock-out guards (`FastPath > DeepTail`, guarded 3-round BF_MAX,
+    // `[l0-readset]` pre-dedup & target scoping, and `probeRefresh` zero O(|disabled|) scans):
+    assert!(
+        boot_joined.contains("filter_discovered_l0_readsets_with_touch_index(")
+            && boot_joined.contains("has_existing_binding(")
+            && boot_joined.contains("targeted_manager_edges="),
+        "C12.3C Fix A lock-out: bootstrap.rs must deduplicate [l0-readset] against TouchIndex::has_existing_binding and log targeted_manager_edges breakdown"
+    );
+    assert!(
+        !boot_joined.contains(".chain(next_snapshot.quote_overlay.disabled_edge_ids.iter())")
+            && !boot_joined.contains("disabled_prefix_edges"),
+        "C12.3C Fix B lock-out: bootstrap.rs MUST NOT scan cumulative 134k disabled_edge_ids in build_commit_meta_for_snapshot or IncrementalPrefixCacheState"
+    );
+    let compute_pool_joined: String =
+        production_code_lines(&root.join("crates/mev-revm/src/compute_pool.rs"))
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    assert!(
+        compute_pool_joined.contains("pub fn has_higher_priority_pending_for_lane(")
+            && compute_pool_joined.contains("pub const fn fast_path(")
+            && compute_pool_joined.contains("pub const fn deep_tail("),
+        "C12.3C Deliverable #1 lock-out: compute_pool.rs must expose continuous FIFO FastPath > DeepTail lane priority API"
+    );
     let coord_joined: String =
         production_code_lines(&root.join("crates/mev-core/src/pricing/coordinator.rs"))
             .iter()
@@ -517,8 +542,9 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
             .collect::<Vec<_>>()
             .join("\n");
     assert!(
-        coord_joined.contains("pub fn build_token_to_weth_ratios("),
-        "C12.3A Dedup #7 lock-out: pricing/coordinator.rs must expose canonical build_token_to_weth_ratios"
+        coord_joined.contains("pub fn build_token_to_weth_ratios(")
+            && coord_joined.contains("passes_mark_round_trip_cap("),
+        "C12.3A/C12.3C lock-out: pricing/coordinator.rs must expose build_token_to_weth_ratios and guard BF_MAX marks with passes_mark_round_trip_cap (<= 1.25)"
     );
     let main_joined: String = production_code_lines(&root.join("crates/mev-bin/src/main.rs"))
         .iter()

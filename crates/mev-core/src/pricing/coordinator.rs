@@ -45,6 +45,234 @@ use super::{IncrementalPricingOutcome, build_next_block_snapshot};
 use crate::touch::{BlockTouchMatchResult, BlockTouchSet};
 
 const NATIVE_ETH_ENTRY_ADDR: Address = Address::ZERO;
+/// Exact rational upper bound `best_buy_from_weth[tok] * cand <= 5/4` (`1.25`) guarding 3-round
+/// Bellman-Ford `MAX` token-to-WETH marks against phantom/broken one-way pool overvaluation
+/// (`C12.3C`, protecting `PriorityFee0x08` ETH gas conversion at `settlement.rs`).
+const TOKEN_MARK_ROUND_TRIP_CAP_NUM: u32 = 5;
+const TOKEN_MARK_ROUND_TRIP_CAP_DEN: u32 = 4;
+const TOKEN_MARK_BF_ROUNDS: usize = 3;
+
+fn bigint_to_f64_shifted(v: &BigInt, shift_bits: u64) -> f64 {
+    if shift_bits == 0 {
+        let (_, digits) = v.to_u64_digits();
+        let mut acc = 0.0f64;
+        for &d in digits.iter().rev() {
+            acc = acc * 18_446_744_073_709_551_616.0 + (d as f64);
+        }
+        acc
+    } else {
+        let shifted = v >> shift_bits;
+        let (_, digits) = shifted.to_u64_digits();
+        let mut acc = 0.0f64;
+        for &d in digits.iter().rev() {
+            acc = acc * 18_446_744_073_709_551_616.0 + (d as f64);
+        }
+        acc
+    }
+}
+
+fn bigint_ratio_f64(num: &BigInt, den: &BigInt) -> f64 {
+    if num.sign() != num_bigint::Sign::Plus || den.sign() != num_bigint::Sign::Plus {
+        return f64::NAN;
+    }
+    let max_bits = num.bits().max(den.bits());
+    let shift = max_bits.saturating_sub(512);
+    let nf = bigint_to_f64_shifted(num, shift);
+    let df = bigint_to_f64_shifted(den, shift);
+    if df > 0.0 && nf.is_finite() && df.is_finite() {
+        nf / df
+    } else {
+        f64::NAN
+    }
+}
+
+#[inline]
+fn is_normal_fast_f64(v: f64) -> bool {
+    v.is_finite() && v > 1e-150 && v < 1e150
+}
+
+#[derive(Debug, Clone)]
+struct ExactMarkRate {
+    rate: RawTokenRate,
+    approx_f64: f64,
+}
+
+impl ExactMarkRate {
+    #[inline]
+    fn one() -> Self {
+        Self {
+            rate: RawTokenRate {
+                num: BigInt::from(1u8),
+                den: BigInt::from(1u8),
+            },
+            approx_f64: 1.0,
+        }
+    }
+
+    #[inline]
+    fn from_fast(r: FastEdgeRate) -> Self {
+        let rate = r.to_raw_token_rate();
+        let approx_f64 = if is_normal_fast_f64(r.approx_f64) {
+            r.approx_f64
+        } else {
+            bigint_ratio_f64(&rate.num, &rate.den)
+        };
+        Self { rate, approx_f64 }
+    }
+
+    #[inline]
+    fn mul_fast(&self, edge: FastEdgeRate) -> Self {
+        let edge_big = edge.to_raw_token_rate();
+        let rate = RawTokenRate {
+            num: &self.rate.num * &edge_big.num,
+            den: &self.rate.den * &edge_big.den,
+        };
+        let approx_prod = self.approx_f64 * edge.approx_f64;
+        let approx_f64 = if is_normal_fast_f64(self.approx_f64)
+            && is_normal_fast_f64(edge.approx_f64)
+            && is_normal_fast_f64(approx_prod)
+        {
+            approx_prod
+        } else {
+            bigint_ratio_f64(&rate.num, &rate.den)
+        };
+        Self { rate, approx_f64 }
+    }
+
+    #[inline]
+    fn is_strictly_greater_than(&self, other: &Self) -> bool {
+        if is_normal_fast_f64(self.approx_f64) && is_normal_fast_f64(other.approx_f64) {
+            let diff = self.approx_f64 - other.approx_f64;
+            let tol = (self.approx_f64 + other.approx_f64) * 1e-10;
+            if diff > tol {
+                return true;
+            }
+            if diff < -tol {
+                return false;
+            }
+        }
+        compare_rates(&self.rate, &other.rate) == Ordering::Greater
+    }
+
+    /// Deterministic ordering: exact rational value DESC, breaking rational ties by smaller
+    /// `(num, den)` so `HashMap` iteration order can NEVER affect emitted `(U256, U256)` pairs.
+    #[inline]
+    fn beats_deterministic(&self, other: &Self) -> bool {
+        if is_normal_fast_f64(self.approx_f64) && is_normal_fast_f64(other.approx_f64) {
+            let diff = self.approx_f64 - other.approx_f64;
+            let tol = (self.approx_f64 + other.approx_f64) * 1e-10;
+            if diff > tol {
+                return true;
+            }
+            if diff < -tol {
+                return false;
+            }
+        }
+        match compare_rates(&self.rate, &other.rate) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => {
+                (&self.rate.num, &self.rate.den) < (&other.rate.num, &other.rate.den)
+            }
+        }
+    }
+}
+
+/// Exact round-trip lower-bound check (`>= 1/2 = 0.5`) paired with [`passes_mark_round_trip_cap`]
+/// (`<= 5/4 = 1.25`) to identify tokens with a verified tight 1-hop direct WETH market (`[0.5, 1.25]`).
+#[inline]
+fn passes_verified_direct_market_floor(buy_from_weth: &ExactMarkRate, sell_to_weth: &ExactMarkRate) -> bool {
+    if is_normal_fast_f64(buy_from_weth.approx_f64) && is_normal_fast_f64(sell_to_weth.approx_f64) {
+        let prod = buy_from_weth.approx_f64 * sell_to_weth.approx_f64;
+        if prod.is_finite() {
+            if prod > 0.500_001 {
+                return true;
+            }
+            if prod < 0.499_999 {
+                return false;
+            }
+        }
+    }
+    let lhs = (&buy_from_weth.rate.num * &sell_to_weth.rate.num) * BigInt::from(2u8);
+    let rhs = &buy_from_weth.rate.den * &sell_to_weth.rate.den;
+    lhs >= rhs
+}
+
+/// Exact round-trip upper-bound guard: returns `true` iff `buy_from_weth * cand_sell_to_weth <= 1.25`
+/// (`5/4`), using an IEEE-754 fast-path far from the boundary and exact `BigInt` cross-multiplication
+/// anywhere near `1.25` or for extreme-magnitude decimals.
+#[inline]
+fn passes_mark_round_trip_cap(buy_from_weth: &ExactMarkRate, cand: &ExactMarkRate) -> bool {
+    if is_normal_fast_f64(buy_from_weth.approx_f64) && is_normal_fast_f64(cand.approx_f64) {
+        let prod = buy_from_weth.approx_f64 * cand.approx_f64;
+        if prod.is_finite() {
+            if prod < 1.249_999 {
+                return true;
+            }
+            if prod > 1.250_001 {
+                return false;
+            }
+        }
+    }
+    let lhs = (&buy_from_weth.rate.num * &cand.rate.num) * BigInt::from(TOKEN_MARK_ROUND_TRIP_CAP_DEN);
+    let rhs = (&buy_from_weth.rate.den * &cand.rate.den) * BigInt::from(TOKEN_MARK_ROUND_TRIP_CAP_NUM);
+    lhs <= rhs
+}
+
+/// Projects an exact positive `RawTokenRate` into a strictly positive, finite `(U256, U256)` pair:
+/// - Preserves exact `(num, den)` when both fit in `U256`;
+/// - Reduces by exact `gcd(num, den)` when a 2/3-hop product exceeds 256 bits;
+/// - Conservatively shifts right (rounding denominator UP so ratio NEVER increases past `1.25`)
+///   only if reduced coprime terms still exceed 256 bits.
+fn exact_rate_to_positive_u256_pair(rate: &RawTokenRate) -> Option<(U256, U256)> {
+    if rate.num.sign() != num_bigint::Sign::Plus || rate.den.sign() != num_bigint::Sign::Plus {
+        return None;
+    }
+    if let Some((n, d)) = rate.to_u256_pair() {
+        if !n.is_zero() && !d.is_zero() {
+            return Some((n, d));
+        }
+    }
+    let g = num_integer::Integer::gcd(&rate.num, &rate.den);
+    let reduced = if g > BigInt::from(1u8) {
+        RawTokenRate {
+            num: &rate.num / &g,
+            den: &rate.den / &g,
+        }
+    } else {
+        rate.clone()
+    };
+    if let Some((n, d)) = reduced.to_u256_pair() {
+        if !n.is_zero() && !d.is_zero() {
+            return Some((n, d));
+        }
+    }
+    let max_bits = reduced.num.bits().max(reduced.den.bits());
+    let shift = max_bits.saturating_sub(256);
+    if shift == 0 {
+        return None;
+    }
+    let mut num_s: BigInt = &reduced.num >> shift;
+    let mut den_s: BigInt = &reduced.den >> shift;
+    if ((&den_s) << shift) < reduced.den {
+        den_s += 1u8;
+    }
+    if den_s.bits() > 256 {
+        num_s >>= 1usize;
+        let den_odd = ((&den_s >> 1usize) << 1usize) < den_s;
+        den_s >>= 1usize;
+        if den_odd {
+            den_s += 1u8;
+        }
+    }
+    let scaled = RawTokenRate {
+        num: num_s,
+        den: den_s,
+    };
+    scaled
+        .to_u256_pair()
+        .filter(|(n, d)| !n.is_zero() && !d.is_zero())
+}
 
 /// Zero-allocation conversion of `U256` to IEEE-754 `f64`.
 #[inline]
@@ -3575,103 +3803,265 @@ impl L0PricingEngine {
         dirty
     }
 
-    /// Recomputes exact rational `token_to_weth_ratios` over the incremental `pair_best` directed
-    /// token-pair table using `effective_mid::compare_rates` (O(unique_pairs), ZERO full-table
-    /// 95k-row scan and ZERO per-row `format!("{:#x}")` allocations — 100% bit-exact parity with
-    /// `token_to_weth_u256_ratios`).
+    /// Recomputes exact rational `token_to_weth_ratios` over the incremental `pair_best` /
+    /// `pair_edges` directed quote table using **3 rounds of Bellman-Ford `MAX` relaxation**
+    /// (allowing liquid 2–3 hop routes to rescue tokens from zombie low-liquidity direct pools
+    /// instead of locking Round 0), protected by the exact mathematical round-trip upper-bound
+    /// guard `best_buy_from_weth[tok] * cand <= 1.25` (`5/4`) so a broken/phantom one-way pool can
+    /// NEVER overvalue a token (`C12.3C`).
     pub fn recompute_token_to_weth_ratios(&mut self) -> BTreeMap<Address, (U256, U256)> {
-        // Round 0: pure zero-allocation FastEdgeRate directly into {WETH, NATIVE_ETH}.
-        let mut marks_u256: BTreeMap<Address, (U256, U256)> =
-            BTreeMap::from([(self.config.weth_address, (U256::from(1u8), U256::from(1u8)))]);
-        let mut frontier: HashSet<Address> = HashSet::from([self.config.weth_address]);
+        let mut seed_tokens: HashSet<Address> = HashSet::from([self.config.weth_address]);
         if self.config.weth_address == CANONICAL_MAINNET_WETH_ADDR
             && !self.native_eth_edges.is_empty()
         {
-            marks_u256.insert(NATIVE_ETH_ENTRY_ADDR, (U256::from(1u8), U256::from(1u8)));
-            frontier.insert(NATIVE_ETH_ENTRY_ADDR);
+            seed_tokens.insert(NATIVE_ETH_ENTRY_ADDR);
         }
 
-        let mut r0_cands: HashMap<Address, FastEdgeRate> = HashMap::new();
-        for (&(from, to), &(_, rate)) in &self.pair_best {
-            if !frontier.contains(&to) || marks_u256.contains_key(&from) {
+        // ---------------------------------------------------------------------
+        // Pass 1: Forward 3-round synchronous Bellman-Ford MAX (`WETH -> tok`)
+        // Computes `best_buy_from_weth[tok]` (best 1..3-hop token output per 1 WETH input).
+        // After Round 0, any token with a verified tight 1-hop direct WETH market (`[0.5, 1.25]`,
+        // e.g. USDC/USDT/DAI/WBTC) is immunized against multi-hop contamination from broken
+        // one-way pools (`cand_buy * verified_r0_sell > 1.25`), while zombie-locked direct buy
+        // pools (`r0_buy * r0_sell < 0.5`) are still freely rescued via 2..3-hop liquid routes!
+        // ---------------------------------------------------------------------
+        let mut best_buy: HashMap<Address, ExactMarkRate> =
+            HashMap::with_capacity(seed_tokens.len() + 64);
+        let mut active_from: HashSet<Address> = HashSet::with_capacity(seed_tokens.len());
+        for &seed in &seed_tokens {
+            best_buy.insert(seed, ExactMarkRate::one());
+            active_from.insert(seed);
+        }
+        let mut verified_r0_sell: HashMap<Address, ExactMarkRate> = HashMap::new();
+
+        for round in 0..TOKEN_MARK_BF_ROUNDS {
+            let mut next_updates: HashMap<Address, ExactMarkRate> = HashMap::new();
+            for (&(from, to), &(_, edge_rate)) in &self.pair_best {
+                if seed_tokens.contains(&to)
+                    || !active_from.contains(&from)
+                    || edge_rate.num.is_zero()
+                    || edge_rate.den.is_zero()
+                {
+                    continue;
+                }
+                let Some(base) = best_buy.get(&from) else {
+                    continue;
+                };
+                let cur_best = next_updates.get(&to).or_else(|| best_buy.get(&to));
+                if let Some(cur) = cur_best {
+                    if is_normal_fast_f64(base.approx_f64)
+                        && is_normal_fast_f64(edge_rate.approx_f64)
+                        && is_normal_fast_f64(cur.approx_f64)
+                    {
+                        let approx_cand = base.approx_f64 * edge_rate.approx_f64;
+                        if approx_cand.is_finite() && approx_cand < cur.approx_f64 * (1.0 - 1e-9) {
+                            continue;
+                        }
+                    }
+                }
+                let cand = if round == 0 {
+                    ExactMarkRate::from_fast(edge_rate)
+                } else {
+                    base.mul_fast(edge_rate)
+                };
+                if round >= 1 {
+                    if let Some(v_sell) = verified_r0_sell.get(&to) {
+                        if !passes_mark_round_trip_cap(&cand, v_sell) {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(prev) = best_buy.get(&to) {
+                    if !cand.is_strictly_greater_than(prev) {
+                        continue;
+                    }
+                }
+                match next_updates.get(&to) {
+                    Some(existing) if !cand.beats_deterministic(existing) => {}
+                    _ => {
+                        next_updates.insert(to, cand);
+                    }
+                }
+            }
+            if next_updates.is_empty() {
+                break;
+            }
+            active_from.clear();
+            for (tok, val) in next_updates {
+                best_buy.insert(tok, val);
+                active_from.insert(tok);
+            }
+            // After Round 0 completes, record verified 1-hop direct sell anchors for tokens whose
+            // direct `WETH -> tok -> WETH` round-trip lies cleanly inside `[0.5, 1.25]`.
+            if round == 0 {
+                for &tok in &active_from {
+                    let Some(r0_buy) = best_buy.get(&tok) else {
+                        continue;
+                    };
+                    let mut best_v_sell: Option<ExactMarkRate> = None;
+                    for &seed in &seed_tokens {
+                        if let Some(bucket) = self.pair_edges.get(&(tok, seed)) {
+                            for &sell_edge in bucket.values() {
+                                if sell_edge.num.is_zero() || sell_edge.den.is_zero() {
+                                    continue;
+                                }
+                                let sell_exact = ExactMarkRate::from_fast(sell_edge);
+                                if passes_mark_round_trip_cap(r0_buy, &sell_exact)
+                                    && passes_verified_direct_market_floor(r0_buy, &sell_exact)
+                                {
+                                    match best_v_sell.as_ref() {
+                                        Some(prev) if !sell_exact.beats_deterministic(prev) => {}
+                                        _ => best_v_sell = Some(sell_exact),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vs) = best_v_sell {
+                        verified_r0_sell.insert(tok, vs);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 2: Backward 3-round synchronous Bellman-Ford MAX (`tok -> WETH`)
+        // Never locks Round 0; strictly guards every candidate with
+        // `best_buy_from_weth[tok] * cand <= 1.25` (falling back into `pair_edges`
+        // if a phantom pool won `pair_best[(from, to)]`).
+        // ---------------------------------------------------------------------
+        let mut best_sell: HashMap<Address, ExactMarkRate> =
+            HashMap::with_capacity(seed_tokens.len() + 64);
+        let mut active_to: HashSet<Address> = HashSet::with_capacity(seed_tokens.len());
+        for &seed in &seed_tokens {
+            best_sell.insert(seed, ExactMarkRate::one());
+            active_to.insert(seed);
+        }
+
+        for round in 0..TOKEN_MARK_BF_ROUNDS {
+            let mut next_updates: HashMap<Address, ExactMarkRate> = HashMap::new();
+            for (&(from, to), &(_, best_edge_rate)) in &self.pair_best {
+                if seed_tokens.contains(&from)
+                    || !active_to.contains(&to)
+                    || best_edge_rate.num.is_zero()
+                    || best_edge_rate.den.is_zero()
+                {
+                    continue;
+                }
+                let Some(tail) = best_sell.get(&to) else {
+                    continue;
+                };
+                let buy_guard = best_buy.get(&from);
+                let cur_best = next_updates.get(&from).or_else(|| best_sell.get(&from));
+
+                // Fast-path check on `pair_best`: if even the highest edge on `(from, to)` cannot
+                // beat `cur_best`, no other edge in `pair_edges[(from, to)]` can beat `cur_best`!
+                if let Some(cur) = cur_best {
+                    if is_normal_fast_f64(tail.approx_f64)
+                        && is_normal_fast_f64(best_edge_rate.approx_f64)
+                        && is_normal_fast_f64(cur.approx_f64)
+                    {
+                        let approx_cand = tail.approx_f64 * best_edge_rate.approx_f64;
+                        if approx_cand.is_finite() && approx_cand < cur.approx_f64 * (1.0 - 1e-9) {
+                            continue;
+                        }
+                    }
+                }
+
+                let top_cand = if round == 0 {
+                    ExactMarkRate::from_fast(best_edge_rate)
+                } else {
+                    tail.mul_fast(best_edge_rate)
+                };
+
+                let chosen_cand: Option<ExactMarkRate> = match buy_guard {
+                    None => Some(top_cand),
+                    Some(buy) if passes_mark_round_trip_cap(buy, &top_cand) => Some(top_cand),
+                    Some(buy) => {
+                        // Top edge on `(from, to)` violated the 1.25 round-trip cap (phantom/broken
+                        // one-way pool): search remaining edges in `pair_edges[(from, to)]` for the
+                        // highest legitimate edge satisfying `buy * cand <= 1.25`.
+                        let mut fallback_best: Option<ExactMarkRate> = None;
+                        if let Some(bucket) = self.pair_edges.get(&(from, to)) {
+                            for &edge_rate in bucket.values() {
+                                if edge_rate.num.is_zero() || edge_rate.den.is_zero() {
+                                    continue;
+                                }
+                                // Skip edges clearly above the 1.25 cap or clearly below current best.
+                                if is_normal_fast_f64(buy.approx_f64)
+                                    && is_normal_fast_f64(tail.approx_f64)
+                                    && is_normal_fast_f64(edge_rate.approx_f64)
+                                {
+                                    let approx_cand = tail.approx_f64 * edge_rate.approx_f64;
+                                    let approx_rt = buy.approx_f64 * approx_cand;
+                                    if approx_rt.is_finite() && approx_rt > 1.250_001 {
+                                        continue;
+                                    }
+                                    if let Some(cur) = fallback_best.as_ref().or(cur_best) {
+                                        if is_normal_fast_f64(cur.approx_f64)
+                                            && approx_cand.is_finite()
+                                            && approx_cand < cur.approx_f64 * (1.0 - 1e-9)
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let cand = if round == 0 {
+                                    ExactMarkRate::from_fast(edge_rate)
+                                } else {
+                                    tail.mul_fast(edge_rate)
+                                };
+                                if !passes_mark_round_trip_cap(buy, &cand) {
+                                    continue;
+                                }
+                                match fallback_best.as_ref() {
+                                    Some(prev) if !cand.beats_deterministic(prev) => {}
+                                    _ => fallback_best = Some(cand),
+                                }
+                            }
+                        }
+                        fallback_best
+                    }
+                };
+
+                let Some(cand) = chosen_cand else {
+                    continue;
+                };
+                if let Some(prev) = best_sell.get(&from) {
+                    if !cand.is_strictly_greater_than(prev) {
+                        continue;
+                    }
+                }
+                match next_updates.get(&from) {
+                    Some(existing) if !cand.beats_deterministic(existing) => {}
+                    _ => {
+                        next_updates.insert(from, cand);
+                    }
+                }
+            }
+            if next_updates.is_empty() {
+                break;
+            }
+            active_to.clear();
+            for (tok, val) in next_updates {
+                best_sell.insert(tok, val);
+                active_to.insert(tok);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Project exact deterministic strictly-positive `(U256, U256)` marks.
+        // ---------------------------------------------------------------------
+        let mut marks_u256: BTreeMap<Address, (U256, U256)> = BTreeMap::new();
+        for &seed in &seed_tokens {
+            marks_u256.insert(seed, (U256::from(1u8), U256::from(1u8)));
+        }
+        for (tok, exact) in best_sell {
+            if seed_tokens.contains(&tok) {
                 continue;
             }
-            match r0_cands.get_mut(&from) {
-                Some(prev) => {
-                    if rate.cmp_exact(prev) == Ordering::Greater {
-                        *prev = rate;
-                    }
-                }
-                None => {
-                    r0_cands.insert(from, rate);
-                }
-            }
-        }
-
-        frontier.clear();
-        let mut r0_rates: HashMap<Address, FastEdgeRate> = HashMap::with_capacity(r0_cands.len());
-        for (tok, best) in r0_cands {
-            frontier.insert(tok);
-            marks_u256.insert(tok, (best.num, best.den));
-            r0_rates.insert(tok, best);
-        }
-
-        // Rounds 1..2: multi-hop rational propagation (only when unreached tokens exist in frontier).
-        if !frontier.is_empty()
-            && self
-                .pair_best
-                .keys()
-                .any(|(from, to)| frontier.contains(to) && !marks_u256.contains_key(from))
-        {
-            let mut marks_big: HashMap<Address, RawTokenRate> = r0_rates
-                .into_iter()
-                .map(|(tok, best)| (tok, best.to_raw_token_rate()))
-                .collect();
-            for _ in 1..3 {
-                let mut cands: BTreeMap<Address, RawTokenRate> = BTreeMap::new();
-                for (&(from, to), &(_, rate)) in &self.pair_best {
-                    if !frontier.contains(&to) || marks_u256.contains_key(&from) {
-                        continue;
-                    }
-                    let Some(tail) = marks_big.get(&to) else {
-                        continue;
-                    };
-                    let rate_big = rate.to_raw_token_rate();
-                    let cand = RawTokenRate {
-                        num: &rate_big.num * &tail.num,
-                        den: &rate_big.den * &tail.den,
-                    };
-                    match cands.get(&from) {
-                        Some(prev) if compare_rates(&cand, prev) != Ordering::Greater => {}
-                        _ => {
-                            cands.insert(from, cand);
-                        }
-                    }
-                }
-                if cands.is_empty() {
-                    break;
-                }
-                frontier.clear();
-                for (tok, best) in cands {
-                    frontier.insert(tok);
-                    if let Some(pair) = best.to_u256_pair() {
-                        marks_u256.insert(tok, pair);
-                    } else {
-                        let g = num_integer::Integer::gcd(&best.num, &best.den);
-                        let reduced = if g > BigInt::from(1u8) {
-                            RawTokenRate {
-                                num: &best.num / &g,
-                                den: &best.den / &g,
-                            }
-                        } else {
-                            best.clone()
-                        };
-                        if let Some(pair) = reduced.to_u256_pair() {
-                            marks_u256.insert(tok, pair);
-                        }
-                    }
-                    marks_big.insert(tok, best);
-                }
+            if let Some(pair) = exact_rate_to_positive_u256_pair(&exact.rate) {
+                marks_u256.insert(tok, pair);
             }
         }
 
@@ -6092,5 +6482,199 @@ mod tests {
         assert_eq!(engine.execution_epoch(), epoch_before);
         assert_eq!(engine.graph_generation(), gen_before);
         assert_eq!(engine.current_snapshot().block_hash, snap_before.block_hash);
+    }
+
+    #[test]
+    fn c12_3c_recompute_token_to_weth_ratios_bf_max_rescues_zombie_lock_and_caps_phantom_overvaluation()
+    {
+        // Construct a realistic mainnet-like graph exercising ALL 4 properties simultaneously:
+        // 1. Token `ZOMBIE` has a zombie 1-hop direct `ZOMBIE -> WETH` pool at `1e-12` WETH/token
+        //    AND a liquid 2-hop route `ZOMBIE -> USDC -> WETH` at `~0.001` WETH/token (real price).
+        //    Old Round-0-locked logic froze `ZOMBIE` at `1e-12`; 3-round BF_MAX rescues it to `~0.001`!
+        // 2. Token `PHANTOM` has a real `WETH -> PHANTOM` buy pool (`1000 PHANTOM / WETH`),
+        //    a real `PHANTOM -> WETH` sell pool (`0.00098 WETH / PHANTOM`, round-trip `0.98 <= 1.25`),
+        //    AND a broken/phantom one-way `PHANTOM -> WETH` pool quoting `0.5 WETH / PHANTOM`
+        //    (500x overvaluation, round-trip `500 > 1.25`), PLUS a phantom 2-hop via `USDC`.
+        //    The `buy_from_weth * cand <= 1.25` cap MUST reject BOTH phantom paths AND fall back
+        //    via `pair_edges` to the legitimate `0.00098` mark!
+        // 3. Token `PHANTOM_ONLY` has real `WETH -> PHANTOM_ONLY` (`1000 / WETH`) and ONLY a broken
+        //    phantom `PHANTOM_ONLY -> WETH` (`1.26 / 1000` -> round-trip `1.26 > 1.25`): MUST be
+        //    strictly rejected (NO overvalued mark emitted!).
+        // 4. Token `BOUNDARY_OK` has exact `buy * sell == 1.25` (`5/4` exact): MUST be accepted!
+        // 5. Token `DEEP3` is rescued via a 3-hop path `DEEP3 -> ZOMBIE -> USDC -> WETH` over a
+        //    zombie 1-hop direct `DEEP3 -> WETH` (`1e-12`).
+        let weth = CANONICAL_MAINNET_WETH_ADDR;
+        let usdc = Address::repeat_byte(0xa1);
+        let zombie = Address::repeat_byte(0xb2);
+        let phantom = Address::repeat_byte(0xc3);
+        let phantom_only = Address::repeat_byte(0xd4);
+        let boundary_ok = Address::repeat_byte(0xe5);
+        let deep3 = Address::repeat_byte(0xf6);
+
+        let e = |id: &str, pool_b: u8, tin: Address, tout: Address| StaticEdgeRecord {
+            edge_id: id.into(),
+            pool_address: Address::repeat_byte(pool_b),
+            instance_key: format!("pool:{pool_b:02x}"),
+            token_in: tin,
+            token_out: tout,
+            state_resource_key: format!("pool:{pool_b:02x}"),
+            conflict_resources: vec![format!("pool:{pool_b:02x}")],
+            is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".into(),
+            protocol_action: None,
+            edge_kind: "swap".into(),
+        };
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-3c-bf-max-marks",
+            B256::repeat_byte(0x3c),
+            vec![
+                // Liquid WETH <-> USDC (3000 USDC = 1 WETH; 1e6 raw = 1 USDC, 1e18 raw = 1 WETH)
+                e("weth-usdc", 0x01, weth, usdc),
+                e("usdc-weth", 0x02, usdc, weth),
+                // ZOMBIE: buy via WETH -> USDC -> ZOMBIE (1000 ZOMBIE / WETH, 18 dec),
+                // zombie direct ZOMBIE -> WETH (1e-12 WETH/ZOMBIE), liquid 2-hop ZOMBIE -> USDC (3 USDC/ZOMBIE)
+                e("usdc-zombie", 0x03, usdc, zombie),
+                e("zombie-weth-dead", 0x04, zombie, weth),
+                e("zombie-usdc-liq", 0x05, zombie, usdc),
+                // PHANTOM: buy 1000 PHANTOM/WETH; sell legitimate 0.00098 WETH/PHANTOM;
+                // sell phantom direct 0.5 WETH/PHANTOM (500x); sell phantom 2-hop PHANTOM->USDC (1500 USDC/PHANTOM)
+                e("weth-phantom", 0x06, weth, phantom),
+                e("phantom-weth-real", 0x07, phantom, weth),
+                e("phantom-weth-broken", 0x08, phantom, weth),
+                e("phantom-usdc-broken", 0x09, phantom, usdc),
+                // PHANTOM_ONLY: buy 1000/WETH, ONLY broken sell at 1.26x round-trip
+                e("weth-po", 0x0a, weth, phantom_only),
+                e("po-weth-broken", 0x0b, phantom_only, weth),
+                // BOUNDARY_OK: exact 1.25 (5/4) round-trip -> accepted!
+                e("weth-bok", 0x0c, weth, boundary_ok),
+                e("bok-weth-exact125", 0x0d, boundary_ok, weth),
+                // DEEP3: zombie 1-hop direct `1e-12`, rescued via 3-hop DEEP3 -> ZOMBIE -> USDC -> WETH
+                e("zombie-deep3", 0x0e, zombie, deep3),
+                e("deep3-weth-dead", 0x0f, deep3, weth),
+                e("deep3-zombie-liq", 0x10, deep3, zombie),
+            ],
+        );
+
+        let e18 = U256::from(1_000_000_000_000_000_000u128);
+        let mut quotes = ShardedQuoteMap::new();
+        let mut ins = |id: &str, ain: U256, aout: U256| {
+            quotes.insert(
+                id.into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: ain,
+                    amount_out_raw: aout,
+                },
+            );
+        };
+        // 1 WETH <-> 3000 USDC
+        ins("weth-usdc", e18, U256::from(3_000_000_000u64));
+        ins("usdc-weth", U256::from(3_000_000_000u64), U256::from(999_000_000_000_000_000u128));
+        // 3000 USDC -> 1000 ZOMBIE (1e18 dec -> 1000e18), 1000 ZOMBIE -> 2994 USDC
+        ins("usdc-zombie", U256::from(3_000_000_000u64), U256::from(1_000u64) * e18);
+        ins("zombie-weth-dead", U256::from(1_000u64) * e18, U256::from(1_000_000_000u64)); // 1e-12 WETH/ZOMBIE!
+        ins("zombie-usdc-liq", U256::from(1_000u64) * e18, U256::from(2_994_000_000u64));
+        // PHANTOM: 1 WETH -> 1000 PHANTOM; real sell 1000 PHANTOM -> 0.98 WETH; broken sell 1000 -> 500 WETH
+        ins("weth-phantom", e18, U256::from(1_000u64) * e18);
+        ins("phantom-weth-real", U256::from(1_000u64) * e18, U256::from(980_000_000_000_000_000u128));
+        ins("phantom-weth-broken", U256::from(1_000u64) * e18, U256::from(500u64) * e18);
+        ins("phantom-usdc-broken", U256::from(1_000u64) * e18, U256::from(1_500_000_000_000u64)); // 500x!
+        // PHANTOM_ONLY: 1 WETH -> 1000 PO; broken sell 1000 PO -> 1.26 WETH (> 1.25!)
+        ins("weth-po", e18, U256::from(1_000u64) * e18);
+        ins("po-weth-broken", U256::from(1_000u64) * e18, U256::from(1_260_000_000_000_000_000u128));
+        // BOUNDARY_OK: 1 WETH -> 1000 BOK; exact 1.25 sell 1000 BOK -> 1.25 WETH (== 5/4)
+        ins("weth-bok", e18, U256::from(1_000u64) * e18);
+        ins("bok-weth-exact125", U256::from(1_000u64) * e18, U256::from(1_250_000_000_000_000_000u128));
+        // DEEP3: 1000 ZOMBIE -> 2000 DEEP3; zombie 1-hop 2000 DEEP3 -> 2e-9 WETH; liquid 2000 DEEP3 -> 990 ZOMBIE
+        ins("zombie-deep3", U256::from(1_000u64) * e18, U256::from(2_000u64) * e18);
+        ins("deep3-weth-dead", U256::from(2_000u64) * e18, U256::from(2_000_000_000u64));
+        ins("deep3-zombie-liq", U256::from(2_000u64) * e18, U256::from(990u64) * e18);
+
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_708_900,
+            block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            timestamp_sec: 1_798_200_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_708_900,
+                block_hash: B256::repeat_byte(0x11),
+                quotes,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let mut engine = L0PricingEngine::new(
+            L0PricingConfig::default(),
+            "c12-3c-bf-max-cont".to_string(),
+            B256::repeat_byte(0x3c),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let marks = engine.recompute_token_to_weth_ratios();
+        let token_marks = build_token_to_weth_ratios(marks.clone());
+
+        // Determinism check: repeated recomputation produces bit-identical marks!
+        assert_eq!(engine.recompute_token_to_weth_ratios(), marks);
+        for (&tok, &(num, den)) in &marks {
+            assert!(!num.is_zero() && !den.is_zero(), "mark for {tok:#x} must be strictly positive");
+            assert!(token_marks.contains_key(&tok), "TokenMarkRate conversion must succeed for {tok:#x}");
+        }
+
+        // Helper: value `amount_raw` of `tok` in WETH wei using exact rational `(num, den)`.
+        let value_in_weth = |tok: Address, amount_raw: U256| -> U256 {
+            let (n, d) = marks[&tok];
+            let prod = U512::from(amount_raw) * U512::from(n);
+            let q = prod / U512::from(d);
+            let limbs = q.as_limbs();
+            assert!(limbs[4..8].iter().all(|&l| l == 0), "quotient fits U256");
+            U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]])
+        };
+
+        // 1. ZOMBIE rescued from 1e-12 direct lock -> liquid 2-hop ~0.997 WETH per 1000 ZOMBIE!
+        let zombie_1000_weth = value_in_weth(zombie, U256::from(1_000u64) * e18);
+        assert!(
+            zombie_1000_weth > U256::from(990_000_000_000_000_000u128)
+                && zombie_1000_weth < e18,
+            "ZOMBIE must be rescued from 1e-12 zombie lock to ~0.997 WETH/1000, got {zombie_1000_weth}"
+        );
+
+        // 2. PHANTOM: BOTH 500x direct and 500x 2-hop phantom pools rejected; legitimate 0.98 WETH preserved!
+        let phantom_1000_weth = value_in_weth(phantom, U256::from(1_000u64) * e18);
+        assert_eq!(
+            phantom_1000_weth,
+            U256::from(980_000_000_000_000_000u128),
+            "PHANTOM must reject 500x phantom overvaluation and preserve exact legitimate 0.98 WETH/1000"
+        );
+
+        // 3. PHANTOM_ONLY (1.26x > 1.25 cap, no legitimate fallback): MUST have NO mark!
+        assert!(
+            !marks.contains_key(&phantom_only),
+            "PHANTOM_ONLY at 1.26x round-trip MUST be rejected by the 1.25 safety cap"
+        );
+
+        // 4. BOUNDARY_OK (exact 1.25 == 5/4): MUST be accepted!
+        assert_eq!(
+            value_in_weth(boundary_ok, U256::from(1_000u64) * e18),
+            U256::from(1_250_000_000_000_000_000u128),
+            "exact 1.25 boundary must pass <= 1.25 cap"
+        );
+
+        // 5. DEEP3 rescued via 3-hop path `DEEP3 -> ZOMBIE -> USDC -> WETH` (~0.987 WETH per 2000 DEEP3)!
+        let deep3_2000_weth = value_in_weth(deep3, U256::from(2_000u64) * e18);
+        assert!(
+            deep3_2000_weth > U256::from(980_000_000_000_000_000u128)
+                && deep3_2000_weth < e18,
+            "DEEP3 must be rescued via 3-hop BF_MAX to ~0.987 WETH/2000, got {deep3_2000_weth}"
+        );
     }
 }

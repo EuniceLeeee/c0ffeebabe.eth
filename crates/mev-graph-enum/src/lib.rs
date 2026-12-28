@@ -12,6 +12,11 @@ pub mod econ_rules;
 pub mod joint_dfs;
 pub mod unified;
 
+pub use unified::kernel::UnifiedEnumSlotQuery;
+pub use unified::table::{
+    AdmittedSlotOverlayEdge, FrameSlotOverlayInput, FrameSlotOverlayLayer, SlotQuote,
+    UnifiedTableBlockDeltaInput,
+};
 pub use unified::{
     estimate_cycle_two_sided_capacity_weth, AdmittedOverlayEdge, ColdBlockScanPairCursor,
     CompiledStaticGraph, FrameOverlayInput, FrameOverlayLayer, OrderedSignalPairSeed,

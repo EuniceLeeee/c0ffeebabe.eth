@@ -489,4 +489,120 @@ mod tests {
 
         sched.shutdown();
     }
+
+    #[test]
+    fn c12_3c_scheduler_fast_path_deep_tail_lane_dispatch() {
+        use mev_contracts::{EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH};
+
+        let mut cfg = SchedulerResourceConfig::for_effective_cores(8, Some(1), Some(1));
+        cfg.admission.max_concurrent_tier1_frames = 2;
+        let sched = UnifiedComputeScheduler::new_isolated(cfg, "c12-3c-lane");
+        sched.advance_block_epoch(200);
+
+        let lease_fast = sched
+            .acquire_lease(AdmissionRequest::for_opportunity(
+                OpportunitySource::StateStream,
+                "bombora",
+                ComputeStage::R2,
+                sched.new_scope(None),
+            ))
+            .expect("fast lease");
+        let lease_deep = sched
+            .acquire_lease(AdmissionRequest::for_opportunity(
+                OpportunitySource::StateStream,
+                "titan-eu",
+                ComputeStage::Settlement,
+                sched.new_scope(None),
+            ))
+            .expect("deep lease");
+
+        let hint_fast =
+            sched.flat_exec_hint_for_lease(&lease_fast, ComputeStage::R2, EXEC_LANE_FAST_PATH);
+        let hint_deep = sched.flat_exec_hint_for_lease(
+            &lease_deep,
+            ComputeStage::Settlement,
+            EXEC_LANE_DEEP_TAIL,
+        );
+        assert_eq!(hint_fast.exec_lane_priority, EXEC_LANE_FAST_PATH);
+        assert_eq!(hint_deep.exec_lane_priority, EXEC_LANE_DEEP_TAIL);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::<(&'static str, usize)>::new()));
+
+        let s_deep = Arc::clone(&sched);
+        let e_deep = Arc::clone(&entered);
+        let r_deep = Arc::clone(&release);
+        let l_deep = Arc::clone(&log);
+        let h_deep = thread::spawn(move || {
+            s_deep
+                .run_flat_range_worker_scoped_with_lane(
+                    &lease_deep,
+                    EXEC_LANE_DEEP_TAIL,
+                    ComputeStage::Settlement,
+                    "deep-tail-4-6hop",
+                    8,
+                    1,
+                    move |scope| {
+                        while let Some((s, e)) = scope.claim_next_chunk() {
+                            for i in s..e {
+                                l_deep.lock().unwrap().push(("deep", i));
+                                if i == 0 {
+                                    e_deep.wait();
+                                    while !r_deep.load(Ordering::Acquire) {
+                                        thread::sleep(Duration::from_micros(100));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .expect("deep summary")
+        });
+
+        entered.wait();
+
+        let s_fast = Arc::clone(&sched);
+        let l_fast = Arc::clone(&log);
+        let h_fast = thread::spawn(move || {
+            s_fast
+                .run_flat_range_with_lane(
+                    &lease_fast,
+                    EXEC_LANE_FAST_PATH,
+                    ComputeStage::R2,
+                    "fast-path-r2",
+                    3,
+                    1,
+                    move |s, e| {
+                        for i in s..e {
+                            l_fast.lock().unwrap().push(("fast", i));
+                        }
+                    },
+                )
+                .expect("fast summary")
+        });
+
+        let wait_q = Instant::now() + Duration::from_secs(2);
+        while !sched.hot_pool().has_higher_priority_pending_for_hint(hint_deep)
+            && Instant::now() < wait_q
+        {
+            thread::sleep(Duration::from_micros(100));
+        }
+        assert!(sched.hot_pool().has_higher_priority_pending_for_hint(hint_deep));
+        release.store(true, Ordering::Release);
+
+        let fast_sum = h_fast.join().unwrap();
+        let deep_sum = h_deep.join().unwrap();
+        assert_eq!(fast_sum.completed_units, 3);
+        assert_eq!(deep_sum.completed_units, 8);
+        assert!(!deep_sum.cancelled);
+        assert!(deep_sum.tier_yield_count >= 1);
+
+        let seq = log.lock().unwrap().clone();
+        assert_eq!(seq[0], ("deep", 0));
+        assert_eq!(&seq[1..4], &[("fast", 0), ("fast", 1), ("fast", 2)]);
+        assert_eq!(seq.len(), 11);
+
+        sched.shutdown();
+    }
 }

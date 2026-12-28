@@ -996,6 +996,11 @@ impl JointSessionState {
     }
 
     #[inline]
+    pub(crate) fn live_words(&self) -> usize {
+        self.live_words
+    }
+
+    #[inline]
     pub(crate) fn set_two_pool_core_alive(&mut self, mask: Vec<bool>) {
         self.two_pool_core_alive = Arc::new(mask);
     }

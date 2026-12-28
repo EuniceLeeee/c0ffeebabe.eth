@@ -21,6 +21,33 @@ use crate::feeds::OpportunitySource;
 /// Default weight assigned to any stream not explicitly listed in [`StreamWeightConfig`].
 pub const DEFAULT_STREAM_WEIGHT: u32 = 100;
 
+/// Continuous FIFO fast-path execution lane inside a [`ComputePriorityTier`] (`1` = highest lane:
+/// R2 + locked 2–3 hop FIFO batches before first ship). Lower numeric value executes first.
+pub const EXEC_LANE_FAST_PATH: u8 = 1;
+
+/// Continuous FIFO deep-tail execution lane inside a [`ComputePriorityTier`] (`2` = 4–6 hop deep
+/// upgrade tail). Strictly yields to [`EXEC_LANE_FAST_PATH`] in `< 1ms` without cancellation and
+/// automatically resumes once fast-path work completes.
+pub const EXEC_LANE_DEEP_TAIL: u8 = 2;
+
+/// Default execution lane priority assigned when not explicitly overridden (`EXEC_LANE_FAST_PATH`).
+pub const DEFAULT_EXEC_LANE_PRIORITY: u8 = EXEC_LANE_FAST_PATH;
+
+/// Normalizes an execution lane priority so `0` maps to [`DEFAULT_EXEC_LANE_PRIORITY`] (`1`).
+#[inline]
+pub const fn normalize_exec_lane_priority(lane_priority: u8) -> u8 {
+    if lane_priority == 0 {
+        DEFAULT_EXEC_LANE_PRIORITY
+    } else {
+        lane_priority
+    }
+}
+
+#[inline]
+const fn default_exec_lane_priority_serde() -> u8 {
+    DEFAULT_EXEC_LANE_PRIORITY
+}
+
 /// Environment variable configuring per-stream weights (e.g. `"titan-eu=200,bombora=100"`).
 pub const ENV_STREAM_WEIGHTS: &str = "SEARCHER_STREAM_WEIGHTS";
 
@@ -132,10 +159,16 @@ pub enum ComputeStage {
 }
 
 impl ComputeStage {
-    /// Stage Finish-First rank (higher executes first inside the same priority tier).
+    /// Stage Finish-First rank (higher executes first inside the same priority tier and execution lane).
     #[inline]
     pub const fn finish_rank(self) -> u8 {
         self as u8
+    }
+
+    /// Default continuous FIFO execution lane priority for this stage ([`EXEC_LANE_FAST_PATH`]).
+    #[inline]
+    pub const fn default_exec_lane_priority(self) -> u8 {
+        DEFAULT_EXEC_LANE_PRIORITY
     }
 
     /// Stable snake_case identifier for telemetry and logging.
@@ -349,6 +382,8 @@ pub struct ComputeJobSpec {
     pub job_id: u64,
     pub label: String,
     pub tier: ComputePriorityTier,
+    #[serde(default = "default_exec_lane_priority_serde")]
+    pub exec_lane_priority: u8,
     pub stage: ComputeStage,
     pub pool_kind: ComputePoolKind,
     pub source: Option<OpportunitySource>,
@@ -360,7 +395,7 @@ pub struct ComputeJobSpec {
 }
 
 impl ComputeJobSpec {
-    /// Constructs a compute job descriptor with defaults matching `tier`.
+    /// Constructs a compute job descriptor with defaults matching `tier` on [`EXEC_LANE_FAST_PATH`].
     pub fn new(
         job_id: u64,
         label: impl Into<String>,
@@ -373,6 +408,7 @@ impl ComputeJobSpec {
             job_id,
             label: label.into(),
             tier,
+            exec_lane_priority: stage.default_exec_lane_priority(),
             stage,
             pool_kind: tier.default_pool_kind(),
             source: None,
@@ -382,6 +418,25 @@ impl ComputeJobSpec {
             unit_count,
             chunk_size: chunk_size.max(1),
         }
+    }
+
+    /// Sets the continuous FIFO execution lane priority (`1` = fast-path, `2` = deep-tail).
+    #[inline]
+    pub const fn with_exec_lane_priority(mut self, lane_priority: u8) -> Self {
+        self.exec_lane_priority = normalize_exec_lane_priority(lane_priority);
+        self
+    }
+
+    /// Tags this job for the fast-path lane ([`EXEC_LANE_FAST_PATH`]).
+    #[inline]
+    pub const fn fast_path(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_FAST_PATH)
+    }
+
+    /// Tags this job for the deep-tail upgrade lane ([`EXEC_LANE_DEEP_TAIL`]).
+    #[inline]
+    pub const fn deep_tail(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_DEEP_TAIL)
     }
 }
 
@@ -546,5 +601,24 @@ mod tests {
         assert_eq!(parsed.weight_for("beta"), 150);
         assert_eq!(parsed.weight_for("zero"), DEFAULT_STREAM_WEIGHT);
         assert_eq!(parsed.weight_for("titan-eu"), DEFAULT_STREAM_WEIGHT);
+
+        // Continuous FIFO execution lane constants & ComputeJobSpec builders
+        assert_eq!(EXEC_LANE_FAST_PATH, 1);
+        assert_eq!(EXEC_LANE_DEEP_TAIL, 2);
+        const { assert!(EXEC_LANE_FAST_PATH < EXEC_LANE_DEEP_TAIL) };
+        assert_eq!(normalize_exec_lane_priority(0), EXEC_LANE_FAST_PATH);
+        assert_eq!(normalize_exec_lane_priority(2), EXEC_LANE_DEEP_TAIL);
+        let fast_spec = ComputeJobSpec::new(
+            1,
+            "fast",
+            ComputePriorityTier::HighPriority,
+            ComputeStage::Enum,
+            8,
+            1,
+        )
+        .fast_path();
+        let deep_spec = fast_spec.clone().deep_tail();
+        assert_eq!(fast_spec.exec_lane_priority, EXEC_LANE_FAST_PATH);
+        assert_eq!(deep_spec.exec_lane_priority, EXEC_LANE_DEEP_TAIL);
     }
 }

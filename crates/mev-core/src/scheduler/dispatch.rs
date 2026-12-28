@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use mev_contracts::{
     ComputePoolError, ComputePoolKind, ComputePriorityTier, ComputeStage, MachineComputeBudget,
-    OpportunitySource, SchedulerMetricsSnapshot, StreamWeightConfig,
+    OpportunitySource, SchedulerMetricsSnapshot, StreamWeightConfig, DEFAULT_EXEC_LANE_PRIORITY,
 };
 use mev_revm::{
     shared_delayed_retry_queue, shared_delayed_retry_queue_if_initialized, shared_flat_bulk_pool,
     shared_flat_bulk_pool_if_initialized, shared_flat_hot_pool,
     shared_flat_hot_pool_if_initialized, shared_hot_activity_tracker, DelayedRetryQueue,
-    DelayedRetryWaiter, FlatComputePool, FlatItemsOutput, FlatJobSummary, HotActivityTracker,
+    DelayedRetryWaiter, FlatComputePool, FlatExecHint, FlatItemsOutput, FlatJobSummary,
+    FlatWorkerScope, HotActivityTracker,
 };
 
 use crate::scheduler::admission::{AdmissionController, AdmissionLease, AdmissionRequest};
@@ -263,6 +264,19 @@ impl UnifiedComputeScheduler {
         self.admission.acquire_blocking(req)
     }
 
+    /// Builds a [`FlatExecHint`] inheriting `lease`'s priority tier and stream weight for
+    /// executing `stage` in continuous FIFO lane `exec_lane_priority` (`1` = fast-path, `2` = deep-tail).
+    #[inline]
+    pub fn flat_exec_hint_for_lease(
+        &self,
+        lease: &AdmissionLease,
+        stage: ComputeStage,
+        exec_lane_priority: u8,
+    ) -> FlatExecHint {
+        FlatExecHint::new(lease.tier(), stage, lease.stream_weight())
+            .with_exec_lane_priority(exec_lane_priority)
+    }
+
     /// Runs a contiguous range job on the pool matching `lease.tier()` using the lease's
     /// configured priority tier and stream weight plus the supplied `stage`.
     pub fn run_flat_range(
@@ -274,10 +288,69 @@ impl UnifiedComputeScheduler {
         chunk_size: usize,
         work_fn: impl Fn(usize, usize) + Send + Sync + 'static,
     ) -> Result<FlatJobSummary, ComputePoolError> {
+        self.run_flat_range_with_lane(
+            lease,
+            DEFAULT_EXEC_LANE_PRIORITY,
+            stage,
+            label,
+            total_units,
+            chunk_size,
+            work_fn,
+        )
+    }
+
+    /// Runs a contiguous range job on the pool matching `lease.tier()` tagged with explicit
+    /// continuous FIFO execution lane priority (`EXEC_LANE_FAST_PATH` vs `EXEC_LANE_DEEP_TAIL`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_flat_range_with_lane(
+        &self,
+        lease: &AdmissionLease,
+        exec_lane_priority: u8,
+        stage: ComputeStage,
+        label: impl Into<String>,
+        total_units: usize,
+        chunk_size: usize,
+        work_fn: impl Fn(usize, usize) + Send + Sync + 'static,
+    ) -> Result<FlatJobSummary, ComputePoolError> {
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let spec = lease.job_spec_for_stage(job_id, stage, label);
+        let spec = lease
+            .job_spec_for_stage(job_id, stage, label)
+            .with_exec_lane_priority(exec_lane_priority);
         let pool = self.pool_for_tier(lease.tier());
         let res = pool.submit_flat_range(
+            spec,
+            total_units,
+            chunk_size,
+            lease.scope().token(),
+            lease.scope().deadline(),
+            work_fn,
+        );
+        if let Ok(ref summary) = res {
+            self.metrics.record_job_summary(lease.tier(), summary);
+        }
+        res
+    }
+
+    /// Runs a job-scoped worker-persistent range job tagged with explicit continuous FIFO
+    /// execution lane priority (`EXEC_LANE_FAST_PATH` vs `EXEC_LANE_DEEP_TAIL`) so deep-tail
+    /// workers yield cleanly between micro-chunks when fast-path work arrives without cancelling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_flat_range_worker_scoped_with_lane(
+        &self,
+        lease: &AdmissionLease,
+        exec_lane_priority: u8,
+        stage: ComputeStage,
+        label: impl Into<String>,
+        total_units: usize,
+        chunk_size: usize,
+        work_fn: impl Fn(&FlatWorkerScope<'_>) + Send + Sync + 'static,
+    ) -> Result<FlatJobSummary, ComputePoolError> {
+        let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let spec = lease
+            .job_spec_for_stage(job_id, stage, label)
+            .with_exec_lane_priority(exec_lane_priority);
+        let pool = self.pool_for_tier(lease.tier());
+        let res = pool.submit_flat_range_worker_scoped(
             spec,
             total_units,
             chunk_size,
@@ -302,8 +375,33 @@ impl UnifiedComputeScheduler {
         chunk_size: usize,
         work_fn: impl Fn(usize, &T) -> R + Send + Sync + 'static,
     ) -> Result<FlatItemsOutput<R>, ComputePoolError> {
+        self.run_flat_items_with_lane(
+            lease,
+            DEFAULT_EXEC_LANE_PRIORITY,
+            stage,
+            label,
+            items,
+            chunk_size,
+            work_fn,
+        )
+    }
+
+    /// Runs an immutable item batch tagged with explicit continuous FIFO execution lane priority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_flat_items_with_lane<T: Send + Sync + 'static, R: Send + 'static>(
+        &self,
+        lease: &AdmissionLease,
+        exec_lane_priority: u8,
+        stage: ComputeStage,
+        label: impl Into<String>,
+        items: Vec<T>,
+        chunk_size: usize,
+        work_fn: impl Fn(usize, &T) -> R + Send + Sync + 'static,
+    ) -> Result<FlatItemsOutput<R>, ComputePoolError> {
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let spec = lease.job_spec_for_stage(job_id, stage, label);
+        let spec = lease
+            .job_spec_for_stage(job_id, stage, label)
+            .with_exec_lane_priority(exec_lane_priority);
         let pool = self.pool_for_tier(lease.tier());
         let res = pool.submit_flat_items(
             spec,
@@ -327,8 +425,23 @@ impl UnifiedComputeScheduler {
         label: impl Into<String>,
         work_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, ComputePoolError> {
+        self.run_single_with_lane(lease, DEFAULT_EXEC_LANE_PRIORITY, stage, label, work_fn)
+    }
+
+    /// Runs a single closure on the pool matching `lease.tier()` tagged with explicit continuous
+    /// FIFO execution lane priority (`EXEC_LANE_FAST_PATH` vs `EXEC_LANE_DEEP_TAIL`).
+    pub fn run_single_with_lane<R: Send + 'static>(
+        &self,
+        lease: &AdmissionLease,
+        exec_lane_priority: u8,
+        stage: ComputeStage,
+        label: impl Into<String>,
+        work_fn: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, ComputePoolError> {
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let spec = lease.job_spec_for_stage(job_id, stage, label);
+        let spec = lease
+            .job_spec_for_stage(job_id, stage, label)
+            .with_exec_lane_priority(exec_lane_priority);
         let pool = self.pool_for_tier(lease.tier());
         pool.run_single(spec, lease.scope().token(), work_fn)
     }

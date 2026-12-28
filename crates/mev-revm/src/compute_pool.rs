@@ -24,8 +24,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mev_contracts::{
-    ComputePoolError, ComputePoolKind, ComputePriorityTier, ComputeStage, MachineComputeBudget,
-    DEFAULT_STREAM_WEIGHT,
+    normalize_exec_lane_priority, ComputePoolError, ComputePoolKind, ComputePriorityTier,
+    ComputeStage, MachineComputeBudget, DEFAULT_EXEC_LANE_PRIORITY, DEFAULT_STREAM_WEIGHT,
+    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 
 // ---------------------------------------------------------------------------
@@ -512,11 +513,15 @@ pub fn shared_hot_activity_tracker() -> &'static Arc<HotActivityTracker> {
 
 static NEXT_FLAT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Execution priority / stage / stream-weight hint carried into flat REVM leaves without
-/// breaking existing method signatures (`C12.2B`).
+/// Execution priority / continuous-FIFO lane / stage / stream-weight hint carried into flat REVM
+/// leaves without breaking existing method signatures (`C12.2B`, `C12.3C`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlatExecHint {
     pub tier: ComputePriorityTier,
+    /// Continuous FIFO lane priority inside `tier`:
+    /// - `EXEC_LANE_FAST_PATH (1)`: R2 + locked 2–3 hop FIFO batches before first ship
+    /// - `EXEC_LANE_DEEP_TAIL (2)`: 4–6 hop deep upgrade tail (strictly yields to `fast_path()`)
+    pub exec_lane_priority: u8,
     pub stage: ComputeStage,
     pub stream_weight: u32,
 }
@@ -537,6 +542,7 @@ impl FlatExecHint {
     ) -> Self {
         Self {
             tier,
+            exec_lane_priority: DEFAULT_EXEC_LANE_PRIORITY,
             stage,
             stream_weight: if stream_weight == 0 { 1 } else { stream_weight },
         }
@@ -556,6 +562,15 @@ impl FlatExecHint {
         Self::new(
             ComputePriorityTier::HighPriority,
             ComputeStage::R2,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn enum_stage() -> Self {
+        Self::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::Enum,
             DEFAULT_STREAM_WEIGHT,
         )
     }
@@ -624,10 +639,34 @@ impl FlatExecHint {
         self
     }
 
-    /// Converts this hint into a [`FlatJobSpec`] carrying its exact `(tier, stage, stream_weight)`.
+    /// Sets the continuous FIFO execution lane priority (`1` = fast-path, `2` = deep-tail).
+    #[inline]
+    pub const fn with_exec_lane_priority(mut self, exec_lane_priority: u8) -> Self {
+        self.exec_lane_priority = normalize_exec_lane_priority(exec_lane_priority);
+        self
+    }
+
+    /// Tags this hint for the continuous FIFO fast-path lane (`EXEC_LANE_FAST_PATH = 1`:
+    /// R2 + locked 2–3 hop FIFO batches before first ship).
+    #[inline]
+    pub const fn fast_path(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_FAST_PATH)
+    }
+
+    /// Tags this hint for the deep-tail upgrade lane (`EXEC_LANE_DEEP_TAIL = 2`:
+    /// 4–6 hop deep upgrade tail; yields to `fast_path()` without cancellation).
+    #[inline]
+    pub const fn deep_tail(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_DEEP_TAIL)
+    }
+
+    /// Converts this hint into a [`FlatJobSpec`] carrying its exact
+    /// `(tier, exec_lane_priority, stage, stream_weight)`.
     #[inline]
     pub fn to_job_spec(self, label: impl Into<String>) -> FlatJobSpec {
-        FlatJobSpec::new(label, self.tier, self.stage).with_stream("", self.stream_weight.max(1))
+        FlatJobSpec::new(label, self.tier, self.stage)
+            .with_exec_lane_priority(self.exec_lane_priority)
+            .with_stream("", self.stream_weight.max(1))
     }
 }
 
@@ -709,6 +748,7 @@ pub struct FlatJobSpec {
     pub job_id: u64,
     pub label: String,
     pub tier: ComputePriorityTier,
+    pub exec_lane_priority: u8,
     pub stage: ComputeStage,
     pub stream_name: String,
     pub stream_weight: u32,
@@ -717,8 +757,8 @@ pub struct FlatJobSpec {
 }
 
 impl FlatJobSpec {
-    /// Creates a job spec with default stream weight (`100`), `job_id = 0`, and unbounded
-    /// pool concurrency.
+    /// Creates a job spec with default lane (`EXEC_LANE_FAST_PATH`), stream weight (`100`),
+    /// `job_id = 0`, and unbounded pool concurrency.
     pub fn new(
         label: impl Into<String>,
         tier: ComputePriorityTier,
@@ -728,12 +768,32 @@ impl FlatJobSpec {
             job_id: 0,
             label: label.into(),
             tier,
+            exec_lane_priority: DEFAULT_EXEC_LANE_PRIORITY,
             stage,
             stream_name: String::new(),
             stream_weight: DEFAULT_STREAM_WEIGHT,
             block_epoch: 0,
             max_concurrency: None,
         }
+    }
+
+    /// Sets the continuous FIFO execution lane priority (`1` = fast-path, `2` = deep-tail).
+    #[inline]
+    pub const fn with_exec_lane_priority(mut self, exec_lane_priority: u8) -> Self {
+        self.exec_lane_priority = normalize_exec_lane_priority(exec_lane_priority);
+        self
+    }
+
+    /// Tags this job for the fast-path lane ([`EXEC_LANE_FAST_PATH`]).
+    #[inline]
+    pub const fn fast_path(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_FAST_PATH)
+    }
+
+    /// Tags this job for the deep-tail upgrade lane ([`EXEC_LANE_DEEP_TAIL`]).
+    #[inline]
+    pub const fn deep_tail(self) -> Self {
+        self.with_exec_lane_priority(EXEC_LANE_DEEP_TAIL)
     }
 
     /// Sets explicit stream name and configured stream weight.
@@ -787,10 +847,11 @@ pub struct FlatItemsOutput<R> {
 }
 
 /// Exact priority ordering key for [`BinaryHeap`] max-heap dispatch:
-/// `(tier_rank ASC, stage_finish_rank DESC, stream_weight DESC, submit_seq ASC)`.
+/// `(tier_rank ASC, exec_lane_priority ASC, stage_finish_rank DESC, stream_weight DESC, submit_seq ASC)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct JobPriorityKey {
     tier_rank: u8,
+    exec_lane_priority: u8,
     stage_finish_rank: u8,
     stream_weight: u32,
     submit_seq: u64,
@@ -802,6 +863,7 @@ impl Ord for JobPriorityKey {
         other
             .tier_rank
             .cmp(&self.tier_rank)
+            .then_with(|| other.exec_lane_priority.cmp(&self.exec_lane_priority))
             .then_with(|| self.stage_finish_rank.cmp(&other.stage_finish_rank))
             .then_with(|| self.stream_weight.cmp(&other.stream_weight))
             .then_with(|| other.submit_seq.cmp(&self.submit_seq))
@@ -822,12 +884,20 @@ struct ChunkDescriptor {
     end: usize,
 }
 
-/// Packs `(tier_rank, stage_finish_rank, stream_weight)` into a monotone `u64` priority rank where
-/// strictly larger values have strictly higher dispatch priority (`tier_rank ASC`,
-/// `stage_finish_rank DESC`, `stream_weight DESC`). `0` denotes an empty queue.
+/// Packs `(tier_rank, exec_lane_priority, stage_finish_rank, stream_weight)` into a monotone `u64`
+/// priority rank where strictly larger values have strictly higher dispatch priority
+/// (`tier_rank ASC`, `exec_lane_priority ASC`, `stage_finish_rank DESC`, `stream_weight DESC`).
+/// `0` denotes an empty queue.
 #[inline]
-const fn pack_priority_rank(tier_rank: u8, stage_finish_rank: u8, stream_weight: u32) -> u64 {
-    (((255u64 - tier_rank as u64) << 40)
+const fn pack_priority_rank(
+    tier_rank: u8,
+    exec_lane_priority: u8,
+    stage_finish_rank: u8,
+    stream_weight: u32,
+) -> u64 {
+    let norm_lane = normalize_exec_lane_priority(exec_lane_priority);
+    (((255u64 - tier_rank as u64) << 48)
+        | ((255u64 - norm_lane as u64) << 40)
         | ((stage_finish_rank as u64) << 32)
         | (stream_weight as u64))
         + 1
@@ -984,6 +1054,7 @@ impl<'a> FlatWorkerScope<'a> {
         match &self.backend {
             WorkerScopeBackend::Pooled { pool, job, .. } => pool.has_higher_priority_pending_for(
                 job.priority.tier_rank,
+                job.priority.exec_lane_priority,
                 job.priority.stage_finish_rank,
                 job.priority.stream_weight,
             ),
@@ -1080,6 +1151,7 @@ impl<'a> FlatWorkerScope<'a> {
 
                 if pool.has_higher_priority_pending_for(
                     job.priority.tier_rank,
+                    job.priority.exec_lane_priority,
                     job.priority.stage_finish_rank,
                     job.priority.stream_weight,
                 ) {
@@ -1315,6 +1387,7 @@ impl FlatPoolInner {
             .map(|PrioritizedJob(j)| {
                 pack_priority_rank(
                     j.priority.tier_rank,
+                    j.priority.exec_lane_priority,
                     j.priority.stage_finish_rank,
                     j.priority.stream_weight,
                 )
@@ -1327,13 +1400,19 @@ impl FlatPoolInner {
     fn has_higher_priority_pending_for(
         &self,
         tier_rank: u8,
+        exec_lane_priority: u8,
         stage_finish_rank: u8,
         stream_weight: u32,
     ) -> bool {
         if self.kind == ComputePoolKind::Bulk && self.hot_tracker.is_hot_active() {
             return true;
         }
-        let my_rank = pack_priority_rank(tier_rank, stage_finish_rank, stream_weight.max(1));
+        let my_rank = pack_priority_rank(
+            tier_rank,
+            exec_lane_priority,
+            stage_finish_rank,
+            stream_weight.max(1),
+        );
         if self.top_queued_priority_rank.load(Ordering::Acquire) <= my_rank {
             return false;
         }
@@ -1341,6 +1420,7 @@ impl FlatPoolInner {
         q.runnable.iter().any(|PrioritizedJob(other)| {
             let other_rank = pack_priority_rank(
                 other.priority.tier_rank,
+                other.priority.exec_lane_priority,
                 other.priority.stage_finish_rank,
                 other.priority.stream_weight,
             );
@@ -1770,7 +1850,8 @@ impl FlatComputePool {
     }
 
     /// Returns `true` iff a strictly higher-priority runnable job is pending in this pool's
-    /// priority queue (or active `Hot` work requires a `Bulk` worker to yield).
+    /// priority queue (or active `Hot` work requires a `Bulk` worker to yield), evaluating the
+    /// caller on [`DEFAULT_EXEC_LANE_PRIORITY`].
     ///
     /// Uses a lock-free atomic fast-path (`top_queued_priority_rank`) so steady-state chunk loops
     /// incur zero mutex overhead when no higher-priority work is pending (`C12.3A`).
@@ -1781,17 +1862,45 @@ impl FlatComputePool {
         stage: ComputeStage,
         stream_weight: u32,
     ) -> bool {
+        self.has_higher_priority_pending_for_lane(
+            tier,
+            DEFAULT_EXEC_LANE_PRIORITY,
+            stage,
+            stream_weight,
+        )
+    }
+
+    /// Returns `true` iff a strictly higher-priority runnable job is pending in this pool's
+    /// priority queue relative to `(tier, exec_lane_priority, stage, stream_weight)` (`C12.3C`).
+    ///
+    /// Immediately returns `true` when any [`EXEC_LANE_FAST_PATH`] job arrives while a worker is
+    /// executing an [`EXEC_LANE_DEEP_TAIL`] job inside the same `tier`.
+    #[inline]
+    pub fn has_higher_priority_pending_for_lane(
+        &self,
+        tier: ComputePriorityTier,
+        exec_lane_priority: u8,
+        stage: ComputeStage,
+        stream_weight: u32,
+    ) -> bool {
         self.inner.has_higher_priority_pending_for(
             tier.rank(),
+            normalize_exec_lane_priority(exec_lane_priority),
             stage.finish_rank(),
             stream_weight.max(1),
         )
     }
 
-    /// Convenience wrapper around [`Self::has_higher_priority_pending`] accepting a [`FlatExecHint`].
+    /// Convenience wrapper around [`Self::has_higher_priority_pending_for_lane`] accepting a
+    /// [`FlatExecHint`] (preserving `hint.exec_lane_priority`).
     #[inline]
     pub fn has_higher_priority_pending_for_hint(&self, hint: FlatExecHint) -> bool {
-        self.has_higher_priority_pending(hint.tier, hint.stage, hint.stream_weight)
+        self.has_higher_priority_pending_for_lane(
+            hint.tier,
+            hint.exec_lane_priority,
+            hint.stage,
+            hint.stream_weight,
+        )
     }
 
     /// Returns `true` iff the calling OS thread is a worker belonging to THIS pool instance.
@@ -1883,6 +1992,7 @@ impl FlatComputePool {
         let seq = self.inner.next_submit_seq.fetch_add(1, Ordering::Relaxed);
         let priority = JobPriorityKey {
             tier_rank: spec.tier.rank(),
+            exec_lane_priority: normalize_exec_lane_priority(spec.exec_lane_priority),
             stage_finish_rank: spec.stage.finish_rank(),
             stream_weight: spec.stream_weight.max(1),
             submit_seq: seq,
@@ -1979,6 +2089,7 @@ impl FlatComputePool {
         let seq = self.inner.next_submit_seq.fetch_add(1, Ordering::Relaxed);
         let priority = JobPriorityKey {
             tier_rank: spec.tier.rank(),
+            exec_lane_priority: normalize_exec_lane_priority(spec.exec_lane_priority),
             stage_finish_rank: spec.stage.finish_rank(),
             stream_weight: spec.stream_weight.max(1),
             submit_seq: seq,
@@ -2198,6 +2309,7 @@ impl FlatComputePool {
         let seq = self.inner.next_submit_seq.fetch_add(1, Ordering::Relaxed);
         let priority = JobPriorityKey {
             tier_rank: spec.tier.rank(),
+            exec_lane_priority: normalize_exec_lane_priority(spec.exec_lane_priority),
             stage_finish_rank: spec.stage.finish_rank(),
             stream_weight: spec.stream_weight.max(1),
             submit_seq: seq,
@@ -3105,5 +3217,334 @@ mod tests {
 
         hot1.shutdown();
         bulk1.shutdown();
+    }
+
+    #[test]
+    fn c12_3c_flat_scheduler_wave1_strictly_preempts_wave2_without_cancelling_wave2() {
+        // 1. Verify FlatExecHint / FlatJobSpec lane priority API & pack_priority_rank monotonicity:
+        //    CriticalCutover > HighPriority[FastPath: Settlement..R1] > HighPriority[DeepTail: Settlement..R1]
+        //    > BestEffort[FastPath: Settlement] > BlockScan
+        let fast_r1 = FlatExecHint::r1().fast_path().with_stream_weight(1);
+        let fast_r2 = FlatExecHint::r2().fast_path().with_stream_weight(100);
+        let deep_settle = FlatExecHint::settlement().deep_tail().with_stream_weight(500);
+        let deep_enum = FlatExecHint::enum_stage().deep_tail().with_stream_weight(500);
+        let best_effort_settle = FlatExecHint::settlement()
+            .with_tier(ComputePriorityTier::BestEffort)
+            .fast_path()
+            .with_stream_weight(500);
+        assert_eq!(fast_r2.exec_lane_priority, EXEC_LANE_FAST_PATH);
+        assert_eq!(deep_settle.exec_lane_priority, EXEC_LANE_DEEP_TAIL);
+        assert_eq!(fast_r2.to_job_spec("w1").exec_lane_priority, EXEC_LANE_FAST_PATH);
+        assert_eq!(deep_settle.to_job_spec("w2").exec_lane_priority, EXEC_LANE_DEEP_TAIL);
+
+        let r_cutover = pack_priority_rank(
+            ComputePriorityTier::CriticalCutover.rank(),
+            EXEC_LANE_DEEP_TAIL,
+            ComputeStage::R1.finish_rank(),
+            1,
+        );
+        let r_fast_r1 = pack_priority_rank(
+            fast_r1.tier.rank(),
+            fast_r1.exec_lane_priority,
+            fast_r1.stage.finish_rank(),
+            fast_r1.stream_weight,
+        );
+        let r_deep_settle = pack_priority_rank(
+            deep_settle.tier.rank(),
+            deep_settle.exec_lane_priority,
+            deep_settle.stage.finish_rank(),
+            deep_settle.stream_weight,
+        );
+        let r_deep_enum = pack_priority_rank(
+            deep_enum.tier.rank(),
+            deep_enum.exec_lane_priority,
+            deep_enum.stage.finish_rank(),
+            deep_enum.stream_weight,
+        );
+        let r_be_settle = pack_priority_rank(
+            best_effort_settle.tier.rank(),
+            best_effort_settle.exec_lane_priority,
+            best_effort_settle.stage.finish_rank(),
+            best_effort_settle.stream_weight,
+        );
+        assert!(r_cutover > r_fast_r1);
+        assert!(
+            r_fast_r1 > r_deep_settle,
+            "every FastPath stage (even R1 w=1) must strictly outrank DeepTail Settlement (w=500)"
+        );
+        assert!(
+            r_deep_settle > r_deep_enum,
+            "Finish-First stage ordering must still apply inside DeepTail"
+        );
+        assert!(
+            r_deep_enum > r_be_settle,
+            "HighPriority DeepTail must strictly outrank BestEffort FastPath"
+        );
+
+        // 2. Deterministic queue dispatch order on HOT=1 across tiers, lanes, stages & weights.
+        let pool = FlatComputePool::new_custom("mev-hot-c123c-", ComputePoolKind::Hot, 1);
+        let blocker_started = Arc::new(Barrier::new(2));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let bs = Arc::clone(&blocker_started);
+        let br = Arc::clone(&blocker_release);
+        let pool_blk = Arc::clone(&pool);
+        let blocker_h = thread::spawn(move || {
+            pool_blk
+                .run_single(
+                    FlatExecHint::cutover().to_job_spec("blocker"),
+                    Arc::new(AtomicBool::new(false)),
+                    move || {
+                        bs.wait();
+                        while !br.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_micros(200));
+                        }
+                    },
+                )
+                .expect("blocker completes");
+        });
+        blocker_started.wait();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let specs: Vec<(&'static str, FlatExecHint)> = vec![
+            (
+                "block_scan_fast_settle",
+                FlatExecHint::settlement()
+                    .with_tier(ComputePriorityTier::BlockScan)
+                    .fast_path(),
+            ),
+            ("best_effort_fast_settle", best_effort_settle),
+            (
+                "deep_tail_enum",
+                FlatExecHint::enum_stage().deep_tail().with_stream_weight(500),
+            ),
+            (
+                "deep_tail_r3a",
+                FlatExecHint::r3a().deep_tail().with_stream_weight(500),
+            ),
+            ("deep_tail_settlement", deep_settle),
+            ("fast_path_r1", fast_r1),
+            ("fast_path_r2", fast_r2),
+            (
+                "fast_path_enum",
+                FlatExecHint::enum_stage().fast_path().with_stream_weight(100),
+            ),
+            (
+                "fast_path_r3a_bombora",
+                FlatExecHint::r3a().fast_path().with_stream_weight(100),
+            ),
+            (
+                "fast_path_r3a_titan",
+                FlatExecHint::r3a().fast_path().with_stream_weight(200),
+            ),
+            (
+                "fast_path_settlement",
+                FlatExecHint::settlement().fast_path().with_stream_weight(100),
+            ),
+            ("critical_cutover", FlatExecHint::cutover()),
+        ];
+
+        let mut handles = Vec::with_capacity(specs.len());
+        for (tag, hint) in specs {
+            let p = Arc::clone(&pool);
+            let log = Arc::clone(&order);
+            handles.push(thread::spawn(move || {
+                p.run_single(
+                    hint.to_job_spec(tag),
+                    Arc::new(AtomicBool::new(false)),
+                    move || {
+                        log.lock().unwrap().push(tag);
+                    },
+                )
+                .expect("queued job runs");
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.queued_job_count() < 12 && Instant::now() < deadline {
+            thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(pool.queued_job_count(), 12);
+        blocker_release.store(true, Ordering::Release);
+        blocker_h.join().unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                "critical_cutover",
+                "fast_path_settlement",
+                "fast_path_r3a_titan",
+                "fast_path_r3a_bombora",
+                "fast_path_enum",
+                "fast_path_r2",
+                "fast_path_r1",
+                "deep_tail_settlement",
+                "deep_tail_r3a",
+                "deep_tail_enum",
+                "best_effort_fast_settle",
+                "block_scan_fast_settle",
+            ],
+            "exact Tier > ExecLane(FastPath>DeepTail) > Stage(Finish-First) > StreamWeight order violated"
+        );
+
+        // 3. Active non-cancelling preemption via `FlatWorkerScope` + `has_higher_priority_pending`:
+        //    DeepTail Settlement (w=500, 16 chunks) yields immediately when FastPath R2 (w=100, 4 chunks)
+        //    arrives, FastPath runs to 100% completion, then DeepTail automatically resumes and finishes
+        //    all 16 chunks with ZERO cancellation and ZERO lost units!
+        let deep_chunk0_entered = Arc::new(Barrier::new(2));
+        let deep_chunk0_release = Arc::new(AtomicBool::new(false));
+        let trace = Arc::new(Mutex::new(Vec::<(&'static str, usize)>::new()));
+        let deep_saw_higher_pending = Arc::new(AtomicBool::new(false));
+        let deep_yielded = Arc::new(AtomicBool::new(false));
+        let deep_executed_bitmap: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..16).map(|_| AtomicUsize::new(0)).collect());
+        let fast_started_us = Arc::new(AtomicU64::new(u64::MAX));
+        let release_instant = Arc::new(Mutex::new(None::<Instant>));
+
+        let pool_deep = Arc::clone(&pool);
+        let c0_bar = Arc::clone(&deep_chunk0_entered);
+        let c0_rel = Arc::clone(&deep_chunk0_release);
+        let trace_deep = Arc::clone(&trace);
+        let saw_hp = Arc::clone(&deep_saw_higher_pending);
+        let yielded_flag = Arc::clone(&deep_yielded);
+        let bitmap_deep = Arc::clone(&deep_executed_bitmap);
+        let deep_cancel = Arc::new(AtomicBool::new(false));
+        let deep_cancel_clone = Arc::clone(&deep_cancel);
+
+        let deep_handle = thread::spawn(move || {
+            pool_deep
+                .submit_flat_range_worker_scoped(
+                    deep_settle.to_job_spec("deep-tail-upgrade"),
+                    16,
+                    1,
+                    deep_cancel_clone,
+                    None,
+                    move |scope| {
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            for idx in start..end {
+                                bitmap_deep[idx].fetch_add(1, Ordering::AcqRel);
+                                trace_deep.lock().unwrap().push(("deep", idx));
+                                if idx == 0 {
+                                    c0_bar.wait();
+                                    while !c0_rel.load(Ordering::Acquire) {
+                                        thread::sleep(Duration::from_micros(100));
+                                    }
+                                    if scope.has_higher_priority_pending() {
+                                        saw_hp.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        if scope.yielded_to_higher_priority() {
+                            yielded_flag.store(true, Ordering::Release);
+                        }
+                    },
+                )
+                .expect("deep-tail job must complete without cancellation")
+        });
+
+        // Wait until DeepTail chunk 0 is actively running on HOT=1 worker.
+        deep_chunk0_entered.wait();
+        assert!(
+            !pool.has_higher_priority_pending_for_hint(deep_settle),
+            "no higher-priority job is queued yet"
+        );
+
+        // Submit FastPath R2 (lower stage AND lower stream weight than DeepTail Settlement!)
+        let pool_fast = Arc::clone(&pool);
+        let trace_fast = Arc::clone(&trace);
+        let fast_started_ref = Arc::clone(&fast_started_us);
+        let rel_inst_ref = Arc::clone(&release_instant);
+        let fast_handle = thread::spawn(move || {
+            pool_fast
+                .submit_flat_range_worker_scoped(
+                    fast_r2.to_job_spec("fast-path-r2"),
+                    4,
+                    1,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    move |scope| {
+                        while let Some((start, end)) = scope.claim_next_chunk() {
+                            if let Some(t0) = *rel_inst_ref.lock().unwrap() {
+                                let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                let _ = fast_started_ref.compare_exchange(
+                                    u64::MAX,
+                                    us,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            for idx in start..end {
+                                trace_fast.lock().unwrap().push(("fast", idx));
+                            }
+                        }
+                    },
+                )
+                .expect("fast-path job must succeed")
+        });
+
+        // Wait deterministically until FastPath is in the pool priority heap and detected by
+        // `has_higher_priority_pending_for_hint`!
+        let wait_hp = Instant::now() + Duration::from_secs(2);
+        while !pool.has_higher_priority_pending_for_hint(deep_settle) && Instant::now() < wait_hp {
+            thread::sleep(Duration::from_micros(100));
+        }
+        assert!(
+            pool.has_higher_priority_pending_for_hint(deep_settle),
+            "has_higher_priority_pending_for_hint MUST immediately detect FastPath arrival for DeepTail"
+        );
+        assert!(
+            !pool.has_higher_priority_pending_for_hint(fast_r2),
+            "FastPath R2 must NOT see DeepTail Settlement as higher priority"
+        );
+
+        // Release DeepTail chunk 0 and measure preemption handoff latency.
+        *release_instant.lock().unwrap() = Some(Instant::now());
+        deep_chunk0_release.store(true, Ordering::Release);
+
+        let fast_summary = fast_handle.join().expect("fast join");
+        let deep_summary = deep_handle.join().expect("deep join");
+
+        assert!(deep_saw_higher_pending.load(Ordering::Acquire));
+        assert!(deep_yielded.load(Ordering::Acquire));
+        assert!(!deep_cancel.load(Ordering::Acquire));
+        assert!(!deep_summary.cancelled, "DeepTail MUST NOT be cancelled on FastPath yield");
+        assert_eq!(fast_summary.completed_units, 4);
+        assert_eq!(deep_summary.completed_units, 16);
+        assert!(
+            deep_summary.tier_yield_count >= 1,
+            "DeepTail must record >= 1 higher-priority yield"
+        );
+        for (i, count) in deep_executed_bitmap.iter().enumerate() {
+            assert_eq!(
+                count.load(Ordering::Acquire),
+                1,
+                "DeepTail unit {i} must execute exactly once across yield + resume"
+            );
+        }
+
+        let seq = trace.lock().unwrap().clone();
+        assert_eq!(seq.len(), 20);
+        // Causal proof: DeepTail chunk 0 ran first, then ALL 4 FastPath chunks ran BEFORE DeepTail chunk 1!
+        assert_eq!(seq[0], ("deep", 0));
+        assert_eq!(
+            &seq[1..5],
+            &[("fast", 0), ("fast", 1), ("fast", 2), ("fast", 3)],
+            "ALL FastPath chunks must preempt DeepTail immediately after chunk 0 before DeepTail resumes"
+        );
+        for (offset, item) in seq[5..].iter().enumerate() {
+            assert_eq!(
+                *item,
+                ("deep", offset + 1),
+                "DeepTail must resume cleanly from exact next chunk without loss"
+            );
+        }
+        let handoff_us = fast_started_us.load(Ordering::Acquire);
+        assert!(
+            handoff_us < 50_000,
+            "FastPath preemption handoff should be sub-millisecond (got {handoff_us}us)"
+        );
+
+        pool.shutdown();
     }
 }

@@ -603,7 +603,23 @@ impl PoolLegRefreshIndex {
         {
             return true;
         }
+        if self.asset_entries_by_addr.get(&addr).is_some_and(|m| {
+            m.values()
+                .any(|sel| sel.leg_ids.iter().any(|l| l.as_ref() == leg_id))
+        }) {
+            return true;
+        }
         false
+    }
+
+    #[inline]
+    pub(crate) fn contains_leg_for_address(&self, addr: Address, leg_id: &str) -> bool {
+        if self.contains_non_manager_leg(addr, leg_id) {
+            return true;
+        }
+        self.unscoped_manager_entries
+            .get(&addr)
+            .is_some_and(|sel| sel.leg_ids.iter().any(|l| l.as_ref() == leg_id))
     }
 }
 
@@ -1797,12 +1813,17 @@ impl TouchIndex {
         out
     }
 
-    fn has_existing_non_manager_binding(&self, addr: Address, leg_id: &str) -> bool {
+    /// Returns `true` iff `(addr, leg_id)` is ALREADY bound in either `primary_dispatcher` or
+    /// `extra_dispatcher` (single-address, rate-oracle, asset-scoped, or manager entries).
+    ///
+    /// Used by `[l0-readset]` precision filtering (`C12.3C`) to deduplicate already-known hook /
+    /// pool bindings BEFORE inserting into `StateStreamAddressIndex` or `TouchIndex`.
+    pub fn has_existing_binding(&self, addr: Address, leg_id: &str) -> bool {
         if let Some(idxs) = self.primary_dispatcher.slices_by_addr.get(&addr) {
             for &i in idxs {
                 if self.primary_dispatcher.slices[i]
                     .index
-                    .contains_non_manager_leg(addr, leg_id)
+                    .contains_leg_for_address(addr, leg_id)
                 {
                     return true;
                 }
@@ -1813,7 +1834,7 @@ impl TouchIndex {
                 for &i in idxs {
                     if extra.slices[i]
                         .index
-                        .contains_non_manager_leg(addr, leg_id)
+                        .contains_leg_for_address(addr, leg_id)
                     {
                         return true;
                     }
@@ -1821,6 +1842,25 @@ impl TouchIndex {
             }
         }
         false
+    }
+
+    /// Returns `true` iff `addr` is declared as a stateless router or non-price / constant-rate
+    /// external peripheral in `aggregate_scopes` (`C12.3C`).
+    pub fn is_stateless_or_non_price_address(&self, addr: Address) -> bool {
+        self.aggregate_scopes.stateless_routers.contains(&addr)
+            || self
+                .aggregate_scopes
+                .contracts_by_addr
+                .get(&addr)
+                .is_some_and(|c| {
+                    matches!(
+                        c.scope_kind,
+                        LogScopeKind::StatelessRouter
+                            | LogScopeKind::NonPriceExternal
+                            | LogScopeKind::ImmutableZeroLogAdapter
+                            | LogScopeKind::ConstantRateRail
+                    )
+                })
     }
 
     /// Registers discovered third-party state-contract read-set bindings
@@ -1885,23 +1925,7 @@ impl TouchIndex {
             if addr == Address::ZERO
                 || is_evm_precompile_address(addr)
                 || self.is_known_manager(addr)
-                || self.aggregate_scopes.stateless_routers.contains(&addr)
-            {
-                continue;
-            }
-            if self
-                .aggregate_scopes
-                .contracts_by_addr
-                .get(&addr)
-                .is_some_and(|c| {
-                    matches!(
-                        c.scope_kind,
-                        LogScopeKind::StatelessRouter
-                            | LogScopeKind::NonPriceExternal
-                            | LogScopeKind::ImmutableZeroLogAdapter
-                            | LogScopeKind::ConstantRateRail
-                    )
-                })
+                || self.is_stateless_or_non_price_address(addr)
             {
                 continue;
             }
@@ -1909,7 +1933,7 @@ impl TouchIndex {
                 let Some((primary_pool_addr, state_key)) = edge_info.get(eid.as_str()) else {
                     continue;
                 };
-                if *primary_pool_addr == addr || self.has_existing_non_manager_binding(addr, eid) {
+                if *primary_pool_addr == addr || self.has_existing_binding(addr, eid) {
                     continue;
                 }
                 new_rows.push(PoolLegBinding {
@@ -2454,9 +2478,15 @@ mod canonical_l0_touch_tests {
             ),
         ]);
 
+        assert!(base_touch.has_existing_binding(v4_hook, &v4_leg_id));
+        assert!(base_touch.has_existing_binding(univ3_usdc_weth, &v3_leg_id));
+        assert!(base_touch.has_existing_binding(pool_manager, &v4_leg_id));
+        assert!(!base_touch.has_existing_binding(univ3_usdc_weth, &v4_leg_id));
+
         let enriched = base_touch
             .with_discovered_extra_touches(&bindings, &edges)
             .expect("with_discovered_extra_touches");
+        assert!(enriched.has_existing_binding(univ3_usdc_weth, &v4_leg_id));
         assert!(enriched.is_known_manager(pool_manager));
         assert!(enriched.known_manager_addresses().contains(&pool_manager));
 
