@@ -4820,7 +4820,7 @@ impl UnifiedOpportunityEvaluator {
             &req,
             parsed_state_diff,
             HotPoolTier::HighPriority,
-            false,
+            ctx.admission_pre_verified,
             ctx.r2_overlay.overlay_store().inner_store(),
             Some(cancel_flag.as_ref()),
             || {
@@ -4897,18 +4897,39 @@ impl UnifiedOpportunityEvaluator {
         let remaining_ms = deadline_ms
             .saturating_sub(ctx.clock.now_unix_ms())
             .max(1);
-        let effective_tier = if matches!(task.source, OpportunitySource::PublicMempool) {
+        let effective_tier = if matches!(
+            task.source,
+            OpportunitySource::PublicMempool | OpportunitySource::Claim
+        ) {
             HotPoolTier::BestEffortMempool
+        } else if ctx.admission_pre_verified
+            && matches!(
+                task.source,
+                OpportunitySource::StateStream
+                    | OpportunitySource::MevShare
+                    | OpportunitySource::Servo
+                    | OpportunitySource::MevBlocker
+            )
+        {
+            HotPoolTier::HighPriority
         } else {
             task.tier
         };
 
-        // P1-02 (R-29): Acquire the HotPoolTier permit BEFORE R1 simulation and KEEP IT HELD
-        // across BOTH R1 simulation AND R2 probe execution (NEVER drop before R2 runs!).
-        let _hot_pool_permit = match try_acquire_hot_pool_permit(effective_tier) {
-            Ok(p) => p,
-            Err(rej) => {
-                return Ok(Err(format!("hot_pool_rejected:{rej:?}")));
+        // C12.2A Single-Admission (P1-02 / R-29):
+        // When `ctx.admission_pre_verified == true`, `SearcherCore` / `UnifiedComputeScheduler`
+        // already holds the single `AdmissionLease` across this task's entire evaluation lifetime,
+        // so skip acquiring a redundant second permit here. When `false` (standalone evaluator
+        // unit tests bypassing `SearcherCore`), acquire fail-closed BEFORE R1 simulation and KEEP
+        // IT HELD across BOTH R1 and R2 (`P1-02`).
+        let _hot_pool_permit = if ctx.admission_pre_verified {
+            None
+        } else {
+            match try_acquire_hot_pool_permit(effective_tier) {
+                Ok(p) => Some(p),
+                Err(rej) => {
+                    return Ok(Err(format!("hot_pool_rejected:{rej:?}")));
+                }
             }
         };
 
@@ -6141,6 +6162,53 @@ impl UnifiedOpportunityEvaluator {
         quote_expiry_ms: u64,
         frame_deadline_ms: u64,
     ) -> Result<(OpportunityEvalOutcome, UnifiedEvalRecord), String> {
+        // C12.2A Single-Admission (Tier 2 `BestEffort` parity with `PublicMempool`):
+        // When `ctx.admission_pre_verified == true`, `SearcherCore` / `UnifiedComputeScheduler`
+        // already holds the single `AdmissionLease` for this Claim task. When `false` (standalone
+        // evaluator unit tests), acquire fail-closed `BestEffortMempool` permit so Claim honors
+        // R-29 shedding identically to `PublicMempool`.
+        let _claim_permit = if ctx.admission_pre_verified {
+            None
+        } else {
+            match try_acquire_hot_pool_permit(HotPoolTier::BestEffortMempool) {
+                Ok(p) => Some(p),
+                Err(rej) => {
+                    let reason = format!("hot_pool_rejected:{rej:?}");
+                    let rec = UnifiedEvalRecord {
+                        task_id: task.task_id,
+                        source: OpportunitySource::Claim,
+                        stream_name: "claim".to_string(),
+                        seq: task.task_id,
+                        parent_block: bundle.snapshot.block_number,
+                        target_block,
+                        enum_cycles_found: 0,
+                        selected_seat_count: 0,
+                        sized_cycle_count: 0,
+                        profitable: false,
+                        cancelled: false,
+                        gross_profit_wei: U256::ZERO,
+                        net_profit_wei: U256::ZERO,
+                        coinbase_bid_wei: U256::ZERO,
+                        optimal_amount_in_raw: U256::ZERO,
+                        gas_used: 0,
+                        winning_edge_ids: Vec::new(),
+                        disposition_kind: None,
+                        eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
+                        outcome_label: reason.clone(),
+                    };
+                    return Ok((
+                        OpportunityEvalOutcome {
+                            evaluated: true,
+                            skipped_cancelled: false,
+                            waves_submitted: 0,
+                            reason: Some(reason),
+                        },
+                        rec,
+                    ));
+                }
+            }
+        };
+
         let (claim_id, target_contract) = match task.victim_context.as_ref() {
             Some(OrderflowPayload::Claim {
                 claim_id,
@@ -6601,7 +6669,11 @@ impl UnifiedOpportunityEvaluator {
                         let mut early_causal = causal.clone();
                         early_causal.admission_wait_us = now_ms
                             .saturating_sub(early_queued)
-                            .saturating_mul(1_000);
+                            .saturating_mul(1_000)
+                            .max(ctx.admission_wait_us);
+                        early_causal.tier_yield_count = early_causal
+                            .tier_yield_count
+                            .saturating_add(ctx.tier_yield_count);
                         let fin = finalize_causal(
                             &early_causal,
                             early_received,
@@ -6678,7 +6750,11 @@ impl UnifiedOpportunityEvaluator {
             .min(eval_started_at_ms);
         causal.admission_wait_us = eval_started_at_ms
             .saturating_sub(queued_at_ms)
-            .saturating_mul(1_000);
+            .saturating_mul(1_000)
+            .max(ctx.admission_wait_us);
+        causal.tier_yield_count = causal
+            .tier_yield_count
+            .saturating_add(ctx.tier_yield_count);
         // Unix-epoch-anchored monotonic ns sharing the exact clock domain of `S0_INGRESS`
         // and `first_wave_ready_at_ms` under SystemClock, VirtualClock, and RebasedWall1xClock!
         let stage_base_unix_ns = eval_started_at_ms
@@ -9714,6 +9790,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let eval_default = UnifiedOpportunityEvaluator::new(
@@ -10232,6 +10311,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let task = OpportunityTask {
@@ -10663,6 +10745,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let claim_task = OpportunityTask {
@@ -11129,6 +11214,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let task = OpportunityTask {
             task_id: 77,
@@ -11278,6 +11366,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let evaluator = UnifiedOpportunityEvaluator::new(
             UnifiedEvaluatorConfig {
@@ -11686,6 +11777,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let task = OpportunityTask {
             task_id: 88,
@@ -11809,6 +11903,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let evaluator = UnifiedOpportunityEvaluator::new(
             UnifiedEvaluatorConfig {
@@ -12412,6 +12509,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let task = OpportunityTask {
             task_id: 102,
@@ -12642,6 +12742,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let task_a = OpportunityTask {
@@ -13449,6 +13552,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let bundle = r2_overlay.current_committed_bundle();
         let table = UnifiedEnumTable::from_block_snapshot(&bundle.snapshot, WETH_ADDRESS, false)?;
@@ -13591,6 +13697,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &wave_sink,
             telemetry: sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let optimal_in = U256::from(5_000_000_000_000_000u64); // 0.005 WETH
@@ -14030,6 +14139,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &wave_sink,
             telemetry: sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let mk_frame = |seq: u64, merged_state_diff: BTreeMap<String, BTreeMap<String, String>>| {
@@ -15023,6 +15135,9 @@ mod tests {
                     r2_overlay: r2.as_ref(),
                     wave_sink: ws.as_ref(),
                     telemetry: tel.as_ref(),
+                    admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
                 };
                 let task = OpportunityTask {
                     task_id: 900 + tid,
@@ -15191,6 +15306,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: wave_sink.as_ref(),
             telemetry: telemetry.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let ref_task = OpportunityTask {
             task_id: 950,
@@ -15469,6 +15587,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &advancing_sink,
             telemetry: telemetry_sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let winner = SettledWaveResult {
             kind: WaveSettlementWinnerKind::SingleCycle,
@@ -15618,6 +15739,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let bundle_now = r2_overlay.current_committed_bundle();
         let table_now = eval_tier.get_or_build_enum_table(&bundle_now.snapshot)?;
@@ -16007,6 +16131,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let now_ms = clock.now_unix_ms();
@@ -16744,6 +16871,9 @@ mod tests {
             r2_overlay: &r2_overlay,
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let now_ms = clock.now_unix_ms();
         let task = OpportunityTask {
@@ -17415,6 +17545,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &wave_sink,
             telemetry: telemetry_sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         // --- (b) Record incumbent Cycle A (+2%) on (bh1, "bombora") via `submit_and_record_settled_wave` ---
@@ -17987,6 +18120,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &wave_sink,
             telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let (strict, frame_state) =
@@ -18428,6 +18564,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         let _ = evaluator.evaluate_opportunity_task_detailed(&mk_task(1), &ctx)?;
         assert_eq!(evaluator.seat_template_compile_count(), 1);
@@ -18634,6 +18773,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         // --- Part A: 4-edge State-Stream fixture with pre-cancelled R2 ---
@@ -18928,6 +19070,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         for id in 1..=10 {
             let _ = live_eval.evaluate_opportunity_task_detailed(&mk_cancelled_task(id), &live_ctx)?;
@@ -18959,6 +19104,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         for id in 1..=5 {
             let _ = zero_cap_eval
@@ -19174,6 +19322,9 @@ mod tests {
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: &rec_sink,
             telemetry: &noop_tel,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
 
         let live_equiv_cfg = UnifiedEvaluatorConfig {

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod compute;
 pub mod entry;
 pub mod exec_types;
 pub mod feeds;
@@ -28,6 +29,7 @@ pub use clock::{
     system_now_unix_ns, RebasedWall1xClock, RuntimeClock, SystemClock, VirtualClock,
     REBASED_WALL_1X_MAX_GAP_MS,
 };
+pub use compute::*;
 pub use entry::{EntryMode, LiveSafetyConfig, ReplayTimingMode, SafetyConfigError};
 pub use exec_types::{FeeRecipientSpec, ProbeProtocol};
 pub use feeds::{

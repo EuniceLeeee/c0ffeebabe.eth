@@ -1691,6 +1691,9 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
             r2_overlay: r2_overlay.as_ref(),
             wave_sink: wave_sink.as_ref(),
             telemetry: telemetry.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         eprintln!(
             "[GateA] block={} frames={} in_sqlite={} run_full_revm={}",
@@ -2391,6 +2394,9 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
             r2_overlay: warmup_r2_overlay.as_ref(),
             wave_sink: warmup_wave_sink.as_ref(),
             telemetry: warmup_telemetry.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         for (idx, wf) in chosen.iter().enumerate().filter(|(_, f)| f.parent_block == hdr.number) {
             let needs_connect = !matches!(
@@ -3183,6 +3189,9 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
             r2_overlay: warmup_r2_overlay.as_ref(),
             wave_sink: warmup_wave_sink.as_ref(),
             telemetry: warmup_telemetry.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
         };
         for (idx, wf) in chosen
             .iter()
@@ -3511,8 +3520,8 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
             // Production Wall1x path (`crates/mev-bin/src/main.rs:476-491`):
             // `run_until_complete_with_shared_evaluator` delegates to
             // `run_until_complete_with_shared_evaluator_with_dispatch_mode(evaluator, entry_mode == Live)`.
-            // For `Wall1x` Replay, pass `async_hot_pool_dispatch = true` so the REAL
-            // `EvalDispatchBackend::AsyncHotPool` (`HotPoolDispatcherState` + `shared_hot_pool`)
+            // For `Wall1x` Replay, pass `async_hot_pool_dispatch = true` so the REAL unified
+            // `UnifiedEvalDispatcher` (`DispatchExecutionMode::ConcurrentLive` + `shared_hot_pool`)
             // executes and drains cleanly!
             let summary = if use_async_shared {
                 core.run_until_complete_with_shared_evaluator_with_dispatch_mode(

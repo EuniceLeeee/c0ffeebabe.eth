@@ -13,6 +13,7 @@ pub mod flight_recorder;
 pub mod pricing;
 pub mod r2_overlay;
 pub mod ready;
+pub mod scheduler;
 pub mod searcher_core;
 pub mod settlement;
 pub mod sizing;

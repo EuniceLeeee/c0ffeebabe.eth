@@ -1,6 +1,7 @@
 //! Pure-Rust in-process MDBX REVM engine, execution facts, R2 receipt decoder,
 //! unified `HOT_POOL` / `BULK_POOL` tiered dispatcher (R-29), and MDBX RO thread-slot guard.
 
+pub mod compute_pool;
 pub mod exec_facts;
 pub mod r2_receipt_decode;
 pub mod revm_core;
@@ -9,6 +10,7 @@ pub mod sqlite_fixture;
 pub mod state_db;
 pub mod victim_tx;
 
+pub use compute_pool::*;
 pub use mev_contracts::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use revm_core::{
     bulk_pool_threads, dispatch_on_hot_pool, hot_pool_threads, is_hot_in_flight, shared_bulk_pool,
