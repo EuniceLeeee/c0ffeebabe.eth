@@ -140,6 +140,28 @@ pub trait BlockHeadPricer: Send + Sync {
         req: &HeadPricingRequest<'_>,
         clock: &dyn RuntimeClock,
     ) -> Result<HeadPricingResult, String>;
+
+    /// Invoked ONLY after `R2OverlayCoordinator::commit_block_snapshot*` actually commits the
+    /// snapshot (`C12.0`). Never called when a cutover is superseded and discarded or rejected,
+    /// allowing stateful pricers to keep incremental `DeltaPatch` baselines aligned with the
+    /// last actually committed bundle.
+    fn on_snapshot_committed(&mut self, _block_hash: B256, _graph_generation: u64) {}
+}
+
+/// Private fail-closed ZST sentinel occupying `SearcherCore::block_pricer` strictly while
+/// `run_event_loop` owns the active pricer inside its local `Option<Box<dyn BlockHeadPricer>>`
+/// single-flight slot (`C12.0`: zero heap allocation and NEVER constructs `ZeroCopyOverlayCarryPricer`
+/// at runtime!). Always restored before `run_event_loop` returns.
+struct CheckedOutPricerSentinel;
+
+impl BlockHeadPricer for CheckedOutPricerSentinel {
+    fn price_block(
+        &mut self,
+        _req: &HeadPricingRequest<'_>,
+        _clock: &dyn RuntimeClock,
+    ) -> Result<HeadPricingResult, String> {
+        Err("fatal_invariant: block_pricer is checked out by single-flight cutover".to_string())
+    }
 }
 
 /// Zero-copy carry pricer advancing `BlockSnapshot` metadata while reusing `Arc<StaticTopology>`
@@ -2291,11 +2313,35 @@ impl SearcherCore {
     where
         E: OpportunityEvaluator + ?Sized + 'static,
     {
+        // C12.0 zero-dual-track: default `allow_cutover_preemption = true` for Live & timed async
+        // dispatch (`async_hot_pool_dispatch == true`), `false` only for explicit sequential drain!
+        let allow_cutover_preemption =
+            self.entry_mode == EntryMode::Live || async_hot_pool_dispatch;
+        self.run_until_complete_with_shared_evaluator_policy(
+            evaluator,
+            async_hot_pool_dispatch,
+            allow_cutover_preemption,
+        )
+        .await
+    }
+
+    /// Explicit policy variant driving single-flight cutover preemption strictly from
+    /// `allow_cutover_preemption` rather than `entry_mode == EntryMode::Live` (`C12.0`).
+    pub async fn run_until_complete_with_shared_evaluator_policy<E>(
+        &mut self,
+        evaluator: Arc<E>,
+        async_hot_pool_dispatch: bool,
+        allow_cutover_preemption: bool,
+    ) -> Result<SearcherRunSummary, String>
+    where
+        E: OpportunityEvaluator + ?Sized + 'static,
+    {
         if !async_hot_pool_dispatch {
             return self
-                .run_event_loop::<E, NoopOpportunityEvaluator>(EvalDispatchBackend::Inline(
-                    evaluator.as_ref(),
-                ))
+                .run_event_loop::<E, NoopOpportunityEvaluator>(
+                    EvalDispatchBackend::Inline(evaluator.as_ref()),
+                    allow_cutover_preemption,
+                )
                 .await;
         }
         let runtime = SharedEvalRuntime {
@@ -2307,10 +2353,13 @@ impl SearcherCore {
         };
         let dispatcher = HotPoolDispatcherState::new(runtime, evaluator);
         let shutdown_guard = LiveDispatchShutdownGuard::new(Arc::clone(&dispatcher));
-        self.run_event_loop::<NoopOpportunityEvaluator, E>(EvalDispatchBackend::AsyncHotPool {
-            dispatcher,
-            shutdown_guard,
-        })
+        self.run_event_loop::<NoopOpportunityEvaluator, E>(
+            EvalDispatchBackend::AsyncHotPool {
+                dispatcher,
+                shutdown_guard,
+            },
+            allow_cutover_preemption,
+        )
         .await
     }
 
@@ -2327,8 +2376,11 @@ impl SearcherCore {
         &mut self,
         evaluator: &dyn OpportunityEvaluator,
     ) -> Result<SearcherRunSummary, String> {
-        self.run_event_loop::<_, NoopOpportunityEvaluator>(EvalDispatchBackend::Inline(evaluator))
-            .await
+        self.run_event_loop::<_, NoopOpportunityEvaluator>(
+            EvalDispatchBackend::Inline(evaluator),
+            false,
+        )
+        .await
     }
 
     async fn run_event_loop<
@@ -2337,6 +2389,7 @@ impl SearcherCore {
     >(
         &mut self,
         mut backend: EvalDispatchBackend<'_, I, E>,
+        allow_cutover_preemption: bool,
     ) -> Result<SearcherRunSummary, String> {
         self.safety_config
             .validate()
@@ -2368,10 +2421,15 @@ impl SearcherCore {
         let mut pending_future_count: usize = 0;
         const MAX_PENDING_FUTURE_ORDERFLOW: usize = 1_024;
 
-        // C10 P0-4: Single-flight async block cutover channel & coalescing slot (used strictly in
-        // `EvalDispatchBackend::AsyncHotPool`; `EvalDispatchBackend::Inline` stays 100% sync!).
+        // C10 P0-4 + C12.0: Single-flight async block cutover channel, coalescing slot, and
+        // `Option<Box<dyn BlockHeadPricer>>` ownership slot (NEVER constructs a dummy
+        // `ZeroCopyOverlayCarryPricer` at runtime!).
         let (cutover_tx, mut cutover_rx) =
             tokio::sync::mpsc::unbounded_channel::<CutoverJobCompletion>();
+        let mut pricer_slot: Option<Box<dyn BlockHeadPricer>> = Some(std::mem::replace(
+            &mut self.block_pricer,
+            Box::new(CheckedOutPricerSentinel),
+        ));
         let mut cutover_in_flight = false;
         let mut pending_cutover_head: Option<PendingCutoverHead> = None;
         let mut loop_error: Option<String> = None;
@@ -2559,9 +2617,10 @@ impl SearcherCore {
                 }
             };
 
-            let next_ev = if self.entry_mode == EntryMode::Live {
-                // Live mode retains strict block-head preemption priority over cutover completion
-                // and orderflow so newer heads immediately supersede stale in-flight cutovers!
+            let next_ev = if allow_cutover_preemption {
+                // Preemptive cutover policy (Live & timed async dispatch): block-head arrivals
+                // take priority over cutover completion and orderflow so newer heads immediately
+                // supersede stale in-flight cutovers!
                 tokio::select! {
                     biased;
                     () = wait_fatal => NextFeedEvent::FatalError,
@@ -2576,10 +2635,9 @@ impl SearcherCore {
                     }
                 }
             } else {
-                // Finite Replay / Accept mode polls fairly (NO `biased;` block starvation!),
+                // Explicit sequential drain policy: polls fairly (NO `biased;` block starvation!),
                 // NEVER pauses orderflow polling when future buffer is full (`P0-15` Bug 1), and
-                // waits for any in-flight historical cutover to commit before advancing `block_feed`
-                // so replay blocks are never prematurely `superseded_discarded`.
+                // waits for any in-flight historical cutover to commit before advancing `block_feed`.
                 tokio::select! {
                     () = wait_fatal => NextFeedEvent::FatalError,
                     block_ev = self.block_feed.next_event(self.clock.as_ref()), if !block_done && !cutover_in_flight => {
@@ -2597,9 +2655,9 @@ impl SearcherCore {
             match next_ev {
                 NextFeedEvent::FatalError => break,
                 NextFeedEvent::CutoverDone(completed) => {
-                    // Always restore `self.block_pricer` BEFORE inspecting results or launching
-                    // any coalesced pending head (guarantees single-flight at type level!).
-                    self.block_pricer = completed.pricer;
+                    // Always restore `pricer_slot` BEFORE inspecting results or launching any
+                    // coalesced pending head (guarantees single-flight at type level!).
+                    pricer_slot = Some(completed.pricer);
                     cutover_in_flight = false;
 
                     let current_epoch = self.r2_overlay.current_execution_epoch();
@@ -2616,6 +2674,12 @@ impl SearcherCore {
                                     prebuilt_table,
                                 ) {
                                     Ok(commit) => {
+                                        if let Some(ref mut pricer) = pricer_slot {
+                                            pricer.on_snapshot_committed(
+                                                committed_snap.block_hash,
+                                                committed_snap.graph_generation,
+                                            );
+                                        }
                                         static_topology_ptr_reused_all &=
                                             commit.static_topology_ptr_reused;
                                         snapshots_committed += 1;
@@ -2718,11 +2782,14 @@ impl SearcherCore {
                         });
 
                         if let Some(next_req) = pending_cutover_head.take() {
+                            let Some(pricer) = pricer_slot.take() else {
+                                loop_error = Some(
+                                    "fatal_invariant: block_pricer missing on coalesced cutover launch"
+                                        .to_string(),
+                                );
+                                break;
+                            };
                             cutover_in_flight = true;
-                            let pricer = std::mem::replace(
-                                &mut self.block_pricer,
-                                Box::new(ZeroCopyOverlayCarryPricer),
-                            );
                             let prev_snapshot = self.r2_overlay.current_snapshot();
                             spawn_single_flight_cutover(
                                 pricer,
@@ -2766,11 +2833,14 @@ impl SearcherCore {
                                 if cutover_in_flight {
                                     pending_cutover_head = Some(req);
                                 } else {
+                                    let Some(pricer) = pricer_slot.take() else {
+                                        loop_error = Some(
+                                            "fatal_invariant: block_pricer missing on NewHead cutover launch"
+                                                .to_string(),
+                                        );
+                                        break;
+                                    };
                                     cutover_in_flight = true;
-                                    let pricer = std::mem::replace(
-                                        &mut self.block_pricer,
-                                        Box::new(ZeroCopyOverlayCarryPricer),
-                                    );
                                     let prev_snapshot = self.r2_overlay.current_snapshot();
                                     spawn_single_flight_cutover(
                                         pricer,
@@ -2784,24 +2854,54 @@ impl SearcherCore {
                             }
                             EvalDispatchBackend::Inline(evaluator) => {
                                 let prev = self.r2_overlay.current_snapshot();
-                                let priced = run_blocking_off_tokio_io(|| {
-                                    self.block_pricer.price_block(
-                                        &HeadPricingRequest {
-                                            prev_snapshot: &prev,
-                                            header: &header,
-                                            execution_epoch: transition.execution_epoch,
-                                            is_reorg: false,
-                                            replaced_hash: None,
-                                            force_refresh_keys: &transition.force_refresh_keys,
-                                        },
-                                        self.clock.as_ref(),
-                                    )
-                                })?;
+                                let priced = match pricer_slot.as_mut() {
+                                    Some(pricer) => match run_blocking_off_tokio_io(|| {
+                                        pricer.price_block(
+                                            &HeadPricingRequest {
+                                                prev_snapshot: &prev,
+                                                header: &header,
+                                                execution_epoch: transition.execution_epoch,
+                                                is_reorg: false,
+                                                replaced_hash: None,
+                                                force_refresh_keys: &transition.force_refresh_keys,
+                                            },
+                                            self.clock.as_ref(),
+                                        )
+                                    }) {
+                                        Ok(p) => p,
+                                        Err(err) => {
+                                            if let Some(p) = pricer_slot.take() {
+                                                self.block_pricer = p;
+                                            }
+                                            return Err(err);
+                                        }
+                                    },
+                                    None => {
+                                        return Err(
+                                            "fatal_invariant: block_pricer missing on inline NewHead"
+                                                .to_string(),
+                                        );
+                                    }
+                                };
                                 let committed_snap = Arc::clone(&priced.next_snapshot);
-                                let commit = self.r2_overlay.commit_block_snapshot(
+                                let commit = match self.r2_overlay.commit_block_snapshot(
                                     priced.next_snapshot,
                                     priced.commit_meta,
-                                )?;
+                                ) {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        if let Some(p) = pricer_slot.take() {
+                                            self.block_pricer = p;
+                                        }
+                                        return Err(err);
+                                    }
+                                };
+                                if let Some(ref mut pricer) = pricer_slot {
+                                    pricer.on_snapshot_committed(
+                                        committed_snap.block_hash,
+                                        committed_snap.graph_generation,
+                                    );
+                                }
                                 static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
                                 snapshots_committed += 1;
                                 block_events_processed += 1;
@@ -2824,7 +2924,7 @@ impl SearcherCore {
                                 next_task_id = next_task_id.saturating_add(1);
                                 self.r2_overlay
                                     .record_task_enqueued_at_ms(task.task_id, now_ms);
-                                let _ = run_blocking_off_tokio_io(|| {
+                                if let Err(err) = run_blocking_off_tokio_io(|| {
                                     evaluate_opportunity_task_inner(
                                         self.entry_mode,
                                         self.clock.as_ref(),
@@ -2834,7 +2934,12 @@ impl SearcherCore {
                                         &task,
                                         *evaluator,
                                     )
-                                })?;
+                                }) {
+                                    if let Some(p) = pricer_slot.take() {
+                                        self.block_pricer = p;
+                                    }
+                                    return Err(err);
+                                }
                                 opportunity_tasks_dispatched += 1;
                                 *dispatched_by_source.entry(task.source).or_insert(0) += 1;
                             }
@@ -2869,11 +2974,14 @@ impl SearcherCore {
                                 if cutover_in_flight {
                                     pending_cutover_head = Some(req);
                                 } else {
+                                    let Some(pricer) = pricer_slot.take() else {
+                                        loop_error = Some(
+                                            "fatal_invariant: block_pricer missing on Reorg cutover launch"
+                                                .to_string(),
+                                        );
+                                        break;
+                                    };
                                     cutover_in_flight = true;
-                                    let pricer = std::mem::replace(
-                                        &mut self.block_pricer,
-                                        Box::new(ZeroCopyOverlayCarryPricer),
-                                    );
                                     let prev_snapshot = self.r2_overlay.current_snapshot();
                                     spawn_single_flight_cutover(
                                         pricer,
@@ -2887,24 +2995,54 @@ impl SearcherCore {
                             }
                             EvalDispatchBackend::Inline(evaluator) => {
                                 let prev = self.r2_overlay.current_snapshot();
-                                let priced = run_blocking_off_tokio_io(|| {
-                                    self.block_pricer.price_block(
-                                        &HeadPricingRequest {
-                                            prev_snapshot: &prev,
-                                            header: &new_head,
-                                            execution_epoch: transition.execution_epoch,
-                                            is_reorg: true,
-                                            replaced_hash: Some(old_head_hash),
-                                            force_refresh_keys: &transition.force_refresh_keys,
-                                        },
-                                        self.clock.as_ref(),
-                                    )
-                                })?;
+                                let priced = match pricer_slot.as_mut() {
+                                    Some(pricer) => match run_blocking_off_tokio_io(|| {
+                                        pricer.price_block(
+                                            &HeadPricingRequest {
+                                                prev_snapshot: &prev,
+                                                header: &new_head,
+                                                execution_epoch: transition.execution_epoch,
+                                                is_reorg: true,
+                                                replaced_hash: Some(old_head_hash),
+                                                force_refresh_keys: &transition.force_refresh_keys,
+                                            },
+                                            self.clock.as_ref(),
+                                        )
+                                    }) {
+                                        Ok(p) => p,
+                                        Err(err) => {
+                                            if let Some(p) = pricer_slot.take() {
+                                                self.block_pricer = p;
+                                            }
+                                            return Err(err);
+                                        }
+                                    },
+                                    None => {
+                                        return Err(
+                                            "fatal_invariant: block_pricer missing on inline Reorg"
+                                                .to_string(),
+                                        );
+                                    }
+                                };
                                 let committed_snap = Arc::clone(&priced.next_snapshot);
-                                let commit = self.r2_overlay.commit_block_snapshot(
+                                let commit = match self.r2_overlay.commit_block_snapshot(
                                     priced.next_snapshot,
                                     priced.commit_meta,
-                                )?;
+                                ) {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        if let Some(p) = pricer_slot.take() {
+                                            self.block_pricer = p;
+                                        }
+                                        return Err(err);
+                                    }
+                                };
+                                if let Some(ref mut pricer) = pricer_slot {
+                                    pricer.on_snapshot_committed(
+                                        committed_snap.block_hash,
+                                        committed_snap.graph_generation,
+                                    );
+                                }
                                 static_topology_ptr_reused_all &= commit.static_topology_ptr_reused;
                                 snapshots_committed += 1;
                                 reorgs_processed += 1;
@@ -2928,7 +3066,7 @@ impl SearcherCore {
                                 next_task_id = next_task_id.saturating_add(1);
                                 self.r2_overlay
                                     .record_task_enqueued_at_ms(task.task_id, now_ms);
-                                let _ = run_blocking_off_tokio_io(|| {
+                                if let Err(err) = run_blocking_off_tokio_io(|| {
                                     evaluate_opportunity_task_inner(
                                         self.entry_mode,
                                         self.clock.as_ref(),
@@ -2938,7 +3076,12 @@ impl SearcherCore {
                                         &task,
                                         *evaluator,
                                     )
-                                })?;
+                                }) {
+                                    if let Some(p) = pricer_slot.take() {
+                                        self.block_pricer = p;
+                                    }
+                                    return Err(err);
+                                }
                                 opportunity_tasks_dispatched += 1;
                                 *dispatched_by_source.entry(task.source).or_insert(0) += 1;
                             }
@@ -3106,12 +3249,15 @@ impl SearcherCore {
             }
         }
 
-        // Always wait for any in-flight single-flight cutover job to return `self.block_pricer`
-        // before exiting `run_event_loop` (restores caller's pricer cleanly on both Ok and Err!).
+        // Always wait for any in-flight single-flight cutover job to return the real pricer,
+        // and restore `self.block_pricer` from `pricer_slot` before exiting `run_event_loop`!
         if cutover_in_flight {
             if let Some(done) = cutover_rx.recv().await {
-                self.block_pricer = done.pricer;
+                pricer_slot = Some(done.pricer);
             }
+        }
+        if let Some(pricer) = pricer_slot.take() {
+            self.block_pricer = pricer;
         }
 
         // Drain ALL in-flight `HOT_POOL` tasks to completion BEFORE calling `stop_ingress()` /

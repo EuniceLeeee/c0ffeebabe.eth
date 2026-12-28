@@ -131,6 +131,52 @@ pub enum SingleLegProbeOutcome {
     },
 }
 
+/// Authoritative atomic snapshot of per-block self-heal state `(block_epoch, self_heal_rev,
+/// disabled_edge_ids, refreshed_quotes)` captured together before launching closure refresh (`C12.0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfHealBlockSnapshot {
+    pub block_epoch: u64,
+    pub self_heal_rev: u64,
+    pub disabled_edge_ids: BTreeSet<String>,
+    pub refreshed_quotes: HashMap<String, (U256, U256)>,
+}
+
+/// Concise structured outcome counters for [`SingleLegSelfHealer`] (`C12.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelfHealOutcomeCounters {
+    pub triggered: u64,
+    pub missing_probe: u64,
+    pub skipped_proven: u64,
+    pub in_flight: u64,
+    pub infra_err: u64,
+    pub stale: u64,
+    pub healthy: u64,
+    pub amount_mismatch: u64,
+    pub drifted: u64,
+    pub confirmed_revert: u64,
+    pub closure_refreshed: u64,
+}
+
+impl SelfHealOutcomeCounters {
+    /// Formats a single-line structured summary of all self-heal counters.
+    pub fn format_summary(&self) -> String {
+        format!(
+            "triggered={} missing_probe={} skipped_proven={} in_flight={} infra_err={} stale={} healthy={} amount_mismatch={} drifted={} confirmed_revert={} closure_refreshed={}",
+            self.triggered,
+            self.missing_probe,
+            self.skipped_proven,
+            self.in_flight,
+            self.infra_err,
+            self.stale,
+            self.healthy,
+            self.amount_mismatch,
+            self.drifted,
+            self.confirmed_revert,
+            self.closure_refreshed,
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ForceRefreshEntry {
     first_flagged_block: u64,
@@ -155,9 +201,17 @@ struct SingleLegSelfHealState {
     current_block_number: u64,
     current_block_hash: B256,
     block_epoch: u64,
+    /// Monotonic revision incremented on every new block commit AND every state-mutating
+    /// `apply_probe_outcome` / `mark_proven_positive` (`C12.0`).
+    self_heal_rev: u64,
     force_refresh: BTreeMap<String, ForceRefreshEntry>,
     disabled_edge_ids: BTreeSet<String>,
     refreshed_quotes_this_block: HashMap<String, (U256, U256)>,
+    /// Edges currently being reprobed on `BULK_POOL` (prevents duplicate concurrent claims without
+    /// burning `probed_this_block` on infra/cancel/stale failures — `C12.0`).
+    in_flight_edges: HashSet<String>,
+    /// Edges that completed a definitive business outcome (`Healthy / LiveDrifted /
+    /// ConfirmedSelfRevert`) in the current block (`C12.0`).
     probed_this_block: HashSet<String>,
     proven_positive_this_block: HashSet<String>,
     prior_base_quotes: HashMap<String, PriorBaseQuoteRecord>,
@@ -166,6 +220,7 @@ struct SingleLegSelfHealState {
     bulk_probes_inconclusive: u32,
     triggered_edges_this_block: BTreeSet<String>,
     missing_probe_edges_this_block: BTreeSet<String>,
+    counters: SelfHealOutcomeCounters,
 }
 
 /// Single-authority Rust `SingleLegSelfHealer` (`D5`, `ARCH-01`, `P0-01`, cap `2,048`, zero TS mirror).
@@ -183,9 +238,11 @@ impl SingleLegSelfHealer {
                 current_block_number: 0,
                 current_block_hash: B256::ZERO,
                 block_epoch: 0,
+                self_heal_rev: 0,
                 force_refresh: BTreeMap::new(),
                 disabled_edge_ids: BTreeSet::new(),
                 refreshed_quotes_this_block: HashMap::new(),
+                in_flight_edges: HashSet::new(),
                 probed_this_block: HashSet::new(),
                 proven_positive_this_block: HashSet::new(),
                 prior_base_quotes: HashMap::new(),
@@ -194,6 +251,7 @@ impl SingleLegSelfHealer {
                 bulk_probes_inconclusive: 0,
                 triggered_edges_this_block: BTreeSet::new(),
                 missing_probe_edges_this_block: BTreeSet::new(),
+                counters: SelfHealOutcomeCounters::default(),
             }),
         }
     }
@@ -214,6 +272,29 @@ impl SingleLegSelfHealer {
         lock_unpoisoned(&self.state).block_epoch
     }
 
+    pub fn current_rev(&self) -> u64 {
+        lock_unpoisoned(&self.state).self_heal_rev
+    }
+
+    pub fn outcome_counters(&self) -> SelfHealOutcomeCounters {
+        lock_unpoisoned(&self.state).counters
+    }
+
+    /// Atomically snapshots `(block_epoch, self_heal_rev, disabled_edge_ids, refreshed_quotes)`
+    /// for `expected_epoch`, returning `None` if `block_epoch != expected_epoch` (`C12.0`).
+    pub fn snapshot_for_epoch(&self, expected_epoch: u64) -> Option<SelfHealBlockSnapshot> {
+        let g = lock_unpoisoned(&self.state);
+        if g.block_epoch != expected_epoch {
+            return None;
+        }
+        Some(SelfHealBlockSnapshot {
+            block_epoch: g.block_epoch,
+            self_heal_rev: g.self_heal_rev,
+            disabled_edge_ids: g.disabled_edge_ids.clone(),
+            refreshed_quotes: g.refreshed_quotes_this_block.clone(),
+        })
+    }
+
     pub fn get_force_refresh_snapshot(&self) -> ForceRefreshSnapshot {
         let g = lock_unpoisoned(&self.state);
         ForceRefreshSnapshot {
@@ -226,14 +307,40 @@ impl SingleLegSelfHealer {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        let _ = self.mark_proven_positive_edges_returning_removed(edge_ids, expected_epoch);
+    }
+
+    /// Protects `edge_ids` as proven-positive for `expected_epoch`, removes any previously
+    /// disabled edges from `disabled_edge_ids`, increments monotonic `self_heal_rev`, and returns
+    /// the number of edges actively removed from `disabled_edge_ids` (`C12.0`).
+    pub fn mark_proven_positive_edges_returning_removed<'a, I>(
+        &self,
+        edge_ids: I,
+        expected_epoch: u64,
+    ) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
         let mut g = lock_unpoisoned(&self.state);
         if g.block_epoch != expected_epoch {
-            return;
+            g.counters.stale = g.counters.stale.saturating_add(1);
+            return 0;
         }
+        let mut removed_disabled = 0usize;
+        let mut any_changed = false;
         for eid in edge_ids {
-            g.proven_positive_this_block.insert(eid.to_string());
-            g.disabled_edge_ids.remove(eid);
+            if g.proven_positive_this_block.insert(eid.to_string()) {
+                any_changed = true;
+            }
+            if g.disabled_edge_ids.remove(eid) {
+                removed_disabled = removed_disabled.saturating_add(1);
+                any_changed = true;
+            }
         }
+        if any_changed {
+            g.self_heal_rev = g.self_heal_rev.saturating_add(1);
+        }
+        removed_disabled
     }
 
     pub fn current_block_disabled_edges(&self) -> BTreeSet<String> {
@@ -274,7 +381,11 @@ impl SingleLegSelfHealer {
     pub fn record_missing_probe_edge(&self, edge_id: &str, expected_epoch: u64) {
         let mut g = lock_unpoisoned(&self.state);
         if g.block_epoch == expected_epoch {
-            g.missing_probe_edges_this_block.insert(edge_id.to_string());
+            if g.missing_probe_edges_this_block.insert(edge_id.to_string()) {
+                g.counters.missing_probe = g.counters.missing_probe.saturating_add(1);
+            }
+        } else {
+            g.counters.stale = g.counters.stale.saturating_add(1);
         }
     }
 
@@ -285,18 +396,69 @@ impl SingleLegSelfHealer {
         }
     }
 
+    /// Claims a temporary `in_flight_edges` slot for `edge_id` at `expected_epoch` (`C12.0`).
+    /// Does NOT burn `probed_this_block` until a definitive business outcome is recorded!
     pub fn claim_probe_slot(&self, edge_id: &str, expected_epoch: u64) -> bool {
         let mut g = lock_unpoisoned(&self.state);
-        if g.block_epoch != expected_epoch
-            || g.proven_positive_this_block.contains(edge_id)
-            || g.probed_this_block.contains(edge_id)
-        {
+        if g.block_epoch != expected_epoch {
+            g.counters.stale = g.counters.stale.saturating_add(1);
             return false;
         }
-        g.probed_this_block.insert(edge_id.to_string());
+        if g.proven_positive_this_block.contains(edge_id) {
+            g.counters.skipped_proven = g.counters.skipped_proven.saturating_add(1);
+            return false;
+        }
+        if g.in_flight_edges.contains(edge_id) {
+            g.counters.in_flight = g.counters.in_flight.saturating_add(1);
+            return false;
+        }
+        if g.probed_this_block.contains(edge_id) {
+            return false;
+        }
+        g.in_flight_edges.insert(edge_id.to_string());
         g.triggered_edges_this_block.insert(edge_id.to_string());
         g.bulk_probes_scheduled = g.bulk_probes_scheduled.saturating_add(1);
+        g.counters.triggered = g.counters.triggered.saturating_add(1);
         true
+    }
+
+    /// Releases `edge_ids` from `in_flight_edges` without burning `probed_this_block` (used when
+    /// a reprobe aborts due to infra error, cancellation, timeout, or stale epoch — `C12.0`).
+    pub fn release_in_flight_edges(&self, edge_ids: &[String], expected_epoch: u64) {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.block_epoch != expected_epoch {
+            return;
+        }
+        for eid in edge_ids {
+            g.in_flight_edges.remove(eid);
+        }
+    }
+
+    #[inline]
+    pub fn is_edge_in_flight(&self, edge_id: &str, expected_epoch: u64) -> bool {
+        let g = lock_unpoisoned(&self.state);
+        g.block_epoch == expected_epoch && g.in_flight_edges.contains(edge_id)
+    }
+
+    #[inline]
+    pub fn is_edge_probed(&self, edge_id: &str, expected_epoch: u64) -> bool {
+        let g = lock_unpoisoned(&self.state);
+        g.block_epoch == expected_epoch && g.probed_this_block.contains(edge_id)
+    }
+
+    pub(crate) fn record_infra_err_counter(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.counters.infra_err = g.counters.infra_err.saturating_add(1);
+    }
+
+    pub(crate) fn record_stale_counter(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.counters.stale = g.counters.stale.saturating_add(1);
+    }
+
+    pub(crate) fn record_closure_refreshed_counter(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.counters.closure_refreshed = g.counters.closure_refreshed.saturating_add(1);
     }
 
     fn insert_force_refresh_locked(
@@ -344,16 +506,22 @@ impl SingleLegSelfHealer {
     ) {
         let mut g = lock_unpoisoned(&self.state);
         if g.block_epoch != expected_epoch {
+            g.counters.stale = g.counters.stale.saturating_add(1);
             return;
         }
+        g.in_flight_edges.remove(edge_id);
         let blk = g.current_block_number;
         match outcome {
             SingleLegProbeOutcome::ConfirmedSelfRevert { reason } => {
                 if g.proven_positive_this_block.contains(edge_id) {
+                    g.counters.skipped_proven = g.counters.skipped_proven.saturating_add(1);
                     return;
                 }
+                g.probed_this_block.insert(edge_id.to_string());
                 g.bulk_probes_confirmed_revert = g.bulk_probes_confirmed_revert.saturating_add(1);
+                g.counters.confirmed_revert = g.counters.confirmed_revert.saturating_add(1);
                 g.disabled_edge_ids.insert(edge_id.to_string());
+                g.self_heal_rev = g.self_heal_rev.saturating_add(1);
                 Self::insert_force_refresh_locked(
                     &mut g,
                     edge_id,
@@ -366,9 +534,12 @@ impl SingleLegSelfHealer {
                 amount_out,
                 deviation_bps,
             } => {
+                g.probed_this_block.insert(edge_id.to_string());
+                g.counters.drifted = g.counters.drifted.saturating_add(1);
                 if !amount_in.is_zero() && !amount_out.is_zero() {
                     g.refreshed_quotes_this_block
                         .insert(edge_id.to_string(), (amount_in, amount_out));
+                    g.self_heal_rev = g.self_heal_rev.saturating_add(1);
                 }
                 Self::insert_force_refresh_locked(
                     &mut g,
@@ -377,8 +548,22 @@ impl SingleLegSelfHealer {
                     format!("live_drift:{deviation_bps}bps"),
                 );
             }
-            SingleLegProbeOutcome::InconclusiveOrHealthy { .. } => {
+            SingleLegProbeOutcome::InconclusiveOrHealthy { reason } => {
                 g.bulk_probes_inconclusive = g.bulk_probes_inconclusive.saturating_add(1);
+                let lower = reason.to_ascii_lowercase();
+                if lower.starts_with("live_matching:") || lower == "healthy" {
+                    g.probed_this_block.insert(edge_id.to_string());
+                    g.counters.healthy = g.counters.healthy.saturating_add(1);
+                } else if lower.starts_with("principal_mismatch") {
+                    g.counters.amount_mismatch = g.counters.amount_mismatch.saturating_add(1);
+                } else if is_revm_infra_reason(&reason) {
+                    g.counters.infra_err = g.counters.infra_err.saturating_add(1);
+                } else if lower.contains("stale")
+                    || lower.contains("timeout")
+                    || lower.contains("cancel")
+                {
+                    g.counters.stale = g.counters.stale.saturating_add(1);
+                }
             }
         }
     }
@@ -492,6 +677,7 @@ impl SingleLegSelfHealer {
 
         g.disabled_edge_ids.clear();
         g.refreshed_quotes_this_block.clear();
+        g.in_flight_edges.clear();
         g.probed_this_block.clear();
         g.proven_positive_this_block.clear();
         g.bulk_probes_scheduled = 0;
@@ -509,6 +695,7 @@ impl SingleLegSelfHealer {
         g.current_block_number = new_head_number;
         g.current_block_hash = new_head_hash;
         g.block_epoch = g.block_epoch.saturating_add(1);
+        g.self_heal_rev = g.self_heal_rev.saturating_add(1);
 
         (
             PriorBlockSelfHealSummary {
@@ -700,6 +887,21 @@ impl DetachedSelfHealCoordinator {
     }
 
     #[inline]
+    pub fn current_rev(&self) -> u64 {
+        self.healer.current_rev()
+    }
+
+    #[inline]
+    pub fn outcome_counters(&self) -> SelfHealOutcomeCounters {
+        self.healer.outcome_counters()
+    }
+
+    #[inline]
+    pub fn snapshot_for_epoch(&self, expected_epoch: u64) -> Option<SelfHealBlockSnapshot> {
+        self.healer.snapshot_for_epoch(expected_epoch)
+    }
+
+    #[inline]
     pub fn force_refresh_snapshot(&self) -> ForceRefreshSnapshot {
         self.healer.get_force_refresh_snapshot()
     }
@@ -726,6 +928,20 @@ impl DetachedSelfHealCoordinator {
     {
         self.healer
             .mark_proven_positive_edges(edge_ids, expected_epoch);
+    }
+
+    /// Protects edges proven positive in `expected_epoch`, returning how many previously disabled
+    /// edges were actively removed (so the caller can trigger closure restoration back to base).
+    pub fn mark_proven_positive_returning_removed<'a, I>(
+        &self,
+        edge_ids: I,
+        expected_epoch: u64,
+    ) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.healer
+            .mark_proven_positive_edges_returning_removed(edge_ids, expected_epoch)
     }
 
     /// Applies an explicit single-leg verification outcome directly (e.g. from custom probe driver
@@ -773,15 +989,18 @@ impl DetachedSelfHealCoordinator {
         )
     }
 
-    /// TRUE non-blocking detached self-heal launcher (`C10` Rebuttal 1):
+    /// TRUE non-blocking detached self-heal launcher (`C10` Rebuttal 1, hardened in `C12.0`):
     ///
-    /// Immediately acquires a bounded per-epoch concurrency slot (`<= 2` active jobs per epoch),
-    /// spawns the entire MDBX/REVM reprobe + `apply_probe_outcome` + `refresh_unified_enum_table_bounds`
-    /// pipeline onto `shared_bulk_pool().spawn(move || ...)`, and returns `()` to the calling
-    /// `mev-hot-*` thread in `< 10 µs` with ZERO blocking!
+    /// Strictly enforces the caller's frozen `expected_epoch` (`bundle.self_heal_epoch`, NEVER
+    /// re-reading live global `self.current_epoch()`!), acquires a bounded per-epoch concurrency
+    /// slot (`<= 2` active jobs per epoch), spawns the entire MDBX/REVM reprobe +
+    /// `apply_probe_outcome` + `refresh_unified_enum_table_bounds` pipeline onto
+    /// `shared_bulk_pool().spawn(move || ...)`, and returns `()` to the calling `mev-hot-*` thread
+    /// in `< 10 µs` with ZERO blocking!
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_verify_suspected_edges_detached_for_unified_table(
         &self,
+        expected_epoch: u64,
         snapshot: Arc<BlockSnapshot>,
         registered_probes: Arc<HashMap<String, Arc<RegisteredProbeEntry>>>,
         revm_core: Arc<RevmCoreInner>,
@@ -800,7 +1019,10 @@ impl DetachedSelfHealCoordinator {
         if suspected_edge_ids.is_empty() {
             return;
         }
-        let expected_epoch = self.current_epoch();
+        if self.current_epoch() != expected_epoch {
+            self.healer.record_stale_counter();
+            return;
+        }
         let Some(in_flight_guard) = self.try_acquire_detached_slot(
             expected_epoch,
             DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH,
@@ -811,6 +1033,7 @@ impl DetachedSelfHealCoordinator {
         shared_bulk_pool().spawn(move || {
             let _in_flight_guard = in_flight_guard;
             if coordinator.current_epoch() != expected_epoch {
+                coordinator.healer.record_stale_counter();
                 return;
             }
             let input = DetachedSelfHealVerifyInput {
@@ -883,6 +1106,18 @@ impl DetachedSelfHealCoordinator {
         edge_slot_map: Option<&HashMap<String, u32>>,
     ) -> Result<DetachedSelfHealReport, String> {
         let sh_epoch = input.expected_self_heal_epoch;
+        if self.current_epoch() != sh_epoch {
+            self.healer.record_stale_counter();
+            return Ok(DetachedSelfHealReport {
+                scheduled_edge_ids: Vec::new(),
+                missing_probe_edge_ids: Vec::new(),
+                disabled_edge_ids: BTreeSet::new(),
+                passive_refreshed_quotes: HashMap::new(),
+                force_refresh_snapshot: self.force_refresh_snapshot(),
+                needs_closure_bound_refresh: false,
+                closure_bounds_refreshed: false,
+            });
+        }
         let drift_bps = input.drift_threshold_bps.max(1);
         let mut to_probe: Vec<(String, &RegisteredProbeEntry)> = Vec::new();
         let mut missing_probe_edge_ids = Vec::new();
@@ -899,6 +1134,26 @@ impl DetachedSelfHealCoordinator {
         }
 
         let scheduled_edge_ids: Vec<String> = to_probe.iter().map(|(e, _)| e.clone()).collect();
+        // RAII guard releasing all claimed `in_flight_edges` on any early error, cancellation,
+        // timeout, or panic so the block NEVER permanently burns its probe slot (`C12.0`).
+        struct InFlightEdgesReleaseGuard<'a> {
+            healer: &'a SingleLegSelfHealer,
+            epoch: u64,
+            edges: Vec<String>,
+        }
+        impl Drop for InFlightEdgesReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.edges.is_empty() {
+                    self.healer.release_in_flight_edges(&self.edges, self.epoch);
+                }
+            }
+        }
+        let _in_flight_release_guard = InFlightEdgesReleaseGuard {
+            healer: self.healer.as_ref(),
+            epoch: sh_epoch,
+            edges: scheduled_edge_ids.clone(),
+        };
+
         let mut needs_closure_refresh = false;
 
         if !to_probe.is_empty() {
@@ -941,13 +1196,16 @@ impl DetachedSelfHealCoordinator {
             })
             .map_err(|e| {
                 if e.contains("stale_tip") {
+                    self.healer.record_stale_counter();
                     format!("stale_tip:self_heal:{e}")
                 } else {
+                    self.healer.record_infra_err_counter();
                     format!("revm_infra_error:self_heal:{e}")
                 }
             })?;
 
             if resp.stale_tip {
+                self.healer.record_stale_counter();
                 let detail = resp
                     .fallback_reason
                     .as_deref()
@@ -955,7 +1213,20 @@ impl DetachedSelfHealCoordinator {
                     .unwrap_or("stale_tip");
                 return Err(format!("stale_tip:self_heal:{detail}"));
             }
+            if resp.cancelled {
+                self.healer.record_stale_counter();
+                return Ok(DetachedSelfHealReport {
+                    scheduled_edge_ids,
+                    missing_probe_edge_ids,
+                    disabled_edge_ids: self.current_disabled_edges(sh_epoch),
+                    passive_refreshed_quotes: self.current_passive_refreshed_quotes(sh_epoch),
+                    force_refresh_snapshot: self.force_refresh_snapshot(),
+                    needs_closure_bound_refresh: false,
+                    closure_bounds_refreshed: false,
+                });
+            }
             if !resp.ok {
+                self.healer.record_infra_err_counter();
                 let detail = resp
                     .fallback_reason
                     .as_deref()
@@ -972,6 +1243,7 @@ impl DetachedSelfHealCoordinator {
                         .clone()
                         .unwrap_or_else(|| "probe_not_ok".into());
                     if is_revm_infra_reason(&err_msg) {
+                        self.healer.record_infra_err_counter();
                         return Err(format!("revm_infra_error:self_heal:{eid}:{err_msg}"));
                     }
                     SingleLegProbeOutcome::InconclusiveOrHealthy { reason: err_msg }
@@ -983,50 +1255,19 @@ impl DetachedSelfHealCoordinator {
                         &[],
                         wire.gas_used,
                     ) {
-                        Ok(BatchProbeOutcome::Quoted {
-                            amount_in,
-                            amount_out,
-                            ..
-                        }) => match input.base_quotes.get(eid).copied() {
-                            Some((oi, oo)) => {
-                                let dev = compute_quote_deviation_bps(
-                                    oi, oo, amount_in, amount_out,
-                                );
-                                if dev > drift_bps {
-                                    if U512::from(amount_out) * U512::from(oi)
-                                        < U512::from(oo) * U512::from(amount_in)
-                                    {
-                                        needs_closure_refresh = true;
-                                    }
-                                    SingleLegProbeOutcome::LiveDrifted {
-                                        amount_in,
-                                        amount_out,
-                                        deviation_bps: dev,
-                                    }
-                                } else {
-                                    SingleLegProbeOutcome::InconclusiveOrHealthy {
-                                        reason: format!("live_matching:{dev}bps"),
-                                    }
-                                }
+                        Ok(decoded) => {
+                            let (cls, refresh) = classify_single_leg_probe_outcome(
+                                reg,
+                                input.base_quotes.get(eid).copied(),
+                                drift_bps,
+                                &decoded,
+                            );
+                            if refresh {
+                                needs_closure_refresh = true;
                             }
-                            None => SingleLegProbeOutcome::LiveDrifted {
-                                amount_in,
-                                amount_out,
-                                deviation_bps: u64::MAX,
-                            },
-                        },
-                        Ok(BatchProbeOutcome::InnerRevert {
-                            is_target_leg_revert: true,
-                            near_gas_cap: false,
-                            revert_data,
-                            ..
-                        }) => {
-                            needs_closure_refresh = true;
-                            SingleLegProbeOutcome::ConfirmedSelfRevert {
-                                reason: summarize_revert_bytes(&revert_data),
-                            }
+                            cls
                         }
-                        _ => SingleLegProbeOutcome::InconclusiveOrHealthy {
+                        Err(_) => SingleLegProbeOutcome::InconclusiveOrHealthy {
                             reason: "inconclusive_or_unattributed".into(),
                         },
                     }
@@ -1062,26 +1303,32 @@ impl DetachedSelfHealCoordinator {
         })
     }
 
-    /// `P0-06` + `R-03` + `R-22`: Refreshes the SINGLE authoritative [`UnifiedEnumTable`] directly
+    /// `P0-06` + `R-03` + `R-22` + `C12.0`: Atomically snapshots `(block_epoch, self_heal_rev,
+    /// disabled, downgraded)` and refreshes the SINGLE authoritative [`UnifiedEnumTable`] directly
     /// on `BULK_POOL` (yielding briefly while `HOT_IN_FLIGHT > 0`, read-lock only on the underlying
-    /// session, ZERO hot-thread write-lock stall!) by calling
-    /// `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool(&disabled, &downgraded)`.
+    /// session, ZERO hot-thread write-lock stall!) via
+    /// `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool_snapshot`, supporting empty-set base
+    /// closure restoration when the last disabled edge is removed!
     pub fn refresh_unified_enum_table_bounds(
         &self,
         table: &UnifiedEnumTable,
         expected_epoch: u64,
     ) -> ClosureBoundRefreshOutcome {
-        let disabled = self.current_disabled_edges(expected_epoch);
+        let Some(snap) = self.healer.snapshot_for_epoch(expected_epoch) else {
+            self.healer.record_stale_counter();
+            return ClosureBoundRefreshOutcome::default();
+        };
         let mut downgraded: HashMap<String, (U256, U256)> = HashMap::new();
-        for (eid, (ai, ao)) in self.current_passive_refreshed_quotes(expected_epoch) {
-            if let Some((oi, oo)) = table.base_quote(&eid) {
-                if U512::from(ao) * U512::from(oi) < U512::from(oo) * U512::from(ai) {
-                    downgraded.insert(eid, (ai, ao));
+        for (eid, (ai, ao)) in &snap.refreshed_quotes {
+            if let Some((oi, oo)) = table.base_quote(eid) {
+                if U512::from(*ao) * U512::from(oi) < U512::from(oo) * U512::from(*ai) {
+                    downgraded.insert(eid.clone(), (*ai, *ao));
                 }
             }
         }
 
-        let disabled_slot_count = disabled
+        let disabled_slot_count = snap
+            .disabled_edge_ids
             .iter()
             .filter(|eid| table.edge_slot(eid).is_some())
             .count();
@@ -1090,12 +1337,9 @@ impl DetachedSelfHealCoordinator {
             .filter(|eid| table.edge_slot(eid).is_some())
             .count();
 
-        if disabled_slot_count == 0 && downgraded_slot_count == 0 {
-            return ClosureBoundRefreshOutcome::default();
-        }
-
         // Dispatch strictly onto `BULK_POOL`, yielding while `HOT_IN_FLIGHT > 0` (R-03),
-        // and update the single authoritative `UnifiedEnumTable` (fixing `P0-06`!).
+        // and replace effective closure state from the authoritative versioned snapshot (even
+        // when empty, restoring the base closure when the last disabled edge is removed — `C12.0`!).
         let refreshed = shared_bulk_pool().install(|| {
             for _ in 0..MAX_BULK_HOT_YIELD_SPINS {
                 if !is_hot_in_flight() {
@@ -1103,8 +1347,20 @@ impl DetachedSelfHealCoordinator {
                 }
                 std::thread::yield_now();
             }
-            table.refresh_upper_bounds_on_bulk_pool(&disabled, &downgraded)
+            if self.current_epoch() != expected_epoch {
+                self.healer.record_stale_counter();
+                return false;
+            }
+            table.refresh_upper_bounds_on_bulk_pool_snapshot(
+                snap.block_epoch,
+                snap.self_heal_rev,
+                &snap.disabled_edge_ids,
+                &downgraded,
+            )
         });
+        if refreshed {
+            self.healer.record_closure_refreshed_counter();
+        }
 
         ClosureBoundRefreshOutcome {
             disabled_slot_count,
@@ -1114,7 +1370,8 @@ impl DetachedSelfHealCoordinator {
     }
 
     /// Legacy R-22 session-level bound-refresh hook retained for direct `JointDfsSessionHandle`
-    /// callers; prefer [`Self::refresh_unified_enum_table_bounds`] for `P0-06` single-table authority.
+    /// callers; updated in `C12.0` to use atomic versioned snapshot replacement (supporting
+    /// empty-set base restoration and rejecting stale `(block_epoch, self_heal_rev)`!).
     pub fn refresh_frozen_closure_bounds(
         &self,
         session: &JointDfsSessionHandle,
@@ -1122,38 +1379,42 @@ impl DetachedSelfHealCoordinator {
         base_quotes: &HashMap<String, (U256, U256)>,
         expected_epoch: u64,
     ) -> ClosureBoundRefreshOutcome {
+        let Some(snap) = self.healer.snapshot_for_epoch(expected_epoch) else {
+            self.healer.record_stale_counter();
+            return ClosureBoundRefreshOutcome::default();
+        };
         let mut disabled_slots = HashSet::new();
         let mut patched_quotes = HashMap::new();
 
-        for eid in self.current_disabled_edges(expected_epoch) {
-            if let Some(&sl) = edge_slot_map.get(&eid) {
+        for eid in &snap.disabled_edge_ids {
+            if let Some(&sl) = edge_slot_map.get(eid) {
                 disabled_slots.insert(sl);
             }
         }
-        for (eid, (ai, ao)) in self.current_passive_refreshed_quotes(expected_epoch) {
+        for (eid, (ai, ao)) in &snap.refreshed_quotes {
             if let (Some(&sl), Some((oi, oo))) =
-                (edge_slot_map.get(&eid), base_quotes.get(&eid).copied())
+                (edge_slot_map.get(eid), base_quotes.get(eid).copied())
             {
-                if U512::from(ao) * U512::from(oi) < U512::from(oo) * U512::from(ai) {
-                    patched_quotes.insert(sl, (u256_to_biguint(ao), u256_to_biguint(ai)));
+                if U512::from(*ao) * U512::from(oi) < U512::from(oo) * U512::from(*ai) {
+                    patched_quotes.insert(sl, (u256_to_biguint(*ao), u256_to_biguint(*ai)));
                 }
             }
         }
 
         let disabled_slot_count = disabled_slots.len();
         let downgraded_slot_count = patched_quotes.len();
-        if disabled_slot_count == 0 && downgraded_slot_count == 0 {
-            return ClosureBoundRefreshOutcome {
-                disabled_slot_count: 0,
-                downgraded_slot_count: 0,
-                refreshed: false,
-            };
-        }
 
         // Strict R-22 read-lock only: NEVER acquires `session.write()`!
         let guard = read_unpoisoned(session);
-        let refreshed =
-            guard.refresh_frozen_closure_with_self_heal(&disabled_slots, &patched_quotes);
+        let refreshed = guard.refresh_frozen_closure_with_self_heal_snapshot(
+            snap.block_epoch,
+            snap.self_heal_rev,
+            &disabled_slots,
+            &patched_quotes,
+        );
+        if refreshed {
+            self.healer.record_closure_refreshed_counter();
+        }
         ClosureBoundRefreshOutcome {
             disabled_slot_count,
             downgraded_slot_count,
@@ -1187,6 +1448,153 @@ impl DetachedSelfHealCoordinator {
     }
 }
 
+/// Pure single-leg probe outcome classifier (`C12.0`):
+/// - Enforces the **same-principal guard**: ONLY allows automatic `LiveDrifted` quote updates
+///   when `amount_in == base_quote.amount_in`; otherwise returns
+///   `InconclusiveOrHealthy { reason: "principal_mismatch:..." }` (NEVER overwrites base quote
+///   due to AMM slippage!).
+/// - Enforces the **prefix-interference guard**: when a probe used a funding prefix
+///   (`legs_len > 1 || funding_context > 0`) and reverted without cleanly isolating a target-leg
+///   pool revert free of prefix/funding interference, returns `InconclusiveOrHealthy` rather than
+///   falsely disabling the edge!
+///
+/// Returns `(outcome, needs_closure_refresh)`.
+pub fn classify_single_leg_probe_outcome(
+    reg: &RegisteredProbeEntry,
+    base_quote: Option<(U256, U256)>,
+    drift_bps: u64,
+    decoded: &BatchProbeOutcome,
+) -> (SingleLegProbeOutcome, bool) {
+    let drift_threshold = drift_bps.max(1);
+    match decoded {
+        BatchProbeOutcome::Quoted {
+            amount_in,
+            amount_out,
+            ..
+        } => match base_quote {
+            Some((oi, oo)) => {
+                if *amount_in != oi {
+                    (
+                        SingleLegProbeOutcome::InconclusiveOrHealthy {
+                            reason: format!(
+                                "principal_mismatch:probe_in={amount_in},base_in={oi}"
+                            ),
+                        },
+                        false,
+                    )
+                } else {
+                    let dev = compute_quote_deviation_bps(oi, oo, *amount_in, *amount_out);
+                    if dev > drift_threshold {
+                        let downgraded = U512::from(*amount_out) * U512::from(oi)
+                            < U512::from(oo) * U512::from(*amount_in);
+                        (
+                            SingleLegProbeOutcome::LiveDrifted {
+                                amount_in: *amount_in,
+                                amount_out: *amount_out,
+                                deviation_bps: dev,
+                            },
+                            downgraded,
+                        )
+                    } else {
+                        (
+                            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                                reason: format!("live_matching:{dev}bps"),
+                            },
+                            false,
+                        )
+                    }
+                }
+            }
+            None => (
+                SingleLegProbeOutcome::InconclusiveOrHealthy {
+                    reason: "principal_mismatch:missing_base_quote".into(),
+                },
+                false,
+            ),
+        },
+        BatchProbeOutcome::InnerRevert {
+            is_target_leg_revert,
+            near_gas_cap,
+            decoded_failure,
+            revert_data,
+            ..
+        } => {
+            let has_funding_prefix =
+                reg.validated.legs_len > 1 || reg.validated.funding_context > 0;
+            if *is_target_leg_revert && !*near_gas_cap {
+                if has_funding_prefix {
+                    let target_hop = reg.validated.legs_len.saturating_sub(1);
+                    let cleanly_isolated = decoded_failure.as_ref().is_some_and(|f| {
+                        f.hop >= 0
+                            && (f.hop as usize) == target_hop
+                            && f.call_target == reg.pool_address
+                            && !is_prefix_interference_revert_bytes(&f.reason)
+                    });
+                    if cleanly_isolated {
+                        (
+                            SingleLegProbeOutcome::ConfirmedSelfRevert {
+                                reason: summarize_revert_bytes(revert_data),
+                            },
+                            true,
+                        )
+                    } else {
+                        (
+                            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                                reason: "prefix_interference_inconclusive".into(),
+                            },
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        SingleLegProbeOutcome::ConfirmedSelfRevert {
+                            reason: summarize_revert_bytes(revert_data),
+                        },
+                        true,
+                    )
+                }
+            } else {
+                (
+                    SingleLegProbeOutcome::InconclusiveOrHealthy {
+                        reason: if has_funding_prefix {
+                            "prefix_or_unattributed_revert".into()
+                        } else {
+                            "inconclusive_or_unattributed".into()
+                        },
+                    },
+                    false,
+                )
+            }
+        }
+        BatchProbeOutcome::ZeroOut { .. } => (
+            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                reason: "zero_out".into(),
+            },
+            false,
+        ),
+    }
+}
+
+fn is_prefix_interference_revert_bytes(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    match decode_solidity_revert_bytes(raw) {
+        Some(SolidityRevertDecoded::Error(msg)) => {
+            let l = msg.to_ascii_lowercase();
+            l == "stf"
+                || l.contains("insufficient_input")
+                || l.contains("insufficient input")
+                || l.contains("insufficient balance")
+                || l.contains("transfer amount exceeds balance")
+                || l.contains("transfer_from_failed")
+                || l.contains("transfer failed")
+                || l.contains("allowance")
+        }
+        _ => false,
+    }
+}
+
 fn summarize_revert_bytes(raw: &[u8]) -> String {
     match decode_solidity_revert_bytes(raw) {
         Some(SolidityRevertDecoded::Error(msg)) => format!("Error({msg})"),
@@ -1212,5 +1620,172 @@ mod tests {
         assert!(is_revm_infra_reason("infra_error: state_db unavailable"));
         assert!(!is_revm_infra_reason("revert: insufficient liquidity"));
         assert!(!is_revm_infra_reason("stale_tip: head moved"));
+    }
+
+    #[test]
+    fn c12_0_self_heal_amount_mismatch_inconclusive() {
+        use alloy_primitives::address;
+        use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec};
+        use mev_revm::exec_facts::DecodedHopFailure;
+
+        let pool = address!("4444444444444444444444444444444444444444");
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+
+        let single_spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:slippage".into(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c00001234".into(),
+            gas_limit: 500_000,
+            amount_in_raw: "2000".into(),
+            pool_address: format!("{pool:#x}"),
+            instance_key: format!("v2:{pool:#x}"),
+            token_in: format!("{weth:#x}"),
+            token_out: format!("{usdc:#x}"),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: Vec::new(),
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: Vec::new(),
+        };
+        let single_reg = RegisteredProbeEntry::from_spec(&single_spec).expect("valid single reg");
+
+        // 1. Same-principal guard: probe returned valid quote with `amount_in = 2000 != oi = 1000`
+        //    -> MUST classify as `InconclusiveOrHealthy { reason: "principal_mismatch:..." }` and
+        //    NEVER overwrite base quote or trigger closure refresh!
+        let base_quote = Some((U256::from(1_000u64), U256::from(1_200u64)));
+        let mismatched_decoded = BatchProbeOutcome::Quoted {
+            amount_in: U256::from(2_000u64),
+            amount_out: U256::from(1_800u64), // lower effective price due to AMM slippage at 2x size!
+            gas_used: 80_000,
+            receipts: Vec::new(),
+        };
+        let (outcome_mismatch, needs_refresh) =
+            classify_single_leg_probe_outcome(&single_reg, base_quote, 10, &mismatched_decoded);
+        assert!(!needs_refresh);
+        assert!(
+            matches!(
+                &outcome_mismatch,
+                SingleLegProbeOutcome::InconclusiveOrHealthy { reason }
+                    if reason.starts_with("principal_mismatch")
+            ),
+            "mismatched principal must record InconclusiveOrHealthy(principal_mismatch), got {outcome_mismatch:?}"
+        );
+
+        let healer = SingleLegSelfHealer::with_defaults();
+        let (_, ep) = healer.on_commit_block(200, B256::repeat_byte(0xc1), &[], &[], false, false);
+        let rev_before = healer.current_rev();
+        assert!(healer.claim_probe_slot("edge:slippage", ep));
+        healer.apply_probe_outcome("edge:slippage", ep, outcome_mismatch);
+        assert!(
+            healer.current_block_refreshed_quotes_for_epoch(ep).is_empty(),
+            "principal mismatch MUST NEVER overwrite base quote"
+        );
+        assert!(healer.current_block_disabled_edges_for_epoch(ep).is_empty());
+        assert_eq!(healer.current_rev(), rev_before);
+        assert_eq!(healer.outcome_counters().amount_mismatch, 1);
+        assert_eq!(healer.outcome_counters().drifted, 0);
+
+        // 2. Prefix-interference guard: multi-hop funding prefix (`legs_len == 2, funding_context == 1`)
+        //    reverting with empty/STF/non-pool target MUST record `InconclusiveOrHealthy`, NEVER disable!
+        let prefixed_spec = PropAmmR2ProbeSpec {
+            diagnostic_flow_hashes: vec![
+                format!("{:#x}", B256::repeat_byte(0x01)),
+                format!("{:#x}", B256::repeat_byte(0x02)),
+                format!("{:#x}", B256::repeat_byte(0x03)),
+            ],
+            ..single_spec.clone()
+        };
+        let prefixed_reg =
+            RegisteredProbeEntry::from_spec(&prefixed_spec).expect("valid prefixed reg");
+        assert_eq!(prefixed_reg.validated.legs_len, 2);
+        let prefix_interfered_revert = BatchProbeOutcome::InnerRevert {
+            gas_used: 120_000,
+            revert_data: Vec::new(),
+            decoded_failure: Some(DecodedHopFailure {
+                hop: 1,
+                call_target: pool,
+                reason: Vec::new(), // empty revert reason on prefixed probe cannot rule out prefix underfunding!
+            }),
+            near_gas_cap: false,
+            is_target_leg_revert: true,
+        };
+        let (prefix_outcome, prefix_refresh) = classify_single_leg_probe_outcome(
+            &prefixed_reg,
+            base_quote,
+            10,
+            &prefix_interfered_revert,
+        );
+        assert!(!prefix_refresh);
+        assert!(
+            matches!(prefix_outcome, SingleLegProbeOutcome::InconclusiveOrHealthy { .. }),
+            "prefixed revert without clean pool isolation must be InconclusiveOrHealthy, got {prefix_outcome:?}"
+        );
+
+        // 3. `in_flight_edges` vs `probed_this_block`: infra error releases `in_flight_edges`
+        //    WITHOUT permanently burning `probed_this_block`!
+        assert!(healer.claim_probe_slot("edge:infra", ep));
+        assert!(healer.is_edge_in_flight("edge:infra", ep));
+        assert!(!healer.is_edge_probed("edge:infra", ep));
+
+        // Duplicate concurrent claim while in-flight is rejected and counted as `in_flight`.
+        assert!(!healer.claim_probe_slot("edge:infra", ep));
+        assert_eq!(healer.outcome_counters().in_flight, 1);
+
+        // Infra failure releases `in_flight_edges` without inserting into `probed_this_block`.
+        healer.apply_probe_outcome(
+            "edge:infra",
+            ep,
+            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                reason: "revm_infra_error:mdbx_read_txn_error".into(),
+            },
+        );
+        assert!(!healer.is_edge_in_flight("edge:infra", ep));
+        assert!(
+            !healer.is_edge_probed("edge:infra", ep),
+            "infra error MUST NOT burn probed_this_block slot"
+        );
+        assert_eq!(healer.outcome_counters().infra_err, 1);
+
+        // Same block can re-claim and complete with a definitive business outcome (`Healthy`)!
+        assert!(
+            healer.claim_probe_slot("edge:infra", ep),
+            "released edge must be re-claimable after infra error"
+        );
+        healer.apply_probe_outcome(
+            "edge:infra",
+            ep,
+            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                reason: "live_matching:0bps".into(),
+            },
+        );
+        assert!(!healer.is_edge_in_flight("edge:infra", ep));
+        assert!(
+            healer.is_edge_probed("edge:infra", ep),
+            "definitive Healthy outcome must record probed_this_block"
+        );
+        assert!(!healer.claim_probe_slot("edge:infra", ep));
+        assert_eq!(healer.outcome_counters().healthy, 1);
+
+        let summary = healer.outcome_counters().format_summary();
+        for key in [
+            "triggered=",
+            "missing_probe=",
+            "skipped_proven=",
+            "in_flight=",
+            "infra_err=",
+            "stale=",
+            "healthy=",
+            "amount_mismatch=",
+            "drifted=",
+            "confirmed_revert=",
+            "closure_refreshed=",
+        ] {
+            assert!(summary.contains(key), "summary missing {key}: {summary}");
+        }
     }
 }

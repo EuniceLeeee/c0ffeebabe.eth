@@ -1647,6 +1647,59 @@ impl UnifiedEnumTable {
         guard.refresh_frozen_closure_with_self_heal(&disabled_slots, &patched_quotes)
     }
 
+    /// Returns the highest `(published_sh_epoch, published_sh_rev)` published to this table's
+    /// authoritative `EffectiveClosureState` (`C12.0`).
+    #[inline]
+    pub fn published_self_heal_version(&self) -> Option<(u64, u64)> {
+        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+        guard.published_self_heal_version()
+    }
+
+    /// Returns `true` iff `slot` is currently disabled in the authoritative `EffectiveClosureState`.
+    #[inline]
+    pub fn is_self_heal_slot_disabled(&self, slot: u32) -> bool {
+        self.load_effective_state()
+            .is_some_and(|eff| eff.disabled_slots.contains(&slot))
+    }
+
+    /// `C12.0`: Replaces `EffectiveClosureState`'s `disabled_slots` & `patched_quotes` from the
+    /// healer's authoritative versioned block snapshot `(sh_epoch, sh_rev)` strictly under
+    /// `self.session.read()` (ZERO empty-set early return so removing the last disabled edge
+    /// actively restores the clean base closure, and atomic monotonic `(sh_epoch, sh_rev)`
+    /// rejection inside `self_heal_merge_lock` + CAS!).
+    pub fn refresh_upper_bounds_on_bulk_pool_snapshot(
+        &self,
+        sh_epoch: u64,
+        sh_rev: u64,
+        disabled_edge_ids: &BTreeSet<String>,
+        downgraded_quotes: &HashMap<String, (U256, U256)>,
+    ) -> bool {
+        let mut disabled_slots: HashSet<u32> = HashSet::with_capacity(disabled_edge_ids.len());
+        for eid in disabled_edge_ids {
+            if let Some(slot) = self.edge_slot(eid) {
+                disabled_slots.insert(slot);
+            }
+        }
+        let mut patched_quotes: HashMap<u32, (BigUint, BigUint)> =
+            HashMap::with_capacity(downgraded_quotes.len());
+        for (eid, &(amt_in, amt_out)) in downgraded_quotes {
+            if amt_in.is_zero() || amt_out.is_zero() {
+                continue;
+            }
+            if let Some(slot) = self.edge_slot(eid) {
+                patched_quotes.insert(slot, (u256_to_biguint(amt_out), u256_to_biguint(amt_in)));
+            }
+        }
+
+        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+        guard.refresh_frozen_closure_with_self_heal_snapshot(
+            sh_epoch,
+            sh_rev,
+            &disabled_slots,
+            &patched_quotes,
+        )
+    }
+
     /// Stage 3: Builds a zero-copy incremental [`FrameOverlayLayer`] over this immutable base table:
     /// 1. Enforces R-13 `effective_disabled` blocking (`withdrawn`, `suppressed_ever_priced_diff`,
     ///    `standby_only`, `self_heal_disabled`) without poisoning healthy base public pools (`POOL_U1`).

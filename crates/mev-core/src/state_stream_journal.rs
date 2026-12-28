@@ -834,7 +834,10 @@ pub mod core {
                 });
                 if strip_not_run {
                     entries.retain(|(k, _)| {
-                        k != "grossProfitWeth" && k != "gasUsed" && k != "estNetWei"
+                        k != "grossProfitWeth"
+                            && k != "grossProfitNegative"
+                            && k != "gasUsed"
+                            && k != "estNetWei"
                     });
                 }
                 for (_, v) in entries.iter_mut() {
@@ -1069,16 +1072,17 @@ pub mod core {
                             .and_then(CoreNode::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        let (gross_profit_weth, gas_used, est_net_wei) = if matches!(
+                        let (gross_profit_weth, gross_profit_negative, gas_used, est_net_wei) = if matches!(
                             status,
                             RecordedAmountExecutionStatus::NotRun
                                 | RecordedAmountExecutionStatus::Unknown
                         ) {
-                            (None, None, None)
+                            (None, None, None, None)
                         } else {
                             (
                                 a.get("grossProfitWeth")
                                     .and_then(node_to_optional_bigint_str),
+                                a.get("grossProfitNegative").and_then(CoreNode::as_bool),
                                 a.get("gasUsed").and_then(node_to_optional_bigint_str),
                                 a.get("estNetWei").and_then(node_to_optional_bigint_str),
                             )
@@ -1087,6 +1091,7 @@ pub mod core {
                             amount_in_raw,
                             status,
                             gross_profit_weth,
+                            gross_profit_negative,
                             gas_used,
                             est_net_wei,
                             phase,
@@ -2266,6 +2271,9 @@ pub mod core {
                                 ];
                                 if let Some(v) = &a.gross_profit_weth {
                                     ae.push(("grossProfitWeth".into(), CoreNode::Str(v.clone())));
+                                }
+                                if let Some(neg) = a.gross_profit_negative {
+                                    ae.push(("grossProfitNegative".into(), CoreNode::Bool(neg)));
                                 }
                                 if let Some(v) = &a.gas_used {
                                     ae.push(("gasUsed".into(), CoreNode::Str(v.clone())));
@@ -8530,6 +8538,7 @@ mod core_tests {
                 amount_in_raw: "1000".into(),
                 status: RecordedAmountExecutionStatus::NotRun,
                 gross_profit_weth: Some("0".into()),
+                gross_profit_negative: None,
                 gas_used: Some("0".into()),
                 est_net_wei: Some("0".into()),
                 phase: Some(RecordedAmountPhase::Coarse),

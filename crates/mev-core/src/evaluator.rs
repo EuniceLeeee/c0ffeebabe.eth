@@ -92,8 +92,7 @@ use crate::r2_overlay::{
     build_botvm_execute_calldata, is_excluded_expansion_address,
     merge_r2_overrides_with_state_diff, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
     resolve_canonical_fee_recipient_address, CommittedBlockBundle, R2ProbeBatchRequest,
-    R2ProbeFailureClass, StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES,
-    DEFAULT_SELF_HEAL_DRIFT_BPS,
+    StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES, DEFAULT_SELF_HEAL_DRIFT_BPS,
 };
 use crate::ready::{
     ClaimInstanceRow, LoadedReadyRuntime, ProgramBindingEntry, ReadyEdgeMeta, WETH_ADDRESS,
@@ -2976,6 +2975,13 @@ pub struct UnifiedEvaluatorConfig {
     pub max_cached_enum_tables: usize,
     /// Maximum suspected all-revert edge IDs dispatched to `SingleLegSelfHealer` per frame.
     pub max_self_heal_suspected_edges_per_frame: usize,
+    /// Optional cap on retained in-memory [`UnifiedEvaluatorMetrics::records`] (`C12.0`).
+    /// - `None` (default): retains full records in Replay/Test modes; in `EntryMode::Live`,
+    ///   skips locking/pushing to `metrics.records` completely (zero unbounded growth / zero lock
+    ///   contention) while keeping all atomic counters updated.
+    /// - `Some(0)`: skips locking/pushing to `metrics.records` in all modes.
+    /// - `Some(cap > 0)`: bounds retained records length to `cap` in non-Live modes.
+    pub retain_eval_records_cap: Option<usize>,
 }
 
 impl Default for UnifiedEvaluatorConfig {
@@ -3015,6 +3021,7 @@ impl Default for UnifiedEvaluatorConfig {
             // instead of 32 (~530 MB each on 178k-edge mainnet topology -> 17+ GiB OOM!).
             max_cached_enum_tables: 2,
             max_self_heal_suspected_edges_per_frame: 16,
+            retain_eval_records_cap: None,
         }
     }
 }
@@ -3922,6 +3929,32 @@ impl UnifiedOpportunityEvaluator {
         &self.metrics
     }
 
+    /// Records `rec` into `self.metrics.records` subject to `EntryMode::Live` and
+    /// `self.config.retain_eval_records_cap` (`C12.0`):
+    /// - In `EntryMode::Live` OR when `retain_eval_records_cap == Some(0)`, skips locking and
+    ///   pushing completely (zero unbounded growth, zero mutex contention on hot Live threads)
+    ///   while all atomic counters on `self.metrics` continue updating normally.
+    /// - When `retain_eval_records_cap == Some(cap)` (`cap > 0`) in non-Live modes, bounds
+    ///   `self.metrics.records.len()` to at most `cap`.
+    #[inline]
+    fn record_eval_metric(&self, rec: &UnifiedEvalRecord, entry_mode: EntryMode) {
+        if entry_mode == EntryMode::Live || self.config.retain_eval_records_cap == Some(0) {
+            return;
+        }
+        let mut recs = self
+            .metrics
+            .records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(cap) = self.config.retain_eval_records_cap {
+            if recs.len() >= cap {
+                let drop_n = recs.len().saturating_sub(cap).saturating_add(1);
+                recs.drain(..drop_n);
+            }
+        }
+        recs.push(rec.clone());
+    }
+
     pub fn revm_core(&self) -> &Arc<RevmCoreInner> {
         &self.revm_core
     }
@@ -4657,19 +4690,24 @@ impl UnifiedOpportunityEvaluator {
             }
             Err(err) => {
                 // P0-02: NEVER swallow genuine REVM/MDBX/thread-discipline infra errors into Ok(empty)!
-                if err.class == R2ProbeFailureClass::InfraError
-                    || is_fatal_infra_error(&err.message)
-                {
+                if err.class.is_infra_error() || is_fatal_infra_error(&err.message) {
                     return Err(if err.message.starts_with("revm_infra_error:") {
                         err.message
                     } else {
                         format!("revm_infra_error:r2_probe:{}", err.message)
                     });
                 }
-                if err.class == R2ProbeFailureClass::DeadlineOrAborted
-                    && (err.message == "cancelled_in_r2"
-                        || err.message == "cancelled_before_r2"
-                        || cancel_flag.load(Ordering::Acquire))
+                // C12.0: On ActivePreempted, StaleEpochOrContext, Preempted, or DeadlineExpired /
+                // cancelled abort, set `out.r2_cancelled = true` and return immediately WITHOUT
+                // poisoning unprobed `registered_probe_edge_ids` into `raw_disabled_edge_ids` and
+                // WITHOUT falling through into Overlay / Enum!
+                if err.class.is_preempted_or_stale()
+                    || err.class.is_deadline_or_aborted()
+                    || err.message == "cancelled_in_r2"
+                    || err.message == "cancelled_before_r2"
+                    || err.message == "stale_context_before_r2"
+                    || err.message == "stale_context_in_r2"
+                    || cancel_flag.load(Ordering::Acquire)
                 {
                     out.r2_cancelled = true;
                     return Ok(out);
@@ -4999,14 +5037,28 @@ impl UnifiedOpportunityEvaluator {
                     }
                     Err(err) => {
                         // P0-02: NEVER swallow genuine REVM/MDBX/thread-discipline infra errors into Ok(empty)!
-                        if err.class == R2ProbeFailureClass::InfraError
-                            || is_fatal_infra_error(&err.message)
-                        {
+                        if err.class.is_infra_error() || is_fatal_infra_error(&err.message) {
                             return Err(if err.message.starts_with("revm_infra_error:") {
                                 err.message
                             } else {
                                 format!("revm_infra_error:r2_probe:{}", err.message)
                             });
+                        }
+                        // C12.0: On ActivePreempted, StaleEpochOrContext, Preempted, or
+                        // DeadlineExpired / cancelled abort, immediately abort the victim task
+                        // cleanly (`out.r2_cancelled = true`) WITHOUT disabling unprobed
+                        // `registered_targets` and WITHOUT falling through into Overlay / Enum!
+                        if err.class.is_preempted_or_stale()
+                            || err.class.is_deadline_or_aborted()
+                            || err.message == "cancelled_in_r2"
+                            || err.message == "cancelled_before_r2"
+                            || err.message == "stale_context_before_r2"
+                            || err.message == "stale_context_in_r2"
+                            || task.cancel_token.load(Ordering::Acquire)
+                        {
+                            out.r2_cancelled = true;
+                            drop(_hot_pool_permit);
+                            return Ok(Ok((out, CanonicalStateDiff::default())));
                         }
                         for eid in &registered_targets {
                             out.raw_disabled_edge_ids.insert(eid.clone());
@@ -6223,11 +6275,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: 0,
                 outcome_label: "stale_committed_bundle".to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: false,
@@ -6306,11 +6354,7 @@ impl UnifiedOpportunityEvaluator {
                         eval_ms: 0,
                         outcome_label: exp_reason.to_string(),
                     };
-                    self.metrics
-                        .records
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(rec.clone());
+                    self.record_eval_metric(&rec, ctx.entry_mode);
                     return Ok((
                         OpportunityEvalOutcome {
                             evaluated: true,
@@ -6403,11 +6447,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: 0,
                 outcome_label: "cancelled_before_eval".to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: false,
@@ -6433,11 +6473,7 @@ impl UnifiedOpportunityEvaluator {
                 quote_expiry_ms,
                 frame_deadline_ms,
             )?;
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((out, rec));
         }
 
@@ -6533,11 +6569,7 @@ impl UnifiedOpportunityEvaluator {
                         eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                         outcome_label: "cancelled_in_enum_table".to_string(),
                     };
-                    self.metrics
-                        .records
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(rec.clone());
+                    self.record_eval_metric(&rec, ctx.entry_mode);
                     return Ok((
                         OpportunityEvalOutcome {
                             evaluated: false,
@@ -6603,11 +6635,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: "empty_topology".to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: true,
@@ -6701,11 +6729,7 @@ impl UnifiedOpportunityEvaluator {
                         eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                         outcome_label: skip_reason.clone(),
                     };
-                    self.metrics
-                        .records
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(rec.clone());
+                    self.record_eval_metric(&rec, ctx.entry_mode);
                     return Ok((
                         OpportunityEvalOutcome {
                             evaluated: true,
@@ -6788,11 +6812,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: "cancelled_in_r2".to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: false,
@@ -6804,7 +6824,7 @@ impl UnifiedOpportunityEvaluator {
             ));
         }
 
-        let sh_epoch = ctx.r2_overlay.current_self_heal_epoch();
+        let sh_epoch = bundle.self_heal_epoch;
         let self_heal_disabled_set = ctx
             .r2_overlay
             .self_healer()
@@ -7006,11 +7026,7 @@ impl UnifiedOpportunityEvaluator {
                     "no_cycles".to_string()
                 },
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: !was_cancelled,
@@ -7152,11 +7168,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: reason.to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: true,
@@ -7365,360 +7377,203 @@ impl UnifiedOpportunityEvaluator {
         let mut lazy_seat_dep_plans: Vec<Option<LazySeatDepPlan>> =
             vec![None; selected_seats.len()];
         let mut dep_reject_reason: Option<&'static str> = None;
-        if self.pre_sizing_seeder.is_none() {
-            // C10 P0-1 + P1-1 ② (live MDBX / warmed replay):
-            // 0) Resolve per-seat `resolved_tail_edge_id` using this frame's valid candidates (fast
-            //    O(deg) lookup) BEFORE touching `seat_template_cache` so cross-stream PropAMM tails
-            //    (Bombora vs Titan-EU/Mempool) and frame-disabled pools NEVER poison cache keys!
-            struct SeatTailPrep {
-                cache_key: SeatTemplateCacheKey,
-                first_rot_flash_token: Option<String>,
-                resolved_tail_edge_id: Option<String>,
-            }
-            let mut seat_preps: Vec<SeatTailPrep> = Vec::with_capacity(selected_seats.len());
-            for seat in selected_seats {
-                let seat_touches_weth = seat.edge_ids.iter().any(|eid| {
-                    bundle
-                        .snapshot
-                        .static_topology
-                        .edge_index_by_id
-                        .get(eid)
-                        .is_some_and(|&idx| {
-                            bundle.snapshot.static_topology.edges[idx].token_in
-                                == self.config.weth_address
-                        })
-                });
-                let (first_rot_flash_token, resolved_tail_edge_id) = if seat_touches_weth {
-                    (None, None)
-                } else {
-                    let flash_tok = compiler
-                        .resolve_cycle_flash_rotations(&seat.edge_ids, 1)
-                        .into_iter()
-                        .next()
-                        .map(|rot| rot.flash_token);
-                    let tail = flash_tok
-                        .as_deref()
-                        .and_then(|ft| ft.parse::<Address>().ok())
-                        .and_then(|fa| best_weth_tail_for(fa, &seat.edge_ids));
-                    (flash_tok, tail)
-                };
-                let cache_key: SeatTemplateCacheKey = (
-                    bundle.snapshot.block_hash,
-                    bundle.snapshot.graph_generation,
-                    seat.edge_ids.clone(),
-                    resolved_tail_edge_id.clone(),
-                );
-                seat_preps.push(SeatTailPrep {
-                    cache_key,
-                    first_rot_flash_token,
-                    resolved_tail_edge_id,
-                });
-            }
+        // C12.0 Zero-Dual-Track: BOTH Live MDBX AND Offline Replay (`pre_sizing_seeder.is_some()`)
+        // execute the EXACT SAME single `seat_template_cache` + `compile_or_coalesce_seat_template`
+        // path! When `pre_sizing_seeder.is_some()`, step (3) populates `seed_addresses` &
+        // `seed_inputs` directly from `cached_tpl.patch_for_amount(...)`.
+        //
+        // 0) Resolve per-seat `resolved_tail_edge_id` using this frame's valid candidates (fast
+        //    O(deg) lookup) BEFORE touching `seat_template_cache` so cross-stream PropAMM tails
+        //    (Bombora vs Titan-EU/Mempool) and frame-disabled pools NEVER poison cache keys!
+        struct SeatTailPrep {
+            cache_key: SeatTemplateCacheKey,
+            first_rot_flash_token: Option<String>,
+            resolved_tail_edge_id: Option<String>,
+        }
+        let mut seat_preps: Vec<SeatTailPrep> = Vec::with_capacity(selected_seats.len());
+        for seat in selected_seats {
+            let seat_touches_weth = seat.edge_ids.iter().any(|eid| {
+                bundle
+                    .snapshot
+                    .static_topology
+                    .edge_index_by_id
+                    .get(eid)
+                    .is_some_and(|&idx| {
+                        bundle.snapshot.static_topology.edges[idx].token_in
+                            == self.config.weth_address
+                    })
+            });
+            let (first_rot_flash_token, resolved_tail_edge_id) = if seat_touches_weth {
+                (None, None)
+            } else {
+                let flash_tok = compiler
+                    .resolve_cycle_flash_rotations(&seat.edge_ids, 1)
+                    .into_iter()
+                    .next()
+                    .map(|rot| rot.flash_token);
+                let tail = flash_tok
+                    .as_deref()
+                    .and_then(|ft| ft.parse::<Address>().ok())
+                    .and_then(|fa| best_weth_tail_for(fa, &seat.edge_ids));
+                (flash_tok, tail)
+            };
+            let cache_key: SeatTemplateCacheKey = (
+                bundle.snapshot.block_hash,
+                bundle.snapshot.graph_generation,
+                seat.edge_ids.clone(),
+                resolved_tail_edge_id.clone(),
+            );
+            seat_preps.push(SeatTailPrep {
+                cache_key,
+                first_rot_flash_token,
+                resolved_tail_edge_id,
+            });
+        }
 
-            // 1) Fast-check `seat_template_cache` across all `selected_seats` (`<= 28`) under one read lock,
-            //    double-checking `!effective_disabled.contains(tail)` on every cache hit (`C10 P0-1`).
-            let mut resolved_seats: Vec<Option<SeatTemplateCacheEntry>> =
-                vec![None; selected_seats.len()];
-            let mut cold_miss_indices: Vec<usize> = Vec::new();
-            {
-                let sc = self
-                    .seat_template_cache
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                for (seat_idx, prep) in seat_preps.iter().enumerate() {
-                    if let Some(hit) = sc.get(&prep.cache_key) {
-                        let tail_disabled = hit
-                            .0
-                            .tail_conversion_edge_id
-                            .as_ref()
-                            .is_some_and(|tid| effective_disabled.contains(tid));
-                        if !tail_disabled {
-                            resolved_seats[seat_idx] = Some(Some(hit.clone()));
-                        }
-                    } else {
-                        cold_miss_indices.push(seat_idx);
-                    }
-                }
-            }
-
-            // 2) Compile cold misses with per-seat single-flight (`seat_template_inflight`),
-            //    fanning out in parallel on `shared_hot_pool()` whenever `>= 2` cold misses exist!
-            if !cold_miss_indices.is_empty() && !task.cancel_token.load(Ordering::Acquire) {
-                let compile_one_cold_seat = |seat_idx: usize| -> SeatTemplateCacheEntry {
-                    if task.cancel_token.load(Ordering::Acquire) {
-                        return None;
-                    }
-                    let seat = &selected_seats[seat_idx];
-                    let prep = &seat_preps[seat_idx];
-                    self.compile_or_coalesce_seat_template(
-                        prep.cache_key.clone(),
-                        &task.cancel_token,
-                        || {
-                            let (seat_amounts_bi, seat_custom_coarse_u256) =
-                                if let Some(ref flash_tok) = prep.first_rot_flash_token {
-                                    let scaled_bi: Vec<BigInt> = COARSE_WETH_AMOUNTS_WEI
-                                        .iter()
-                                        .filter_map(|&w| {
-                                            compiler.weth_to_token_amount(
-                                                flash_tok,
-                                                &BigInt::from(w),
-                                            )
-                                        })
-                                        .filter(|a| a > &BigInt::from(0u8))
-                                        .collect();
-                                    let scaled_u256: Vec<U256> = scaled_bi
-                                        .iter()
-                                        .filter_map(crate::settlement::bigint_to_u256_checked)
-                                        .collect();
-                                    let custom = (!scaled_u256.is_empty()).then_some(scaled_u256);
-                                    (
-                                        if scaled_bi.is_empty() {
-                                            coarse_bigints.clone()
-                                        } else {
-                                            scaled_bi
-                                        },
-                                        custom,
-                                    )
-                                } else {
-                                    (coarse_bigints.clone(), None)
-                                };
-
-                            let compiled_opt = compiler.compile_cycle_template_only(
-                                &CompileCycleTemplateInput {
-                                    edge_ids: seat.edge_ids.clone(),
-                                    source_block_hash: block_hash_hex.clone(),
-                                    compiler_authority_epoch,
-                                    already_rotated: Some(false),
-                                    known_max_flash_amount: Some(default_flash.clone()),
-                                    known_max_flash_amount_weth: Some(default_flash.clone()),
-                                    probe_amount_in: None,
-                                    probe_amount_in_weth: None,
-                                    amounts: seat_amounts_bi,
-                                    profit_tail_edge_id: prep.resolved_tail_edge_id.clone(),
-                                },
-                            );
-                            compiled_opt.and_then(|compiled_tpl| {
-                                let cache_entry = compiled_tpl.to_cache_entry();
-                                let _ = compiler.template_cache.register_entry(&cache_entry);
-                                let tpl_key = CycleTemplateKey {
-                                    funding_source: compiled_tpl.funding_source.clone(),
-                                    funding_id: compiled_tpl.funding_id.clone(),
-                                    action_adapter_id: compiled_tpl.action_adapter_id.clone(),
-                                    execution_adapter: compiled_tpl.execution_adapter.clone(),
-                                    route_key: canonical_cycle_route_key(
-                                        &compiled_tpl.rotated_edge_ids,
-                                    ),
-                                    leg_versions: compiled_tpl.leg_versions.clone(),
-                                    block_identity: compiled_tpl.block_identity.clone(),
-                                    max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
-                                    compiler_authority_epoch,
-                                };
-                                compiler
-                                    .template_cache
-                                    .get(&tpl_key)
-                                    .map(|ct| (ct, seat_custom_coarse_u256))
-                            })
-                        },
-                    )
-                };
-
-                if cold_miss_indices.len() >= 2 && !task.cancel_token.load(Ordering::Acquire) {
-                    let compiled_misses: Vec<(usize, SeatTemplateCacheEntry)> =
-                        shared_hot_pool().install(|| {
-                            cold_miss_indices
-                                .par_iter()
-                                .map(|&seat_idx| (seat_idx, compile_one_cold_seat(seat_idx)))
-                                .collect()
-                        });
-                    for (seat_idx, entry) in compiled_misses {
-                        resolved_seats[seat_idx] = Some(entry);
+        // 1) Fast-check `seat_template_cache` across all `selected_seats` (`<= 28`) under one read lock,
+        //    double-checking `!effective_disabled.contains(tail)` on every cache hit (`C10 P0-1`).
+        let mut resolved_seats: Vec<Option<SeatTemplateCacheEntry>> =
+            vec![None; selected_seats.len()];
+        let mut cold_miss_indices: Vec<usize> = Vec::new();
+        {
+            let sc = self
+                .seat_template_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            for (seat_idx, prep) in seat_preps.iter().enumerate() {
+                if let Some(hit) = sc.get(&prep.cache_key) {
+                    let tail_disabled = hit
+                        .0
+                        .tail_conversion_edge_id
+                        .as_ref()
+                        .is_some_and(|tid| effective_disabled.contains(tid));
+                    if !tail_disabled {
+                        resolved_seats[seat_idx] = Some(Some(hit.clone()));
                     }
                 } else {
-                    for &seat_idx in &cold_miss_indices {
-                        if task.cancel_token.load(Ordering::Acquire) {
-                            break;
-                        }
-                        resolved_seats[seat_idx] = Some(compile_one_cold_seat(seat_idx));
-                    }
+                    cold_miss_indices.push(seat_idx);
                 }
             }
+        }
 
-            // 3) Reassemble `sizing_cycles` in EXACT deterministic `seat_idx` order `0..selected_seats.len()`
-            //    and preserve exact `dep_reject_reason` semantics (100% bit-exact vs C8) while pinning
-            //    `cached_tpl.tail_conversion_edge_id` into quote-version dependencies (`C10 P0-1`).
-            for (seat_idx, seat) in selected_seats.iter().enumerate() {
+        // 2) Compile cold misses with per-seat single-flight (`seat_template_inflight`),
+        //    fanning out in parallel on `shared_hot_pool()` whenever `>= 2` cold misses exist!
+        if !cold_miss_indices.is_empty() && !task.cancel_token.load(Ordering::Acquire) {
+            let compile_one_cold_seat = |seat_idx: usize| -> SeatTemplateCacheEntry {
                 if task.cancel_token.load(Ordering::Acquire) {
-                    break;
+                    return None;
                 }
-                let Some(Some((cached_tpl, seat_custom_coarse_u256))) =
-                    resolved_seats[seat_idx].take()
-                else {
-                    continue;
-                };
-                if cached_tpl
-                    .tail_conversion_edge_id
-                    .as_ref()
-                    .is_some_and(|tid| effective_disabled.contains(tid))
-                {
-                    continue;
-                }
-                let pack_res = collect_seat_pack_resources(
-                    &seat.edge_ids,
-                    cached_tpl.tail_conversion_edge_id.as_deref(),
-                );
-                let conflict_resources = pack_res.all_public_conflict_resources();
-                let prop_amm_legs = pack_res.prop_amm_legs;
-                if frame_opt.is_some() {
-                    match Self::validate_seat_deps_from_frame_state(
-                        strict_ss_deps,
-                        &frame_dep_state,
-                        &r2_bundle,
-                        &seat.edge_ids,
-                        cached_tpl.tail_conversion_edge_id.as_deref(),
-                    ) {
-                        Ok(plan_opt) => {
-                            lazy_seat_dep_plans[seat_idx] = plan_opt;
-                        }
-                        Err(reason) => {
-                            dep_reject_reason.get_or_insert(reason);
-                            continue;
-                        }
-                    }
-                }
-                let pre_balance_slot =
-                    (cached_tpl.profit_token == self.config.weth_address).then_some(exec_weth_slot);
-                sizing_cycles.push(SizingCycleInput {
-                    cycle_index: seat_idx as u32,
-                    source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
-                    conflict_resources,
-                    prop_amm_legs,
-                    dependencies: WaveDependencyVersions::default(),
-                    pre_balance_slot,
-                    gas_limit: Some(self.config.default_gas_limit),
-                    standalone_tx_gas_measured: true,
-                    custom_coarse_amounts: seat_custom_coarse_u256,
-                    per_cycle_overrides: Vec::new(),
-                });
-            }
-        } else {
-            // `self.pre_sizing_seeder.is_some()`: preserve 100% deterministic offline fixture path!
-            for (seat_idx, seat) in selected_seats.iter().enumerate() {
-                if task.cancel_token.load(Ordering::Acquire) {
-                    break;
-                }
+                let seat = &selected_seats[seat_idx];
+                let prep = &seat_preps[seat_idx];
+                self.compile_or_coalesce_seat_template(
+                    prep.cache_key.clone(),
+                    &task.cancel_token,
+                    || {
+                        let (seat_amounts_bi, seat_custom_coarse_u256) =
+                            if let Some(ref flash_tok) = prep.first_rot_flash_token {
+                                let scaled_bi: Vec<BigInt> = COARSE_WETH_AMOUNTS_WEI
+                                    .iter()
+                                    .filter_map(|&w| {
+                                        compiler.weth_to_token_amount(flash_tok, &BigInt::from(w))
+                                    })
+                                    .filter(|a| a > &BigInt::from(0u8))
+                                    .collect();
+                                let scaled_u256: Vec<U256> = scaled_bi
+                                    .iter()
+                                    .filter_map(crate::settlement::bigint_to_u256_checked)
+                                    .collect();
+                                let custom = (!scaled_u256.is_empty()).then_some(scaled_u256);
+                                (
+                                    if scaled_bi.is_empty() {
+                                        coarse_bigints.clone()
+                                    } else {
+                                        scaled_bi
+                                    },
+                                    custom,
+                                )
+                            } else {
+                                (coarse_bigints.clone(), None)
+                            };
 
-                // Detect whether this seat touches WETH or requires non-WETH flash + WETH profit tail.
-                let seat_touches_weth = seat.edge_ids.iter().any(|eid| {
-                    bundle
-                        .snapshot
-                        .static_topology
-                        .edge_index_by_id
-                        .get(eid)
-                        .is_some_and(|&idx| {
-                            bundle.snapshot.static_topology.edges[idx].token_in
-                                == self.config.weth_address
+                        let compiled_opt =
+                            compiler.compile_cycle_template_only(&CompileCycleTemplateInput {
+                                edge_ids: seat.edge_ids.clone(),
+                                source_block_hash: block_hash_hex.clone(),
+                                compiler_authority_epoch,
+                                already_rotated: Some(false),
+                                known_max_flash_amount: Some(default_flash.clone()),
+                                known_max_flash_amount_weth: Some(default_flash.clone()),
+                                probe_amount_in: None,
+                                probe_amount_in_weth: None,
+                                amounts: seat_amounts_bi,
+                                profit_tail_edge_id: prep.resolved_tail_edge_id.clone(),
+                            });
+                        compiled_opt.and_then(|compiled_tpl| {
+                            let cache_entry = compiled_tpl.to_cache_entry();
+                            let _ = compiler.template_cache.register_entry(&cache_entry);
+                            let tpl_key = CycleTemplateKey {
+                                funding_source: compiled_tpl.funding_source.clone(),
+                                funding_id: compiled_tpl.funding_id.clone(),
+                                action_adapter_id: compiled_tpl.action_adapter_id.clone(),
+                                execution_adapter: compiled_tpl.execution_adapter.clone(),
+                                route_key: canonical_cycle_route_key(
+                                    &compiled_tpl.rotated_edge_ids,
+                                ),
+                                leg_versions: compiled_tpl.leg_versions.clone(),
+                                block_identity: compiled_tpl.block_identity.clone(),
+                                max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
+                                compiler_authority_epoch,
+                            };
+                            compiler
+                                .template_cache
+                                .get(&tpl_key)
+                                .map(|ct| (ct, seat_custom_coarse_u256))
                         })
-                });
-                let (seat_amounts_bi, seat_custom_coarse_u256, seat_tail_eid) =
-                    if seat_touches_weth {
-                        (coarse_bigints.clone(), None, None)
-                    } else {
-                        let first_rot = compiler
-                            .resolve_cycle_flash_rotations(&seat.edge_ids, 1)
-                            .into_iter()
-                            .next();
-                        if let Some(rot) = first_rot {
-                            let scaled_bi: Vec<BigInt> = COARSE_WETH_AMOUNTS_WEI
-                                .iter()
-                                .filter_map(|&w| {
-                                    compiler.weth_to_token_amount(&rot.flash_token, &BigInt::from(w))
-                                })
-                                .filter(|a| a > &BigInt::from(0u8))
-                                .collect();
-                            let scaled_u256: Vec<U256> = scaled_bi
-                                .iter()
-                                .filter_map(crate::settlement::bigint_to_u256_checked)
-                                .collect();
-                            let flash_addr = rot.flash_token.parse::<Address>().ok();
-                            let tail =
-                                flash_addr.and_then(|fa| best_weth_tail_for(fa, &seat.edge_ids));
-                            let custom = (!scaled_u256.is_empty()).then_some(scaled_u256);
-                            (
-                                if scaled_bi.is_empty() {
-                                    coarse_bigints.clone()
-                                } else {
-                                    scaled_bi
-                                },
-                                custom,
-                                tail,
-                            )
-                        } else {
-                            (coarse_bigints.clone(), None, None)
-                        }
-                    };
-                let seat_cache_key: SeatTemplateCacheKey = (
-                    bundle.snapshot.block_hash,
-                    bundle.snapshot.graph_generation,
-                    seat.edge_ids.clone(),
-                    seat_tail_eid.clone(),
-                );
+                    },
+                )
+            };
 
-                self.seat_template_compiles_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let compiled_opt =
-                    compiler.compile_cycle_template_only(&CompileCycleTemplateInput {
-                        edge_ids: seat.edge_ids.clone(),
-                        source_block_hash: block_hash_hex.clone(),
-                        compiler_authority_epoch,
-                        already_rotated: Some(false),
-                        known_max_flash_amount: Some(default_flash.clone()),
-                        known_max_flash_amount_weth: Some(default_flash.clone()),
-                        probe_amount_in: None,
-                        probe_amount_in_weth: None,
-                        amounts: seat_amounts_bi,
-                        profit_tail_edge_id: seat_tail_eid.clone(),
+            if cold_miss_indices.len() >= 2 && !task.cancel_token.load(Ordering::Acquire) {
+                let compiled_misses: Vec<(usize, SeatTemplateCacheEntry)> =
+                    shared_hot_pool().install(|| {
+                        cold_miss_indices
+                            .par_iter()
+                            .map(|&seat_idx| (seat_idx, compile_one_cold_seat(seat_idx)))
+                            .collect()
                     });
-                let resolved_pair = compiled_opt.and_then(|compiled_tpl| {
-                    let cache_entry = compiled_tpl.to_cache_entry();
-                    let _ = compiler.template_cache.register_entry(&cache_entry);
-                    let tpl_key = CycleTemplateKey {
-                        funding_source: compiled_tpl.funding_source.clone(),
-                        funding_id: compiled_tpl.funding_id.clone(),
-                        action_adapter_id: compiled_tpl.action_adapter_id.clone(),
-                        execution_adapter: compiled_tpl.execution_adapter.clone(),
-                        route_key: canonical_cycle_route_key(&compiled_tpl.rotated_edge_ids),
-                        leg_versions: compiled_tpl.leg_versions.clone(),
-                        block_identity: compiled_tpl.block_identity.clone(),
-                        max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
-                        compiler_authority_epoch,
-                    };
-                    compiler
-                        .template_cache
-                        .get(&tpl_key)
-                        .map(|ct| (compiled_tpl, ct))
-                });
-                // C10 P0-1: NEVER cache `None` or cancelled results!
-                if !task.cancel_token.load(Ordering::Acquire) {
-                    if let Some((_, ref ct)) = resolved_pair {
-                        self.seat_template_cache
-                            .write()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(
-                                seat_cache_key,
-                                (ct.clone(), seat_custom_coarse_u256.clone()),
-                            );
+                for (seat_idx, entry) in compiled_misses {
+                    resolved_seats[seat_idx] = Some(entry);
+                }
+            } else {
+                for &seat_idx in &cold_miss_indices {
+                    if task.cancel_token.load(Ordering::Acquire) {
+                        break;
                     }
+                    resolved_seats[seat_idx] = Some(compile_one_cold_seat(seat_idx));
                 }
-                let Some((compiled_tpl, cached_tpl)) = resolved_pair else {
-                    continue;
-                };
-                if cached_tpl
-                    .tail_conversion_edge_id
-                    .as_ref()
-                    .is_some_and(|tid| effective_disabled.contains(tid))
-                {
-                    continue;
-                }
+            }
+        }
+
+        // 3) Reassemble `sizing_cycles` in EXACT deterministic `seat_idx` order `0..selected_seats.len()`
+        //    and preserve exact `dep_reject_reason` semantics (100% bit-exact vs C8) while pinning
+        //    `cached_tpl.tail_conversion_edge_id` into quote-version dependencies (`C10 P0-1`).
+        for (seat_idx, seat) in selected_seats.iter().enumerate() {
+            if task.cancel_token.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(Some((cached_tpl, seat_custom_coarse_u256))) =
+                resolved_seats[seat_idx].take()
+            else {
+                continue;
+            };
+            if cached_tpl
+                .tail_conversion_edge_id
+                .as_ref()
+                .is_some_and(|tid| effective_disabled.contains(tid))
+            {
+                continue;
+            }
+            if self.pre_sizing_seeder.is_some() {
                 if cached_tpl.profit_token != self.config.weth_address {
                     let mut p_bal_cd = vec![0x70, 0xa0, 0x82, 0x31];
                     p_bal_cd.extend_from_slice(&[0u8; 12]);
@@ -7737,7 +7592,11 @@ impl UnifiedOpportunityEvaluator {
                     });
                     seed_addresses.insert(cached_tpl.profit_token);
                 }
-                for eid in seat.edge_ids.iter().chain(seat_tail_eid.iter()) {
+                for eid in seat
+                    .edge_ids
+                    .iter()
+                    .chain(cached_tpl.tail_conversion_edge_id.iter())
+                {
                     if let Some(&eidx) =
                         bundle.snapshot.static_topology.edge_index_by_id.get(eid)
                     {
@@ -7747,20 +7606,17 @@ impl UnifiedOpportunityEvaluator {
                         seed_addresses.insert(rec.token_out);
                     }
                 }
-                let seed_amts: Vec<BigInt> = match &seat_custom_coarse_u256 {
-                    Some(v) => v
-                        .iter()
-                        .map(|&a| crate::settlement::u256_to_bigint(a))
-                        .collect(),
+                let seed_amts: Vec<U256> = match &seat_custom_coarse_u256 {
+                    Some(v) => v.clone(),
                     None => COARSE_WETH_AMOUNTS_WEI
                         .iter()
-                        .map(|&a| BigInt::from(a))
+                        .map(|&a| U256::from(a))
                         .collect(),
                 };
-                for amt_bi in &seed_amts {
-                    if let Ok(cd) = compiled_tpl.patch_for_amount(amt_bi, None) {
+                for amt in &seed_amts {
+                    if let Some(cd) = cached_tpl.patch_for_amount(*amt, None) {
                         seed_inputs.push(WireMdbxDirtyEdgeInput {
-                            id: Some(format!("s{seat_idx}-{amt_bi}")),
+                            id: Some(format!("s{seat_idx}-{amt}")),
                             from: self.config.owner_address,
                             to: self.config.executor_address,
                             data: Bytes::from(cd),
@@ -7773,46 +7629,44 @@ impl UnifiedOpportunityEvaluator {
                         });
                     }
                 }
-
-                let pack_res = collect_seat_pack_resources(
+            }
+            let pack_res = collect_seat_pack_resources(
+                &seat.edge_ids,
+                cached_tpl.tail_conversion_edge_id.as_deref(),
+            );
+            let conflict_resources = pack_res.all_public_conflict_resources();
+            let prop_amm_legs = pack_res.prop_amm_legs;
+            if frame_opt.is_some() {
+                match Self::validate_seat_deps_from_frame_state(
+                    strict_ss_deps,
+                    &frame_dep_state,
+                    &r2_bundle,
                     &seat.edge_ids,
                     cached_tpl.tail_conversion_edge_id.as_deref(),
-                );
-                let conflict_resources = pack_res.all_public_conflict_resources();
-                let prop_amm_legs = pack_res.prop_amm_legs;
-                if frame_opt.is_some() {
-                    match Self::validate_seat_deps_from_frame_state(
-                        strict_ss_deps,
-                        &frame_dep_state,
-                        &r2_bundle,
-                        &seat.edge_ids,
-                        cached_tpl.tail_conversion_edge_id.as_deref(),
-                    ) {
-                        Ok(plan_opt) => {
-                            lazy_seat_dep_plans[seat_idx] = plan_opt;
-                        }
-                        Err(reason) => {
-                            dep_reject_reason.get_or_insert(reason);
-                            continue;
-                        }
+                ) {
+                    Ok(plan_opt) => {
+                        lazy_seat_dep_plans[seat_idx] = plan_opt;
+                    }
+                    Err(reason) => {
+                        dep_reject_reason.get_or_insert(reason);
+                        continue;
                     }
                 }
-
-                let pre_balance_slot =
-                    (cached_tpl.profit_token == self.config.weth_address).then_some(exec_weth_slot);
-                sizing_cycles.push(SizingCycleInput {
-                    cycle_index: seat_idx as u32,
-                    source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
-                    conflict_resources,
-                    prop_amm_legs,
-                    dependencies: WaveDependencyVersions::default(),
-                    pre_balance_slot,
-                    gas_limit: Some(self.config.default_gas_limit),
-                    standalone_tx_gas_measured: true,
-                    custom_coarse_amounts: seat_custom_coarse_u256,
-                    per_cycle_overrides: Vec::new(),
-                });
             }
+            let pre_balance_slot =
+                (cached_tpl.profit_token == self.config.weth_address).then_some(exec_weth_slot);
+            sizing_cycles.push(SizingCycleInput {
+                cycle_index: seat_idx as u32,
+                source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
+                conflict_resources,
+                prop_amm_legs,
+                dependencies: WaveDependencyVersions::default(),
+                pre_balance_slot,
+                gas_limit: Some(self.config.default_gas_limit),
+                standalone_tx_gas_measured: true,
+                custom_coarse_amounts: seat_custom_coarse_u256,
+                per_cycle_overrides: Vec::new(),
+            });
         }
         let seat_template_build_ms = ctx.clock.now_unix_ms().saturating_sub(seat_build_t0) as f64;
 
@@ -7881,11 +7735,7 @@ impl UnifiedOpportunityEvaluator {
                     eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                     outcome_label: "cancelled_in_sizing".to_string(),
                 };
-                self.metrics
-                    .records
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(rec.clone());
+                self.record_eval_metric(&rec, ctx.entry_mode);
                 return Ok((
                     OpportunityEvalOutcome {
                         evaluated: false,
@@ -7958,11 +7808,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: empty_reason.to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: true,
@@ -8152,7 +7998,7 @@ impl UnifiedOpportunityEvaluator {
                 .is_some_and(|s| s.cancelled);
         let mut suspected_self_heal_edges: BTreeSet<String> = BTreeSet::new();
         if !sizing_cancelled && !task.cancel_token.load(Ordering::Acquire) {
-            let cur_sh_epoch = ctx.r2_overlay.current_self_heal_epoch();
+            let cur_sh_epoch = bundle.self_heal_epoch;
             let mut proven_positive_edges: HashSet<String> = HashSet::new();
             for c in &sized_settled.sizing.cycles {
                 let any_pos_trial = c.trials.iter().any(|t| {
@@ -8179,10 +8025,21 @@ impl UnifiedOpportunityEvaluator {
                 }
             }
             if !proven_positive_edges.is_empty() {
-                ctx.r2_overlay.self_healer().mark_proven_positive(
-                    proven_positive_edges.iter().map(String::as_str),
-                    cur_sh_epoch,
-                );
+                let removed_disabled = ctx
+                    .r2_overlay
+                    .self_healer()
+                    .mark_proven_positive_returning_removed(
+                        proven_positive_edges.iter().map(String::as_str),
+                        cur_sh_epoch,
+                    );
+                if removed_disabled > 0 {
+                    let healer = ctx.r2_overlay.self_healer().clone();
+                    let table_for_restore = Arc::clone(&table);
+                    mev_revm::revm_core::shared_bulk_pool().spawn(move || {
+                        let _ = healer
+                            .refresh_unified_enum_table_bounds(&table_for_restore, cur_sh_epoch);
+                    });
+                }
             }
 
             let max_suspected = self.config.max_self_heal_suspected_edges_per_frame;
@@ -8243,7 +8100,7 @@ impl UnifiedOpportunityEvaluator {
                 cycle_index: u64::from(c.cycle_index),
                 route_id: c.edge_ids.join("->"),
                 edge_ids: c.edge_ids.clone(),
-                flash_token: format!("{:#x}", self.config.weth_address),
+                flash_token: format!("{:#x}", c.flash_token),
                 profit_token: format!("{:#x}", c.profit_token),
                 mode: RecordedCycleMode::Parametric,
                 funding_group_count: Some(1),
@@ -8265,6 +8122,11 @@ impl UnifiedOpportunityEvaluator {
                             Some(t.gross_profit_abs.to_string())
                         } else {
                             Some("0".to_string())
+                        },
+                        gross_profit_negative: if t.not_run || t.timed_out || !t.ok || !t.status {
+                            None
+                        } else {
+                            Some(t.gross_profit_negative)
                         },
                         gas_used: Some(t.gas_used.to_string()),
                         est_net_wei: None,
@@ -8349,11 +8211,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: "cancelled_in_sizing".to_string(),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: false,
@@ -8476,11 +8334,7 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: format!("{:?}", disp.kind),
             };
-            self.metrics
-                .records
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(rec.clone());
+            self.record_eval_metric(&rec, ctx.entry_mode);
             return Ok((
                 OpportunityEvalOutcome {
                     evaluated: true,
@@ -8592,11 +8446,7 @@ impl UnifiedOpportunityEvaluator {
             eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
             outcome_label,
         };
-        self.metrics
-            .records
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(rec.clone());
+        self.record_eval_metric(&rec, ctx.entry_mode);
         Ok((
             OpportunityEvalOutcome {
                 evaluated: true,
@@ -14304,6 +14154,7 @@ mod tests {
                 )?);
                 let bundle = CommittedBlockBundle {
                     execution_epoch: gen,
+                    self_heal_epoch: gen,
                     snapshot: snap,
                     registered_probes: Arc::new(HashMap::new()),
                 };
@@ -17804,5 +17655,948 @@ mod tests {
             .expect("join mev-coord-r1")
             .expect("R1 victim sim from mev-coord-r1 must succeed under StrictPoolOnly");
         assert!(r1_out.ok && r1_out.status && r1_out.r1_executed);
+    }
+
+    #[test]
+    fn c12_0_recording_facts_real_flash_token() -> Result<(), String> {
+        use mev_contracts::ShardedQuoteMap;
+        use std::sync::atomic::AtomicUsize;
+
+        let clock = Arc::new(VirtualClock::new(1_798_500_000_000));
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let dai = address!("6b175474e89094c44da98b954eedeac495271d0f");
+        let pool_1 = address!("6100000000000000000000000000000000000001");
+        let pool_2 = address!("6200000000000000000000000000000000000002");
+        let bh = B256::repeat_byte(0xc2);
+
+        // Mock USDC bytecode:
+        // - non-empty calldata (`balanceOf(address)`): returns `SLOAD(0)`
+        // - empty calldata (called by mock `BOTVM_EXECUTOR`): decrements `SLOAD(0)` by 100
+        //   so every executed trial succeeds (`Ok`) with `gross_profit_negative == true`!
+        let usdc_code: &[u8] = &[
+            0x36, // CALLDATASIZE
+            0x60, 0x0e, // PUSH1 14
+            0x57, // JUMPI
+            0x60, 0x64, // PUSH1 100
+            0x60, 0x00, // PUSH1 0
+            0x54, // SLOAD
+            0x03, // SUB (slot0 - 100)
+            0x60, 0x00, // PUSH1 0
+            0x55, // SSTORE
+            0x00, // STOP
+            0x5b, // JUMPDEST (pc = 14)
+            0x60, 0x00, // PUSH1 0
+            0x54, // SLOAD
+            0x60, 0x00, // PUSH1 0
+            0x52, // MSTORE
+            0x60, 0x20, // PUSH1 32
+            0x60, 0x00, // PUSH1 0
+            0xf3, // RETURN
+        ];
+
+        // Mock BOTVM_EXECUTOR: calls `usdc` with 0-byte calldata, then STOP.
+        let mut exec_code: Vec<u8> = Vec::with_capacity(34);
+        exec_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00]);
+        exec_code.push(0x73);
+        exec_code.extend_from_slice(usdc.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]);
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-0-real-flash-token",
+            bh,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "e_usdc_dai".into(),
+                    pool_address: pool_1,
+                    instance_key: format!("v2:{pool_1:#x}"),
+                    token_in: usdc,
+                    token_out: dai,
+                    state_resource_key: format!("{pool_1:#x}"),
+                    conflict_resources: vec![format!("{pool_1:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "e_dai_usdc".into(),
+                    pool_address: pool_2,
+                    instance_key: format!("v2:{pool_2:#x}"),
+                    token_in: dai,
+                    token_out: usdc,
+                    state_resource_key: format!("{pool_2:#x}"),
+                    conflict_resources: vec![format!("{pool_2:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            "e_usdc_dai".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000_000u64),
+                amount_out_raw: U256::from(1_050_000u64),
+            },
+        );
+        quotes.insert(
+            "e_dai_usdc".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000_000u64),
+                amount_out_raw: U256::from(1_000_000u64),
+            },
+        );
+        let mut marks = BTreeMap::new();
+        marks.insert(WETH_ADDRESS, TokenMarkRate::one());
+        marks.insert(
+            usdc,
+            TokenMarkRate {
+                num: BigUint::from(1u64),
+                den: BigUint::from(2_000u64),
+            },
+        );
+        marks.insert(
+            dai,
+            TokenMarkRate {
+                num: BigUint::from(1u64),
+                den: BigUint::from(2_000u64),
+            },
+        );
+
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_725_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0xc1),
+            timestamp_sec: 1_798_500_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_725_000,
+                block_hash: bh,
+                quotes,
+                token_to_weth_ratios: marks,
+                ..QuoteOverlay::default()
+            }),
+        });
+
+        let revm = seed_memory_revm(
+            bh,
+            26_725_000,
+            &[
+                (
+                    BOTVM_OWNER,
+                    1,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (BOTVM_EXECUTOR, 1, U256::ZERO, Some(&exec_code), Vec::new()),
+                (
+                    usdc,
+                    1,
+                    U256::ZERO,
+                    Some(usdc_code),
+                    vec![(U256::ZERO, U256::from(1_000_000u64))],
+                ),
+            ],
+        )?;
+
+        let mut b1 = BotVmRuntimeAmountProgram::new();
+        b1.direct_call(&format!("{pool_1:#x}"), &[0x11, 0x01, 0x02, 0x03])?;
+        let p1 = b1.bytes()?;
+        let mut b2 = BotVmRuntimeAmountProgram::new();
+        b2.direct_call(&format!("{pool_2:#x}"), &[0x22, 0x01, 0x02, 0x03])?;
+        let p2 = b2.bytes()?;
+        let legs_map = HashMap::from([
+            (
+                "e_usdc_dai".to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{usdc:#x}"),
+                    token_out: format!("{dai:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&p1)),
+                    program: p1,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            ),
+            (
+                "e_dai_usdc".to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{dai:#x}"),
+                    token_out: format!("{usdc:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&p2)),
+                    program: p2,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            ),
+        ]);
+        let leg_sess: Arc<dyn ExecutionLegSession> = Arc::new(StubLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            Arc::new(CycleTemplateCache::new(32)),
+        );
+        compiler.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_usdc_dai".into(),
+            pool_address: format!("{pool_1:#x}"),
+            token_in: format!("{usdc:#x}"),
+            token_out: format!("{dai:#x}"),
+            instance_key: format!("{pool_1:#x}"),
+            resources: vec![format!("{pool_1:#x}")],
+            conflict_resources: vec![format!("{pool_1:#x}")],
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        compiler.register_edge(RouteEdgeDescriptor {
+            edge_id: "e_dai_usdc".into(),
+            pool_address: format!("{pool_2:#x}"),
+            token_in: format!("{dai:#x}"),
+            token_out: format!("{usdc:#x}"),
+            instance_key: format!("{pool_2:#x}"),
+            resources: vec![format!("{pool_2:#x}")],
+            conflict_resources: vec![format!("{pool_2:#x}")],
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        compiler.register_funding(
+            &format!("{usdc:#x}"),
+            FundingChoice::morpho_default(BigInt::from(100_000_000_000u64)),
+        );
+
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())?;
+
+        struct StaticActiveProvider {
+            quotes: Vec<EdgeQuote>,
+        }
+        impl FrameR2QuoteProvider for StaticActiveProvider {
+            fn resolve_frame_r2_quotes(
+                &self,
+                _bundle: &CommittedBlockBundle,
+                _frame: &StreamFrameSnapshot,
+                _table: &UnifiedEnumTable,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<FrameR2QuoteBundle, String> {
+                Ok(FrameR2QuoteBundle {
+                    active_quotes: self.quotes.clone(),
+                    ..FrameR2QuoteBundle::default()
+                })
+            }
+        }
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c12_0_flash_token_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "c12-0-flash-token".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry_sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
+
+        // Also attach a counting `PreSizingStateSeeder` to verify Zero-Dual-Track (#823):
+        // frame 2 on the same `(block_hash, graph_generation, edge_ids)` MUST hit
+        // `seat_template_cache` (`seat_template_compiles_total == 1`) while still populating
+        // `seed_inputs` & `seed_addresses` from `cached_tpl.patch_for_amount(...)`!
+        struct CountingSeeder {
+            calls: AtomicUsize,
+            last_seed_inputs_len: AtomicUsize,
+            last_seed_addrs_len: AtomicUsize,
+        }
+        impl PreSizingStateSeeder for CountingSeeder {
+            fn seed_before_sizing(
+                &self,
+                _parent_block: u64,
+                _parent_hash: B256,
+                _target_env: &WireTargetEnv,
+                _r3a_overrides: &[WireMdbxAccountOverride],
+                _revm_core: &RevmCoreInner,
+                seed_inputs: &[WireMdbxDirtyEdgeInput],
+                seed_addresses: &[Address],
+            ) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                self.last_seed_inputs_len
+                    .store(seed_inputs.len(), Ordering::Release);
+                self.last_seed_addrs_len
+                    .store(seed_addresses.len(), Ordering::Release);
+                Ok(())
+            }
+        }
+        let seeder = Arc::new(CountingSeeder {
+            calls: AtomicUsize::new(0),
+            last_seed_inputs_len: AtomicUsize::new(0),
+            last_seed_addrs_len: AtomicUsize::new(0),
+        });
+
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![usdc],
+                require_trusted_metadata_for_wave: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            Some(Arc::new(compiler)),
+            None,
+            None,
+        )
+        .with_r2_quote_provider(Arc::new(StaticActiveProvider {
+            quotes: vec![EdgeQuote::new(
+                "e_usdc_dai",
+                U256::from(1_000_000u64),
+                U256::from(1_050_000u64),
+            )],
+        }))
+        .with_pre_sizing_seeder(Arc::clone(&seeder) as Arc<dyn PreSizingStateSeeder>)
+        .with_telemetry_sink(Arc::clone(&telemetry_sink));
+
+        let now_ms = clock.now_unix_ms();
+        let mk_task = |seq: u64| {
+            let frame = StreamFrameSnapshot {
+                stream_name: "bombora".into(),
+                ws_url: "ws://local".into(),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(26_725_001),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: now_ms as f64,
+                earliest_expires_at_ms: (now_ms + 5_000) as f64,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: vec![format!("{pool_1:#x}")],
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("{:#x}", B256::ZERO),
+                slot_count: 0,
+                venue_input_digests: None,
+            };
+            OpportunityTask {
+                task_id: seq,
+                source: OpportunitySource::StateStream,
+                stream_name: "bombora".into(),
+                tier: HotPoolTier::HighPriority,
+                block_snapshot: Arc::clone(&snap),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: Some(OrderflowPayload::StateStream(Box::new(frame))),
+                channel_hint: None,
+                target_block: Some(26_725_001),
+                received_at_ms: now_ms,
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            }
+        };
+
+        let rec_sink = RecordingWaveSink::new();
+        let noop_tel = NoopTestTelemetry::new("c12_0_flash");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &rec_sink,
+            telemetry: &noop_tel,
+        };
+        let _ = evaluator.evaluate_opportunity_task_detailed(&mk_task(1), &ctx)?;
+        assert_eq!(evaluator.seat_template_compile_count(), 1);
+        assert_eq!(seeder.calls.load(Ordering::Acquire), 1);
+        assert!(seeder.last_seed_inputs_len.load(Ordering::Acquire) > 1);
+        assert!(seeder.last_seed_addrs_len.load(Ordering::Acquire) >= 5);
+
+        // Second frame on identical `(block_hash, graph_generation, edge_ids)` with
+        // `pre_sizing_seeder.is_some()` MUST hit `seat_template_cache` (0 extra compiles)!
+        let _ = evaluator.evaluate_opportunity_task_detailed(&mk_task(2), &ctx)?;
+        assert_eq!(
+            evaluator.seat_template_compile_count(),
+            1,
+            "Zero-Dual-Track (#823): second frame with pre_sizing_seeder MUST hit seat_template_cache!"
+        );
+        assert_eq!(seeder.calls.load(Ordering::Acquire), 2);
+        assert!(seeder.last_seed_inputs_len.load(Ordering::Acquire) > 1);
+
+        let _ = telemetry_sink.execute_ordered_shutdown(false)?;
+
+        let frames_jsonl = std::fs::read_to_string(run_dir.join("state-stream-frames.jsonl"))
+            .map_err(|e| format!("read state-stream-frames.jsonl: {e}"))?;
+        let _ = std::fs::remove_dir_all(&run_dir);
+
+        let mut parsed_cycle: Option<RecordedCycleExecutionFact> = None;
+        for line in frames_jsonl.lines() {
+            let v: Value =
+                serde_json::from_str(line).map_err(|e| format!("parse jsonl line: {e}"))?;
+            if let Some(arr) = v
+                .pointer("/recordingFacts/cycleExecutions")
+                .and_then(Value::as_array)
+            {
+                if let Some(first) = arr.first() {
+                    parsed_cycle = Some(
+                        serde_json::from_value::<RecordedCycleExecutionFact>(first.clone())
+                            .map_err(|e| format!("decode RecordedCycleExecutionFact: {e}"))?,
+                    );
+                }
+            }
+        }
+        let cyc = parsed_cycle.ok_or("missing RecordedCycleExecutionFact in journal")?;
+        assert_eq!(
+            cyc.flash_token,
+            format!("{usdc:#x}"),
+            "non-WETH cycle MUST emit its real flash_token (USDC), NOT hardcoded WETH!"
+        );
+        assert_ne!(cyc.flash_token, format!("{WETH_ADDRESS:#x}"));
+        assert_eq!(cyc.profit_token, format!("{usdc:#x}"));
+        let ok_neg = cyc
+            .amounts
+            .iter()
+            .find(|a| a.status == RecordedAmountExecutionStatus::Ok)
+            .ok_or("expected at least one executed Ok trial")?;
+        assert_eq!(
+            ok_neg.gross_profit_negative,
+            Some(true),
+            "losing Ok trial must populate gross_profit_negative = Some(true)"
+        );
+        assert_eq!(ok_neg.gross_profit_weth.as_deref(), Some("0"));
+
+        // Verify backwards-compatible JSON deserialization when `grossProfitNegative` is omitted.
+        let legacy_json = r#"{"amountInRaw":"1000","status":"ok","grossProfitWeth":"50"}"#;
+        let legacy: RecordedCycleAmountFact =
+            serde_json::from_str(legacy_json).map_err(|e| format!("legacy serde: {e}"))?;
+        assert_eq!(legacy.gross_profit_negative, None);
+        let re_encoded = serde_json::to_string(&legacy).map_err(|e| format!("re-encode: {e}"))?;
+        assert!(
+            !re_encoded.contains("grossProfitNegative"),
+            "None gross_profit_negative must be omitted in JSON for 100% schema compatibility"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c12_0_r2_preempted_aborts_state_stream_and_victim() -> Result<(), String> {
+        use crate::r2_overlay::ProbeCommitPolicy;
+        use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec, ShardedQuoteMap};
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = Arc::new(VirtualClock::new(1_798_500_000_000));
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let dai = address!("6b175474e89094c44da98b954eedeac495271d0f");
+        let pool_1 = address!("7100000000000000000000000000000000000001");
+        let pool_2 = address!("7200000000000000000000000000000000000002");
+        let pool_3 = address!("7300000000000000000000000000000000000003");
+        let pool_4 = address!("7400000000000000000000000000000000000004");
+        let bh = B256::repeat_byte(0xd1);
+
+        // 4-edge fixture forming 2 profitable cycles if Enum were erroneously entered!
+        let edge_defs = [
+            ("e1", pool_1, WETH_ADDRESS, usdc, 1_000u64, 1_100u64),
+            ("e2", pool_2, usdc, WETH_ADDRESS, 1_000u64, 1_000u64),
+            ("e3", pool_3, WETH_ADDRESS, dai, 1_000u64, 1_120u64),
+            ("e4", pool_4, dai, WETH_ADDRESS, 1_000u64, 1_000u64),
+        ];
+        let mut static_edges = Vec::new();
+        let mut quotes = ShardedQuoteMap::new();
+        let mut probes = Vec::new();
+        for (eid, pool, tin, tout, ai, ao) in edge_defs {
+            static_edges.push(StaticEdgeRecord {
+                edge_id: eid.into(),
+                pool_address: pool,
+                instance_key: format!("v2:{pool:#x}"),
+                token_in: tin,
+                token_out: tout,
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            });
+            quotes.insert(
+                eid.into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(ai),
+                    amount_out_raw: U256::from(ao),
+                },
+            );
+            probes.push(PropAmmR2ProbeSpec {
+                edge_id: eid.into(),
+                protocol: ProbeProtocol::StandaloneStartupPrefix,
+                from: format!("{BOTVM_OWNER:#x}"),
+                to: format!("{pool:#x}"),
+                data_hex: "0xdeadbeef".into(),
+                gas_limit: 200_000,
+                amount_in_raw: ai.to_string(),
+                pool_address: format!("{pool:#x}"),
+                instance_key: format!("v2:{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                recorder_address: Some(format!("{:#x}", Address::repeat_byte(0xdd))),
+                diagnostic_key_hex: None,
+                diagnostic_flow_hashes: Vec::new(),
+                is_standby: false,
+                slot_index: None,
+                conflict_resources: vec![format!("{pool:#x}")],
+            });
+        }
+
+        let topo = StaticTopology::build(1, "c12-0-r2-preempt", bh, static_edges);
+        let addr_idx = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+        let mut marks = BTreeMap::new();
+        marks.insert(WETH_ADDRESS, TokenMarkRate::one());
+        marks.insert(usdc, TokenMarkRate::one());
+        marks.insert(dai, TokenMarkRate::one());
+
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_726_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0xd0),
+            timestamp_sec: 1_798_500_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_726_000,
+                block_hash: bh,
+                quotes,
+                token_to_weth_ratios: marks,
+                ..QuoteOverlay::default()
+            }),
+        });
+
+        let revm = seed_memory_revm(bh, 26_726_000, &[])?;
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(
+            Arc::clone(&snap),
+            CommitSnapshotMeta {
+                prop_amm_r2_probes: probes,
+                probe_commit_policy: Some(ProbeCommitPolicy::ReplaceAll),
+                ..CommitSnapshotMeta::default()
+            },
+        )?;
+        let bundle = r2_overlay.current_committed_bundle();
+        let table = Arc::new(UnifiedEnumTable::from_block_snapshot(
+            &snap,
+            WETH_ADDRESS,
+            true,
+        )?);
+        let rec_sink = RecordingWaveSink::new();
+        let noop_tel = NoopTestTelemetry::new("c12_0_r2_preempt");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &rec_sink,
+            telemetry: &noop_tel,
+        };
+
+        // --- Part A: 4-edge State-Stream fixture with pre-cancelled R2 ---
+        let ss_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&addr_idx));
+        let now_ms = clock.now_unix_ms();
+        let ss_frame = StreamFrameSnapshot {
+            stream_name: "bombora".into(),
+            ws_url: "ws://local".into(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(26_726_001),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: now_ms as f64,
+            earliest_expires_at_ms: (now_ms + 5_000) as f64,
+            active_venue_count: 4,
+            venues: Vec::new(),
+            priced_addresses: vec![
+                format!("{pool_1:#x}"),
+                format!("{pool_2:#x}"),
+                format!("{pool_3:#x}"),
+                format!("{pool_4:#x}"),
+            ],
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::repeat_byte(0xee)),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        let ss_r2 = ss_eval.default_r2_quotes_for_frame(
+            &bundle,
+            &ss_frame,
+            &table,
+            &ctx,
+            now_ms + 2_000,
+            &pre_cancel,
+        )?;
+        assert!(
+            ss_r2.r2_cancelled,
+            "pre-cancelled State-Stream R2 MUST set r2_cancelled == true"
+        );
+        assert!(
+            ss_r2.raw_disabled_edge_ids.is_empty(),
+            "pre-cancelled State-Stream R2 MUST disable 0 edges, got: {:?}",
+            ss_r2.raw_disabled_edge_ids
+        );
+
+        // Also run through full `evaluate_opportunity_task_detailed` -> ZERO fallthrough into Enum!
+        struct PreCancelledStateStreamR2 {
+            eval: Arc<UnifiedOpportunityEvaluator>,
+        }
+        impl FrameR2QuoteProvider for PreCancelledStateStreamR2 {
+            fn resolve_frame_r2_quotes(
+                &self,
+                bundle: &CommittedBlockBundle,
+                frame: &StreamFrameSnapshot,
+                table: &UnifiedEnumTable,
+                ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<FrameR2QuoteBundle, String> {
+                let flag = Arc::new(AtomicBool::new(true));
+                self.eval.default_r2_quotes_for_frame(
+                    bundle,
+                    frame,
+                    table,
+                    ctx,
+                    ctx.clock.now_unix_ms() + 2_000,
+                    &flag,
+                )
+            }
+        }
+        let ss_eval_arc = Arc::new(ss_eval);
+        let ss_full = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&addr_idx))
+        .with_r2_quote_provider(Arc::new(PreCancelledStateStreamR2 {
+            eval: Arc::clone(&ss_eval_arc),
+        }));
+        let ss_task = OpportunityTask {
+            task_id: 901,
+            source: OpportunitySource::StateStream,
+            stream_name: "bombora".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(ss_frame))),
+            channel_hint: None,
+            target_block: Some(26_726_001),
+            received_at_ms: now_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (ss_eval_out, ss_rec) = ss_full.evaluate_opportunity_task_detailed(&ss_task, &ctx)?;
+        assert!(ss_eval_out.skipped_cancelled);
+        assert!(!ss_eval_out.evaluated);
+        assert!(ss_rec.cancelled);
+        assert_eq!(ss_rec.enum_cycles_found, 0, "State-Stream must NOT fall through to Enum");
+        assert_eq!(ss_rec.outcome_label, "cancelled_in_r2");
+
+        // --- Part B: 4-edge Victim Backrun fixture where preemption arrives right before R2 ---
+        struct PreemptBeforeR2VictimSim {
+            touched: Vec<Address>,
+        }
+        impl VictimTxR1Simulator for PreemptBeforeR2VictimSim {
+            fn simulate_victim_r1(
+                &self,
+                req: &VictimTxR1Request<'_>,
+            ) -> Result<VictimTxR1Outcome, String> {
+                // Simulate preemption arriving right as R1 finishes and before R2 starts!
+                req.cancel_flag.store(true, Ordering::Release);
+                Ok(VictimTxR1Outcome {
+                    ok: true,
+                    status: true,
+                    r1_executed: true,
+                    victim_provenance: VictimR1Provenance::SignedRawTx,
+                    gas_used: 45_000,
+                    state_diff: CanonicalStateDiff::default(),
+                    touched_addresses: self.touched.clone(),
+                    logs: Vec::new(),
+                    reason: None,
+                })
+            }
+        }
+        let victim_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&addr_idx))
+        .with_victim_tx_simulator(Arc::new(PreemptBeforeR2VictimSim {
+            touched: vec![pool_1, pool_2, pool_3, pool_4],
+        }));
+
+        let victim_task_direct = OpportunityTask {
+            task_id: 902,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash: B256::repeat_byte(0x44),
+                hint_json: "{}".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(26_726_001),
+            received_at_ms: now_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let victim_r2 = victim_eval
+            .resolve_victim_backrun_r2_bundle(
+                &victim_task_direct,
+                26_726_001,
+                "mev-blocker",
+                &bundle,
+                &table,
+                &ctx,
+                now_ms + 2_000,
+            )?
+            .expect("preempted victim R2 returns Ok(r2_cancelled=true)");
+        assert!(
+            victim_r2.0.r2_cancelled,
+            "preempted Victim Backrun R2 MUST set r2_cancelled == true"
+        );
+        assert!(
+            victim_r2.0.raw_disabled_edge_ids.is_empty(),
+            "preempted Victim Backrun R2 MUST disable 0 edges, got: {:?}",
+            victim_r2.0.raw_disabled_edge_ids
+        );
+
+        let victim_task_full = OpportunityTask {
+            task_id: 903,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            ..victim_task_direct
+        };
+        let (victim_eval_out, victim_rec) =
+            victim_eval.evaluate_opportunity_task_detailed(&victim_task_full, &ctx)?;
+        assert!(victim_eval_out.skipped_cancelled);
+        assert!(!victim_eval_out.evaluated);
+        assert!(victim_rec.cancelled);
+        assert_eq!(
+            victim_rec.enum_cycles_found, 0,
+            "preempted Victim Backrun MUST NOT fall through to Enum"
+        );
+        assert_eq!(victim_rec.outcome_label, "cancelled_in_r2");
+
+        Ok(())
+    }
+
+    #[test]
+    fn c12_0_live_metrics_records_bounded_zero_unbounded_growth() -> Result<(), String> {
+        let clock = Arc::new(VirtualClock::new(1_798_500_000_000));
+        let bh = B256::repeat_byte(0xe1);
+        let topo = StaticTopology::build(1, "c12-0-metrics-cap", bh, Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_727_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0xe0),
+            timestamp_sec: 1_798_500_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 26_727_000,
+                block_hash: bh,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let revm = seed_memory_revm(bh, 26_727_000, &[])?;
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())?;
+
+        let now_ms = clock.now_unix_ms();
+        let mk_cancelled_task = |id: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::BlockScan,
+            stream_name: "block-scan".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(26_727_001),
+            received_at_ms: now_ms,
+            cancel_token: Arc::new(AtomicBool::new(true)),
+        };
+
+        let rec_sink = RecordingWaveSink::new();
+        let noop_tel = NoopTestTelemetry::new("c12_0_metrics_cap");
+
+        // 1. `EntryMode::Live` (default `retain_eval_records_cap: None`): MUST leave
+        //    `metrics.records` strictly empty (0 unbounded growth) while atomic counters increment!
+        let live_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig::default(),
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let live_ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &rec_sink,
+            telemetry: &noop_tel,
+        };
+        for id in 1..=10 {
+            let _ = live_eval.evaluate_opportunity_task_detailed(&mk_cancelled_task(id), &live_ctx)?;
+        }
+        assert!(
+            live_eval.metrics().snapshot_records().is_empty(),
+            "EntryMode::Live MUST leave metrics.records empty (zero unbounded growth)"
+        );
+        assert_eq!(live_eval.metrics().total_tasks.load(Ordering::Acquire), 10);
+        assert_eq!(
+            live_eval.metrics().cancelled_tasks.load(Ordering::Acquire),
+            10
+        );
+
+        // 2. `retain_eval_records_cap: Some(0)` in `EntryMode::Replay`: also skips push!
+        let zero_cap_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                retain_eval_records_cap: Some(0),
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let replay_ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: clock.as_ref(),
+            r2_overlay: r2_overlay.as_ref(),
+            wave_sink: &rec_sink,
+            telemetry: &noop_tel,
+        };
+        for id in 1..=5 {
+            let _ = zero_cap_eval
+                .evaluate_opportunity_task_detailed(&mk_cancelled_task(id), &replay_ctx)?;
+        }
+        assert!(zero_cap_eval.metrics().snapshot_records().is_empty());
+        assert_eq!(
+            zero_cap_eval.metrics().total_tasks.load(Ordering::Acquire),
+            5
+        );
+
+        // 3. `retain_eval_records_cap: Some(3)` in `EntryMode::Replay`: bounds len strictly to 3!
+        let bounded_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                retain_eval_records_cap: Some(3),
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        for id in 1..=8 {
+            let _ = bounded_eval
+                .evaluate_opportunity_task_detailed(&mk_cancelled_task(id), &replay_ctx)?;
+        }
+        let retained = bounded_eval.metrics().snapshot_records();
+        assert_eq!(retained.len(), 3, "retained records must be bounded to cap=3");
+        let retained_ids: Vec<u64> = retained.iter().map(|r| r.task_id).collect();
+        assert_eq!(retained_ids, vec![6, 7, 8]);
+        assert_eq!(bounded_eval.metrics().total_tasks.load(Ordering::Acquire), 8);
+
+        Ok(())
     }
 }

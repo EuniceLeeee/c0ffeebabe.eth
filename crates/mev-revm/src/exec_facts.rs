@@ -1975,8 +1975,8 @@ pub enum KeepaliveApplyResult {
 }
 
 /// Atomic epoch token binding a stream's witness cache to `NativePropAmmOverlayStore::clear_overlay`
-/// (Protection #5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// (Protection #5). Ordered monotonically by `(global_epoch, stream_epoch)` (`C12.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WitnessCacheEpochToken {
     pub global_epoch: u64,
     pub stream_epoch: u64,
@@ -2316,9 +2316,16 @@ impl NativeWitnessQuoteCache {
         }
     }
 
-    /// Ensures the cache matches `(store_epoch_token, scope_digest)`; clears atomically on any mismatch.
+    /// Ensures the cache matches `(store_epoch_token, scope_digest)`; clears atomically on any
+    /// forward epoch advance or scope change within the current/newer epoch.
+    ///
+    /// Monotonic guard (`C12.0`): refuses to regress `epoch_token` if `store`'s current token is
+    /// strictly older than `self.epoch_token`, leaving newer cached entries untouched.
     pub fn sync_scope(&mut self, store: &NativePropAmmOverlayStore, scope_digest: B256) {
         let current_token = store.current_witness_epoch(&self.stream_name);
+        if self.epoch_token.is_some_and(|prev| current_token < prev) {
+            return;
+        }
         if self.epoch_token != Some(current_token) || self.scope_digest != Some(scope_digest) {
             if self.epoch_token.is_some() || !self.entries.is_empty() {
                 self.invalidations = self.invalidations.saturating_add(1);
@@ -2327,6 +2334,45 @@ impl NativeWitnessQuoteCache {
             self.epoch_token = Some(current_token);
             self.scope_digest = Some(scope_digest);
         }
+    }
+
+    /// Monotonically synchronizes scope ONLY if `store.current_witness_epoch(&self.stream_name)`
+    /// still matches `expected_epoch` AND does not regress below `self.epoch_token` (`C12.0`).
+    ///
+    /// Returns `true` when synchronized to `(expected_epoch, scope_digest)`, or `false` WITHOUT
+    /// clearing existing entries or incrementing `invalidations` when the caller's epoch is stale.
+    pub fn sync_scope_if_current(
+        &mut self,
+        store: &NativePropAmmOverlayStore,
+        scope_digest: B256,
+        expected_epoch: WitnessCacheEpochToken,
+    ) -> bool {
+        let current_token = store.current_witness_epoch(&self.stream_name);
+        if current_token != expected_epoch {
+            return false;
+        }
+        if self.epoch_token.is_some_and(|prev| current_token < prev) {
+            return false;
+        }
+        if self.epoch_token != Some(current_token) || self.scope_digest != Some(scope_digest) {
+            if self.epoch_token.is_some() || !self.entries.is_empty() {
+                self.invalidations = self.invalidations.saturating_add(1);
+            }
+            self.entries.clear();
+            self.epoch_token = Some(current_token);
+            self.scope_digest = Some(scope_digest);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn epoch_token(&self) -> Option<WitnessCacheEpochToken> {
+        self.epoch_token
+    }
+
+    #[inline]
+    pub fn scope_digest(&self) -> Option<B256> {
+        self.scope_digest
     }
 
     /// Commits a positive quote (with optional slot witness).
@@ -4537,5 +4583,121 @@ mod tests {
             &CanonicalStateDiff::default(),
             fee_b
         ));
+    }
+
+    #[test]
+    fn c12_0_witness_cache_monotone_scope_no_regression() {
+        let store = NativePropAmmOverlayStore::new();
+        let mut cache = NativeWitnessQuoteCache::new("bombora");
+        let scope_old = b256(0x11);
+        let scope_new = b256(0x22);
+        let scope_next = b256(0x33);
+
+        // 1. Block N (epoch_old): initialize and populate an entry.
+        let epoch_old = store.current_witness_epoch("bombora");
+        assert!(cache.sync_scope_if_current(&store, scope_old, epoch_old));
+        assert_eq!(cache.epoch_token(), Some(epoch_old));
+        assert_eq!(cache.scope_digest(), Some(scope_old));
+        cache.commit_quoted(
+            "edge-old".to_string(),
+            b256(0x01),
+            U256::from(100u64),
+            U256::from(200u64),
+            None,
+        );
+        assert_eq!(cache.len(), 1);
+
+        // 2. Advance to Block N+1 (`clear_overlay(None)` bumps global epoch -> strictly newer).
+        let _ = store.clear_overlay(None);
+        let epoch_new = store.current_witness_epoch("bombora");
+        assert!(epoch_new > epoch_old);
+        assert!(cache.sync_scope_if_current(&store, scope_new, epoch_new));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.epoch_token(), Some(epoch_new));
+        assert_eq!(cache.scope_digest(), Some(scope_new));
+
+        let mut diff = CanonicalStateDiff::default();
+        diff.accounts
+            .entry(addr(0x10))
+            .or_default()
+            .slots
+            .insert(b256(1), b256(0xaa));
+        let wit_new = build_slot_read_witness(
+            &[(addr(0x10), b256(1))],
+            &diff,
+            FeeRecipientSpec::DefaultCoinbase,
+            &[addr(0x10)],
+        )
+        .expect("witness");
+        cache.commit_quoted(
+            "edge-new".to_string(),
+            b256(0x02),
+            U256::from(500u64),
+            U256::from(900u64),
+            Some(wit_new),
+        );
+        assert_eq!(cache.len(), 1);
+        let inv_after_new = cache.invalidations();
+
+        // 3. Late stale Block N batch calling `sync_scope_if_current` with `epoch_old`:
+        //    MUST return `false` and MUST NOT wipe Block N+1's cached entries!
+        assert!(
+            !cache.sync_scope_if_current(&store, scope_old, epoch_old),
+            "stale epoch_old must be rejected by sync_scope_if_current"
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.invalidations(), inv_after_new);
+        assert_eq!(cache.epoch_token(), Some(epoch_new));
+        assert_eq!(cache.scope_digest(), Some(scope_new));
+        let hit_after_stale_if_current = cache
+            .lookup(
+                &store,
+                "edge-new",
+                b256(0x99),
+                &diff,
+                FeeRecipientSpec::DefaultCoinbase,
+            )
+            .expect("Block N+1 cached entry must survive stale sync_scope_if_current");
+        assert_eq!(
+            hit_after_stale_if_current.status,
+            WitnessCachedEdgeStatus::Quoted {
+                amount_in: U256::from(500u64),
+                amount_out: U256::from(900u64),
+            }
+        );
+
+        // 4. Late stale batch against an older epoch store (`current_token < cache.epoch_token`)
+        //    calling EITHER `sync_scope` OR `sync_scope_if_current`: MUST NOT regress or wipe!
+        let stale_store = NativePropAmmOverlayStore::new();
+        let stale_tok = stale_store.current_witness_epoch("bombora");
+        assert!(stale_tok < epoch_new);
+        cache.sync_scope(&stale_store, scope_old);
+        assert!(
+            !cache.sync_scope_if_current(&stale_store, scope_old, stale_tok),
+            "sync_scope_if_current must refuse epoch regression even when stale_store matches stale_tok"
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.invalidations(), inv_after_new);
+        assert_eq!(cache.epoch_token(), Some(epoch_new));
+        assert_eq!(cache.scope_digest(), Some(scope_new));
+        assert!(cache
+            .lookup(
+                &store,
+                "edge-new",
+                b256(0x99),
+                &diff,
+                FeeRecipientSpec::DefaultCoinbase,
+            )
+            .is_some());
+
+        // 5. Genuine forward epoch advance (`clear_overlay(Some("bombora"))`) clears and advances cleanly.
+        let _ = store.clear_overlay(Some("bombora"));
+        let epoch_next = store.current_witness_epoch("bombora");
+        assert!(epoch_next > epoch_new);
+        assert!(cache.sync_scope_if_current(&store, scope_next, epoch_next));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.invalidations(), inv_after_new + 1);
+        assert_eq!(cache.epoch_token(), Some(epoch_next));
+        assert_eq!(cache.scope_digest(), Some(scope_next));
     }
 }

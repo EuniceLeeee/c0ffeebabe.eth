@@ -827,6 +827,15 @@ struct CachedEndpointPrewarm {
 /// so steady-state blocks only recompute touched tokens and all readers share one generation (`P0-06`).
 pub type JointDfsSessionHandle = std::sync::RwLock<JointSessionState>;
 
+/// Authoritative published self-heal version `(sh_epoch, sh_rev)` bound to `base_revision`,
+/// checked and updated atomically inside `self_heal_merge_lock` + `effective_state` CAS (`C12.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublishedSelfHealVersion {
+    pub(crate) base_revision: u64,
+    pub(crate) sh_epoch: u64,
+    pub(crate) sh_rev: u64,
+}
+
 pub struct JointSessionState {
     valid: bool,
     base_revision: u64,
@@ -834,8 +843,10 @@ pub struct JointSessionState {
     effective_state: Arc<ArcSwap<Option<Arc<crate::closure::EffectiveClosureState>>>>,
     /// Serializes concurrent read-modify-write self-heal / closure transitions under `&self`
     /// without ever taking a write lock on `JointDfsSessionHandle` (preserving R-22 lock-free hot
-    /// reads and guaranteeing zero lost updates — `P0-06`).
-    self_heal_merge_lock: std::sync::Mutex<()>,
+    /// reads and guaranteeing zero lost updates — `P0-06`), AND stores the highest published
+    /// `(sh_epoch, sh_rev)` for `base_revision` to reject stale late same-block or prior-block
+    /// self-heal refreshes atomically inside the CAS loop (`C12.0`).
+    self_heal_merge_lock: std::sync::Mutex<Option<PublishedSelfHealVersion>>,
     endpoint_signals_cache: RwLock<Option<CachedEndpointPrewarm>>,
     /// Optional WETH-seeded positive finite token scales (`P0-03`); `0.0` = unseeded (computed via BFS).
     token_seed_scales: Vec<f64>,
@@ -874,7 +885,7 @@ impl JointSessionState {
             valid: false,
             base_revision: 0,
             effective_state: Arc::new(ArcSwap::from_pointee(None)),
-            self_heal_merge_lock: std::sync::Mutex::new(()),
+            self_heal_merge_lock: std::sync::Mutex::new(None),
             endpoint_signals_cache: RwLock::new(None),
             token_seed_scales: Vec::new(),
             two_pool_core_alive: Arc::new(Vec::new()),
@@ -1026,6 +1037,10 @@ impl JointSessionState {
         }
 
         self.base_revision = self.base_revision.wrapping_add(1);
+        *self
+            .self_heal_merge_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.effective_state.store(Arc::new(None));
         self.valid = true;
         Ok(())
@@ -1398,6 +1413,10 @@ impl JointSessionState {
         self.incoming_csr
             .rebuild_from_selected(&self.edges, &self.sel_in, true);
         self.base_revision = self.base_revision.wrapping_add(1);
+        *self
+            .self_heal_merge_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.effective_state.store(Arc::new(None));
         self.valid = true;
         Ok(())
@@ -1835,6 +1854,10 @@ impl JointSessionState {
         if base_graph_mutated {
             self.base_revision = self.base_revision.wrapping_add(1);
             self.two_pool_core_alive = Arc::new(Vec::new());
+            *self
+                .self_heal_merge_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.effective_state.store(Arc::new(None));
         }
         self.valid = true;
@@ -1949,10 +1972,21 @@ impl JointSessionState {
     }
 
     #[inline]
-    pub(crate) fn lock_effective_state_merge(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn lock_effective_state_merge(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<PublishedSelfHealVersion>> {
         self.self_heal_merge_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the highest `(published_sh_epoch, published_sh_rev)` committed for the current
+    /// `base_revision`, if any versioned self-heal snapshot has been published (`C12.0`).
+    #[inline]
+    pub fn published_self_heal_version(&self) -> Option<(u64, u64)> {
+        let g = self.lock_effective_state_merge();
+        g.filter(|v| v.base_revision == self.base_revision)
+            .map(|v| (v.sh_epoch, v.sh_rev))
     }
 
     #[inline]
@@ -2133,6 +2167,108 @@ impl JointSessionState {
                 Arc::new(merged_patched),
             ));
             if self.compare_and_swap_effective_state(&expected_arc, next_eff) {
+                return true;
+            }
+        }
+    }
+
+    /// `C12.0`: Atomically **replaces** `EffectiveClosureState`'s `disabled_slots` and
+    /// `patched_quotes` from the healer's authoritative block snapshot `(sh_epoch, sh_rev)`
+    /// strictly on `BULK_POOL` under `&self` (read-lock only — R-22):
+    /// - Supports empty `disabled_slots` & `patched_quotes` so removing the last disabled edge
+    ///   (e.g. via `mark_proven_positive`) actively restores the clean base closure!
+    /// - Enforces strict monotonicity of `(sh_epoch, sh_rev)` **atomically inside
+    ///   `self_heal_merge_lock` + `effective_state` CAS**, rejecting stale late same-block OR
+    ///   prior-block self-heal refreshes!
+    pub fn refresh_frozen_closure_with_self_heal_snapshot(
+        &self,
+        sh_epoch: u64,
+        sh_rev: u64,
+        disabled_slots: &HashSet<u32>,
+        patched_quotes: &HashMap<u32, (BigUint, BigUint)>,
+    ) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let start_rev = self.base_revision;
+        let mut merge_guard = self.lock_effective_state_merge();
+        loop {
+            if let Some(pub_ver) = *merge_guard {
+                if pub_ver.base_revision == start_rev
+                    && (sh_epoch, sh_rev) <= (pub_ver.sh_epoch, pub_ver.sh_rev)
+                {
+                    return false;
+                }
+            }
+            let expected_arc = self.load_effective_state_arc();
+            let Some(existing_eff) = expected_arc
+                .as_ref()
+                .as_ref()
+                .filter(|eff| eff.base_revision == start_rev)
+            else {
+                return false;
+            };
+            let existing = &existing_eff.closure_two_pool_core;
+            let hub_tokens = existing.hub_tokens().to_vec();
+            let allow_proto = existing.allow_protocol_repeats();
+            let max_hops = existing.max_base_hops();
+
+            // Replace disabled_slots and patched_quotes directly from the authoritative snapshot
+            // (NEVER union with `existing_eff`, so removed disabled edges are restored!).
+            let mut next_disabled: FxHashSet<u32> = FxHashSet::default();
+            next_disabled.reserve(disabled_slots.len());
+            for &slot in disabled_slots {
+                next_disabled.insert(slot);
+            }
+            let mut next_patched: FxHashMap<u32, (BigUint, BigUint)> = FxHashMap::default();
+            next_patched.reserve(patched_quotes.len());
+            for (&slot, (num, den)) in patched_quotes {
+                if num.bits() > 0 && den.bits() > 0 && !next_disabled.contains(&slot) {
+                    next_patched.insert(slot, (num.clone(), den.clone()));
+                }
+            }
+
+            let unchanged = next_disabled == *existing_eff.disabled_slots
+                && next_patched == *existing_eff.patched_quotes;
+            let next_table = if unchanged {
+                Arc::clone(existing)
+            } else {
+                let Ok(table) = crate::closure::FrozenClosureTable::build_with_self_heal_on_bulk_pool(
+                    self,
+                    &hub_tokens,
+                    allow_proto,
+                    max_hops,
+                    &next_disabled,
+                    &next_patched,
+                ) else {
+                    return false;
+                };
+                Arc::new(table)
+            };
+
+            if self.base_revision != start_rev {
+                return false;
+            }
+            if let Some(pub_ver) = *merge_guard {
+                if pub_ver.base_revision == start_rev
+                    && (sh_epoch, sh_rev) <= (pub_ver.sh_epoch, pub_ver.sh_rev)
+                {
+                    return false;
+                }
+            }
+            let next_eff = Arc::new(crate::closure::EffectiveClosureState::new(
+                existing_eff.generation.wrapping_add(1),
+                start_rev,
+                next_table,
+                Arc::new(next_disabled),
+                Arc::new(next_patched),
+            ));
+            if self.compare_and_swap_effective_state(&expected_arc, next_eff) {
+                *merge_guard = Some(PublishedSelfHealVersion {
+                    base_revision: start_rev,
+                    sh_epoch,
+                    sh_rev,
+                });
                 return true;
             }
         }

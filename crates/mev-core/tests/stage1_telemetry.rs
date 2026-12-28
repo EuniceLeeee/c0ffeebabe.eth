@@ -743,6 +743,7 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
                     gross_profit_weth: Some(
                         if is_profit { "20000000000000000" } else { "0" }.into(),
                     ),
+                    gross_profit_negative: None,
                     gas_used: Some("210000".into()),
                     est_net_wei: Some(if is_profit { "15000000000000000" } else { "0" }.into()),
                     phase: Some(RecordedAmountPhase::Coarse),

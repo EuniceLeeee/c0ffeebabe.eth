@@ -45,13 +45,15 @@ use mev_core::evaluator::{
     UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
+use mev_core::pricing::coordinator::{L0EngineRollbackCheckpoint, L0ProbeError};
 use mev_core::pricing::{
     is_loopback_rpc_url, read_continuation_delta, read_journal_envelope, u256_to_bigint,
     BlockPricingInput, ContinuationDeltaRecord, EdgeProbeRequest, EdgeProbeResult,
-    EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient, GzipRpcConfig, L0EdgeQuoter,
-    L0PricingApplyError, L0PricingConfig, L0PricingEngine, LiveMdbxStateBackend,
-    MdbxSingleLegQuoter, OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture,
-    OverlayPublishMode, PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
+    EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient, GzipRpcConfig,
+    IncrementalPricingOutcome, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig,
+    L0PricingEngine, LiveMdbxStateBackend, MdbxSingleLegQuoter,
+    OfflineSqliteStateFixture as PricingOfflineSqliteStateFixture, OverlayPublishMode,
+    PinnedRevmExecutor, PoolStateCache, RevmSingleLegQuoter,
 };
 use mev_core::r2_overlay::probe_exec::{generate_probe_diagnostic_key, hop_diagnostic_slot};
 use mev_core::r2_overlay::{
@@ -3307,18 +3309,16 @@ fn resolve_verified_mdbx_tip_header(
             let reader = db_verify
                 .mdbx_reader()
                 .ok_or_else(|| "mdbx reader unavailable for tip verification".to_string())?;
-            if reader
-                .verify_hash_matches_tip(&tip_for_verify, rpc_hash)
-                .map_err(|e| format!("mdbx verify_hash_matches_tip error: {e}"))?
-            {
-                return Ok(true);
+            // C12.0: Never accept via unchecked height fallback (`block_number_by_hash ==
+            // persisted_block`) when MDBX tip hash disagrees with RPC hash — continue retry loop!
+            if let Some(tip_h) = tip_for_verify.tip_block_hash {
+                if tip_h != rpc_hash {
+                    return Ok(false);
+                }
             }
-            // Also accept if Reth persisted the same hash in `HeaderNumbers` and just committed
-            // a newer block during the sub-millisecond loopback RPC call.
-            Ok(reader
-                .block_number_by_hash(rpc_hash)
-                .map_err(|e| format!("mdbx block_number_by_hash error: {e}"))?
-                == Some(tip_for_verify.persisted_block))
+            reader
+                .verify_hash_matches_tip(&tip_for_verify, rpc_hash)
+                .map_err(|e| format!("mdbx verify_hash_matches_tip error: {e}"))
         })?;
         if verified {
             return Ok(hdr);
@@ -3951,6 +3951,25 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
         req: &EdgeProbeRequest,
         clock: &dyn RuntimeClock,
     ) -> Result<EdgeProbeResult, String> {
+        self.probe_edge_typed(req, clock).map_err(|e| e.to_string())
+    }
+
+    fn probe_edge_batch(
+        &self,
+        reqs: &[EdgeProbeRequest],
+        clock: &dyn RuntimeClock,
+    ) -> Vec<Result<EdgeProbeResult, String>> {
+        self.probe_edge_batch_typed(reqs, clock)
+            .into_iter()
+            .map(|res| res.map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    fn probe_edge_typed(
+        &self,
+        req: &EdgeProbeRequest,
+        clock: &dyn RuntimeClock,
+    ) -> Result<EdgeProbeResult, L0ProbeError> {
         // 1. Replay continuation delta exact playback when present for `(block_number, edge_id)`.
         if let Some(block_rows) = self.delta_rows_by_block.get(&req.block_number) {
             if let Some(row) = block_rows.get(&req.edge_id) {
@@ -3959,7 +3978,7 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
         }
 
         // 2. Live Reth MDBX quoting via `MdbxSingleLegQuoter` backed by the shared `RevmCoreInner`
-        //    (`StateDb`) strictly on `BULK_POOL` (R-29 + R-03).
+        //    (`StateDb`) strictly on `BULK_POOL` (R-29 + R-03), preserving typed `PricingStateError`.
         if self.has_mdbx {
             let block_ctx = self
                 .active_block_ctx
@@ -3982,7 +4001,7 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
                 gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
                 build_calldata: |r| self.build_calldata_for_req(r),
             };
-            return quoter.probe_edge(req, clock);
+            return quoter.probe_edge_typed(req, clock);
         }
 
         // 3. Offline SQLite fixture quoting via `RevmSingleLegQuoter` (0 Alchemy CU).
@@ -3996,7 +4015,7 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
                 gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
                 build_calldata: |r| self.build_calldata_for_req(r),
             };
-            return quoter.probe_edge(req, clock);
+            return quoter.probe_edge_typed(req, clock);
         }
 
         Ok(EdgeProbeResult {
@@ -4009,15 +4028,18 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
         })
     }
 
-    fn probe_edge_batch(
+    fn probe_edge_batch_typed(
         &self,
         reqs: &[EdgeProbeRequest],
         clock: &dyn RuntimeClock,
-    ) -> Vec<Result<EdgeProbeResult, String>> {
+    ) -> Vec<Result<EdgeProbeResult, L0ProbeError>> {
         if !self.has_mdbx || reqs.is_empty() {
-            return reqs.iter().map(|r| self.probe_edge(r, clock)).collect();
+            return reqs
+                .iter()
+                .map(|r| self.probe_edge_typed(r, clock))
+                .collect();
         }
-        let mut results: Vec<Option<Result<EdgeProbeResult, String>>> =
+        let mut results: Vec<Option<Result<EdgeProbeResult, L0ProbeError>>> =
             (0..reqs.len()).map(|_| None).collect();
         let mut by_block: BTreeMap<(u64, B256), Vec<usize>> = BTreeMap::new();
         for (i, req) in reqs.iter().enumerate() {
@@ -4059,7 +4081,7 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
                 };
                 let group_reqs: Vec<EdgeProbeRequest> =
                     indices.iter().map(|&idx| reqs[idx].clone()).collect();
-                let group_outcomes = quoter.probe_edge_batch(&group_reqs, clock);
+                let group_outcomes = quoter.probe_edge_batch_typed(&group_reqs, clock);
                 for (idx, out) in indices.into_iter().zip(group_outcomes) {
                     results[idx] = Some(out);
                 }
@@ -4068,7 +4090,13 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
 
         results
             .into_iter()
-            .map(|slot| slot.unwrap_or_else(|| Err("missing_l0_batch_probe_outcome".to_string())))
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(L0ProbeError::EdgeBusiness(
+                        "missing_l0_batch_probe_outcome".to_string(),
+                    ))
+                })
+            })
             .collect()
     }
 }
@@ -4630,6 +4658,22 @@ pub fn process_probe_diagnostic_key() -> B256 {
     *PROCESS_PROBE_DIAGNOSTIC_KEY.get_or_init(generate_probe_diagnostic_key)
 }
 
+#[derive(Debug, Clone)]
+enum PendingProbeCandidateMode {
+    ReplaceAll(BTreeMap<String, PropAmmR2ProbeSpec>),
+    Delta {
+        upserts: BTreeMap<String, PropAmmR2ProbeSpec>,
+        removals: BTreeSet<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingProbeCandidateCommit {
+    block_hash: B256,
+    graph_generation: u64,
+    mode: PendingProbeCandidateMode,
+}
+
 pub struct PropAmmR2ProbeTableManager {
     ready_rt: Arc<LoadedReadyRuntime>,
     leg_session: Arc<ReadySelectorExecutionLegSession>,
@@ -4658,7 +4702,17 @@ pub struct PropAmmR2ProbeTableManager {
     dynamic_observed_set: HashSet<String>,
     dynamic_disabled_exempt: HashSet<String>,
     edge_slot_map: BTreeMap<String, u32>,
+    /// Candidate compiled probe table for the latest processed block snapshot.
     current_specs_by_edge: BTreeMap<String, PropAmmR2ProbeSpec>,
+    /// Last actually committed probe table confirmed via `confirm_snapshot_committed` (`C12.0`).
+    /// Strictly separated from candidate `current_specs_by_edge` so superseded/discarded cutovers
+    /// NEVER desync `DeltaPatch` baselines!
+    committed_specs_by_edge: BTreeMap<String, PropAmmR2ProbeSpec>,
+    /// Pending unconfirmed candidate cutover awaiting `confirm_snapshot_committed`.
+    pending_candidate_commit: Option<PendingProbeCandidateCommit>,
+    /// Dynamic probe removals drained since the last confirmed commit (retained until commit so
+    /// a superseded cutover never drops an evicted dynamic probe removal).
+    uncommitted_dynamic_removals: BTreeSet<String>,
     /// Exact `(resolved_prefix_edge_id, resolved_amount_in)` key each currently-compiled probe was
     /// built with, enabling exact O(1) prefix-change detection without false positives from
     /// cumulative `disabled_edge_ids` / `removed_edge_ids`.
@@ -4811,6 +4865,9 @@ impl PropAmmR2ProbeTableManager {
             dynamic_disabled_exempt: HashSet::new(),
             edge_slot_map,
             current_specs_by_edge: BTreeMap::new(),
+            committed_specs_by_edge: BTreeMap::new(),
+            pending_candidate_commit: None,
+            uncommitted_dynamic_removals: BTreeSet::new(),
             compiled_key_by_edge: HashMap::new(),
             prefix_edge_by_probe_edge: HashMap::new(),
             second_prefix_edge_by_probe_edge: HashMap::new(),
@@ -5456,8 +5513,49 @@ impl PropAmmR2ProbeTableManager {
         for (eid, dep_key) in failed_keys {
             self.failed_compile_key_by_edge.insert(eid, dep_key);
         }
-        self.has_committed_baseline = true;
+        // C12.0: Record as pending candidate commit rather than prematurely advancing the
+        // committed baseline; `confirm_snapshot_committed` promotes `committed_specs_by_edge`
+        // strictly once the snapshot is actually committed into `R2OverlayCoordinator`!
+        self.pending_candidate_commit = Some(PendingProbeCandidateCommit {
+            block_hash: snapshot.block_hash,
+            graph_generation: snapshot.graph_generation,
+            mode: PendingProbeCandidateMode::ReplaceAll(self.current_specs_by_edge.clone()),
+        });
         (specs, audit)
+    }
+
+    /// Confirms that the candidate probe update produced for `(block_hash, graph_generation)` was
+    /// actually committed into `R2OverlayCoordinator` (`C12.0`).
+    ///
+    /// If the committed `(block_hash, graph_generation)` disagrees with the pending candidate
+    /// (diverged baseline), marks `has_committed_baseline = false` so the next cutover falls back
+    /// cleanly to `ProbeCommitPolicy::ReplaceAll`.
+    pub fn confirm_snapshot_committed(&mut self, block_hash: B256, graph_generation: u64) {
+        let Some(pending) = self.pending_candidate_commit.take() else {
+            return;
+        };
+        if pending.block_hash != block_hash || pending.graph_generation != graph_generation {
+            self.has_committed_baseline = false;
+            self.committed_specs_by_edge.clear();
+            self.uncommitted_dynamic_removals.clear();
+            return;
+        }
+        match pending.mode {
+            PendingProbeCandidateMode::ReplaceAll(full_map) => {
+                self.committed_specs_by_edge = full_map;
+                self.has_committed_baseline = true;
+            }
+            PendingProbeCandidateMode::Delta { upserts, removals } => {
+                for eid in removals {
+                    self.committed_specs_by_edge.remove(&eid);
+                }
+                for (eid, spec) in upserts {
+                    self.committed_specs_by_edge.insert(eid, spec);
+                }
+                self.has_committed_baseline = true;
+            }
+        }
+        self.uncommitted_dynamic_removals.clear();
     }
 
     /// Incrementally prunes disabled/removed probes and recompiles ONLY affected PropAMM R2
@@ -5465,6 +5563,11 @@ impl PropAmmR2ProbeTableManager {
     /// `(prefix_edge_id, amount_in_raw)` dependency key is unchanged, and emitting an atomic
     /// [`ProbeCommitPolicy::DeltaPatch`] (or [`ProbeCommitPolicy::ReplaceAll`] when
     /// `force_full_rebuild == true` or no baseline was committed yet — `P0-05`, `C6.2`, `U3-1` Item #6).
+    ///
+    /// C12.0: When the previous candidate cutover was superseded and discarded (never confirmed via
+    /// [`Self::confirm_snapshot_committed`]), automatically rebases `DeltaPatch` strictly against
+    /// `committed_specs_by_edge` (the last actually committed baseline) so ZERO probe updates or
+    /// removals are ever lost across superseded cutovers!
     pub fn refresh_for_snapshot_delta(
         &mut self,
         snapshot: &BlockSnapshot,
@@ -5482,10 +5585,14 @@ impl PropAmmR2ProbeTableManager {
             };
         }
 
+        let had_uncommitted_candidate = self.pending_candidate_commit.is_some();
         let changed = &snapshot.quote_overlay.changed_edge_ids;
         let removed = &snapshot.quote_overlay.removed_edge_ids;
         let disabled = &snapshot.quote_overlay.disabled_edge_ids;
-        let mut removals: BTreeSet<String> = std::mem::take(&mut self.pending_dynamic_removals);
+        let drained_dyn_removals = std::mem::take(&mut self.pending_dynamic_removals);
+        self.uncommitted_dynamic_removals
+            .extend(drained_dyn_removals.iter().cloned());
+        let mut removals: BTreeSet<String> = drained_dyn_removals;
 
         // 1. Prune removed edges unconditionally, and prune newly disabled static edges (`P0-05`),
         //    while keeping dynamically observed live overlay/PropAMM edges warm across cutovers!
@@ -5713,6 +5820,41 @@ impl PropAmmR2ProbeTableManager {
                     .or_insert_with(|| spec.clone());
             }
         }
+
+        // C12.0: If the previous candidate cutover was superseded and discarded without calling
+        // `confirm_snapshot_committed`, rebase `DeltaPatch` strictly against the last actually
+        // committed baseline (`committed_specs_by_edge`) so ZERO probe updates or removals from
+        // superseded cutovers are ever lost!
+        if had_uncommitted_candidate {
+            let mut rebased_upserts: BTreeMap<String, PropAmmR2ProbeSpec> = BTreeMap::new();
+            let mut rebased_removals: BTreeSet<String> = BTreeSet::new();
+            for (eid, cur_spec) in &self.current_specs_by_edge {
+                if self.committed_specs_by_edge.get(eid) != Some(cur_spec) {
+                    rebased_upserts.insert(eid.clone(), cur_spec.clone());
+                }
+            }
+            for eid in self.committed_specs_by_edge.keys() {
+                if !self.current_specs_by_edge.contains_key(eid) {
+                    rebased_removals.insert(eid.clone());
+                }
+            }
+            for eid in &self.uncommitted_dynamic_removals {
+                if !self.current_specs_by_edge.contains_key(eid) {
+                    rebased_removals.insert(eid.clone());
+                }
+            }
+            upserts_by_id = rebased_upserts;
+            removals = rebased_removals;
+        }
+
+        self.pending_candidate_commit = Some(PendingProbeCandidateCommit {
+            block_hash: snapshot.block_hash,
+            graph_generation: snapshot.graph_generation,
+            mode: PendingProbeCandidateMode::Delta {
+                upserts: upserts_by_id.clone(),
+                removals: removals.clone(),
+            },
+        });
 
         let failed_reasons: Vec<(String, String)> = self
             .current_failed_reasons
@@ -6317,19 +6459,32 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         //   3. If parent history cannot be restored or gap exceeds catch-up bound, perform a
         //      TRUE full fresh cold-start rebuild via `run_cold_start_multi_hop_pricing` at
         //      `req.header` (NEVER stamp a new block hash onto stale old quotes!).
+        let mut restore_checkpoint: Option<L0EngineRollbackCheckpoint> = None;
         if let Err(L0PricingApplyError::NeedsFullRebaseline(rebaseline_ctx)) =
             self.inner.engine.can_apply_incrementally(req.header)
         {
+            // C12.0: Save an engine rollback checkpoint BEFORE `restore_snapshot_for_parent` so
+            // any subsequent RPC or infra error while pricing `req.header` restores the engine
+            // (and its internal `snapshot_store`) back to the exact head before parent restore!
             if self
                 .inner
                 .engine
-                .restore_snapshot_for_parent(req.header.parent_hash)
+                .has_restorable_parent(req.header.parent_hash)
             {
-                let _ = self.telemetry.emit_live_log_line(&format!(
-                    "[searcher/l0-reorg-restore] restored canonical parent={:#x} for block={} hash={:#x}",
-                    req.header.parent_hash, req.header.number, req.header.hash
-                ));
-            } else {
+                let cp = self.inner.engine.capture_rollback_checkpoint();
+                if self
+                    .inner
+                    .engine
+                    .restore_snapshot_for_parent(req.header.parent_hash)
+                {
+                    restore_checkpoint = Some(cp);
+                    let _ = self.telemetry.emit_live_log_line(&format!(
+                        "[searcher/l0-reorg-restore] restored canonical parent={:#x} for block={} hash={:#x}",
+                        req.header.parent_hash, req.header.number, req.header.hash
+                    ));
+                }
+            }
+            if restore_checkpoint.is_none() {
                 if let Some(catchup_headers) = self.resolve_contiguous_catchup_headers(req.header)? {
                     let total_blocks = catchup_headers.len();
                     if self.entry_mode == EntryMode::Live
@@ -6496,9 +6651,17 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         }
 
         // Direct child (or in-history shallow reorg): fetch blockHash-pinned logs (fail-closed!)
-        // and apply incremental L0 update.
+        // and apply incremental L0 update, restoring `restore_checkpoint` on ANY failure!
         self.inner.quoter.set_active_header(req.header);
-        let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(req.header)?;
+        let (touch_set, amount_in_overrides) = match self.build_touch_set_for_header(req.header) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(cp) = restore_checkpoint.take() {
+                    self.inner.engine.restore_rollback_checkpoint(cp);
+                }
+                return Err(err);
+            }
+        };
         let touch_diag = (
             touch_set.direct_pools.len(),
             touch_set.direct_public_legs.len(),
@@ -6514,7 +6677,15 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         let priced_res = self.inner.price_block(req, clock);
         self.inner.touch_sets_by_block.remove(&req.header.number);
         self.inner.amount_in_overrides.clear();
-        let mut res = priced_res?;
+        let mut res = match priced_res {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(cp) = restore_checkpoint.take() {
+                    self.inner.engine.restore_rollback_checkpoint(cp);
+                }
+                return Err(err);
+            }
+        };
 
         if self.entry_mode == EntryMode::Live {
             let _ = self.telemetry.emit_live_log_line(&format!(
@@ -6529,9 +6700,230 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
             ));
         }
 
-        // P0-05: Atomically publish refreshed & pruned PropAMM R2 probe table (`ReplaceAll`).
+        // P0-05: Atomically publish refreshed & pruned PropAMM R2 probe table.
         res.commit_meta = self.build_commit_meta_for_snapshot(res.next_snapshot.as_ref(), false);
         Ok(res)
+    }
+
+    fn on_snapshot_committed(&mut self, block_hash: B256, graph_generation: u64) {
+        if let Some(ref mgr) = self.probe_manager {
+            mgr.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .confirm_snapshot_committed(block_hash, graph_generation);
+        }
+    }
+}
+
+/// Explicit 4-state convergence classification for post-cold-start live-tip catch-up (`C12.0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ColdStartConvergenceState {
+    /// Current snapshot is anchored at the exact verified live tip `(number, hash)`.
+    Converged,
+    /// Tip advanced cleanly within `MAX_L0_CATCHUP_BLOCKS`, or a transient retryable infra error
+    /// (`StaleTip` / `StateMaskingActive` / `ConcurrentMutation`) occurred — re-resolve tip,
+    /// rebuild `rev_chain` + `union_touch`, and retry up to `MAX_COLD_START_CONVERGENCE_ATTEMPTS`.
+    Retryable { reason: String },
+    /// Same-height hash divergence (`end_tip_hdr.number == cur_hdr.number && end_tip_hdr.hash !=
+    /// cur_hdr.hash`), tip height regression, or broken parent chain — MUST FAIL CLOSED and NEVER
+    /// silently break & publish a stale snapshot!
+    Reorg { reason: String },
+    /// Unrecoverable error (`BatchInfraFatal`, gap > `MAX_L0_CATCHUP_BLOCKS`, header/log fetch
+    /// failure, or exhausted retry budget) — MUST FAIL CLOSED (`return Err(...)`).
+    Fatal { reason: String },
+}
+
+const MAX_COLD_START_CONVERGENCE_ATTEMPTS: usize = 5;
+
+fn classify_cold_start_tip_relation(
+    cur_hdr: &BlockHeaderSummary,
+    end_tip_hdr: &BlockHeaderSummary,
+) -> ColdStartConvergenceState {
+    if end_tip_hdr.number == cur_hdr.number {
+        if end_tip_hdr.hash == cur_hdr.hash {
+            ColdStartConvergenceState::Converged
+        } else {
+            ColdStartConvergenceState::Reorg {
+                reason: format!(
+                    "cold_start_convergence_reorg: same-height hash change at block {} (cur={:#x} != tip={:#x})",
+                    cur_hdr.number, cur_hdr.hash, end_tip_hdr.hash
+                ),
+            }
+        }
+    } else if end_tip_hdr.number < cur_hdr.number {
+        ColdStartConvergenceState::Reorg {
+            reason: format!(
+                "cold_start_convergence_reorg: tip height regressed from {} ({:#x}) to {} ({:#x})",
+                cur_hdr.number, cur_hdr.hash, end_tip_hdr.number, end_tip_hdr.hash
+            ),
+        }
+    } else {
+        let delta_blocks = end_tip_hdr.number.saturating_sub(cur_hdr.number);
+        if delta_blocks as usize > MAX_L0_CATCHUP_BLOCKS {
+            ColdStartConvergenceState::Fatal {
+                reason: format!(
+                    "cold_start_convergence_fatal: catch-up gap {delta_blocks} exceeds MAX_L0_CATCHUP_BLOCKS ({MAX_L0_CATCHUP_BLOCKS})"
+                ),
+            }
+        } else {
+            ColdStartConvergenceState::Retryable {
+                reason: format!(
+                    "tip advanced by {delta_blocks} block(s) from {} to {}",
+                    cur_hdr.number, end_tip_hdr.number
+                ),
+            }
+        }
+    }
+}
+
+/// Drives post-cold-start live-tip convergence through an explicit 4-state machine
+/// (`Converged / Retryable / Reorg / Fatal`), failing closed on ANY reorg, fatal infra error,
+/// header/log fetch failure, unrecoverable gap, or exhausted retry budget (`C12.0`).
+#[allow(clippy::too_many_arguments)]
+fn converge_cold_start_snapshot_to_live_tip<
+    FResolve,
+    FFetchParent,
+    FBuildTouch,
+    FApplyUnion,
+    FBackoff,
+    FOnAdvance,
+>(
+    catchup_engine: &mut L0PricingEngine,
+    start_snap: Arc<BlockSnapshot>,
+    start_hdr: BlockHeaderSummary,
+    clock: &dyn RuntimeClock,
+    mut resolve_tip: FResolve,
+    mut fetch_parent_header: FFetchParent,
+    mut build_union_touch: FBuildTouch,
+    mut apply_union: FApplyUnion,
+    mut on_retry_backoff: FBackoff,
+    mut on_advance: FOnAdvance,
+) -> Result<(Arc<BlockSnapshot>, BlockHeaderSummary), String>
+where
+    FResolve: FnMut() -> Result<BlockHeaderSummary, String>,
+    FFetchParent: FnMut(B256) -> Result<BlockHeaderSummary, String>,
+    FBuildTouch: FnMut(&[BlockHeaderSummary]) -> Result<BlockTouchSet, String>,
+    FApplyUnion: FnMut(
+        &mut L0PricingEngine,
+        &[BlockHeaderSummary],
+        &BlockPricingInput,
+    ) -> Result<(IncrementalPricingOutcome, Arc<BlockSnapshot>), L0PricingApplyError>,
+    FBackoff: FnMut(usize),
+    FOnAdvance: FnMut(&BlockHeaderSummary, &BlockHeaderSummary, usize, u64),
+{
+    let mut final_snap = start_snap;
+    let mut cur_hdr = start_hdr;
+    let mut retry_attempts = 0usize;
+    let mut advance_passes = 0usize;
+
+    loop {
+        let end_tip_hdr = resolve_tip()
+            .map_err(|e| format!("cold_start_convergence_fatal: resolve live tip failed: {e}"))?;
+        match classify_cold_start_tip_relation(&cur_hdr, &end_tip_hdr) {
+            ColdStartConvergenceState::Converged => {
+                return Ok((final_snap, cur_hdr));
+            }
+            ColdStartConvergenceState::Reorg { reason }
+            | ColdStartConvergenceState::Fatal { reason } => {
+                return Err(reason);
+            }
+            ColdStartConvergenceState::Retryable { .. } => {}
+        }
+
+        if advance_passes >= MAX_COLD_START_CONVERGENCE_ATTEMPTS {
+            return Err(format!(
+                "cold_start_convergence_fatal: failed to converge to live tip after {advance_passes} advance pass(es) (cur={}/{:#x}, tip={}/{:#x})",
+                cur_hdr.number, cur_hdr.hash, end_tip_hdr.number, end_tip_hdr.hash
+            ));
+        }
+
+        let delta_blocks = end_tip_hdr.number.saturating_sub(cur_hdr.number);
+        let cu_t0 = clock.now_unix_ms();
+        let mut rev_chain: Vec<BlockHeaderSummary> = Vec::with_capacity(delta_blocks as usize);
+        let mut cursor = end_tip_hdr.clone();
+        rev_chain.push(cursor.clone());
+        while cursor.number > cur_hdr.number + 1 {
+            let parent = fetch_parent_header(cursor.parent_hash).map_err(|e| {
+                format!(
+                    "cold_start_convergence_fatal: parent header fetch failed for block {} ({:#x}): {e}",
+                    cursor.number.saturating_sub(1),
+                    cursor.parent_hash
+                )
+            })?;
+            if parent.number.checked_add(1) != Some(cursor.number) {
+                return Err(format!(
+                    "cold_start_convergence_fatal: parent header number discontinuity parent={} child={}",
+                    parent.number, cursor.number
+                ));
+            }
+            rev_chain.push(parent.clone());
+            cursor = parent;
+        }
+        rev_chain.reverse();
+        if rev_chain.first().map(|h| h.parent_hash) != Some(cur_hdr.hash) {
+            return Err(format!(
+                "cold_start_convergence_reorg: catch-up parent chain mismatch at block {} (expected parent={:#x}, got={:?})",
+                rev_chain[0].number,
+                cur_hdr.hash,
+                rev_chain.first().map(|h| h.parent_hash)
+            ));
+        }
+
+        let union_touch = build_union_touch(&rev_chain).map_err(|e| {
+            format!(
+                "cold_start_convergence_fatal: build union touch failed for blocks {}..={}: {e}",
+                rev_chain[0].number, end_tip_hdr.number
+            )
+        })?;
+        let union_input = BlockPricingInput {
+            header: end_tip_hdr.clone(),
+            next_base_fee_wei: compute_next_base_fee_from_header(&end_tip_hdr),
+            touch_set: union_touch,
+            force_refresh_keys: Vec::new(),
+            disabled_edge_ids: BTreeSet::new(),
+            amount_in_overrides: BTreeMap::new(),
+        };
+
+        match apply_union(catchup_engine, &rev_chain, &union_input) {
+            Ok((cu_outcome, next_snap)) => {
+                let cu_elapsed_ms = clock.now_unix_ms().saturating_sub(cu_t0);
+                on_advance(
+                    &cur_hdr,
+                    &end_tip_hdr,
+                    cu_outcome.repriced_edge_count,
+                    cu_elapsed_ms,
+                );
+                final_snap = next_snap;
+                cur_hdr = end_tip_hdr;
+                advance_passes += 1;
+            }
+            Err(L0PricingApplyError::BatchInfraRetryable { edge_id, source }) => {
+                retry_attempts += 1;
+                if retry_attempts >= MAX_COLD_START_CONVERGENCE_ATTEMPTS {
+                    return Err(format!(
+                        "cold_start_convergence_fatal: retryable infra retries exhausted ({retry_attempts}/{MAX_COLD_START_CONVERGENCE_ATTEMPTS}) on {edge_id}: {source}"
+                    ));
+                }
+                // Engine state & `cur_hdr` / `final_snap` remain 100% intact after atomic rollback;
+                // back off briefly, re-resolve tip, rebuild `rev_chain` + `union_touch`, and retry!
+                on_retry_backoff(retry_attempts);
+            }
+            Err(L0PricingApplyError::BatchInfraFatal { edge_id, source }) => {
+                return Err(format!(
+                    "cold_start_convergence_fatal: revm_infra_error: fatal infra error on {edge_id}: {source}"
+                ));
+            }
+            Err(L0PricingApplyError::NeedsFullRebaseline(ctx)) => {
+                return Err(format!(
+                    "cold_start_convergence_reorg: union catch-up lost continuity: {}",
+                    ctx.reason
+                ));
+            }
+            Err(L0PricingApplyError::Other(msg)) => {
+                return Err(format!(
+                    "cold_start_convergence_fatal: post-cold-start live catch-up failed: {msg}"
+                ));
+            }
+        }
     }
 }
 
@@ -6843,11 +7235,14 @@ fn seed_initial_quote_overlay(
             cold_elapsed_ms
         ));
 
-        // Post-cold-start live-tip convergence: during the ~15-40s full-graph cold start, live
+        // Post-cold-start live-tip convergence (`C12.0` explicit 4-state convergence machine:
+        // `Converged / Retryable / Reorg / Fatal`): during the ~15-40s full-graph cold start, live
         // Ethereum mainnet advances by ~1-4 blocks. Walk the canonical chain from `start_tip` to
         // Reth's current persisted MDBX tip, union blockHash-pinned `eth_getLogs` touches across
-        // those elapsed blocks, and reprice ONLY that small union once at `end_tip_hdr` (< 1s)
-        // so `boot.snapshots` starts anchored cleanly at the LIVE persisted tip!
+        // those elapsed blocks, and reprice ONLY that small union strictly pinned to
+        // `end_tip_hdr.hash` (NEVER `.with_cold_start_tip_following()`!). Fails closed on reorg,
+        // fatal infra error, header/log fetch error, or exhausted retries — NEVER silently breaks
+        // and publishes an unconverged or stale snapshot!
         let mut final_snap = start_snap;
         if let Some(rpc_url) = cfg.rpc_url.as_deref() {
             if assert_loopback_l0_rpc_url(rpc_url).is_ok() {
@@ -6859,127 +7254,105 @@ fn seed_initial_quote_overlay(
                     Arc::clone(&final_snap),
                     pricing_state_keys.clone(),
                 );
-                let mut cur_hdr = tip_hdr.clone();
-                for _pass in 0..3usize {
-                    let end_tip_hdr = resolve_verified_mdbx_tip_header(
-                        &state_db,
-                        Some(rpc_url),
-                        boot.clock.now_unix_ms() / 1_000,
-                    )?;
-                    if end_tip_hdr.number <= cur_hdr.number {
-                        break;
-                    }
-                    let delta_blocks = end_tip_hdr.number.saturating_sub(cur_hdr.number);
-                    if delta_blocks as usize > MAX_L0_CATCHUP_BLOCKS {
-                        break;
-                    }
-                    let cu_t0 = boot.clock.now_unix_ms();
-                    let mut rev_chain: Vec<BlockHeaderSummary> = Vec::with_capacity(delta_blocks as usize);
-                    let mut cursor = end_tip_hdr.clone();
-                    rev_chain.push(cursor.clone());
-                    let mut chain_ok = true;
-                    while cursor.number > cur_hdr.number + 1 {
-                        match fetch_block_header_by_hash_loopback_rpc(&rpc, cursor.parent_hash) {
-                            Ok(parent) if parent.number + 1 == cursor.number => {
-                                rev_chain.push(parent.clone());
-                                cursor = parent;
-                            }
-                            _ => {
-                                chain_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !chain_ok {
-                        break;
-                    }
-                    rev_chain.reverse();
-                    if rev_chain.first().map(|h| h.parent_hash) != Some(cur_hdr.hash) {
-                        break;
-                    }
-                    let mut union_touch = BlockTouchSet::default();
-                    for hdr in &rev_chain {
-                        state_db.register_canonical_block_hash(hdr.number, hdr.hash);
-                        if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
-                            state_db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
-                        }
-                        let raw_logs = fetch_block_logs_loopback_rpc(&rpc, hdr.hash)?;
-                        let matched = ready_rt.touch_index.match_block_logs_canonical_l0(&raw_logs, None);
-                        let claim_targets =
-                            extract_claim_target_addresses(&matched.claim_touched, ready_rt);
-                        union_touch.extend_from(&BlockTouchSet::from_match_result(
-                            &matched,
-                            claim_targets,
-                        ));
-                    }
-                    let end_ts = if end_tip_hdr.timestamp_sec > 0 {
-                        end_tip_hdr.timestamp_sec
-                    } else {
-                        boot.clock.now_unix_ms() / 1_000
-                    };
-                    let end_ctx = RevmBlockContext {
-                        number: end_tip_hdr.number,
-                        timestamp: end_ts,
-                        gas_limit: end_tip_hdr.gas_limit.max(30_000_000),
-                        basefee: u64::try_from(end_tip_hdr.base_fee_per_gas_wei)
-                            .unwrap_or(10_000_000_000),
-                        coinbase: Address::ZERO,
-                        prevrandao: B256::ZERO,
-                        spec_id: RevmBlockContext::mainnet_spec_for_timestamp(end_ts),
-                    };
-                    let catchup_quoter = MdbxSingleLegQuoter {
-                        backend: LiveMdbxStateBackend::new(
-                            Arc::clone(shared_revm.revm_core.state_db()),
-                            end_tip_hdr.number,
-                            end_tip_hdr.hash,
+                let (converged_snap, _converged_hdr) = converge_cold_start_snapshot_to_live_tip(
+                    &mut catchup_engine,
+                    final_snap,
+                    tip_hdr.clone(),
+                    boot.clock.as_ref(),
+                    || {
+                        resolve_verified_mdbx_tip_header(
+                            &state_db,
+                            Some(rpc_url),
+                            boot.clock.now_unix_ms() / 1_000,
                         )
-                        .with_cold_start_tip_following()
-                        .with_pool_state_cache(Arc::clone(&shared_pool_cache)),
-                        block_ctx: end_ctx,
-                        executor: boot.safety_config.executor_address,
-                        gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
-                        build_calldata: |r| {
-                            let meta = meta_by_id
-                                .get(&r.edge_id)
-                                .ok_or_else(|| format!("missing edge meta {}", r.edge_id))?;
-                            compile_edge_subscript_calldata(
-                                catalog,
-                                meta,
-                                &ready_rt.topology.program_bindings,
-                                &leg_cache,
-                                boot.safety_config.executor_address,
-                                r,
+                    },
+                    |parent_hash| fetch_block_header_by_hash_loopback_rpc(&rpc, parent_hash),
+                    |rev_chain| {
+                        let mut union_touch = BlockTouchSet::default();
+                        for hdr in rev_chain {
+                            state_db.register_canonical_block_hash(hdr.number, hdr.hash);
+                            if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
+                                state_db
+                                    .register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
+                            }
+                            let raw_logs = fetch_block_logs_loopback_rpc(&rpc, hdr.hash)?;
+                            let matched = ready_rt
+                                .touch_index
+                                .match_block_logs_canonical_l0(&raw_logs, None);
+                            let claim_targets =
+                                extract_claim_target_addresses(&matched.claim_touched, ready_rt);
+                            union_touch.extend_from(&BlockTouchSet::from_match_result(
+                                &matched,
+                                claim_targets,
+                            ));
+                        }
+                        Ok(union_touch)
+                    },
+                    |engine, rev_chain, union_input| {
+                        let end_tip_hdr = &union_input.header;
+                        let end_ts = if end_tip_hdr.timestamp_sec > 0 {
+                            end_tip_hdr.timestamp_sec
+                        } else {
+                            boot.clock.now_unix_ms() / 1_000
+                        };
+                        let end_ctx = RevmBlockContext {
+                            number: end_tip_hdr.number,
+                            timestamp: end_ts,
+                            gas_limit: end_tip_hdr.gas_limit.max(30_000_000),
+                            basefee: u64::try_from(end_tip_hdr.base_fee_per_gas_wei)
+                                .unwrap_or(10_000_000_000),
+                            coinbase: Address::ZERO,
+                            prevrandao: B256::ZERO,
+                            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(end_ts),
+                        };
+                        // C12.0: Strictly pinned to `end_tip_hdr.hash` (ZERO tip-following)!
+                        let catchup_quoter = MdbxSingleLegQuoter {
+                            backend: LiveMdbxStateBackend::new(
+                                Arc::clone(shared_revm.revm_core.state_db()),
+                                end_tip_hdr.number,
+                                end_tip_hdr.hash,
                             )
-                        },
-                    };
-                    let union_input = BlockPricingInput {
-                        header: end_tip_hdr.clone(),
-                        next_base_fee_wei: compute_next_base_fee_from_header(&end_tip_hdr),
-                        touch_set: union_touch,
-                        force_refresh_keys: Vec::new(),
-                        disabled_edge_ids: BTreeSet::new(),
-                        amount_in_overrides: BTreeMap::new(),
-                    };
-                    let (cu_outcome, next_snap) = catchup_engine
-                        .apply_live_union_catchup_block(
-                            &rev_chain,
-                            &union_input,
+                            .with_pool_state_cache(Arc::clone(&shared_pool_cache)),
+                            block_ctx: end_ctx,
+                            executor: boot.safety_config.executor_address,
+                            gas_limit: Some(DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP),
+                            build_calldata: |r| {
+                                let meta = meta_by_id
+                                    .get(&r.edge_id)
+                                    .ok_or_else(|| format!("missing edge meta {}", r.edge_id))?;
+                                compile_edge_subscript_calldata(
+                                    catalog,
+                                    meta,
+                                    &ready_rt.topology.program_bindings,
+                                    &leg_cache,
+                                    boot.safety_config.executor_address,
+                                    r,
+                                )
+                            },
+                        };
+                        engine.apply_live_union_catchup_block(
+                            rev_chain,
+                            union_input,
                             &catchup_quoter,
                             boot.clock.as_ref(),
                         )
-                        .map_err(|e| format!("post-cold-start live catch-up failed: {e}"))?;
-                    let cu_elapsed_ms = boot.clock.now_unix_ms().saturating_sub(cu_t0);
-                    let _ = boot.telemetry.emit_live_log_line(&format!(
-                        "[searcher/l0-cold-start-catchup] fromBlock={} toBlock={} deltaBlocks={} repricedEdges={} elapsedMs={}",
-                        cur_hdr.number,
-                        end_tip_hdr.number,
-                        delta_blocks,
-                        cu_outcome.repriced_edge_count,
-                        cu_elapsed_ms
-                    ));
-                    final_snap = next_snap;
-                    cur_hdr = end_tip_hdr;
-                }
+                    },
+                    |attempt| {
+                        std::thread::sleep(Duration::from_millis(25 * (attempt as u64)));
+                    },
+                    |from_hdr, to_hdr, repriced_edges, elapsed_ms| {
+                        let delta_blocks = to_hdr.number.saturating_sub(from_hdr.number);
+                        let _ = boot.telemetry.emit_live_log_line(&format!(
+                            "[searcher/l0-cold-start-catchup] fromBlock={} toBlock={} deltaBlocks={} repricedEdges={} elapsedMs={}",
+                            from_hdr.number,
+                            to_hdr.number,
+                            delta_blocks,
+                            repriced_edges,
+                            elapsed_ms
+                        ));
+                    },
+                )?;
+                final_snap = converged_snap;
             }
         }
 
@@ -7022,6 +7395,12 @@ fn build_production_block_pricer(
     let has_quoter = shared_revm.has_mdbx || shared_revm.sqlite_fixture_path.is_some();
 
     if !has_topology && !has_continuation && !has_quoter {
+        if cfg.entry_mode == EntryMode::Live {
+            return Err(
+                "fail-closed (C12.0): EntryMode::Live requires topology, continuation, or MDBX/SQLite quoter — refusing ZeroCopyOverlayCarryPricer fallback"
+                    .to_string(),
+            );
+        }
         return Ok(Box::new(ZeroCopyOverlayCarryPricer));
     }
 
@@ -7131,9 +7510,11 @@ pub fn compile_and_register_prop_amm_r2_probes(
     );
     let (specs, compile_audit) = mgr.build_initial_specs(snapshot);
     if specs.is_empty() {
+        mgr.confirm_snapshot_committed(snapshot.block_hash, snapshot.graph_generation);
         return (mgr, compile_audit);
     }
     let reg_audit = r2_overlay.register_probes(&specs);
+    mgr.confirm_snapshot_committed(snapshot.block_hash, snapshot.graph_generation);
     let combined = R2ProbeRegistrationAudit {
         target_edges: compile_audit.target_edges,
         succeeded_edges: reg_audit.succeeded_edges,
@@ -7359,14 +7740,10 @@ fn build_production_opportunity_evaluator_with_shared(
         // `boot.safety_config.min_owner_eth_balance_wei` stays strictly the minimum balance floor!
         wallet_balance_wei: None,
         funding_tokens,
-        // Live mode retains strictly 1 active 178k-edge `UnifiedEnumTable` (~530 MB), dropping the
-        // previous block's table BEFORE allocating the next block so steady-state RAM stays flat
-        // well under `MemoryMax=24G` across 103+ / infinite mainnet blocks.
-        max_cached_enum_tables: if cfg.entry_mode == EntryMode::Live {
-            1
-        } else {
-            2
-        },
+        // C12.0 zero-dual-track: retain strictly 1 active 178k-edge `UnifiedEnumTable` (~530 MB)
+        // uniformly across Live, Replay, and Accept so offline tests exercise the exact same
+        // single-table eviction path as Live while keeping steady-state RAM flat under 24G!
+        max_cached_enum_tables: 1,
         ..UnifiedEvaluatorConfig::default()
     };
 
@@ -12718,5 +13095,879 @@ mod tests {
         assert!(!usdt_both_has_q);
         assert_eq!(usdt_both_unq.edge_id, univ3_weth_usdt_eid);
         assert_eq!(usdt_both_unq_out, U256::ZERO);
+    }
+
+    #[test]
+    fn c12_0_superseded_cutover_delta_patch_rebases() {
+        use mev_core::pricing::PricingStateError;
+
+        let venues_dir = selector_native_venues_dir();
+        let mut base_rt =
+            (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool_x = Address::repeat_byte(0x71);
+        let pool_y = Address::repeat_byte(0x72);
+        let probe_x = "edge:propamm:c12-probe-x".to_string();
+        let probe_y = "edge:propamm:c12-probe-y".to_string();
+
+        let mk_pair = |eid: &str, pool: Address| {
+            let ik = format!("0x9908fc8b:{pool:#x}:{weth:#x}:{usdc:#x}");
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: ik.clone(),
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby: true,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: "0x9908fc8b".to_string(),
+                adapter_id: "selector-native-0x9908fc8b".to_string(),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: weth,
+                token_out: usdc,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: ik,
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby: true,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{usdc:#x}")),
+                    ("descriptor.token1".to_string(), format!("{weth:#x}")),
+                ],
+            };
+            (stat, meta)
+        };
+
+        let mut static_edges = base_rt.topology.static_topology.edges.clone();
+        for (stat, meta) in [mk_pair(&probe_x, pool_x), mk_pair(&probe_y, pool_y)] {
+            static_edges.push(stat);
+            base_rt.topology.edge_meta.push(meta);
+        }
+        base_rt.topology.standby_edge_keys.insert(probe_x.clone());
+        base_rt.topology.standby_edge_keys.insert(probe_y.clone());
+        base_rt.topology.static_topology = StaticTopology::build(
+            1,
+            "c12-0-superseded-deltapatch-fp",
+            B256::repeat_byte(0x77),
+            static_edges,
+        );
+        let ready_rt = Arc::new(base_rt);
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let exec: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        let v1_amt = U256::from(20_000_000_000_000_000u128); // 0.02 WETH
+        let v2_amt = U256::from(50_000_000_000_000_000u128); // 0.05 WETH
+
+        let mk_snap = |blk: u64,
+                       bh: B256,
+                       ph: B256,
+                       epoch: u64,
+                       gen: u64,
+                       quotes: BTreeMap<String, EdgeQuoteEntry>,
+                       changed: BTreeSet<String>,
+                       removed: BTreeSet<String>,
+                       disabled: BTreeSet<String>| {
+            Arc::new(BlockSnapshot {
+                execution_epoch: epoch,
+                graph_generation: gen,
+                block_number: blk,
+                block_hash: bh,
+                parent_hash: ph,
+                timestamp_sec: 1_798_200_000 + blk * 12,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&ready_rt.topology.static_topology),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: blk,
+                    block_hash: bh,
+                    quotes: ShardedQuoteMap::from_btree_map(&quotes),
+                    changed_edge_ids: changed,
+                    removed_edge_ids: removed,
+                    disabled_edge_ids: disabled,
+                    ..QuoteOverlay::default()
+                }),
+            })
+        };
+
+        // Block N (100): commit `probe X = v1`, `probe Y = v1`.
+        let h100 = B256::repeat_byte(0x10);
+        let snap100 = mk_snap(
+            100,
+            h100,
+            B256::ZERO,
+            1,
+            1,
+            BTreeMap::from([
+                (
+                    probe_x.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: v1_amt,
+                        amount_out_raw: U256::from(50_000_000u64),
+                    },
+                ),
+                (
+                    probe_y.clone(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: v1_amt,
+                        amount_out_raw: U256::from(50_000_000u64),
+                    },
+                ),
+            ]),
+            BTreeSet::from([probe_x.clone(), probe_y.clone()]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(
+            Arc::clone(&snap100),
+        ))));
+        let (mgr, init_audit) = compile_and_register_prop_amm_r2_probes(
+            &r2,
+            &ready_rt,
+            &leg_session,
+            &snap100,
+            exec,
+            owner,
+            v1_amt,
+        );
+        assert!(init_audit.succeeded_edges >= 2);
+        assert_eq!(
+            r2.current_committed_bundle()
+                .registered_probes
+                .get(&probe_x)
+                .map(|p| p.validated.expected_funding_amount),
+            Some(v1_amt)
+        );
+        assert!(r2.current_committed_bundle().registered_probes.contains_key(&probe_y));
+
+        // Wire into a real `ProductionBlockPricer` so we also verify `BlockHeadPricer::on_snapshot_committed`!
+        let probe_mgr_arc = Arc::new(Mutex::new(mgr));
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c12_0_superseded_delta_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_200_500_000));
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c12-0-superseded".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+
+        struct DummyHeaderQuoter;
+        impl L0EdgeQuoter for DummyHeaderQuoter {
+            fn probe_edge(
+                &self,
+                _req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Err(PricingStateError::MdbxUnavailable("unused".to_string()).to_string())
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for DummyHeaderQuoter {}
+
+        let l0_cfg = L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        };
+        let engine = L0PricingEngine::new(
+            l0_cfg.clone(),
+            "c12-0-superseded-cont".to_string(),
+            B256::repeat_byte(0x78),
+            Arc::clone(&snap100),
+            BTreeMap::new(),
+        );
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Replay,
+            inner: L0EngineBlockPricer::new(engine, DummyHeaderQuoter),
+            l0_config: l0_cfg,
+            ready_runtime: Some(Arc::clone(&ready_rt)),
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            probe_manager: Some(Arc::clone(&probe_mgr_arc)),
+            telemetry,
+        };
+
+        // Cutover N+1 (block 101): `probe X` updates `v1 -> v2`, `probe Y` is removed.
+        // Generate `CommitSnapshotMeta` for N+1 and DISCARD IT without committing to `r2` and
+        // WITHOUT calling `pricer.on_snapshot_committed(...)`!
+        let h101 = B256::repeat_byte(0x11);
+        let snap101 = mk_snap(
+            101,
+            h101,
+            h100,
+            2,
+            2,
+            BTreeMap::from([(
+                probe_x.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: v2_amt,
+                    amount_out_raw: U256::from(125_000_000u64),
+                },
+            )]),
+            BTreeSet::from([probe_x.clone()]),
+            BTreeSet::from([probe_y.clone()]),
+            BTreeSet::from([probe_y.clone()]),
+        );
+        let _discarded_meta_101 = pricer.build_commit_meta_for_snapshot(snap101.as_ref(), false);
+        // `r2` STILL holds block N (`probe X = v1`, `probe Y` present)!
+        assert_eq!(
+            r2.current_committed_bundle()
+                .registered_probes
+                .get(&probe_x)
+                .map(|p| p.validated.expected_funding_amount),
+            Some(v1_amt)
+        );
+        assert!(r2.current_committed_bundle().registered_probes.contains_key(&probe_y));
+
+        // Cutover N+2 (block 102): `probe X` did NOT change from N+1 (`changed_edge_ids` empty!),
+        // and `probe Y` is NOT in `snap102.removed_edge_ids` (only still disabled from N+1).
+        let h102 = B256::repeat_byte(0x12);
+        let hdr102 = BlockHeaderSummary {
+            number: 102,
+            hash: h102,
+            parent_hash: h101,
+            timestamp_sec: 1_798_200_000 + 102 * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(102),
+        };
+        let t102 = r2.on_new_head(&hdr102, clock.as_ref());
+        let snap102 = mk_snap(
+            102,
+            h102,
+            h101,
+            t102.execution_epoch,
+            3,
+            BTreeMap::from([(
+                probe_x.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: v2_amt,
+                    amount_out_raw: U256::from(125_000_000u64),
+                },
+            )]),
+            BTreeSet::new(), // X did NOT change between N+1 and N+2!
+            BTreeSet::new(), // Y not in N+2 removed_edge_ids!
+            BTreeSet::from([probe_y.clone()]),
+        );
+        let meta102 = pricer.build_commit_meta_for_snapshot(snap102.as_ref(), false);
+        match &meta102.probe_commit_policy {
+            Some(ProbeCommitPolicy::DeltaPatch { upserts, removals }) => {
+                let x_spec = upserts
+                    .iter()
+                    .find(|s| s.edge_id == probe_x)
+                    .expect("N+2 rebased DeltaPatch MUST include probe X = v2!");
+                assert_eq!(x_spec.amount_in_raw, v2_amt.to_string());
+                assert!(
+                    removals.contains(&probe_y),
+                    "N+2 rebased DeltaPatch MUST remove probe Y dropped during discarded N+1!"
+                );
+            }
+            Some(ProbeCommitPolicy::ReplaceAll) => {
+                let x_spec = meta102
+                    .prop_amm_r2_probes
+                    .iter()
+                    .find(|s| s.edge_id == probe_x)
+                    .expect("ReplaceAll fallback must include probe X = v2");
+                assert_eq!(x_spec.amount_in_raw, v2_amt.to_string());
+                assert!(!meta102
+                    .prop_amm_r2_probes
+                    .iter()
+                    .any(|s| s.edge_id == probe_y));
+            }
+            other => panic!("unexpected probe_commit_policy: {other:?}"),
+        }
+
+        // Commit N+2 into `r2` and confirm via `BlockHeadPricer::on_snapshot_committed`!
+        r2.commit_block_snapshot(Arc::clone(&snap102), meta102)
+            .expect("commit N+2");
+        pricer.on_snapshot_committed(snap102.block_hash, snap102.graph_generation);
+
+        let bundle102 = r2.current_committed_bundle();
+        assert_eq!(
+            bundle102
+                .registered_probes
+                .get(&probe_x)
+                .map(|p| p.validated.expected_funding_amount),
+            Some(v2_amt),
+            "committed bundle N+2 MUST have probe X = v2!"
+        );
+        assert!(
+            !bundle102.registered_probes.contains_key(&probe_y),
+            "committed bundle N+2 MUST NOT retain probe Y removed during superseded N+1!"
+        );
+
+        // Cutover N+3 (block 103, no changes): now that N+2 was confirmed, DeltaPatch MUST be empty!
+        let h103 = B256::repeat_byte(0x13);
+        let snap103 = mk_snap(
+            103,
+            h103,
+            h102,
+            t102.execution_epoch + 1,
+            4,
+            BTreeMap::from([(
+                probe_x.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: v2_amt,
+                    amount_out_raw: U256::from(125_000_000u64),
+                },
+            )]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from([probe_y.clone()]),
+        );
+        let meta103 = pricer.build_commit_meta_for_snapshot(snap103.as_ref(), false);
+        assert_eq!(
+            meta103.probe_commit_policy,
+            Some(ProbeCommitPolicy::DeltaPatch {
+                upserts: Vec::new(),
+                removals: Vec::new(),
+            }),
+            "after N+2 commit confirmation, unchanged N+3 must emit empty DeltaPatch"
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c12_0_cold_start_same_height_reorg_cannot_publish() {
+        use mev_core::pricing::PricingStateError;
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool1 = Address::repeat_byte(0x81);
+        let topo = StaticTopology::build(
+            1,
+            "c12-0-cold-start-conv",
+            B256::repeat_byte(0x88),
+            vec![StaticEdgeRecord {
+                edge_id: "weth-usdc".to_string(),
+                pool_address: pool1,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: format!("{pool1:#x}"),
+                state_resource_key: format!("{pool1:#x}"),
+                conflict_resources: vec![format!("{pool1:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            }],
+        );
+        let mk_hdr = |num: u64, h: u8, p: u8| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(h),
+            parent_hash: B256::repeat_byte(p),
+            timestamp_sec: 1_798_200_000 + num * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(num),
+        };
+        let hdr100_a = mk_hdr(100, 0x10, 0x09);
+        let hdr100_reorg = mk_hdr(100, 0x99, 0x09);
+        let hdr101 = mk_hdr(101, 0x11, 0x10);
+        let hdr102 = mk_hdr(102, 0x12, 0x11);
+
+        // 1. Direct state-machine classification: same-height hash change MUST be `Reorg`!
+        assert_eq!(
+            classify_cold_start_tip_relation(&hdr100_a, &hdr100_a),
+            ColdStartConvergenceState::Converged
+        );
+        assert!(matches!(
+            classify_cold_start_tip_relation(&hdr100_a, &hdr100_reorg),
+            ColdStartConvergenceState::Reorg { .. }
+        ));
+        assert!(matches!(
+            classify_cold_start_tip_relation(&hdr101, &hdr100_a),
+            ColdStartConvergenceState::Reorg { .. }
+        ));
+        assert!(matches!(
+            classify_cold_start_tip_relation(&hdr100_a, &hdr101),
+            ColdStartConvergenceState::Retryable { .. }
+        ));
+
+        let start_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: hdr100_a.hash,
+            parent_hash: hdr100_a.parent_hash,
+            timestamp_sec: hdr100_a.timestamp_sec,
+            base_fee_per_gas_wei: hdr100_a.base_fee_per_gas_wei,
+            next_base_fee_wei: hdr100_a.base_fee_per_gas_wei,
+            gas_limit: hdr100_a.gas_limit,
+            gas_used: hdr100_a.gas_used,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 100,
+                block_hash: hdr100_a.hash,
+                quotes: ShardedQuoteMap::from_btree_map(&BTreeMap::from([(
+                    "weth-usdc".to_string(),
+                    EdgeQuoteEntry {
+                        amount_in_raw: U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI),
+                        amount_out_raw: U256::from(50_000_000u64),
+                    },
+                )])),
+                ..QuoteOverlay::default()
+            }),
+        });
+        let clock = mev_contracts::VirtualClock::new(1_798_200_500_000);
+        let l0_cfg = L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        };
+
+        // 2. Same-height reorg during convergence MUST fail closed (`Err`), NEVER silently break
+        //    and publish the stale `start_snap`!
+        let mut engine_reorg = L0PricingEngine::new(
+            l0_cfg.clone(),
+            "c12-0-conv-reorg".to_string(),
+            B256::repeat_byte(0x89),
+            Arc::clone(&start_snap),
+            BTreeMap::new(),
+        );
+        let reorg_err = converge_cold_start_snapshot_to_live_tip(
+            &mut engine_reorg,
+            Arc::clone(&start_snap),
+            hdr100_a.clone(),
+            &clock,
+            || Ok(hdr100_reorg.clone()),
+            |_| unreachable!("must fail before parent walk"),
+            |_| unreachable!("must fail before touch build"),
+            |_, _, _| unreachable!("must fail before union apply"),
+            |_| {},
+            |_, _, _, _| {},
+        )
+        .expect_err("same-height hash change MUST fail closed as Reorg, never publish stale snap");
+        assert!(
+            reorg_err.contains("cold_start_convergence_reorg"),
+            "unexpected error: {reorg_err}"
+        );
+
+        // 3. `BatchInfraFatal` (`ThreadDisciplineViolation`) MUST fail closed immediately on
+        //    attempt 1 with ZERO retries!
+        let mut engine_fatal = L0PricingEngine::new(
+            l0_cfg.clone(),
+            "c12-0-conv-fatal".to_string(),
+            B256::repeat_byte(0x8a),
+            Arc::clone(&start_snap),
+            BTreeMap::new(),
+        );
+        let mut fatal_calls = 0usize;
+        let mut fatal_backoffs = 0usize;
+        let fatal_err = converge_cold_start_snapshot_to_live_tip(
+            &mut engine_fatal,
+            Arc::clone(&start_snap),
+            hdr100_a.clone(),
+            &clock,
+            || Ok(hdr101.clone()),
+            |_| unreachable!(),
+            |_| Ok(BlockTouchSet::default()),
+            |_, _, _| {
+                fatal_calls += 1;
+                Err(L0PricingApplyError::BatchInfraFatal {
+                    edge_id: "weth-usdc".to_string(),
+                    source: PricingStateError::ThreadDisciplineViolation(
+                        "MdbxThreadPolicy::StrictPoolOnly".to_string(),
+                    ),
+                })
+            },
+            |_| {
+                fatal_backoffs += 1;
+            },
+            |_, _, _, _| {},
+        )
+        .expect_err("BatchInfraFatal MUST fail closed immediately");
+        assert_eq!(fatal_calls, 1, "fatal infra must NEVER retry");
+        assert_eq!(fatal_backoffs, 0, "fatal infra must NEVER back off/retry");
+        assert!(fatal_err.contains("cold_start_convergence_fatal"));
+
+        // 4. `BatchInfraRetryable` (`StaleTip`) retries cleanly with re-resolved tip (101 -> 102)
+        //    and converges once MDBX catches up!
+        let mut engine_retry = L0PricingEngine::new(
+            l0_cfg,
+            "c12-0-conv-retry".to_string(),
+            B256::repeat_byte(0x8b),
+            Arc::clone(&start_snap),
+            BTreeMap::new(),
+        );
+        let mut tip_calls = 0usize;
+        let mut apply_calls = 0usize;
+        let mut backoffs = 0usize;
+        struct HealthyQuoter;
+        impl L0EdgeQuoter for HealthyQuoter {
+            fn probe_edge(
+                &self,
+                req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(U256::from(61_000_000u64)),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                })
+            }
+        }
+        let (converged_snap, converged_hdr) = converge_cold_start_snapshot_to_live_tip(
+            &mut engine_retry,
+            Arc::clone(&start_snap),
+            hdr100_a,
+            &clock,
+            || {
+                tip_calls += 1;
+                if tip_calls == 1 {
+                    Ok(hdr101.clone())
+                } else {
+                    Ok(hdr102.clone())
+                }
+            },
+            |parent_hash| {
+                assert_eq!(parent_hash, hdr101.hash);
+                Ok(hdr101.clone())
+            },
+            |_| {
+                Ok(BlockTouchSet {
+                    direct_public_legs: BTreeSet::from(["weth-usdc".to_string()]),
+                    ..BlockTouchSet::default()
+                })
+            },
+            |eng, rev_chain, union_input| {
+                apply_calls += 1;
+                if apply_calls == 1 {
+                    Err(L0PricingApplyError::BatchInfraRetryable {
+                        edge_id: "weth-usdc".to_string(),
+                        source: PricingStateError::StaleTip {
+                            requested_hash: hdr101.hash,
+                            mdbx_persisted_block: 102,
+                            tip_delta_head: None,
+                        },
+                    })
+                } else {
+                    eng.apply_live_union_catchup_block(rev_chain, union_input, &HealthyQuoter, &clock)
+                }
+            },
+            |_| {
+                backoffs += 1;
+            },
+            |_, _, _, _| {},
+        )
+        .expect("retryable StaleTip must recover and converge to tip 102");
+        assert_eq!(backoffs, 1);
+        assert_eq!(apply_calls, 2);
+        assert_eq!(converged_hdr.number, 102);
+        assert_eq!(converged_snap.block_hash, hdr102.hash);
+        assert_eq!(
+            converged_snap
+                .quote_overlay
+                .quotes
+                .get("weth-usdc")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(61_000_000u64))
+        );
+    }
+
+    #[test]
+    fn c12_0_production_pricer_restore_parent_infra_failure_preserves_head() {
+        use mev_contracts::ForceRefreshSnapshot;
+        use mev_core::pricing::PricingStateError;
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool1 = Address::repeat_byte(0x91);
+        let topo = StaticTopology::build(
+            1,
+            "c12-0-prod-pricer-restore",
+            B256::repeat_byte(0x92),
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "eth-weth".to_string(),
+                    pool_address: pool1,
+                    token_in: Address::ZERO,
+                    token_out: weth,
+                    instance_key: format!("{pool1:#x}"),
+                    state_resource_key: format!("{pool1:#x}"),
+                    conflict_resources: vec![format!("{pool1:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".to_string(),
+                    protocol_action: None,
+                    edge_kind: "swap".to_string(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "weth-usdc".to_string(),
+                    pool_address: pool1,
+                    token_in: weth,
+                    token_out: usdc,
+                    instance_key: format!("{pool1:#x}"),
+                    state_resource_key: format!("{pool1:#x}"),
+                    conflict_resources: vec![format!("{pool1:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".to_string(),
+                    protocol_action: None,
+                    edge_kind: "swap".to_string(),
+                },
+            ],
+        );
+        let mk_hdr = |num: u64, h: u8, p: u8| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(h),
+            parent_hash: B256::repeat_byte(p),
+            timestamp_sec: 1_798_200_000 + num * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(num),
+        };
+        let hdr_p = mk_hdr(100, 0x10, 0x09);
+        let hdr_a1 = mk_hdr(101, 0xa1, 0x10);
+        let hdr_a2 = mk_hdr(102, 0xa2, 0xa1);
+        let hdr_b = mk_hdr(101, 0xbb, 0x10);
+
+        let snap_p = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: hdr_p.hash,
+            parent_hash: hdr_p.parent_hash,
+            timestamp_sec: hdr_p.timestamp_sec,
+            base_fee_per_gas_wei: hdr_p.base_fee_per_gas_wei,
+            next_base_fee_wei: hdr_p.base_fee_per_gas_wei,
+            gas_limit: hdr_p.gas_limit,
+            gas_used: hdr_p.gas_used,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 100,
+                block_hash: hdr_p.hash,
+                quotes: ShardedQuoteMap::from_btree_map(&BTreeMap::from([
+                    (
+                        "eth-weth".to_string(),
+                        EdgeQuoteEntry {
+                            amount_in_raw: U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI),
+                            amount_out_raw: U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI),
+                        },
+                    ),
+                    (
+                        "weth-usdc".to_string(),
+                        EdgeQuoteEntry {
+                            amount_in_raw: U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI),
+                            amount_out_raw: U256::from(50_000_000u64),
+                        },
+                    ),
+                ])),
+                ..QuoteOverlay::default()
+            }),
+        });
+
+        // Advance engine via `apply_live_union_catchup_block([101, 102])` so `history` no longer
+        // contains parent P (100), forcing `ProductionBlockPricer::price_block` into the
+        // `NeedsFullRebaseline -> restore_snapshot_for_parent(P)` branch from head A2 (102)!
+        struct FailingOnForkQuoter {
+            fail_hash: B256,
+        }
+        impl L0EdgeQuoter for FailingOnForkQuoter {
+            fn probe_edge(
+                &self,
+                req: &EdgeProbeRequest,
+                clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                self.probe_edge_typed(req, clock).map_err(|e| e.to_string())
+            }
+
+            fn probe_edge_typed(
+                &self,
+                req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, L0ProbeError> {
+                if req.block_hash == self.fail_hash {
+                    return Err(L0ProbeError::RetryableInfra(
+                        PricingStateError::ConcurrentMutation("seqlock collision".to_string()),
+                    ));
+                }
+                let out = if req.edge_id == "eth-weth" {
+                    req.amount_in_raw
+                } else {
+                    U256::from(77_000_000u64)
+                };
+                Ok(EdgeProbeResult {
+                    amount_in_raw: req.amount_in_raw,
+                    amount_out_raw: Some(out),
+                    amount_spent_raw: Some(req.amount_in_raw),
+                    evm_revert_observed: false,
+                    unsupported: false,
+                    disable_for_run: false,
+                })
+            }
+
+            fn probe_edge_batch_typed(
+                &self,
+                reqs: &[EdgeProbeRequest],
+                clock: &dyn RuntimeClock,
+            ) -> Vec<Result<EdgeProbeResult, L0ProbeError>> {
+                reqs.iter()
+                    .map(|r| self.probe_edge_typed(r, clock))
+                    .collect()
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for FailingOnForkQuoter {}
+
+        let l0_cfg = L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        };
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_200_500_000));
+        let quoter = FailingOnForkQuoter {
+            fail_hash: hdr_b.hash,
+        };
+        let mut engine = L0PricingEngine::new(
+            l0_cfg.clone(),
+            "c12-0-prod-restore-cont".to_string(),
+            B256::repeat_byte(0x93),
+            Arc::clone(&snap_p),
+            BTreeMap::new(),
+        );
+        engine
+            .apply_live_union_catchup_block(
+                &[hdr_a1, hdr_a2.clone()],
+                &BlockPricingInput {
+                    header: hdr_a2.clone(),
+                    next_base_fee_wei: 10_000_000_000,
+                    touch_set: BlockTouchSet {
+                        direct_public_legs: BTreeSet::from(["weth-usdc".to_string()]),
+                        ..BlockTouchSet::default()
+                    },
+                    force_refresh_keys: Vec::new(),
+                    disabled_edge_ids: BTreeSet::new(),
+                    amount_in_overrides: BTreeMap::new(),
+                },
+                &quoter,
+                clock.as_ref(),
+            )
+            .expect("advance to head A2 via union catchup");
+        // Confirm `can_apply_incrementally(B)` returns `NeedsFullRebaseline` while P IS in `recent_snapshots`!
+        assert!(matches!(
+            engine.can_apply_incrementally(&hdr_b),
+            Err(L0PricingApplyError::NeedsFullRebaseline(_))
+        ));
+        assert!(engine.has_restorable_parent(hdr_p.hash));
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c12_0_prod_restore_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c12-0-prod-restore".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Replay,
+            inner: L0EngineBlockPricer::new(engine, quoter),
+            l0_config: l0_cfg,
+            ready_runtime: None,
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            probe_manager: None,
+            telemetry,
+        };
+
+        let head_a2_snap = pricer.inner.engine.current_snapshot();
+        let fr = ForceRefreshSnapshot {
+            edge_ids: vec!["weth-usdc".to_string()],
+            cap: 2_048,
+        };
+        let Err(err) = pricer.price_block(
+            &HeadPricingRequest {
+                prev_snapshot: head_a2_snap.as_ref(),
+                header: &hdr_b,
+                execution_epoch: 5,
+                is_reorg: true,
+                replaced_hash: Some(hdr_a2.hash),
+                force_refresh_keys: &fr,
+            },
+            clock.as_ref(),
+        ) else {
+            panic!("ConcurrentMutation during fork B pricing must fail");
+        };
+        assert!(err.contains("ConcurrentMutation"));
+
+        // Engine AND internal `snapshot_store` MUST be restored back to original head A2 (102)!
+        assert_eq!(pricer.inner.engine.current_block_number(), 102);
+        assert_eq!(pricer.inner.engine.current_block_hash(), hdr_a2.hash);
+        assert_eq!(
+            pricer.inner.engine.current_snapshot().block_hash,
+            hdr_a2.hash
+        );
+        assert_eq!(
+            pricer
+                .inner
+                .engine
+                .active_quotes()
+                .get("weth-usdc")
+                .map(|q| q.amount_out_raw),
+            Some(U256::from(77_000_000u64))
+        );
+        assert!(pricer.inner.engine.native_eth_edges().contains("eth-weth"));
+        assert_eq!(pricer.inner.engine.recent_snapshots_len(), 2);
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 }

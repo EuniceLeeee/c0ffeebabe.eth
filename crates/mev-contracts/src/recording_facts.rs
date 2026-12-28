@@ -97,6 +97,8 @@ pub struct RecordedCycleAmountFact {
     pub status: RecordedAmountExecutionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gross_profit_weth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_profit_negative: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_used: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +179,7 @@ impl RecordedEvaluationFacts {
                     RecordedAmountExecutionStatus::NotRun | RecordedAmountExecutionStatus::Unknown
                 ) {
                     amt.gross_profit_weth = None;
+                    amt.gross_profit_negative = None;
                     amt.gas_used = None;
                     amt.est_net_wei = None;
                 }

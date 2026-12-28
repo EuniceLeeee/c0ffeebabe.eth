@@ -305,6 +305,7 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
                     gross_profit_weth: Some(
                         if is_profit { "20000000000000000" } else { "0" }.into(),
                     ),
+                    gross_profit_negative: None,
                     gas_used: Some("210000".into()),
                     est_net_wei: Some(if is_profit { "15000000000000000" } else { "0" }.into()),
                     phase: Some(RecordedAmountPhase::Coarse),

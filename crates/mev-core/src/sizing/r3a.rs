@@ -321,6 +321,7 @@ pub struct SizingTrialRecord {
 pub struct SizedCycleReport {
     pub cycle_index: u32,
     pub edge_ids: Vec<String>,
+    pub flash_token: Address,
     pub profit_token: Address,
     pub optimal_amount_in_raw: U256,
     pub gross_profit_raw: U256,
@@ -2651,6 +2652,7 @@ impl SizingEngine {
             reports.push(SizedCycleReport {
                 cycle_index: p.cycle_index,
                 edge_ids: p.edge_ids,
+                flash_token: p.flash_token,
                 profit_token: p.profit_token,
                 optimal_amount_in_raw,
                 gross_profit_raw,

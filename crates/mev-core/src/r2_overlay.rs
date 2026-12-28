@@ -59,7 +59,7 @@ pub use edge_expansion::{
 };
 pub use probe_exec::{
     build_batch_probe_owner_code, build_batch_recorder_code, build_botvm_execute_calldata,
-    classify_r2_probe_error, compile_selector_leg_runtime_program,
+    classify_r2_probe_error, classify_r2_probe_error_detailed, compile_selector_leg_runtime_program,
     compile_startup_prefix_batch_probe, compute_runtime_settlement_flow_hash,
     encode_startup_batch_single_item, merge_r2_overrides_with_state_diff,
     parse_canonical_hex_diff, resolve_aligned_fee_recipient,
@@ -77,9 +77,10 @@ pub use quote_versions::{
     QuoteVersionTracker, UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
 };
 pub use self_healer::{
-    compute_quote_deviation_bps, ClosureBoundRefreshOutcome, DetachedSelfHealCoordinator,
-    DetachedSelfHealReport, DetachedSelfHealVerifyInput, MissingProbesCallback,
-    SingleLegProbeOutcome, SingleLegSelfHealer, DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT,
+    classify_single_leg_probe_outcome, compute_quote_deviation_bps, ClosureBoundRefreshOutcome,
+    DetachedSelfHealCoordinator, DetachedSelfHealReport, DetachedSelfHealVerifyInput,
+    MissingProbesCallback, SelfHealBlockSnapshot, SelfHealOutcomeCounters, SingleLegProbeOutcome,
+    SingleLegSelfHealer, DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT,
     DEFAULT_MAX_DETACHED_SELF_HEAL_IN_FLIGHT_PER_EPOCH, DEFAULT_SELF_HEAL_DRIFT_BPS,
     DEFAULT_SELF_HEAL_MIN_SPREAD_BPS, FORCE_REFRESH_LIST_CAP, SELF_HEAL_FORCE_REFRESH_CAP,
 };
@@ -187,6 +188,9 @@ pub struct CommittedBlockBundle {
     pub snapshot: Arc<BlockSnapshot>,
     pub registered_probes: Arc<HashMap<String, Arc<RegisteredProbeEntry>>>,
     pub execution_epoch: u64,
+    /// Frozen `SingleLegSelfHealer` epoch populated atomically inside `commit_block_snapshot` (`C12.0`).
+    /// Callers MUST enforce `bundle.self_heal_epoch` rather than re-reading live global epoch!
+    pub self_heal_epoch: u64,
 }
 
 #[derive(Debug, Default)]
@@ -301,10 +305,13 @@ impl R2OverlayCoordinator {
                 init_epoch,
             );
         }
+        let self_healer = DetachedSelfHealCoordinator::with_defaults();
+        let init_sh_epoch = self_healer.current_epoch();
         let committed_bundle = ArcSwap::from_pointee(CommittedBlockBundle {
             snapshot: Arc::clone(&initial),
             registered_probes: Arc::new(HashMap::new()),
             execution_epoch: init_epoch,
+            self_heal_epoch: init_sh_epoch,
         });
         Self {
             snapshots,
@@ -322,7 +329,7 @@ impl R2OverlayCoordinator {
             ownership_trackers: Mutex::new(HashMap::new()),
             probe_executor: revm_core.map(R2ProbeExecutor::new),
             overlay_store: Arc::new(overlay_store),
-            self_healer: DetachedSelfHealCoordinator::with_defaults(),
+            self_healer,
         }
     }
 
@@ -405,6 +412,7 @@ impl R2OverlayCoordinator {
             snapshot: Arc::clone(&next),
             registered_probes: Arc::clone(&prev_bundle.registered_probes),
             execution_epoch: next.execution_epoch,
+            self_heal_epoch: self.self_healer.current_epoch(),
         }));
         let prev = self.snapshots.publish(Arc::clone(&next));
         g.current_epoch = g.current_epoch.max(next.execution_epoch);
@@ -753,11 +761,13 @@ impl R2OverlayCoordinator {
             });
             self.prebuilt_enum_table.store(Arc::new(next_prebuilt));
 
-            // Single atomic lock-free ArcSwap::store publishing snapshot + probes + epoch together (`P0-10`)!
+            // Single atomic lock-free ArcSwap::store publishing snapshot + probes + epoch +
+            // frozen `self_heal_epoch` together (`P0-10` + `C12.0`)!
             self.committed_bundle.store(Arc::new(CommittedBlockBundle {
                 snapshot: Arc::clone(&next_snapshot),
                 registered_probes: next_probes,
                 execution_epoch: next_epoch,
+                self_heal_epoch: sh_epoch,
             }));
 
             let prev = self.snapshots.publish(Arc::clone(&next_snapshot));
@@ -928,6 +938,7 @@ impl R2OverlayCoordinator {
             snapshot: Arc::clone(&prev_bundle.snapshot),
             registered_probes: Arc::new(cloned),
             execution_epoch: prev_bundle.execution_epoch,
+            self_heal_epoch: prev_bundle.self_heal_epoch,
         }));
         Some(audit)
     }
@@ -962,6 +973,7 @@ impl R2OverlayCoordinator {
             snapshot: Arc::clone(&prev_bundle.snapshot),
             registered_probes: Arc::new(next_map),
             execution_epoch: prev_bundle.execution_epoch,
+            self_heal_epoch: prev_bundle.self_heal_epoch,
         }));
         audit
     }
@@ -1037,14 +1049,25 @@ impl R2OverlayCoordinator {
             .refresh_unified_enum_table_bounds(table, self.current_self_heal_epoch())
     }
 
+    /// Bundle-bound [`UnifiedEnumTable`] bound-refresh hook enforcing `bundle.self_heal_epoch` (`C12.0`).
+    pub fn refresh_unified_enum_table_bounds_for_bundle(
+        &self,
+        bundle: &CommittedBlockBundle,
+        table: &UnifiedEnumTable,
+    ) -> ClosureBoundRefreshOutcome {
+        self.self_healer
+            .refresh_unified_enum_table_bounds(table, bundle.self_heal_epoch)
+    }
+
     /// Stage 2B.4 + `B2`: Dispatches detached single-leg self-heal verification strictly on
     /// `BULK_POOL` (`revm_core.run_single_leg_reprobe_bulk`) for suspected R3a-reverting edge IDs,
     /// reading registered probes completely lock-free from the caller's validated
-    /// [`CommittedBlockBundle`] (ZERO locks held across REVM calls — R-18 / R-03 / R-22 / R-25).
+    /// [`CommittedBlockBundle`] and strictly enforcing `bundle.self_heal_epoch` (ZERO locks held
+    /// across REVM calls — R-18 / R-03 / R-22 / R-25 / `C12.0`).
     ///
     /// Confirmed-reverting legs are immediately disabled for the current block, entered into
     /// bounded cross-block `force_refresh_keys` (cap `2,048`) for `H+1` L0 refresh, and trigger a
-    /// read-lock `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool` update.
+    /// read-lock `UnifiedEnumTable::refresh_upper_bounds_on_bulk_pool_snapshot` update.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_detached_self_heal_for_table(
         &self,
@@ -1061,7 +1084,7 @@ impl R2OverlayCoordinator {
         harness_addresses: &[Address],
         drift_threshold_bps: u64,
     ) -> Result<DetachedSelfHealReport, String> {
-        let sh_epoch = self.current_self_heal_epoch();
+        let sh_epoch = bundle.self_heal_epoch;
         if suspected_edge_ids.is_empty() {
             return Ok(DetachedSelfHealReport {
                 scheduled_edge_ids: Vec::new(),
@@ -1092,12 +1115,13 @@ impl R2OverlayCoordinator {
             .verify_suspected_edges_detached_for_unified_table(revm_core, &input, unified_table)
     }
 
-    /// TRUE non-blocking detached single-leg self-heal (`C10` Rebuttal 1):
+    /// TRUE non-blocking detached single-leg self-heal (`C10` Rebuttal 1 + `C12.0`):
     ///
     /// Immediately spawns the entire MDBX/REVM reprobe + `apply_probe_outcome` +
     /// `refresh_unified_enum_table_bounds` pipeline onto `shared_bulk_pool().spawn(move || ...)`
-    /// and returns `()` to the calling `mev-hot-*` thread in `< 10 µs` (ZERO blocking on hot
-    /// threads, bounded to `<= 2` concurrent jobs per self-heal epoch!).
+    /// strictly enforcing `bundle.self_heal_epoch` (NEVER adopting a newer block's epoch!) and
+    /// returns `()` to the calling `mev-hot-*` thread in `< 10 µs` (ZERO blocking on hot threads,
+    /// bounded to `<= 2` concurrent jobs per self-heal epoch!).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_detached_self_heal_for_table(
         &self,
@@ -1117,6 +1141,7 @@ impl R2OverlayCoordinator {
     ) {
         self.self_healer
             .spawn_verify_suspected_edges_detached_for_unified_table(
+                bundle.self_heal_epoch,
                 Arc::clone(&bundle.snapshot),
                 Arc::clone(&bundle.registered_probes),
                 revm_core,
@@ -2086,5 +2111,454 @@ mod tests {
             coord.task_enqueued_at_ms(TASK_ENQUEUE_STAMP_CAP as u64 + 10),
             Some(2_000 + TASK_ENQUEUE_STAMP_CAP as u64 + 10)
         );
+    }
+
+    #[test]
+    fn c12_0_last_disabled_edge_removed_restores_base_closure() {
+        use alloy_primitives::address;
+        use mev_contracts::{EdgeQuoteEntry, StaticEdgeRecord, StaticTopology, TokenMarkRate};
+        use mev_graph_enum::unified::{
+            UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable,
+        };
+        use std::collections::BTreeMap;
+
+        const WETH_ADDR: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let tok_usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_a = address!("1000000000000000000000000000000000000001");
+        let pool_b = address!("2000000000000000000000000000000000000002");
+        let h100 = B256::repeat_byte(0xa1);
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-0-restore-base",
+            h100,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "edge:a".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("v2:{pool_a:#x}"),
+                    token_in: WETH_ADDR,
+                    token_out: tok_usdc,
+                    state_resource_key: format!("{pool_a:#x}"),
+                    conflict_resources: vec![format!("{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "edge:b".into(),
+                    pool_address: pool_b,
+                    instance_key: format!("v2:{pool_b:#x}"),
+                    token_in: tok_usdc,
+                    token_out: WETH_ADDR,
+                    state_resource_key: format!("{pool_b:#x}"),
+                    conflict_resources: vec![format!("{pool_b:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            "edge:a".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(1_100u64),
+            },
+        );
+        quotes.insert(
+            "edge:b".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(1_000u64),
+                amount_out_raw: U256::from(1_000u64),
+            },
+        );
+        let mut marks = BTreeMap::new();
+        marks.insert(WETH_ADDR, TokenMarkRate::one());
+        marks.insert(tok_usdc, TokenMarkRate::one());
+
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 100,
+            block_hash: h100,
+            parent_hash: B256::repeat_byte(0xa0),
+            timestamp_sec: 1_798_500_000,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 100,
+                block_hash: h100,
+                quotes,
+                token_to_weth_ratios: marks,
+                ..QuoteOverlay::default()
+            }),
+        });
+
+        let coord = R2OverlayCoordinator::new(Arc::new(BlockSnapshotStore::new(Arc::clone(&snap))));
+        let commit_out = coord
+            .commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())
+            .expect("commit block 100");
+        let ep = commit_out.self_heal_epoch;
+        let bundle = coord.current_committed_bundle();
+        assert_eq!(bundle.self_heal_epoch, ep);
+
+        let table =
+            UnifiedEnumTable::from_block_snapshot(&snap, WETH_ADDR, true).expect("build table");
+        let slot_a = table.edge_slot("edge:a").expect("slot edge:a");
+        let weth_tid = table.token_id(&WETH_ADDR).expect("weth tid");
+
+        let enumerate_cycles = |tbl: &UnifiedEnumTable| {
+            UnifiedEnumKernel::enumerate(
+                tbl,
+                UnifiedEnumQuery {
+                    mode: UnifiedEnumMode::BlockScan { signal_pairs: None },
+                    funding_tokens: &[weth_tid],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: None,
+                    threads: 1,
+                    memory_limit_bytes: 32.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: f64::INFINITY,
+                    cancel_flag: None,
+                    clock: None,
+                },
+            )
+            .expect("enumerate")
+            .cycles
+        };
+
+        // Baseline: cycle `edge:a -> edge:b` (+1000 bps) is present.
+        assert_eq!(enumerate_cycles(&table).len(), 1);
+
+        // Step 1: Disable `edge:a` via self-heal and refresh closure -> MUST be blocked!
+        assert!(coord.self_healer().record_single_leg_outcome(
+            "edge:a",
+            ep,
+            table.base_quote("edge:a"),
+            SingleLegProbeOutcome::ConfirmedSelfRevert {
+                reason: "Error(STALE)".into(),
+            },
+        ));
+        let dis_out = coord.refresh_unified_enum_table_bounds_for_bundle(&bundle, &table);
+        assert!(dis_out.refreshed);
+        assert_eq!(dis_out.disabled_slot_count, 1);
+        assert!(
+            table.is_self_heal_slot_disabled(slot_a),
+            "edge:a must be disabled in effective closure"
+        );
+        assert!(
+            enumerate_cycles(&table).is_empty(),
+            "cycle using disabled edge:a must be blocked"
+        );
+
+        // Step 2: Remove the LAST disabled edge via `mark_proven_positive`, then trigger refresh!
+        let removed = coord
+            .self_healer()
+            .mark_proven_positive_returning_removed(["edge:a"], ep);
+        assert_eq!(removed, 1);
+        assert!(coord.self_healer().current_disabled_edges(ep).is_empty());
+
+        let restore_out = coord.refresh_unified_enum_table_bounds_for_bundle(&bundle, &table);
+        assert!(
+            restore_out.refreshed,
+            "removing the last disabled edge MUST actively trigger closure refresh back to empty/base"
+        );
+        assert_eq!(restore_out.disabled_slot_count, 0);
+        assert_eq!(restore_out.downgraded_slot_count, 0);
+
+        assert!(
+            !table.is_self_heal_slot_disabled(slot_a),
+            "restored effective closure must have empty disabled slots"
+        );
+        assert_eq!(
+            enumerate_cycles(&table).len(),
+            1,
+            "base cycle must be restored once last disabled edge is removed"
+        );
+        assert_eq!(
+            table.published_self_heal_version(),
+            Some((ep, coord.self_healer().current_rev()))
+        );
+    }
+
+    #[test]
+    fn c12_0_self_heal_old_bundle_and_same_block_stale_rev_rejected() {
+        use alloy_primitives::address;
+        use mev_contracts::{
+            BlockHeaderSummary, EdgeQuoteEntry, StaticEdgeRecord, StaticTopology, TokenMarkRate,
+            VirtualClock,
+        };
+        use mev_graph_enum::unified::UnifiedEnumTable;
+        use std::collections::{BTreeMap, HashSet};
+
+        const WETH_ADDR: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let tok_usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_a = address!("3000000000000000000000000000000000000001");
+        let pool_b = address!("3000000000000000000000000000000000000002");
+        let h_n = B256::repeat_byte(0xb1);
+        let h_n1 = B256::repeat_byte(0xb2);
+
+        let topo = StaticTopology::build(
+            1,
+            "c12-0-stale-rev",
+            h_n,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: "edge:a".into(),
+                    pool_address: pool_a,
+                    instance_key: format!("v2:{pool_a:#x}"),
+                    token_in: WETH_ADDR,
+                    token_out: tok_usdc,
+                    state_resource_key: format!("{pool_a:#x}"),
+                    conflict_resources: vec![format!("{pool_a:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "edge:b".into(),
+                    pool_address: pool_b,
+                    instance_key: format!("v2:{pool_b:#x}"),
+                    token_in: tok_usdc,
+                    token_out: WETH_ADDR,
+                    state_resource_key: format!("{pool_b:#x}"),
+                    conflict_resources: vec![format!("{pool_b:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+
+        let mk_snap = |exec_ep: u64, blk: u64, bh: B256, parent: B256| {
+            let mut quotes = ShardedQuoteMap::new();
+            quotes.insert(
+                "edge:a".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000u64),
+                    amount_out_raw: U256::from(1_100u64),
+                },
+            );
+            quotes.insert(
+                "edge:b".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000u64),
+                    amount_out_raw: U256::from(1_000u64),
+                },
+            );
+            let mut marks = BTreeMap::new();
+            marks.insert(WETH_ADDR, TokenMarkRate::one());
+            marks.insert(tok_usdc, TokenMarkRate::one());
+            Arc::new(BlockSnapshot {
+                execution_epoch: exec_ep,
+                graph_generation: exec_ep,
+                block_number: blk,
+                block_hash: bh,
+                parent_hash: parent,
+                timestamp_sec: 1_798_500_000 + blk,
+                base_fee_per_gas_wei: 10_000_000_000,
+                next_base_fee_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: blk,
+                    block_hash: bh,
+                    quotes,
+                    token_to_weth_ratios: marks,
+                    ..QuoteOverlay::default()
+                }),
+            })
+        };
+
+        let clock = VirtualClock::new(1_798_500_000_000);
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("memory revm"),
+        );
+        let snap_n = mk_snap(1, 100, h_n, B256::repeat_byte(0xb0));
+        let coord = R2OverlayCoordinator::with_revm(
+            Arc::new(BlockSnapshotStore::new(Arc::clone(&snap_n))),
+            Arc::clone(&revm),
+        );
+
+        // Part (a): Commit block N -> capture frozen `bundle_n` -> advance to block N+1 ->
+        // verify old `bundle_n` CANNOT adopt block N+1's `self_heal_epoch`!
+        let out_n = coord
+            .commit_block_snapshot(Arc::clone(&snap_n), CommitSnapshotMeta::default())
+            .expect("commit N");
+        let bundle_n = coord.current_committed_bundle();
+        assert_eq!(bundle_n.self_heal_epoch, out_n.self_heal_epoch);
+
+        let tr = coord.on_new_head(
+            &BlockHeaderSummary {
+                number: 101,
+                hash: h_n1,
+                parent_hash: h_n,
+                timestamp_sec: 1_798_500_112,
+                base_fee_per_gas_wei: 10_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                slot: None,
+            },
+            &clock,
+        );
+        let snap_n1 = mk_snap(tr.execution_epoch, 101, h_n1, h_n);
+        let out_n1 = coord
+            .commit_block_snapshot(Arc::clone(&snap_n1), CommitSnapshotMeta::default())
+            .expect("commit N+1");
+        let bundle_n1 = coord.current_committed_bundle();
+        assert_eq!(bundle_n1.self_heal_epoch, out_n1.self_heal_epoch);
+        assert!(
+            bundle_n1.self_heal_epoch > bundle_n.self_heal_epoch,
+            "block N+1 must have strictly higher frozen self_heal_epoch"
+        );
+
+        let table_n1 = Arc::new(
+            UnifiedEnumTable::from_block_snapshot(&snap_n1, WETH_ADDR, true)
+                .expect("table N+1"),
+        );
+        let target_env = WireTargetEnv {
+            number: 102,
+            timestamp: 1_798_500_124,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: Address::repeat_byte(0x99),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let suspected = BTreeSet::from(["edge:a".to_string()]);
+        let stale_before = coord.self_healer().outcome_counters().stale;
+
+        // Synchronous dispatch with old `bundle_n` MUST reject against block N+1!
+        let disp_report = coord
+            .dispatch_detached_self_heal_for_table(
+                &bundle_n,
+                revm.as_ref(),
+                table_n1.as_ref(),
+                1,
+                target_env.clone(),
+                Address::repeat_byte(0xaa),
+                &suspected,
+                &[],
+                &[],
+                None,
+                &[],
+                DEFAULT_SELF_HEAL_DRIFT_BPS,
+            )
+            .expect("stale bundle dispatch must cleanly no-op");
+        assert!(disp_report.scheduled_edge_ids.is_empty());
+        assert!(disp_report.missing_probe_edge_ids.is_empty());
+        assert!(coord.self_healer().outcome_counters().stale > stale_before);
+
+        // Async spawn with old `bundle_n` MUST also reject without spawning into N+1's epoch!
+        let stale_mid = coord.self_healer().outcome_counters().stale;
+        coord.spawn_detached_self_heal_for_table(
+            Arc::clone(&bundle_n),
+            Arc::clone(&revm),
+            Arc::clone(&table_n1),
+            1,
+            target_env,
+            Address::repeat_byte(0xaa),
+            suspected,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            None,
+        );
+        assert!(coord.self_healer().outcome_counters().stale > stale_mid);
+        assert_eq!(
+            coord
+                .self_healer()
+                .detached_in_flight_for_epoch(bundle_n1.self_heal_epoch),
+            0
+        );
+        assert!(coord
+            .self_healer()
+            .current_disabled_edges(bundle_n1.self_heal_epoch)
+            .is_empty());
+
+        // Part (b): Same-block stale revision `rev=10` completing AFTER `rev=11` is rejected
+        // atomically inside `joint_dfs` CAS (and prior-block epoch is likewise rejected)!
+        let slot_a = table_n1.edge_slot("edge:a").expect("slot a");
+        let slot_b = table_n1.edge_slot("edge:b").expect("slot b");
+        let sh_ep = bundle_n1.self_heal_epoch;
+
+        assert!(
+            table_n1.refresh_upper_bounds_on_bulk_pool_snapshot(
+                sh_ep,
+                11,
+                &BTreeSet::from(["edge:b".to_string()]),
+                &HashMap::new(),
+            ),
+            "rev=11 must publish successfully"
+        );
+        assert_eq!(table_n1.published_self_heal_version(), Some((sh_ep, 11)));
+        assert!(table_n1.is_self_heal_slot_disabled(slot_b));
+        assert!(!table_n1.is_self_heal_slot_disabled(slot_a));
+
+        // Late same-block stale rev=10 trying to disable `edge:a` MUST be rejected by joint_dfs CAS!
+        assert!(
+            !table_n1.refresh_upper_bounds_on_bulk_pool_snapshot(
+                sh_ep,
+                10,
+                &BTreeSet::from(["edge:a".to_string()]),
+                &HashMap::new(),
+            ),
+            "stale same-block rev=10 MUST be rejected after rev=11"
+        );
+        {
+            let guard = table_n1.session().read().expect("read session");
+            assert!(
+                !guard.refresh_frozen_closure_with_self_heal_snapshot(
+                    sh_ep,
+                    10,
+                    &HashSet::from([slot_a]),
+                    &HashMap::new(),
+                ),
+                "direct joint_dfs CAS must reject stale same-block rev=10"
+            );
+            assert!(
+                !guard.refresh_frozen_closure_with_self_heal_snapshot(
+                    sh_ep.saturating_sub(1),
+                    999,
+                    &HashSet::from([slot_a]),
+                    &HashMap::new(),
+                ),
+                "direct joint_dfs CAS must reject stale prior-block epoch"
+            );
+        }
+        assert_eq!(table_n1.published_self_heal_version(), Some((sh_ep, 11)));
+        assert!(table_n1.is_self_heal_slot_disabled(slot_b));
+        assert!(!table_n1.is_self_heal_slot_disabled(slot_a));
     }
 }

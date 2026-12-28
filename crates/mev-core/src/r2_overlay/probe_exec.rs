@@ -38,7 +38,7 @@ use mev_revm::exec_facts::{
     dispatch_probe_return, parse_address_strict, parse_b256_strict, parse_probe_spec,
     BatchProbeOutcome, CanonicalStateDiff, ExecFact, NativePropAmmOverlayStore,
     NativeWitnessQuoteCache, R2DepDigestInput, R2SimRejectCache, RawProbeSpecInput, SimRejectKey,
-    StateDiffAccountOverride, ValidatedProbeSpec, WitnessCachedEdgeStatus,
+    StateDiffAccountOverride, ValidatedProbeSpec, WitnessCacheEpochToken, WitnessCachedEdgeStatus,
     DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
 };
 use mev_revm::revm_core::{
@@ -361,19 +361,50 @@ fn merge_wire_override_indexed(
     }
 }
 
-/// R-23 failure classification for R2 REVM execution errors.
+/// R-23 + `C12.0` failure classification for R2 REVM execution errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum R2ProbeFailureClass {
-    /// Block cutover `stale_tip:` or superseded execution context / cancelled frame.
+    /// Block cutover `stale_tip:` or superseded execution context (retained for compatibility with
+    /// R-23 callers expecting `Preempted`).
     Preempted,
-    /// Deadline/timeout abort.
+    /// Cooperative active preemption via `cancel_flag` (newer frame or new head cancelled this R2 run).
+    ActivePreempted,
+    /// Stale execution epoch, superseded block context, or stale block scope (`C12.0`).
+    StaleEpochOrContext,
+    /// Batch or per-item R2 deadline expired (distinct from deterministic business revert — `C12.0`).
+    DeadlineExpired,
+    /// Generic deadline/aborted outcome (e.g., hot-pool tier admission rejection).
     DeadlineOrAborted,
-    /// Genuine infrastructure error (NEVER returned for `stale_tip:`).
+    /// Genuine infrastructure error (NEVER returned for `stale_tip:` or preemption).
     InfraError,
 }
 
+impl R2ProbeFailureClass {
+    /// Returns `true` iff this failure represents active preemption, `stale_tip:`, or a stale
+    /// epoch/context (caller MUST abort cleanly without disabling unprobed edges or running Enum).
+    #[inline]
+    pub const fn is_preempted_or_stale(self) -> bool {
+        matches!(
+            self,
+            Self::Preempted | Self::ActivePreempted | Self::StaleEpochOrContext
+        )
+    }
+
+    /// Returns `true` iff this failure represents a deadline expiration or dispatch abort.
+    #[inline]
+    pub const fn is_deadline_or_aborted(self) -> bool {
+        matches!(self, Self::DeadlineExpired | Self::DeadlineOrAborted)
+    }
+
+    /// Returns `true` iff this failure is a fatal infrastructure error.
+    #[inline]
+    pub const fn is_infra_error(self) -> bool {
+        matches!(self, Self::InfraError)
+    }
+}
+
 /// R-23 classifier: `stale_tip:` cut-over errors and cancelled/superseded contexts classify
-/// strictly as `Preempted` / `DeadlineOrAborted`, **NEVER** as `r2_infra_error`!
+/// strictly as `Preempted` / `ActivePreempted` / `DeadlineExpired`, **NEVER** as `r2_infra_error`!
 #[inline]
 fn is_r2_fatal_infra_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -386,12 +417,24 @@ fn is_r2_fatal_infra_message(msg: &str) -> bool {
         || lower.contains("read_txn")
 }
 
+#[inline]
+fn is_per_item_timeout_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower == "timeout" || lower.contains("timeout") || lower.contains("deadline")
+}
+
 pub fn classify_r2_probe_error(
     msg: &str,
     context_current: bool,
     cancelled: bool,
 ) -> (R2ProbeFailureClass, &'static str, StallCode) {
-    if cancelled || !context_current || msg.contains("stale_tip:") {
+    if cancelled {
+        (
+            R2ProbeFailureClass::ActivePreempted,
+            "preempted",
+            StallCode::DropR2Preempted,
+        )
+    } else if !context_current || msg.contains("stale_tip:") {
         (
             R2ProbeFailureClass::Preempted,
             "preempted",
@@ -403,7 +446,59 @@ pub fn classify_r2_probe_error(
             "r2_infra_error",
             StallCode::OtherRpcError,
         )
-    } else if msg.contains("deadline") || msg.contains("timeout") || msg.contains("aborted") {
+    } else if msg.contains("deadline") || msg.contains("timeout") {
+        (
+            R2ProbeFailureClass::DeadlineExpired,
+            "deadline_expired",
+            StallCode::AbortEvalDeadline,
+        )
+    } else if msg.contains("aborted") {
+        (
+            R2ProbeFailureClass::DeadlineOrAborted,
+            "deadline_or_aborted",
+            StallCode::AbortEvalDeadline,
+        )
+    } else {
+        (
+            R2ProbeFailureClass::InfraError,
+            "r2_infra_error",
+            StallCode::OtherRpcError,
+        )
+    }
+}
+
+/// Refined `C12.0` classifier explicitly separating `ActivePreempted`, `StaleEpochOrContext`,
+/// `DeadlineExpired`, `DeadlineOrAborted`, and `InfraError`.
+pub fn classify_r2_probe_error_detailed(
+    msg: &str,
+    context_current: bool,
+    cancelled: bool,
+) -> (R2ProbeFailureClass, &'static str, StallCode) {
+    if cancelled {
+        (
+            R2ProbeFailureClass::ActivePreempted,
+            "preempted",
+            StallCode::DropR2Preempted,
+        )
+    } else if !context_current || msg.contains("stale_tip:") {
+        (
+            R2ProbeFailureClass::StaleEpochOrContext,
+            "stale_context",
+            StallCode::DropR2Preempted,
+        )
+    } else if is_r2_fatal_infra_message(msg) {
+        (
+            R2ProbeFailureClass::InfraError,
+            "r2_infra_error",
+            StallCode::OtherRpcError,
+        )
+    } else if msg.contains("deadline") || msg.contains("timeout") {
+        (
+            R2ProbeFailureClass::DeadlineExpired,
+            "deadline_expired",
+            StallCode::AbortEvalDeadline,
+        )
+    } else if msg.contains("aborted") {
         (
             R2ProbeFailureClass::DeadlineOrAborted,
             "deadline_or_aborted",
@@ -1344,14 +1439,50 @@ impl<'a> LazyDepDigestCtx<'a> {
     }
 }
 
+/// Per-stream witness cache wrapper tracking last synced `(block_scope_digest, epoch_token)` so
+/// late write-backs from older blocks can NEVER wipe a newer block's witness cache (`C12.0`).
+struct GuardedStreamWitnessCache {
+    cache: NativeWitnessQuoteCache,
+    last_scope_digest: Option<B256>,
+    last_epoch_token: Option<WitnessCacheEpochToken>,
+}
+
+impl GuardedStreamWitnessCache {
+    fn new(stream_name: &str) -> Self {
+        Self {
+            cache: NativeWitnessQuoteCache::new(stream_name),
+            last_scope_digest: None,
+            last_epoch_token: None,
+        }
+    }
+
+    fn sync_scope_if_current(
+        &mut self,
+        store: &NativePropAmmOverlayStore,
+        scope_digest: B256,
+        expected_epoch: WitnessCacheEpochToken,
+    ) -> bool {
+        if self
+            .cache
+            .sync_scope_if_current(store, scope_digest, expected_epoch)
+        {
+            self.last_scope_digest = Some(scope_digest);
+            self.last_epoch_token = Some(expected_epoch);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Stateful R2 probe executor owning strictly per-stream [`NativeWitnessQuoteCache`] (`P0-01`
 /// `fee_recipient`-bound) and `R2SimRejectCache`.
 pub struct R2ProbeExecutor {
     revm_core: Arc<RevmCoreInner>,
-    /// Per-stream `Arc<Mutex<NativeWitnessQuoteCache>>` so concurrent streams (`bombora` vs
+    /// Per-stream `Arc<Mutex<GuardedStreamWitnessCache>>` so concurrent streams (`bombora` vs
     /// `titan-eu`) acquire the outer map lock ONLY for an O(1) lookup/clone, NEVER share
     /// witnesses across streams (`P0-01` / `P0-03`), and NEVER contend across streams!
-    witness_caches: Mutex<HashMap<String, Arc<Mutex<NativeWitnessQuoteCache>>>>,
+    witness_caches: Mutex<HashMap<String, Arc<Mutex<GuardedStreamWitnessCache>>>>,
     sim_reject_cache: Mutex<ScopedSimRejectStore>,
 }
 
@@ -1369,14 +1500,55 @@ impl R2ProbeExecutor {
         &self,
         stream_lower: &str,
         stream_name: &str,
-    ) -> Arc<Mutex<NativeWitnessQuoteCache>> {
+    ) -> Arc<Mutex<GuardedStreamWitnessCache>> {
         let mut caches = lock_unpoisoned(&self.witness_caches);
         if let Some(existing) = caches.get(stream_lower) {
             return Arc::clone(existing);
         }
-        let created = Arc::new(Mutex::new(NativeWitnessQuoteCache::new(stream_name)));
+        let created = Arc::new(Mutex::new(GuardedStreamWitnessCache::new(stream_name)));
         caches.insert(stream_lower.to_string(), Arc::clone(&created));
         created
+    }
+
+    /// Returns `(entry_count, invalidations)` for `stream_name`'s witness cache (`C12.0`).
+    pub fn stream_witness_cache_stats(&self, stream_name: &str) -> (usize, u64) {
+        let key = normalize_key_lower(stream_name);
+        let cache_opt = lock_unpoisoned(&self.witness_caches).get(&key).cloned();
+        match cache_opt {
+            Some(c) => {
+                let g = lock_unpoisoned(&c);
+                (g.cache.len(), g.cache.invalidations())
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// Test-only helper allowing self-contained unit tests to populate a stream's
+    /// `NativeWitnessQuoteCache` for a specific block scope without requiring live SQLite fixtures.
+    #[cfg(test)]
+    pub(crate) fn seed_stream_witness_quote_for_test(
+        &self,
+        stream_name: &str,
+        overlay_store: &NativePropAmmOverlayStore,
+        scope_digest: B256,
+        edge_id: &str,
+        dep_digest: B256,
+        quote: (U256, U256),
+    ) {
+        let (amount_in, amount_out) = quote;
+        let stream_lower = normalize_key_lower(stream_name);
+        let stream_wcache = self.stream_witness_cache(&stream_lower, stream_name);
+        let mut wcache = lock_unpoisoned(&stream_wcache);
+        let tok = overlay_store.current_witness_epoch(&stream_lower);
+        let _ = wcache.sync_scope_if_current(overlay_store, scope_digest, tok);
+        wcache.cache.commit_quoted_with_touched(
+            edge_id.to_string(),
+            dep_digest,
+            amount_in,
+            amount_out,
+            None,
+            Vec::new(),
+        );
     }
 
     #[inline]
@@ -1622,7 +1794,38 @@ impl R2ProbeExecutor {
         clock: &dyn RuntimeClock,
     ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
         let is_cancelled = || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire));
+
+        // C12.0 Entry cancel & context guard BEFORE touching `stream_wcache` or calling
+        // `wcache.sync_scope`: a stale or already-cancelled frame from block `N` MUST NEVER wipe
+        // block `N+1`'s witness cache even on 100%-cache-hit frames!
+        let cancelled_at_entry = is_cancelled();
+        let context_ok_at_entry = is_context_current();
+        if cancelled_at_entry || !context_ok_at_entry {
+            let (class, outcome_label, stall_code, message) = if cancelled_at_entry {
+                (
+                    R2ProbeFailureClass::ActivePreempted,
+                    "preempted",
+                    StallCode::DropR2Preempted,
+                    "cancelled_before_r2".to_string(),
+                )
+            } else {
+                (
+                    R2ProbeFailureClass::StaleEpochOrContext,
+                    "stale_context",
+                    StallCode::DropR2Preempted,
+                    "stale_context_before_r2".to_string(),
+                )
+            };
+            return Err(R2ProbeBatchError {
+                class,
+                outcome_label,
+                stall_code,
+                message,
+            });
+        }
+
         let stream_lower = normalize_key_lower(&req.snapshot.stream_name);
+        let entry_witness_epoch = overlay_store.current_witness_epoch(&stream_lower);
         let frame_diff_digest = if req.state_diff_digest != B256::ZERO {
             req.state_diff_digest
         } else {
@@ -1649,8 +1852,42 @@ impl R2ProbeExecutor {
 
         let stream_wcache = self.stream_witness_cache(&stream_lower, &req.snapshot.stream_name);
         {
-            let mut wcache = lock_unpoisoned(&stream_wcache);
-            wcache.sync_scope(overlay_store, req.block_scope_digest);
+            let mut wcache_guard = lock_unpoisoned(&stream_wcache);
+            let cur_tok = overlay_store.current_witness_epoch(&stream_lower);
+            let cancelled_in_lock = is_cancelled();
+            let context_ok_in_lock = is_context_current();
+            if cancelled_in_lock || !context_ok_in_lock || cur_tok != entry_witness_epoch {
+                let (class, outcome_label, stall_code, message) = if cancelled_in_lock {
+                    (
+                        R2ProbeFailureClass::ActivePreempted,
+                        "preempted",
+                        StallCode::DropR2Preempted,
+                        "cancelled_before_r2".to_string(),
+                    )
+                } else {
+                    (
+                        R2ProbeFailureClass::StaleEpochOrContext,
+                        "stale_context",
+                        StallCode::DropR2Preempted,
+                        "stale_context_before_r2".to_string(),
+                    )
+                };
+                return Err(R2ProbeBatchError {
+                    class,
+                    outcome_label,
+                    stall_code,
+                    message,
+                });
+            }
+            if !wcache_guard.sync_scope_if_current(overlay_store, req.block_scope_digest, cur_tok) {
+                return Err(R2ProbeBatchError {
+                    class: R2ProbeFailureClass::StaleEpochOrContext,
+                    outcome_label: "stale_context",
+                    stall_code: StallCode::DropR2Preempted,
+                    message: "stale_context_before_r2".to_string(),
+                });
+            }
+            let wcache = &mut wcache_guard.cache;
             // Hoist `is_witness_epoch_valid` and `has_any_non_storage_override` ONCE per frame
             // instead of scanning per-edge (~280x/frame -> 1x/frame)!
             let epoch_valid = wcache.is_epoch_valid(overlay_store);
@@ -1742,14 +1979,29 @@ impl R2ProbeExecutor {
         let mut worker_thread_name = String::new();
 
         if !dirty_batch.is_empty() {
-            if is_cancelled() || !is_context_current() {
-                let (class, outcome_label, stall_code) =
-                    classify_r2_probe_error("cancelled_before_r2", is_context_current(), true);
+            let cancelled_before_dirty = is_cancelled();
+            let context_ok_before_dirty = is_context_current();
+            if cancelled_before_dirty || !context_ok_before_dirty {
+                let (class, outcome_label, stall_code, message) = if cancelled_before_dirty {
+                    (
+                        R2ProbeFailureClass::ActivePreempted,
+                        "preempted",
+                        StallCode::DropR2Preempted,
+                        "cancelled_before_r2".to_string(),
+                    )
+                } else {
+                    (
+                        R2ProbeFailureClass::StaleEpochOrContext,
+                        "stale_context",
+                        StallCode::DropR2Preempted,
+                        "stale_context_before_r2".to_string(),
+                    )
+                };
                 return Err(R2ProbeBatchError {
                     class,
                     outcome_label,
                     stall_code,
-                    message: "cancelled_before_r2".into(),
+                    message,
                 });
             }
 
@@ -1772,11 +2024,10 @@ impl R2ProbeExecutor {
                     })
                     .collect(),
                 max_threads: Some(hot_pool_threads()),
-                deadline_ms_from_now: if req.is_replay {
-                    None
-                } else {
-                    req.deadline_ms_from_now.map(|d| d.max(1))
-                },
+                // C12.0 Zero-Dual-Track (#827): ALWAYS honor `req.deadline_ms_from_now` uniformly
+                // regardless of `req.is_replay` so offline & live execute the exact same R2
+                // timeout/cancel path!
+                deadline_ms_from_now: req.deadline_ms_from_now.map(|d| d.max(1)),
                 skip_witness: false,
                 touched_accounts_aware: true,
             };
@@ -1888,68 +2139,132 @@ impl R2ProbeExecutor {
                 }
             }
 
-            // C11: Even when cancelled mid-batch (`batch_cancelled == true`), commit ALL already-
-            // completed probe outcomes & witnesses into `NativeWitnessQuoteCache` so the incoming
-            // newer frame immediately benefits, while STRICTLY skipping unstarted cancelled slots
-            // so they NEVER pollute `wcache`, `R2SimRejectCache`, or `failed_edge_ids`!
-            let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
-            {
-                let mut wcache = lock_unpoisoned(&stream_wcache);
-                wcache.sync_scope(overlay_store, req.block_scope_digest);
+            // C12.0 Late write-back scope guard: BEFORE locking `stream_wcache` or calling
+            // `wcache.sync_scope`, verify `is_context_current()`, witness epoch continuity, AND
+            // block scope match! If the block already advanced, skip witness & reject commit
+            // cleanly WITHOUT touching `wcache` (preventing late block N frames from wiping
+            // block N+1's witness cache!).
+            let context_still_current = is_context_current();
+            let current_witness_epoch = overlay_store.current_witness_epoch(&stream_lower);
+            let witness_epoch_unchanged = current_witness_epoch == entry_witness_epoch;
+            let sim_scope_still_matches = {
+                let rej = lock_unpoisoned(&self.sim_reject_cache);
+                !rej.initialized || rej.head_hash == req.block_scope_digest
+            };
+            let can_commit_witnesses =
+                context_still_current && witness_epoch_unchanged && sim_scope_still_matches;
 
-                for ((eid, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
-                    if batch_cancelled
-                        && !det.wire.ok
-                        && det.wire.error.as_deref() == Some("cancelled")
-                    {
-                        continue;
-                    }
-                    if let Some(triple) = process_dirty_outcome(
-                        eid,
-                        frame_diff_digest,
-                        reg,
-                        det,
-                        parsed_state_diff,
-                        req.fee_recipient,
-                        &mut lazy_dep_ctx,
-                        &mut wcache,
-                        &mut fresh_positive_quotes,
-                        &mut failed_edge_ids,
-                        &mut touched_accounts_by_edge,
-                        &mut exec_facts,
-                        &mut recorded_quotes,
-                        &mut unwitnessed_edges,
-                    ) {
-                        reject_candidates.push(triple);
+            let mut any_item_timed_out = false;
+            let mut late_scope_synced = false;
+            let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
+            if can_commit_witnesses {
+                let mut wcache_guard = lock_unpoisoned(&stream_wcache);
+                let still_same_scope = is_context_current()
+                    && overlay_store.current_witness_epoch(&stream_lower) == entry_witness_epoch
+                    && wcache_guard
+                        .last_scope_digest
+                        .is_none_or(|d| d == req.block_scope_digest);
+                if still_same_scope
+                    && wcache_guard.sync_scope_if_current(
+                        overlay_store,
+                        req.block_scope_digest,
+                        entry_witness_epoch,
+                    )
+                {
+                    late_scope_synced = true;
+                    let wcache = &mut wcache_guard.cache;
+
+                    for ((eid, reg), det) in dirty_batch.iter().zip(resp.results.iter()) {
+                        if !det.wire.ok {
+                            if det.wire.error.as_deref() == Some("cancelled") {
+                                continue;
+                            }
+                            if det
+                                .wire
+                                .error
+                                .as_deref()
+                                .is_some_and(is_per_item_timeout_error)
+                            {
+                                any_item_timed_out = true;
+                                exec_facts.push(ExecFact::TimedOut);
+                                recorded_quotes.push(r2_quote_fact(
+                                    eid,
+                                    RecordedR2QuoteSource::Deferred,
+                                    None,
+                                    Some(det.wire.witnessed_slots.len() as u64),
+                                    Some(det.wire.unwitnessed_account_read),
+                                    det.wire.error.clone(),
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(triple) = process_dirty_outcome(
+                            eid,
+                            frame_diff_digest,
+                            reg,
+                            det,
+                            parsed_state_diff,
+                            req.fee_recipient,
+                            &mut lazy_dep_ctx,
+                            wcache,
+                            &mut fresh_positive_quotes,
+                            &mut failed_edge_ids,
+                            &mut touched_accounts_by_edge,
+                            &mut exec_facts,
+                            &mut recorded_quotes,
+                            &mut unwitnessed_edges,
+                        ) {
+                            reject_candidates.push(triple);
+                        }
                     }
                 }
             }
 
-            if !reject_candidates.is_empty() {
+            if can_commit_witnesses && !reject_candidates.is_empty() {
                 let now_ms = clock.now_unix_ms();
                 let mut rej = lock_unpoisoned(&self.sim_reject_cache);
-                for (edge_id, dep_digest, fact) in reject_candidates {
-                    // P1-04: key strictly by failing direction (`edge_id`) + execution dependency digest,
-                    // NEVER by whole-pool `instance_key`!
-                    let _ = rej.record_direction_if_eligible(
-                        req.parent_hash,
-                        req.graph_generation,
-                        &edge_id,
-                        dep_digest,
-                        &fact,
-                        now_ms,
-                    );
+                if !rej.initialized || rej.head_hash == req.block_scope_digest {
+                    for (edge_id, dep_digest, fact) in reject_candidates {
+                        // P1-04: key strictly by failing direction (`edge_id`) + execution dependency digest,
+                        // NEVER by whole-pool `instance_key`!
+                        let _ = rej.record_direction_if_eligible(
+                            req.parent_hash,
+                            req.graph_generation,
+                            &edge_id,
+                            dep_digest,
+                            &fact,
+                            now_ms,
+                        );
+                    }
                 }
             }
 
-            if batch_cancelled {
-                let (class, outcome_label, stall_code) =
-                    classify_r2_probe_error("cancelled_in_r2", is_context_current(), true);
+            if batch_cancelled || is_cancelled() {
                 return Err(R2ProbeBatchError {
-                    class,
-                    outcome_label,
-                    stall_code,
+                    class: R2ProbeFailureClass::ActivePreempted,
+                    outcome_label: "preempted",
+                    stall_code: StallCode::DropR2Preempted,
                     message: "cancelled_in_r2".into(),
+                });
+            }
+            if !context_still_current
+                || !witness_epoch_unchanged
+                || !sim_scope_still_matches
+                || !late_scope_synced
+            {
+                return Err(R2ProbeBatchError {
+                    class: R2ProbeFailureClass::StaleEpochOrContext,
+                    outcome_label: "stale_context",
+                    stall_code: StallCode::DropR2Preempted,
+                    message: "stale_context_in_r2".into(),
+                });
+            }
+            if any_item_timed_out {
+                return Err(R2ProbeBatchError {
+                    class: R2ProbeFailureClass::DeadlineExpired,
+                    outcome_label: "deadline_expired",
+                    stall_code: StallCode::AbortEvalDeadline,
+                    message: "r2_item_timeout".into(),
                 });
             }
         }
@@ -2012,17 +2327,28 @@ fn process_dirty_outcome(
             .error
             .clone()
             .unwrap_or_else(|| "r2_probe_infra_error".into());
-        // R-05: TimedOut / InfraError NEVER enter SimRejectCache!
-        let fact = if msg.contains("timeout") {
-            ExecFact::TimedOut
-        } else {
-            ExecFact::InfraError {
-                stage: "r2_probe".into(),
-                code: "dirty_edge_failed".into(),
-                message: msg.clone(),
-            }
-        };
-        exec_facts.push(fact);
+        // R-05 + C12.0: Per-item timeout & cancellation NEVER enter `failed_edges`,
+        // `NativeWitnessQuoteCache`, or `R2SimRejectCache` as deterministic reverts!
+        if msg == "cancelled" {
+            return None;
+        }
+        if is_per_item_timeout_error(&msg) {
+            exec_facts.push(ExecFact::TimedOut);
+            recorded_quotes.push(r2_quote_fact(
+                eid,
+                RecordedR2QuoteSource::Deferred,
+                None,
+                w_slots,
+                Some(wire.unwitnessed_account_read),
+                Some(msg),
+            ));
+            return None;
+        }
+        exec_facts.push(ExecFact::InfraError {
+            stage: "r2_probe".into(),
+            code: "dirty_edge_failed".into(),
+            message: msg.clone(),
+        });
         failed_edges.insert(eid.to_string());
         recorded_quotes.push(r2_quote_fact(
             eid,
@@ -3141,5 +3467,249 @@ mod tests {
         assert!(wcache
             .lookup(&store, "e-prop", d1, &diff, fee_titan)
             .is_none());
+    }
+
+    #[test]
+    fn c12_0_r2_stale_frame_cannot_wipe_new_scope() {
+        let revm = Arc::new(
+            RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("memory revm"),
+        );
+        let exec = R2ProbeExecutor::new(Arc::clone(&revm));
+        let overlay_store = NativePropAmmOverlayStore::new();
+        let clock = VirtualClock::new(1_798_500_000_000);
+
+        let scope_n = B256::repeat_byte(0x10);
+        let scope_n1 = B256::repeat_byte(0x11);
+        let pool = address!("5555555555555555555555555555555555555555");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+
+        let mk_probe = |eid: &str| {
+            let spec = PropAmmR2ProbeSpec {
+                edge_id: eid.to_string(),
+                pool_address: format!("{pool:#x}"),
+                instance_key: format!("{pool:#x}"),
+                token_in: format!("{weth:#x}"),
+                token_out: format!("{usdc:#x}"),
+                protocol: ProbeProtocol::StandaloneStartupPrefix,
+                from: format!("{owner:#x}"),
+                to: format!("{pool:#x}"),
+                data_hex: "0xdeadbeef".to_string(),
+                gas_limit: 200_000,
+                amount_in_raw: "1000".to_string(),
+                recorder_address: Some(format!(
+                    "{:#x}",
+                    address!("3333333333333333333333333333333333333333")
+                )),
+                diagnostic_key_hex: None,
+                diagnostic_flow_hashes: Vec::new(),
+                is_standby: false,
+                slot_index: None,
+                conflict_resources: Vec::new(),
+            };
+            RegisteredProbeEntry::from_spec(&spec).expect("valid probe")
+        };
+
+        let probes = HashMap::from([
+            ("edge-cached-1".to_string(), mk_probe("edge-cached-1")),
+            ("edge-cached-2".to_string(), mk_probe("edge-cached-2")),
+            ("edge-dirty-1".to_string(), mk_probe("edge-dirty-1")),
+        ]);
+
+        // 1. Populate `NativeWitnessQuoteCache` for block `N+1` (`scope_n1`) with 2 entries!
+        exec.advance_block_scope(scope_n1, 2);
+        exec.seed_stream_witness_quote_for_test(
+            "bombora",
+            &overlay_store,
+            scope_n1,
+            "edge-cached-1",
+            B256::repeat_byte(0xaa),
+            (U256::from(1_000u64), U256::from(1_050u64)),
+        );
+        exec.seed_stream_witness_quote_for_test(
+            "bombora",
+            &overlay_store,
+            scope_n1,
+            "edge-cached-2",
+            B256::repeat_byte(0xbb),
+            (U256::from(2_000u64), U256::from(2_100u64)),
+        );
+        assert_eq!(exec.stream_witness_cache_stats("bombora"), (2, 0));
+
+        let frame_n = StreamFrameSnapshot {
+            stream_name: "bombora".to_string(),
+            ws_url: String::new(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block: Some(101),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_500_000_000.0,
+            earliest_expires_at_ms: 1_798_500_010_000.0,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::repeat_byte(0xaa)),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+        let ownership = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::from([
+                "edge-cached-1".to_string(),
+                "edge-cached-2".to_string(),
+                "edge-dirty-1".to_string(),
+            ]),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::new(),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        let empty_diff = CanonicalStateDiff::default();
+        let target_env = WireTargetEnv {
+            number: 101,
+            timestamp: 1_798_500_012,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: Address::repeat_byte(0x99),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let cached_targets = vec!["edge-cached-1".to_string(), "edge-cached-2".to_string()];
+        let dirty_targets = vec!["edge-dirty-1".to_string()];
+
+        for (label, targets) in [
+            ("100pct-cache-hit", cached_targets.as_slice()),
+            ("dirty", dirty_targets.as_slice()),
+        ] {
+            let req = R2ProbeBatchRequest {
+                chain_id: 1,
+                parent_hash: scope_n,
+                graph_generation: 1,
+                block_scope_digest: scope_n,
+                target_env: target_env.clone(),
+                owner_address: owner,
+                fee_recipient: FeeRecipientSpec::DefaultCoinbase,
+                snapshot: &frame_n,
+                ownership: &ownership,
+                exec_state_diff: &empty_diff,
+                state_diff_digest: B256::repeat_byte(0xaa),
+                target_edge_ids: targets,
+                probes: &probes,
+                base_r2_overrides: &[],
+                required_code_bundle_ids: &[],
+                default_recorder_code_bundle_id: None,
+                harness_addresses: &[],
+                deadline_ms_from_now: Some(500),
+                is_replay: false,
+            };
+
+            // (a) Already-cancelled block N frame MUST return `ActivePreempted` BEFORE `sync_scope`!
+            let err_cancel = exec
+                .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                    &req,
+                    &empty_diff,
+                    HotPoolTier::HighPriority,
+                    false,
+                    &overlay_store,
+                    Some(&AtomicBool::new(true)),
+                    || true,
+                    &clock,
+                )
+                .expect_err("cancelled block N frame must abort");
+            assert_eq!(
+                err_cancel.class,
+                R2ProbeFailureClass::ActivePreempted,
+                "{label}: expected ActivePreempted"
+            );
+            assert_eq!(
+                exec.stream_witness_cache_stats("bombora"),
+                (2, 0),
+                "{label}: cancelled block N frame MUST retain all block N+1 entries with 0 invalidations"
+            );
+
+            // (b) Stale-context block N frame MUST return `StaleEpochOrContext` BEFORE `sync_scope`!
+            let err_stale = exec
+                .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                    &req,
+                    &empty_diff,
+                    HotPoolTier::HighPriority,
+                    false,
+                    &overlay_store,
+                    Some(&AtomicBool::new(false)),
+                    || false,
+                    &clock,
+                )
+                .expect_err("stale block N frame must abort");
+            assert_eq!(
+                err_stale.class,
+                R2ProbeFailureClass::StaleEpochOrContext,
+                "{label}: expected StaleEpochOrContext"
+            );
+            assert_eq!(
+                exec.stream_witness_cache_stats("bombora"),
+                (2, 0),
+                "{label}: stale block N frame MUST retain all block N+1 entries with 0 invalidations"
+            );
+        }
+
+        // (c) Late write-back guard: block N dirty batch passes entry check while still current,
+        //     then context flips stale before write-back -> block N+1 cache still retains all
+        //     entries with 0 invalidations!
+        revm.state_db().seed_verified_block_state(
+            100,
+            scope_n,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+        );
+        let ctx_calls = std::sync::atomic::AtomicUsize::new(0);
+        let req_late = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: scope_n,
+            graph_generation: 1,
+            block_scope_digest: scope_n,
+            target_env,
+            owner_address: owner,
+            fee_recipient: FeeRecipientSpec::DefaultCoinbase,
+            snapshot: &frame_n,
+            ownership: &ownership,
+            exec_state_diff: &empty_diff,
+            state_diff_digest: B256::repeat_byte(0xcc),
+            target_edge_ids: &dirty_targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[],
+            deadline_ms_from_now: Some(500),
+            is_replay: false,
+        };
+        // Simulate context turning stale immediately after initial entry check (at lock check):
+        let err_late = exec
+            .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                &req_late,
+                &empty_diff,
+                HotPoolTier::HighPriority,
+                false,
+                &overlay_store,
+                Some(&AtomicBool::new(false)),
+                || ctx_calls.fetch_add(1, Ordering::AcqRel) == 0,
+                &clock,
+            )
+            .expect_err("mid-flight stale context must abort without wiping N+1 cache");
+        assert_eq!(err_late.class, R2ProbeFailureClass::StaleEpochOrContext);
+        assert_eq!(
+            exec.stream_witness_cache_stats("bombora"),
+            (2, 0),
+            "late write-back guard MUST retain all block N+1 entries with 0 invalidations"
+        );
     }
 }

@@ -30,7 +30,9 @@ use alloy_primitives::U512;
 use revm::bytecode::opcode;
 use revm::bytecode::Bytecode;
 use revm::context::journal::JournalInner;
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, ResultAndState};
+use revm::context::result::{EVMError, ExecutionResult, HaltReason};
+#[cfg(test)]
+use revm::context::result::ResultAndState;
 use revm::context::{BlockEnv, CfgEnv, Evm, Journal, JournalEntry, TxEnv};
 use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::context_interface::context::ContextError;
@@ -211,9 +213,14 @@ pub fn yield_if_hot_in_flight() {
 /// drops, and re-checks `HOT_IN_FLIGHT` in a `while` loop with a bounded `BULK_PAUSE_SLICE` safety
 /// poll (and `deadline`) so bulk workers truly yield across multi-millisecond hot frames without
 /// ever risking a missed wakeup or deadlock.
-pub fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
+///
+/// Returns `true` iff `deadline` has already expired (callers MUST break out rather than spinning!).
+pub fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) -> bool {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return true;
+    }
     if !is_hot_in_flight() {
-        return;
+        return false;
     }
     struct BulkWaiterGuard;
     impl Drop for BulkWaiterGuard {
@@ -230,7 +237,7 @@ pub fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
         let wait_dur = match deadline {
             Some(d) => match d.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => rem.min(BULK_PAUSE_SLICE),
-                _ => break,
+                _ => return true,
             },
             None => BULK_PAUSE_SLICE,
         };
@@ -239,6 +246,7 @@ pub fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
             .unwrap_or_else(|e| e.into_inner());
         guard = next_guard;
     }
+    deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 pub fn shared_hot_pool() -> &'static rayon::ThreadPool {
@@ -4611,6 +4619,7 @@ fn execute_dirty_edge_tx_reused<DB: DatabaseRef<Error = StateDbError>>(
     result_or_err
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_dirty_edge_tx<DB: DatabaseRef<Error = StateDbError>>(
     db: &mut CacheDB<DB>,
@@ -10856,6 +10865,7 @@ impl RevmCoreInner {
 
         let skip_witness = req.skip_witness;
         let concurrent_mutation = AtomicBool::new(false);
+        let bulk_timed_out = AtomicBool::new(false);
         let fatal_infra = FatalInfraTracker::new();
 
         let make_fail_outcome = |edge: &WireMdbxDirtyEdgeInput, error: String| {
@@ -10914,6 +10924,10 @@ impl RevmCoreInner {
                 return make_fail_outcome(edge, format_state_db_err(err));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
+                if is_bulk {
+                    bulk_timed_out.store(true, Ordering::Release);
+                    return make_fail_outcome(edge, "deadline_expired".to_string());
+                }
                 return make_fail_outcome(edge, "timeout".to_string());
             }
             let evm = evm_opt.as_mut().expect("evm initialized when batch_tx Ok");
@@ -11071,205 +11085,271 @@ impl RevmCoreInner {
             }
         };
 
-        let (results, was_cancelled): (Vec<DirtyEdgeDetailedOutcome>, bool) = if prepared.is_empty()
-        {
-            (Vec::new(), is_cancelled(cancel_flag))
-        } else if is_bulk {
-            // Chunked bulk execution on `shared_bulk_pool()` (max 2 threads), releasing
-            // MDBX RO txn BEFORE every `HOT_IDLE_CV` yield and every 4-probe chunk (ARCH-07).
-            let workers = threads_used.clamp(1, bulk_pool_threads()).min(prepared.len());
-            let next_idx = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<DirtyEdgeDetailedOutcome>>> =
-                (0..prepared.len()).map(|_| Mutex::new(None)).collect();
-            shared_bulk_pool().install(|| {
-                rayon::scope(|s| {
-                    for _ in 0..workers {
-                        s.spawn(|_| {
-                            loop {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum BatchAbortReason {
+            None,
+            Cancelled,
+            DeadlineExpired,
+        }
+
+        let (results, abort_reason): (Vec<DirtyEdgeDetailedOutcome>, BatchAbortReason) =
+            if prepared.is_empty() {
+                (
+                    Vec::new(),
+                    if is_cancelled(cancel_flag) {
+                        BatchAbortReason::Cancelled
+                    } else {
+                        BatchAbortReason::None
+                    },
+                )
+            } else if is_bulk {
+                // Chunked bulk execution on `shared_bulk_pool()` (max 2 threads), releasing
+                // MDBX RO txn BEFORE every `HOT_IDLE_CV` yield and every 4-probe chunk (ARCH-07).
+                // C12.0: Check deadline BEFORE claiming each chunk and upon `HOT_IDLE_CV` yield
+                // expiry so expired deadlines exit cleanly with ZERO busy-spin and remain strictly
+                // distinct from `Cancelled`.
+                let workers = threads_used.clamp(1, bulk_pool_threads()).min(prepared.len());
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<Mutex<Option<DirtyEdgeDetailedOutcome>>> =
+                    (0..prepared.len()).map(|_| Mutex::new(None)).collect();
+                shared_bulk_pool().install(|| {
+                    rayon::scope(|s| {
+                        for _ in 0..workers {
+                            s.spawn(|_| {
+                                'outer: loop {
+                                    if is_cancelled(cancel_flag) {
+                                        break 'outer;
+                                    }
+                                    if bulk_timed_out.load(Ordering::Acquire)
+                                        || deadline.is_some_and(|d| Instant::now() >= d)
+                                    {
+                                        bulk_timed_out.store(true, Ordering::Release);
+                                        break 'outer;
+                                    }
+                                    if pause_bulk_if_hot_in_flight(deadline) {
+                                        bulk_timed_out.store(true, Ordering::Release);
+                                        break 'outer;
+                                    }
+                                    if is_cancelled(cancel_flag) {
+                                        break 'outer;
+                                    }
+                                    if bulk_timed_out.load(Ordering::Acquire)
+                                        || deadline.is_some_and(|d| Instant::now() >= d)
+                                    {
+                                        bulk_timed_out.store(true, Ordering::Release);
+                                        break 'outer;
+                                    }
+                                    let start = next_idx
+                                        .fetch_add(BULK_YIELD_CHUNK_SIZE, Ordering::Relaxed);
+                                    if start >= prepared.len() {
+                                        break 'outer;
+                                    }
+                                    let end = (start + BULK_YIELD_CHUNK_SIZE).min(prepared.len());
+                                    // Open chunk-scoped `MdbxBatchTx` + reusable `DirtyEvm`, dropping
+                                    // immediately if `HOT_IN_FLIGHT` rises mid-chunk or at chunk end!
+                                    let mut idx = start;
+                                    while idx < end {
+                                        if is_cancelled(cancel_flag) {
+                                            break 'outer;
+                                        }
+                                        if bulk_timed_out.load(Ordering::Acquire)
+                                            || deadline.is_some_and(|d| Instant::now() >= d)
+                                        {
+                                            bulk_timed_out.store(true, Ordering::Release);
+                                            break 'outer;
+                                        }
+                                        if is_hot_in_flight() {
+                                            if pause_bulk_if_hot_in_flight(deadline) {
+                                                bulk_timed_out.store(true, Ordering::Release);
+                                                break 'outer;
+                                            }
+                                            continue;
+                                        }
+                                        let batch_tx_res = state_db.open_batch_tx(&mode);
+                                        let mut evm_opt = match &batch_tx_res {
+                                            Ok(opt) => {
+                                                let wdb = DirtyWorkerDb::new(
+                                                    &state_db,
+                                                    parent_hash,
+                                                    mode.clone(),
+                                                    &shared_l0,
+                                                    shared_l0_has_non_harness_non_storage_override,
+                                                    &extra_l0s,
+                                                    opt.as_ref(),
+                                                    hoisted_block_cache.clone(),
+                                                    batch_harness_addrs,
+                                                    skip_witness,
+                                                );
+                                                Some(build_dirty_reusable_evm(
+                                                    CacheDB::new(wdb),
+                                                    chain_id,
+                                                    &block_env,
+                                                    profile,
+                                                ))
+                                            }
+                                            Err(_) => None,
+                                        };
+                                        let batch_err = batch_tx_res.as_ref().err();
+                                        while idx < end {
+                                            if is_cancelled(cancel_flag) {
+                                                break 'outer;
+                                            }
+                                            if bulk_timed_out.load(Ordering::Acquire)
+                                                || deadline.is_some_and(|d| Instant::now() >= d)
+                                            {
+                                                bulk_timed_out.store(true, Ordering::Release);
+                                                break 'outer;
+                                            }
+                                            if is_hot_in_flight() {
+                                                break;
+                                            }
+                                            let val =
+                                                run_edge_on_evm(&mut evm_opt, batch_err, idx);
+                                            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some(val);
+                                            idx += 1;
+                                        }
+                                        // `evm_opt` and `batch_tx_res` drop here BEFORE any yield!
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+                let cancelled = is_cancelled(cancel_flag);
+                let timed_out = bulk_timed_out.load(Ordering::Acquire);
+                let raw_slots: Vec<Option<DirtyEdgeDetailedOutcome>> = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                    .collect();
+                let any_missing = raw_slots.iter().any(Option::is_none);
+                if cancelled {
+                    let any_completed = raw_slots.iter().any(Option::is_some);
+                    let out = if any_completed {
+                        raw_slots
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, opt)| {
+                                opt.unwrap_or_else(|| {
+                                    make_fail_outcome(prepared[i].edge, "cancelled".to_string())
+                                })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (out, BatchAbortReason::Cancelled)
+                } else if timed_out || any_missing {
+                    let out = raw_slots
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, opt)| {
+                            opt.unwrap_or_else(|| {
+                                make_fail_outcome(
+                                    prepared[i].edge,
+                                    "deadline_expired".to_string(),
+                                )
+                            })
+                        })
+                        .collect();
+                    (out, BatchAbortReason::DeadlineExpired)
+                } else {
+                    (
+                        raw_slots
+                            .into_iter()
+                            .map(|opt| opt.expect("missing bulk dirty edge slot"))
+                            .collect(),
+                        BatchAbortReason::None,
+                    )
+                }
+            } else {
+                // Hot path (`C11`): bounded parallel work-stealing on `shared_hot_pool()` with
+                // ONE stack-scoped `MdbxBatchTx`, ONE reusable `DirtyEvm<CacheDB<DirtyWorkerDb>>`,
+                // and cooperative mid-R2 `cancel_flag` preemption preserving ALL completed outcomes!
+                let workers = threads_used.clamp(1, prepared.len());
+                let next_idx = AtomicUsize::new(0);
+                let slots: Vec<Mutex<Option<DirtyEdgeDetailedOutcome>>> =
+                    (0..prepared.len()).map(|_| Mutex::new(None)).collect();
+                shared_hot_pool().install(|| {
+                    rayon::scope(|s| {
+                        for _ in 0..workers {
+                            s.spawn(|_| {
                                 if is_cancelled(cancel_flag) {
-                                    break;
+                                    return;
                                 }
-                                pause_bulk_if_hot_in_flight(deadline);
-                                if is_cancelled(cancel_flag) {
-                                    break;
-                                }
-                                let start =
-                                    next_idx.fetch_add(BULK_YIELD_CHUNK_SIZE, Ordering::Relaxed);
-                                if start >= prepared.len() {
-                                    break;
-                                }
-                                let end = (start + BULK_YIELD_CHUNK_SIZE).min(prepared.len());
-                                // Open chunk-scoped `MdbxBatchTx` + reusable `DirtyEvm`, dropping
-                                // immediately if `HOT_IN_FLIGHT` rises mid-chunk or at chunk end!
-                                let mut idx = start;
-                                while idx < end {
+                                let batch_tx_res = state_db.open_batch_tx(&mode);
+                                let mut evm_opt = match &batch_tx_res {
+                                    Ok(opt) => {
+                                        let wdb = DirtyWorkerDb::new(
+                                            &state_db,
+                                            parent_hash,
+                                            mode.clone(),
+                                            &shared_l0,
+                                            shared_l0_has_non_harness_non_storage_override,
+                                            &extra_l0s,
+                                            opt.as_ref(),
+                                            hoisted_block_cache.clone(),
+                                            batch_harness_addrs,
+                                            skip_witness,
+                                        );
+                                        Some(build_dirty_reusable_evm(
+                                            CacheDB::new(wdb),
+                                            chain_id,
+                                            &block_env,
+                                            profile,
+                                        ))
+                                    }
+                                    Err(_) => None,
+                                };
+                                let batch_err = batch_tx_res.as_ref().err();
+                                loop {
                                     if is_cancelled(cancel_flag) {
                                         break;
                                     }
-                                    if is_hot_in_flight() {
-                                        pause_bulk_if_hot_in_flight(deadline);
-                                        continue;
+                                    let edge_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                    if edge_idx >= prepared.len() {
+                                        break;
                                     }
-                                    let batch_tx_res = state_db.open_batch_tx(&mode);
-                                    let mut evm_opt = match &batch_tx_res {
-                                        Ok(opt) => {
-                                            let wdb = DirtyWorkerDb::new(
-                                                &state_db,
-                                                parent_hash,
-                                                mode.clone(),
-                                                &shared_l0,
-                                                shared_l0_has_non_harness_non_storage_override,
-                                                &extra_l0s,
-                                                opt.as_ref(),
-                                                hoisted_block_cache.clone(),
-                                                batch_harness_addrs,
-                                                skip_witness,
-                                            );
-                                            Some(build_dirty_reusable_evm(
-                                                CacheDB::new(wdb),
-                                                chain_id,
-                                                &block_env,
-                                                profile,
-                                            ))
-                                        }
-                                        Err(_) => None,
-                                    };
-                                    let batch_err = batch_tx_res.as_ref().err();
-                                    while idx < end {
-                                        if is_cancelled(cancel_flag) || is_hot_in_flight() {
-                                            break;
-                                        }
-                                        let val = run_edge_on_evm(&mut evm_opt, batch_err, idx);
-                                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                            Some(val);
-                                        idx += 1;
-                                    }
-                                    // `evm_opt` and `batch_tx_res` drop here BEFORE any yield!
+                                    let val = run_edge_on_evm(&mut evm_opt, batch_err, edge_idx);
+                                    *slots[edge_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(val);
                                 }
-                            }
-                        });
-                    }
+                            });
+                        }
+                    });
                 });
-            });
-            let cancelled = is_cancelled(cancel_flag);
-            let raw_slots: Vec<Option<DirtyEdgeDetailedOutcome>> = slots
-                .into_iter()
-                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let any_missing = raw_slots.iter().any(Option::is_none);
-            if cancelled || any_missing {
-                let any_completed = raw_slots.iter().any(Option::is_some);
-                let out = if any_completed {
-                    raw_slots
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, opt)| {
-                            opt.unwrap_or_else(|| {
-                                make_fail_outcome(prepared[i].edge, "cancelled".to_string())
+                let cancelled = is_cancelled(cancel_flag);
+                let raw_slots: Vec<Option<DirtyEdgeDetailedOutcome>> = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                    .collect();
+                let any_missing = raw_slots.iter().any(Option::is_none);
+                if cancelled || any_missing {
+                    let any_completed = raw_slots.iter().any(Option::is_some);
+                    let out = if any_completed {
+                        raw_slots
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, opt)| {
+                                opt.unwrap_or_else(|| {
+                                    make_fail_outcome(prepared[i].edge, "cancelled".to_string())
+                                })
                             })
-                        })
-                        .collect()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (out, BatchAbortReason::Cancelled)
                 } else {
-                    Vec::new()
-                };
-                (out, true)
-            } else {
-                (
-                    raw_slots
-                        .into_iter()
-                        .map(|opt| opt.expect("missing bulk dirty edge slot"))
-                        .collect(),
-                    false,
-                )
-            }
-        } else {
-            // Hot path (`C11`): bounded parallel work-stealing on `shared_hot_pool()` with
-            // ONE stack-scoped `MdbxBatchTx`, ONE reusable `DirtyEvm<CacheDB<DirtyWorkerDb>>`,
-            // and cooperative mid-R2 `cancel_flag` preemption preserving ALL completed outcomes!
-            let workers = threads_used.clamp(1, prepared.len());
-            let next_idx = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<DirtyEdgeDetailedOutcome>>> =
-                (0..prepared.len()).map(|_| Mutex::new(None)).collect();
-            shared_hot_pool().install(|| {
-                rayon::scope(|s| {
-                    for _ in 0..workers {
-                        s.spawn(|_| {
-                            if is_cancelled(cancel_flag) {
-                                return;
-                            }
-                            let batch_tx_res = state_db.open_batch_tx(&mode);
-                            let mut evm_opt = match &batch_tx_res {
-                                Ok(opt) => {
-                                    let wdb = DirtyWorkerDb::new(
-                                        &state_db,
-                                        parent_hash,
-                                        mode.clone(),
-                                        &shared_l0,
-                                        shared_l0_has_non_harness_non_storage_override,
-                                        &extra_l0s,
-                                        opt.as_ref(),
-                                        hoisted_block_cache.clone(),
-                                        batch_harness_addrs,
-                                        skip_witness,
-                                    );
-                                    Some(build_dirty_reusable_evm(
-                                        CacheDB::new(wdb),
-                                        chain_id,
-                                        &block_env,
-                                        profile,
-                                    ))
-                                }
-                                Err(_) => None,
-                            };
-                            let batch_err = batch_tx_res.as_ref().err();
-                            loop {
-                                if is_cancelled(cancel_flag) {
-                                    break;
-                                }
-                                let edge_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                if edge_idx >= prepared.len() {
-                                    break;
-                                }
-                                let val = run_edge_on_evm(&mut evm_opt, batch_err, edge_idx);
-                                *slots[edge_idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(val);
-                            }
-                        });
-                    }
-                });
-            });
-            let cancelled = is_cancelled(cancel_flag);
-            let raw_slots: Vec<Option<DirtyEdgeDetailedOutcome>> = slots
-                .into_iter()
-                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let any_missing = raw_slots.iter().any(Option::is_none);
-            if cancelled || any_missing {
-                let any_completed = raw_slots.iter().any(Option::is_some);
-                let out = if any_completed {
-                    raw_slots
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, opt)| {
-                            opt.unwrap_or_else(|| {
-                                make_fail_outcome(prepared[i].edge, "cancelled".to_string())
-                            })
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (out, true)
-            } else {
-                (
-                    raw_slots
-                        .into_iter()
-                        .map(|opt| opt.expect("missing hot dirty edge slot"))
-                        .collect(),
-                    false,
-                )
-            }
-        };
+                    (
+                        raw_slots
+                            .into_iter()
+                            .map(|opt| opt.expect("missing hot dirty edge slot"))
+                            .collect(),
+                        BatchAbortReason::None,
+                    )
+                }
+            };
 
         let l2_reads = self
             .state_db
@@ -11293,8 +11373,8 @@ impl RevmCoreInner {
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
             });
         }
-        if was_cancelled {
-            return Ok(DirtyEdgeDetailedResp {
+        match abort_reason {
+            BatchAbortReason::Cancelled => Ok(DirtyEdgeDetailedResp {
                 ok: false,
                 stale_tip: false,
                 state_masking_active: false,
@@ -11305,20 +11385,32 @@ impl RevmCoreInner {
                 results,
                 l2_mdbx_reads: l2_reads,
                 exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            }),
+            BatchAbortReason::DeadlineExpired => Ok(DirtyEdgeDetailedResp {
+                ok: false,
+                stale_tip: false,
+                state_masking_active: false,
+                cancelled: false,
+                fallback_reason: Some("deadline_expired".to_string()),
+                missing_code_bundle_ids: Vec::new(),
+                threads_used: threads_used as u32,
+                results,
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }),
+            BatchAbortReason::None => Ok(DirtyEdgeDetailedResp {
+                ok: true,
+                stale_tip: false,
+                state_masking_active: false,
+                cancelled: false,
+                fallback_reason: None,
+                missing_code_bundle_ids: Vec::new(),
+                threads_used: threads_used as u32,
+                results,
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }),
         }
-        Ok(DirtyEdgeDetailedResp {
-            ok: true,
-            stale_tip: false,
-            state_masking_active: false,
-            cancelled: false,
-            fallback_reason: None,
-            missing_code_bundle_ids: Vec::new(),
-            threads_used: threads_used as u32,
-            results,
-            l2_mdbx_reads: l2_reads,
-            exec_ms: started.elapsed().as_secs_f64() * 1000.0,
-        })
     }
 
     // -----------------------------------------------------------------------
@@ -14769,6 +14861,7 @@ mod tests {
 
     #[test]
     fn dirty_edge_skip_witness_bypasses_tracking_db_and_fails_closed() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
         let tip_num = 26_697_500u64;
         let tip_hash = B256::repeat_byte(0x9a);
@@ -14914,6 +15007,7 @@ mod tests {
 
     #[test]
     fn push_block_prestate_unwind_json_parsing_and_e2e_revm_execution() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_mdbx("unwind_e2e");
         let b_anchor = 26_698_000u64;
         let b_tip = 26_698_001u64;
@@ -17935,6 +18029,7 @@ mod tests {
 
     #[test]
     fn p0_05_unified_4_plus_2_pool_budget_and_large_live_r2_hot_routing() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
         let tip_num = 26_710_200u64;
         let tip_hash = B256::repeat_byte(0xb5);
@@ -18553,6 +18648,7 @@ mod tests {
 
     #[test]
     fn arch07_bulk_pool_true_yield_across_long_hot_frame_and_drops_mdbx_tx() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. `pause_bulk_if_hot_in_flight` MUST truly yield across a >20ms hot frame (> 4x 5ms slice)
         //    rather than waking early after one 5ms timeout!
         let hot_guard = HotInFlightGuard::enter();
@@ -19640,6 +19736,7 @@ mod tests {
 
     #[test]
     fn p0_02_strict_pool_only_from_tokio_thread_routes_mdbx_to_pools_and_propagates_fatal_errors() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use alloy_primitives::address;
         use crate::state_db::RethAccount;
 
@@ -21924,5 +22021,254 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    static HOT_IN_FLIGHT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn c12_0_bulk_deadline_exits_without_spin() {
+        let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let parent_num = 26_730_200u64;
+        let parent_hash = B256::repeat_byte(0xc2);
+        let owner = Address::repeat_byte(0x11);
+        let pool = Address::repeat_byte(0x55);
+
+        // Pool bytecode: SLOAD(CALLDATALOAD(0)) first so `state_db` L1 hit fires immediately at
+        // edge start, then a brief ~15k loop so mid-batch HotInFlightGuard reliably intersects
+        // between edges, then RETURN(32).
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x60, 0x00, 0x35, 0x54, 0x60, 0x00, 0x52]); // MSTORE(0, SLOAD(CALLDATALOAD(0)))
+        code.extend_from_slice(&[0x60, 0x00]); // counter = 0
+        let head = code.len() as u8;
+        code.extend_from_slice(&[0x5b, 0x60, 0x01, 0x01, 0x80, 0x61, 0x3a, 0x98, 0x10]); // 15_000 < counter
+        let exit_patch = code.len() + 1;
+        code.extend_from_slice(&[0x60, 0x00, 0x57, 0x60, head, 0x56]);
+        let after = code.len() as u8;
+        code[exit_patch] = after;
+        code.extend_from_slice(&[0x5b, 0x50, 0x60, 0x20, 0x60, 0x00, 0xf3]); // POP; RETURN(0, 32)
+        let bc = build_bytecode(code).unwrap();
+        let ch = bc.hash_slow();
+
+        let num_edges = 64usize;
+        let mut storages = Vec::with_capacity(num_edges);
+        for i in 0..num_edges {
+            storages.push(((pool, U256::from(i as u64)), U256::from(1_000u64 + i as u64)));
+        }
+        let core = Arc::new(RevmCoreInner::new_memory_only_inproc(2).unwrap());
+        core.state_db().seed_verified_block_state(
+            parent_num,
+            parent_hash,
+            vec![
+                (
+                    owner,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    pool,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            storages,
+            vec![(ch, bc)],
+            &[],
+        );
+
+        let edges: Vec<WireMdbxDirtyEdgeInput> = (0..num_edges)
+            .map(|i| WireMdbxDirtyEdgeInput {
+                id: Some(format!("bulk-edge-{i}")),
+                from: owner,
+                to: pool,
+                data: Bytes::copy_from_slice(&U256::from(i as u64).to_be_bytes::<32>()),
+                value: U256::ZERO,
+                gas_limit: 5_000_000,
+                gas_price: Some(1_000_000_000),
+                recorder: None,
+                recorder_code_bundle_id: None,
+                extra_overrides: Vec::new(),
+            })
+            .collect();
+
+        let make_bulk_req = |deadline_ms: Option<u64>| WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash,
+            target_env: WireTargetEnv {
+                number: parent_num + 1,
+                timestamp: 1_798_700_024,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 1_000_000_000,
+                fee_recipient: Address::repeat_byte(0xf2),
+                prevrandao: Some(B256::ZERO),
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: Vec::new(),
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: edges.clone(),
+            max_threads: Some(1),
+            deadline_ms_from_now: deadline_ms,
+            skip_witness: true, // BULK path!
+            touched_accounts_aware: false,
+        };
+
+        // 1. `pause_bulk_if_hot_in_flight` returns `true` promptly on expired deadline while hot is active.
+        {
+            let _hot = HotInFlightGuard::enter();
+            let t0 = Instant::now();
+            assert!(pause_bulk_if_hot_in_flight(Some(Instant::now())));
+            assert!(t0.elapsed() < Duration::from_millis(50));
+
+            let t1 = Instant::now();
+            assert!(pause_bulk_if_hot_in_flight(Some(
+                Instant::now() + Duration::from_millis(12)
+            )));
+            let elapsed = t1.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(10) && elapsed < Duration::from_millis(200),
+                "pause_bulk_if_hot_in_flight should park cleanly until deadline without spinning, elapsed={elapsed:?}"
+            );
+        }
+
+        // 2. Already-expired deadline (`0 ms`) with `HotInFlightGuard` active exits immediately
+        //    with `deadline_expired` (NOT `cancelled`, ZERO busy-spin!).
+        {
+            let _hot = HotInFlightGuard::enter();
+            let t0 = Instant::now();
+            let resp = core
+                .run_dirty_edges_inproc_with_state_diff_and_cancel(
+                    &make_bulk_req(Some(0)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "expired bulk batch with HotInFlightGuard must exit immediately, elapsed={elapsed:?}"
+            );
+            assert!(!resp.ok);
+            assert!(
+                !resp.cancelled,
+                "deadline expiry MUST NOT be conflated with cancelled"
+            );
+            assert_eq!(resp.fallback_reason.as_deref(), Some("deadline_expired"));
+            assert_eq!(resp.results.len(), num_edges);
+            assert!(resp
+                .results
+                .iter()
+                .all(|d| !d.wire.ok && d.wire.error.as_deref() == Some("deadline_expired")));
+        }
+
+        // 3. Partial completion + mid-batch `HotInFlightGuard` + short deadline (`45 ms`):
+        //    `HotInFlightGuard` remains held UNTIL AFTER the bulk worker returns — proving ZERO
+        //    livelock/spin, preservation of all completed slots, and exact `"deadline_expired"`
+        //    classification (never `"cancelled"`).
+        //    Retry briefly if an unrelated concurrent unit test held global `HOT_IN_FLIGHT`
+        //    across the entire launch window before edge 0 could execute.
+        {
+            let mut verified_partial = false;
+            for _attempt in 0..8 {
+                let wait_idle_start = Instant::now();
+                while is_hot_in_flight() && wait_idle_start.elapsed() < Duration::from_millis(250) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+
+                let baseline_hits = core.state_db().metrics.load_l1_hits();
+                let core_w = Arc::clone(&core);
+                let req_w = make_bulk_req(Some(45));
+                let t0 = Instant::now();
+                let handle = std::thread::spawn(move || {
+                    core_w
+                        .run_dirty_edges_inproc_with_state_diff_and_cancel(&req_w, None, None)
+                        .unwrap()
+                });
+
+                // Edge 0 causes at most 4 L1 hits (`owner`, `pool`, `code`, `slot 0`), so hit #5
+                // proves Edge 0 already completed and stored `slots[0]` before Edge 1 began!
+                while core.state_db().metrics.load_l1_hits() < baseline_hits + 5
+                    && t0.elapsed() < Duration::from_millis(35)
+                {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+
+                // Hold `HotInFlightGuard` across `handle.join()` — old code busy-spun FOREVER here!
+                let hot_guard = HotInFlightGuard::enter();
+                let partial = handle.join().unwrap();
+                drop(hot_guard);
+                let elapsed = t0.elapsed();
+
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "BULK batch must exit promptly on deadline while HotInFlightGuard is active, elapsed={elapsed:?}"
+                );
+                assert!(!partial.ok);
+                assert!(
+                    !partial.cancelled,
+                    "deadline expiry MUST NOT set cancelled=true"
+                );
+                assert_eq!(partial.fallback_reason.as_deref(), Some("deadline_expired"));
+                assert_eq!(partial.results.len(), num_edges);
+
+                let completed = partial.results.iter().filter(|d| d.wire.ok).count();
+                let expired = partial
+                    .results
+                    .iter()
+                    .filter(|d| !d.wire.ok && d.wire.error.as_deref() == Some("deadline_expired"))
+                    .count();
+                let falsely_cancelled = partial
+                    .results
+                    .iter()
+                    .filter(|d| d.wire.error.as_deref() == Some("cancelled"))
+                    .count();
+                assert_eq!(falsely_cancelled, 0);
+                assert_eq!(completed + expired, num_edges);
+
+                if completed >= 1 && expired >= 1 {
+                    for (idx, det) in partial.results.iter().enumerate() {
+                        if det.wire.ok {
+                            assert!(det.wire.status_ok);
+                            assert_eq!(
+                                U256::from_be_slice(det.wire.return_data.as_ref()),
+                                U256::from(1_000u64 + idx as u64)
+                            );
+                        }
+                    }
+                    verified_partial = true;
+                    break;
+                }
+            }
+            assert!(
+                verified_partial,
+                "expected partial completion + deadline_expired remainder within retry window"
+            );
+        }
+
+        // 4. Contrast: `cancel_flag == true` classifies strictly as `"cancelled"` (NOT `"deadline_expired"`).
+        {
+            let cancel_flag = AtomicBool::new(true);
+            let resp = core
+                .run_dirty_edges_inproc_with_state_diff_and_cancel(
+                    &make_bulk_req(Some(5_000)),
+                    None,
+                    Some(&cancel_flag),
+                )
+                .unwrap();
+            assert!(!resp.ok);
+            assert!(resp.cancelled);
+            assert_eq!(resp.fallback_reason.as_deref(), Some("cancelled"));
+        }
     }
 }

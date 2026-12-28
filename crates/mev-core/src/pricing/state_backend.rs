@@ -46,14 +46,240 @@ use mev_selector_vm::runtime::{
 
 // ─── Unified Backend Error & State Provider Trait ──────────────────────────
 
+/// Explicit 3-way classification for L0 pricing / state backend errors (`C12.0`):
+/// separates transient retryable infrastructure failures from fatal infrastructure failures
+/// (never retry) and confirmed per-edge business / EVM execution failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PricingErrorClass {
+    /// Transient infrastructure failure (`StaleTip`, `StateMaskingActive`, `ConcurrentMutation`):
+    /// NEVER disable individual edges; abort & roll back the batch so callers can re-resolve tip
+    /// and retry cleanly.
+    RetryableInfra,
+    /// Fatal infrastructure failure (`ThreadDisciplineViolation`, `DecodeError`, `InvalidEncoding`,
+    /// `MdbxUnavailable`, fatal DB read / I/O errors): NEVER retry and NEVER disable edges.
+    FatalInfra,
+    /// Confirmed per-edge business failure (EVM revert, calldata build failure, non-standard
+    /// token `balanceOf` slot discovery miss): affects ONLY that individual edge.
+    EdgeBusiness,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PricingStateError {
     Sqlite(String),
     Mdbx(String),
+    StaleTip {
+        requested_hash: B256,
+        mdbx_persisted_block: u64,
+        tip_delta_head: Option<B256>,
+    },
+    StateMaskingActive {
+        finish_block: u64,
+        unmasked_block: u64,
+    },
+    ConcurrentMutation(String),
+    MdbxUnavailable(String),
+    DecodeError(String),
     ThreadDisciplineViolation(String),
     MissingBlockHeader(u64),
     InvalidEncoding(String),
     RevmExecution(String),
+}
+
+impl PricingStateError {
+    /// Classifies this error strictly into [`PricingErrorClass`] without string flattening.
+    pub fn classify(&self) -> PricingErrorClass {
+        match self {
+            Self::StaleTip { .. }
+            | Self::StateMaskingActive { .. }
+            | Self::ConcurrentMutation(_) => PricingErrorClass::RetryableInfra,
+            Self::ThreadDisciplineViolation(_)
+            | Self::DecodeError(_)
+            | Self::InvalidEncoding(_)
+            | Self::MdbxUnavailable(_)
+            | Self::MissingBlockHeader(_)
+            | Self::Sqlite(_) => PricingErrorClass::FatalInfra,
+            Self::Mdbx(msg) => classify_pricing_error_message(msg, true),
+            Self::RevmExecution(msg) => classify_pricing_error_message(msg, false),
+        }
+    }
+
+    #[inline]
+    pub fn is_retryable_infra(&self) -> bool {
+        self.classify() == PricingErrorClass::RetryableInfra
+    }
+
+    #[inline]
+    pub fn is_fatal_infra(&self) -> bool {
+        self.classify() == PricingErrorClass::FatalInfra
+    }
+
+    #[inline]
+    pub fn is_infra_error(&self) -> bool {
+        self.classify() != PricingErrorClass::EdgeBusiness
+    }
+}
+
+/// Defense-in-depth classifier for error strings originating inside REVM (`EVMError::Database(...)`)
+/// or legacy test mocks. Preserves fatal-over-retryable precedence and keeps per-token
+/// non-standard ERC-20 slot-miss / contract-revert errors classified as [`PricingErrorClass::EdgeBusiness`].
+pub fn classify_pricing_error_message(msg: &str, default_fatal_if_mdbx: bool) -> PricingErrorClass {
+    let lower = msg.to_ascii_lowercase();
+    let has_fatal_marker = lower.contains("threaddisciplineviolation")
+        || lower.contains("thread_discipline")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("thread_policy")
+        || lower.contains("thread policy")
+        || lower.contains("strictpoolonly")
+        || lower.contains("decodeerror")
+        || lower.contains("mdbx_decode_error")
+        || lower.contains("decode_error")
+        || lower.contains("invalid revm bytecode")
+        || lower.contains("invalidencoding")
+        || lower.contains("state encoding error")
+        || lower.contains("mdbxunavailable")
+        || lower.contains("mdbx unavailable")
+        || lower.contains("mdbx_read_txn_error")
+        || lower.contains("mdbx_infra_error")
+        || lower.contains("libmdbx")
+        || lower.contains("reader unavailable")
+        || lower.contains("missingblockhash")
+        || lower.contains("missing block header")
+        || lower.contains("missingseededstate")
+        || lower.contains("mdbx io error")
+        || lower.contains("revm_infra_error:")
+        || lower.contains("sqlite");
+    if has_fatal_marker {
+        return PricingErrorClass::FatalInfra;
+    }
+
+    let has_retryable_marker = lower.contains("staletip")
+        || lower.contains("stale_tip")
+        || lower.contains("stale tip")
+        || lower.contains("stale mdbx tip")
+        || lower.contains("statemaskingactive")
+        || lower.contains("state_masking")
+        || lower.contains("state masking")
+        || lower.contains("concurrentmutation")
+        || lower.contains("concurrent_mutation")
+        || lower.contains("concurrent mutation")
+        || lower.contains("seqlock")
+        || lower.contains("mdbx txnid advanced")
+        || lower.contains("no steady mdbx meta page");
+    if has_retryable_marker {
+        return PricingErrorClass::RetryableInfra;
+    }
+
+    // Per-token non-standard ERC-20 slot discovery misses fail only that single edge.
+    if lower.contains("slot_not_found") || lower.contains("balance_slot_discovery") {
+        return PricingErrorClass::EdgeBusiness;
+    }
+
+    if default_fatal_if_mdbx {
+        return PricingErrorClass::FatalInfra;
+    }
+
+    // Per-token `IndeterminateBalanceRead` caused by contract `VerifiedRevert`/`Halt`/short
+    // return data (without any hard DB/MDBX/InfraError marker) is a per-edge business failure.
+    let has_generic_db_infra_marker = lower.contains("mdbx")
+        || lower.contains("state_db")
+        || lower.contains("statedb")
+        || lower.contains("read_txn")
+        || lower.contains("database(")
+        || lower.contains("tip_status")
+        || lower.contains("parent_state_unavailable")
+        || lower.contains("fatal");
+    if has_generic_db_infra_marker {
+        return PricingErrorClass::FatalInfra;
+    }
+    if lower.contains("indeterminatebalanceread")
+        && !lower.contains("infraerror")
+        && !lower.contains("infra_error")
+    {
+        return PricingErrorClass::EdgeBusiness;
+    }
+    if lower.contains("infra_error")
+        || lower.contains("infra error")
+        || lower.contains("infraerror")
+        || lower.contains("infra")
+    {
+        return PricingErrorClass::FatalInfra;
+    }
+    PricingErrorClass::EdgeBusiness
+}
+
+/// Converts an embedded REVM/MDBX infrastructure error message (such as `EVMError::Database(...)`)
+/// back into a typed [`PricingStateError`] variant, returning `None` for confirmed per-edge
+/// business failures.
+pub fn parse_typed_infra_error(
+    msg: &str,
+    pinned_block: u64,
+    pinned_hash: B256,
+) -> Option<PricingStateError> {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("threaddisciplineviolation")
+        || lower.contains("thread_discipline")
+        || lower.contains("mdbxthreadpolicy")
+        || lower.contains("thread_policy")
+        || lower.contains("thread policy")
+        || lower.contains("strictpoolonly")
+    {
+        return Some(PricingStateError::ThreadDisciplineViolation(msg.to_string()));
+    }
+    if lower.contains("decodeerror")
+        || lower.contains("mdbx_decode_error")
+        || lower.contains("decode_error")
+        || lower.contains("invalid revm bytecode")
+    {
+        return Some(PricingStateError::DecodeError(msg.to_string()));
+    }
+    if lower.contains("invalidencoding") || lower.contains("state encoding error") {
+        return Some(PricingStateError::InvalidEncoding(msg.to_string()));
+    }
+    if lower.contains("mdbxunavailable")
+        || lower.contains("mdbx unavailable")
+        || lower.contains("reader unavailable")
+        || lower.contains("libmdbx")
+        || lower.contains("mdbx_read_txn_error")
+    {
+        return Some(PricingStateError::MdbxUnavailable(msg.to_string()));
+    }
+    if lower.contains("sqlite") {
+        return Some(PricingStateError::Sqlite(msg.to_string()));
+    }
+    if lower.contains("concurrentmutation")
+        || lower.contains("concurrent_mutation")
+        || lower.contains("concurrent mutation")
+        || lower.contains("seqlock")
+        || lower.contains("mdbx txnid advanced")
+        || lower.contains("no steady mdbx meta page")
+    {
+        return Some(PricingStateError::ConcurrentMutation(msg.to_string()));
+    }
+    if lower.contains("statemaskingactive")
+        || lower.contains("state_masking")
+        || lower.contains("state masking")
+    {
+        return Some(PricingStateError::StateMaskingActive {
+            finish_block: pinned_block,
+            unmasked_block: pinned_block,
+        });
+    }
+    if lower.contains("staletip")
+        || lower.contains("stale_tip")
+        || lower.contains("stale tip")
+        || lower.contains("stale mdbx tip")
+    {
+        return Some(PricingStateError::StaleTip {
+            requested_hash: pinned_hash,
+            mdbx_persisted_block: pinned_block,
+            tip_delta_head: None,
+        });
+    }
+    match classify_pricing_error_message(msg, false) {
+        PricingErrorClass::RetryableInfra => Some(PricingStateError::ConcurrentMutation(msg.to_string())),
+        PricingErrorClass::FatalInfra => Some(PricingStateError::Mdbx(msg.to_string())),
+        PricingErrorClass::EdgeBusiness => None,
+    }
 }
 
 impl fmt::Display for PricingStateError {
@@ -61,6 +287,28 @@ impl fmt::Display for PricingStateError {
         match self {
             Self::Sqlite(m) => write!(f, "sqlite state error: {m}"),
             Self::Mdbx(m) => write!(f, "mdbx state error: {m}"),
+            Self::StaleTip {
+                requested_hash,
+                mdbx_persisted_block,
+                tip_delta_head,
+            } => write!(
+                f,
+                "mdbx stale tip (StaleTip) for parent={requested_hash:#x} (mdbx_persisted_block={mdbx_persisted_block}, tip_delta_head={tip_delta_head:?})"
+            ),
+            Self::StateMaskingActive {
+                finish_block,
+                unmasked_block,
+            } => write!(
+                f,
+                "mdbx state masking active (StateMaskingActive finish_block={finish_block}, unmasked_block={unmasked_block}); start reth with --engine.persistence-threshold 0"
+            ),
+            Self::ConcurrentMutation(m) => {
+                write!(f, "mdbx concurrent mutation (ConcurrentMutation): {m}")
+            }
+            Self::MdbxUnavailable(m) => {
+                write!(f, "mdbx unavailable (MdbxUnavailable): {m}")
+            }
+            Self::DecodeError(m) => write!(f, "mdbx_decode_error (DecodeError): {m}"),
             Self::ThreadDisciplineViolation(m) => write!(f, "{m}"),
             Self::MissingBlockHeader(n) => write!(f, "missing block header {n}"),
             Self::InvalidEncoding(m) => write!(f, "state encoding error: {m}"),
@@ -74,8 +322,29 @@ impl std::error::Error for PricingStateError {}
 impl From<StateDbError> for PricingStateError {
     fn from(err: StateDbError) -> Self {
         match err {
+            StateDbError::StaleTip {
+                requested_hash,
+                mdbx_persisted_block,
+                tip_delta_head,
+            } => Self::StaleTip {
+                requested_hash,
+                mdbx_persisted_block,
+                tip_delta_head,
+            },
+            StateDbError::StateMaskingActive {
+                finish_block,
+                unmasked_block,
+            } => Self::StateMaskingActive {
+                finish_block,
+                unmasked_block,
+            },
+            StateDbError::ConcurrentMutation(m) => Self::ConcurrentMutation(m),
             StateDbError::ThreadDisciplineViolation(m) => Self::ThreadDisciplineViolation(m),
-            other => Self::Mdbx(other.to_string()),
+            StateDbError::DecodeError(m) => Self::DecodeError(m),
+            StateDbError::MdbxUnavailable(m) => Self::MdbxUnavailable(m),
+            StateDbError::MissingBlockHash(n) => Self::MissingBlockHeader(n),
+            StateDbError::Io(m) => Self::Mdbx(format!("mdbx io error: {m}")),
+            other @ StateDbError::MissingSeededState { .. } => Self::Mdbx(other.to_string()),
         }
     }
 }
@@ -670,6 +939,22 @@ impl PinnedRevmExecutor {
         if let Some(cached) = self.cache.get_balance_slot(token, holder) {
             return Ok(Some(cached));
         }
+        let discovered = self.discover_erc20_balance_slot_uncached(provider, token, holder)?;
+        if let Some(slot) = discovered {
+            self.cache.insert_balance_slot(token, holder, slot);
+        }
+        Ok(discovered)
+    }
+
+    fn discover_erc20_balance_slot_uncached<P: PinnedStateProvider>(
+        &self,
+        provider: &P,
+        token: Address,
+        holder: Address,
+    ) -> Result<Option<(Address, U256)>, PricingStateError> {
+        if token == Address::ZERO {
+            return Ok(None);
+        }
         let header = provider.block_header()?;
         let block_ctx = provider.revm_block_context()?;
         let (engine, target_env) = init_demand_fetch_revm_core(provider, &block_ctx, header.hash)?;
@@ -741,7 +1026,6 @@ impl PinnedRevmExecutor {
                     && c0.return_data.len() >= 32
                     && U256::from_be_slice(&c0.return_data[..32]) == sentinel
                 {
-                    self.cache.insert_balance_slot(token, holder, (slot_addr, slot_key));
                     return Ok(Some((slot_addr, slot_key)));
                 }
             }
@@ -792,9 +1076,12 @@ impl PinnedRevmExecutor {
         }
 
         // Step 1: Discover & seed token_in balance slot (or native ETH balance).
+        // C12.0: Never pre-populate `PoolStateCache` before quote execution succeeds!
         let mut local_overrides = Vec::new();
         let gas_cushion = U256::from(100_000_000_000_000_000_000_u128);
         let cur_exec_eth = exec_acct.as_ref().map(|a| a.balance).unwrap_or(U256::ZERO);
+        let mut newly_discovered_slot: Option<(Address, U256)> = None;
+        let mut used_cached_slot = false;
 
         if token_in == Address::ZERO {
             local_overrides.push(WireMdbxAccountOverride {
@@ -818,9 +1105,16 @@ impl PinnedRevmExecutor {
                 });
             }
         } else {
-            let Some((slot_addr, slot_key)) =
-                self.discover_erc20_balance_slot(provider, token_in, executor)?
-            else {
+            let slot_opt = if let Some(cached) = self.cache.get_balance_slot(token_in, executor) {
+                used_cached_slot = true;
+                Some(cached)
+            } else {
+                let discovered =
+                    self.discover_erc20_balance_slot_uncached(provider, token_in, executor)?;
+                newly_discovered_slot = discovered;
+                discovered
+            };
+            let Some((slot_addr, slot_key)) = slot_opt else {
                 return Ok(PinnedSingleLegQuote {
                     amount_in,
                     amount_out: None,
@@ -835,7 +1129,14 @@ impl PinnedRevmExecutor {
                     demand_fetch_rounds: 0,
                 });
             };
-            let cur_slot_val = provider.read_storage(slot_addr, slot_key)?;
+            let cur_slot_val = match provider.read_storage(slot_addr, slot_key) {
+                Ok(v) => v,
+                Err(err) if used_cached_slot && !err.is_infra_error() => {
+                    self.cache.remove_balance_slot(token_in, executor);
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             engine
                 .state_db()
                 .insert_memory_storage(header.hash, slot_addr, slot_key, cur_slot_val)
@@ -1062,6 +1363,17 @@ impl PinnedRevmExecutor {
             ));
         }
 
+        // C12.0: Insert newly discovered balance slot ONLY after quote execution succeeds!
+        if exec_call_ok
+            && matches!(svm_out.exec_fact, ExecFact::PositiveGross { .. })
+            && amount_out.is_some_and(|v| !v.is_zero())
+            && amount_spent.is_some_and(|v| !v.is_zero())
+        {
+            if let Some(slot) = newly_discovered_slot {
+                self.cache.insert_balance_slot(token_in, executor, slot);
+            }
+        }
+
         Ok(PinnedSingleLegQuote {
             amount_in: svm_out.amount_in,
             amount_out,
@@ -1193,6 +1505,58 @@ impl LiveMdbxStateBackend {
         })
     }
 
+    #[inline]
+    fn quote_outcome_succeeded(outcome: &SingleLegQuoteOutcome) -> bool {
+        matches!(outcome.exec_fact, ExecFact::PositiveGross { .. })
+            && outcome.amount_out.is_some_and(|v| !v.is_zero())
+            && outcome.amount_spent.is_some_and(|v| !v.is_zero())
+    }
+
+    fn classify_single_leg_attempt(
+        &self,
+        res: Result<SingleLegQuoteOutcome, String>,
+    ) -> ViewQuoteAttempt {
+        match res {
+            Ok(outcome) => {
+                if let ExecFact::InfraError {
+                    ref stage,
+                    ref code,
+                    ref message,
+                } = outcome.exec_fact
+                {
+                    if !(stage == "balance_slot_discovery" && code == "SLOT_NOT_FOUND") {
+                        if is_transient_mdbx_seqlock_error(message) {
+                            return ViewQuoteAttempt::SeqlockRetry(
+                                PricingStateError::ConcurrentMutation(message.clone()),
+                            );
+                        }
+                        if let Some(typed_err) = parse_typed_infra_error(
+                            message,
+                            self.pinned_block_number,
+                            self.pinned_block_hash,
+                        ) {
+                            return ViewQuoteAttempt::Fatal(typed_err);
+                        }
+                    }
+                }
+                ViewQuoteAttempt::Done(outcome)
+            }
+            Err(err_msg) => {
+                if is_transient_mdbx_seqlock_error(&err_msg) {
+                    ViewQuoteAttempt::SeqlockRetry(PricingStateError::ConcurrentMutation(err_msg))
+                } else if let Some(typed_err) = parse_typed_infra_error(
+                    &err_msg,
+                    self.pinned_block_number,
+                    self.pinned_block_hash,
+                ) {
+                    ViewQuoteAttempt::Fatal(typed_err)
+                } else {
+                    ViewQuoteAttempt::Fatal(PricingStateError::RevmExecution(err_msg))
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn quote_one_on_view(
         &self,
@@ -1206,59 +1570,190 @@ impl LiveMdbxStateBackend {
         gas_limit: Option<u64>,
         clock: &(dyn RuntimeClock + Sync),
     ) -> ViewQuoteAttempt {
-        // Look up or discover immutable `(token_in, executor)` balance slot without
-        // ever caching a negative result (protects against transient seqlock races).
-        let known_slot = if token_in == Address::ZERO {
+        // C12.0: Look up or discover `(token_in, executor)` balance slot WITHOUT ever inserting
+        // into `PoolStateCache` before quote execution succeeds! If a cached slot coordinate fails
+        // to verify/read, evict and allow rediscovery instead of sticking on a broken slot.
+        let cached_slot = if token_in == Address::ZERO {
             None
-        } else if let Some(cached) = self
-            .pool_state_cache
-            .as_ref()
-            .and_then(|c| c.get_balance_slot(token_in, executor))
-        {
-            Some(cached)
+        } else {
+            self.pool_state_cache
+                .as_ref()
+                .and_then(|c| c.get_balance_slot(token_in, executor))
+        };
+
+        let (initial_slot, newly_discovered_slot) = if token_in == Address::ZERO {
+            (None, None)
+        } else if let Some(cached) = cached_slot {
+            (Some(cached), None)
         } else if let Some(discovered) =
             discover_erc20_balance_slot(view, block, token_in, executor, clock)
         {
-            if let Some(ref cache) = self.pool_state_cache {
-                cache.insert_balance_slot(token_in, executor, discovered);
-            }
-            Some(discovered)
+            (Some(discovered), Some(discovered))
         } else {
-            // Distinguish transient seqlock collision from genuine non-standard token:
-            // if reading `balanceOf` itself fails with ConcurrentMutation, retry cleanly!
+            // Distinguish transient seqlock / MDBX infra failure from genuine non-standard token:
             if let Err(bal_err) = read_erc20_balance_revm(view, block, token_in, executor, clock) {
                 if is_transient_mdbx_seqlock_error(&bal_err) {
-                    return ViewQuoteAttempt::SeqlockRetry(PricingStateError::RevmExecution(
+                    return ViewQuoteAttempt::SeqlockRetry(PricingStateError::ConcurrentMutation(
                         bal_err,
                     ));
                 }
+                if let Some(typed_err) = parse_typed_infra_error(
+                    &bal_err,
+                    self.pinned_block_number,
+                    self.pinned_block_hash,
+                ) {
+                    return ViewQuoteAttempt::Fatal(typed_err);
+                }
             }
-            None
+            (None, None)
         };
 
-        match quote_single_leg_botvm_revm_with_slot(
-            view, block, executor, token_in, token_out, amount_in, calldata, gas_limit, clock,
-            known_slot,
-        ) {
-            Ok(outcome) => {
-                let is_seqlock_infra = matches!(
-                    &outcome.exec_fact,
-                    ExecFact::InfraError { message, .. }
-                        if is_transient_mdbx_seqlock_error(message)
-                );
-                if is_seqlock_infra {
-                    return ViewQuoteAttempt::SeqlockRetry(PricingStateError::Mdbx(
-                        "seqlock collision during BotVM single-leg quote".to_string(),
-                    ));
+        let first_attempt = self.classify_single_leg_attempt(
+            quote_single_leg_botvm_revm_with_slot(
+                view,
+                block,
+                executor,
+                token_in,
+                token_out,
+                amount_in,
+                calldata,
+                gas_limit,
+                clock,
+                initial_slot,
+            ),
+        );
+
+        match first_attempt {
+            ViewQuoteAttempt::Done(outcome) => {
+                if Self::quote_outcome_succeeded(&outcome) {
+                    if let Some(slot) = newly_discovered_slot {
+                        if let Some(ref cache) = self.pool_state_cache {
+                            cache.insert_balance_slot(token_in, executor, slot);
+                        }
+                    }
+                    return ViewQuoteAttempt::Done(outcome);
+                }
+                // Quote failed while using a cached slot coordinate: verify via rediscovery so a
+                // stale/broken cached slot can never permanently poison subsequent quotes!
+                if let Some(cached) = cached_slot {
+                    if let Some(rediscovered) =
+                        discover_erc20_balance_slot(view, block, token_in, executor, clock)
+                    {
+                        if rediscovered != cached {
+                            if let Some(ref cache) = self.pool_state_cache {
+                                cache.remove_balance_slot(token_in, executor);
+                            }
+                            let retry_attempt = self.classify_single_leg_attempt(
+                                quote_single_leg_botvm_revm_with_slot(
+                                    view,
+                                    block,
+                                    executor,
+                                    token_in,
+                                    token_out,
+                                    amount_in,
+                                    calldata,
+                                    gas_limit,
+                                    clock,
+                                    Some(rediscovered),
+                                ),
+                            );
+                            if let ViewQuoteAttempt::Done(ref retry_out) = retry_attempt {
+                                if Self::quote_outcome_succeeded(retry_out) {
+                                    if let Some(ref cache) = self.pool_state_cache {
+                                        cache.insert_balance_slot(token_in, executor, rediscovered);
+                                    }
+                                }
+                            }
+                            return retry_attempt;
+                        }
+                    } else {
+                        if let Err(bal_err) =
+                            read_erc20_balance_revm(view, block, token_in, executor, clock)
+                        {
+                            if is_transient_mdbx_seqlock_error(&bal_err) {
+                                return ViewQuoteAttempt::SeqlockRetry(
+                                    PricingStateError::ConcurrentMutation(bal_err),
+                                );
+                            }
+                            if let Some(typed_err) = parse_typed_infra_error(
+                                &bal_err,
+                                self.pinned_block_number,
+                                self.pinned_block_hash,
+                            ) {
+                                return ViewQuoteAttempt::Fatal(typed_err);
+                            }
+                        }
+                        if let Some(ref cache) = self.pool_state_cache {
+                            cache.remove_balance_slot(token_in, executor);
+                        }
+                    }
                 }
                 ViewQuoteAttempt::Done(outcome)
             }
-            Err(err_msg) => {
-                if is_transient_mdbx_seqlock_error(&err_msg) {
-                    ViewQuoteAttempt::SeqlockRetry(PricingStateError::RevmExecution(err_msg))
-                } else {
-                    ViewQuoteAttempt::Fatal(PricingStateError::RevmExecution(err_msg))
+            ViewQuoteAttempt::SeqlockRetry(e) => ViewQuoteAttempt::SeqlockRetry(e),
+            ViewQuoteAttempt::Fatal(e) => {
+                // If a cached slot coordinate caused a non-infra execution/storage read error,
+                // evict it and retry discovery once instead of sticking on a broken slot!
+                if !e.is_infra_error() {
+                    if let Some(cached) = cached_slot {
+                        if let Some(rediscovered) =
+                            discover_erc20_balance_slot(view, block, token_in, executor, clock)
+                        {
+                            if rediscovered != cached {
+                                if let Some(ref cache) = self.pool_state_cache {
+                                    cache.remove_balance_slot(token_in, executor);
+                                }
+                                let retry_attempt = self.classify_single_leg_attempt(
+                                    quote_single_leg_botvm_revm_with_slot(
+                                        view,
+                                        block,
+                                        executor,
+                                        token_in,
+                                        token_out,
+                                        amount_in,
+                                        calldata,
+                                        gas_limit,
+                                        clock,
+                                        Some(rediscovered),
+                                    ),
+                                );
+                                if let ViewQuoteAttempt::Done(ref retry_out) = retry_attempt {
+                                    if Self::quote_outcome_succeeded(retry_out) {
+                                        if let Some(ref cache) = self.pool_state_cache {
+                                            cache.insert_balance_slot(
+                                                token_in,
+                                                executor,
+                                                rediscovered,
+                                            );
+                                        }
+                                    }
+                                }
+                                return retry_attempt;
+                            }
+                        } else {
+                            if let Err(bal_err) =
+                                read_erc20_balance_revm(view, block, token_in, executor, clock)
+                            {
+                                if is_transient_mdbx_seqlock_error(&bal_err) {
+                                    return ViewQuoteAttempt::SeqlockRetry(
+                                        PricingStateError::ConcurrentMutation(bal_err),
+                                    );
+                                }
+                                if let Some(typed_err) = parse_typed_infra_error(
+                                    &bal_err,
+                                    self.pinned_block_number,
+                                    self.pinned_block_hash,
+                                ) {
+                                    return ViewQuoteAttempt::Fatal(typed_err);
+                                }
+                            }
+                            if let Some(ref cache) = self.pool_state_cache {
+                                cache.remove_balance_slot(token_in, executor);
+                            }
+                        }
+                    }
                 }
+                ViewQuoteAttempt::Fatal(e)
             }
         }
     }
@@ -1294,9 +1789,9 @@ impl LiveMdbxStateBackend {
                     {
                         Ok(triple) => triple,
                         Err(e) => {
-                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
-                                && is_transient_mdbx_seqlock_error(&e.to_string())
-                            {
+                            let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                                || is_transient_mdbx_seqlock_error(&e.to_string());
+                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS && is_seqlock {
                                 last_err = Some(e);
                                 std::thread::sleep(std::time::Duration::from_millis(
                                     15 * (attempt as u64 + 1),
@@ -1328,9 +1823,9 @@ impl LiveMdbxStateBackend {
                     {
                         Ok(pair) => pair,
                         Err(e) => {
-                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS
-                                && is_transient_mdbx_seqlock_error(&e.to_string())
-                            {
+                            let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                                || is_transient_mdbx_seqlock_error(&e.to_string());
+                            if attempt + 1 < MAX_SEQLOCK_QUOTE_ATTEMPTS && is_seqlock {
                                 last_err = Some(e);
                                 std::thread::sleep(std::time::Duration::from_millis(
                                     15 * (attempt as u64 + 1),
@@ -1371,7 +1866,7 @@ impl LiveMdbxStateBackend {
                 }
             }
             Err(last_err.unwrap_or_else(|| {
-                PricingStateError::Mdbx(
+                PricingStateError::ConcurrentMutation(
                     "seqlock retries exhausted during concurrent Reth MDBX write".to_string(),
                 )
             }))
@@ -1428,9 +1923,11 @@ impl LiveMdbxStateBackend {
                 let (mode, batch_tx) = match open_res {
                     Ok(pair) => pair,
                     Err(e) => {
-                        if is_transient_mdbx_seqlock_error(&e.to_string()) {
+                        let is_seqlock = matches!(e, PricingStateError::ConcurrentMutation(_))
+                            || is_transient_mdbx_seqlock_error(&e.to_string());
+                        if is_seqlock {
                             let item = &items[idx];
-                            results.push(be.quote_single_leg_botvm(
+                            let single_res = be.quote_single_leg_botvm(
                                 &block,
                                 executor,
                                 item.token_in,
@@ -1439,7 +1936,20 @@ impl LiveMdbxStateBackend {
                                 item.subscript_calldata,
                                 gas_limit,
                                 clock,
-                            ));
+                            );
+                            if let Err(ref single_err) = single_res {
+                                if single_err.is_infra_error() {
+                                    let err_clone = single_err.clone();
+                                    results.push(single_res);
+                                    idx += 1;
+                                    while idx < items.len() {
+                                        results.push(Err(err_clone.clone()));
+                                        idx += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                            results.push(single_res);
                             idx += 1;
                             continue;
                         }
@@ -1463,6 +1973,7 @@ impl LiveMdbxStateBackend {
                 );
 
                 let mut hit_seqlock = false;
+                let mut abort_batch_err: Option<PricingStateError> = None;
                 while idx < items.len() {
                     let item = &items[idx];
                     match be.quote_one_on_view(
@@ -1481,6 +1992,10 @@ impl LiveMdbxStateBackend {
                             idx += 1;
                         }
                         ViewQuoteAttempt::Fatal(e) => {
+                            if e.is_infra_error() {
+                                abort_batch_err = Some(e);
+                                break;
+                            }
                             results.push(Err(e));
                             idx += 1;
                         }
@@ -1493,9 +2008,17 @@ impl LiveMdbxStateBackend {
                 drop(view);
                 drop(batch_tx);
 
+                if let Some(batch_err) = abort_batch_err {
+                    while idx < items.len() {
+                        results.push(Err(batch_err.clone()));
+                        idx += 1;
+                    }
+                    break;
+                }
+
                 if hit_seqlock && idx < items.len() {
                     let item = &items[idx];
-                    results.push(be.quote_single_leg_botvm(
+                    let single_res = be.quote_single_leg_botvm(
                         &block,
                         executor,
                         item.token_in,
@@ -1504,7 +2027,20 @@ impl LiveMdbxStateBackend {
                         item.subscript_calldata,
                         gas_limit,
                         clock,
-                    ));
+                    );
+                    if let Err(ref single_err) = single_res {
+                        if single_err.is_infra_error() {
+                            let err_clone = single_err.clone();
+                            results.push(single_res);
+                            idx += 1;
+                            while idx < items.len() {
+                                results.push(Err(err_clone.clone()));
+                                idx += 1;
+                            }
+                            break;
+                        }
+                    }
+                    results.push(single_res);
                     idx += 1;
                 }
             }
@@ -1617,7 +2153,87 @@ impl PoolStateCache {
         }
     }
 
+    /// Removes a broken or stale cached ERC-20 `balanceOf` slot coordinate so subsequent quotes
+    /// can cleanly rediscover the valid storage slot (`C12.0`).
+    pub fn remove_balance_slot(
+        &self,
+        token: Address,
+        holder: Address,
+    ) -> Option<(Address, U256)> {
+        self.balance_slots.write().ok()?.remove(&(token, holder))
+    }
+
     pub fn pinned_block_hash(&self) -> B256 {
         self.pinned_hash.read().map(|g| *g).unwrap_or(B256::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c12_0_pricing_state_error_preserves_typed_classification_and_balance_slot_eviction() {
+        let stale = PricingStateError::from(StateDbError::StaleTip {
+            requested_hash: B256::repeat_byte(0x11),
+            mdbx_persisted_block: 100,
+            tip_delta_head: Some(B256::repeat_byte(0x22)),
+        });
+        assert!(matches!(stale, PricingStateError::StaleTip { .. }));
+        assert_eq!(stale.classify(), PricingErrorClass::RetryableInfra);
+        assert!(stale.is_retryable_infra());
+        assert!(!stale.is_fatal_infra());
+
+        let masking = PricingStateError::from(StateDbError::StateMaskingActive {
+            finish_block: 100,
+            unmasked_block: 96,
+        });
+        assert!(matches!(masking, PricingStateError::StateMaskingActive { .. }));
+        assert_eq!(masking.classify(), PricingErrorClass::RetryableInfra);
+
+        let concurrent = PricingStateError::from(StateDbError::ConcurrentMutation(
+            "seqlock txnid advanced".to_string(),
+        ));
+        assert!(matches!(concurrent, PricingStateError::ConcurrentMutation(_)));
+        assert_eq!(concurrent.classify(), PricingErrorClass::RetryableInfra);
+
+        let thread_err = PricingStateError::from(StateDbError::ThreadDisciplineViolation(
+            "MdbxThreadPolicy::StrictPoolOnly".to_string(),
+        ));
+        assert!(matches!(
+            thread_err,
+            PricingStateError::ThreadDisciplineViolation(_)
+        ));
+        assert_eq!(thread_err.classify(), PricingErrorClass::FatalInfra);
+        assert!(thread_err.is_fatal_infra());
+        assert!(!thread_err.is_retryable_infra());
+
+        let decode_err =
+            PricingStateError::from(StateDbError::DecodeError("corrupt leaf".to_string()));
+        assert!(matches!(decode_err, PricingStateError::DecodeError(_)));
+        assert_eq!(decode_err.classify(), PricingErrorClass::FatalInfra);
+
+        let unavail = PricingStateError::from(StateDbError::MdbxUnavailable("closed".to_string()));
+        assert!(matches!(unavail, PricingStateError::MdbxUnavailable(_)));
+        assert_eq!(unavail.classify(), PricingErrorClass::FatalInfra);
+
+        let revert_err = PricingStateError::RevmExecution(
+            "IndeterminateBalanceRead(pre_out): VerifiedRevert { reason: \"\" }".to_string(),
+        );
+        assert_eq!(revert_err.classify(), PricingErrorClass::EdgeBusiness);
+        assert!(!revert_err.is_infra_error());
+
+        // PoolStateCache eviction allows broken slot rediscovery.
+        let cache = PoolStateCache::new(B256::repeat_byte(0x01), 1024);
+        let tok = Address::repeat_byte(0xaa);
+        let holder = Address::repeat_byte(0xbb);
+        let broken = (tok, U256::from(999u64));
+        let real = (tok, U256::from(3u64));
+        cache.insert_balance_slot(tok, holder, broken);
+        assert_eq!(cache.get_balance_slot(tok, holder), Some(broken));
+        assert_eq!(cache.remove_balance_slot(tok, holder), Some(broken));
+        assert_eq!(cache.get_balance_slot(tok, holder), None);
+        cache.insert_balance_slot(tok, holder, real);
+        assert_eq!(cache.get_balance_slot(tok, holder), Some(real));
     }
 }
