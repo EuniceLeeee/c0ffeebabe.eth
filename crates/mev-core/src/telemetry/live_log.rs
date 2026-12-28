@@ -398,7 +398,7 @@ impl StateStreamLogRecord {
         let tx_open_cnt = c.r2_tx_open_count.saturating_add(c.r3a_tx_open_count);
         let tx_open_us = c.r2_tx_open_us.saturating_add(c.r3a_tx_open_us);
         out.push_str(&format!(
-            " admWaitUs={} wkWaitUs={} cpuUs={} syncWaitUs={} cancelWasteUs={} wallUs={} usefulUs={} tierYield={} r2MissProbes={} r2ParseDiffUs={} r2TxOpenCnt={} r2TxOpenUs={} r2CpuUs={} enumOvUs={} enumDeepWaitUs={} enumTimeout={} tplHit={} tplColdMiss={} tplBuildUs={} postCutoverColdMiss={} r3aCpuUs={} r3aTxOpenCnt={} r3aTxOpenUs={} allRevSeats={} probe3AllRevSeats={} full6AllRevSeats={} r3aCancelTrials={} r3aPreCancelCpuUs={} r3aPostCancelCpuUs={} sessReused={} txOpenCnt={} txOpenUs={} settleUs={} firstWaveHop={} firstE2eUs={} waveUpgrades={} preemptedAfterEmit={}",
+            " admWaitUs={} wkWaitUs={} cpuUs={} syncWaitUs={} cancelWasteUs={} wallUs={} usefulUs={} tierYield={} r2MissProbes={} r2ParseDiffUs={} r2TxOpenCnt={} r2TxOpenUs={} r2CpuUs={} enumOvUs={} enumDeepWaitUs={} enumTimeout={} tplHit={} tplColdMiss={} tplBuildUs={} postCutoverColdMiss={} r3aCpuUs={} r3aTxOpenCnt={} r3aTxOpenUs={} allRevSeats={} probe3AllRevSeats={} full6AllRevSeats={} r3aCancelTrials={} r3aPreCancelCpuUs={} r3aPostCancelCpuUs={} sessReused={} txOpenCnt={} txOpenUs={} settleUs={} firstWaveHop={} firstE2eUs={} waveUpgrades={} preemptedAfterEmit={} enumMaxHop={} r3aMaxHop={} r3aEntered={}",
             c.admission_wait_us,
             c.worker_wait_us,
             c.cpu_time_us,
@@ -436,6 +436,9 @@ impl StateStreamLogRecord {
             c.first_e2e_us,
             c.wave_upgrades,
             u8::from(c.preempted_after_emit),
+            c.enum_max_hop_done,
+            c.r3a_max_hop_done,
+            u8::from(c.r3a_entered),
         ));
         if let Some(v) = c.preemption_latency_us {
             out.push_str(&format!(" preemptUs={v}"));
@@ -519,4 +522,101 @@ pub fn format_block_timing_line(timing: &BlockTimingRecord) -> Result<String, St
         "[searcher/block-timing]"
     };
     Ok(format!("{prefix} {json}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_log_record() -> StateStreamLogRecord {
+        let base_ms = 1_798_950_000_000u64;
+        StateStreamLogRecord {
+            stream_name: "bombora".to_string(),
+            connection_epoch: 1,
+            target_block: 26_950_001,
+            seq: 7,
+            outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+            venues: 4,
+            slots: 12,
+            probed: 8,
+            cycles: 16,
+            r2_cap: 0,
+            r2_ms: 2.0,
+            enum_ms: 3.5,
+            r3a_ms: 8.2,
+            r3a_build_ms: 0.2,
+            r3a_rust_ms: 8.0,
+            total_ms: 14.0,
+            closure_fallback: false,
+            received_at_ms: base_ms,
+            queued_at_ms: base_ms,
+            eval_started_at_ms: base_ms + 1,
+            first_wave_ready_at_ms: Some(base_ms + 15),
+            r2_cache_hit: Some(2),
+            r2_wit_hit: Some(2),
+            r2_dirty: Some(8),
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(6),
+            best_gross_wei: Some("10000000000000000".to_string()),
+            gas_used: Some(210_000),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn hop_rate_causal_serde_defaults_and_live_log_formatting() {
+        let legacy: CausalStageTelemetry =
+            serde_json::from_str(r#"{"firstWaveHop":3,"preemptedAfterEmit":true}"#)
+                .expect("legacy CausalStageTelemetry JSON must deserialize with defaults");
+        assert_eq!(legacy.enum_max_hop_done, 0);
+        assert_eq!(legacy.r3a_max_hop_done, 0);
+        assert!(!legacy.r3a_entered);
+
+        let rec = sample_log_record();
+        let plain = rec.format_line().expect("format plain line");
+        assert_eq!(
+            rec.format_line_with_causal(None).expect("format causal=None"),
+            plain
+        );
+        assert!(!plain.contains("enumMaxHop="));
+
+        let full_causal = CausalStageTelemetry {
+            first_wave_hop: 3,
+            first_e2e_us: 15_000,
+            wave_upgrades: 1,
+            preempted_after_emit: false,
+            enum_max_hop_done: 6,
+            r3a_max_hop_done: 6,
+            r3a_entered: true,
+            ..CausalStageTelemetry::default()
+        };
+        let full_line = rec
+            .format_line_with_causal(Some(&full_causal))
+            .expect("format full causal");
+        assert!(full_line.contains("preemptedAfterEmit=0 enumMaxHop=6 r3aMaxHop=6 r3aEntered=1"));
+        let kv_full = parse_state_stream_log_kv(&full_line);
+        assert_eq!(kv_full.get("enumMaxHop").map(String::as_str), Some("6"));
+        assert_eq!(kv_full.get("r3aMaxHop").map(String::as_str), Some("6"));
+        assert_eq!(kv_full.get("r3aEntered").map(String::as_str), Some("1"));
+
+        let mid_causal = CausalStageTelemetry {
+            first_wave_hop: 3,
+            first_e2e_us: 15_000,
+            wave_upgrades: 0,
+            preempted_after_emit: true,
+            enum_max_hop_done: 4,
+            r3a_max_hop_done: 3,
+            r3a_entered: true,
+            ..CausalStageTelemetry::default()
+        };
+        let mid_line = rec
+            .format_line_with_causal(Some(&mid_causal))
+            .expect("format mid causal");
+        assert!(mid_line.contains("preemptedAfterEmit=1 enumMaxHop=4 r3aMaxHop=3 r3aEntered=1"));
+        let kv_mid = parse_state_stream_log_kv(&mid_line);
+        assert_eq!(kv_mid.get("enumMaxHop").map(String::as_str), Some("4"));
+        assert_eq!(kv_mid.get("r3aMaxHop").map(String::as_str), Some("3"));
+        assert_eq!(kv_mid.get("r3aEntered").map(String::as_str), Some("1"));
+    }
 }

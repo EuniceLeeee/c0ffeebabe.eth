@@ -4002,6 +4002,9 @@ mod tests {
             first_e2e_us: 41_400,
             wave_upgrades: 0,
             preempted_after_emit: false,
+            enum_max_hop_done: 6,
+            r3a_max_hop_done: 6,
+            r3a_entered: true,
         };
         let rec_b = FrameCompletionRecord {
             trace_id: 502,
@@ -4166,6 +4169,9 @@ mod tests {
         assert_eq!(empty_causal.first_e2e_us, 0);
         assert_eq!(empty_causal.wave_upgrades, 0);
         assert!(!empty_causal.preempted_after_emit);
+        assert_eq!(empty_causal.enum_max_hop_done, 0);
+        assert_eq!(empty_causal.r3a_max_hop_done, 0);
+        assert!(!empty_causal.r3a_entered);
         let empty_cutover: CutoverSegmentTelemetry =
             serde_json::from_str(r#"{"unknownSeg":999}"#)
                 .expect("empty/future cutover json must deserialize");
@@ -4284,6 +4290,9 @@ mod tests {
                 first_e2e_us: 38_000,
                 wave_upgrades: 0,
                 preempted_after_emit: false,
+                enum_max_hop_done: 6,
+                r3a_max_hop_done: 6,
+                r3a_entered: true,
             };
             let shadow = StateStreamShadowRecord {
                 ts: format_utc_iso8601_ms(rec_ms as i64),
@@ -4464,6 +4473,7 @@ mod tests {
         assert!(live_log.contains("r3aPostCancelCpuUs=0"));
         assert!(live_log.contains("txOpenCnt=8"));
         assert!(live_log.contains("rssKb=403000"));
+        assert!(live_log.contains("preemptedAfterEmit=0 enumMaxHop=6 r3aMaxHop=6 r3aEntered=1"));
 
         // 3. Smoke-run `scripts/live-smoke-score.sh` on this synthetic run_dir (+ --json-out + --baseline-report)!
         let scorer_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4519,6 +4529,26 @@ mod tests {
             scorecard["point7SettlementHealth"]["profitabilityFourDim"]["uniqueRouteOpportunities"],
             2
         );
+        assert_eq!(scorecard["hopCompletion"]["available"], true);
+        assert_eq!(scorecard["hopCompletion"]["validFrames"], 4);
+        assert_eq!(scorecard["hopCompletion"]["reachedEnumFrames"], 4);
+        assert_eq!(scorecard["hopCompletion"]["reachedR3aFrames"], 4);
+        assert_eq!(
+            scorecard["hopCompletion"]["enumAllFrames"]["hops"]["h6"]["ratePct"],
+            100.0
+        );
+        assert_eq!(
+            scorecard["hopCompletion"]["r3aReached"]["hops"]["h6"]["ratePct"],
+            100.0
+        );
+        assert_eq!(
+            scorecard["hopCompletion"]["byStream"]["bombora"]["validFrames"],
+            2
+        );
+        assert_eq!(
+            scorecard["hopCompletion"]["byStream"]["titan-eu"]["validFrames"],
+            2
+        );
 
         // Delta mode (--baseline-report) must also succeed cleanly.
         let delta_out = Command::new("bash")
@@ -4535,5 +4565,277 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c12_hop_completion_scorecard_overall_per_stream_and_legacy_tolerance() {
+        use std::process::Command;
+
+        let base_ms: u64 = 1_798_960_000_000;
+        let mk_line = |stream: &str,
+                       seq: u64,
+                       outcome: StateStreamEvalOutcome,
+                       cycles: u32,
+                       reason: Option<&str>,
+                       causal: &CausalStageTelemetry|
+         -> String {
+            let is_win = outcome == StateStreamEvalOutcome::ProfitableOpportunity;
+            let rec = StateStreamLogRecord {
+                stream_name: stream.to_string(),
+                connection_epoch: 1,
+                target_block: 26_960_001,
+                seq,
+                outcome,
+                venues: 4,
+                slots: 16,
+                probed: 10,
+                cycles,
+                r2_cap: 0,
+                r2_ms: 2.0,
+                enum_ms: 3.0,
+                r3a_ms: if causal.r3a_entered { 5.0 } else { 0.0 },
+                r3a_build_ms: 0.2,
+                r3a_rust_ms: if causal.r3a_entered { 4.8 } else { 0.0 },
+                total_ms: 10.0,
+                closure_fallback: false,
+                received_at_ms: base_ms + seq * 100,
+                queued_at_ms: base_ms + seq * 100,
+                eval_started_at_ms: base_ms + seq * 100 + 1,
+                first_wave_ready_at_ms: is_win.then_some(base_ms + seq * 100 + 11),
+                r2_cache_hit: Some(2),
+                r2_wit_hit: Some(2),
+                r2_dirty: Some(8),
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: Some(if causal.r3a_entered { 6 } else { 0 }),
+                best_gross_wei: is_win.then(|| "10000000000000000".to_string()),
+                gas_used: is_win.then_some(210_000),
+                reason: reason.map(str::to_string),
+            };
+            rec.format_line_with_causal(Some(causal))
+                .expect("format state-stream line")
+        };
+
+        // 5 frames across 2 streams:
+        // 1. bombora seq=1: cancelled_in_r2 (enum=0, r3a=0, entered=0) -> excluded from reachedEnum
+        // 2. bombora seq=2: cancelled_in_enum after h=2 (enum=2, r3a=0, entered=0) -> reachedEnum
+        // 3. bombora seq=3: preempted_after_emit after h=3 R3a (enum=4, r3a=3, entered=1) -> reachedEnum + reachedR3a
+        // 4. titan-eu seq=1: clean no_cycles (enum=6, r3a=0, entered=0) -> reachedEnum, !reachedR3a
+        // 5. titan-eu seq=2: full completion win (enum=6, r3a=6, entered=1) -> reachedEnum + reachedR3a
+        let lines = [
+            mk_line(
+                "bombora",
+                1,
+                StateStreamEvalOutcome::Preempted,
+                0,
+                Some("cancelled_in_r2"),
+                &CausalStageTelemetry {
+                    enum_max_hop_done: 0,
+                    r3a_max_hop_done: 0,
+                    r3a_entered: false,
+                    ..CausalStageTelemetry::default()
+                },
+            ),
+            mk_line(
+                "bombora",
+                2,
+                StateStreamEvalOutcome::Preempted,
+                0,
+                Some("cancelled_in_enum"),
+                &CausalStageTelemetry {
+                    enum_max_hop_done: 2,
+                    r3a_max_hop_done: 0,
+                    r3a_entered: false,
+                    ..CausalStageTelemetry::default()
+                },
+            ),
+            mk_line(
+                "bombora",
+                3,
+                StateStreamEvalOutcome::ProfitableOpportunity,
+                12,
+                None,
+                &CausalStageTelemetry {
+                    first_wave_hop: 3,
+                    first_e2e_us: 10_000,
+                    preempted_after_emit: true,
+                    enum_max_hop_done: 4,
+                    r3a_max_hop_done: 3,
+                    r3a_entered: true,
+                    ..CausalStageTelemetry::default()
+                },
+            ),
+            mk_line(
+                "titan-eu",
+                1,
+                StateStreamEvalOutcome::NoOverlayCycles,
+                0,
+                Some("no_cycles"),
+                &CausalStageTelemetry {
+                    enum_max_hop_done: 6,
+                    r3a_max_hop_done: 0,
+                    r3a_entered: false,
+                    ..CausalStageTelemetry::default()
+                },
+            ),
+            mk_line(
+                "titan-eu",
+                2,
+                StateStreamEvalOutcome::ProfitableOpportunity,
+                20,
+                None,
+                &CausalStageTelemetry {
+                    first_wave_hop: 3,
+                    first_e2e_us: 10_000,
+                    wave_upgrades: 1,
+                    enum_max_hop_done: 6,
+                    r3a_max_hop_done: 6,
+                    r3a_entered: true,
+                    ..CausalStageTelemetry::default()
+                },
+            ),
+        ];
+
+        let dir_new = std::env::temp_dir().join(format!(
+            "mev_c12_hop_score_new_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let dir_legacy = std::env::temp_dir().join(format!(
+            "mev_c12_hop_score_legacy_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir_new);
+        let _ = fs::remove_dir_all(&dir_legacy);
+        fs::create_dir_all(&dir_new).expect("mkdir new");
+        fs::create_dir_all(&dir_legacy).expect("mkdir legacy");
+        fs::write(dir_new.join("live.log"), format!("{}\n", lines.join("\n")))
+            .expect("write new live.log");
+
+        // Strip hop-rate fields to verify strict backward tolerance on legacy logs.
+        let legacy_lines: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.split_whitespace()
+                    .filter(|tok| {
+                        !tok.starts_with("enumMaxHop=")
+                            && !tok.starts_with("r3aMaxHop=")
+                            && !tok.starts_with("r3aEntered=")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        fs::write(
+            dir_legacy.join("live.log"),
+            format!("{}\n", legacy_lines.join("\n")),
+        )
+        .expect("write legacy live.log");
+
+        let scorer_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/live-smoke-score.sh");
+
+        let json_new = dir_new.join("smoke-score.json");
+        let out_new = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir_new)
+            .arg("--json-out")
+            .arg(&json_new)
+            .output()
+            .expect("run scorer new");
+        assert!(
+            out_new.status.success(),
+            "scorer new failed: {}",
+            String::from_utf8_lossy(&out_new.stderr)
+        );
+        let stdout_new = String::from_utf8_lossy(&out_new.stdout);
+        assert!(stdout_new.contains("[HopCompletion]"));
+        assert!(stdout_new.contains("stream=bombora"));
+        assert!(stdout_new.contains("stream=titan-eu"));
+
+        let sc_new: serde_json::Value =
+            serde_json::from_slice(&fs::read(&json_new).expect("read new json"))
+                .expect("parse new json");
+        let hc = &sc_new["hopCompletion"];
+        assert_eq!(hc["available"], true);
+        assert_eq!(hc["validFrames"], 5);
+        assert_eq!(hc["reachedEnumFrames"], 4);
+        assert_eq!(hc["reachedR3aFrames"], 2);
+        // Overall Enum all validFrames=5: h2=4(80%), h3=3(60%), h4=3(60%), h5=2(40%), h6=2(40%)
+        assert_eq!(hc["enumAllFrames"]["hops"]["h2"]["count"], 4);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h2"]["ratePct"], 80.0);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h3"]["count"], 3);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h4"]["count"], 3);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h5"]["count"], 2);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h6"]["count"], 2);
+        assert_eq!(hc["enumAllFrames"]["hops"]["h6"]["ratePct"], 40.0);
+        // Overall Enum reachedEnum=4: h2=4(100%), h3=3(75%), h4=3(75%), h5=2(50%), h6=2(50%)
+        assert_eq!(hc["enumReached"]["denominator"], 4);
+        assert_eq!(hc["enumReached"]["hops"]["h2"]["ratePct"], 100.0);
+        assert_eq!(hc["enumReached"]["hops"]["h3"]["ratePct"], 75.0);
+        assert_eq!(hc["enumReached"]["hops"]["h6"]["ratePct"], 50.0);
+        // Overall R3a all validFrames=5: h2=2(40%), h3=2(40%), h4=1(20%), h5=1(20%), h6=1(20%)
+        assert_eq!(hc["r3aAllFrames"]["hops"]["h2"]["count"], 2);
+        assert_eq!(hc["r3aAllFrames"]["hops"]["h3"]["count"], 2);
+        assert_eq!(hc["r3aAllFrames"]["hops"]["h4"]["count"], 1);
+        assert_eq!(hc["r3aAllFrames"]["hops"]["h6"]["count"], 1);
+        assert_eq!(hc["r3aAllFrames"]["hops"]["h6"]["ratePct"], 20.0);
+        // Overall R3a reachedR3a=2: h2=2(100%), h3=2(100%), h4=1(50%), h5=1(50%), h6=1(50%)
+        assert_eq!(hc["r3aReached"]["denominator"], 2);
+        assert_eq!(hc["r3aReached"]["hops"]["h2"]["ratePct"], 100.0);
+        assert_eq!(hc["r3aReached"]["hops"]["h3"]["ratePct"], 100.0);
+        assert_eq!(hc["r3aReached"]["hops"]["h4"]["ratePct"], 50.0);
+        assert_eq!(hc["r3aReached"]["hops"]["h6"]["ratePct"], 50.0);
+        // Per-stream checks
+        assert_eq!(hc["byStream"]["bombora"]["validFrames"], 3);
+        assert_eq!(hc["byStream"]["bombora"]["reachedEnumFrames"], 2);
+        assert_eq!(hc["byStream"]["bombora"]["reachedR3aFrames"], 1);
+        assert_eq!(
+            hc["byStream"]["bombora"]["r3aReached"]["hops"]["h3"]["ratePct"],
+            100.0
+        );
+        assert_eq!(
+            hc["byStream"]["bombora"]["r3aReached"]["hops"]["h6"]["ratePct"],
+            0.0
+        );
+        assert_eq!(hc["byStream"]["titan-eu"]["validFrames"], 2);
+        assert_eq!(hc["byStream"]["titan-eu"]["reachedEnumFrames"], 2);
+        assert_eq!(hc["byStream"]["titan-eu"]["reachedR3aFrames"], 1);
+        assert_eq!(
+            hc["byStream"]["titan-eu"]["enumReached"]["hops"]["h6"]["ratePct"],
+            100.0
+        );
+        assert_eq!(
+            hc["byStream"]["titan-eu"]["r3aReached"]["hops"]["h6"]["ratePct"],
+            100.0
+        );
+
+        // Legacy log check: exits 0, prints n/a, available == false.
+        let json_legacy = dir_legacy.join("smoke-score.json");
+        let out_legacy = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir_legacy)
+            .arg("--json-out")
+            .arg(&json_legacy)
+            .output()
+            .expect("run scorer legacy");
+        assert!(
+            out_legacy.status.success(),
+            "scorer legacy must not error: {}",
+            String::from_utf8_lossy(&out_legacy.stderr)
+        );
+        let stdout_legacy = String::from_utf8_lossy(&out_legacy.stdout);
+        assert!(stdout_legacy.contains("[HopCompletion]"));
+        assert!(stdout_legacy.contains("n/a"));
+        let sc_legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&json_legacy).expect("read legacy json"))
+                .expect("parse legacy json");
+        assert_eq!(sc_legacy["hopCompletion"]["available"], false);
+        assert!(sc_legacy["hopCompletion"]["enumAllFrames"]["hops"]["h6"]["ratePct"].is_null());
+        assert!(sc_legacy["hopCompletion"]["r3aReached"]["hops"]["h6"]["ratePct"].is_null());
+
+        let _ = fs::remove_dir_all(&dir_new);
+        let _ = fs::remove_dir_all(&dir_legacy);
     }
 }

@@ -41,6 +41,23 @@ CANONICAL_OUTCOMES = {
     "rpc_error",
 }
 
+HOP_LEVELS = (2, 3, 4, 5, 6)
+
+PRE_ENUM_REASONS = {
+    "cancelled_in_r2",
+    "cancelled_before_eval",
+    "cancelled_in_enum_table",
+    "empty_topology",
+    "quote_expired",
+    "invalid_quote_expiry",
+}
+
+PRE_ENUM_OUTCOMES = {
+    "no_parent_head",
+    "no_probeable_edges",
+    "rpc_error",
+}
+
 KV_RE = re.compile(r"(\w+)=([^\s]+)")
 
 
@@ -110,6 +127,53 @@ def pct(num, den):
     if not den:
         return None
     return round((float(num) * 100.0) / float(den), 2)
+
+
+def new_hop_bucket() -> dict:
+    return {
+        "valid_frames": 0,
+        "enum_present_frames": 0,
+        "r3a_present_frames": 0,
+        "reached_enum": 0,
+        "reached_r3a": 0,
+        "enum_all": {h: 0 for h in HOP_LEVELS},
+        "enum_reached": {h: 0 for h in HOP_LEVELS},
+        "r3a_all": {h: 0 for h in HOP_LEVELS},
+        "r3a_reached": {h: 0 for h in HOP_LEVELS},
+    }
+
+
+def finalize_hop_rates(counts_by_hop: dict, denom: int, available: bool) -> dict:
+    hops = {}
+    for h in HOP_LEVELS:
+        key = f"h{h}"
+        if not available:
+            hops[key] = {"count": None, "ratePct": None}
+        else:
+            cnt = counts_by_hop[h]
+            hops[key] = {"count": cnt, "ratePct": pct(cnt, denom)}
+    return {
+        "available": available,
+        "denominator": denom if available else 0,
+        "hops": hops,
+    }
+
+
+def finalize_hop_bucket(hb: dict) -> dict:
+    enum_avail = hb["enum_present_frames"] > 0
+    r3a_avail = hb["r3a_present_frames"] > 0
+    return {
+        "available": enum_avail or r3a_avail,
+        "validFrames": hb["valid_frames"],
+        "enumInstrumentedFrames": hb["enum_present_frames"],
+        "r3aInstrumentedFrames": hb["r3a_present_frames"],
+        "reachedEnumFrames": hb["reached_enum"] if enum_avail else 0,
+        "reachedR3aFrames": hb["reached_r3a"] if r3a_avail else 0,
+        "enumAllFrames": finalize_hop_rates(hb["enum_all"], hb["valid_frames"], enum_avail),
+        "enumReached": finalize_hop_rates(hb["enum_reached"], hb["reached_enum"], enum_avail),
+        "r3aAllFrames": finalize_hop_rates(hb["r3a_all"], hb["valid_frames"], r3a_avail),
+        "r3aReached": finalize_hop_rates(hb["r3a_reached"], hb["reached_r3a"], r3a_avail),
+    }
 
 
 def probe_reth_rpc(rpc_url: str) -> dict:
@@ -336,6 +400,10 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     wave_upgrades_sum = 0
     wave_upgraded_frames = 0
     preempted_after_emit_saved_wins = 0
+
+    # Per-hop completion accumulators split between Enum and R3a (backward-tolerant on older logs)
+    hop_overall = new_hop_bucket()
+    hop_by_stream = defaultdict(new_hop_bucket)
 
     if os.path.isfile(live_log_path):
         with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -576,6 +644,37 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 if parse_bool(kv.get("preemptedAfterEmit")) is True:
                     preempted_after_emit_saved_wins += 1
 
+                # Per-hop completion tracking (strictly backward-tolerant when absent on older logs)
+                stream_norm = (kv.get("stream") or "unknown").strip().lower() or "unknown"
+                enum_mh = parse_int(kv.get("enumMaxHop"))
+                r3a_mh = parse_int(kv.get("r3aMaxHop"))
+                r3a_ent = parse_bool(kv.get("r3aEntered"))
+                reason_norm = (kv.get("reason") or "").strip().lower()
+                for hb in (hop_overall, hop_by_stream[stream_norm]):
+                    hb["valid_frames"] += 1
+                    if enum_mh is not None:
+                        hb["enum_present_frames"] += 1
+                        reached_enum = (enum_mh > 0) or (
+                            reason_norm not in PRE_ENUM_REASONS
+                            and outcome not in PRE_ENUM_OUTCOMES
+                        )
+                        if reached_enum:
+                            hb["reached_enum"] += 1
+                        for h in HOP_LEVELS:
+                            if enum_mh >= h:
+                                hb["enum_all"][h] += 1
+                                if reached_enum:
+                                    hb["enum_reached"][h] += 1
+                    if r3a_mh is not None and r3a_ent is not None:
+                        hb["r3a_present_frames"] += 1
+                        if r3a_ent:
+                            hb["reached_r3a"] += 1
+                        for h in HOP_LEVELS:
+                            if r3a_mh >= h:
+                                hb["r3a_all"][h] += 1
+                                if r3a_ent:
+                                    hb["r3a_reached"][h] += 1
+
     # Augment Point 1 / Point 7 identity & 4-dim profitability from causal-telemetry-summary.json if available
     if isinstance(causal_summary, dict):
         if binary_git_sha is None and causal_summary.get("binaryGitSha"):
@@ -754,6 +853,13 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
             "waveUpgradedFrames": wave_upgraded_frames,
             "preemptedAfterEmitSavedWins": preempted_after_emit_saved_wins,
         },
+        "hopCompletion": {
+            **finalize_hop_bucket(hop_overall),
+            "byStream": {
+                k: finalize_hop_bucket(hop_by_stream[k])
+                for k in sorted(hop_by_stream.keys())
+            },
+        },
     }
 
 
@@ -767,6 +873,14 @@ def extract_delta_metrics(report: dict) -> dict:
     p7 = report.get("point7SettlementHealth", {})
     p4d = p7.get("profitabilityFourDim", {})
     fe = report.get("firstEmit", {})
+    hc = report.get("hopCompletion") or {}
+
+    def hc_rate(sec_key: str, hop_key: str):
+        sec = hc.get(sec_key)
+        if not isinstance(sec, dict) or not sec.get("available"):
+            return None
+        return ((sec.get("hops") or {}).get(hop_key) or {}).get("ratePct")
+
     return {
         "cutoverTotalP50Us": p1.get("segmentsUs", {}).get("totalUs", {}).get("p50"),
         "pubObserverP50Ms": p1.get("publicationObserverWallMs", {}).get("p50"),
@@ -794,6 +908,10 @@ def extract_delta_metrics(report: dict) -> dict:
         "firstE2eLe100msRatioPct": fe.get("firstE2eLe100msRatioPct"),
         "waveUpgradesSum": fe.get("waveUpgradesSum"),
         "preemptedAfterEmitSavedWins": fe.get("preemptedAfterEmitSavedWins"),
+        "enumH6AllRatePct": hc_rate("enumAllFrames", "h6"),
+        "enumH6ReachedRatePct": hc_rate("enumReached", "h6"),
+        "r3aH3ReachedRatePct": hc_rate("r3aReached", "h3"),
+        "r3aH6ReachedRatePct": hc_rate("r3aReached", "h6"),
         "profitableWaves": p4d.get("profitableWaves"),
         "logicalReplacementGroups": p4d.get("logicalReplacementGroups"),
         "profitableTargetBlocks": p4d.get("profitableTargetBlocks"),
@@ -820,6 +938,53 @@ def fmt_q(q: dict, unit: str = "") -> str:
     if not q or q.get("count", 0) == 0:
         return "n=0"
     return f"n={q['count']} p50={q['p50']}{unit} p90={q['p90']}{unit} max={q['max']}{unit}"
+
+
+def fmt_hop_rates(section: dict | None) -> str:
+    if not isinstance(section, dict) or not section.get("available"):
+        return "n/a"
+    denom = section.get("denominator") or 0
+    hops = section.get("hops") or {}
+    if denom == 0:
+        return " ".join(f"h{h}=n/a(0/0)" for h in HOP_LEVELS)
+    parts = []
+    for h in HOP_LEVELS:
+        entry = hops.get(f"h{h}") or {}
+        cnt = entry.get("count")
+        rate = entry.get("ratePct")
+        if cnt is None or rate is None:
+            parts.append(f"h{h}=n/a")
+        else:
+            parts.append(f"h{h}={rate:.2f}%({cnt}/{denom})")
+    return " ".join(parts)
+
+
+def print_hop_bucket(bucket: dict, indent: str) -> None:
+    vf = bucket.get("validFrames", 0)
+    enum_sec = bucket.get("enumAllFrames") or {}
+    enum_reached_sec = bucket.get("enumReached") or {}
+    r3a_sec = bucket.get("r3aAllFrames") or {}
+    r3a_reached_sec = bucket.get("r3aReached") or {}
+    reached_enum_lbl = (
+        str(bucket.get("reachedEnumFrames", 0))
+        if enum_reached_sec.get("available")
+        else "n/a"
+    )
+    reached_r3a_lbl = (
+        str(bucket.get("reachedR3aFrames", 0))
+        if r3a_reached_sec.get("available")
+        else "n/a"
+    )
+    print(f"{indent}Enum (all validFrames={vf}): {fmt_hop_rates(enum_sec)}")
+    print(
+        f"{indent}Enum (reachedEnum={reached_enum_lbl}, excl. cancelled_in_r2): "
+        f"{fmt_hop_rates(enum_reached_sec)}"
+    )
+    print(f"{indent}R3a  (all validFrames={vf}): {fmt_hop_rates(r3a_sec)}")
+    print(
+        f"{indent}R3a  (reachedR3a={reached_r3a_lbl}, r3aEntered==1): "
+        f"{fmt_hop_rates(r3a_reached_sec)}"
+    )
 
 
 def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
@@ -962,6 +1127,18 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
         f"| waveUpgrades={fe.get('waveUpgradesSum', 0)} (frames={fe.get('waveUpgradedFrames', 0)}) "
         f"| preemptedAfterEmit={fe.get('preemptedAfterEmitSavedWins', 0)}"
     )
+
+    hc = report.get("hopCompletion") or {}
+    print("[HopCompletion] Per-Hop Completion Rates (Enum vs R3a)")
+    if hc:
+        print_hop_bucket(hc, "    ")
+        hc_by_stream = hc.get("byStream") or {}
+        if len(hc_by_stream) > 1 and hc.get("available"):
+            for st in sorted(hc_by_stream.keys()):
+                print(f"      stream={st}")
+                print_hop_bucket(hc_by_stream[st], "        ")
+    else:
+        print("    n/a")
 
     if delta is not None:
         print("")

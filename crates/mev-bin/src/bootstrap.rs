@@ -6628,8 +6628,10 @@ impl HeaderAwareL0EdgeQuoter for ProductionL0EdgeQuoter {
 }
 
 /// Maximum number of missing parent blocks fetched sequentially before triggering a full
-/// cold-start L0 rebuild (`P0-03`).
-pub const MAX_L0_CATCHUP_BLOCKS: usize = 16;
+/// cold-start L0 rebuild (`P0-03`) or failing closed on post-cold-start live-tip convergence
+/// (`32` blocks = 384s covers cold page-cache `--fresh-prices` builds while preserving strict
+/// fail-closed convergence).
+pub const MAX_L0_CATCHUP_BLOCKS: usize = 32;
 
 /// Maximum forward-propagation hop depth during cold-start L0 pricing (`P0-01`).
 pub const COLD_START_FORWARD_MAX_HOPS: usize = 4;
@@ -9342,7 +9344,7 @@ struct PendingEnumTableCandidate {
 /// [`L0PricingEngine`] with:
 /// - frozen `0.02 WETH` (`20_000_000_000_000_000` wei) reference input;
 /// - strict blockHash-pinned loopback Reth `eth_getLogs` (`P0-04`) on dedicated RPC runtime (`P1-03`);
-/// - sequential catch-up (`<= 16` blocks) + TRUE full fresh cold-start rebuild (`P0-03`, ZERO fake
+/// - sequential catch-up (`<= 32` blocks) + TRUE full fresh cold-start rebuild (`P0-03`, ZERO fake
 ///   re-anchoring of stale quotes onto a new block hash!);
 /// - atomic per-block PropAMM R2 probe table refresh via `ProbeCommitPolicy::ReplaceAll` (`P0-05`);
 /// - `C12.3C-2` `P5` incremental `UnifiedEnumTable::rebuild_next_block_from_prev` block cutover
@@ -17649,6 +17651,140 @@ mod tests {
                 .get("weth-usdc")
                 .map(|q| q.amount_out_raw),
             Some(U256::from(61_000_000u64))
+        );
+    }
+
+    #[test]
+    fn c12_cold_start_catchup_gap_boundary_32_blocks() {
+        assert_eq!(MAX_L0_CATCHUP_BLOCKS, 32);
+
+        let mk_hdr = |num: u64, h: u8, p: u8| BlockHeaderSummary {
+            number: num,
+            hash: B256::repeat_byte(h),
+            parent_hash: B256::repeat_byte(p),
+            timestamp_sec: 1_798_200_000 + num * 12,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(num),
+        };
+        let cur_hdr = mk_hdr(100, 0x10, 0x09);
+        let tip_delta_17 = mk_hdr(117, 0x21, 0x20);
+        let tip_delta_32 = mk_hdr(132, 0x32, 0x31);
+        let tip_delta_33 = mk_hdr(133, 0x33, 0x32);
+
+        match classify_cold_start_tip_relation(&cur_hdr, &tip_delta_17) {
+            ColdStartConvergenceState::Retryable { reason } => {
+                assert!(
+                    reason.contains("17 block(s)"),
+                    "expected 17-block advance reason, got: {reason}"
+                );
+            }
+            other => panic!("delta_blocks == 17 must be Retryable, got: {other:?}"),
+        }
+
+        match classify_cold_start_tip_relation(&cur_hdr, &tip_delta_32) {
+            ColdStartConvergenceState::Retryable { reason } => {
+                assert!(
+                    reason.contains("32 block(s)"),
+                    "expected 32-block advance reason, got: {reason}"
+                );
+            }
+            other => panic!("delta_blocks == 32 must be Retryable, got: {other:?}"),
+        }
+
+        match classify_cold_start_tip_relation(&cur_hdr, &tip_delta_33) {
+            ColdStartConvergenceState::Fatal { reason } => {
+                assert!(
+                    reason.contains("cold_start_convergence_fatal"),
+                    "expected cold_start_convergence_fatal, got: {reason}"
+                );
+                assert!(
+                    reason.contains("catch-up gap 33 exceeds MAX_L0_CATCHUP_BLOCKS (32)"),
+                    "expected gap 33 > 32 detail, got: {reason}"
+                );
+            }
+            other => panic!("delta_blocks == 33 must be Fatal, got: {other:?}"),
+        }
+
+        // End-to-end check: `converge_cold_start_snapshot_to_live_tip` fails closed before
+        // fetching parents or applying state when `delta_blocks == 33`.
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool1 = Address::repeat_byte(0x82);
+        let topo = StaticTopology::build(
+            1,
+            "c12-cold-start-gap-33",
+            B256::repeat_byte(0x8c),
+            vec![StaticEdgeRecord {
+                edge_id: "weth-usdc".to_string(),
+                pool_address: pool1,
+                token_in: weth,
+                token_out: usdc,
+                instance_key: format!("{pool1:#x}"),
+                state_resource_key: format!("{pool1:#x}"),
+                conflict_resources: vec![format!("{pool1:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            }],
+        );
+        let start_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: cur_hdr.number,
+            block_hash: cur_hdr.hash,
+            parent_hash: cur_hdr.parent_hash,
+            timestamp_sec: cur_hdr.timestamp_sec,
+            base_fee_per_gas_wei: cur_hdr.base_fee_per_gas_wei,
+            next_base_fee_wei: cur_hdr.base_fee_per_gas_wei,
+            gas_limit: cur_hdr.gas_limit,
+            gas_used: cur_hdr.gas_used,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: cur_hdr.number,
+                block_hash: cur_hdr.hash,
+                ..QuoteOverlay::default()
+            }),
+        });
+        let clock = mev_contracts::VirtualClock::new(1_798_200_500_000);
+        let l0_cfg = L0PricingConfig {
+            offload_to_bulk_pool: false,
+            ..L0PricingConfig::default()
+        };
+        let mut engine = L0PricingEngine::new(
+            l0_cfg,
+            "c12-cold-start-gap-33".to_string(),
+            B256::repeat_byte(0x8d),
+            Arc::clone(&start_snap),
+            BTreeMap::new(),
+        );
+        let fatal_err = converge_cold_start_snapshot_to_live_tip(
+            &mut engine,
+            Arc::clone(&start_snap),
+            cur_hdr,
+            &clock,
+            || Ok(tip_delta_33.clone()),
+            |_| unreachable!("must fail closed before parent walk on gap 33"),
+            |_| unreachable!("must fail closed before touch build on gap 33"),
+            |_, _, _| unreachable!("must fail closed before union apply on gap 33"),
+            |_| unreachable!("must fail closed without retry backoff on gap 33"),
+            |_, _, _, _| unreachable!("must not advance on gap 33"),
+        )
+        .expect_err("delta_blocks == 33 MUST fail closed as Fatal");
+        assert!(
+            fatal_err.contains("cold_start_convergence_fatal"),
+            "unexpected fatal error: {fatal_err}"
+        );
+        assert!(
+            fatal_err.contains("catch-up gap 33 exceeds MAX_L0_CATCHUP_BLOCKS (32)"),
+            "unexpected fatal error detail: {fatal_err}"
         );
     }
 

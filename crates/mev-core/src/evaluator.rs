@@ -8453,6 +8453,9 @@ impl UnifiedOpportunityEvaluator {
             best_emitted: Option<EmittedWaveSnapshot>,
             last_rejected_attempt: Option<EmittedWaveSnapshot>,
             preempted_after_emit: bool,
+            enum_max_hop_done: u8,
+            r3a_max_hop_done: u8,
+            r3a_entered: bool,
             cancelled_in_callback_sizing: bool,
             saw_stale_tip: bool,
             callback_err: Option<String>,
@@ -8488,6 +8491,9 @@ impl UnifiedOpportunityEvaluator {
             best_emitted: None,
             last_rejected_attempt: None,
             preempted_after_emit: false,
+            enum_max_hop_done: 0,
+            r3a_max_hop_done: 0,
+            r3a_entered: false,
             cancelled_in_callback_sizing: false,
             saw_stale_tip: false,
             callback_err: None,
@@ -8758,10 +8764,14 @@ impl UnifiedOpportunityEvaluator {
                 |hop: u8, cumulative_cycles: &[UnifiedEnumCycle], _elapsed_ms: f64| -> bool {
                     let cb_t0 = Instant::now();
                     let keep_going = (|| -> bool {
-                        if task.cancel_token.load(Ordering::Acquire)
+                        let cancelled_or_deadline = task.cancel_token.load(Ordering::Acquire)
                             || (frame_deadline_ms > 0
-                                && ctx.clock.now_unix_ms() >= frame_deadline_ms)
-                        {
+                                && ctx.clock.now_unix_ms() >= frame_deadline_ms);
+                        if usize::from(hop) < self.config.max_hops || !cancelled_or_deadline {
+                            per_hop_state.enum_max_hop_done =
+                                per_hop_state.enum_max_hop_done.max(hop);
+                        }
+                        if cancelled_or_deadline {
                             if per_hop_state.emitted_wave_count >= 1 {
                                 per_hop_state.preempted_after_emit = true;
                             }
@@ -8891,6 +8901,7 @@ impl UnifiedOpportunityEvaluator {
                         let r3a_exec_ctx =
                             R3aExecutionContext::new(task_priority_tier, task_stream_weight)
                                 .with_exec_lane_priority(hop_lane);
+                        per_hop_state.r3a_entered = true;
                         let mut hop_sizing = match self
                             .sizing_engine
                             .size_cycles_with_session_context_and_cache(
@@ -8911,6 +8922,10 @@ impl UnifiedOpportunityEvaluator {
                         per_hop_state.r3a_wall_us = per_hop_state.r3a_wall_us.saturating_add(
                             u64::try_from(r3a_hop_t0.elapsed().as_micros()).unwrap_or(u64::MAX),
                         );
+                        if !hop_sizing.cancelled && !hop_sizing.stale_tip {
+                            per_hop_state.r3a_max_hop_done =
+                                per_hop_state.r3a_max_hop_done.max(hop);
+                        }
                         if hop_sizing.cancelled {
                             per_hop_state.r3a_cancel_trials_acc = per_hop_state
                                 .r3a_cancel_trials_acc
@@ -9166,6 +9181,21 @@ impl UnifiedOpportunityEvaluator {
         causal.enum_base_deep_wait_us = enum_base_deep_wait_us;
         causal.worker_wait_us = causal.worker_wait_us.saturating_add(enum_worker_wait_us);
         causal.enum_timed_out = enum_timed_out;
+        if !enum_res.cancelled
+            && !enum_timed_out
+            && !enum_res.memory_limit_hit
+            && !enum_res.stats.deadline_hit
+            && !task.cancel_token.load(Ordering::Acquire)
+            && !per_hop_state.cancelled_in_callback_sizing
+            && !per_hop_state.saw_stale_tip
+        {
+            per_hop_state.enum_max_hop_done = per_hop_state
+                .enum_max_hop_done
+                .max(u8::try_from(self.config.max_hops).unwrap_or(6));
+        }
+        causal.enum_max_hop_done = per_hop_state.enum_max_hop_done;
+        causal.r3a_max_hop_done = per_hop_state.r3a_max_hop_done;
+        causal.r3a_entered = per_hop_state.r3a_entered;
 
         let cycles = enum_res.cycles;
         let enum_cycles_found = cycles.len();
@@ -9257,6 +9287,9 @@ impl UnifiedOpportunityEvaluator {
                     .unwrap_or(0);
                 c.wave_upgrades = st.emitted_wave_count.saturating_sub(1);
                 c.preempted_after_emit = st.preempted_after_emit;
+                c.enum_max_hop_done = st.enum_max_hop_done;
+                c.r3a_max_hop_done = st.r3a_max_hop_done;
+                c.r3a_entered = st.r3a_entered;
 
                 self.metrics
                     .r3a_all_revert_seats_total
@@ -9939,6 +9972,9 @@ impl UnifiedOpportunityEvaluator {
         let final_r3a_t0 = Instant::now();
         let final_r3a_exec_ctx = R3aExecutionContext::new(task_priority_tier, task_stream_weight)
             .with_exec_lane_priority(final_lane);
+        let final_hop_num = u8::try_from(self.config.max_hops).unwrap_or(6);
+        per_hop_state.r3a_entered = true;
+        causal.r3a_entered = true;
         let mut final_sizing = self
             .sizing_engine
             .size_cycles_with_session_context_and_cache(
@@ -9953,6 +9989,10 @@ impl UnifiedOpportunityEvaluator {
         per_hop_state.r3a_wall_us = per_hop_state
             .r3a_wall_us
             .saturating_add(u64::try_from(final_r3a_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if !final_sizing.cancelled && !final_sizing.stale_tip {
+            per_hop_state.r3a_max_hop_done = per_hop_state.r3a_max_hop_done.max(final_hop_num);
+            causal.r3a_max_hop_done = per_hop_state.r3a_max_hop_done;
+        }
 
         if final_sizing.cancelled {
             per_hop_state.r3a_cancel_trials_acc = per_hop_state
@@ -10025,7 +10065,6 @@ impl UnifiedOpportunityEvaluator {
             .iter()
             .map(|c| (c.cycle_index, c.optimal_amount_in_raw))
             .collect();
-        let final_hop_num = u8::try_from(self.config.max_hops).unwrap_or(6);
         let final_settlement = if final_sizing.cancelled
             || final_sizing.stale_tip
             || final_sizing.settlement_inputs.is_empty()
@@ -21982,6 +22021,9 @@ mod tests {
         assert_eq!(old_causal.r3a_cancelled_trials_executed, 0);
         assert_eq!(old_causal.r3a_pre_cancel_cpu_us, 0);
         assert_eq!(old_causal.r3a_post_cancel_cpu_us, 0);
+        assert_eq!(old_causal.enum_max_hop_done, 0);
+        assert_eq!(old_causal.r3a_max_hop_done, 0);
+        assert!(!old_causal.r3a_entered);
 
         let causal = CausalStageTelemetry {
             r3a_cpu_time_us: 12_500,
@@ -22882,8 +22924,9 @@ mod tests {
         assert!(ss_lines[0].contains("e2eUs=35000"));
         assert!(ss_lines[0].contains("waveUpgrades=1"));
         assert!(ss_lines[0].contains("preemptedAfterEmit=0"));
+        assert!(ss_lines[0].contains("enumMaxHop=6 r3aMaxHop=6 r3aEntered=1"));
 
-        // Verify `scripts/live-smoke-score.sh` scores `FirstEmit` cleanly with zero double-counting!
+        // Verify `scripts/live-smoke-score.sh` scores `FirstEmit` & `HopCompletion` cleanly with zero double-counting!
         let scorer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/live-smoke-score.sh");
         let score_json = run_dir.join("score.json");
@@ -22908,6 +22951,11 @@ mod tests {
         assert_eq!(sc["firstEmit"]["firstWaveHopHistogram"]["h3"], 1);
         assert_eq!(sc["firstEmit"]["waveUpgradesSum"], 1);
         assert_eq!(sc["firstEmit"]["preemptedAfterEmitSavedWins"], 0);
+        assert_eq!(sc["hopCompletion"]["available"], true);
+        assert_eq!(sc["hopCompletion"]["enumAllFrames"]["hops"]["h6"]["count"], 1);
+        assert_eq!(sc["hopCompletion"]["enumReached"]["hops"]["h6"]["ratePct"], 100.0);
+        assert_eq!(sc["hopCompletion"]["r3aAllFrames"]["hops"]["h6"]["count"], 1);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h6"]["ratePct"], 100.0);
 
         let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
@@ -23016,6 +23064,7 @@ mod tests {
         );
         assert!(ss_lines[0].contains("waveUpgrades=0"));
         assert!(ss_lines[0].contains("preemptedAfterEmit=0"));
+        assert!(ss_lines[0].contains("enumMaxHop=6 r3aMaxHop=6 r3aEntered=1"));
 
         let _ = std::fs::remove_dir_all(&run_dir);
 
@@ -23197,6 +23246,26 @@ mod tests {
         assert!(ss_lines[0].contains("e2eUs=18000"));
         assert!(ss_lines[0].contains("waveUpgrades=0"));
         assert!(ss_lines[0].contains("preemptedAfterEmit=1"));
+        let kv_preempt = crate::telemetry::parse_state_stream_log_kv(ss_lines[0]);
+        let enum_max_hop: u8 = kv_preempt
+            .get("enumMaxHop")
+            .and_then(|v| v.parse().ok())
+            .expect("enumMaxHop present");
+        let r3a_max_hop: u8 = kv_preempt
+            .get("r3aMaxHop")
+            .and_then(|v| v.parse().ok())
+            .expect("r3aMaxHop present");
+        let r3a_entered: u8 = kv_preempt
+            .get("r3aEntered")
+            .and_then(|v| v.parse().ok())
+            .expect("r3aEntered present");
+        assert!(
+            enum_max_hop >= 3,
+            "mid-frame cancel after h=3 R3a must preserve enumMaxHop>=3, got {enum_max_hop}"
+        );
+        assert_eq!(r3a_max_hop, 3, "h=3 R3a finished cleanly while h=6 was cancelled");
+        assert!(r3a_max_hop < 6);
+        assert_eq!(r3a_entered, 1);
 
         let scorer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/live-smoke-score.sh");
@@ -23214,6 +23283,14 @@ mod tests {
                 .map_err(|e| e.to_string())?;
         assert_eq!(sc["firstEmit"]["preemptedAfterEmitSavedWins"], 1);
         assert_eq!(sc["firstEmit"]["firstWaveHopHistogram"]["h3"], 1);
+        assert_eq!(sc["hopCompletion"]["available"], true);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["denominator"], 1);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h2"]["count"], 1);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h3"]["count"], 1);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h3"]["ratePct"], 100.0);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h4"]["count"], 0);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h6"]["count"], 0);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h6"]["ratePct"], 0.0);
 
         let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
@@ -23579,6 +23656,182 @@ mod tests {
         // exact 0-wei final parity!
         run_parity_case(B256::repeat_byte(0xe5), &specs_8[..5], false)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn c12_hop_rate_evaluator_full_midframe_cancel_and_pre_enum() -> Result<(), String> {
+        use std::process::Command;
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let base_ms: u64 = 1_798_970_000_000;
+        let clock = Arc::new(VirtualClock::new(base_ms));
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c12_hop_rate_eval_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(
+            UnifiedTelemetryConfig::minimal(
+                RunDirContract::from_run_dir(&run_dir),
+                Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            ),
+        )?);
+
+        let specs = vec![
+            PerHopCycleSpec {
+                prefix: "h2",
+                hops: 2,
+                tag: 0x41,
+                profit_wei: U256::from(50_000_000_000_000_000u128),
+                spread_out_wei: U256::from(1_050_000_000_000_000_000u128),
+                shared_first_pool: None,
+            },
+            PerHopCycleSpec {
+                prefix: "h6",
+                hops: 6,
+                tag: 0x42,
+                profit_wei: U256::from(180_000_000_000_000_000u128),
+                spread_out_wei: U256::from(1_180_000_000_000_000_000u128),
+                shared_first_pool: None,
+            },
+        ];
+
+        // Frame 1: Cancelled before eval -> enumMaxHop=0, r3aMaxHop=0, r3aEntered=0 (excluded from reachedEnum).
+        let harness_full =
+            build_c12_3c_per_hop_harness(B256::repeat_byte(0xf1), 26_727_010, &specs, None)?;
+        let eval_full = make_c12_3c_evaluator(&harness_full, Some(Arc::clone(&sink)), false);
+        let wave_sink_1 = NonceTrackingWaveSink::new(101);
+        let ctx_1 = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &harness_full.r2_overlay,
+            wave_sink: &wave_sink_1,
+            telemetry: sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let pre_cancel_task = make_c12_3c_state_stream_task(
+            &harness_full,
+            "bombora",
+            1,
+            base_ms,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (_, rec_pre) = eval_full.evaluate_opportunity_task_detailed(&pre_cancel_task, &ctx_1)?;
+        assert!(rec_pre.cancelled);
+
+        // Frame 2: Full completion -> enumMaxHop=6, r3aMaxHop=6, r3aEntered=1.
+        let full_task = make_c12_3c_state_stream_task(
+            &harness_full,
+            "bombora",
+            2,
+            base_ms,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (_, rec_full) = eval_full.evaluate_opportunity_task_detailed(&full_task, &ctx_1)?;
+        assert!(rec_full.profitable && !rec_full.cancelled);
+
+        // Frame 3: Mid-frame cancellation strictly AFTER h=3 R3a finishes cleanly (during h=6 compile)
+        // -> enumMaxHop>=3, r3aMaxHop=3 (< 6), r3aEntered=1.
+        let cancel_mid = Arc::new(AtomicBool::new(false));
+        let cancel_mid_hook = Arc::clone(&cancel_mid);
+        let harness_mid = build_c12_3c_per_hop_harness(
+            B256::repeat_byte(0xf2),
+            26_727_011,
+            &specs,
+            Some(Box::new(move |edge_id: &str| {
+                if edge_id == "h6_e1" {
+                    cancel_mid_hook.store(true, Ordering::Release);
+                }
+            })),
+        )?;
+        let eval_mid = make_c12_3c_evaluator(&harness_mid, Some(Arc::clone(&sink)), false);
+        let wave_sink_2 = NonceTrackingWaveSink::new(102);
+        let ctx_2 = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &harness_mid.r2_overlay,
+            wave_sink: &wave_sink_2,
+            telemetry: sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let mid_task = make_c12_3c_state_stream_task(
+            &harness_mid,
+            "titan-eu",
+            3,
+            base_ms,
+            Arc::clone(&cancel_mid),
+        );
+        let (_, rec_mid) = eval_mid.evaluate_opportunity_task_detailed(&mid_task, &ctx_2)?;
+        assert!(rec_mid.profitable && !rec_mid.cancelled);
+
+        let live_log = std::fs::read_to_string(run_dir.join("live.log"))
+            .map_err(|e| format!("read live.log: {e}"))?;
+        let ss_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.contains("[searcher/state-stream]"))
+            .collect();
+        assert_eq!(ss_lines.len(), 3, "expected 3 state-stream lines, got {ss_lines:?}");
+
+        let kv0 = crate::telemetry::parse_state_stream_log_kv(ss_lines[0]);
+        assert_eq!(kv0.get("enumMaxHop").map(String::as_str), Some("0"));
+        assert_eq!(kv0.get("r3aMaxHop").map(String::as_str), Some("0"));
+        assert_eq!(kv0.get("r3aEntered").map(String::as_str), Some("0"));
+
+        let kv1 = crate::telemetry::parse_state_stream_log_kv(ss_lines[1]);
+        assert_eq!(kv1.get("enumMaxHop").map(String::as_str), Some("6"));
+        assert_eq!(kv1.get("r3aMaxHop").map(String::as_str), Some("6"));
+        assert_eq!(kv1.get("r3aEntered").map(String::as_str), Some("1"));
+
+        let kv2 = crate::telemetry::parse_state_stream_log_kv(ss_lines[2]);
+        let mid_enum: u8 = kv2
+            .get("enumMaxHop")
+            .and_then(|s| s.parse().ok())
+            .expect("mid enumMaxHop");
+        let mid_r3a: u8 = kv2
+            .get("r3aMaxHop")
+            .and_then(|s| s.parse().ok())
+            .expect("mid r3aMaxHop");
+        assert!(mid_enum >= 3, "expected mid_enum>=3, got {mid_enum}");
+        assert_eq!(mid_r3a, 3, "expected mid_r3a==3, got {mid_r3a}");
+        assert!(mid_r3a < 6);
+        assert_eq!(kv2.get("r3aEntered").map(String::as_str), Some("1"));
+
+        let scorer_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/live-smoke-score.sh");
+        let score_json = run_dir.join("smoke-score.json");
+        let out = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&run_dir)
+            .arg("--json-out")
+            .arg(&score_json)
+            .output()
+            .map_err(|e| format!("run live-smoke-score.sh: {e}"))?;
+        assert!(
+            out.status.success(),
+            "live-smoke-score.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&score_json).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(sc["hopCompletion"]["available"], true);
+        assert_eq!(sc["hopCompletion"]["validFrames"], 3);
+        assert_eq!(sc["hopCompletion"]["reachedEnumFrames"], 2);
+        assert_eq!(sc["hopCompletion"]["reachedR3aFrames"], 2);
+        assert_eq!(sc["hopCompletion"]["enumReached"]["hops"]["h3"]["ratePct"], 100.0);
+        assert_eq!(sc["hopCompletion"]["r3aAllFrames"]["hops"]["h3"]["count"], 2);
+        assert_eq!(sc["hopCompletion"]["r3aAllFrames"]["hops"]["h6"]["count"], 1);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h3"]["ratePct"], 100.0);
+        assert_eq!(sc["hopCompletion"]["r3aReached"]["hops"]["h6"]["ratePct"], 50.0);
+        assert_eq!(sc["hopCompletion"]["byStream"]["bombora"]["validFrames"], 2);
+        assert_eq!(sc["hopCompletion"]["byStream"]["titan-eu"]["validFrames"], 1);
+
+        let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
     }
 }

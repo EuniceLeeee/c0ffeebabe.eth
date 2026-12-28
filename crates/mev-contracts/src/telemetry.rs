@@ -531,6 +531,14 @@ pub struct CausalStageTelemetry {
     pub wave_upgrades: u32,
     #[serde(default)]
     pub preempted_after_emit: bool,
+
+    // C12: Exact per-hop completion tracking split between Enumeration (`enum`) and R3a (`r3a`)
+    #[serde(default)]
+    pub enum_max_hop_done: u8,
+    #[serde(default)]
+    pub r3a_max_hop_done: u8,
+    #[serde(default)]
+    pub r3a_entered: bool,
 }
 
 /// Point 1 (`C12.1`): 7-segment block cutover timing record.
