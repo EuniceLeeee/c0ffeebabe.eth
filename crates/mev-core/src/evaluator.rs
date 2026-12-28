@@ -45,12 +45,13 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, EntryMode,
-    FeeRecipientSpec, FrameEdgeOwnership, HotPoolTier, OpportunitySource, OpportunityTask,
-    OrderflowPayload, RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
-    RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
-    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
-    SubmissionContext, TokenMarkRate, WaveChannelKind, WaveDisposition, WaveDispositionKind,
+    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, ComputePriorityTier,
+    EntryMode, FeeRecipientSpec, FrameEdgeOwnership, HotPoolTier, OpportunitySource,
+    OpportunityTask, OrderflowPayload, RecordedAmountExecutionStatus, RecordedAmountPhase,
+    RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
+    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock,
+    StreamFrameSnapshot, StreamWeightConfig, SubmissionContext, TokenMarkRate, WaveChannelKind,
+    WaveDisposition, WaveDispositionKind,
 };
 use mev_graph_enum::econ_rules::{collect_cycle_pack_resources, EdgeQuote};
 use mev_graph_enum::{
@@ -90,6 +91,7 @@ use serde_json::Value;
 
 use crate::accept::evaluate_claim_conservation;
 
+use crate::r2_overlay::probe_exec::R2ExecutionMetadata;
 use crate::r2_overlay::{
     build_botvm_execute_calldata, is_excluded_expansion_address,
     merge_r2_overrides_with_state_diff, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
@@ -103,12 +105,13 @@ use crate::searcher_core::{
     OpportunityEvalContext, OpportunityEvalOutcome, OpportunityEvaluator,
 };
 use crate::settlement::{
-    bigint_to_u256_checked, u256_to_bigint, SettlementAndPacker, SettlementConfig,
-    SettlementExecutionContext, SettledWaveResult, WaveDependencyVersions,
+    bigint_to_u256_checked, u256_to_bigint, SettlementAndPacker, SettlementComputeContext,
+    SettlementConfig, SettlementExecutionContext, SettledWaveResult, WaveDependencyVersions,
     WaveSettlementWinnerKind,
 };
 #[cfg(test)]
 use crate::settlement::resolve_wave_dependencies_from_frame;
+use crate::sizing::r3a::R3aExecutionContext;
 use crate::sizing::{
     evaluate_claim_opportunity_verified, extract_revm_actual_claimed_delta,
     merge_r3a_overrides_with_state_diff_r12, verify_three_way_claim_conservation,
@@ -1291,12 +1294,14 @@ impl RevmVictimTxR1Simulator {
             base_overrides: base_overrides.to_vec(),
             enforce_hot_pool_tier: None,
         };
-        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Always execute R1 victim REVM/MDBX
-        // simulation strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), NEVER directly
-        // on `mev-coord-*` coordinator threads!
-        let out = match shared_hot_pool()
-            .install(|| self.revm_core.simulate_victim_tx_inproc(&sim_req))
-        {
+        // C12.2B: Invoke `revm_core.simulate_victim_tx_inproc` directly WITHOUT outer
+        // `shared_hot_pool().install(...)` nesting, inheriting any caller-scoped `FlatExecHint`
+        // or falling back to `sim_req.default_flat_exec_hint()` (`ComputeStage::R1`)!
+        let r1_hint = mev_revm::current_flat_exec_hint()
+            .unwrap_or_else(|| sim_req.default_flat_exec_hint());
+        let out = match mev_revm::with_flat_exec_hint(r1_hint, || {
+            self.revm_core.simulate_victim_tx_inproc(&sim_req)
+        }) {
             Ok(out) => out,
             Err(err) => {
                 // P0-02: Genuine MDBX / thread-discipline / REVM infrastructure errors MUST
@@ -2281,9 +2286,17 @@ impl ReadyClaimOpportunityProvider {
                     max_threads: Some(1),
                     deadline_ms_from_now: Some(500),
                 };
-                // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): execute REVM/MDBX strictly on `mev-hot-*`.
-                let resp = shared_hot_pool()
-                    .install(|| self.revm_core.execute_r2_probes_core(&read_req))?;
+                // C12.2B: Call REVM directly WITHOUT outer `shared_hot_pool().install(...)`
+                // nesting, carrying Tier 2 `ComputePriorityTier::BestEffort` (`Claim` == `PublicMempool`)
+                // and configured `claim` stream weight into `FlatComputePool`!
+                let claim_stream_weight = crate::scheduler::shared_compute_scheduler()
+                    .stream_weights()
+                    .weight_for("claim");
+                let claim_hint = mev_revm::FlatExecHint::claim()
+                    .with_stream_weight(claim_stream_weight);
+                let resp = mev_revm::with_flat_exec_hint(claim_hint, || {
+                    self.revm_core.execute_r2_probes_core(&read_req)
+                })?;
                 if !resp.ok {
                     return Err(format!(
                         "claim {envelope_label} revm state read failed: {:?}",
@@ -2662,8 +2675,17 @@ impl ReadyClaimOpportunityProvider {
             max_threads: Some(1),
             deadline_ms_from_now: Some(500),
         };
-        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): execute REVM/MDBX strictly on `mev-hot-*`.
-        let resp = shared_hot_pool().install(|| self.revm_core.execute_r2_probes_core(&r2_req))?;
+        // C12.2B: Call REVM directly WITHOUT outer `shared_hot_pool().install(...)` nesting,
+        // carrying Tier 2 `ComputePriorityTier::BestEffort` (`Claim` == `PublicMempool`) and
+        // configured `claim` stream weight into `FlatComputePool`!
+        let claim_stream_weight = crate::scheduler::shared_compute_scheduler()
+            .stream_weights()
+            .weight_for("claim");
+        let claim_hint = mev_revm::FlatExecHint::claim()
+            .with_stream_weight(claim_stream_weight);
+        let resp = mev_revm::with_flat_exec_hint(claim_hint, || {
+            self.revm_core.execute_r2_probes_core(&r2_req)
+        })?;
         if !resp.ok {
             return Err(format!(
                 "claim proof revm failed: {:?}",
@@ -4816,10 +4838,16 @@ impl UnifiedOpportunityEvaluator {
             deadline_ms_from_now: Some(remaining_ms),
             is_replay: ctx.entry_mode != EntryMode::Live,
         };
-        match probe_exec.execute_frame_r2_probes_with_parsed_diff_and_cancel(
+        let (r2_priority_tier, r2_stream_weight) = Self::resolve_stage_compute_context(
+            OpportunitySource::StateStream,
+            &frame.stream_name,
+        );
+        let r2_exec_meta = R2ExecutionMetadata::new(r2_priority_tier, r2_stream_weight);
+        match probe_exec.execute_frame_r2_probes_with_metadata_and_cancel(
             &req,
             parsed_state_diff,
             HotPoolTier::HighPriority,
+            r2_exec_meta,
             ctx.admission_pre_verified,
             ctx.r2_overlay.overlay_store().inner_store(),
             Some(cancel_flag.as_ref()),
@@ -4933,18 +4961,25 @@ impl UnifiedOpportunityEvaluator {
             }
         };
 
-        let r1 = match self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
-            source: task.source,
-            chain_id: self.config.chain_id,
-            parent_block: bundle.snapshot.block_number,
-            parent_hash: bundle.snapshot.block_hash,
-            target_env: &target_env,
-            payload,
-            base_overrides: &self.config.base_r3a_overrides,
-            hot_pool_tier: effective_tier,
-            permit_already_held: true,
-            deadline_ms_from_now: Some(remaining_ms),
-            cancel_flag: &task.cancel_token,
+        let (r1_priority_tier, r1_stream_weight) =
+            Self::resolve_stage_compute_context(task.source, stream_name);
+        let r1_hint = mev_revm::FlatExecHint::r1()
+            .with_tier(r1_priority_tier)
+            .with_stream_weight(r1_stream_weight);
+        let r1 = match mev_revm::with_flat_exec_hint(r1_hint, || {
+            self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
+                source: task.source,
+                chain_id: self.config.chain_id,
+                parent_block: bundle.snapshot.block_number,
+                parent_hash: bundle.snapshot.block_hash,
+                target_env: &target_env,
+                payload,
+                base_overrides: &self.config.base_r3a_overrides,
+                hot_pool_tier: effective_tier,
+                permit_already_held: true,
+                deadline_ms_from_now: Some(remaining_ms),
+                cancel_flag: &task.cancel_token,
+            })
         }) {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -5186,12 +5221,22 @@ impl UnifiedOpportunityEvaluator {
                     deadline_ms_from_now: Some(rem_r2_ms),
                     is_replay: ctx.entry_mode != EntryMode::Live,
                 };
-                match probe_exec.execute_batch_on_hot_pool_with_tier_and_permit_held(
+                let (sched_priority_tier, r2_stream_weight) =
+                    Self::resolve_stage_compute_context(task.source, stream_name);
+                let r2_priority_tier = if effective_tier == HotPoolTier::BestEffortMempool {
+                    ComputePriorityTier::BestEffort
+                } else {
+                    sched_priority_tier
+                };
+                let r2_exec_meta = R2ExecutionMetadata::new(r2_priority_tier, r2_stream_weight);
+                match probe_exec.execute_frame_r2_probes_with_metadata_and_cancel(
                     &req,
+                    &effective_state_diff,
                     effective_tier,
+                    r2_exec_meta,
                     true,
                     ctx.r2_overlay.overlay_store().inner_store(),
-                    task.cancel_token.as_ref(),
+                    Some(task.cancel_token.as_ref()),
                     || {
                         ctx.r2_overlay.is_context_committed()
                             && ctx.r2_overlay.current_execution_epoch() == bundle.execution_epoch
@@ -6547,6 +6592,34 @@ impl UnifiedOpportunityEvaluator {
         ))
     }
 
+    /// Resolves config-driven `(ComputePriorityTier, stream_weight)` for `(source, stream_name)`
+    /// via [`crate::scheduler::shared_compute_scheduler()`] with ZERO hardcoded stream-name checks.
+    #[inline]
+    pub fn resolve_stage_compute_context(
+        source: OpportunitySource,
+        stream_name: &str,
+    ) -> (ComputePriorityTier, u32) {
+        let sched = crate::scheduler::shared_compute_scheduler();
+        Self::resolve_stage_compute_context_with_weights(
+            source,
+            stream_name,
+            sched.stream_weights(),
+        )
+    }
+
+    /// Pure config-driven `(ComputePriorityTier, stream_weight)` resolver accepting an explicit
+    /// [`StreamWeightConfig`] table (zero hardcoded stream names).
+    #[inline]
+    pub fn resolve_stage_compute_context_with_weights(
+        source: OpportunitySource,
+        stream_name: &str,
+        stream_weights: &StreamWeightConfig,
+    ) -> (ComputePriorityTier, u32) {
+        let priority_tier = crate::scheduler::shared_compute_scheduler().tier_for_opportunity(source);
+        let stream_weight = stream_weights.weight_for(stream_name);
+        (priority_tier, stream_weight)
+    }
+
     /// Evaluates one unified [`OpportunityTask`] (ALL 7 sources) and returns both the
     /// [`OpportunityEvalOutcome`] and detailed [`UnifiedEvalRecord`].
     pub fn evaluate_opportunity_task_detailed(
@@ -6607,6 +6680,8 @@ impl UnifiedOpportunityEvaluator {
         } else {
             format!("{:?}", task.source).to_ascii_lowercase()
         };
+        let (task_priority_tier, task_stream_weight) =
+            Self::resolve_stage_compute_context(task.source, &stream_name);
         let connection_epoch = frame_opt.map(|f| f.connection_epoch).unwrap_or(1);
         let seq = frame_opt.map(|f| f.seq).unwrap_or(task.task_id);
 
@@ -7059,6 +7134,7 @@ impl UnifiedOpportunityEvaluator {
         let r2_t0 = ctx.clock.now_unix_ms();
         let r2_start_ns = Some(stage_now_ns());
         let r2_acc_before = self.revm_core.r2_accounting_totals();
+        let r2_wait_before = self.revm_core.r2_worker_wait_us_total();
         let mut r2_parse_diff_us = 0u64;
         let is_victim_backrun = matches!(
             task.source,
@@ -7182,6 +7258,11 @@ impl UnifiedOpportunityEvaluator {
         causal.r2_tx_open_us = r2_acc_after
             .tx_open_us
             .saturating_sub(r2_acc_before.tx_open_us);
+        let r2_wait_us = self
+            .revm_core
+            .r2_worker_wait_us_total()
+            .saturating_sub(r2_wait_before);
+        causal.worker_wait_us = causal.worker_wait_us.saturating_add(r2_wait_us);
         causal.cpu_time_us = causal.r2_cpu_time_us;
         if r2_bundle.r2_cancelled {
             let now_ms = ctx.clock.now_unix_ms();
@@ -7646,6 +7727,7 @@ impl UnifiedOpportunityEvaluator {
         let r3a_t0 = ctx.clock.now_unix_ms();
         let r3a_start_ns = Some(stage_now_ns());
         let r3a_acc_before = self.revm_core.r3a_accounting_totals();
+        let r3a_wait_before = self.revm_core.r3a_worker_wait_us_total();
         causal.r3a_start_ns = r3a_start_ns;
         let Some(compiler) = self.route_compiler.as_ref() else {
             return Err("internal: missing route_compiler".to_string());
@@ -7996,6 +8078,9 @@ impl UnifiedOpportunityEvaluator {
                 )
             };
 
+            // Sub-Commit C target: cold seat template single-flight (`seat_template_inflight`
+            // Condvar + `rayon::yield_now()`) migrates pre-submission onto `FlatComputePool`
+            // alongside `mev-graph-enum` Enum & SelfHeal.
             if cold_miss_indices.len() >= 2 && !task.cancel_token.load(Ordering::Acquire) {
                 let compiled_misses: Vec<(usize, SeatTemplateCacheEntry)> =
                     shared_hot_pool().install(|| {
@@ -8331,10 +8416,12 @@ impl UnifiedOpportunityEvaluator {
         } else {
             None
         };
-        let mut sizing = self.sizing_engine.size_cycles_with_session(
+        let r3a_exec_ctx = R3aExecutionContext::new(task_priority_tier, task_stream_weight);
+        let mut sizing = self.sizing_engine.size_cycles_with_session_and_context(
             &sizing_req,
             Some(table.topology_index()),
             r3a_session.as_ref(),
+            r3a_exec_ctx,
             ctx.clock,
         )?;
         let r3a_end_ns = Some(stage_now_ns());
@@ -8366,6 +8453,8 @@ impl UnifiedOpportunityEvaluator {
         } else {
             Some(stage_now_ns())
         };
+        let settle_compute_ctx =
+            SettlementComputeContext::new(task_priority_tier, task_stream_weight);
         let settlement = if sizing.cancelled || sizing.stale_tip || sizing.settlement_inputs.is_empty()
         {
             None
@@ -8373,10 +8462,11 @@ impl UnifiedOpportunityEvaluator {
             Some(
                 self.sizing_engine
                     .settlement_packer()
-                    .settle_and_pack_wave_with_session(
+                    .settle_and_pack_wave_with_session_and_compute(
                         Some(self.revm_core.as_ref()),
                         r3a_session.as_ref(),
                         &settlement_ctx,
+                        settle_compute_ctx,
                         &sizing.settlement_inputs,
                         ctx.clock,
                     )?,
@@ -8440,6 +8530,15 @@ impl UnifiedOpportunityEvaluator {
         causal.r3a_cpu_time_us = r3a_acc.cpu_time_us;
         causal.r3a_tx_open_count = r3a_acc.tx_open_count;
         causal.r3a_tx_open_us = r3a_acc.tx_open_us;
+        let r3a_wait_us = r3a_session.as_ref().map_or_else(
+            || {
+                self.revm_core
+                    .r3a_worker_wait_us_total()
+                    .saturating_sub(r3a_wait_before)
+            },
+            |s| s.worker_wait_us(),
+        );
+        causal.worker_wait_us = causal.worker_wait_us.saturating_add(r3a_wait_us);
         causal.r3a_all_revert_seats = r3a_all_revert_seats;
         causal.r3a_session_reused = r3a_session_reused;
         // Strictly orthogonal thread CPU sum across R2 + R3a (NEVER mixed with wall time!).
@@ -19482,6 +19581,582 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `C12.2B` regression test:
+    /// 1. Verifies `stream_weight` resolves purely via `StreamWeightConfig` with ZERO hardcoded
+    ///    stream-name branches, and maps all 5 priority tiers accurately across R2 / R3a / Settlement.
+    /// 2. Verifies ZERO production-code `shared_hot_pool()` calls remain in `probe_exec.rs`,
+    ///    `sizing/r3a.rs`, and `settlement.rs`.
+    /// 3. Executes R2 (`R2ProbeExecutor`), R3a (`SizingEngine` with warm `R3aFrameSession`), and
+    ///    Settlement (`SettlementAndPacker::resolve_wallet_balance_with_session_and_compute` +
+    ///    `settle_and_pack_wave_with_session_and_compute`) from `mev-coord-*` coordinator threads
+    ///    against `MdbxThreadPolicy::StrictPoolOnly` with ZERO outer `shared_hot_pool().install`
+    ///    nesting, and causally proves Settlement balance lookup executes on `mev-hot-*` via
+    ///    `FlatComputePool` (`nested_reject_count == 0`)!
+    #[test]
+    fn c12_2b_core_hot_callers_zero_outer_rayon_install_and_preserve_stream_weight(
+    ) -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+
+        // 1. Purely config-driven `stream_weight` resolution (ZERO hardcoded stream checks!)
+        let default_weights = StreamWeightConfig::default();
+        assert_eq!(
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::StateStream,
+                "titan-eu",
+                &default_weights,
+            ),
+            (ComputePriorityTier::HighPriority, 200)
+        );
+        assert_eq!(
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::StateStream,
+                "bombora",
+                &default_weights,
+            ),
+            (ComputePriorityTier::HighPriority, 100)
+        );
+        assert_eq!(
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::PublicMempool,
+                "public-mempool",
+                &default_weights,
+            ),
+            (ComputePriorityTier::BestEffort, mev_contracts::DEFAULT_STREAM_WEIGHT)
+        );
+        assert_eq!(
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::Claim,
+                "claim",
+                &default_weights,
+            ),
+            (ComputePriorityTier::BestEffort, mev_contracts::DEFAULT_STREAM_WEIGHT)
+        );
+        assert_eq!(
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::BlockScan,
+                "block-scan",
+                &default_weights,
+            ),
+            (ComputePriorityTier::BlockScan, mev_contracts::DEFAULT_STREAM_WEIGHT)
+        );
+
+        // Invert weights via `StreamWeightConfig::parse_env_spec` — `bombora` MUST outrank
+        // `titan-eu` and arbitrary custom stream names MUST resolve strictly from config!
+        let custom_weights =
+            StreamWeightConfig::parse_env_spec("bombora=350,titan-eu=45,custom-builder=512");
+        let (t_bombora, w_bombora) =
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::StateStream,
+                "bombora",
+                &custom_weights,
+            );
+        let (t_titan, w_titan) =
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::StateStream,
+                "titan-eu",
+                &custom_weights,
+            );
+        let (t_custom, w_custom) =
+            UnifiedOpportunityEvaluator::resolve_stage_compute_context_with_weights(
+                OpportunitySource::MevShare,
+                "custom-builder",
+                &custom_weights,
+            );
+        assert_eq!((t_bombora, w_bombora), (ComputePriorityTier::HighPriority, 350));
+        assert_eq!((t_titan, w_titan), (ComputePriorityTier::HighPriority, 45));
+        assert_eq!((t_custom, w_custom), (ComputePriorityTier::HighPriority, 512));
+        assert!(w_bombora > w_titan);
+
+        // Metadata carriers preserve exact `(priority_tier, stream_weight)`.
+        let r2_meta = R2ExecutionMetadata::new(t_custom, w_custom);
+        let r3a_ctx = R3aExecutionContext::new(t_custom, w_custom);
+        let settle_meta = SettlementComputeContext::new(t_custom, w_custom);
+        assert_eq!((r2_meta.priority_tier, r2_meta.stream_weight), (ComputePriorityTier::HighPriority, 512));
+        assert_eq!((r3a_ctx.priority_tier, r3a_ctx.stream_weight), (ComputePriorityTier::HighPriority, 512));
+        assert_eq!((settle_meta.priority_tier, settle_meta.stream_weight), (ComputePriorityTier::HighPriority, 512));
+
+        // 2. Source-level guard: ZERO non-comment production `shared_hot_pool()` calls in
+        //    `probe_exec.rs`, `sizing/r3a.rs`, and `settlement.rs`.
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "src/r2_overlay/probe_exec.rs",
+            "src/sizing/r3a.rs",
+            "src/settlement.rs",
+        ] {
+            let text = std::fs::read_to_string(manifest_dir.join(rel))
+                .map_err(|e| format!("read {rel}: {e}"))?;
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#[cfg(test)]") && trimmed.contains("mod ") {
+                    break;
+                }
+                if trimmed == "#[cfg(test)]" {
+                    let next_mod = text
+                        .lines()
+                        .skip(idx + 1)
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+                        .is_some_and(|l| l.starts_with("mod "));
+                    if next_mod {
+                        break;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains("shared_hot_pool()")
+                        && !trimmed.contains("shared_hot_pool_dispatcher()"),
+                    "forbidden outer Rayon hot-pool call in production {rel}:{}: {trimmed}",
+                    idx + 1
+                );
+            }
+        }
+
+        // 3. Seed a `StrictPoolOnly` memory `StateDb` (`RevmCoreInner`) and run R2, R3a, and
+        //    Settlement from a `mev-coord-c12-2b` coordinator thread (disallowed by StrictPoolOnly)!
+        let bh = B256::repeat_byte(0xc2);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let seeded_owner_eth = one_eth * U256::from(42u64);
+        let weth_slot = weth_balance_slot(BOTVM_EXECUTOR);
+
+        // Minimal mock executor bytecode: STOP (succeeds cleanly with 0 gas revert).
+        // Minimal mock WETH bytecode: returns 2 ETH on `balanceOf` (so R3a/settlement read works).
+        let mut mock_weth_code = Vec::new();
+        let mut two_eth_be = [0u8; 32];
+        two_eth_be.copy_from_slice(&(one_eth * U256::from(2u64)).to_be_bytes::<32>());
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&two_eth_be);
+        mock_weth_code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+
+        let exec_code = vec![0x00u8]; // STOP
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code))
+            .map_err(|e| format!("exec bc: {e}"))?;
+        let exec_ch = exec_bc.hash_slow();
+        let weth_bc = decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code))
+            .map_err(|e| format!("weth bc: {e}"))?;
+        let weth_ch = weth_bc.hash_slow();
+
+        let strict_db = Arc::new(mev_revm::StateDb::new_memory_only(
+            mev_revm::StateDbConfig::production_strict(),
+        ));
+        strict_db.seed_verified_block_state(
+            26_730_000,
+            bh,
+            [
+                (
+                    BOTVM_OWNER,
+                    Some(
+                        RethAccount {
+                            balance: seeded_owner_eth,
+                            nonce: 1,
+                            code_hash: alloy_primitives::KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    BOTVM_EXECUTOR,
+                    Some(
+                        RethAccount {
+                            balance: one_eth,
+                            nonce: 1,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    WETH_ADDRESS,
+                    Some(
+                        RethAccount {
+                            balance: U256::ZERO,
+                            nonce: 1,
+                            code_hash: weth_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            vec![((WETH_ADDRESS, weth_slot), one_eth)],
+            [(exec_ch, exec_bc), (weth_ch, weth_bc)],
+            &[],
+        );
+        let strict_revm = Arc::new(RevmCoreInner::new_inproc(strict_db, hot_pool_threads())?);
+
+        let revm_for_coord = Arc::clone(&strict_revm);
+        let coord_result = std::thread::Builder::new()
+            .name("mev-coord-c12-2b".to_string())
+            .spawn(move || -> Result<(), String> {
+                // Confirm coordinator thread itself is forbidden by StrictPoolOnly!
+                assert!(
+                    mev_revm::assert_mdbx_ro_thread_allowed(
+                        mev_revm::MdbxThreadPolicy::StrictPoolOnly
+                    )
+                    .is_err(),
+                    "mev-coord-c12-2b must fail StrictPoolOnly directly"
+                );
+
+                let clock = VirtualClock::new(1_798_600_000_000);
+                let target_env = WireTargetEnv {
+                    number: 26_730_001,
+                    timestamp: 1_798_600_012,
+                    gas_limit: 36_000_000,
+                    base_fee_per_gas: 10_000_000_000,
+                    fee_recipient: address!("95222290dd7278aa3ddd389cc1e1d165cc4bafe5"),
+                    prevrandao: None,
+                    excess_blob_gas: 0,
+                };
+
+                // (a) R2 execution without outer Rayon `.install(...)` nesting
+                let probe_exec = crate::r2_overlay::R2ProbeExecutor::new(Arc::clone(&revm_for_coord));
+                let overlay_store = mev_revm::exec_facts::NativePropAmmOverlayStore::new();
+                let cancel = AtomicBool::new(false);
+                let pool_addr = address!("5555555555555555555555555555555555555555");
+                let usdc_addr = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+                let probe_spec = mev_contracts::PropAmmR2ProbeSpec {
+                    edge_id: "c12-2b-edge".to_string(),
+                    pool_address: format!("{pool_addr:#x}"),
+                    instance_key: format!("{pool_addr:#x}"),
+                    token_in: format!("{WETH_ADDRESS:#x}"),
+                    token_out: format!("{usdc_addr:#x}"),
+                    protocol: mev_contracts::ProbeProtocol::StandaloneStartupPrefix,
+                    from: format!("{BOTVM_OWNER:#x}"),
+                    to: format!("{BOTVM_EXECUTOR:#x}"),
+                    data_hex: "0x00".to_string(),
+                    gas_limit: 200_000,
+                    amount_in_raw: "1000".to_string(),
+                    recorder_address: Some(format!(
+                        "{:#x}",
+                        address!("3333333333333333333333333333333333333333")
+                    )),
+                    diagnostic_key_hex: None,
+                    diagnostic_flow_hashes: Vec::new(),
+                    is_standby: false,
+                    slot_index: None,
+                    conflict_resources: Vec::new(),
+                };
+                let probe_entry = crate::r2_overlay::RegisteredProbeEntry::from_spec(&probe_spec)
+                    .map_err(|e| format!("probe spec: {e}"))?;
+                let probes = HashMap::from([("c12-2b-edge".to_string(), probe_entry)]);
+                let frame = StreamFrameSnapshot {
+                    stream_name: "titan-eu".to_string(),
+                    ws_url: String::new(),
+                    connection_epoch: 1,
+                    seq: 7,
+                    target_block: Some(26_730_001),
+                    target_slot: None,
+                    fee_recipient: None,
+                    has_trusted_metadata: true,
+                    received_at_ms: 1_798_600_000_000.0,
+                    earliest_expires_at_ms: 1_798_600_010_000.0,
+                    active_venue_count: 1,
+                    venues: Vec::new(),
+                    priced_addresses: Vec::new(),
+                    state_diff_addresses: Vec::new(),
+                    withdrawn_addresses: Vec::new(),
+                    conflicting_addresses: Vec::new(),
+                    merged_state_diff: BTreeMap::new(),
+                    state_diff_digest: format!("{:#x}", B256::ZERO),
+                    slot_count: 0,
+                    venue_input_digests: None,
+                };
+                let ownership = FrameEdgeOwnership {
+                    venue_keys_by_edge: BTreeMap::new(),
+                    priced_edge_ids: BTreeSet::new(),
+                    diff_only_edge_ids: Vec::new(),
+                    ever_priced_edge_ids: BTreeSet::new(),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                };
+                let diff = CanonicalStateDiff::default();
+                let targets = vec!["c12-2b-edge".to_string()];
+                let r2_req = R2ProbeBatchRequest {
+                    chain_id: 1,
+                    parent_hash: bh,
+                    graph_generation: 1,
+                    block_scope_digest: bh,
+                    target_env: target_env.clone(),
+                    owner_address: BOTVM_OWNER,
+                    fee_recipient: FeeRecipientSpec::Disabled,
+                    snapshot: &frame,
+                    ownership: &ownership,
+                    exec_state_diff: &diff,
+                    state_diff_digest: B256::ZERO,
+                    target_edge_ids: &targets,
+                    probes: &probes,
+                    base_r2_overrides: &[],
+                    required_code_bundle_ids: &[],
+                    default_recorder_code_bundle_id: None,
+                    harness_addresses: &[],
+                    deadline_ms_from_now: Some(500),
+                    is_replay: true,
+                };
+                let r2_out = probe_exec
+                    .execute_frame_r2_probes_with_metadata_and_cancel(
+                        &r2_req,
+                        &diff,
+                        HotPoolTier::HighPriority,
+                        r2_meta,
+                        false,
+                        &overlay_store,
+                        Some(&cancel),
+                        || true,
+                        &clock,
+                    )
+                    .map_err(|e| format!("R2 batch under StrictPoolOnly failed: {e:?}"))?;
+                assert!(
+                    r2_out.executed_on_hot_pool,
+                    "R2 must report executed_on_hot_pool=true (worker={})",
+                    r2_out.worker_thread_name
+                );
+                assert!(
+                    r2_out.worker_thread_name.starts_with("mev-hot-"),
+                    "R2 worker thread name must NOT be coordinator thread, got {}",
+                    r2_out.worker_thread_name
+                );
+                // Verify R-29 fail-closed admission still holds without outer Rayon dispatcher `.install()`!
+                {
+                    let _hp = try_acquire_hot_pool_permit(HotPoolTier::HighPriority)
+                        .expect("acquire HighPriority permit");
+                    let rej = probe_exec
+                        .execute_frame_r2_probes_with_metadata_and_cancel(
+                            &r2_req,
+                            &diff,
+                            HotPoolTier::BestEffortMempool,
+                            R2ExecutionMetadata::new(ComputePriorityTier::BestEffort, 100),
+                            false,
+                            &overlay_store,
+                            Some(&cancel),
+                            || true,
+                            &clock,
+                        )
+                        .expect_err("BestEffortMempool R2 must fail closed while HighPriority is active");
+                    assert!(
+                        rej.message.contains("hot_pool_rejected"),
+                        "expected hot_pool_rejected, got {}",
+                        rej.message
+                    );
+                }
+
+                // (a2) R1 victim simulation runs cleanly from coordinator thread under StrictPoolOnly
+                //      with ZERO outer `shared_hot_pool().install(...)` nesting!
+                let r1_sim = RevmVictimTxR1Simulator::new(Arc::clone(&revm_for_coord));
+                let r1_call = mev_contracts::OrderflowPayload::SimulatedCall(
+                    mev_contracts::SimulatedCallPayload {
+                        tx_hash: B256::repeat_byte(0x2b),
+                        from: BOTVM_OWNER,
+                        to: Some(BOTVM_EXECUTOR),
+                        data: Bytes::from_static(&[0x00]),
+                        value: U256::ZERO,
+                        gas_limit: 200_000,
+                        max_fee_per_gas_wei: 10_000_000_000,
+                        nonce: 1,
+                        target_block: Some(26_730_001),
+                    },
+                );
+                let r1_out = r1_sim.simulate_victim_r1(&VictimTxR1Request {
+                    source: OpportunitySource::MevShare,
+                    chain_id: 1,
+                    parent_block: 26_730_000,
+                    parent_hash: bh,
+                    target_env: &target_env,
+                    payload: &r1_call,
+                    base_overrides: &[],
+                    hot_pool_tier: HotPoolTier::HighPriority,
+                    permit_already_held: false,
+                    deadline_ms_from_now: Some(500),
+                    cancel_flag: &cancel,
+                })?;
+                assert!(
+                    r1_out.ok && r1_out.status && r1_out.r1_executed,
+                    "R1 victim sim under StrictPoolOnly must succeed cleanly: {r1_out:?}"
+                );
+
+                // (b) R3a execution with warm `R3aFrameSession` reuse and ZERO outer Rayon `.install(...)`
+                let packer = SettlementAndPacker::new(SettlementConfig {
+                    verify_final_sweep_on_revm: true,
+                    ..SettlementConfig::default()
+                });
+                let sizing_engine = SizingEngine::new(
+                    SizingEngineConfig::default(),
+                    Arc::clone(&revm_for_coord),
+                    None,
+                    packer.clone(),
+                );
+                let session = revm_for_coord
+                    .open_r3a_frame_session(
+                        1,
+                        bh,
+                        &target_env,
+                        None,
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .map_err(|e| format!("open_r3a_frame_session: {e}"))?;
+                let sizing_req = SizingRequest {
+                    source: OpportunitySource::StateStream,
+                    chain_id: 1,
+                    parent_hash: bh,
+                    compiler_authority_epoch: 1,
+                    target_env: target_env.clone(),
+                    blob_base_fee: None,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    base_r3a_overrides: Vec::new(),
+                    forbidden_r2_harness_addresses: Vec::new(),
+                    required_code_bundle_ids: Vec::new(),
+                    cycles: vec![SizingCycleInput {
+                        cycle_index: 0,
+                        source: SizingCycleSource::ExplicitCalls {
+                            edge_ids: vec!["c12-2b-edge".to_string()],
+                            profit_token: WETH_ADDRESS,
+                            profit_to_weth_num: None,
+                            profit_to_weth_den: None,
+                            trials: vec![(one_eth, Bytes::from_static(&[0x00]))],
+                        },
+                        conflict_resources: vec!["pool:c12-2b".to_string()],
+                        prop_amm_legs: Vec::new(),
+                        dependencies: WaveDependencyVersions::default(),
+                        pre_balance_slot: Some(weth_slot),
+                        gas_limit: Some(200_000),
+                        standalone_tx_gas_measured: true,
+                        custom_coarse_amounts: None,
+                        per_cycle_overrides: Vec::new(),
+                    }],
+                    deadline_ms: clock.now_unix_ms() + 10_000,
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                };
+                let sizing_out = sizing_engine.size_cycles_with_session_and_context(
+                    &sizing_req,
+                    None,
+                    Some(&session),
+                    r3a_ctx,
+                    &clock,
+                )?;
+                assert!(!sizing_out.cancelled && !sizing_out.stale_tip);
+                assert!(
+                    session.reuse_count() >= 1,
+                    "warm R3aFrameSession must be reused across R3a execution"
+                );
+
+                // (c) Settlement balance lookup MUST run on `mev-hot-*` via `FlatComputePool`
+                //     (StrictPoolOnly satisfied with ZERO Rayon `.install` and ZERO nesting!)
+                let settle_ctx = SettlementExecutionContext {
+                    chain_id: 1,
+                    stream_name: "titan-eu".to_string(),
+                    connection_epoch: 1,
+                    seq: 7,
+                    target_block: 26_730_001,
+                    parent_block: 26_730_000,
+                    head_hash: bh,
+                    graph_generation: 1,
+                    execution_epoch: 1,
+                    logical_replacement_uuid: "state-stream:titan-eu:26730001".to_string(),
+                    cancel_gen: 0,
+                    revision: 1,
+                    wave_index: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    nonce: 1,
+                    next_base_fee_wei: 10_000_000_000,
+                    wallet_balance_wei: None, // Force live FlatComputePool balance lookup!
+                    target_env,
+                    blob_base_fee: None,
+                    base_r3a_overrides: Vec::new(),
+                    forbidden_r2_harness_addresses: Vec::new(),
+                    required_code_bundle_ids: Vec::new(),
+                    quote_expiry_ms: clock.now_unix_ms() + 10_000,
+                    frame_deadline_ms: clock.now_unix_ms() + 10_000,
+                    received_at_ms: clock.now_unix_ms(),
+                    eval_started_at_ms: clock.now_unix_ms(),
+                    cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                };
+                let nested_before = mev_revm::shared_flat_hot_pool().nested_reject_count();
+                let bal = packer
+                    .resolve_wallet_balance_with_session_and_compute(
+                        Some(revm_for_coord.as_ref()),
+                        None, // Force live balance lookup rather than session cache
+                        &settle_ctx,
+                        settle_meta,
+                    )
+                    .ok_or_else(|| "live settlement wallet balance lookup returned None".to_string())?;
+                assert_eq!(
+                    bal,
+                    u256_to_bigint(seeded_owner_eth),
+                    "live settlement balance lookup must return exact seeded ETH balance"
+                );
+                let (bal_thread, ran_on_flat_hot_pool) =
+                    crate::settlement::last_balance_lookup_thread_for_test();
+                assert!(
+                    ran_on_flat_hot_pool,
+                    "Settlement balance lookup MUST execute on FlatComputePool (`mev-hot-*`), not Rayon!"
+                );
+                assert!(
+                    bal_thread.starts_with("mev-hot-"),
+                    "Settlement balance lookup thread must start with `mev-hot-`, got `{bal_thread}`"
+                );
+                assert_eq!(
+                    mev_revm::shared_flat_hot_pool().nested_reject_count(),
+                    nested_before,
+                    "Settlement balance lookup must incur ZERO NestedSubmissionForbidden errors"
+                );
+                // Also prove calling balance lookup when ALREADY on a `FlatComputePool` worker
+                // executes inline with ZERO `NestedSubmissionForbidden`!
+                let packer_inline = packer.clone();
+                let revm_inline = Arc::clone(&revm_for_coord);
+                let ctx_inline = settle_ctx.clone();
+                let inline_bal = mev_revm::shared_flat_hot_pool()
+                    .run_single(
+                        mev_revm::FlatJobSpec::new(
+                            "c12_2b_inline_balance_check",
+                            ComputePriorityTier::HighPriority,
+                            mev_contracts::ComputeStage::Settlement,
+                        ),
+                        Arc::new(AtomicBool::new(false)),
+                        move || {
+                            packer_inline.resolve_wallet_balance_with_session_and_compute(
+                                Some(revm_inline.as_ref()),
+                                None,
+                                &ctx_inline,
+                                settle_meta,
+                            )
+                        },
+                    )
+                    .map_err(|e| format!("inline flat balance run_single: {e}"))?
+                    .ok_or_else(|| "inline flat balance returned None".to_string())?;
+                assert_eq!(inline_bal, u256_to_bigint(seeded_owner_eth));
+                assert_eq!(
+                    mev_revm::shared_flat_hot_pool().nested_reject_count(),
+                    nested_before,
+                    "inline settlement balance lookup on flat worker must incur ZERO NestedSubmissionForbidden"
+                );
+
+                // Also verify Settlement final-tx REVM verification executes cleanly on session
+                // without outer Rayon `.install(...)` nesting.
+                let ver = packer.verify_final_tx_on_revm(
+                    revm_for_coord.as_ref(),
+                    &settle_ctx,
+                    "0x00",
+                    WETH_ADDRESS,
+                    Some(weth_slot),
+                    200_000,
+                    10_000_000_000,
+                    &clock,
+                )?;
+                assert!(ver.ok, "settlement final-tx REVM verify must succeed: {ver:?}");
+
+                Ok(())
+            })
+            .map_err(|e| format!("spawn coord thread: {e}"))?
+            .join()
+            .map_err(|_| "coord thread panicked".to_string())?;
+        coord_result?;
+
         Ok(())
     }
 }

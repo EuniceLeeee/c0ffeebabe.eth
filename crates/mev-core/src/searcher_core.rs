@@ -10405,16 +10405,9 @@ mod tests {
             sched.tier_for_opportunity(OpportunitySource::BlockScan),
             ComputePriorityTier::BlockScan
         );
-        // Lazy pool invariant (`C12.2A`): scheduler admission MUST NOT eagerly spawn global flat
-        // compute pools alongside Rayon during Sub-Commit A!
-        assert!(
-            mev_revm::shared_flat_hot_pool_if_initialized().is_none(),
-            "shared_flat_hot_pool must stay lazy during Sub-Commit A admission"
-        );
-        assert!(
-            mev_revm::shared_flat_bulk_pool_if_initialized().is_none(),
-            "shared_flat_bulk_pool must stay lazy during Sub-Commit A admission"
-        );
+        // Note (`C12.2B`): `shared_flat_hot_pool()` is now actively used by flat REVM leaves
+        // (`revm_core.rs` + `settlement.rs`), so Sub-Commit A's lazy-uninitialized assertion is
+        // retired here while preserving full 5-tier scheduler admission & metrics assertions.
         let sched_snap_before = sched.metrics_snapshot();
 
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -10750,11 +10743,6 @@ mod tests {
             sched_snap_after.public_mempool_admitted > sched_snap_before.public_mempool_admitted
                 && sched_snap_after.claim_admitted > sched_snap_before.claim_admitted,
             "UnifiedComputeScheduler must record separate Tier 2 mempool & claim admissions"
-        );
-        assert!(
-            mev_revm::shared_flat_hot_pool_if_initialized().is_none()
-                && mev_revm::shared_flat_bulk_pool_if_initialized().is_none(),
-            "shared flat pools must remain strictly lazy after SearcherCore ConcurrentLive run"
         );
 
         // 4. Verify Tier 3 `BlockScan` ranks strictly AFTER BOTH Tier 2 (`Claim` & `PublicMempool`)

@@ -552,6 +552,19 @@ pub struct WireMdbxDirtyEdgeReq {
     pub touched_accounts_aware: bool,
 }
 
+impl WireMdbxDirtyEdgeReq {
+    /// Returns the default [`crate::compute_pool::FlatExecHint`] for this dirty-edge batch:
+    /// `BackgroundBulk` (`BulkMaintenance`) when `skip_witness == true`, else `HighPriority` (`R2`).
+    #[inline]
+    pub const fn default_flat_exec_hint(&self) -> crate::compute_pool::FlatExecHint {
+        if self.skip_witness {
+            crate::compute_pool::FlatExecHint::bulk()
+        } else {
+            crate::compute_pool::FlatExecHint::r2()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMdbxDirtyEdgeOutcome {
     pub id: Option<String>,
@@ -827,6 +840,28 @@ pub struct WireVictimTxSimReq {
     pub base_overrides: Vec<WireMdbxAccountOverride>,
     /// Optional R-29 `HOT_POOL` admission tier enforced via `shared_hot_pool_dispatcher()`.
     pub enforce_hot_pool_tier: Option<mev_contracts::HotPoolTier>,
+}
+
+impl WireVictimTxSimReq {
+    /// Maps optional R-29 `enforce_hot_pool_tier` into the canonical 5-tier
+    /// [`mev_contracts::ComputePriorityTier`] (`BestEffort` vs `HighPriority`).
+    #[inline]
+    pub const fn compute_priority_tier(&self) -> mev_contracts::ComputePriorityTier {
+        match self.enforce_hot_pool_tier {
+            Some(mev_contracts::HotPoolTier::BestEffortMempool) => {
+                mev_contracts::ComputePriorityTier::BestEffort
+            }
+            Some(mev_contracts::HotPoolTier::HighPriority) | None => {
+                mev_contracts::ComputePriorityTier::HighPriority
+            }
+        }
+    }
+
+    /// Returns the default [`crate::compute_pool::FlatExecHint`] for this R1 victim simulation.
+    #[inline]
+    pub const fn default_flat_exec_hint(&self) -> crate::compute_pool::FlatExecHint {
+        crate::compute_pool::FlatExecHint::r1().with_tier(self.compute_priority_tier())
+    }
 }
 
 /// Emitted EVM log captured from in-process R1 victim transaction simulation.

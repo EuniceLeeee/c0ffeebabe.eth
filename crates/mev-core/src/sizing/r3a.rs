@@ -31,15 +31,15 @@ use mev_botvm::{
     CachedCycleTemplate, ColdWaitOutcomeKind, CompileCycleTemplateInput, CycleTemplateKey,
 };
 use mev_contracts::{
-    build_whale_extrapolation_grid, HotInternalAccountOverrideWire, OpportunitySource,
-    RuntimeClock,
+    build_whale_extrapolation_grid, ComputePriorityTier, HotInternalAccountOverrideWire,
+    OpportunitySource, RuntimeClock, DEFAULT_STREAM_WEIGHT,
 };
 use mev_graph_enum::econ_rules::{
     collect_cycle_conflict_resources, resolve_r3a_fine_top_k, EdgeTopologyIndex,
     FlashloanBorrowUsage, PackCompatibilityLedger, PropAmmLegUsage,
 };
 use mev_revm::exec_facts::CanonicalStateDiff;
-use mev_revm::revm_core::{shared_hot_pool, R3aFrameSession, RevmCoreInner};
+use mev_revm::revm_core::{R3aFrameSession, RevmCoreInner};
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput,
     WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
@@ -51,8 +51,8 @@ use crate::r2_overlay::{split_r2_and_r3a_overrides, SplitProbeOverrides};
 use crate::ready::WETH_ADDRESS;
 use crate::settlement::{
     assert_r3a_overrides_clean, bigint_to_u256_checked, u256_to_bigint, SettlementAndPacker,
-    SettlementCandidateInput, SettlementExecutionContext, WaveDependencyVersions,
-    WaveSettlementOutcome,
+    SettlementCandidateInput, SettlementComputeContext, SettlementExecutionContext,
+    WaveDependencyVersions, WaveSettlementOutcome,
 };
 use crate::sizing::SizingCandidateResult;
 
@@ -258,6 +258,42 @@ pub struct SizingCycleInput {
     /// Optional explicit coarse grid overriding [`COARSE_WETH_AMOUNTS_WEI`].
     pub custom_coarse_amounts: Option<Vec<U256>>,
     pub per_cycle_overrides: Vec<WireMdbxAccountOverride>,
+}
+
+/// `C12.2B` priority-tier and config-driven stream-weight execution context carried into R3a
+/// sizing (additive so existing [`SizingRequest`] struct literals remain 100% compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct R3aExecutionContext {
+    pub priority_tier: ComputePriorityTier,
+    pub stream_weight: u32,
+}
+
+impl Default for R3aExecutionContext {
+    fn default() -> Self {
+        Self {
+            priority_tier: ComputePriorityTier::HighPriority,
+            stream_weight: DEFAULT_STREAM_WEIGHT,
+        }
+    }
+}
+
+impl R3aExecutionContext {
+    #[inline]
+    pub fn new(priority_tier: ComputePriorityTier, stream_weight: u32) -> Self {
+        Self {
+            priority_tier,
+            stream_weight: stream_weight.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn for_source_and_stream(source: OpportunitySource, stream_name: &str) -> Self {
+        let sched = crate::scheduler::shared_compute_scheduler();
+        Self::new(
+            sched.tier_for_opportunity(source),
+            sched.stream_weights().weight_for(stream_name),
+        )
+    }
 }
 
 /// Unified R3a sizing request shared by BlockScan, ALL 5 Swap Backrun modes, and Claim.
@@ -1393,25 +1429,28 @@ impl SizingEngine {
         stage: &str,
         wire_req: &WireMdbxR3aReq,
         session: Option<&R3aFrameSession>,
+        exec_ctx: R3aExecutionContext,
         cancel_flag: &AtomicBool,
     ) -> Result<Option<WireMdbxR3aResp>, String> {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
         }
-        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Execute REVM/MDBX R3a sizing
-        // strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), reusing the warm
-        // per-frame `R3aFrameSession` across Coarse -> Fine -> Whale -> Settlement!
-        let resp = if let Some(sess) = session {
-            shared_hot_pool().install(|| {
+        // C12.2B: Invoke REVM R3a sizing directly WITHOUT outer Rayon `.install(...)` nesting
+        // (preserving warm per-frame `R3aFrameSession` reuse across Coarse -> Fine -> Whale ->
+        // Settlement and frozen `run_full_coarse_grid` 0-wei semantics!) while carrying exact
+        // `(priority_tier, ComputeStage::R3a, stream_weight)` into `FlatComputePool`.
+        let r3a_hint = mev_revm::FlatExecHint::r3a()
+            .with_tier(exec_ctx.priority_tier)
+            .with_stream_weight(exec_ctx.stream_weight);
+        let resp = mev_revm::with_flat_exec_hint(r3a_hint, || {
+            if let Some(sess) = session {
                 self.revm_core
                     .run_r3a_sizing_on_session(sess, wire_req, Some(cancel_flag))
-            })
-        } else {
-            shared_hot_pool().install(|| {
+            } else {
                 self.revm_core
                     .run_r3a_sizing_inproc_with_cancel(wire_req, Some(cancel_flag))
-            })
-        }
+            }
+        })
         .map_err(|e| format!("revm_infra_error:{stage}:{e}"))?;
         if resp.cancelled
             || cancel_flag.load(Ordering::Acquire)
@@ -1453,6 +1492,27 @@ impl SizingEngine {
         req: &SizingRequest,
         topology_index: Option<&EdgeTopologyIndex>,
         external_session: Option<&R3aFrameSession>,
+        clock: &dyn RuntimeClock,
+    ) -> Result<SizingOutcome, String> {
+        let exec_ctx = R3aExecutionContext::for_source_and_stream(req.source, "");
+        self.size_cycles_with_session_and_context(
+            req,
+            topology_index,
+            external_session,
+            exec_ctx,
+            clock,
+        )
+    }
+
+    /// `C12.2B` session- and priority/stream-weight-aware variant of [`Self::size_cycles`]
+    /// reusing an externally opened [`R3aFrameSession`] across Coarse -> Fine -> Whale without
+    /// outer Rayon `.install(...)` nesting.
+    pub fn size_cycles_with_session_and_context(
+        &self,
+        req: &SizingRequest,
+        topology_index: Option<&EdgeTopologyIndex>,
+        external_session: Option<&R3aFrameSession>,
+        exec_ctx: R3aExecutionContext,
         clock: &dyn RuntimeClock,
     ) -> Result<SizingOutcome, String> {
         let started_ms = clock.now_unix_ms();
@@ -1933,6 +1993,7 @@ impl SizingEngine {
                 "coarse",
                 &wire_req,
                 active_session,
+                exec_ctx,
                 req.cancel_flag.as_ref(),
             )?
             else {
@@ -2246,6 +2307,7 @@ impl SizingEngine {
                     "fine",
                     &wire_req,
                     active_session,
+                    exec_ctx,
                     req.cancel_flag.as_ref(),
                 )?
                 else {
@@ -2421,6 +2483,7 @@ impl SizingEngine {
                     "whale",
                     &wire_req,
                     active_session,
+                    exec_ctx,
                     req.cancel_flag.as_ref(),
                 )?
                 else {
@@ -2503,6 +2566,7 @@ impl SizingEngine {
                                 "whale_fine",
                                 &wf_req,
                                 active_session,
+                                exec_ctx,
                                 req.cancel_flag.as_ref(),
                             )?
                             else {
@@ -2743,10 +2807,15 @@ impl SizingEngine {
         } else {
             None
         };
-        let sizing = self.size_cycles_with_session(
+        let exec_ctx = R3aExecutionContext::for_source_and_stream(
+            sizing_req.source,
+            &settlement_ctx.stream_name,
+        );
+        let sizing = self.size_cycles_with_session_and_context(
             sizing_req,
             topology_index,
             frame_session.as_ref(),
+            exec_ctx,
             clock,
         )?;
         if sizing.cancelled || sizing.stale_tip || sizing.settlement_inputs.is_empty() {
@@ -2760,13 +2829,18 @@ impl SizingEngine {
         } else {
             None
         };
-        let settled = self.settlement_packer.settle_and_pack_wave_with_session(
-            Some(self.revm_core.as_ref()),
-            settlement_session,
-            settlement_ctx,
-            &sizing.settlement_inputs,
-            clock,
-        )?;
+        let settle_compute =
+            SettlementComputeContext::new(exec_ctx.priority_tier, exec_ctx.stream_weight);
+        let settled = self
+            .settlement_packer
+            .settle_and_pack_wave_with_session_and_compute(
+                Some(self.revm_core.as_ref()),
+                settlement_session,
+                settlement_ctx,
+                settle_compute,
+                &sizing.settlement_inputs,
+                clock,
+            )?;
         Ok(SizeAndSettleOutcome {
             sizing,
             settlement: Some(settled),

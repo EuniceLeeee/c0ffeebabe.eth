@@ -374,6 +374,7 @@ impl Default for BulkYieldPolicy {
 #[derive(Debug, Default)]
 pub struct HotActivityTracker {
     active_units: AtomicUsize,
+    waiters: AtomicUsize,
     idle_lock: Mutex<()>,
     idle_cv: Condvar,
 }
@@ -399,13 +400,16 @@ impl HotActivityTracker {
     /// [`HotActivityGuard`].
     #[inline]
     pub fn enter_hot(&self) {
-        self.active_units.fetch_add(1, Ordering::AcqRel);
+        self.active_units.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Decrements the active hot counter and notifies waiting bulk workers when reaching zero.
+    /// Zero lock overhead when no bulk worker is currently parked.
     #[inline]
     pub fn exit_hot(&self) {
-        if self.active_units.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.active_units.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.waiters.load(Ordering::SeqCst) > 0
+        {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_cv.notify_all();
         }
@@ -425,13 +429,60 @@ impl HotActivityTracker {
         if !self.is_hot_active() || max_wait.is_zero() {
             return;
         }
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterGuard(&self.waiters);
         let guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_hot_active() {
+        if self.active_units.load(Ordering::SeqCst) > 0 {
             let _ = self
                 .idle_cv
                 .wait_timeout(guard, max_wait)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Parks cleanly while `active_units > 0` until hot work goes idle or `deadline` expires.
+    ///
+    /// Returns `true` iff `deadline` expired (so callers abort cleanly without spinning).
+    pub fn wait_while_hot_active(&self, deadline: Option<Instant>, poll_slice: Duration) -> bool {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return true;
+        }
+        if !self.is_hot_active() {
+            return false;
+        }
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let slice = poll_slice.max(Duration::from_millis(1));
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterGuard(&self.waiters);
+        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.active_units.load(Ordering::SeqCst) > 0 {
+            let wait_dur = match deadline {
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem.min(slice),
+                    _ => return true,
+                },
+                None => slice,
+            };
+            let (next_guard, _) = self
+                .idle_cv
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+        deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -461,22 +512,184 @@ pub fn shared_hot_activity_tracker() -> &'static Arc<HotActivityTracker> {
 
 static NEXT_FLAT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Execution priority / stage / stream-weight hint carried into flat REVM leaves without
+/// breaking existing method signatures (`C12.2B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatExecHint {
+    pub tier: ComputePriorityTier,
+    pub stage: ComputeStage,
+    pub stream_weight: u32,
+}
+
+impl Default for FlatExecHint {
+    #[inline]
+    fn default() -> Self {
+        Self::r2()
+    }
+}
+
+impl FlatExecHint {
+    #[inline]
+    pub const fn new(
+        tier: ComputePriorityTier,
+        stage: ComputeStage,
+        stream_weight: u32,
+    ) -> Self {
+        Self {
+            tier,
+            stage,
+            stream_weight: if stream_weight == 0 { 1 } else { stream_weight },
+        }
+    }
+
+    #[inline]
+    pub const fn r1() -> Self {
+        Self::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::R1,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn r2() -> Self {
+        Self::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::R2,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn r3a() -> Self {
+        Self::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::R3a,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn settlement() -> Self {
+        Self::new(
+            ComputePriorityTier::HighPriority,
+            ComputeStage::Settlement,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    /// Tier 2 `BestEffort` hint matching `PublicMempool` & `Claim` parity.
+    #[inline]
+    pub const fn claim() -> Self {
+        Self::new(
+            ComputePriorityTier::BestEffort,
+            ComputeStage::R1,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn cutover() -> Self {
+        Self::new(
+            ComputePriorityTier::CriticalCutover,
+            ComputeStage::Cutover,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn bulk() -> Self {
+        Self::new(
+            ComputePriorityTier::BackgroundBulk,
+            ComputeStage::BulkMaintenance,
+            DEFAULT_STREAM_WEIGHT,
+        )
+    }
+
+    #[inline]
+    pub const fn with_tier(mut self, tier: ComputePriorityTier) -> Self {
+        self.tier = tier;
+        self
+    }
+
+    #[inline]
+    pub const fn with_stage(mut self, stage: ComputeStage) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    #[inline]
+    pub const fn with_stream_weight(mut self, stream_weight: u32) -> Self {
+        self.stream_weight = if stream_weight == 0 { 1 } else { stream_weight };
+        self
+    }
+
+    /// Converts this hint into a [`FlatJobSpec`] carrying its exact `(tier, stage, stream_weight)`.
+    #[inline]
+    pub fn to_job_spec(self, label: impl Into<String>) -> FlatJobSpec {
+        FlatJobSpec::new(label, self.tier, self.stage).with_stream("", self.stream_weight.max(1))
+    }
+}
+
 thread_local! {
-    /// Release-level no-nesting guard: holds the unique `pool_id` of the `FlatComputePool`
+    /// Release-level no-nesting guard: holds `(pool_id, kind)` of the `FlatComputePool`
     /// currently executing on this OS worker thread.
-    static CURRENT_FLAT_POOL_ID: Cell<Option<u64>> = const { Cell::new(None) };
+    static CURRENT_FLAT_POOL_INFO: Cell<Option<(u64, ComputePoolKind)>> = const { Cell::new(None) };
+
+    /// Optional thread-local [`FlatExecHint`] scoped by coordinator callers via
+    /// [`with_flat_exec_hint`] so REVM leaves inherit exact `(tier, stage, stream_weight)`.
+    static CURRENT_FLAT_EXEC_HINT: Cell<Option<FlatExecHint>> = const { Cell::new(None) };
+}
+
+/// Returns the currently scoped thread-local [`FlatExecHint`], if any.
+#[inline]
+pub fn current_flat_exec_hint() -> Option<FlatExecHint> {
+    CURRENT_FLAT_EXEC_HINT.with(Cell::get)
+}
+
+/// Executes `f` with `hint` scoped as the active thread-local [`FlatExecHint`] (restoring any
+/// previous hint on exit, even across panics).
+#[inline]
+pub fn with_flat_exec_hint<R>(hint: FlatExecHint, f: impl FnOnce() -> R) -> R {
+    struct HintGuard(Option<FlatExecHint>);
+    impl Drop for HintGuard {
+        #[inline]
+        fn drop(&mut self) {
+            CURRENT_FLAT_EXEC_HINT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = CURRENT_FLAT_EXEC_HINT.with(|cell| {
+        let old = cell.get();
+        cell.set(Some(hint));
+        old
+    });
+    let _guard = HintGuard(prev);
+    f()
+}
+
+/// Returns `true` iff the calling OS thread is currently executing inside ANY [`FlatComputePool`].
+#[inline]
+pub fn is_current_thread_in_any_flat_pool() -> bool {
+    CURRENT_FLAT_POOL_INFO.with(|cell| cell.get().is_some())
+}
+
+/// Returns `true` iff the calling OS thread is currently executing inside a [`FlatComputePool`]
+/// of the specified `kind` (`Hot` or `Bulk`).
+#[inline]
+pub fn is_current_thread_in_flat_pool_kind(kind: ComputePoolKind) -> bool {
+    CURRENT_FLAT_POOL_INFO.with(|cell| cell.get().is_some_and(|(_, k)| k == kind))
 }
 
 struct PoolThreadIdentityGuard {
-    prev: Option<u64>,
+    prev: Option<(u64, ComputePoolKind)>,
 }
 
 impl PoolThreadIdentityGuard {
     #[inline]
-    fn enter(pool_id: u64) -> Self {
-        let prev = CURRENT_FLAT_POOL_ID.with(|cell| {
+    fn enter(pool_id: u64, kind: ComputePoolKind) -> Self {
+        let prev = CURRENT_FLAT_POOL_INFO.with(|cell| {
             let old = cell.get();
-            cell.set(Some(pool_id));
+            cell.set(Some((pool_id, kind)));
             old
         });
         Self { prev }
@@ -486,7 +699,7 @@ impl PoolThreadIdentityGuard {
 impl Drop for PoolThreadIdentityGuard {
     #[inline]
     fn drop(&mut self) {
-        CURRENT_FLAT_POOL_ID.with(|cell| cell.set(self.prev));
+        CURRENT_FLAT_POOL_INFO.with(|cell| cell.set(self.prev));
     }
 }
 
@@ -500,10 +713,12 @@ pub struct FlatJobSpec {
     pub stream_name: String,
     pub stream_weight: u32,
     pub block_epoch: u64,
+    pub max_concurrency: Option<usize>,
 }
 
 impl FlatJobSpec {
-    /// Creates a job spec with default stream weight (`100`) and `job_id = 0`.
+    /// Creates a job spec with default stream weight (`100`), `job_id = 0`, and unbounded
+    /// pool concurrency.
     pub fn new(
         label: impl Into<String>,
         tier: ComputePriorityTier,
@@ -517,6 +732,7 @@ impl FlatJobSpec {
             stream_name: String::new(),
             stream_weight: DEFAULT_STREAM_WEIGHT,
             block_epoch: 0,
+            max_concurrency: None,
         }
     }
 
@@ -536,6 +752,12 @@ impl FlatJobSpec {
     /// Sets the job identifier.
     pub fn with_job_id(mut self, job_id: u64) -> Self {
         self.job_id = job_id;
+        self
+    }
+
+    /// Caps the maximum number of concurrent chunks of this job executing simultaneously.
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = Some(max_concurrency.max(1));
         self
     }
 }
@@ -609,10 +831,12 @@ struct FlatJob {
     job_id: u64,
     priority: JobPriorityKey,
     total_units: usize,
+    max_concurrency: usize,
     descriptors: Vec<ChunkDescriptor>,
     next_descriptor: AtomicUsize,
     completed_units: AtomicUsize,
     in_flight_chunks: AtomicUsize,
+    queued_in_heap: AtomicBool,
     closed_for_claims: AtomicBool,
     cancelled: AtomicBool,
     deadline_expired: AtomicBool,
@@ -628,11 +852,13 @@ struct FlatJob {
 }
 
 impl FlatJob {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         job_id: u64,
         priority: JobPriorityKey,
         total_units: usize,
         chunk_size: usize,
+        max_concurrency: Option<usize>,
         cancel: Arc<AtomicBool>,
         deadline: Option<Instant>,
         work_fn: Arc<FlatRangeWorkFn>,
@@ -654,10 +880,12 @@ impl FlatJob {
             job_id,
             priority,
             total_units,
+            max_concurrency: max_concurrency.unwrap_or(usize::MAX).max(1),
             descriptors,
             next_descriptor: AtomicUsize::new(0),
             completed_units: AtomicUsize::new(0),
             in_flight_chunks: AtomicUsize::new(0),
+            queued_in_heap: AtomicBool::new(false),
             closed_for_claims: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             deadline_expired: AtomicBool::new(false),
@@ -775,7 +1003,7 @@ struct FlatPoolInner {
 
 impl FlatPoolInner {
     fn worker_loop(self: Arc<Self>) {
-        let _identity = PoolThreadIdentityGuard::enter(self.pool_id);
+        let _identity = PoolThreadIdentityGuard::enter(self.pool_id, self.kind);
         let mut last_bulk_progress = Instant::now();
         let mut was_idle = true;
 
@@ -805,11 +1033,21 @@ impl FlatPoolInner {
                     Duration::from_millis(self.bulk_policy.max_yield_slice_ms.max(1));
 
                 loop {
-                    let has_work_or_shutdown = {
+                    let should_retire_or_empty = {
                         let q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        q.shutdown || !q.runnable.is_empty()
+                        if q.shutdown {
+                            true
+                        } else if let Some(PrioritizedJob(top)) = q.runnable.peek() {
+                            // Never sleep yielding on behalf of a job that is already closed,
+                            // cancelled, or deadline-expired.
+                            top.closed_for_claims.load(Ordering::Acquire)
+                                || top.is_cancelled()
+                                || top.is_deadline_expired()
+                        } else {
+                            true
+                        }
                     };
-                    if !has_work_or_shutdown {
+                    if should_retire_or_empty {
                         break;
                     }
                     if !self.hot_tracker.is_hot_active() {
@@ -840,6 +1078,7 @@ impl FlatPoolInner {
                 let mut q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(PrioritizedJob(job)) = q.runnable.pop() {
+                        job.queued_in_heap.store(false, Ordering::Release);
                         if job.closed_for_claims.load(Ordering::Acquire) {
                             if job.in_flight_chunks.load(Ordering::Acquire) == 0 {
                                 job.signal_complete();
@@ -862,13 +1101,21 @@ impl FlatPoolInner {
                             }
                             continue;
                         }
+                        let cur_in_flight = job.in_flight_chunks.load(Ordering::Acquire);
+                        if cur_in_flight >= job.max_concurrency {
+                            continue;
+                        }
 
                         let desc_idx = job.next_descriptor.fetch_add(1, Ordering::AcqRel);
                         if let Some(&desc) = job.descriptors.get(desc_idx) {
-                            job.in_flight_chunks.fetch_add(1, Ordering::AcqRel);
+                            let new_in_flight = cur_in_flight + 1;
+                            job.in_flight_chunks.store(new_in_flight, Ordering::Release);
                             job.mark_started_if_first();
                             if desc_idx + 1 < job.descriptors.len() {
-                                q.runnable.push(PrioritizedJob(Arc::clone(&job)));
+                                if new_in_flight < job.max_concurrency {
+                                    job.queued_in_heap.store(true, Ordering::Release);
+                                    q.runnable.push(PrioritizedJob(Arc::clone(&job)));
+                                }
                             } else {
                                 job.closed_for_claims.store(true, Ordering::Release);
                             }
@@ -890,8 +1137,13 @@ impl FlatPoolInner {
                 continue;
             };
 
-            // Execute claimed chunk outside the queue lock, tracking hot activity for Hot pools.
-            let _hot_guard = if self.kind == ComputePoolKind::Hot {
+            // Execute claimed chunk outside the queue lock, tracking hot activity strictly for
+            // Tier 0 (`CriticalCutover`) and Tier 1 (`HighPriority`) on `Hot` pools so Tier 2
+            // (`BestEffort`: PublicMempool & Claim) and Tier 3 (`BlockScan`) never self-shed
+            // each other under R-29 `is_hot_in_flight()` checks.
+            let _hot_guard = if self.kind == ComputePoolKind::Hot
+                && job.priority.tier_rank <= ComputePriorityTier::HighPriority.rank()
+            {
                 Some(self.hot_tracker.enter_guard())
             } else {
                 None
@@ -919,17 +1171,42 @@ impl FlatPoolInner {
                 last_bulk_progress = Instant::now();
             }
 
-            // Release in-flight chunk; if this was the last active chunk on a closed job, notify.
-            let prev = job.in_flight_chunks.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                let should_notify = {
-                    let _q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    job.closed_for_claims.load(Ordering::Acquire)
-                        && job.in_flight_chunks.load(Ordering::Acquire) == 0
-                };
-                if should_notify {
-                    job.signal_complete();
+            // Release in-flight chunk; re-enqueue capped jobs when concurrency frees or notify on finish.
+            let should_notify = {
+                let mut q = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = job.in_flight_chunks.fetch_sub(1, Ordering::AcqRel);
+                let rem_in_flight = prev.saturating_sub(1);
+                if job.closed_for_claims.load(Ordering::Acquire) {
+                    rem_in_flight == 0
+                } else if job.is_cancelled() {
+                    job.cancelled.store(true, Ordering::Release);
+                    job.closed_for_claims.store(true, Ordering::Release);
+                    rem_in_flight == 0
+                } else if job.is_deadline_expired() {
+                    job.deadline_expired.store(true, Ordering::Release);
+                    job.closed_for_claims.store(true, Ordering::Release);
+                    rem_in_flight == 0
+                } else if q.shutdown {
+                    job.closed_for_claims.store(true, Ordering::Release);
+                    rem_in_flight == 0
+                } else {
+                    let next_d = job.next_descriptor.load(Ordering::Acquire);
+                    if next_d < job.descriptors.len() {
+                        if rem_in_flight < job.max_concurrency
+                            && !job.queued_in_heap.swap(true, Ordering::AcqRel)
+                        {
+                            q.runnable.push(PrioritizedJob(Arc::clone(&job)));
+                            self.queue_cv.notify_one();
+                        }
+                        false
+                    } else {
+                        job.closed_for_claims.store(true, Ordering::Release);
+                        rem_in_flight == 0
+                    }
                 }
+            };
+            if should_notify {
+                job.signal_complete();
             }
         }
     }
@@ -939,18 +1216,30 @@ impl FlatPoolInner {
         if q.shutdown {
             return Err(ComputePoolError::PoolShutdown);
         }
+        job.queued_in_heap.store(true, Ordering::Release);
         q.runnable.push(PrioritizedJob(job));
         self.queue_cv.notify_all();
         Ok(())
     }
 
-    fn wait_for_job_completion(&self, job: &Arc<FlatJob>) -> FlatJobSummary {
-        let poll_slice = Duration::from_millis(1);
+    fn wait_for_job_completion(
+        &self,
+        job: &Arc<FlatJob>,
+        external_cancel: Option<&AtomicBool>,
+    ) -> FlatJobSummary {
+        let poll_slice = if external_cancel.is_some() {
+            Duration::from_micros(50)
+        } else {
+            Duration::from_millis(1)
+        };
         let mut done = job
             .completion_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         while !*done {
+            if external_cancel.is_some_and(|ext| ext.load(Ordering::Acquire)) {
+                job.cancel.store(true, Ordering::Release);
+            }
             // Check fast O(1) abort for queued jobs whose cancel token or deadline fired while
             // workers are busy on higher-priority jobs.
             let cancelled = job.is_cancelled();
@@ -983,7 +1272,7 @@ impl FlatPoolInner {
             let wait_for = match job.deadline {
                 Some(d) => match d.checked_duration_since(Instant::now()) {
                     Some(rem) if !rem.is_zero() => rem.min(poll_slice),
-                    _ => Duration::from_micros(100),
+                    _ => Duration::from_micros(50),
                 },
                 None => poll_slice,
             };
@@ -1117,7 +1406,8 @@ impl FlatComputePool {
     /// Returns `true` iff the calling OS thread is a worker belonging to THIS pool instance.
     #[inline]
     pub fn is_current_thread_in_pool(&self) -> bool {
-        CURRENT_FLAT_POOL_ID.with(|cell| cell.get()) == Some(self.inner.pool_id)
+        CURRENT_FLAT_POOL_INFO.with(|cell| cell.get().map(|(id, _)| id))
+            == Some(self.inner.pool_id)
     }
 
     #[inline]
@@ -1144,6 +1434,30 @@ impl FlatComputePool {
         deadline: Option<Instant>,
         work_fn: impl Fn(usize, usize) + Send + Sync + 'static,
     ) -> Result<FlatJobSummary, ComputePoolError> {
+        self.submit_flat_range_with_external_cancel(
+            spec,
+            total_units,
+            chunk_size,
+            cancel,
+            None,
+            deadline,
+            work_fn,
+        )
+    }
+
+    /// Same as [`Self::submit_flat_range`], additionally forwarding a borrowed caller-side
+    /// `external_cancel` flag into the owned `cancel` token in pure safe Rust (`<= 50µs` wake).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_flat_range_with_external_cancel(
+        &self,
+        spec: FlatJobSpec,
+        total_units: usize,
+        chunk_size: usize,
+        cancel: Arc<AtomicBool>,
+        external_cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        work_fn: impl Fn(usize, usize) + Send + Sync + 'static,
+    ) -> Result<FlatJobSummary, ComputePoolError> {
         self.check_no_nesting()?;
         {
             let q = self
@@ -1154,6 +1468,9 @@ impl FlatComputePool {
             if q.shutdown {
                 return Err(ComputePoolError::PoolShutdown);
             }
+        }
+        if external_cancel.is_some_and(|ext| ext.load(Ordering::Acquire)) {
+            cancel.store(true, Ordering::Release);
         }
         if cancel.load(Ordering::Acquire) {
             return Err(ComputePoolError::Cancelled);
@@ -1184,12 +1501,15 @@ impl FlatComputePool {
             priority,
             total_units,
             chunk_size.max(1),
+            spec.max_concurrency,
             cancel,
             deadline,
             Arc::new(work_fn),
         );
         self.inner.enqueue_job(Arc::clone(&job))?;
-        Ok(self.inner.wait_for_job_completion(&job))
+        Ok(self
+            .inner
+            .wait_for_job_completion(&job, external_cancel))
     }
 
     /// Submits an immutable `Vec<T>` partitioned into contiguous chunks and returns results in
@@ -1203,10 +1523,35 @@ impl FlatComputePool {
         deadline: Option<Instant>,
         work_fn: impl Fn(usize, &T) -> R + Send + Sync + 'static,
     ) -> Result<FlatItemsOutput<R>, ComputePoolError> {
+        self.submit_flat_items_with_external_cancel(
+            spec, items, chunk_size, cancel, None, deadline, work_fn,
+        )
+    }
+
+    /// Same as [`Self::submit_flat_items`], forwarding a borrowed caller-side `external_cancel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_flat_items_with_external_cancel<T: Send + Sync + 'static, R: Send + 'static>(
+        &self,
+        spec: FlatJobSpec,
+        items: Vec<T>,
+        chunk_size: usize,
+        cancel: Arc<AtomicBool>,
+        external_cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        work_fn: impl Fn(usize, &T) -> R + Send + Sync + 'static,
+    ) -> Result<FlatItemsOutput<R>, ComputePoolError> {
         let total_units = items.len();
         let step = chunk_size.max(1);
         if total_units == 0 {
-            let summary = self.submit_flat_range(spec, 0, step, cancel, deadline, |_, _| {})?;
+            let summary = self.submit_flat_range_with_external_cancel(
+                spec,
+                0,
+                step,
+                cancel,
+                external_cancel,
+                deadline,
+                |_, _| {},
+            )?;
             return Ok(FlatItemsOutput {
                 results: Vec::new(),
                 summary,
@@ -1227,11 +1572,12 @@ impl FlatComputePool {
         let outputs_for_work = Arc::clone(&chunk_outputs);
         let completed_for_work = Arc::clone(&actual_completed);
 
-        let mut summary = self.submit_flat_range(
+        let mut summary = self.submit_flat_range_with_external_cancel(
             spec,
             total_units,
             step,
             cancel,
+            external_cancel,
             deadline,
             move |start, end| {
                 let mut local = Vec::with_capacity(end.saturating_sub(start));
@@ -1279,7 +1625,34 @@ impl FlatComputePool {
         cancel: Arc<AtomicBool>,
         work_fn: impl FnOnce() -> R + Send + 'static,
     ) -> Result<R, ComputePoolError> {
+        self.run_single_with_summary_and_external_cancel(spec, cancel, None, work_fn)
+            .map(|(val, _)| val)
+    }
+
+    /// Executes a single closure on this flat pool and returns `(result, FlatJobSummary)` so
+    /// callers capture real `worker_wait_us`.
+    pub fn run_single_with_summary<R: Send + 'static>(
+        &self,
+        spec: FlatJobSpec,
+        cancel: Arc<AtomicBool>,
+        work_fn: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<(R, FlatJobSummary), ComputePoolError> {
+        self.run_single_with_summary_and_external_cancel(spec, cancel, None, work_fn)
+    }
+
+    /// Same as [`Self::run_single_with_summary`], forwarding a borrowed caller-side
+    /// `external_cancel` flag into `cancel` without unsafe code.
+    pub fn run_single_with_summary_and_external_cancel<R: Send + 'static>(
+        &self,
+        spec: FlatJobSpec,
+        cancel: Arc<AtomicBool>,
+        external_cancel: Option<&AtomicBool>,
+        work_fn: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<(R, FlatJobSummary), ComputePoolError> {
         self.check_no_nesting()?;
+        if external_cancel.is_some_and(|ext| ext.load(Ordering::Acquire)) {
+            cancel.store(true, Ordering::Release);
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(ComputePoolError::Cancelled);
         }
@@ -1289,26 +1662,34 @@ impl FlatComputePool {
         let work_for_closure = Arc::clone(&work_slot);
         let result_for_closure = Arc::clone(&result_slot);
 
-        let summary = self.submit_flat_range(spec, 1, 1, cancel, None, move |_, _| {
-            let f = work_for_closure
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(func) = f {
-                let val = func();
-                let mut out = result_for_closure
+        let summary = self.submit_flat_range_with_external_cancel(
+            spec,
+            1,
+            1,
+            cancel,
+            external_cancel,
+            None,
+            move |_, _| {
+                let f = work_for_closure
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *out = Some(val);
-            }
-        })?;
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(func) = f {
+                    let val = func();
+                    let mut out = result_for_closure
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *out = Some(val);
+                }
+            },
+        )?;
 
         let value = result_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         match value {
-            Some(v) => Ok(v),
+            Some(v) => Ok((v, summary)),
             None => {
                 if summary.cancelled {
                     Err(ComputePoolError::Cancelled)
@@ -1340,6 +1721,7 @@ impl FlatComputePool {
             priority,
             1,
             1,
+            spec.max_concurrency,
             cancel,
             None,
             Arc::new(move |_, _| {

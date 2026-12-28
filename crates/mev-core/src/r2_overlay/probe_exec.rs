@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use indexmap::IndexMap;
 use mev_contracts::{
-    FeeRecipientSpec, FrameEdgeOwnership, HotInternalAccountOverrideWire, HotPoolTier,
-    ProbeProtocol, PropAmmR2ProbeSpec, RecordedR2QuoteFact, RecordedR2QuoteSource, RuntimeClock,
-    StreamFrameSnapshot, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
+    ComputePriorityTier, FeeRecipientSpec, FrameEdgeOwnership, HotInternalAccountOverrideWire,
+    HotPoolTier, ProbeProtocol, PropAmmR2ProbeSpec, RecordedR2QuoteFact, RecordedR2QuoteSource,
+    RuntimeClock, StreamFrameSnapshot, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_STREAM_WEIGHT,
+    DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_graph_enum::deadline_grid_abi::{decode_solidity_revert_bytes, SolidityRevertDecoded};
 use mev_graph_enum::econ_rules::EdgeQuote;
@@ -42,8 +43,7 @@ use mev_revm::exec_facts::{
     DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
 };
 use mev_revm::revm_core::{
-    hot_pool_threads, shared_hot_pool, shared_hot_pool_dispatcher, DirtyEdgeDetailedOutcome,
-    RevmCoreInner,
+    hot_pool_threads, try_acquire_hot_pool_permit, DirtyEdgeDetailedOutcome, RevmCoreInner,
 };
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeReq,
@@ -1207,6 +1207,48 @@ impl RegisteredProbeEntry {
     }
 }
 
+/// `C12.2B` priority-tier and config-driven stream-weight execution context carried into R2
+/// probe execution (additive so existing [`R2ProbeBatchRequest`] literals remain 100% compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct R2ExecutionMetadata {
+    pub priority_tier: ComputePriorityTier,
+    pub stream_weight: u32,
+}
+
+impl Default for R2ExecutionMetadata {
+    fn default() -> Self {
+        Self {
+            priority_tier: ComputePriorityTier::HighPriority,
+            stream_weight: DEFAULT_STREAM_WEIGHT,
+        }
+    }
+}
+
+impl R2ExecutionMetadata {
+    #[inline]
+    pub fn new(priority_tier: ComputePriorityTier, stream_weight: u32) -> Self {
+        Self {
+            priority_tier,
+            stream_weight: stream_weight.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn from_hot_pool_tier_and_stream(
+        hot_pool_tier: HotPoolTier,
+        stream_name: &str,
+    ) -> Self {
+        let priority_tier = match hot_pool_tier {
+            HotPoolTier::HighPriority => ComputePriorityTier::HighPriority,
+            HotPoolTier::BestEffortMempool => ComputePriorityTier::BestEffort,
+        };
+        let stream_weight = crate::scheduler::shared_compute_scheduler()
+            .stream_weights()
+            .weight_for(stream_name);
+        Self::new(priority_tier, stream_weight)
+    }
+}
+
 /// Parameters for executing a batch of R2 probes strictly on `HOT_POOL` (`HighPriority`).
 pub struct R2ProbeBatchRequest<'a, P = RegisteredProbeEntry> {
     pub chain_id: u64,
@@ -1722,9 +1764,9 @@ impl R2ProbeExecutor {
         )
     }
 
-    /// Tier-aware R2 probe batch execution (`P1-02`, R-29): dispatches strictly onto
-    /// `shared_hot_pool_dispatcher().install(hot_pool_tier, ...)` so `BestEffortMempool` tasks
-    /// NEVER escalate to `HotPoolTier::HighPriority`!
+    /// Tier-aware R2 probe batch execution (`P1-02`, R-29): enforces fail-closed R-29 admission via
+    /// `try_acquire_hot_pool_permit(hot_pool_tier)` so `BestEffortMempool` tasks NEVER escalate
+    /// to `HotPoolTier::HighPriority`, and dispatches flatly without outer Rayon `.install()`!
     pub fn execute_batch_on_hot_pool_with_tier<P: Borrow<RegisteredProbeEntry>>(
         &self,
         req: &R2ProbeBatchRequest<'_, P>,
@@ -1746,10 +1788,8 @@ impl R2ProbeExecutor {
     }
 
     /// Tier-aware R2 probe batch execution with optional `permit_already_held` (`P1-02`):
-    /// when `permit_already_held == true` and `hot_pool_tier == HotPoolTier::BestEffortMempool`,
-    /// executes directly on `shared_hot_pool()` without bumping `HOT_IN_FLIGHT` and without
-    /// double-acquiring a second `BestEffortMempool` permit on 2-thread pools where
-    /// `best_effort_max_in_flight == 1`.
+    /// when `permit_already_held == true`, skips double-acquiring a second R-29 permit and calls
+    /// `revm_core` directly without outer Rayon `.install()` nesting.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_batch_on_hot_pool_with_tier_and_permit_held<P: Borrow<RegisteredProbeEntry>>(
         &self,
@@ -1787,6 +1827,39 @@ impl R2ProbeExecutor {
         req: &R2ProbeBatchRequest<'_, P>,
         parsed_state_diff: &CanonicalStateDiff,
         hot_pool_tier: HotPoolTier,
+        permit_already_held: bool,
+        overlay_store: &NativePropAmmOverlayStore,
+        cancel_flag: Option<&AtomicBool>,
+        is_context_current: impl Fn() -> bool + Sync,
+        clock: &dyn RuntimeClock,
+    ) -> Result<R2ProbeBatchOutput, R2ProbeBatchError> {
+        let exec_meta = R2ExecutionMetadata::from_hot_pool_tier_and_stream(
+            hot_pool_tier,
+            &req.snapshot.stream_name,
+        );
+        self.execute_frame_r2_probes_with_metadata_and_cancel(
+            req,
+            parsed_state_diff,
+            hot_pool_tier,
+            exec_meta,
+            permit_already_held,
+            overlay_store,
+            cancel_flag,
+            is_context_current,
+            clock,
+        )
+    }
+
+    /// `C12.2B` stage- & stream-weight-aware R2 probe execution entrypoint carrying explicit
+    /// [`R2ExecutionMetadata`] (`priority_tier`, config-driven `stream_weight`) with ZERO outer
+    /// Rayon `.install()` nesting!
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_frame_r2_probes_with_metadata_and_cancel<P: Borrow<RegisteredProbeEntry>>(
+        &self,
+        req: &R2ProbeBatchRequest<'_, P>,
+        parsed_state_diff: &CanonicalStateDiff,
+        hot_pool_tier: HotPoolTier,
+        exec_meta: R2ExecutionMetadata,
         permit_already_held: bool,
         overlay_store: &NativePropAmmOverlayStore,
         cancel_flag: Option<&AtomicBool>,
@@ -2033,50 +2106,35 @@ impl R2ProbeExecutor {
             };
 
             let revm = Arc::clone(&self.revm_core);
-            // P1-02 / R-29: Dispatch strictly onto `shared_hot_pool_dispatcher().install(hot_pool_tier, ...)`
-            // preserving the caller's exact tier (`BestEffortMempool` NEVER escalates to `HighPriority`!).
-            // When the caller already holds the `BestEffortMempool` permit across R1+R2, execute
-            // directly on `shared_hot_pool()` without bumping `HOT_IN_FLIGHT` or double-acquiring.
-            let hot_res = if permit_already_held
-                && hot_pool_tier == HotPoolTier::BestEffortMempool
-            {
-                shared_hot_pool().install(|| {
-                    let thread_name = std::thread::current()
-                        .name()
-                        .unwrap_or("unnamed")
-                        .to_string();
-                    let resp = revm.run_dirty_edges_inproc_with_state_diff_and_cancel(
-                        &wire_req,
-                        Some(parsed_state_diff),
-                        cancel_flag,
-                    );
-                    (thread_name, resp)
-                })
+            // C12.2B / R-29: Enforce fail-closed R-29 admission via `try_acquire_hot_pool_permit`
+            // ONLY when `!permit_already_held`, holding the guard across the direct call — NEVER
+            // wrapping the call in outer Rayon `.install(...)` which pins a compute thread while
+            // `revm_core` dispatches flat items across workers!
+            let _hot_pool_permit = if permit_already_held {
+                None
             } else {
-                shared_hot_pool_dispatcher()
-                    .install(hot_pool_tier, || {
-                        let thread_name = std::thread::current()
-                            .name()
-                            .unwrap_or("unnamed")
-                            .to_string();
-                        let resp = revm.run_dirty_edges_inproc_with_state_diff_and_cancel(
-                            &wire_req,
-                            Some(parsed_state_diff),
-                            cancel_flag,
-                        );
-                        (thread_name, resp)
-                    })
-                    .map_err(|rej| R2ProbeBatchError {
+                Some(try_acquire_hot_pool_permit(hot_pool_tier).map_err(|rej| {
+                    R2ProbeBatchError {
                         class: R2ProbeFailureClass::DeadlineOrAborted,
                         outcome_label: "deadline_or_aborted",
                         stall_code: StallCode::AbortEvalDeadline,
                         message: format!("hot_pool_rejected:{rej:?}"),
-                    })?
+                    }
+                })?)
             };
+            let r2_hint = mev_revm::FlatExecHint::r2()
+                .with_tier(exec_meta.priority_tier)
+                .with_stream_weight(exec_meta.stream_weight);
+            let hot_resp = mev_revm::with_flat_exec_hint(r2_hint, || {
+                revm.run_dirty_edges_inproc_with_state_diff_and_cancel(
+                    &wire_req,
+                    Some(parsed_state_diff),
+                    cancel_flag,
+                )
+            });
+            drop(_hot_pool_permit);
 
-            worker_thread_name = hot_res.0;
-            executed_on_hot_pool = worker_thread_name.starts_with("mev-hot-");
-            let (resp, batch_cancelled) = match hot_res.1 {
+            let (resp, batch_cancelled) = match hot_resp {
                 Ok(r) if r.ok => (r, false),
                 Ok(r) if r.cancelled => (r, true),
                 Ok(r) => {
@@ -2118,6 +2176,15 @@ impl R2ProbeExecutor {
                     });
                 }
             };
+
+            // C12.2B: `revm_core` dispatches flat dirty-edge items onto `mev-hot-*` workers
+            // (enforced fail-closed by `MdbxThreadPolicy::StrictPoolOnly`), reporting the exact
+            // worker thread name on `DirtyEdgeDetailedResp` rather than the coordinator thread.
+            worker_thread_name = resp.worker_thread_name.clone();
+            executed_on_hot_pool = !wire_req.skip_witness
+                && (worker_thread_name.starts_with("mev-hot-")
+                    || (worker_thread_name.is_empty()
+                        && (resp.threads_used > 0 || !resp.results.is_empty())));
 
             // P0-02: Never silently swallow MDBX / thread-policy infra errors returned inside
             // individual wire results into ordinary failed edges.

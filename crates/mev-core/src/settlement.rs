@@ -29,10 +29,11 @@ use std::sync::{Arc, RwLock};
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use mev_contracts::{
-    pin_venues_for_wave, FrameEdgeOwnership, RuntimeClock, StreamFrameSnapshot, TokenMarkRate,
-    WaveCandidate,
+    pin_venues_for_wave, ComputePriorityTier, ComputeStage, FrameEdgeOwnership, RuntimeClock,
+    StreamFrameSnapshot, TokenMarkRate, WaveCandidate, DEFAULT_STREAM_WEIGHT,
 };
-use mev_revm::revm_core::{shared_hot_pool, R3aFrameSession, RevmCoreInner};
+use mev_revm::compute_pool::{shared_flat_hot_pool, FlatJobSpec};
+use mev_revm::revm_core::{R3aFrameSession, RevmCoreInner};
 use mev_revm::revm_types::{
     WireBundleId, WireEthBalanceSnapshot, WireMdbxAccountOverride, WireMdbxR3aCycleBody,
     WireMdbxR3aCycleInput, WireMdbxR3aReq, WireR3aAmount, WireR3aExplicitCall, WireTargetEnv,
@@ -342,6 +343,53 @@ pub struct SettlementCandidateInput {
     pub dependencies: WaveDependencyVersions,
 }
 
+/// `C12.2B` priority-tier and config-driven stream-weight execution metadata for Settlement
+/// (additive so existing [`SettlementExecutionContext`] struct literals stay 100% compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettlementComputeContext {
+    pub priority_tier: ComputePriorityTier,
+    pub stream_weight: u32,
+}
+
+impl Default for SettlementComputeContext {
+    fn default() -> Self {
+        Self {
+            priority_tier: ComputePriorityTier::HighPriority,
+            stream_weight: DEFAULT_STREAM_WEIGHT,
+        }
+    }
+}
+
+impl SettlementComputeContext {
+    #[inline]
+    pub fn new(priority_tier: ComputePriorityTier, stream_weight: u32) -> Self {
+        Self {
+            priority_tier,
+            stream_weight: stream_weight.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn from_stream_name(stream_name: &str) -> Self {
+        let stream_weight = crate::scheduler::shared_compute_scheduler()
+            .stream_weights()
+            .weight_for(stream_name);
+        Self::new(ComputePriorityTier::HighPriority, stream_weight)
+    }
+}
+
+#[cfg(test)]
+static LAST_BALANCE_LOOKUP_THREAD: std::sync::Mutex<(String, bool)> =
+    std::sync::Mutex::new((String::new(), false));
+
+#[cfg(test)]
+pub(crate) fn last_balance_lookup_thread_for_test() -> (String, bool) {
+    LAST_BALANCE_LOOKUP_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Execution and wave-identity context passed to [`SettlementAndPacker`].
 #[derive(Debug, Clone)]
 pub struct SettlementExecutionContext {
@@ -389,6 +437,13 @@ impl SettlementExecutionContext {
             return true;
         }
         self.frame_deadline_ms > 0 && clock.now_unix_ms() >= self.frame_deadline_ms
+    }
+
+    #[inline]
+    pub fn resolved_stream_weight(&self) -> u32 {
+        crate::scheduler::shared_compute_scheduler()
+            .stream_weights()
+            .weight_for(&self.stream_name)
     }
 }
 
@@ -672,9 +727,9 @@ impl SettlementAndPacker {
     /// Resolves effective wallet ETH balance from `ctx.wallet_balance_wei`, warm
     /// [`R3aFrameSession::owner_eth_balance_wei`], or live REVM read.
     ///
-    /// C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Live REVM/MDBX balance reads
-    /// execute strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), NEVER directly on
-    /// `mev-coord-*` coordinator threads!
+    /// C12.2B (`MdbxThreadPolicy::StrictPoolOnly`): Live REVM/MDBX balance reads dispatch via
+    /// `shared_flat_hot_pool().run_single(...)` (`mev-hot-*`, `ComputeStage::Settlement`) without
+    /// touching Rayon!
     pub fn resolve_wallet_balance(
         &self,
         revm_core: Option<&RevmCoreInner>,
@@ -689,6 +744,24 @@ impl SettlementAndPacker {
         session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
     ) -> Option<BigInt> {
+        self.resolve_wallet_balance_with_session_and_compute(
+            revm_core,
+            session,
+            ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
+        )
+    }
+
+    /// `C12.2B` compute-context-aware wallet ETH balance resolver dispatching live reads via
+    /// `shared_flat_hot_pool().run_single(...)` (`ComputeStage::Settlement`, configured
+    /// `stream_weight`, cooperative `cancel_flag`) with ZERO Rayon nesting!
+    pub fn resolve_wallet_balance_with_session_and_compute(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
+    ) -> Option<BigInt> {
         if let Some(bal) = ctx.wallet_balance_wei {
             return Some(u256_to_bigint(bal));
         }
@@ -696,9 +769,56 @@ impl SettlementAndPacker {
             return Some(u256_to_bigint(bal_u256));
         }
         let revm = revm_core?;
-        let bal_u256 = shared_hot_pool()
-            .install(|| revm.read_owner_eth_balance_inproc(ctx.head_hash, ctx.owner_address))
-            .ok()??;
+        // C12.2B: Dispatch via `shared_flat_hot_pool().run_single(...)` (`ComputeStage::Settlement`,
+        // configured `stream_weight`, cooperative `cancel_flag`) so `StrictPoolOnly` holds on
+        // `mev-hot-*` with ZERO Rayon `.install()`! Execute inline if already on a flat hot worker
+        // to avoid `NestedSubmissionForbidden`.
+        let settle_hint = mev_revm::FlatExecHint::settlement()
+            .with_tier(compute_ctx.priority_tier)
+            .with_stream_weight(compute_ctx.stream_weight);
+        let pool = shared_flat_hot_pool();
+        let bal_u256 = if pool.is_current_thread_in_pool() {
+            #[cfg(test)]
+            {
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                *LAST_BALANCE_LOOKUP_THREAD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = (name, true);
+            }
+            mev_revm::with_flat_exec_hint(settle_hint, || {
+                revm.read_owner_eth_balance_inproc(ctx.head_hash, ctx.owner_address)
+            })
+            .ok()??
+        } else {
+            let state_db = Arc::clone(revm.state_db());
+            let head_hash = ctx.head_hash;
+            let owner_address = ctx.owner_address;
+            let cancel = ctx
+                .cancel_flag
+                .clone()
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let spec = FlatJobSpec::new(
+                "settlement_read_owner_eth_balance",
+                compute_ctx.priority_tier,
+                ComputeStage::Settlement,
+            )
+            .with_stream(ctx.stream_name.as_str(), compute_ctx.stream_weight);
+            pool.run_single(spec, cancel, move || {
+                #[cfg(test)]
+                {
+                    let name = std::thread::current().name().unwrap_or("").to_string();
+                    let in_flat = shared_flat_hot_pool().is_current_thread_in_pool();
+                    *LAST_BALANCE_LOOKUP_THREAD
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = (name, in_flat);
+                }
+                let reader = RevmCoreInner::new_inproc(state_db, 1).ok()?;
+                reader
+                    .read_owner_eth_balance_inproc(head_hash, owner_address)
+                    .ok()?
+            })
+            .ok()??
+        };
         Some(u256_to_bigint(bal_u256))
     }
 
@@ -808,6 +928,7 @@ impl SettlementAndPacker {
             revm_core,
             None,
             ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
             calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -823,6 +944,7 @@ impl SettlementAndPacker {
         revm_core: &RevmCoreInner,
         session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
         calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
@@ -839,6 +961,7 @@ impl SettlementAndPacker {
             revm_core,
             session,
             ctx,
+            compute_ctx,
             calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -897,6 +1020,7 @@ impl SettlementAndPacker {
             revm_core,
             None,
             ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
             calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -913,6 +1037,7 @@ impl SettlementAndPacker {
         revm_core: &RevmCoreInner,
         session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
         calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
@@ -1005,18 +1130,19 @@ impl SettlementAndPacker {
             two_stage: None,
         };
 
-        // C11 Guardrail #1 (`MdbxThreadPolicy::StrictPoolOnly`): Always execute REVM/MDBX final
-        // tx verification strictly inside `shared_hot_pool().install(...)` (`mev-hot-*`), reusing
-        // the warm per-frame `R3aFrameSession` when available!
-        let fused = if let Some(sess) = session {
-            shared_hot_pool().install(|| {
+        // C12.2B: Call REVM final-tx verification directly WITHOUT outer Rayon `.install(...)`
+        // nesting, carrying exact `(priority_tier, ComputeStage::Settlement, stream_weight)` into
+        // `FlatComputePool` while reusing the warm per-frame `R3aFrameSession`!
+        let settle_hint = mev_revm::FlatExecHint::settlement()
+            .with_tier(compute_ctx.priority_tier)
+            .with_stream_weight(compute_ctx.stream_weight);
+        let fused = mev_revm::with_flat_exec_hint(settle_hint, || {
+            if let Some(sess) = session {
                 revm_core.verify_final_tx_on_session(sess, &req, ctx.cancel_flag.as_deref())
-            })
-        } else {
-            shared_hot_pool().install(|| {
+            } else {
                 revm_core.run_final_tx_verify_inproc_with_cancel(&req, ctx.cancel_flag.as_deref())
-            })
-        }
+            }
+        })
         .map_err(|e| format!("revm_infra_error:settlement_verify:{e}"))?;
         let resp = fused.r3a;
 
@@ -1165,6 +1291,7 @@ impl SettlementAndPacker {
             revm_core,
             None,
             ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
             final_calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -1182,6 +1309,7 @@ impl SettlementAndPacker {
         revm_core: Option<&RevmCoreInner>,
         session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
         final_calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
@@ -1203,6 +1331,7 @@ impl SettlementAndPacker {
             revm,
             session,
             ctx,
+            compute_ctx,
             final_calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -1317,6 +1446,7 @@ impl SettlementAndPacker {
             revm_core,
             None,
             ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
             final_calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -1336,6 +1466,7 @@ impl SettlementAndPacker {
         revm_core: Option<&RevmCoreInner>,
         session: Option<&R3aFrameSession>,
         ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
         final_calldata_hex: &str,
         profit_token: Address,
         pre_balance_slot: Option<U256>,
@@ -1352,6 +1483,7 @@ impl SettlementAndPacker {
             revm_core,
             session,
             ctx,
+            compute_ctx,
             final_calldata_hex,
             profit_token,
             pre_balance_slot,
@@ -1425,6 +1557,7 @@ impl SettlementAndPacker {
                 revm_core,
                 session,
                 ctx,
+                compute_ctx,
                 final_calldata_hex,
                 profit_token,
                 pre_balance_slot,
@@ -1466,6 +1599,28 @@ impl SettlementAndPacker {
         candidates: &[SettlementCandidateInput],
         clock: &dyn RuntimeClock,
     ) -> Result<WaveSettlementOutcome, String> {
+        self.settle_and_pack_wave_with_session_and_compute(
+            revm_core,
+            session,
+            ctx,
+            SettlementComputeContext::from_stream_name(&ctx.stream_name),
+            candidates,
+            clock,
+        )
+    }
+
+    /// `C12.2B` compute-context-aware settlement entrypoint carrying explicit
+    /// `(priority_tier, stream_weight)` into balance reads and `0x16`/`0x17` final REVM
+    /// verification with ZERO outer Rayon `.install(...)` nesting.
+    pub fn settle_and_pack_wave_with_session_and_compute(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
+        candidates: &[SettlementCandidateInput],
+        clock: &dyn RuntimeClock,
+    ) -> Result<WaveSettlementOutcome, String> {
         if ctx.is_cancelled_or_expired(clock) {
             return Ok(WaveSettlementOutcome {
                 winner: None,
@@ -1492,7 +1647,12 @@ impl SettlementAndPacker {
             });
         }
 
-        let wallet_balance = self.resolve_wallet_balance_with_session(revm_core, session, ctx);
+        let wallet_balance = self.resolve_wallet_balance_with_session_and_compute(
+            revm_core,
+            session,
+            ctx,
+            compute_ctx,
+        );
         if wallet_balance.is_none() {
             return Ok(WaveSettlementOutcome {
                 winner: None,
@@ -1677,6 +1837,7 @@ impl SettlementAndPacker {
                                 revm,
                                 session,
                                 ctx,
+                                compute_ctx,
                                 &payload.packed_execute_calldata_hex,
                                 primary_cand.profit_token,
                                 primary_cand.pre_balance_slot,
@@ -1827,6 +1988,7 @@ impl SettlementAndPacker {
                             revm_core,
                             session,
                             ctx,
+                            compute_ctx,
                             &packed_res.sweep_calldata_hex,
                             primary_cand.profit_token,
                             primary_cand.pre_balance_slot,
@@ -1997,6 +2159,7 @@ impl SettlementAndPacker {
                 revm_core,
                 session,
                 ctx,
+                compute_ctx,
                 &settled_single.final_calldata_hex,
                 cand.profit_token,
                 cand.pre_balance_slot,
