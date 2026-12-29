@@ -9110,9 +9110,9 @@ impl UnifiedOpportunityEvaluator {
     /// `C14.1 ②b` + `C14.3 D14`: Stages secondary disjoint-maker wave (`maker_slot >= 1`) under
     /// its own `(stream, epoch, seq, "slot1")` disposition key, emits the dedicated
     /// `[searcher/state-stream-maker-slot]` marker line (preserving 100% single-line `[searcher/state-stream]`
-    /// parser compatibility), and finalizes via `record_wave_disposition` so `slot1` lands cleanly
-    /// in `causal-telemetry-summary.json`, SQLite `S9_SIGN_WIRE`, `state-stream-frames.jsonl`,
-    /// and `state-stream-shadow.jsonl` without colliding with `slot0`!
+    /// parser compatibility and 1-`frame_lifecycle`-per-frame ownership for `slot0`), and finalizes via
+    /// `record_wave_disposition` so `slot1` lands cleanly in `causal-telemetry-summary.json`, SQLite
+    /// `S9_SIGN_WIRE`, `frame_submitted_mark`, and `state-stream-shadow.jsonl` without colliding with `slot0`!
     #[allow(clippy::too_many_arguments)]
     fn record_secondary_maker_slot_telemetry(
         &self,

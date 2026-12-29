@@ -2708,52 +2708,54 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                             ));
                         }
 
-                        let enum_bd = CoreObj::empty()
-                            .b("usedFrozenClosure", pending.used_frozen_closure)
-                            .build();
-                        let mut lc = CoreObj::new("frame_lifecycle")
-                            .s("runId", &self.run_id)
-                            .s("streamName", &pending.stream_name)
-                            .u("connectionEpoch", pending.connection_epoch)
-                            .u("seq", pending.seq)
-                            .u("targetBlock", pending.target_block)
-                            .u("parentBlock", pending.parent_block)
-                            .s("parentBlockHash", &pending.parent_block_hash)
-                            .u("receivedAtMs", pending.log_record.received_at_ms)
-                            .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
-                            .of("evalMs", Some(pending.log_record.total_ms))
-                            .b("isHotFrame", pending.is_hot_frame)
-                            .s("lifecycleOutcome", lifecycle_outcome)
-                            .s("evalOutcome", pending.log_record.outcome.as_str())
-                            .os("submissionId", disposition.submission_id.as_deref())
-                            .u("wave", u64::from(disposition.wave_index))
-                            .u("revision", disposition.revision)
-                            .s("disposition", disp_str)
-                            .n("enumBreakdown", enum_bd)
-                            .n(
-                                "recordingFacts",
-                                journal_core::facts_to_node(&pending.recording_facts),
-                            );
-                        if let Some(ref reason) = pending.log_record.reason {
-                            lc = lc.s("reason", scrub_log_secrets(reason));
-                        }
-                        if let Some(ready_ms) = pending.log_record.first_wave_ready_at_ms {
-                            lc = lc.u("firstWaveReadyAtMs", ready_ms).u(
-                                "callbackEmitToTsEnterMs",
-                                pending.callback_emit_to_ts_enter_ms.unwrap_or(0),
-                            );
-                        }
-                        if !journal.send_disposition_lifecycle(
-                            &pending.stream_name,
-                            pending.connection_epoch,
-                            pending.seq,
-                            lc.build(),
-                            now_ms,
-                        ) {
-                            self.record_io_error(format!(
-                                "JournalActor send_disposition_lifecycle failed for {}:{}",
-                                pending.stream_name, pending.seq
-                            ));
+                        if !is_secondary_slot {
+                            let enum_bd = CoreObj::empty()
+                                .b("usedFrozenClosure", pending.used_frozen_closure)
+                                .build();
+                            let mut lc = CoreObj::new("frame_lifecycle")
+                                .s("runId", &self.run_id)
+                                .s("streamName", &pending.stream_name)
+                                .u("connectionEpoch", pending.connection_epoch)
+                                .u("seq", pending.seq)
+                                .u("targetBlock", pending.target_block)
+                                .u("parentBlock", pending.parent_block)
+                                .s("parentBlockHash", &pending.parent_block_hash)
+                                .u("receivedAtMs", pending.log_record.received_at_ms)
+                                .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
+                                .of("evalMs", Some(pending.log_record.total_ms))
+                                .b("isHotFrame", pending.is_hot_frame)
+                                .s("lifecycleOutcome", lifecycle_outcome)
+                                .s("evalOutcome", pending.log_record.outcome.as_str())
+                                .os("submissionId", disposition.submission_id.as_deref())
+                                .u("wave", u64::from(disposition.wave_index))
+                                .u("revision", disposition.revision)
+                                .s("disposition", disp_str)
+                                .n("enumBreakdown", enum_bd)
+                                .n(
+                                    "recordingFacts",
+                                    journal_core::facts_to_node(&pending.recording_facts),
+                                );
+                            if let Some(ref reason) = pending.log_record.reason {
+                                lc = lc.s("reason", scrub_log_secrets(reason));
+                            }
+                            if let Some(ready_ms) = pending.log_record.first_wave_ready_at_ms {
+                                lc = lc.u("firstWaveReadyAtMs", ready_ms).u(
+                                    "callbackEmitToTsEnterMs",
+                                    pending.callback_emit_to_ts_enter_ms.unwrap_or(0),
+                                );
+                            }
+                            if !journal.send_disposition_lifecycle(
+                                &pending.stream_name,
+                                pending.connection_epoch,
+                                pending.seq,
+                                lc.build(),
+                                now_ms,
+                            ) {
+                                self.record_io_error(format!(
+                                    "JournalActor send_disposition_lifecycle failed for {}:{}",
+                                    pending.stream_name, pending.seq
+                                ));
+                            }
                         }
                     }
                 }
@@ -2834,47 +2836,49 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     self.emit_live_log_line(&log_line)?;
                 }
 
-                let guard = self
-                    .state_stream_journal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(ref journal) = *guard {
-                    let enum_bd = CoreObj::empty()
-                        .b("usedFrozenClosure", pending.used_frozen_closure)
-                        .build();
-                    let lc = CoreObj::new("frame_lifecycle")
-                        .s("runId", &self.run_id)
-                        .s("streamName", &pending.stream_name)
-                        .u("connectionEpoch", pending.connection_epoch)
-                        .u("seq", pending.seq)
-                        .u("targetBlock", pending.target_block)
-                        .u("parentBlock", pending.parent_block)
-                        .s("parentBlockHash", &pending.parent_block_hash)
-                        .u("receivedAtMs", pending.log_record.received_at_ms)
-                        .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
-                        .of("evalMs", Some(pending.log_record.total_ms))
-                        .b("isHotFrame", pending.is_hot_frame)
-                        .s("lifecycleOutcome", lifecycle_outcome)
-                        .s("evalOutcome", pending.log_record.outcome.as_str())
-                        .s("disposition", disp_str)
-                        .b("remoteOrderUnknown", disposition.remote_order_unknown)
-                        .s("reason", scrub_log_secrets(&reject_reason))
-                        .n("enumBreakdown", enum_bd)
-                        .n(
-                            "recordingFacts",
-                            journal_core::facts_to_node(&pending.recording_facts),
-                        );
-                    if !journal.send_disposition_lifecycle(
-                        &pending.stream_name,
-                        pending.connection_epoch,
-                        pending.seq,
-                        lc.build(),
-                        now_ms,
-                    ) {
-                        self.record_io_error(format!(
-                            "JournalActor send_disposition_lifecycle (rejected) failed for {}:{}",
-                            pending.stream_name, pending.seq
-                        ));
+                if !is_secondary_slot {
+                    let guard = self
+                        .state_stream_journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref journal) = *guard {
+                        let enum_bd = CoreObj::empty()
+                            .b("usedFrozenClosure", pending.used_frozen_closure)
+                            .build();
+                        let lc = CoreObj::new("frame_lifecycle")
+                            .s("runId", &self.run_id)
+                            .s("streamName", &pending.stream_name)
+                            .u("connectionEpoch", pending.connection_epoch)
+                            .u("seq", pending.seq)
+                            .u("targetBlock", pending.target_block)
+                            .u("parentBlock", pending.parent_block)
+                            .s("parentBlockHash", &pending.parent_block_hash)
+                            .u("receivedAtMs", pending.log_record.received_at_ms)
+                            .u("evalStartedAtMs", pending.log_record.eval_started_at_ms)
+                            .of("evalMs", Some(pending.log_record.total_ms))
+                            .b("isHotFrame", pending.is_hot_frame)
+                            .s("lifecycleOutcome", lifecycle_outcome)
+                            .s("evalOutcome", pending.log_record.outcome.as_str())
+                            .s("disposition", disp_str)
+                            .b("remoteOrderUnknown", disposition.remote_order_unknown)
+                            .s("reason", scrub_log_secrets(&reject_reason))
+                            .n("enumBreakdown", enum_bd)
+                            .n(
+                                "recordingFacts",
+                                journal_core::facts_to_node(&pending.recording_facts),
+                            );
+                        if !journal.send_disposition_lifecycle(
+                            &pending.stream_name,
+                            pending.connection_epoch,
+                            pending.seq,
+                            lc.build(),
+                            now_ms,
+                        ) {
+                            self.record_io_error(format!(
+                                "JournalActor send_disposition_lifecycle (rejected) failed for {}:{}",
+                                pending.stream_name, pending.seq
+                            ));
+                        }
                     }
                 }
             }
@@ -2989,39 +2993,44 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     ));
                 }
             }
-            let mut lc = CoreObj::new("frame_lifecycle")
-                .s("runId", &self.run_id)
-                .s("streamName", &disposition.stream_name)
-                .u("connectionEpoch", disposition.connection_epoch)
-                .u("seq", disposition.seq)
-                .u("targetBlock", disposition.target_block)
-                .u("parentBlock", parent_block)
-                .s("lifecycleOutcome", lifecycle_outcome)
-                .s("disposition", disp_str)
-                .b("remoteOrderUnknown", disposition.remote_order_unknown)
-                .os("submissionId", disposition.submission_id.as_deref())
-                .u("wave", u64::from(disposition.wave_index))
-                .u("revision", disposition.revision);
-            if is_signed_wave {
-                lc = lc.s("evalOutcome", StateStreamEvalOutcome::ProfitableOpportunity.as_str());
-                if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
-                    lc = lc.u("firstWaveReadyAtMs", ready_ms);
+            if !is_secondary_slot {
+                let mut lc = CoreObj::new("frame_lifecycle")
+                    .s("runId", &self.run_id)
+                    .s("streamName", &disposition.stream_name)
+                    .u("connectionEpoch", disposition.connection_epoch)
+                    .u("seq", disposition.seq)
+                    .u("targetBlock", disposition.target_block)
+                    .u("parentBlock", parent_block)
+                    .s("lifecycleOutcome", lifecycle_outcome)
+                    .s("disposition", disp_str)
+                    .b("remoteOrderUnknown", disposition.remote_order_unknown)
+                    .os("submissionId", disposition.submission_id.as_deref())
+                    .u("wave", u64::from(disposition.wave_index))
+                    .u("revision", disposition.revision);
+                if is_signed_wave {
+                    lc = lc.s(
+                        "evalOutcome",
+                        StateStreamEvalOutcome::ProfitableOpportunity.as_str(),
+                    );
+                    if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
+                        lc = lc.u("firstWaveReadyAtMs", ready_ms);
+                    }
                 }
-            }
-            if let Some(ref reason) = disposition.reason {
-                lc = lc.s("reason", scrub_log_secrets(reason));
-            }
-            if !journal.send_disposition_lifecycle(
-                &disposition.stream_name,
-                disposition.connection_epoch,
-                disposition.seq,
-                lc.build(),
-                now_ms,
-            ) {
-                self.record_io_error(format!(
-                    "JournalActor direct send_disposition_lifecycle failed for {}:{}",
-                    disposition.stream_name, disposition.seq
-                ));
+                if let Some(ref reason) = disposition.reason {
+                    lc = lc.s("reason", scrub_log_secrets(reason));
+                }
+                if !journal.send_disposition_lifecycle(
+                    &disposition.stream_name,
+                    disposition.connection_epoch,
+                    disposition.seq,
+                    lc.build(),
+                    now_ms,
+                ) {
+                    self.record_io_error(format!(
+                        "JournalActor direct send_disposition_lifecycle failed for {}:{}",
+                        disposition.stream_name, disposition.seq
+                    ));
+                }
             }
         }
         Ok(())
@@ -5486,6 +5495,22 @@ mod tests {
             }
         };
 
+        let slot0_facts = |edge_id: &str| RecordedEvaluationFacts {
+            r2_quotes: vec![mev_contracts::RecordedR2QuoteFact {
+                edge_id: edge_id.to_string(),
+                source: mev_contracts::RecordedR2QuoteSource::Probed,
+                amount_in: Some("1000000000000000000".to_string()),
+                amount_out: Some("1050000000000000000".to_string()),
+                witnessed_slot_count: Some(2),
+                unwitnessed_account_read: Some(false),
+                reason: None,
+            }],
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            compilation: None,
+            self_heal: None,
+        };
         let empty_facts = || RecordedEvaluationFacts {
             r2_quotes: Vec::new(),
             enum_table: None,
@@ -5518,7 +5543,7 @@ mod tests {
                 is_hot_frame: true,
                 used_frozen_closure: true,
                 log_record: mk_log(42),
-                recording_facts: empty_facts(),
+                recording_facts: slot0_facts("e_maker_a"),
                 callback_emit_to_ts_enter_ms: Some(0),
                 shadow_record: Some(shadow_42_s0),
             },
@@ -5629,7 +5654,7 @@ mod tests {
                 is_hot_frame: true,
                 used_frozen_closure: true,
                 log_record: mk_log(43),
-                recording_facts: empty_facts(),
+                recording_facts: slot0_facts("e_maker_c"),
                 callback_emit_to_ts_enter_ms: Some(0),
                 shadow_record: Some(shadow_43_s0),
             },
@@ -5753,6 +5778,48 @@ mod tests {
         let shadow_lines: Vec<&str> = shadow_raw.lines().filter(|l| !l.trim().is_empty()).collect();
         assert_eq!(shadow_lines.len(), 3);
         assert!(shadow_raw.contains("state-stream-atomic-slot1"));
+
+        // Verify state-stream-frames.jsonl preserves the strict 1-`frame_lifecycle`-per-frame
+        // invariant (`2` total for seq=42,43) with `slot0`'s non-empty `recordingFacts` intact
+        // (NEVER overwritten by a duplicate empty `slot1` lifecycle!), while recording ALL 4
+        // `frame_submitted_mark` entries (2 slot0 + 2 slot1)!
+        let ss_frames_raw = fs::read_to_string(dir.join("state-stream-frames.jsonl"))
+            .expect("read state-stream-frames.jsonl");
+        let ss_rows: Vec<serde_json::Value> = ss_frames_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse state-stream-frames row"))
+            .collect();
+        let lifecycles: Vec<&serde_json::Value> = ss_rows
+            .iter()
+            .filter(|r| r["type"] == "frame_lifecycle")
+            .collect();
+        assert_eq!(
+            lifecycles.len(),
+            2,
+            "state-stream-frames.jsonl MUST emit strictly 1 frame_lifecycle per frame (no duplicate slot1 lifecycle); got: {lifecycles:?}"
+        );
+        assert_eq!(lifecycles[0]["seq"], 42);
+        assert_eq!(
+            lifecycles[0]["recordingFacts"]["r2Quotes"][0]["edgeId"], "e_maker_a",
+            "seq=42 slot0 recordingFacts must be preserved intact: {:?}",
+            lifecycles[0]
+        );
+        assert_eq!(lifecycles[1]["seq"], 43);
+        assert_eq!(
+            lifecycles[1]["recordingFacts"]["r2Quotes"][0]["edgeId"], "e_maker_c",
+            "seq=43 slot0 recordingFacts must be preserved intact: {:?}",
+            lifecycles[1]
+        );
+        let marks: Vec<&serde_json::Value> = ss_rows
+            .iter()
+            .filter(|r| r["type"] == "frame_submitted_mark")
+            .collect();
+        assert_eq!(
+            marks.len(),
+            4,
+            "state-stream-frames.jsonl MUST record frame_submitted_mark for both slot0 and slot1 (4 total); got: {marks:?}"
+        );
 
         // Verify live-smoke-score.sh picks up profitabilityFourDim with slot1 waves intact!
         let scorer_path =
