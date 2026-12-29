@@ -2551,6 +2551,7 @@ name = "mev-streams"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
  "arc-swap",
  "chrono",
  "futures-util",

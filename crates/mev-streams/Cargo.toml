@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
 arc-swap.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
