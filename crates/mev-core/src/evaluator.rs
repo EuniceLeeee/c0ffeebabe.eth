@@ -7654,8 +7654,10 @@ impl UnifiedOpportunityEvaluator {
     /// - Evaluates each fresh `StateStream` overlay independently (NEVER mixing streams!), merges
     ///   `ov.merged_state_diff` FIRST then `victim_r1.state_diff` ON TOP, preserves `0x16`
     ///   multi-cycle packing (no cycle-type pre-filter; final settled tx Gate 1 requires `>= 1`
-    ///   overlay edge), and enforces per-channel boost gates (`B > A` on zero-leak `BuilderBundle`
-    ///   / `MevShare`; `>= 1.20x` + explicit opt-in + audit log ONLY on `MevBlocker`).
+    ///   overlay edge AND `>= 1` victim active edge across `winner_b.wave_candidate.edge_ids`,
+    ///   rejecting pure-overlay cycles with zero victim edges), and enforces per-channel boost
+    ///   gates (`B > A` on zero-leak `BuilderBundle` / `MevShare`; `>= 1.20x` + explicit opt-in +
+    ///   audit log ONLY on `MevBlocker`).
     fn run_victim_overlay_boost_passes(
         &self,
         p: &VictimOverlayBoostContext<'_>,
@@ -7850,8 +7852,9 @@ impl UnifiedOpportunityEvaluator {
                 ov_injected_edge_ids.insert(q.edge_id.as_str());
                 let eq = EdgeQuote::new(q.edge_id.clone(), q.amount_in, q.amount_out);
                 if p.table.is_base_disabled_or_standby(&q.edge_id) {
-                    // Wake up base-disabled / standby PropAMM edges; post-enum filtering enforces
-                    // every cycle contains BOTH a victim-touched edge AND an `ov.quotes` edge.
+                    // Wake up base-disabled / standby PropAMM edges; final settled tx Gate 1
+                    // enforces the winner contains BOTH a victim-active edge AND an `ov.quotes`
+                    // edge (supporting both hybrid single-cycles and `0x16` victim+overlay packs).
                     r2_bundle_b.active_quotes.push(eq);
                 } else {
                     r2_bundle_b.passive_quotes.push(eq);
@@ -7949,8 +7952,9 @@ impl UnifiedOpportunityEvaluator {
             }
             // Wave 2 Module C: do NOT pre-filter by cycle type before seat selection / 0x16
             // packing (under shared same-block nonce, 0x16 can combine a pure-PropAMM cycle with
-            // a victim cycle into one transaction; Gate 1 below enforces >= 1 overlay edge on the
-            // settled winner transaction, while `UnifiedSeatSelector` ranks seats by upper bound).
+            // a victim cycle into one transaction; Gate 1 below enforces >= 1 overlay edge AND
+            // >= 1 victim active edge on the settled winner transaction, while
+            // `UnifiedSeatSelector` ranks seats by upper bound).
             let boost_cycles = enum_res_b.cycles;
             out.enum_cycles_found = out.enum_cycles_found.max(boost_cycles.len());
             if boost_cycles.is_empty() {
@@ -8166,13 +8170,22 @@ impl UnifiedOpportunityEvaluator {
                 continue;
             };
 
-            // Gate 1: Winner MUST contain at least 1 edge from `ov.quotes`.
+            // Gate 1: Winner MUST contain at least 1 edge from `ov.quotes` AND at least 1
+            // victim-active edge from Pass A (`victim_active_edge_ids`). For `0x16` packed
+            // multi-cycle winners, `winner_b.wave_candidate.edge_ids` contains the merged edges
+            // across all packed sub-cycles, so `[victim_cycle + overlay_cycle]` passes while a
+            // pure-overlay cycle with zero victim edges is rejected.
             let uses_overlay_edge = winner_b
                 .wave_candidate
                 .edge_ids
                 .iter()
                 .any(|eid| ov_injected_edge_ids.contains(eid.as_str()));
-            if !uses_overlay_edge {
+            let uses_victim_edge = winner_b
+                .wave_candidate
+                .edge_ids
+                .iter()
+                .any(|eid| victim_active_edge_ids.contains(eid.as_str()));
+            if !uses_overlay_edge || !uses_victim_edge {
                 continue;
             }
 
@@ -31520,6 +31533,632 @@ mod tests {
             rec.selected_seat_count, 1,
             "BlockScan must select healthy Cycle A while excluding self-heal-disabled Cycle C; got {}",
             rec.selected_seat_count
+        );
+        Ok(())
+    }
+
+    /// Disjoint two-token victim + PropAMM overlay harness for C14.0 Pass B Gate 1 tests:
+    /// - Victim cycle (`WETH -> tok_x -> WETH`): `victim_edge` (`pool_victim`) + `public_ret_edge`
+    ///   (`pool_public_ret`, marker `0xdeadbe01` -> oracle slot 1).
+    /// - Disjoint pure-PropAMM cycle (`WETH -> tok_y -> WETH`): `public_leg_y` (`pool_public_y`) +
+    ///   standby `propamm_titan_edge` (`pool_prop_titan`, marker `0xdeadbe02` -> oracle slot 2).
+    fn build_c14_0_disjoint_victim_overlay_harness(
+        victim_probe_out: U256,
+        public_return_quote_out: U256,
+    ) -> Result<C13VictimOverlayHarness, String> {
+        let block_number = 26_740_600u64;
+        let target_block = block_number + 1;
+        let bh = B256::repeat_byte(0x4d);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let tok_x = address!("c140000000000000000000000000000000000401");
+        let tok_y = address!("c140000000000000000000000000000000000402");
+        let pool_victim = address!("c140000000000000000000000000000000000411");
+        let pool_public_ret = address!("c140000000000000000000000000000000000412");
+        let pool_public_y = address!("c140000000000000000000000000000000000413");
+        let pool_prop_titan = address!("c140000000000000000000000000000000000414");
+        let pool_prop_bombora = address!("c140000000000000000000000000000000000415");
+
+        let e_victim = mk_static_edge("victim_edge", pool_victim, WETH_ADDRESS, tok_x);
+        let e_public_ret = mk_static_edge("public_ret_edge", pool_public_ret, tok_x, WETH_ADDRESS);
+        let e_public_y = mk_static_edge("public_leg_y", pool_public_y, WETH_ADDRESS, tok_y);
+        let mut e_titan = mk_static_edge("propamm_titan_edge", pool_prop_titan, tok_y, WETH_ADDRESS);
+        e_titan.is_standby = true;
+
+        let topo = StaticTopology::build(
+            1,
+            "c14-0-disjoint-victim-overlay-fp",
+            bh,
+            vec![e_victim, e_public_ret, e_public_y, e_titan],
+        );
+        let mut overlay = QuoteOverlay {
+            block_number,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        overlay.quotes.insert(
+            "victim_edge".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        if !public_return_quote_out.is_zero() {
+            overlay.quotes.insert(
+                "public_ret_edge".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: one_eth,
+                    amount_out_raw: public_return_quote_out,
+                },
+            );
+        }
+        overlay.quotes.insert(
+            "public_leg_y".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        overlay
+            .token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        overlay
+            .token_to_weth_ratios
+            .insert(tok_x, TokenMarkRate::one());
+        overlay
+            .token_to_weth_ratios
+            .insert(tok_y, TokenMarkRate::one());
+
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_960_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(overlay),
+        });
+
+        let oracle_addr = address!("c140000000000000000000000000000000000499");
+        let mock_weth_code = build_c12_3c_mock_weth_credit_code(BOTVM_EXECUTOR);
+        let mock_oracle_code = build_c13_3_mock_slot_oracle_code();
+        let mock_exec_code =
+            build_c13_3_mock_oracle_tag_executor_code(WETH_ADDRESS, oracle_addr);
+        let weth_exec_slot = weth_balance_slot(BOTVM_EXECUTOR);
+        let revm = seed_memory_revm(
+            bh,
+            block_number,
+            &[
+                (
+                    BOTVM_EXECUTOR,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_exec_code),
+                    Vec::new(),
+                ),
+                (
+                    oracle_addr,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_oracle_code),
+                    Vec::new(),
+                ),
+                (
+                    BOTVM_OWNER,
+                    10,
+                    U256::from(50_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (
+                    WETH_ADDRESS,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_weth_code),
+                    vec![(weth_exec_slot, U256::from(100_000_000_000_000_000_000u128))],
+                ),
+            ],
+        )?;
+
+        let mut leg_b = BotVmRuntimeAmountProgram::new();
+        leg_b.direct_call(&format!("{pool_victim:#x}"), &[0x11, 0x22, 0x33, 0x44])?;
+        let compiled_probe = compile_startup_prefix_batch_probe(
+            "victim_edge",
+            pool_victim,
+            &format!("{pool_victim:#x}"),
+            BOTVM_EXECUTOR,
+            BOTVM_OWNER,
+            one_eth,
+            &[StartupPrefixLegSpec {
+                token_in: WETH_ADDRESS,
+                token_out: tok_x,
+                program_bytes: leg_b.bytes()?,
+            }],
+            1_500_000,
+            false,
+            Some(0),
+            vec![format!("{pool_victim:#x}")],
+            None,
+        )?;
+        let recorder_addr = compiled_probe.recorder;
+        let base_r2_overrides = vec![WireMdbxAccountOverride {
+            address: BOTVM_OWNER,
+            balance: Some(U256::from(100_000_000_000_000_000_000u128)),
+            nonce: Some(0),
+            inline_code: Some(build_c13_3_mock_batch_probe_owner_code(
+                one_eth,
+                victim_probe_out,
+            )),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }];
+
+        let mut legs_map = HashMap::new();
+        let mut route_descs = Vec::new();
+        let edge_defs: [(&str, Address, Address, Address, [u8; 4]); 4] = [
+            (
+                "victim_edge",
+                pool_victim,
+                WETH_ADDRESS,
+                tok_x,
+                [0x11, 0x22, 0x33, 0x44],
+            ),
+            (
+                "public_ret_edge",
+                pool_public_ret,
+                tok_x,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x01],
+            ),
+            (
+                "public_leg_y",
+                pool_public_y,
+                WETH_ADDRESS,
+                tok_y,
+                [0x22, 0x33, 0x44, 0x55],
+            ),
+            (
+                "propamm_titan_edge",
+                pool_prop_titan,
+                tok_y,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x02],
+            ),
+        ];
+        for (eid, pool, tin, tout, marker) in edge_defs {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &marker)?;
+            let prog = b.bytes()?;
+            legs_map.insert(
+                eid.to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{tin:#x}"),
+                    token_out: format!("{tout:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&prog)),
+                    program: prog,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            );
+            route_descs.push(RouteEdgeDescriptor {
+                edge_id: eid.to_string(),
+                pool_address: format!("{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                instance_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                conflict_resources: vec![format!("{pool:#x}")],
+                leaves_standing_position: false,
+                is_dynamic_rfq: false,
+                is_credit: false,
+            });
+        }
+
+        struct DisjointLegSession {
+            executor: String,
+            legs: HashMap<String, CompiledExecutionLeg>,
+        }
+        impl ExecutionLegSession for DisjointLegSession {
+            fn executor(&self) -> &str {
+                &self.executor
+            }
+            fn is_prepared(&self, edge_id: &str) -> bool {
+                self.legs.contains_key(edge_id)
+            }
+            fn prepare_edges(&self, edge_ids: &[String]) -> Result<usize, String> {
+                Ok(edge_ids.iter().filter(|id| self.legs.contains_key(*id)).count())
+            }
+            fn execution_variant_ids(&self, _edge_id: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn compile_execution_leg(
+                &self,
+                edge_id: &str,
+                _executor: &str,
+                _variant_id: Option<&str>,
+            ) -> Option<CompiledExecutionLeg> {
+                self.legs.get(edge_id).cloned()
+            }
+        }
+
+        let leg_sess = Arc::new(DisjointLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let tpl_cache = Arc::new(CycleTemplateCache::new(64));
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            tpl_cache,
+        );
+        for d in route_descs {
+            compiler.register_edge(d);
+        }
+        compiler.register_funding(
+            &format!("{WETH_ADDRESS:#x}"),
+            FundingChoice::morpho_default(BigInt::from(100_000_000_000_000_000_000u128)),
+        );
+        let compiler = Arc::new(compiler);
+
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())?;
+        let audit = r2_overlay.register_probes(&[compiled_probe.spec]);
+        assert_eq!(audit.succeeded_edges, 1);
+
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+
+        Ok(C13VictimOverlayHarness {
+            snapshot,
+            revm,
+            compiler,
+            r2_overlay,
+            addr_index,
+            base_r2_overrides,
+            recorder_addr,
+            oracle_addr,
+            pool_victim,
+            pool_prop_titan,
+            pool_prop_bombora,
+            target_block,
+            bh,
+        })
+    }
+
+    #[test]
+    fn c14_0_pass_b_rejects_pure_overlay_without_victim_edge() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_961_000_000);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+
+        // Zero-profit victim (`victim_edge` 1:1 flat, no `public_ret_edge` -> Pass A emits 0),
+        // while `titan-eu` has a fresh, profitable pure-PropAMM cycle on unrelated `tok_y`:
+        // `[public_leg_y, propamm_titan_edge]` (+8% quote, 0.04 ETH REVM profit).
+        let h = build_c14_0_disjoint_victim_overlay_harness(one_eth, U256::ZERO)?;
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            U256::from(40_000_000_000_000_000u128),
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                base_r2_overrides: h.base_r2_overrides.clone(),
+                forbidden_r2_harness_addresses: vec![h.recorder_addr],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h.revm),
+            Some(Arc::clone(&h.compiler)),
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&h.addr_index))
+        .with_victim_tx_simulator(Arc::new(MockVictimSim {
+            outcome: VictimTxR1Outcome {
+                ok: true,
+                status: true,
+                r1_executed: true,
+                victim_provenance: VictimR1Provenance::SignedRawTx,
+                gas_used: 70_000,
+                state_diff: CanonicalStateDiff::default(),
+                touched_addresses: vec![h.pool_victim],
+                logs: Vec::new(),
+                reason: None,
+            },
+        }));
+
+        let sink = ContextRecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c14_0_pass_b_reject_pure_overlay");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        let tx_hash = b256!("a1b2c3d40102030405060708090a0b0c0d0e0f101112131415161718191a1b1c");
+        let task = OpportunityTask {
+            task_id: 14_301,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                raw_tx: Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc]),
+                from: Address::repeat_byte(0x99),
+                to: None,
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let fresh_check = h.r2_overlay.overlay_store().read_fresh_overlays_validated(
+            &OverlayFreshnessQuery {
+                head_number: h.snapshot.block_number,
+                head_hash: h.bh,
+                graph_generation: h.snapshot.graph_generation,
+                now_ms: clock.now_unix_ms(),
+                max_age_ms: Some(1_500),
+                require_trusted_metadata: true,
+            },
+            h.r2_overlay.current_execution_epoch(),
+        );
+        assert_eq!(
+            fresh_check.len(),
+            1,
+            "precondition: fresh titan-eu overlay must be readable by Pass B"
+        );
+
+        let (outcome, rec) = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+        assert_eq!(
+            outcome.reason.as_deref(),
+            Some("no_cycles"),
+            "precondition: Pass A must complete victim R1/R2 cleanly and enter Pass B via zero-cycle fallback; outcome={outcome:?}"
+        );
+        assert_eq!(
+            outcome.waves_submitted, 0,
+            "C14.0 Gate 1 MUST reject pure-PropAMM overlay winner with 0 victim edges when Pass A = 0; outcome={outcome:?} rec={rec:?}"
+        );
+        assert!(
+            sink.snapshot().is_empty(),
+            "Pass B MUST NOT emit [unrelated_mempool_tx, pure_titan_arb]"
+        );
+        assert!(!rec.profitable);
+        Ok(())
+    }
+
+    #[test]
+    fn c14_0_pass_b_preserves_0x16_victim_plus_overlay_pack() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_962_000_000);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let victim_probe_out = U256::from(1_050_000_000_000_000_000u128);
+        let profit_victim = U256::from(20_000_000_000_000_000u128); // 0.02 ETH (pure victim cycle)
+        let profit_titan = U256::from(30_000_000_000_000_000u128); // 0.03 ETH (pure overlay cycle)
+
+        // Two completely disjoint cycles:
+        // - Cycle 1 (pure victim):  [victim_edge, public_ret_edge] -> 0.02 ETH
+        // - Cycle 2 (pure overlay): [public_leg_y, propamm_titan_edge] -> 0.03 ETH (> Pass A!)
+        // Neither single cycle contains both a victim edge and an overlay edge; ONLY a `0x16`
+        // multi-cycle pack combining both cycles satisfies Gate 1 (`uses_overlay_edge && uses_victim_edge`).
+        let h = build_c14_0_disjoint_victim_overlay_harness(victim_probe_out, one_eth)?;
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            profit_titan,
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+
+        let mut victim_diff = CanonicalStateDiff::default();
+        let mut victim_slots = BTreeMap::new();
+        victim_slots.insert(
+            B256::from(U256::from(1u64).to_be_bytes::<32>()),
+            B256::from(profit_victim.to_be_bytes::<32>()),
+        );
+        victim_diff.accounts.insert(
+            h.oracle_addr,
+            StateDiffAccountOverride {
+                slots: victim_slots,
+                ..StateDiffAccountOverride::default()
+            },
+        );
+
+        let build_eval = |multi_cycle_packing_enabled: bool| {
+            UnifiedOpportunityEvaluator::new(
+                UnifiedEvaluatorConfig {
+                    chain_id: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    weth_address: WETH_ADDRESS,
+                    funding_tokens: vec![WETH_ADDRESS],
+                    multi_cycle_packing_enabled,
+                    base_r2_overrides: h.base_r2_overrides.clone(),
+                    forbidden_r2_harness_addresses: vec![h.recorder_addr],
+                    ..UnifiedEvaluatorConfig::default()
+                },
+                Arc::clone(&h.revm),
+                Some(Arc::clone(&h.compiler)),
+                None,
+                None,
+            )
+            .with_address_index(Arc::clone(&h.addr_index))
+            .with_victim_tx_simulator(Arc::new(MockVictimSim {
+                outcome: VictimTxR1Outcome {
+                    ok: true,
+                    status: true,
+                    r1_executed: true,
+                    victim_provenance: VictimR1Provenance::SignedRawTx,
+                    gas_used: 70_000,
+                    state_diff: victim_diff.clone(),
+                    touched_addresses: vec![h.pool_victim],
+                    logs: Vec::new(),
+                    reason: None,
+                },
+            }))
+        };
+
+        let tx_hash = b256!("f0e1d2c30102030405060708090a0b0c0d0e0f101112131415161718191a1b1c");
+        let task = OpportunityTask {
+            task_id: 14_302,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                raw_tx: Bytes::from_static(&[0x02, 0xf8, 0x05, 0x11, 0x22, 0x33]),
+                from: Address::repeat_byte(0x99),
+                to: None,
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. With `0x16` packing disabled: Pass A emits the 0.02 ETH victim cycle; Pass B's best
+        //    single cycle is pure-overlay (0.03 ETH > 0.02 ETH) with 0 victim edges, which Gate 1
+        //    MUST reject -> only Pass A is submitted!
+        let eval_no_pack = build_eval(false);
+        let sink_no_pack = ContextRecordingWaveSink::new();
+        let tel_no_pack = NoopTestTelemetry::new("c14_0_pass_b_no_pack");
+        let ctx_no_pack = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_no_pack,
+            telemetry: &tel_no_pack,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let (out_no_pack, _) =
+            eval_no_pack.evaluate_opportunity_task_detailed(&task, &ctx_no_pack)?;
+        assert_eq!(
+            out_no_pack.waves_submitted, 1,
+            "Without 0x16 packing, pure-overlay single-cycle (0.03 > 0.02 ETH) with 0 victim edges MUST be rejected by Gate 1"
+        );
+        let snap_no_pack = sink_no_pack.snapshot();
+        assert_eq!(snap_no_pack.len(), 1);
+        assert_eq!(snap_no_pack[0].1.overlay_builder_stream, None);
+
+        // 2. With `0x16` packing enabled: Pass B packs `[victim_cycle + pure_overlay_cycle]` into
+        //    a single `PackedMultiCycle0x16` tx (0.05 ETH gross) whose merged `edge_ids` contain
+        //    BOTH `victim_edge` AND `propamm_titan_edge` -> Gate 1 preserves and emits it!
+        let eval_pack = build_eval(true);
+        let sink_pack = ContextRecordingWaveSink::new();
+        let tel_pack = NoopTestTelemetry::new("c14_0_pass_b_0x16_pack");
+        let ctx_pack = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_pack,
+            telemetry: &tel_pack,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let (out_pack, _) = eval_pack.evaluate_opportunity_task_detailed(&task, &ctx_pack)?;
+        let snap_pack = sink_pack.snapshot();
+        assert_eq!(
+            out_pack.waves_submitted, 2,
+            "0x16 packing MUST emit Pass A + Pass B packed [victim + overlay] wave; got {:?}",
+            snap_pack
+                .iter()
+                .map(|(w, c)| (&w.logical_replacement_uuid, &w.edge_ids, &c.overlay_builder_stream))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            eval_pack.metrics.packed_waves.load(Ordering::Relaxed),
+            1,
+            "Pass B wave MUST be settled as a real PackedMultiCycle0x16 transaction"
+        );
+        let (w_a, ctx_a) = &snap_pack[0];
+        assert_eq!(ctx_a.overlay_builder_stream, None);
+        assert_eq!(
+            w_a.edge_ids,
+            vec!["victim_edge".to_string(), "public_ret_edge".to_string()]
+        );
+
+        let (w_b, ctx_b) = &snap_pack[1];
+        assert_eq!(ctx_b.overlay_builder_stream.as_deref(), Some("titan-eu"));
+        assert_eq!(
+            w_b.edge_ids.len(),
+            4,
+            "0x16 packed Pass B winner MUST carry all 4 merged edges; got {:?}",
+            w_b.edge_ids
+        );
+        assert!(
+            w_b.edge_ids.iter().any(|e| e == "victim_edge")
+                && w_b.edge_ids.iter().any(|e| e == "public_ret_edge")
+                && w_b.edge_ids.iter().any(|e| e == "public_leg_y")
+                && w_b.edge_ids.iter().any(|e| e == "propamm_titan_edge"),
+            "0x16 packed Pass B winner MUST include both victim and overlay cycle edges; got {:?}",
+            w_b.edge_ids
+        );
+        assert_eq!(
+            w_b.gross_profit_wei,
+            profit_victim + profit_titan,
+            "0x16 packed Pass B winner gross profit must equal combined 0.05 ETH"
+        );
+        assert!(w_b.net_profit_wei > w_a.net_profit_wei);
+        assert_eq!(
+            w_b.pinned_venue_versions,
+            vec![("venue:titan-prop".to_string(), 1)]
         );
         Ok(())
     }
