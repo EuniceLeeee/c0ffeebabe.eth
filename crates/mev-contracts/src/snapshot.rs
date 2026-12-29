@@ -183,6 +183,8 @@ pub struct EdgeQuoteEntry {
 pub struct ShardedQuoteMap {
     shards: Box<[Arc<BTreeMap<String, EdgeQuoteEntry>>]>,
     len: usize,
+    gas_shards: Box<[Arc<BTreeMap<String, u64>>]>,
+    gas_len: usize,
 }
 
 impl ShardedQuoteMap {
@@ -197,12 +199,20 @@ impl ShardedQuoteMap {
         ((hash ^ (hash >> 32)) as usize) & (QUOTE_SHARD_COUNT - 1)
     }
 
+    #[inline]
+    fn empty_gas_shards() -> Box<[Arc<BTreeMap<String, u64>>]> {
+        let empty = Arc::new(BTreeMap::new());
+        vec![empty; QUOTE_SHARD_COUNT].into_boxed_slice()
+    }
+
     /// Creates an empty sharded quote map (allocates a single shared empty shard).
     pub fn new() -> Self {
         let empty = Arc::new(BTreeMap::new());
         Self {
             shards: vec![empty; QUOTE_SHARD_COUNT].into_boxed_slice(),
             len: 0,
+            gas_shards: Self::empty_gas_shards(),
+            gas_len: 0,
         }
     }
 
@@ -230,6 +240,8 @@ impl ShardedQuoteMap {
         Self {
             shards: shards.into_boxed_slice(),
             len: map.len(),
+            gas_shards: Self::empty_gas_shards(),
+            gas_len: 0,
         }
     }
 
@@ -237,7 +249,8 @@ impl ShardedQuoteMap {
     /// preserving `Arc::ptr_eq` on every untouched shard.
     ///
     /// Applies `removals` before `upserts` so failed/disabled edges are explicitly removed while
-    /// recovered edges appearing in `upserts` are restored.
+    /// recovered edges appearing in `upserts` are restored. Also clears any stale `gas_used`
+    /// entry for edges removed and not restored in `upserts`.
     pub fn apply_delta(
         &self,
         upserts: &BTreeMap<String, EdgeQuoteEntry>,
@@ -265,30 +278,51 @@ impl ShardedQuoteMap {
 
         let mut shards = self.shards.clone();
         let mut len = self.len;
+        let mut gas_shards = self.gas_shards.clone();
+        let mut gas_len = self.gas_len;
 
         for (shard_idx, delta) in touched {
             let has_effective_removal = delta
                 .removals
                 .iter()
                 .any(|k| shards[shard_idx].contains_key(*k));
-            if !has_effective_removal && delta.upserts.is_empty() {
-                continue;
+            if has_effective_removal || !delta.upserts.is_empty() {
+                let mut shard_map: BTreeMap<String, EdgeQuoteEntry> = (*shards[shard_idx]).clone();
+                for &k in &delta.removals {
+                    if shard_map.remove(k).is_some() {
+                        len -= 1;
+                    }
+                }
+                for (k, v) in delta.upserts {
+                    if shard_map.insert(k.clone(), v).is_none() {
+                        len += 1;
+                    }
+                }
+                shards[shard_idx] = Arc::new(shard_map);
             }
-            let mut shard_map: BTreeMap<String, EdgeQuoteEntry> = (*shards[shard_idx]).clone();
-            for k in delta.removals {
-                if shard_map.remove(k).is_some() {
-                    len -= 1;
+
+            if gas_len > 0 && !delta.removals.is_empty() {
+                let has_effective_gas_removal = delta.removals.iter().any(|k| {
+                    !upserts.contains_key(*k) && gas_shards[shard_idx].contains_key(*k)
+                });
+                if has_effective_gas_removal {
+                    let mut gas_map: BTreeMap<String, u64> = (*gas_shards[shard_idx]).clone();
+                    for &k in &delta.removals {
+                        if !upserts.contains_key(k) && gas_map.remove(k).is_some() {
+                            gas_len -= 1;
+                        }
+                    }
+                    gas_shards[shard_idx] = Arc::new(gas_map);
                 }
             }
-            for (k, v) in delta.upserts {
-                if shard_map.insert(k.clone(), v).is_none() {
-                    len += 1;
-                }
-            }
-            shards[shard_idx] = Arc::new(shard_map);
         }
 
-        Self { shards, len }
+        Self {
+            shards,
+            len,
+            gas_shards,
+            gas_len,
+        }
     }
 
     /// Inserts or updates a single edge quote using copy-on-write on its shard.
@@ -301,17 +335,100 @@ impl ShardedQuoteMap {
         prev
     }
 
-    /// Removes a single edge quote if present (no shard clone if absent).
+    /// Inserts or updates a single edge quote together with its measured execution `gas_used`
+    /// (`0` removes/ignores the gas entry; positive values are stored CoW in `gas_shards`).
+    pub fn insert_with_gas(&mut self, edge_id: String, entry: EdgeQuoteEntry, gas_used: u64) {
+        if gas_used == 0 {
+            let _ = self.remove_gas_used(&edge_id);
+        } else {
+            self.set_gas_used(edge_id.clone(), gas_used);
+        }
+        let _ = self.insert(edge_id, entry);
+    }
+
+    /// Removes a single edge quote (and any associated `gas_used` entry) if present
+    /// (no shard clone if absent).
     pub fn remove(&mut self, edge_id: &str) -> Option<EdgeQuoteEntry> {
         let idx = Self::shard_index(edge_id);
-        if !self.shards[idx].contains_key(edge_id) {
-            return None;
-        }
-        let prev = Arc::make_mut(&mut self.shards[idx]).remove(edge_id);
-        if prev.is_some() {
-            self.len -= 1;
+        let prev = if self.shards[idx].contains_key(edge_id) {
+            let removed = Arc::make_mut(&mut self.shards[idx]).remove(edge_id);
+            if removed.is_some() {
+                self.len -= 1;
+            }
+            removed
+        } else {
+            None
+        };
+        if self.gas_shards[idx].contains_key(edge_id)
+            && Arc::make_mut(&mut self.gas_shards[idx])
+                .remove(edge_id)
+                .is_some()
+        {
+            self.gas_len -= 1;
         }
         prev
+    }
+
+    /// Returns the recorded positive execution `gas_used` for `edge_id`, if present.
+    #[inline]
+    pub fn gas_used(&self, edge_id: &str) -> Option<u64> {
+        self.gas_shards[Self::shard_index(edge_id)]
+            .get(edge_id)
+            .copied()
+    }
+
+    /// Sets the measured execution `gas_used` for `edge_id` using CoW on its gas shard.
+    ///
+    /// A `gas_used` of `0` removes any existing entry (or is a no-op if absent).
+    pub fn set_gas_used(&mut self, edge_id: String, gas_used: u64) {
+        if gas_used == 0 {
+            let _ = self.remove_gas_used(&edge_id);
+            return;
+        }
+        let idx = Self::shard_index(&edge_id);
+        if self.gas_shards[idx].get(&edge_id).copied() == Some(gas_used) {
+            return;
+        }
+        if Arc::make_mut(&mut self.gas_shards[idx])
+            .insert(edge_id, gas_used)
+            .is_none()
+        {
+            self.gas_len += 1;
+        }
+    }
+
+    /// Removes the recorded `gas_used` entry for `edge_id` if present (no shard clone if absent).
+    pub fn remove_gas_used(&mut self, edge_id: &str) -> Option<u64> {
+        let idx = Self::shard_index(edge_id);
+        if !self.gas_shards[idx].contains_key(edge_id) {
+            return None;
+        }
+        let prev = Arc::make_mut(&mut self.gas_shards[idx]).remove(edge_id);
+        if prev.is_some() {
+            self.gas_len -= 1;
+        }
+        prev
+    }
+
+    /// Applies batch CoW `gas_used` updates (applies `removals` before `upserts` so recovered
+    /// edges appearing in both keep their new positive gas; `0` in `upserts` clears the entry).
+    pub fn apply_gas_updates(
+        &mut self,
+        upserts: impl IntoIterator<Item = (String, u64)>,
+        removals: impl IntoIterator<Item = String>,
+    ) {
+        for edge_id in removals {
+            let _ = self.remove_gas_used(&edge_id);
+        }
+        for (edge_id, gas_used) in upserts {
+            self.set_gas_used(edge_id, gas_used);
+        }
+    }
+
+    /// Number of edges with a positive recorded `gas_used` entry.
+    #[inline]
+    pub fn gas_len(&self) -> usize {
+        self.gas_len
     }
 
     #[inline]
@@ -349,6 +466,22 @@ impl ShardedQuoteMap {
         shard_idx < QUOTE_SHARD_COUNT && Arc::ptr_eq(&self.shards[shard_idx], &other.shards[shard_idx])
     }
 
+    /// Returns the number of gas shards that are pointer-identical (`Arc::ptr_eq`) with `other`.
+    pub fn shared_gas_shard_count(&self, other: &Self) -> usize {
+        self.gas_shards
+            .iter()
+            .zip(other.gas_shards.iter())
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count()
+    }
+
+    /// Returns `true` when gas `shard_idx` shares the exact same `Arc` allocation in both maps.
+    #[inline]
+    pub fn gas_shard_ptr_eq(&self, other: &Self, shard_idx: usize) -> bool {
+        shard_idx < QUOTE_SHARD_COUNT
+            && Arc::ptr_eq(&self.gas_shards[shard_idx], &other.gas_shards[shard_idx])
+    }
+
     pub fn iter(&self) -> ShardedQuoteIter<'_> {
         ShardedQuoteIter {
             shards: self.shards.iter(),
@@ -373,10 +506,21 @@ impl Default for ShardedQuoteMap {
 
 impl PartialEq for ShardedQuoteMap {
     fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
+        if self.len != other.len || self.gas_len != other.gas_len {
             return false;
         }
         for (a, b) in self.shards.iter().zip(other.shards.iter()) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            if a != b {
+                return false;
+            }
+        }
+        if self.gas_len == 0 {
+            return true;
+        }
+        for (a, b) in self.gas_shards.iter().zip(other.gas_shards.iter()) {
             if Arc::ptr_eq(a, b) {
                 continue;
             }
@@ -392,7 +536,7 @@ impl Eq for ShardedQuoteMap {}
 
 impl fmt::Debug for ShardedQuoteMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.len <= 16 {
+        if self.len <= 16 && self.gas_len == 0 {
             let mut m = f.debug_map();
             for (k, v) in self.iter() {
                 m.entry(k, v);
@@ -403,6 +547,7 @@ impl fmt::Debug for ShardedQuoteMap {
             f.debug_struct("ShardedQuoteMap")
                 .field("len", &self.len)
                 .field("non_empty_shards", &non_empty_shards)
+                .field("gas_len", &self.gas_len)
                 .finish()
         }
     }
@@ -437,6 +582,8 @@ impl FromIterator<(String, EdgeQuoteEntry)> for ShardedQuoteMap {
         Self {
             shards: shards.into_boxed_slice(),
             len,
+            gas_shards: Self::empty_gas_shards(),
+            gas_len: 0,
         }
     }
 }
@@ -488,6 +635,14 @@ pub struct QuoteOverlay {
     pub disabled_edge_ids: BTreeSet<String>,
     pub token_to_weth_ratios: BTreeMap<Address, TokenMarkRate>,
     pub force_refresh_edge_ids: BTreeSet<String>,
+}
+
+impl QuoteOverlay {
+    /// Returns the measured positive execution `gas_used` for `edge_id`, if recorded.
+    #[inline]
+    pub fn edge_gas_used(&self, edge_id: &str) -> Option<u64> {
+        self.quotes.gas_used(edge_id)
+    }
 }
 
 /// Immutable canonical block execution snapshot published via `ArcSwap<BlockSnapshot>`.

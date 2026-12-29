@@ -566,7 +566,7 @@ impl WireMdbxDirtyEdgeReq {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMdbxDirtyEdgeOutcome {
     pub id: Option<String>,
     pub ok: bool,
@@ -578,6 +578,8 @@ pub struct WireMdbxDirtyEdgeOutcome {
     pub touched_accounts: Vec<Address>,
     pub unwitnessed_account_read: bool,
     pub revert_witness_eligible: bool,
+    #[serde(default)]
+    pub env_sensitive_code_touched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

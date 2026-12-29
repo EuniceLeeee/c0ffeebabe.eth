@@ -96,8 +96,77 @@ pub const BLOCK_READ_CACHE_MAX_SLOTS_PER_SHARD: usize =
 // Process-Wide Immutable Content-Addressed Bytecode Cache (Item #3)
 // ---------------------------------------------------------------------------
 
+/// Strips a verified trailing Solidity/Vyper CBOR metadata appendix (`... <cbor_map> <u16_be len>`)
+/// so random IPFS/Swarm hash bytes appended after deployed runtime bytecode never cause false
+/// positives during instruction-boundary opcode scanning.
+#[inline]
+fn strip_solidity_cbor_metadata(bytecode: &[u8]) -> &[u8] {
+    let len = bytecode.len();
+    if len < 11 {
+        return bytecode;
+    }
+    let meta_len = u16::from_be_bytes([bytecode[len - 2], bytecode[len - 1]]) as usize;
+    if !(9..=256).contains(&meta_len) || meta_len + 2 > len {
+        return bytecode;
+    }
+    let meta_start = len - 2 - meta_len;
+    let meta = &bytecode[meta_start..len - 2];
+    if !matches!(meta[0], 0xa1..=0xa5) {
+        return bytecode;
+    }
+    let rest = &meta[1..];
+    let known_key = rest.starts_with(b"\x64ipfs")
+        || rest.starts_with(b"\x65bzzr0")
+        || rest.starts_with(b"\x65bzzr1")
+        || rest.starts_with(b"\x64solc")
+        || rest.starts_with(b"\x65vyper")
+        || rest.starts_with(b"\x6cexperimental");
+    if known_key {
+        &bytecode[..meta_start]
+    } else {
+        bytecode
+    }
+}
+
+/// Walks valid EVM instruction boundaries to determine whether `bytecode` contains an executable
+/// environment-sensitive / anti-simulation opcode:
+/// - `PREVRANDAO` (`0x44`)
+/// - `GASPRICE` (`0x3a`)
+///
+/// Advances past `PUSH1..=PUSH32` (`0x60..=0x7f`) immediate payloads (`1 + (op - 0x5f)`) so push
+/// immediates NEVER cause false positives, skips EIP-7702 delegation designators (`0xef0100 ||
+/// addr`), and strips verified Solidity/Vyper trailing CBOR metadata.
+///
+/// Deliberately does NOT flag `TIMESTAMP` (`0x42`), `NUMBER` (`0x43`), or `GAS` (`0x5a`) alone.
+pub fn bytecode_has_env_sensitive_opcode(bytecode: &[u8]) -> bool {
+    if bytecode.len() == 23 && bytecode.starts_with(&[0xef, 0x01, 0x00]) {
+        return false;
+    }
+    let code = strip_solidity_cbor_metadata(bytecode);
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let op = code[pc];
+        match op {
+            0x3a | 0x44 => return true,
+            0x60..=0x7f => {
+                pc = pc.saturating_add(1 + usize::from(op - 0x5f));
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+struct CachedBytecodeEntry {
+    bytecode: Bytecode,
+    env_sensitive: bool,
+}
+
 #[repr(align(64))]
-struct PaddedBytecodeShard(RwLock<B256HashMap<Bytecode>>);
+struct PaddedBytecodeShard(RwLock<B256HashMap<CachedBytecodeEntry>>);
 
 impl Default for PaddedBytecodeShard {
     fn default() -> Self {
@@ -111,9 +180,10 @@ fn immutable_bytecode_shard_idx(code_hash: B256) -> usize {
     ((b[0] ^ b[31]) & 0x3f) as usize
 }
 
-/// Process-wide 64-shard `RwLock<FxHashMap<B256, Bytecode>>` keyed strictly by cryptographic
+/// Process-wide 64-shard `RwLock<FxHashMap<B256, CachedBytecodeEntry>>` keyed strictly by cryptographic
 /// `code_hash: B256` (immutable forever across all blocks & reorgs), bounded to `<= 65,536`
-/// entries (`1,024` per shard).
+/// entries (`1,024` per shard). Caches the 1-bit `env_sensitive` opcode scan flag alongside each
+/// `Bytecode` on insert for O(1) lookup with zero extra lock.
 pub struct ImmutableBytecodeCache {
     shards: [PaddedBytecodeShard; IMMUTABLE_BYTECODE_CACHE_SHARDS],
     max_per_shard: usize,
@@ -151,7 +221,27 @@ impl ImmutableBytecodeCache {
             .0
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        shard.get(&code_hash).cloned()
+        shard.get(&code_hash).map(|entry| entry.bytecode.clone())
+    }
+
+    /// O(1) lookup of the cached `PREVRANDAO`/`GASPRICE` env-sensitivity bit for `code_hash`
+    /// without cloning the underlying `Bytecode`.
+    #[inline]
+    pub fn get_env_sensitive(&self, code_hash: &B256) -> Option<bool> {
+        if *code_hash == KECCAK_EMPTY || *code_hash == B256::ZERO {
+            return Some(false);
+        }
+        let shard = self.shards[immutable_bytecode_shard_idx(*code_hash)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.get(code_hash).map(|entry| entry.env_sensitive)
+    }
+
+    /// Alias of [`Self::get_env_sensitive`] for parity with `StateDb::code_hash_has_env_sensitive_opcode`.
+    #[inline]
+    pub fn code_hash_has_env_sensitive_opcode(&self, code_hash: &B256) -> Option<bool> {
+        self.get_env_sensitive(code_hash)
     }
 
     #[inline]
@@ -159,10 +249,16 @@ impl ImmutableBytecodeCache {
         if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
             return;
         }
-        let mut shard = self.shards[immutable_bytecode_shard_idx(code_hash)]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let shard_lock = &self.shards[immutable_bytecode_shard_idx(code_hash)].0;
+        if shard_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&code_hash)
+        {
+            return;
+        }
+        let env_sensitive = bytecode_has_env_sensitive_opcode(code.original_byte_slice());
+        let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
         if shard.contains_key(&code_hash) {
             return;
         }
@@ -172,7 +268,13 @@ impl ImmutableBytecodeCache {
             };
             shard.remove(&evict_key);
         }
-        shard.insert(code_hash, code);
+        shard.insert(
+            code_hash,
+            CachedBytecodeEntry {
+                bytecode: code,
+                env_sensitive,
+            },
+        );
     }
 
     /// Look up or safely analyze (`Bytecode::new_raw_checked`, zero `unsafe`) raw bytecode bytes
@@ -5151,6 +5253,13 @@ impl StateDb {
         global_immutable_bytecode_cache().insert(hash, code);
     }
 
+    /// O(1) lookup of whether `code_hash` in the process-wide [`ImmutableBytecodeCache`]
+    /// contains an executable `PREVRANDAO` (`0x44`) or `GASPRICE` (`0x3a`) opcode (`C13-1`).
+    #[inline]
+    pub fn code_hash_has_env_sensitive_opcode(&self, code_hash: &B256) -> Option<bool> {
+        global_immutable_bytecode_cache().get_env_sensitive(code_hash)
+    }
+
     fn try_resolve_historical_unwind(
         &self,
         mdbx: &MdbxReader,
@@ -9643,5 +9752,108 @@ pub(crate) mod tests {
         for h in handles {
             h.join().expect("worker thread must not panic");
         }
+    }
+
+    #[test]
+    fn c13_bytecode_env_opcode_scan_skips_push_immediates() {
+        // Empty bytecode -> false
+        assert!(!bytecode_has_env_sensitive_opcode(&[]));
+
+        // PUSH1..PUSH32 immediate payloads containing 0x44 (PREVRANDAO) and 0x3a (GASPRICE)
+        // must NEVER cause false positives!
+        assert!(!bytecode_has_env_sensitive_opcode(&[0x60, 0x44, 0x00]));
+        assert!(!bytecode_has_env_sensitive_opcode(&[0x60, 0x3a, 0x00]));
+        assert!(!bytecode_has_env_sensitive_opcode(&[0x61, 0x44, 0x3a, 0x50, 0x00]));
+
+        let mut push32_clean = vec![0x7f];
+        push32_clean.extend_from_slice(&[0x44, 0x3a, 0x44, 0x3a, 0x60, 0x7f, 0x44, 0x3a]);
+        push32_clean.extend_from_slice(&[0x44; 24]);
+        push32_clean.push(0x50); // POP
+        push32_clean.push(0x00); // STOP
+        assert!(!bytecode_has_env_sensitive_opcode(&push32_clean));
+
+        // Truncated PUSH at end of bytecode must not panic or false-positive.
+        assert!(!bytecode_has_env_sensitive_opcode(&[0x61, 0x44]));
+        assert!(!bytecode_has_env_sensitive_opcode(&[0x7f, 0x3a, 0x44, 0x3a]));
+
+        // Ordinary UniV2/V3 opcodes (TIMESTAMP 0x42, NUMBER 0x43, GAS 0x5a, COINBASE 0x41,
+        // BASEFEE 0x48, PUSH0 0x5f) must NOT be flagged alone.
+        assert!(!bytecode_has_env_sensitive_opcode(&[
+            0x41, 0x50, // COINBASE; POP
+            0x42, 0x50, // TIMESTAMP; POP
+            0x43, 0x50, // NUMBER; POP
+            0x48, 0x50, // BASEFEE; POP
+            0x5a, 0x50, // GAS; POP
+            0x5f, 0x50, // PUSH0; POP
+            0x00, // STOP
+        ]));
+
+        // Executable PREVRANDAO (0x44) and GASPRICE (0x3a) AFTER push immediates MUST be flagged.
+        assert!(bytecode_has_env_sensitive_opcode(&[0x60, 0x00, 0x44, 0x50, 0x00]));
+        assert!(bytecode_has_env_sensitive_opcode(&[0x60, 0x00, 0x3a, 0x50, 0x00]));
+
+        let mut push32_then_prevrandao = push32_clean.clone();
+        push32_then_prevrandao.pop(); // remove STOP
+        push32_then_prevrandao.push(0x44); // PREVRANDAO
+        push32_then_prevrandao.push(0x00);
+        assert!(bytecode_has_env_sensitive_opcode(&push32_then_prevrandao));
+
+        let mut push32_then_gasprice = push32_clean.clone();
+        push32_then_gasprice.pop();
+        push32_then_gasprice.push(0x3a); // GASPRICE
+        push32_then_gasprice.push(0x00);
+        assert!(bytecode_has_env_sensitive_opcode(&push32_then_gasprice));
+
+        // EIP-7702 delegation designator (`0xef0100 || 20-byte addr`) whose address contains
+        // 0x44/0x3a must NOT false-positive.
+        let mut eip7702 = vec![0xef, 0x01, 0x00];
+        for _ in 0..10 {
+            eip7702.extend_from_slice(&[0x44, 0x3a]);
+        }
+        assert_eq!(eip7702.len(), 23);
+        assert!(!bytecode_has_env_sensitive_opcode(&eip7702));
+
+        // Trailing Solidity CBOR metadata whose IPFS hash contains 0x44/0x3a must NOT false-positive,
+        // while real executable PREVRANDAO before the CBOR metadata MUST still be flagged.
+        let mut cbor_meta = Vec::new();
+        cbor_meta.push(0xa2);
+        cbor_meta.extend_from_slice(b"\x64ipfs\x58\x22\x12\x20");
+        for _ in 0..16 {
+            cbor_meta.extend_from_slice(&[0x44, 0x3a]);
+        }
+        cbor_meta.extend_from_slice(b"\x64solc\x43\x00\x08\x1a");
+        let meta_len = u16::try_from(cbor_meta.len()).unwrap();
+        let mut clean_with_cbor = vec![0x60, 0x01, 0x50, 0xfe];
+        clean_with_cbor.extend_from_slice(&cbor_meta);
+        clean_with_cbor.extend_from_slice(&meta_len.to_be_bytes());
+        assert!(!bytecode_has_env_sensitive_opcode(&clean_with_cbor));
+
+        let mut env_with_cbor = vec![0x44, 0x50, 0xfe];
+        env_with_cbor.extend_from_slice(&cbor_meta);
+        env_with_cbor.extend_from_slice(&meta_len.to_be_bytes());
+        assert!(bytecode_has_env_sensitive_opcode(&env_with_cbor));
+
+        // Verify O(1) caching in ImmutableBytecodeCache & StateDb::code_hash_has_env_sensitive_opcode.
+        let cache = ImmutableBytecodeCache::with_max_per_shard(16);
+        assert_eq!(cache.get_env_sensitive(&KECCAK_EMPTY), Some(false));
+        assert_eq!(cache.get_env_sensitive(&B256::ZERO), Some(false));
+        assert_eq!(cache.get_env_sensitive(&B256::repeat_byte(0x99)), None);
+
+        let (h_clean, _) = cache.get_or_build_raw(&push32_clean).unwrap();
+        let (h_prev, _) = cache.get_or_build_raw(&push32_then_prevrandao).unwrap();
+        let (h_gp, _) = cache.get_or_build_raw(&push32_then_gasprice).unwrap();
+        assert_eq!(cache.get_env_sensitive(&h_clean), Some(false));
+        assert_eq!(cache.code_hash_has_env_sensitive_opcode(&h_clean), Some(false));
+        assert_eq!(cache.get_env_sensitive(&h_prev), Some(true));
+        assert_eq!(cache.get_env_sensitive(&h_gp), Some(true));
+
+        let db = StateDb::new_memory_only(StateDbConfig::default());
+        assert_eq!(db.code_hash_has_env_sensitive_opcode(&KECCAK_EMPTY), Some(false));
+        let clean_bc = Bytecode::new_raw_checked(Bytes::from(push32_clean)).unwrap();
+        let env_bc = Bytecode::new_raw_checked(Bytes::from(push32_then_prevrandao)).unwrap();
+        let h_db_clean = db.cache_bytecode(clean_bc);
+        let h_db_env = db.cache_bytecode(env_bc);
+        assert_eq!(db.code_hash_has_env_sensitive_opcode(&h_db_clean), Some(false));
+        assert_eq!(db.code_hash_has_env_sensitive_opcode(&h_db_env), Some(true));
     }
 }

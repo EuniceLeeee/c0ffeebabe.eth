@@ -24,7 +24,7 @@ pub use revm_types::{
 };
 pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{
-    assert_mdbx_ro_thread_allowed, global_immutable_bytecode_cache, BlockReadCache,
-    ImmutableBytecodeCache, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig, StateDbError,
-    StrictSeededStateDbView,
+    assert_mdbx_ro_thread_allowed, bytecode_has_env_sensitive_opcode,
+    global_immutable_bytecode_cache, BlockReadCache, ImmutableBytecodeCache, MdbxOpenMode,
+    MdbxThreadPolicy, StateDb, StateDbConfig, StateDbError, StrictSeededStateDbView,
 };

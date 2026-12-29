@@ -35,7 +35,8 @@ pub use exec_types::{FeeRecipientSpec, ProbeProtocol};
 pub use feeds::{
     BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, OpportunitySource,
     OpportunityTask, OrderflowBackpressure, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, PublicMempoolTxPayload, SimulatedCallPayload,
+    OrderflowStreamKind, PublicMempoolTxPayload, SimulatedCallPayload, SourceExecutionProfile,
+    SourceExecutionProfileTable, ALL_OPPORTUNITY_SOURCES,
 };
 pub use hot_pool::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
 pub use recording_facts::{
@@ -473,5 +474,347 @@ mod tests {
         assert_eq!(from_snake.stream_source, "mev-blocker");
         assert_eq!(from_snake.observed_at_ms, 1_798_800_000_002);
         assert_eq!(from_snake.raw_json.as_deref(), Some(r#"{"gas":"0x30d40"}"#));
+    }
+
+    #[test]
+    fn c13_source_execution_profile_defaults_and_env_overrides() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(ALL_OPPORTUNITY_SOURCES.len(), 7);
+        assert_eq!(OpportunitySource::StateStream.env_prefix(), "STATE_STREAM");
+        assert_eq!(OpportunitySource::MevShare.env_prefix(), "MEV_SHARE");
+        assert_eq!(OpportunitySource::Servo.env_prefix(), "SERVO");
+        assert_eq!(OpportunitySource::MevBlocker.env_prefix(), "MEV_BLOCKER");
+        assert_eq!(
+            OpportunitySource::PublicMempool.env_prefix(),
+            "PUBLIC_MEMPOOL"
+        );
+        assert_eq!(OpportunitySource::Claim.env_prefix(), "CLAIM");
+        assert_eq!(OpportunitySource::BlockScan.env_prefix(), "BLOCK_SCAN");
+
+        let table = SourceExecutionProfileTable::default();
+        assert_eq!(table.profiles().len(), 7);
+
+        // Verify exact canonical defaults for all 7 OpportunitySource variants.
+        assert_eq!(
+            table.profile_for(OpportunitySource::StateStream),
+            SourceExecutionProfile {
+                max_hops: 3,
+                eval_budget_ms: 280,
+                r2_budget_ms: 80,
+                enum_budget_ms: 60,
+                r3a_budget_ms: 120,
+                queue_deadline_ms: 0,
+            }
+        );
+        for src in [
+            OpportunitySource::MevShare,
+            OpportunitySource::Servo,
+            OpportunitySource::MevBlocker,
+        ] {
+            assert_eq!(
+                table.profile_for(src),
+                SourceExecutionProfile {
+                    max_hops: 6,
+                    eval_budget_ms: 400,
+                    r2_budget_ms: 120,
+                    enum_budget_ms: 150,
+                    r3a_budget_ms: 150,
+                    queue_deadline_ms: 400,
+                }
+            );
+        }
+        for src in [OpportunitySource::PublicMempool, OpportunitySource::Claim] {
+            assert_eq!(
+                table.profile_for(src),
+                SourceExecutionProfile {
+                    max_hops: 6,
+                    eval_budget_ms: 600,
+                    r2_budget_ms: 150,
+                    enum_budget_ms: 200,
+                    r3a_budget_ms: 250,
+                    queue_deadline_ms: 500,
+                }
+            );
+        }
+        assert_eq!(
+            table.profile_for(OpportunitySource::BlockScan),
+            SourceExecutionProfile {
+                max_hops: 6,
+                eval_budget_ms: 3000,
+                r2_budget_ms: 0,
+                enum_budget_ms: 1500,
+                r3a_budget_ms: 1500,
+                queue_deadline_ms: 0,
+            }
+        );
+
+        // `with_uniform_max_hops` updates all 7 sources while preserving budgets.
+        let uniform = table.clone().with_uniform_max_hops(4);
+        for src in ALL_OPPORTUNITY_SOURCES {
+            assert_eq!(uniform.profile_for(src).max_hops, 4);
+            assert_eq!(
+                uniform.profile_for(src).eval_budget_ms,
+                table.profile_for(src).eval_budget_ms
+            );
+        }
+
+        // `set_profile` updates only the target source.
+        let mut custom = table.clone();
+        let custom_claim = SourceExecutionProfile {
+            max_hops: 5,
+            eval_budget_ms: 700,
+            r2_budget_ms: 0,
+            enum_budget_ms: 300,
+            r3a_budget_ms: 400,
+            queue_deadline_ms: 0,
+        };
+        custom.set_profile(OpportunitySource::Claim, custom_claim);
+        assert_eq!(custom.profile_for(OpportunitySource::Claim), custom_claim);
+        assert_eq!(
+            custom.profile_for(OpportunitySource::StateStream),
+            table.profile_for(OpportunitySource::StateStream)
+        );
+
+        // Valid env overrides across all 6 keys & multiple sources (0 allowed for R2 & queue_deadline).
+        let mut env_table = SourceExecutionProfileTable::default();
+        let env = BTreeMap::from([
+            ("SEARCHER_STATE_STREAM_MAX_HOPS".to_string(), "2".to_string()),
+            (
+                "SEARCHER_STATE_STREAM_EVAL_BUDGET_MS".to_string(),
+                "320".to_string(),
+            ),
+            (
+                "SEARCHER_STATE_STREAM_R2_BUDGET_MS".to_string(),
+                "0".to_string(),
+            ),
+            (
+                "SEARCHER_STATE_STREAM_ENUM_BUDGET_MS".to_string(),
+                "90".to_string(),
+            ),
+            (
+                "SEARCHER_STATE_STREAM_R3A_BUDGET_MS".to_string(),
+                "160".to_string(),
+            ),
+            (
+                "SEARCHER_STATE_STREAM_QUEUE_DEADLINE_MS".to_string(),
+                "150".to_string(),
+            ),
+            (
+                "SEARCHER_MEV_SHARE_QUEUE_DEADLINE_MS".to_string(),
+                "0".to_string(),
+            ),
+            (
+                "SEARCHER_BLOCK_SCAN_MAX_HOPS".to_string(),
+                "6".to_string(),
+            ),
+            (
+                "SEARCHER_UNRELATED_ENV".to_string(),
+                "ignored".to_string(),
+            ),
+        ]);
+        env_table
+            .apply_env_overrides(&env)
+            .expect("valid env overrides must succeed");
+        assert_eq!(
+            env_table.profile_for(OpportunitySource::StateStream),
+            SourceExecutionProfile {
+                max_hops: 2,
+                eval_budget_ms: 320,
+                r2_budget_ms: 0,
+                enum_budget_ms: 90,
+                r3a_budget_ms: 160,
+                queue_deadline_ms: 150,
+            }
+        );
+        assert_eq!(
+            env_table
+                .profile_for(OpportunitySource::MevShare)
+                .queue_deadline_ms,
+            0
+        );
+        assert_eq!(
+            env_table.profile_for(OpportunitySource::BlockScan).max_hops,
+            6
+        );
+
+        // Serde camelCase roundtrip.
+        let json = serde_json::to_string(&env_table).expect("serialize profile table");
+        assert!(json.contains("\"maxHops\""));
+        assert!(json.contains("\"evalBudgetMs\""));
+        assert!(json.contains("\"r2BudgetMs\""));
+        assert!(json.contains("\"enumBudgetMs\""));
+        assert!(json.contains("\"r3aBudgetMs\""));
+        assert!(json.contains("\"queueDeadlineMs\""));
+        let decoded: SourceExecutionProfileTable =
+            serde_json::from_str(&json).expect("deserialize profile table");
+        assert_eq!(decoded, env_table);
+
+        // Strict validation failures MUST error and leave the table untouched (atomic rollback).
+        let snapshot_before = env_table.clone();
+        let invalid_cases = [
+            ("SEARCHER_STATE_STREAM_MAX_HOPS", "1"),
+            ("SEARCHER_STATE_STREAM_MAX_HOPS", "7"),
+            ("SEARCHER_MEV_BLOCKER_EVAL_BUDGET_MS", "0"),
+            ("SEARCHER_SERVO_ENUM_BUDGET_MS", "0"),
+            ("SEARCHER_PUBLIC_MEMPOOL_R3A_BUDGET_MS", "0"),
+            ("SEARCHER_CLAIM_MAX_HOPS", "not-a-num"),
+            ("SEARCHER_BLOCK_SCAN_R2_BUDGET_MS", ""),
+        ];
+        for (bad_key, bad_val) in invalid_cases {
+            let bad_env = BTreeMap::from([
+                // Include a valid override alongside the bad one to verify atomicity.
+                ("SEARCHER_SERVO_MAX_HOPS".to_string(), "3".to_string()),
+                (bad_key.to_string(), bad_val.to_string()),
+            ]);
+            let err = env_table
+                .apply_env_overrides(&bad_env)
+                .expect_err("invalid override must fail closed");
+            assert!(
+                err.contains(bad_key),
+                "error {err:?} should mention offending key {bad_key}"
+            );
+            assert_eq!(
+                env_table, snapshot_before,
+                "failed apply_env_overrides must not partially mutate table"
+            );
+        }
+    }
+
+    #[test]
+    fn c13_quote_overlay_edge_gas_used_cow() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let q = |out: u64| EdgeQuoteEntry {
+            amount_in_raw: U256::from(1_000u64),
+            amount_out_raw: U256::from(out),
+        };
+
+        // Two maps with identical quotes and empty gas shards compare equal.
+        let base_map = BTreeMap::from([
+            ("edge-a".to_string(), q(1_010)),
+            ("edge-b".to_string(), q(1_020)),
+            ("edge-c".to_string(), q(1_030)),
+        ]);
+        let m0 = ShardedQuoteMap::from_btree_map(&base_map);
+        let mut m0_manual = ShardedQuoteMap::new();
+        for (k, &v) in &base_map {
+            m0_manual.insert(k.clone(), v);
+        }
+        assert_eq!(m0.gas_len(), 0);
+        assert_eq!(m0.gas_used("edge-a"), None);
+        assert_eq!(m0, m0_manual);
+
+        // CoW clone + set_gas_used(0) on absent edge is a zero-clone no-op.
+        let mut m1 = m0.clone();
+        m1.set_gas_used("edge-a".into(), 0);
+        assert_eq!(m1.gas_len(), 0);
+        assert_eq!(m0.shared_gas_shard_count(&m1), QUOTE_SHARD_COUNT);
+        assert_eq!(m0, m1);
+
+        // Setting positive gas clones ONLY the single touched gas shard and leaves quote shards 100% shared.
+        m1.set_gas_used("edge-a".into(), 82_500);
+        assert_eq!(m1.gas_len(), 1);
+        assert_eq!(m1.gas_used("edge-a"), Some(82_500));
+        assert_eq!(m0.gas_used("edge-a"), None);
+        assert_eq!(m0.shared_shard_count(&m1), QUOTE_SHARD_COUNT);
+        assert_eq!(m0.shared_gas_shard_count(&m1), QUOTE_SHARD_COUNT - 1);
+        assert_ne!(m0, m1);
+
+        // Setting identical gas value again on a clone is a zero-clone no-op.
+        let mut m1_same = m1.clone();
+        m1_same.set_gas_used("edge-a".into(), 82_500);
+        assert_eq!(m1.shared_gas_shard_count(&m1_same), QUOTE_SHARD_COUNT);
+        assert_eq!(m1, m1_same);
+
+        // insert_with_gas stores positive gas; gas_used == 0 clears prior gas while updating quote.
+        m1.insert_with_gas("edge-d".into(), q(1_040), 210_000);
+        assert_eq!(m1.get("edge-d"), Some(&q(1_040)));
+        assert_eq!(m1.gas_used("edge-d"), Some(210_000));
+        assert_eq!(m1.gas_len(), 2);
+
+        m1.insert_with_gas("edge-d".into(), q(1_045), 0);
+        assert_eq!(m1.get("edge-d"), Some(&q(1_045)));
+        assert_eq!(m1.gas_used("edge-d"), None);
+        assert_eq!(m1.gas_len(), 1);
+
+        // apply_gas_updates: removals run before upserts; untouched gas shards preserve Arc::ptr_eq.
+        let mut m2 = m1.clone();
+        m2.apply_gas_updates(
+            [
+                ("edge-b".to_string(), 95_000),
+                ("edge-c".to_string(), 140_000),
+                ("edge-a".to_string(), 0), // clears edge-a gas
+            ],
+            ["edge-b".to_string(), "edge-missing".to_string()],
+        );
+        assert_eq!(m2.gas_used("edge-a"), None);
+        assert_eq!(m2.gas_used("edge-b"), Some(95_000)); // upsert wins over removal
+        assert_eq!(m2.gas_used("edge-c"), Some(140_000));
+        assert_eq!(m2.gas_len(), 2);
+        assert!(m1.shared_gas_shard_count(&m2) >= QUOTE_SHARD_COUNT - 3);
+        // m1 remains unmodified (CoW isolation).
+        assert_eq!(m1.gas_used("edge-a"), Some(82_500));
+        assert_eq!(m1.gas_used("edge-b"), None);
+
+        // remove_gas_used removes only gas, keeping quote intact.
+        assert_eq!(m2.remove_gas_used("edge-c"), Some(140_000));
+        assert_eq!(m2.remove_gas_used("edge-c"), None);
+        assert!(m2.contains_key("edge-c"));
+        assert_eq!(m2.gas_len(), 1);
+
+        // remove(edge_id) removes BOTH quote and gas entry.
+        assert_eq!(m2.remove("edge-b"), Some(q(1_020)));
+        assert!(!m2.contains_key("edge-b"));
+        assert_eq!(m2.gas_used("edge-b"), None);
+        assert_eq!(m2.gas_len(), 0);
+
+        // apply_delta removes stale gas on removed edges, preserves gas on untouched/restored edges.
+        let mut m3 = m0.clone();
+        m3.set_gas_used("edge-a".into(), 80_000);
+        m3.set_gas_used("edge-b".into(), 90_000);
+        m3.set_gas_used("edge-c".into(), 100_000);
+        let upserts = BTreeMap::from([("edge-b".to_string(), q(2_020))]);
+        let removals = BTreeSet::from(["edge-a".to_string(), "edge-b".to_string()]);
+        let m4 = m3.apply_delta(&upserts, &removals);
+        assert!(!m4.contains_key("edge-a"));
+        assert_eq!(m4.gas_used("edge-a"), None);
+        assert_eq!(m4.get("edge-b"), Some(&q(2_020)));
+        assert_eq!(m4.gas_used("edge-b"), Some(90_000)); // restored in upserts -> gas kept
+        assert_eq!(m4.gas_used("edge-c"), Some(100_000));
+        assert_eq!(m4.gas_len(), 2);
+        assert_eq!(m3.shared_gas_shard_count(&m4), QUOTE_SHARD_COUNT - 1);
+
+        // QuoteOverlay::edge_gas_used delegates to ShardedQuoteMap::gas_used.
+        let overlay = QuoteOverlay {
+            block_number: 26_800_000,
+            block_hash: B256::repeat_byte(0x42),
+            quotes: m4,
+            ..QuoteOverlay::default()
+        };
+        assert_eq!(overlay.edge_gas_used("edge-a"), None);
+        assert_eq!(overlay.edge_gas_used("edge-b"), Some(90_000));
+        assert_eq!(overlay.edge_gas_used("edge-c"), Some(100_000));
+
+        // C13-1 CausalStageTelemetry serde backward & forward compatibility for 0x16 packing fields.
+        let legacy: CausalStageTelemetry =
+            serde_json::from_str(r#"{"enumMaxHopDone":3,"r3aEntered":true}"#)
+                .expect("legacy CausalStageTelemetry JSON must deserialize");
+        assert_eq!(legacy.packed_cycles, 0);
+        assert_eq!(legacy.winner_kind, None);
+        let legacy_json = serde_json::to_string(&legacy).expect("serialize default winner_kind");
+        assert!(!legacy_json.contains("winnerKind"));
+
+        let packed = CausalStageTelemetry {
+            packed_cycles: 3,
+            winner_kind: Some("packed_0x16".to_string()),
+            ..CausalStageTelemetry::default()
+        };
+        let packed_json = serde_json::to_string(&packed).expect("serialize packed telemetry");
+        assert!(packed_json.contains("\"packedCycles\":3"));
+        assert!(packed_json.contains("\"winnerKind\":\"packed_0x16\""));
+        let packed_back: CausalStageTelemetry =
+            serde_json::from_str(&packed_json).expect("deserialize packed telemetry");
+        assert_eq!(packed_back, packed);
     }
 }

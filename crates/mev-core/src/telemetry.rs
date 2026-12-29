@@ -4005,6 +4005,7 @@ mod tests {
             enum_max_hop_done: 6,
             r3a_max_hop_done: 6,
             r3a_entered: true,
+            ..CausalStageTelemetry::default()
         };
         let rec_b = FrameCompletionRecord {
             trace_id: 502,
@@ -4293,6 +4294,7 @@ mod tests {
                 enum_max_hop_done: 6,
                 r3a_max_hop_done: 6,
                 r3a_entered: true,
+                ..CausalStageTelemetry::default()
             };
             let shadow = StateStreamShadowRecord {
                 ts: format_utc_iso8601_ms(rec_ms as i64),

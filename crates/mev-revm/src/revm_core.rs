@@ -73,8 +73,9 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(test)]
 use crate::state_db::{MdbxOpenMode, StateDbConfig};
 use crate::state_db::{
-    global_immutable_bytecode_cache, BlockPrestateUnwind, BlockReadCache, L0Overlay, MdbxBatchTx,
-    PreAccountPatch, StateDb, StateDbError, StateDbView, VerifiedReadMode,
+    bytecode_has_env_sensitive_opcode, global_immutable_bytecode_cache, BlockPrestateUnwind,
+    BlockReadCache, L0Overlay, MdbxBatchTx, PreAccountPatch, StateDb, StateDbError, StateDbView,
+    VerifiedReadMode,
 };
 use crate::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use crate::revm_types::{
@@ -1372,14 +1373,15 @@ impl ProbeWitnessEntry {
     }
 }
 
-/// Detailed probe outcome preserving `touched_accounts` and `revert_witness_eligible`
-/// alongside the backward-compatible `WireMdbxDirtyEdgeOutcome`.
+/// Detailed probe outcome preserving `touched_accounts`, `revert_witness_eligible`, and
+/// `env_sensitive_code_touched` alongside the backward-compatible `WireMdbxDirtyEdgeOutcome`.
 #[derive(Debug, Clone)]
 pub struct DirtyEdgeDetailedOutcome {
     pub wire: WireMdbxDirtyEdgeOutcome,
     pub touched_accounts: Vec<Address>,
     pub any_non_harness_basic_read: bool,
     pub revert_witness_eligible: bool,
+    pub env_sensitive_code_touched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2068,6 +2070,8 @@ pub struct DirtyEdgeProbeOutcomeOut {
     pub unwitnessed_account_read: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revert_witness_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_sensitive_code_touched: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5182,6 +5186,72 @@ fn build_dirty_reusable_evm<'a, DB: Database>(
         .with_db(db)
         .with_chain(R3aCancelState::new(cancel_flag))
         .build_mainnet()
+}
+
+#[inline]
+fn is_precompile_address(addr: Address) -> bool {
+    addr <= Address::with_last_byte(0xff)
+}
+
+/// Checks whether any non-harness, non-precompile contract whose bytecode was loaded into
+/// `cache_db` during the just-finished edge execution contains an executable `PREVRANDAO` (`0x44`)
+/// or `GASPRICE` (`0x3a`) opcode (`C13-1`).
+///
+/// Zero EVM Inspector, zero extra MDBX reads, O(1) lookup via `ImmutableBytecodeCache` with
+/// fallback to `bytecode_has_env_sensitive_opcode` for inline override / uncached bytecode.
+fn cache_db_touched_env_sensitive_code<DB>(
+    cache_db: &CacheDB<DB>,
+    edge: &WireMdbxDirtyEdgeInput,
+    batch_harness_addrs: &[Address],
+) -> bool {
+    let global_bc = global_immutable_bytecode_cache();
+    for (&addr, db_account) in &cache_db.cache.accounts {
+        if addr == edge.from
+            || addr == edge.to
+            || edge.recorder == Some(addr)
+            || batch_harness_addrs.contains(&addr)
+            || is_precompile_address(addr)
+        {
+            continue;
+        }
+        if matches!(
+            db_account.account_state,
+            revm::database::AccountState::NotExisting
+        ) {
+            continue;
+        }
+        let info = &db_account.info;
+        let code_hash = info.code_hash;
+        if let Some(ref inline_code) = info.code {
+            if inline_code.is_empty() {
+                continue;
+            }
+            if code_hash != KECCAK_EMPTY && code_hash != B256::ZERO {
+                if let Some(flag) = global_bc.get_env_sensitive(&code_hash) {
+                    if flag {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if bytecode_has_env_sensitive_opcode(inline_code.original_byte_slice()) {
+                return true;
+            }
+            continue;
+        }
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            continue;
+        }
+        if let Some(loaded_code) = cache_db.cache.contracts.get(&code_hash) {
+            let env_sensitive = global_bc
+                .get_env_sensitive(&code_hash)
+                .unwrap_or_else(|| bytecode_has_env_sensitive_opcode(loaded_code.original_byte_slice()));
+            if env_sensitive {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Executes one R2 dirty-edge probe on a worker-local reusable `DirtyEvm<CacheDB<DB>>` (`C11`/`C12.2B`):
@@ -11915,6 +11985,7 @@ impl RevmCoreInner {
                         unwitnessed_account_read: r.unwitnessed_account_read.then_some(true),
                         revert_witness_eligible: (can_emit_witness && det.revert_witness_eligible)
                             .then_some(true),
+                        env_sensitive_code_touched: r.env_sensitive_code_touched,
                     }
                 })
                 .collect(),
@@ -12581,10 +12652,12 @@ impl RevmCoreInner {
                     touched_accounts: Vec::new(),
                     unwitnessed_account_read: true,
                     revert_witness_eligible: false,
+                    env_sensitive_code_touched: false,
                 },
                 touched_accounts: Vec::new(),
                 any_non_harness_basic_read: false,
                 revert_witness_eligible: false,
+                env_sensitive_code_touched: false,
             }
         }
 
@@ -12822,6 +12895,12 @@ impl RevmCoreInner {
                                                 None
                                             }
                                             Ok(exec_result) => {
+                                                let env_sensitive_code_touched =
+                                                    cache_db_touched_env_sensitive_code(
+                                                        &evm.ctx.journaled_state.database,
+                                                        edge,
+                                                        harness_w.as_slice(),
+                                                    );
                                                 let gas_used = exec_result.tx_gas_used();
                                                 Some(match &exec_result {
                                                     ExecutionResult::Success { output, .. } => {
@@ -12874,10 +12953,12 @@ impl RevmCoreInner {
                                                                 touched_accounts: wire_touched,
                                                                 unwitnessed_account_read,
                                                                 revert_witness_eligible: false,
+                                                                env_sensitive_code_touched,
                                                             },
                                                             touched_accounts,
                                                             any_non_harness_basic_read,
                                                             revert_witness_eligible: false,
+                                                            env_sensitive_code_touched,
                                                         }
                                                     }
                                                     ExecutionResult::Revert { output, .. } => {
@@ -12941,10 +13022,12 @@ impl RevmCoreInner {
                                                                 touched_accounts: wire_touched,
                                                                 unwitnessed_account_read,
                                                                 revert_witness_eligible,
+                                                                env_sensitive_code_touched,
                                                             },
                                                             touched_accounts,
                                                             any_non_harness_basic_read,
                                                             revert_witness_eligible,
+                                                            env_sensitive_code_touched,
                                                         }
                                                     }
                                                     ExecutionResult::Halt { reason, .. } => {
@@ -12962,10 +13045,12 @@ impl RevmCoreInner {
                                                                 touched_accounts: Vec::new(),
                                                                 unwitnessed_account_read: true,
                                                                 revert_witness_eligible: false,
+                                                                env_sensitive_code_touched,
                                                             },
                                                             touched_accounts: Vec::new(),
                                                             any_non_harness_basic_read: true,
                                                             revert_witness_eligible: false,
+                                                            env_sensitive_code_touched,
                                                         }
                                                     }
                                                 })
@@ -27040,5 +27125,450 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c13_dirty_evm_flags_env_sensitive_contract() {
+        let parent_hash = B256::repeat_byte(0xc1);
+        let parent_number = 26_733_500u64;
+        let owner = Address::repeat_byte(0x11);
+        let harness = Address::repeat_byte(0x22);
+        let clean_pool = Address::repeat_byte(0x33);
+        let prevrandao_hook = Address::repeat_byte(0x44);
+        let gasprice_hook = Address::repeat_byte(0x55);
+        let env_revert_hook = Address::repeat_byte(0x66);
+        let env_check_clean = Address::repeat_byte(0x77);
+        let inline_env_contract = Address::repeat_byte(0x88);
+        let recorder_addr = Address::repeat_byte(0x99);
+
+        // Harness contract deliberately executes GASPRICE (0x3a) and PREVRANDAO (0x44) itself
+        // before CALLing the target address in calldata[0..32] and returning/reverting its output.
+        // Proves harness addresses (`from`, `to`, `recorder`, `harness_addresses`) NEVER false-positive!
+        let harness_code: Vec<u8> = vec![
+            0x3a, 0x50, // GASPRICE; POP
+            0x44, 0x50, // PREVRANDAO; POP
+            0x60, 0x00, // retSize = 0
+            0x60, 0x00, // retOffset = 0
+            0x60, 0x00, // argsSize = 0
+            0x60, 0x00, // argsOffset = 0
+            0x60, 0x00, // value = 0
+            0x60, 0x00, 0x35, // CALLDATALOAD(0) -> target addr
+            0x5a, // GAS
+            0xf1, // CALL
+            0x3d, 0x60, 0x00, 0x60, 0x00, 0x3e, // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+            0x60, 0x20, 0x57, // PUSH1 0x20; JUMPI
+            0x3d, 0x60, 0x00, 0xfd, // REVERT(0, RETURNDATASIZE)
+            0x5b, // JUMPDEST (0x20)
+            0x3d, 0x60, 0x00, 0xf3, // RETURN(0, RETURNDATASIZE)
+        ];
+
+        // Clean pool: uses TIMESTAMP (0x42), NUMBER (0x43), GAS (0x5a), plus PUSH1 0x44 & PUSH1 0x3a
+        // immediates, and returns SLOAD(0). Must NOT flag `env_sensitive_code_touched`!
+        let clean_pool_code: Vec<u8> = vec![
+            0x42, 0x50, // TIMESTAMP; POP
+            0x43, 0x50, // NUMBER; POP
+            0x5a, 0x50, // GAS; POP
+            0x60, 0x44, 0x50, // PUSH1 0x44; POP
+            0x60, 0x3a, 0x50, // PUSH1 0x3a; POP
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ];
+
+        // PREVRANDAO hook: returns exact `block.prevrandao`.
+        let prevrandao_code: Vec<u8> = vec![
+            0x44, // PREVRANDAO
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ];
+
+        // GASPRICE hook: returns exact `tx.gasprice`.
+        let gasprice_code: Vec<u8> = vec![
+            0x3a, // GASPRICE
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ];
+
+        // Reverting anti-sim hook: reads PREVRANDAO then reverts.
+        let env_revert_code: Vec<u8> = vec![
+            0x44, 0x50, // PREVRANDAO; POP
+            0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT(0, 0)
+        ];
+
+        // Clean env-check contract: returns [BASEFEE, TIMESTAMP, NUMBER, ORIGIN] (128 bytes).
+        let env_check_code: Vec<u8> = vec![
+            0x48, 0x60, 0x00, 0x52, // BASEFEE -> mem[0x00]
+            0x42, 0x60, 0x20, 0x52, // TIMESTAMP -> mem[0x20]
+            0x43, 0x60, 0x40, 0x52, // NUMBER -> mem[0x40]
+            0x32, 0x60, 0x60, 0x52, // ORIGIN -> mem[0x60]
+            0x60, 0x80, 0x60, 0x00, 0xf3, // RETURN(0, 128)
+        ];
+
+        // Counterfactual recorder with PREVRANDAO+GASPRICE (must NOT false-positive as harness!).
+        let recorder_code: Vec<u8> = vec![0x44, 0x50, 0x3a, 0x50, 0x00];
+
+        let mk_bc = |raw: &[u8]| -> (B256, Bytecode) {
+            let bc = Bytecode::new_raw_checked(Bytes::copy_from_slice(raw)).unwrap();
+            let h = bc.hash_slow();
+            (h, bc)
+        };
+        let (h_harness, bc_harness) = mk_bc(&harness_code);
+        let (h_clean, bc_clean) = mk_bc(&clean_pool_code);
+        let (h_prev, bc_prev) = mk_bc(&prevrandao_code);
+        let (h_gp, bc_gp) = mk_bc(&gasprice_code);
+        let (h_rev, bc_rev) = mk_bc(&env_revert_code);
+        let (h_envchk, bc_envchk) = mk_bc(&env_check_code);
+
+        let db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        db.seed_verified_block_state(
+            parent_number,
+            parent_hash,
+            vec![
+                (
+                    owner,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    harness,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_harness,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    clean_pool,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_clean,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    prevrandao_hook,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_prev,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    gasprice_hook,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_gp,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    env_revert_hook,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_rev,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    env_check_clean,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: h_envchk,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![((clean_pool, U256::ZERO), U256::from(0xdeadbeefu64))],
+            vec![
+                (h_harness, bc_harness),
+                (h_clean, bc_clean),
+                (h_prev, bc_prev),
+                (h_gp, bc_gp),
+                (h_rev, bc_rev),
+                (h_envchk, bc_envchk),
+            ],
+            &[(parent_number, parent_hash)],
+        );
+
+        let core = RevmCoreInner::new(db, 2).unwrap();
+        core.register_code_bundle_inproc(
+            "c13_env_recorder",
+            &format!("0x{}", hex::encode(&recorder_code)),
+        )
+        .unwrap();
+
+        let encode_target = |addr: Address| -> Bytes {
+            let mut buf = [0u8; 32];
+            buf[12..32].copy_from_slice(addr.as_slice());
+            Bytes::copy_from_slice(&buf)
+        };
+
+        let expected_prevrandao = B256::repeat_byte(0xab);
+        let expected_basefee = 433_000_000u64;
+        let expected_gas_price = 1_234_567_890u64;
+        let expected_timestamp = 1_767_800_012u64;
+        let expected_number = parent_number + 1;
+
+        let target_env = WireTargetEnv {
+            number: expected_number,
+            timestamp: expected_timestamp,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: expected_basefee,
+            fee_recipient: Address::repeat_byte(0xfe),
+            prevrandao: Some(expected_prevrandao),
+            excess_blob_gas: 0,
+        };
+
+        let build_edges = || -> Vec<WireMdbxDirtyEdgeInput> {
+            vec![
+                WireMdbxDirtyEdgeInput {
+                    id: Some("clean-pool".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(clean_pool),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: Some(recorder_addr),
+                    recorder_code_bundle_id: Some(WireBundleId::Text(
+                        "c13_env_recorder".to_string(),
+                    )),
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("prevrandao-hook".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(prevrandao_hook),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("gasprice-hook".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(gasprice_hook),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("env-revert-hook".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(env_revert_hook),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("env-check-clean".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(env_check_clean),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("inline-override-gasprice".to_string()),
+                    from: owner,
+                    to: harness,
+                    data: encode_target(inline_env_contract),
+                    value: U256::ZERO,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![WireMdbxAccountOverride {
+                        address: inline_env_contract,
+                        balance: Some(U256::ZERO),
+                        nonce: Some(1),
+                        inline_code: Some(gasprice_code.clone()),
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: Vec::new(),
+                    }],
+                },
+            ]
+        };
+
+        // Test BOTH witnessed (`skip_witness = false`) and bulk (`skip_witness = true`) paths!
+        for skip_witness in [false, true] {
+            let req = WireMdbxDirtyEdgeReq {
+                chain_id: 1,
+                parent_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: Vec::new(),
+                default_recorder_code_bundle_id: None,
+                harness_addresses: vec![owner, harness, recorder_addr],
+                edges: build_edges(),
+                max_threads: Some(2),
+                deadline_ms_from_now: Some(5_000),
+                skip_witness,
+                touched_accounts_aware: true,
+            };
+            let resp = core.run_dirty_edges_inproc(&req, true).unwrap();
+            assert!(resp.ok, "skip_witness={skip_witness} batch must succeed");
+            assert_eq!(resp.results.len(), 6);
+
+            // 0: clean-pool (despite env-sensitive harness + recorder!) -> false
+            let r_clean = &resp.results[0];
+            assert!(r_clean.wire.ok && r_clean.wire.status_ok);
+            assert_eq!(
+                U256::from_be_slice(&r_clean.wire.return_data),
+                U256::from(0xdeadbeefu64)
+            );
+            assert!(
+                !r_clean.env_sensitive_code_touched && !r_clean.wire.env_sensitive_code_touched,
+                "clean pool with env-sensitive harness/recorder must NOT false-positive (skip_witness={skip_witness})"
+            );
+
+            // 1: prevrandao-hook -> true AND exact caller-supplied prevrandao returned
+            let r_prev = &resp.results[1];
+            assert!(r_prev.wire.ok && r_prev.wire.status_ok);
+            assert_eq!(r_prev.wire.return_data.as_ref(), expected_prevrandao.as_slice());
+            assert!(r_prev.env_sensitive_code_touched && r_prev.wire.env_sensitive_code_touched);
+
+            // 2: gasprice-hook -> true AND exact caller-supplied explicit gas_price returned
+            let r_gp = &resp.results[2];
+            assert!(r_gp.wire.ok && r_gp.wire.status_ok);
+            assert_eq!(
+                U256::from_be_slice(&r_gp.wire.return_data),
+                U256::from(expected_gas_price)
+            );
+            assert!(r_gp.env_sensitive_code_touched && r_gp.wire.env_sensitive_code_touched);
+
+            // 3: env-revert-hook -> reverts, STILL flagged true!
+            let r_rev = &resp.results[3];
+            assert!(r_rev.wire.ok && !r_rev.wire.status_ok);
+            assert!(r_rev.env_sensitive_code_touched && r_rev.wire.env_sensitive_code_touched);
+
+            // 4: env-check-clean -> false AND exact base_fee/timestamp/number/from verified
+            let r_chk = &resp.results[4];
+            assert!(r_chk.wire.ok && r_chk.wire.status_ok);
+            assert!(!r_chk.env_sensitive_code_touched && !r_chk.wire.env_sensitive_code_touched);
+            assert_eq!(r_chk.wire.return_data.len(), 128);
+            assert_eq!(
+                U256::from_be_slice(&r_chk.wire.return_data[0..32]),
+                U256::from(expected_basefee)
+            );
+            assert_eq!(
+                U256::from_be_slice(&r_chk.wire.return_data[32..64]),
+                U256::from(expected_timestamp)
+            );
+            assert_eq!(
+                U256::from_be_slice(&r_chk.wire.return_data[64..96]),
+                U256::from(expected_number)
+            );
+            assert_eq!(
+                Address::from_slice(&r_chk.wire.return_data[108..128]),
+                owner
+            );
+
+            // 5: inline-override-gasprice -> true AND exact caller gas_price returned
+            let r_inline = &resp.results[5];
+            assert!(r_inline.wire.ok && r_inline.wire.status_ok);
+            assert_eq!(
+                U256::from_be_slice(&r_inline.wire.return_data),
+                U256::from(expected_gas_price)
+            );
+            assert!(
+                r_inline.env_sensitive_code_touched && r_inline.wire.env_sensitive_code_touched
+            );
+        }
+
+        // Verify JSON `DirtyEdgeProbeOutcomeOut` omits false and emits true.
+        let json_req = DirtyEdgeBatchRequest {
+            chain_id: 1,
+            parent_hash: format!("{parent_hash:#x}"),
+            target_env: TargetBlockEnvInput {
+                number: expected_number,
+                timestamp: expected_timestamp,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: expected_basefee,
+                fee_recipient: format!("{:#x}", Address::repeat_byte(0xfe)),
+                prevrandao: Some(format!("{expected_prevrandao:#x}")),
+                excess_blob_gas: 0,
+                blob_base_fee: None,
+            },
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: Vec::new(),
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![format!("{owner:#x}"), format!("{harness:#x}")],
+            edges: vec![
+                DirtyEdgeProbeInput {
+                    id: "json-clean".to_string(),
+                    from: format!("{owner:#x}"),
+                    to: format!("{harness:#x}"),
+                    data: format!("0x{}", hex::encode(encode_target(clean_pool))),
+                    value: None,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                DirtyEdgeProbeInput {
+                    id: "json-prevrandao".to_string(),
+                    from: format!("{owner:#x}"),
+                    to: format!("{harness:#x}"),
+                    data: format!("0x{}", hex::encode(encode_target(prevrandao_hook))),
+                    value: None,
+                    gas_limit: 3_500_000,
+                    gas_price: Some(expected_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+            ],
+            max_threads: Some(2),
+            deadline_ms_from_now: Some(5_000),
+            skip_witness: Some(false),
+            touched_accounts_aware: Some(true),
+        };
+        let json_resp = core.price_dirty_edges_parallel(&json_req).unwrap();
+        assert!(json_resp.ok && json_resp.results.len() == 2);
+        assert!(!json_resp.results[0].env_sensitive_code_touched);
+        assert!(json_resp.results[1].env_sensitive_code_touched);
+        let clean_val = serde_json::to_value(&json_resp.results[0]).unwrap();
+        let env_val = serde_json::to_value(&json_resp.results[1]).unwrap();
+        assert!(clean_val.get("envSensitiveCodeTouched").is_none());
+        assert_eq!(
+            env_val.get("envSensitiveCodeTouched").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }

@@ -539,6 +539,12 @@ pub struct CausalStageTelemetry {
     pub r3a_max_hop_done: u8,
     #[serde(default)]
     pub r3a_entered: bool,
+
+    // C13-1: `0x16` multi-cycle packing telemetry
+    #[serde(default)]
+    pub packed_cycles: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_kind: Option<String>,
 }
 
 /// Point 1 (`C12.1`): 7-segment block cutover timing record.

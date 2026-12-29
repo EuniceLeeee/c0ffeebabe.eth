@@ -1902,6 +1902,154 @@ where
     best.map(|(eid, _, _)| eid)
 }
 
+/// Conservative fallback gas estimate assigned to an unmeasured (`gas_used == 0`) profit-tail
+/// candidate whenever at least one valid candidate has a measured gas cost (`gas_used > 0`),
+/// preventing missing gas telemetry from masquerading as "free gas" against measured low-gas
+/// pools (`C13-1`).
+pub const DEFAULT_UNMEASURED_TAIL_GAS_USED: u64 = 150_000;
+
+#[inline]
+fn signed_sub_u512(lhs: U512, rhs: U512) -> (bool, U512) {
+    if lhs >= rhs {
+        (true, lhs - rhs)
+    } else {
+        (false, rhs - lhs)
+    }
+}
+
+#[inline]
+fn cmp_signed_u512(a: (bool, U512), b: (bool, U512)) -> std::cmp::Ordering {
+    match (a.0, b.0) {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (true, true) => a.1.cmp(&b.1),
+        (false, false) => b.1.cmp(&a.1),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawTailCandidate<'a> {
+    eid: &'a str,
+    ai: U256,
+    ao: U256,
+}
+
+#[derive(Clone, Copy)]
+struct NetTailCandidate<'a> {
+    eid: &'a str,
+    ai: U256,
+    ao: U256,
+    net_non_neg: bool,
+    net_abs: U512,
+}
+
+#[inline]
+fn cmp_raw_tail_candidate(a: RawTailCandidate<'_>, b: RawTailCandidate<'_>) -> std::cmp::Ordering {
+    compare_quote_rate_u256_exact(a.ai, a.ao, b.ai, b.ao)
+        .then_with(|| a.ai.cmp(&b.ai))
+        .then_with(|| b.eid.cmp(a.eid))
+}
+
+#[inline]
+fn cmp_net_tail_candidate(a: NetTailCandidate<'_>, b: NetTailCandidate<'_>) -> std::cmp::Ordering {
+    cmp_signed_u512((a.net_non_neg, a.net_abs), (b.net_non_neg, b.net_abs))
+        .then_with(|| compare_quote_rate_u256_exact(a.ai, a.ao, b.ai, b.ao))
+        .then_with(|| a.ai.cmp(&b.ai))
+        .then_with(|| b.eid.cmp(a.eid))
+}
+
+/// Zero-allocation pure-math `U256`/`U512` net-output-minus-gas profit-tail selector (`C13-1`).
+///
+/// Ranks candidate profit-tail legs `(edge_id, amount_in_raw, amount_out_weth_raw, gas_used)`
+/// purely by exact integer math with zero protocol/hook filtering and zero floating-point drift:
+///
+/// 1. Any candidate with `amount_in_raw == 0` or `amount_out_weth_raw == 0` is ignored.
+/// 2. When `ref_profit_flash_raw == 0` or `next_base_fee_wei == 0`, or when **all** valid
+///    candidates have `gas_used == 0`, smoothly degrades to exact `ao / ai` comparison in `U512`,
+///    tie-breaking by larger quoted `amount_in_raw` then lexicographically smallest `edge_id`
+///    (matching [`select_best_profit_tail_edge_u256`]).
+/// 3. Otherwise (positive `ref_profit_flash_raw`, positive `next_base_fee_wei`, and at least one
+///    valid candidate with `gas_used > 0`), maximizes exact signed net WETH output in `U512`:
+///    - `expected_weth_out = (U512::from(ref_profit_flash_raw) * U512::from(ao)) / U512::from(ai)`
+///    - `effective_gas = if gas_used == 0 { DEFAULT_UNMEASURED_TAIL_GAS_USED } else { gas_used }`
+///    - `tail_gas_cost_wei = U512::from(effective_gas) * U512::from(next_base_fee_wei)`
+///    - `signed_net = expected_weth_out - tail_gas_cost_wei`
+///
+///    Unmeasured (`gas_used == 0`) candidates therefore receive the conservative fallback
+///    [`DEFAULT_UNMEASURED_TAIL_GAS_USED`] (`150_000`) when compared against measured
+///    (`gas_used > 0`) candidates so missing gas measurements cannot unfairly beat measured
+///    low-gas pools as "free gas". Exact net-output ties break by higher `ao / ai` in `U512`,
+///    then larger quoted `amount_in_raw`, then lexicographically smallest `edge_id` (100%
+///    deterministic regardless of input iteration order, single-pass, zero heap allocation).
+pub fn select_best_profit_tail_edge_net_u256<'a, I>(
+    candidates: I,
+    ref_profit_flash_raw: U256,
+    next_base_fee_wei: u128,
+) -> Option<&'a str>
+where
+    I: IntoIterator<Item = (&'a str, U256, U256, u64)>,
+{
+    let raw_only = ref_profit_flash_raw.is_zero() || next_base_fee_wei == 0;
+    let ref_u512 = U512::from(ref_profit_flash_raw);
+    let base_fee_u512 = U512::from(next_base_fee_wei);
+
+    let mut best_raw: Option<RawTailCandidate<'a>> = None;
+    let mut best_net: Option<NetTailCandidate<'a>> = None;
+    let mut has_measured_gas = false;
+
+    for (eid, ai, ao, gas_used) in candidates {
+        if ai.is_zero() || ao.is_zero() {
+            continue;
+        }
+        let raw_cand = RawTailCandidate { eid, ai, ao };
+        if raw_only {
+            if best_raw.is_none_or(|prev| {
+                cmp_raw_tail_candidate(raw_cand, prev) == std::cmp::Ordering::Greater
+            }) {
+                best_raw = Some(raw_cand);
+            }
+            continue;
+        }
+
+        if gas_used > 0 {
+            has_measured_gas = true;
+        } else if !has_measured_gas
+            && best_raw.is_none_or(|prev| {
+                cmp_raw_tail_candidate(raw_cand, prev) == std::cmp::Ordering::Greater
+            })
+        {
+            best_raw = Some(raw_cand);
+        }
+
+        let effective_gas = if gas_used == 0 {
+            DEFAULT_UNMEASURED_TAIL_GAS_USED
+        } else {
+            gas_used
+        };
+        let expected_weth_out = (ref_u512 * U512::from(ao)) / U512::from(ai);
+        let tail_gas_cost_wei = U512::from(effective_gas) * base_fee_u512;
+        let (net_non_neg, net_abs) = signed_sub_u512(expected_weth_out, tail_gas_cost_wei);
+        let net_cand = NetTailCandidate {
+            eid,
+            ai,
+            ao,
+            net_non_neg,
+            net_abs,
+        };
+        if best_net.is_none_or(|prev| {
+            cmp_net_tail_candidate(net_cand, prev) == std::cmp::Ordering::Greater
+        }) {
+            best_net = Some(net_cand);
+        }
+    }
+
+    if !raw_only && has_measured_gas {
+        best_net.map(|c| c.eid)
+    } else {
+        best_raw.map(|c| c.eid)
+    }
+}
+
 /// Deterministic SHA-256 fingerprint of a compiled leg sequence for cache keying.
 pub fn hash_runtime_legs(legs: &[CompiledExecutionLeg], profit_tail_hex: Option<&str>) -> String {
     let mut h = Sha256::new();
@@ -2073,6 +2221,316 @@ mod tests {
                 ("tail_deep", U256::from(1_000u64), U256::from(500u64)),
             ]),
             Some("tail_deep")
+        );
+    }
+
+    #[test]
+    fn c13_profit_tail_net_output_beats_high_rate_high_gas_pool() {
+        // Realistic USDC (6 decimals) -> WETH (18 decimals) quote at ~$2,500/ETH:
+        // Probe input = 1,000 USDC (1_000_000_000 raw units).
+        // Pool B (low gas, 80_000 gas): 0.40000 WETH per 1,000 USDC.
+        // Pool A (high gas, 280_000 gas): +0.02% better raw rate = 0.40008 WETH per 1,000 USDC.
+        let quote_in_1k_usdc = U256::from(1_000_000_000u64);
+        let pool_a_out = U256::from(400_080_000_000_000_000u128);
+        let pool_b_out = U256::from(400_000_000_000_000_000u128);
+        let base_fee_1_gwei: u128 = 1_000_000_000;
+
+        let pool_a = ("pool_a_high_rate_high_gas", quote_in_1k_usdc, pool_a_out, 280_000u64);
+        let pool_b = ("pool_b_low_gas", quote_in_1k_usdc, pool_b_out, 80_000u64);
+
+        // 1) $5 USDC profit (5_000_000 raw USDC) at 1 gwei:
+        //    Pool A: expected 0.0020004 WETH - 0.00028 WETH gas = 0.0017204 WETH
+        //    Pool B: expected 0.0020000 WETH - 0.00008 WETH gas = 0.0019200 WETH
+        //    Pool B wins strictly regardless of input iteration order!
+        let ref_profit_5_usdc = U256::from(5_000_000u64);
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256([pool_a, pool_b], ref_profit_5_usdc, base_fee_1_gwei),
+            Some("pool_b_low_gas")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256([pool_b, pool_a], ref_profit_5_usdc, base_fee_1_gwei),
+            Some("pool_b_low_gas")
+        );
+
+        // 2) Whale $50,000 USDC profit (50_000_000_000 raw USDC) at 1 gwei:
+        //    +0.02% rate delta = +0.004 WETH >> 0.0002 WETH gas delta -> Pool A wins!
+        let ref_profit_50k_usdc = U256::from(50_000_000_000u64);
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [pool_a, pool_b],
+                ref_profit_50k_usdc,
+                base_fee_1_gwei,
+            ),
+            Some("pool_a_high_rate_high_gas")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [pool_b, pool_a],
+                ref_profit_50k_usdc,
+                base_fee_1_gwei,
+            ),
+            Some("pool_a_high_rate_high_gas")
+        );
+
+        // 3) Unmeasured gas_used=0 edge must NOT unfairly beat measured 80_000-gas Pool B as
+        //    "free gas": it receives DEFAULT_UNMEASURED_TAIL_GAS_USED (150_000 gas -> 0.00015 WETH
+        //    at 1 gwei, net 0.0018504 WETH < Pool B net 0.0019200 WETH), even when placed first
+        //    with a lexicographically smaller edge_id and +0.02% higher raw rate!
+        let pool_unmeasured = ("pool_0_unmeasured", quote_in_1k_usdc, pool_a_out, 0u64);
+        for perm in [
+            [pool_unmeasured, pool_b, pool_a],
+            [pool_b, pool_unmeasured, pool_a],
+            [pool_a, pool_unmeasured, pool_b],
+            [pool_a, pool_b, pool_unmeasured],
+        ] {
+            assert_eq!(
+                select_best_profit_tail_edge_net_u256(perm, ref_profit_5_usdc, base_fee_1_gwei),
+                Some("pool_b_low_gas")
+            );
+        }
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [pool_unmeasured, pool_b],
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            Some("pool_b_low_gas")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [pool_b, pool_unmeasured],
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            Some("pool_b_low_gas")
+        );
+    }
+
+    #[test]
+    fn c13_profit_tail_zero_gas_falls_back_to_raw_rate() {
+        let base_fee_1_gwei: u128 = 1_000_000_000;
+        let ref_profit_5_usdc = U256::from(5_000_000u64);
+
+        let in_a = U256::from(100_000_000u64);
+        let out_a = U256::from(50_000_000_000_000_000u128); // 0.0005 WETH/USDC (higher rate)
+        let in_b = U256::from(10_000_000_000u64);
+        let out_b = U256::from(4_000_000_000_000_000_000u128); // 0.0004 WETH/USDC (lower rate, larger raw out)
+
+        let raw_expected = select_best_profit_tail_edge_u256([
+            ("tail_b", in_b, out_b),
+            ("tail_a", in_a, out_a),
+        ]);
+        assert_eq!(raw_expected, Some("tail_a"));
+
+        // 1) All valid candidates have gas_used == 0 -> smoothly falls back to raw rate,
+        //    even if an ignored zero-input/zero-output candidate carries gas_used > 0!
+        let zero_gas_cands = [
+            ("ignored_zero_in", U256::ZERO, out_b, 80_000u64),
+            ("ignored_zero_out", in_b, U256::ZERO, 80_000u64),
+            ("tail_b", in_b, out_b, 0u64),
+            ("tail_a", in_a, out_a, 0u64),
+        ];
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                zero_gas_cands,
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            raw_expected
+        );
+
+        // 2) next_base_fee_wei == 0 -> matches select_best_profit_tail_edge_u256 even with high gas!
+        let mixed_gas_cands = [
+            ("tail_b", in_b, out_b, 80_000u64),
+            ("tail_a", in_a, out_a, 500_000u64),
+        ];
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(mixed_gas_cands, ref_profit_5_usdc, 0),
+            raw_expected
+        );
+
+        // 3) ref_profit_flash_raw == 0 -> matches select_best_profit_tail_edge_u256!
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(mixed_gas_cands, U256::ZERO, base_fee_1_gwei),
+            raw_expected
+        );
+
+        // 4) Equal-rate fallback parity with select_best_profit_tail_edge_u256 (deeper ai then lexicographical edge_id):
+        let equal_rate_raw = select_best_profit_tail_edge_u256([
+            ("a_small", U256::from(100u64), U256::from(50u64)),
+            ("z_deep", U256::from(1_000u64), U256::from(500u64)),
+        ]);
+        assert_eq!(equal_rate_raw, Some("z_deep"));
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [
+                    ("a_small", U256::from(100u64), U256::from(50u64), 0u64),
+                    ("z_deep", U256::from(1_000u64), U256::from(500u64), 0u64),
+                ],
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            equal_rate_raw
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [
+                    ("tail_z", U256::from(1_000u64), U256::from(500u64), 0u64),
+                    ("tail_a", U256::from(1_000u64), U256::from(500u64), 0u64),
+                ],
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            Some("tail_a")
+        );
+
+        // 5) Empty / all-invalid returns None:
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [
+                    ("zero_in", U256::ZERO, U256::from(1u64), 80_000u64),
+                    ("zero_out", U256::from(1u64), U256::ZERO, 80_000u64),
+                ],
+                ref_profit_5_usdc,
+                base_fee_1_gwei,
+            ),
+            None
+        );
+
+        // 6) Negative net outputs: least-negative wins regardless of iteration order, and
+        //    non-negative (including exact 0 wei) strictly beats any negative net output!
+        let tiny_ref = U256::from(25_000u64); // $0.025 USDC -> expected ~10e12 wei WETH
+        let neg_high_gas = (
+            "pool_a_more_neg",
+            U256::from(1_000_000_000u64),
+            U256::from(400_080_000_000_000_000u128), // expected 10_002e9 wei - 280_000e9 = -269_998e9 wei
+            280_000u64,
+        );
+        let neg_low_gas = (
+            "pool_b_least_neg",
+            U256::from(1_000_000_000u64),
+            U256::from(400_000_000_000_000_000u128), // expected 10_000e9 wei - 80_000e9 = -70_000e9 wei
+            80_000u64,
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [neg_high_gas, neg_low_gas],
+                tiny_ref,
+                base_fee_1_gwei,
+            ),
+            Some("pool_b_least_neg")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [neg_low_gas, neg_high_gas],
+                tiny_ref,
+                base_fee_1_gwei,
+            ),
+            Some("pool_b_least_neg")
+        );
+
+        // Exact 0 net wei strictly beats -1 net wei:
+        let exact_zero_net = (
+            "pool_zero_net",
+            U256::from(1_000u64),
+            U256::from(80_000_000_000_000u128), // expected 80e12 - 80e12 = 0
+            80_000u64,
+        );
+        let minus_one_net = (
+            "pool_minus_one",
+            U256::from(1_000u64),
+            U256::from(79_999_999_999_999u128), // expected 80e12 - 1 - 80e12 = -1
+            80_000u64,
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [minus_one_net, exact_zero_net],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("pool_zero_net")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [exact_zero_net, minus_one_net],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("pool_zero_net")
+        );
+
+        // 7) Deterministic tie-breaking on exact net output:
+        //    (a) Higher exact ao/ai breaks exact net-wei tie (even with lexicographically larger edge_id)
+        let tie_higher_rate = (
+            "z_higher_rate",
+            U256::from(1_000u64),
+            U256::from(200_000_000_000_000u128), // expected 200e12 - 200e12 = 0
+            200_000u64,
+        );
+        let tie_lower_rate = (
+            "a_lower_rate",
+            U256::from(1_000u64),
+            U256::from(100_000_000_000_000u128), // expected 100e12 - 100e12 = 0
+            100_000u64,
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [tie_lower_rate, tie_higher_rate],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("z_higher_rate")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [tie_higher_rate, tie_lower_rate],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("z_higher_rate")
+        );
+
+        //    (b) Identical net output, identical rate, identical ai -> lexicographically smallest edge_id
+        let tie_id_b = (
+            "pool_b",
+            U256::from(1_000u64),
+            U256::from(150_000_000_000_000u128),
+            80_000u64,
+        );
+        let tie_id_a = (
+            "pool_a",
+            U256::from(1_000u64),
+            U256::from(150_000_000_000_000u128),
+            80_000u64,
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [tie_id_b, tie_id_a],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("pool_a")
+        );
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [tie_id_a, tie_id_b],
+                U256::from(1_000u64),
+                base_fee_1_gwei,
+            ),
+            Some("pool_a")
+        );
+
+        //    (c) Extreme U256/u128/u64 boundaries never overflow or panic:
+        assert_eq!(
+            select_best_profit_tail_edge_net_u256(
+                [
+                    ("max_slow", U256::from(1u64), U256::MAX, u64::MAX),
+                    ("max_fast", U256::from(1u64), U256::MAX, 80_000u64),
+                ],
+                U256::MAX,
+                u128::MAX,
+            ),
+            Some("max_fast")
         );
     }
 }

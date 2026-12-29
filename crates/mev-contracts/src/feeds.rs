@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
@@ -321,7 +322,32 @@ impl From<OrderflowStreamKind> for OpportunitySource {
     }
 }
 
+/// All 7 canonical [`OpportunitySource`] variants in priority-tiered order.
+pub const ALL_OPPORTUNITY_SOURCES: [OpportunitySource; 7] = [
+    OpportunitySource::StateStream,
+    OpportunitySource::MevShare,
+    OpportunitySource::Servo,
+    OpportunitySource::MevBlocker,
+    OpportunitySource::PublicMempool,
+    OpportunitySource::Claim,
+    OpportunitySource::BlockScan,
+];
+
 impl OpportunitySource {
+    /// Canonical uppercase environment variable prefix for per-source execution overrides
+    /// (`SEARCHER_<PREFIX>_*`).
+    pub const fn env_prefix(self) -> &'static str {
+        match self {
+            Self::StateStream => "STATE_STREAM",
+            Self::MevShare => "MEV_SHARE",
+            Self::Servo => "SERVO",
+            Self::MevBlocker => "MEV_BLOCKER",
+            Self::PublicMempool => "PUBLIC_MEMPOOL",
+            Self::Claim => "CLAIM",
+            Self::BlockScan => "BLOCK_SCAN",
+        }
+    }
+
     /// Enforces R-29 tiered admission policy across block-scan and orderflow sources:
     /// - `BlockScan`, `StateStream`, `MevShare`, `Servo` -> [`HotPoolTier::HighPriority`]
     /// - `PublicMempool`, `MevBlocker`, `Claim` -> [`HotPoolTier::BestEffortMempool`]
@@ -334,6 +360,206 @@ impl OpportunitySource {
                 HotPoolTier::BestEffortMempool
             }
         }
+    }
+}
+
+/// Per-source execution hop depth, stage latency budgets, and queue deadline (`C13-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceExecutionProfile {
+    pub max_hops: usize,
+    pub eval_budget_ms: u64,
+    /// `0` disables the R2 stage (e.g. `BlockScan`).
+    pub r2_budget_ms: u64,
+    pub enum_budget_ms: u64,
+    pub r3a_budget_ms: u64,
+    /// `0` selects LatestWins / whole-block cancel-on-head with no fixed queue expiry.
+    pub queue_deadline_ms: u64,
+}
+
+impl SourceExecutionProfile {
+    /// Returns the canonical default execution profile for `source`.
+    pub const fn canonical_default(source: OpportunitySource) -> Self {
+        match source {
+            OpportunitySource::StateStream => Self {
+                max_hops: 3,
+                eval_budget_ms: 280,
+                r2_budget_ms: 80,
+                enum_budget_ms: 60,
+                r3a_budget_ms: 120,
+                queue_deadline_ms: 0,
+            },
+            OpportunitySource::MevShare
+            | OpportunitySource::Servo
+            | OpportunitySource::MevBlocker => Self {
+                max_hops: 6,
+                eval_budget_ms: 400,
+                r2_budget_ms: 120,
+                enum_budget_ms: 150,
+                r3a_budget_ms: 150,
+                queue_deadline_ms: 400,
+            },
+            OpportunitySource::PublicMempool | OpportunitySource::Claim => Self {
+                max_hops: 6,
+                eval_budget_ms: 600,
+                r2_budget_ms: 150,
+                enum_budget_ms: 200,
+                r3a_budget_ms: 250,
+                queue_deadline_ms: 500,
+            },
+            OpportunitySource::BlockScan => Self {
+                max_hops: 6,
+                eval_budget_ms: 3000,
+                r2_budget_ms: 0,
+                enum_budget_ms: 1500,
+                r3a_budget_ms: 1500,
+                queue_deadline_ms: 0,
+            },
+        }
+    }
+
+    /// Strictly validates bounds (`max_hops` in `2..=6`; `eval_budget_ms`, `enum_budget_ms`,
+    /// `r3a_budget_ms` all `> 0`; `r2_budget_ms` and `queue_deadline_ms` allow `0`).
+    pub fn validate(&self, source: OpportunitySource) -> Result<(), String> {
+        let prefix = source.env_prefix();
+        if !(2..=6).contains(&self.max_hops) {
+            return Err(format!(
+                "invalid SEARCHER_{prefix}_MAX_HOPS={}: must be in 2..=6",
+                self.max_hops
+            ));
+        }
+        if self.eval_budget_ms == 0 {
+            return Err(format!(
+                "invalid SEARCHER_{prefix}_EVAL_BUDGET_MS=0: must be > 0"
+            ));
+        }
+        if self.enum_budget_ms == 0 {
+            return Err(format!(
+                "invalid SEARCHER_{prefix}_ENUM_BUDGET_MS=0: must be > 0"
+            ));
+        }
+        if self.r3a_budget_ms == 0 {
+            return Err(format!(
+                "invalid SEARCHER_{prefix}_R3A_BUDGET_MS=0: must be > 0"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Unified table-driven per-source execution profile registry (`C13-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceExecutionProfileTable {
+    profiles: BTreeMap<OpportunitySource, SourceExecutionProfile>,
+}
+
+impl Default for SourceExecutionProfileTable {
+    fn default() -> Self {
+        let mut profiles = BTreeMap::new();
+        for source in ALL_OPPORTUNITY_SOURCES {
+            profiles.insert(source, SourceExecutionProfile::canonical_default(source));
+        }
+        Self { profiles }
+    }
+}
+
+impl SourceExecutionProfileTable {
+    /// Returns the execution profile for `source`, falling back to its canonical default if absent.
+    pub fn profile_for(&self, source: OpportunitySource) -> SourceExecutionProfile {
+        self.profiles
+            .get(&source)
+            .copied()
+            .unwrap_or_else(|| SourceExecutionProfile::canonical_default(source))
+    }
+
+    /// Replaces or inserts the execution profile for `source`.
+    pub fn set_profile(&mut self, source: OpportunitySource, profile: SourceExecutionProfile) {
+        self.profiles.insert(source, profile);
+    }
+
+    /// Returns the underlying ordered map of all configured profiles.
+    pub fn profiles(&self) -> &BTreeMap<OpportunitySource, SourceExecutionProfile> {
+        &self.profiles
+    }
+
+    /// Sets `max_hops` uniformly across all 7 [`OpportunitySource`] entries.
+    pub fn with_uniform_max_hops(mut self, max_hops: usize) -> Self {
+        for source in ALL_OPPORTUNITY_SOURCES {
+            let entry = self
+                .profiles
+                .entry(source)
+                .or_insert_with(|| SourceExecutionProfile::canonical_default(source));
+            entry.max_hops = max_hops;
+        }
+        self
+    }
+
+    /// Applies per-source environment variable overrides (`SEARCHER_<SRC>_*`) for all 7
+    /// [`OpportunitySource`] variants with strict fail-closed validation.
+    ///
+    /// On error, `self` is left unmodified.
+    pub fn apply_env_overrides(&mut self, env: &BTreeMap<String, String>) -> Result<(), String> {
+        fn parse_usize(env: &BTreeMap<String, String>, key: &str) -> Result<Option<usize>, String> {
+            let Some(raw) = env.get(key) else {
+                return Ok(None);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("invalid {key}: empty value"));
+            }
+            trimmed
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|e| format!("invalid {key}={raw:?}: {e}"))
+        }
+
+        fn parse_u64(env: &BTreeMap<String, String>, key: &str) -> Result<Option<u64>, String> {
+            let Some(raw) = env.get(key) else {
+                return Ok(None);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("invalid {key}: empty value"));
+            }
+            trimmed
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|e| format!("invalid {key}={raw:?}: {e}"))
+        }
+
+        let mut next = self.profiles.clone();
+        for source in ALL_OPPORTUNITY_SOURCES {
+            let prefix = source.env_prefix();
+            let mut profile = next
+                .get(&source)
+                .copied()
+                .unwrap_or_else(|| SourceExecutionProfile::canonical_default(source));
+
+            if let Some(v) = parse_usize(env, &format!("SEARCHER_{prefix}_MAX_HOPS"))? {
+                profile.max_hops = v;
+            }
+            if let Some(v) = parse_u64(env, &format!("SEARCHER_{prefix}_EVAL_BUDGET_MS"))? {
+                profile.eval_budget_ms = v;
+            }
+            if let Some(v) = parse_u64(env, &format!("SEARCHER_{prefix}_R2_BUDGET_MS"))? {
+                profile.r2_budget_ms = v;
+            }
+            if let Some(v) = parse_u64(env, &format!("SEARCHER_{prefix}_ENUM_BUDGET_MS"))? {
+                profile.enum_budget_ms = v;
+            }
+            if let Some(v) = parse_u64(env, &format!("SEARCHER_{prefix}_R3A_BUDGET_MS"))? {
+                profile.r3a_budget_ms = v;
+            }
+            if let Some(v) = parse_u64(env, &format!("SEARCHER_{prefix}_QUEUE_DEADLINE_MS"))? {
+                profile.queue_deadline_ms = v;
+            }
+
+            profile.validate(source)?;
+            next.insert(source, profile);
+        }
+
+        self.profiles = next;
+        Ok(())
     }
 }
 
