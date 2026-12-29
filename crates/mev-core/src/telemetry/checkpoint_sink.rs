@@ -616,7 +616,7 @@ mod tests {
                     *src,
                     1_798_500_000_000 + expected_total,
                     26_738_700 + s_idx as u64,
-                    if expected_total % 2 == 0 {
+                    if expected_total.is_multiple_of(2) {
                         ""
                     } else {
                         "c0584766696d"
