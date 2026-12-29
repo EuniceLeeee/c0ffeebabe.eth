@@ -1,9 +1,10 @@
 //! Stage 4 Unified 28-Seat Selector (`UnifiedSeatSelector`) under `D1-F` (Capacity & Depth
 //! Zero-Influence Invariant): pure-spread ranking, independent 4-hop bucket ranking, pure-spread
 //! short-hop protection floors, pure-topology two-pass `>= 3`-hop unordered pool-pair diversity
-//! capping ([`MAX_3HOP_SEATS_PER_POOL_PAIR`]) with lossless backfill, reject-cache filtering, and
-//! post-dedup Seat #1 incumbent preservation (ZERO single-sided/two-sided capacity or
-//! `depth_score` ranking!).
+//! capping ([`MAX_3HOP_SEATS_PER_POOL_PAIR`]) + `<= 2`-hop per-pool crowding capping
+//! ([`MAX_2HOP_SEATS_PER_POOL`] with `>= 80%` single-dominant-hub exemption) with lossless tiered
+//! backfill, reject-cache filtering, and post-dedup Seat #1 incumbent preservation (ZERO
+//! single-sided/two-sided capacity or `depth_score` ranking!).
 //!
 //! `#![forbid(unsafe_code)]`; ZERO runtime `.unwrap()`/`.expect()`.
 
@@ -17,10 +18,12 @@ use num_bigint::BigUint;
 
 use crate::closure::{
     canonical_cycle_route_key, default_pure_three_hop_floor, default_pure_two_hop_floor,
-    select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap, R3aFilterReason,
-    R3aSeatCandidateInput, R3aSeatSelectionConfig,
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps, R3aFilterReason, R3aSeatCandidateInput,
+    R3aSeatSelectionConfig,
 };
-pub use crate::closure::MAX_3HOP_SEATS_PER_POOL_PAIR;
+pub use crate::closure::{
+    DOMINANT_2HOP_HUB_EXEMPT_PCT, MAX_2HOP_SEATS_PER_POOL, MAX_3HOP_SEATS_PER_POOL_PAIR,
+};
 pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
 use crate::econ_rules::{
     bucket_and_rank_enumerated_cycles, post_process_r3a_seats, prepare_r3a_seat_selection,
@@ -130,31 +133,54 @@ impl UnifiedSeatSelector {
     }
 
     /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
-    /// pure-hop floors and the default two-pass `>= 3`-hop unordered pool-pair diversity cap
-    /// [`MAX_3HOP_SEATS_PER_POOL_PAIR`] (ZERO capacity/depth influence; used for deterministic
-    /// A/B verification).
+    /// pure-hop floors and the default two-pass pure-topology diversity caps
+    /// ([`MAX_3HOP_SEATS_PER_POOL_PAIR`] + [`MAX_2HOP_SEATS_PER_POOL`]) (ZERO capacity/depth
+    /// influence; used for deterministic A/B verification).
     pub fn select_with_pure_hop_floors(
         req: &UnifiedSeatSelectionRequest<'_>,
         two_hop_floor: usize,
         three_hop_floor: usize,
     ) -> UnifiedSeatSelectionResult {
-        Self::select_with_pure_hop_floors_and_pool_pair_cap(
+        Self::select_with_pure_hop_floors_and_pool_caps(
             req,
             two_hop_floor,
             three_hop_floor,
             Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+            Some(MAX_2HOP_SEATS_PER_POOL),
         )
     }
 
     /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
-    /// pure-hop floors and optional `>= 3`-hop unordered pool-pair crowding cap
-    /// (`Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` in production, `None` for uncapped ablations;
-    /// ZERO capacity/depth influence).
+    /// pure-hop floors and optional crowding caps (`Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` in
+    /// production, paired with `Some(MAX_2HOP_SEATS_PER_POOL)`; `None` disables both caps for
+    /// uncapped ablations; ZERO capacity/depth influence).
     pub fn select_with_pure_hop_floors_and_pool_pair_cap(
         req: &UnifiedSeatSelectionRequest<'_>,
         two_hop_floor: usize,
         three_hop_floor: usize,
         max_3hop_seats_per_pool_pair: Option<usize>,
+    ) -> UnifiedSeatSelectionResult {
+        let max_2hop_seats_per_pool = max_3hop_seats_per_pool_pair.map(|_| MAX_2HOP_SEATS_PER_POOL);
+        Self::select_with_pure_hop_floors_and_pool_caps(
+            req,
+            two_hop_floor,
+            three_hop_floor,
+            max_3hop_seats_per_pool_pair,
+            max_2hop_seats_per_pool,
+        )
+    }
+
+    /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
+    /// pure-hop floors and independent optional `>= 3`-hop pool-pair cap
+    /// (`max_3hop_seats_per_pool_pair`) and `<= 2`-hop per-pool crowding cap
+    /// (`max_2hop_seats_per_pool`, with `>= 80%` single-dominant-hub exemption; ZERO
+    /// capacity/depth influence).
+    pub fn select_with_pure_hop_floors_and_pool_caps(
+        req: &UnifiedSeatSelectionRequest<'_>,
+        two_hop_floor: usize,
+        three_hop_floor: usize,
+        max_3hop_seats_per_pool_pair: Option<usize>,
+        max_2hop_seats_per_pool: Option<usize>,
     ) -> UnifiedSeatSelectionResult {
         // D1-F: retired compatibility flag unconditionally ignored (ZERO effect).
         let _ = req.use_two_sided_capacity;
@@ -211,7 +237,7 @@ impl UnifiedSeatSelector {
                 capacity_weth: zero_cap.clone(),
                 pre_filter_reason: None,
             });
-        let seat_out = select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
+        let seat_out = select_r3a_seats_with_pure_hop_floors_and_pool_caps(
             &seat_inputs,
             &R3aSeatSelectionConfig {
                 max_cycles: prep.max_cycles,
@@ -223,6 +249,7 @@ impl UnifiedSeatSelector {
             two_hop_floor,
             three_hop_floor,
             max_3hop_seats_per_pool_pair,
+            max_2hop_seats_per_pool,
         );
         let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
             .filter_reasons
@@ -650,6 +677,263 @@ mod tests {
             .count();
         assert_eq!(crowded_selected, MAX_3HOP_SEATS_PER_POOL_PAIR);
 
+        // D1-F invariance: extreme depth_score + marks + use_two_sided_capacity=true -> 100% identical!
+        assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
+        assert_eq!(res_clean.finalized, res_perturbed.finalized);
+        assert_eq!(res_clean.recorded_facts, res_perturbed.recorded_facts);
+    }
+
+    #[test]
+    fn c14_3_unified_selector_two_hop_pool_diversity_and_d1_f_invariance() {
+        let weth = Address::repeat_byte(0xc0);
+        let usdt = Address::repeat_byte(0xd1);
+        let usdc = Address::repeat_byte(0xd2);
+        let usds = Address::repeat_byte(0xd3);
+
+        let build_records = |extreme_depth: bool| -> Vec<EdgeTopologyRecord> {
+            let mut recs = Vec::new();
+            let depth_for = |i: usize| {
+                if extreme_depth {
+                    if i.is_multiple_of(2) {
+                        Some(f64::MAX)
+                    } else {
+                        Some(f64::NAN)
+                    }
+                } else {
+                    None
+                }
+            };
+            // 10 makers on WETH->USDT and WETH->USDC
+            for m in 0..10usize {
+                let mk = format!("1:0xmaker{m:02}");
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_m{m}_usdt"),
+                    instance_key: mk.clone(),
+                    token_in: weth,
+                    token_out: usdt,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![mk.clone()],
+                    conflict_resources: vec![mk.clone()],
+                    depth_score: depth_for(m),
+                });
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_m{m}_usdc"),
+                    instance_key: mk.clone(),
+                    token_in: weth,
+                    token_out: usdc,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![mk.clone()],
+                    conflict_resources: vec![mk],
+                    depth_score: depth_for(m + 10),
+                });
+            }
+            // Crowded public 2-hop unwinds (Curve Tricrypto1 + two distinct V4 poolId hooks) + Tricrypto2
+            for (eid, ik, tin) in [
+                ("e_pub_tri1", "1:0xpub_tri1", usdt),
+                (
+                    "e_pub_v4_a",
+                    "1:0x000000000004444c5dc75cb358380d2e3de08a90:contract-pool-id:0x58de38",
+                    usdc,
+                ),
+                (
+                    "e_pub_v4_b",
+                    "1:0x000000000004444c5dc75cb358380d2e3de08a90:contract-pool-id:0xdd5df9",
+                    usdc,
+                ),
+                ("e_pub_tri2", "1:0xpub_tri2", usdt),
+                ("e_usds_out", "1:0xpub_usds_df79", usds),
+            ] {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: eid.into(),
+                    instance_key: ik.into(),
+                    token_in: tin,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.into()],
+                    conflict_resources: vec![ik.into()],
+                    depth_score: depth_for(50),
+                });
+            }
+            // Intermediate USDC->USDS pools for 12 crowded 3-hop variants
+            for i in 0..12usize {
+                let ik = format!("1:0xmid_usds_{i:02}");
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_mid_usds_{i}"),
+                    instance_key: ik.clone(),
+                    token_in: usdc,
+                    token_out: usds,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.clone()],
+                    conflict_resources: vec![ik],
+                    depth_score: depth_for(70 + i),
+                });
+            }
+            // 4 extra diverse high-spread 3-hop cycles (so 6 diverse 3-hops + 24 crowded 2-hops = 30 > 28)
+            for i in 0..4usize {
+                let t1 = Address::repeat_byte(0x30 + i as u8);
+                let t2 = Address::repeat_byte(0x50 + i as u8);
+                for (step, (tin, tout, suf)) in [(weth, t1, "a"), (t1, t2, "b"), (t2, weth, "c")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let pk = format!("1:0xdiv3_{i:02}_{suf}");
+                    recs.push(EdgeTopologyRecord {
+                        edge_id: format!("e_d3_{i}_{suf}"),
+                        instance_key: pk.clone(),
+                        token_in: tin,
+                        token_out: tout,
+                        conversion: true,
+                        leaves_standing_position: false,
+                        resources: vec![pk.clone()],
+                        conflict_resources: vec![pk],
+                        depth_score: depth_for(90 + i * 3 + step),
+                    });
+                }
+            }
+            recs
+        };
+
+        let mut cycles = Vec::new();
+        let mut slot = 0u32;
+        // 4 unrelated high-spread 3-hop cycles (spread 34.0..33.7 bps)
+        for i in 0..4usize {
+            let num = 100_340u32 - i as u32;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![
+                    format!("e_d3_{i}_a"),
+                    format!("e_d3_{i}_b"),
+                    format!("e_d3_{i}_c"),
+                ],
+                hops: 3,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 3;
+        }
+        // 12 crowded 3-hop variants on `(maker0, pub_usds_df79)` (spread 32.0..30.9 bps -> capped at 2)
+        for i in 0..12usize {
+            let num = 100_320u32 - i as u32;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![
+                    "e_m0_usdc".into(),
+                    format!("e_mid_usds_{i}"),
+                    "e_usds_out".into(),
+                ],
+                hops: 3,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 3;
+        }
+        // 10 crowded 2-hops on `pub_tri1` (spread 25.9..20.5 bps)
+        for m in 0..10usize {
+            let num = 100_259u32 - (m as u32) * 6;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec![format!("e_m{m}_usdt"), "e_pub_tri1".into()],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 2;
+        }
+        // 14 crowded 2-hops on stale V4 hooks `v4_a` (7x) & `v4_b` (7x) (spread 18.8..15.8 bps)
+        for m in 0..7usize {
+            let num = 100_188u32 - (m as u32) * 5;
+            for v4_edge in ["e_pub_v4_a", "e_pub_v4_b"] {
+                cycles.push(UnifiedEnumCycle {
+                    edge_slots: vec![slot, slot + 1],
+                    edge_ids: vec![format!("e_m{m}_usdc"), v4_edge.into()],
+                    hops: 2,
+                    spread_num: BigUint::from(num),
+                    spread_den: BigUint::from(100_000u32),
+                    spread_bps: (num - 100_000) as f64 / 10.0,
+                });
+                slot += 2;
+            }
+        }
+        // Target 2-hop #25: `maker0 (Goliath):USDT -> pub_tri2` (10.8 bps — 4th 2-hop for maker0!)
+        let tri2_edges = vec!["e_m0_usdt".to_string(), "e_pub_tri2".to_string()];
+        cycles.push(UnifiedEnumCycle {
+            edge_slots: vec![slot, slot + 1],
+            edge_ids: tri2_edges.clone(),
+            hops: 2,
+            spread_num: BigUint::from(100_108u32),
+            spread_den: BigUint::from(100_000u32),
+            spread_bps: 10.8,
+        });
+        let quotes: HashMap<String, (U256, U256)> = HashMap::from([(
+            "e_m0_usdt".into(),
+            (U256::from(1_000u64), U256::from(1_000u64)),
+        )]);
+
+        let idx_clean = EdgeTopologyIndex::from_records(build_records(false));
+        let idx_extreme = EdgeTopologyIndex::from_records(build_records(true));
+        let empty_marks = BTreeMap::new();
+        let mut huge_marks = BTreeMap::new();
+        huge_marks.insert(weth, TokenMarkRate::one());
+        huge_marks.insert(
+            usdt,
+            TokenMarkRate::from_u128(1_000_000_000, 1).expect("rate"),
+        );
+
+        let req_clean = UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_clean,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &empty_marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        };
+        let req_perturbed = UnifiedSeatSelectionRequest {
+            index: &idx_extreme,
+            token_marks: &huge_marks,
+            extra_marks: &huge_marks,
+            use_two_sided_capacity: true,
+            ..req_clean
+        };
+
+        // C14.2 ablation (`cap3 = Some(2), cap2 = None`): 6 diverse 3-hops + 22 crowded 2-hops = 28 -> EVICTS `tri2_edges`!
+        let res_c14_2 = UnifiedSeatSelector::select_with_pure_hop_floors_and_pool_caps(
+            &req_clean,
+            default_pure_two_hop_floor(DEFAULT_UNIFIED_MAX_SEATS),
+            default_pure_three_hop_floor(DEFAULT_UNIFIED_MAX_SEATS),
+            Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+            None,
+        );
+        assert_eq!(res_c14_2.finalized.selected_seats.len(), 28);
+        assert!(
+            !res_c14_2.contains_selected_route(&tri2_edges),
+            "C14.2 (cap2=None) must reproduce eviction of `maker0|pub_tri2` by 22 crowded 2-hop public pool seats"
+        );
+
+        // C14.3 production `UnifiedSeatSelector::select`: caps crowded 2-hop pools -> ADMITS `maker0|pub_tri2`!
+        let res_clean = UnifiedSeatSelector::select(&req_clean);
+        let res_perturbed = UnifiedSeatSelector::select(&req_perturbed);
+        assert_eq!(res_clean.finalized.selected_seats.len(), 28);
+        assert!(
+            res_clean.contains_selected_route(&tri2_edges),
+            "UnifiedSeatSelector::select MUST admit `maker0|pub_tri2` into Top-28"
+        );
         // D1-F invariance: extreme depth_score + marks + use_two_sided_capacity=true -> 100% identical!
         assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
         assert_eq!(res_clean.finalized, res_perturbed.finalized);

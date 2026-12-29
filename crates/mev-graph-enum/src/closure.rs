@@ -15853,6 +15853,50 @@ pub const fn default_pure_three_hop_floor(max_cycles: usize) -> usize {
 /// Pass 1 admits `< max_cycles` seats.
 pub const MAX_3HOP_SEATS_PER_POOL_PAIR: usize = 2;
 
+/// Pure-topology `D1-F` Pass-1 diversity cap on `<= 2`-hop R3a seats touching any single
+/// non-dominant pool key (`C14.3` `R2-P0-4`).
+///
+/// Prevents a small set of crowded 2-hop public pools (e.g., 10× Curve Tricrypto1 + 14× stale
+/// UniV4 hooks across makers on `26737105 seq=2922/2932`) from monopolizing `h2` seats and
+/// evicting diverse unwinds (e.g., `Goliath:USDT -> Curve Tricrypto2 0xd51a`), while allowing
+/// multi-pair makers (active on both `WETH/USDC` and `WETH/USDT`) up to 4 diverse Pass-1 unwinds.
+/// Any single dominant frame hub appearing in `>= DOMINANT_2HOP_HUB_EXEMPT_PCT` (`80%`) of
+/// eligible 2-hop candidates is automatically exempt so single-maker frames never starve their
+/// own unwind pools. Deferred candidates are losslessly backfilled in Pass 2 (first with relaxed
+/// cap `2 * MAX_2HOP_SEATS_PER_POOL`, then uncapped) in exact pure-spread order.
+pub const MAX_2HOP_SEATS_PER_POOL: usize = 4;
+
+/// Pure-topology single-dominant-hub exemption threshold (%) for Pass-1 2-hop per-pool crowding
+/// caps (`C14.3` `R2-P0-4`). Because post-dedup 2-hop pool pairs are distinct, at most one pool
+/// can appear in `>= 80%` of eligible 2-hop candidates whenever `>= 2` eligible 2-hop candidates
+/// exist; exempting that single dominant hub prevents single-active-maker frames from starving
+/// their own unwind pools.
+pub const DOMINANT_2HOP_HUB_EXEMPT_PCT: usize = 80;
+
+/// Extracts sorted, deduplicated pool keys for a `<= 2`-hop candidate strictly from its
+/// pure-topology `pool_set_key` (falling back to `edge_ids` when `pool_set_key` is empty).
+/// Returns empty for `>= 3`-hop cycles (governed by [`MAX_3HOP_SEATS_PER_POOL_PAIR`]).
+fn extract_two_hop_pools<'a>(cand: &'a R3aSeatCandidateInput) -> Vec<&'a str> {
+    if cand.edge_ids.len() > 2 {
+        return Vec::new();
+    }
+    let mut pools: Vec<&'a str> = if !cand.pool_set_key.is_empty() {
+        cand.pool_set_key
+            .split('|')
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        cand.edge_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    pools.sort_unstable();
+    pools.dedup();
+    pools
+}
+
 /// Extracts sorted, deduplicated unordered 2-pool sub-pairs `(p_a, p_b)` (`p_a < p_b`) for a
 /// `>= 3`-hop candidate strictly from its pure-topology `pool_set_key` (falling back to
 /// `edge_ids` when `pool_set_key` is empty). Returns empty for `<= 2`-hop cycles (already unique
@@ -15906,63 +15950,102 @@ pub struct R3aSeatSelectionOutput {
 /// Authoritative Pure Rust R3a seat selector (`D1-F`: `112 -> 28` seats, deduplication,
 /// reject-cache filtering, incumbent synthesis & Seat #1 pinning, pure-spread short-hop
 /// protection floors, pure-topology two-pass `>= 3`-hop unordered pool-pair diversity cap
-/// [`MAX_3HOP_SEATS_PER_POOL_PAIR`] with lossless backfill, ZERO capacity/depth ranking, and
-/// exact per-candidate rejection reasons).
+/// [`MAX_3HOP_SEATS_PER_POOL_PAIR`] + `<= 2`-hop per-pool crowding cap
+/// [`MAX_2HOP_SEATS_PER_POOL`] with `>= 80%` single-dominant-hub exemption and lossless tiered
+/// backfill, ZERO capacity/depth ranking, and exact per-candidate rejection reasons).
 pub fn select_r3a_seats(
     candidates: &[R3aSeatCandidateInput],
     cfg: &R3aSeatSelectionConfig,
 ) -> R3aSeatSelectionOutput {
-    select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps(
         candidates,
         cfg,
         default_pure_two_hop_floor(cfg.max_cycles),
         default_pure_three_hop_floor(cfg.max_cycles),
         Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+        Some(MAX_2HOP_SEATS_PER_POOL),
     )
 }
 
 /// Pure-spread R3a seat selector with explicit `(two_hop_floor, three_hop_floor)` pure-hop floors
-/// and NO `>= 3`-hop pool-pair diversity cap (legacy pure-hop-floor-only ablation mode used by
+/// and NO pool-crowding diversity caps (legacy pure-hop-floor-only ablation mode used by
 /// historical `7/5` vs `12/5` floor A/B gates; ZERO capacity, ZERO depth, ZERO `capacity * spread`;
 /// `cfg.has_capacity` and `capacity_weth` are unconditionally ignored under `D1-F`).
 ///
-/// For production two-pass pool-pair diversity selection with explicit hop floors, call
-/// [`select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap`] (or [`select_r3a_seats`] /
-/// `UnifiedSeatSelector::select` for default `12/5` + `MAX_3HOP_SEATS_PER_POOL_PAIR = 2`).
+/// For production two-pass pool diversity selection with explicit hop floors, call
+/// [`select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap`] /
+/// [`select_r3a_seats_with_pure_hop_floors_and_pool_caps`] (or [`select_r3a_seats`] /
+/// `UnifiedSeatSelector::select` for default `12/5` + `MAX_3HOP_SEATS_PER_POOL_PAIR = 2` +
+/// `MAX_2HOP_SEATS_PER_POOL = 4`).
 pub fn select_r3a_seats_with_pure_hop_floors(
     candidates: &[R3aSeatCandidateInput],
     cfg: &R3aSeatSelectionConfig,
     two_hop_floor: usize,
     three_hop_floor: usize,
 ) -> R3aSeatSelectionOutput {
-    select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps(
         candidates,
         cfg,
         two_hop_floor,
         three_hop_floor,
         None,
+        None,
     )
 }
 
 /// Pure-spread R3a seat selector with explicit `(two_hop_floor, three_hop_floor)` pure-hop floors
-/// and optional two-pass pure-topology `>= 3`-hop unordered pool-pair crowding cap
-/// (`max_3hop_seats_per_pool_pair`, production default `Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` = `2`).
+/// and optional two-pass pure-topology crowding caps (`max_3hop_seats_per_pool_pair`, production
+/// default `Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` = `2`, paired with [`MAX_2HOP_SEATS_PER_POOL`] = `4`
+/// whenever `Some(_)` is enabled; `None` disables both caps for legacy uncapped ablations).
 ///
 /// Under `D1-F`, `cfg.has_capacity` and `capacity_weth` are unconditionally ignored (ZERO capacity
-/// or depth influence). When `Some(cap)` is supplied:
-/// - **Pass 1 (Diverse Admission)**: admits a `>= 3`-hop candidate only if EVERY unordered 2-pool
-///   sub-pair `(p_a, p_b)` (`p_a < p_b`) extracted from its `pool_set_key` has been admitted
-///   `< cap` times so far (2-hop cycles are already unique pairs after `DuplicatePoolSet` dedup
-///   and are never capped; Seat #1 pinned incumbents are always admitted unconditionally).
-/// - **Pass 2 (Lossless Backfill)**: if Pass 1 admitted `< max_cycles`, backfills remaining seats
-///   up to `max_cycles` from deferred Pass-1 candidates in exact pure-spread order so zero seats
-///   are ever wasted.
+/// or depth influence). For independent control of both caps, call
+/// [`select_r3a_seats_with_pure_hop_floors_and_pool_caps`].
 pub fn select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
     candidates: &[R3aSeatCandidateInput],
     cfg: &R3aSeatSelectionConfig,
     two_hop_floor: usize,
     three_hop_floor: usize,
     max_3hop_seats_per_pool_pair: Option<usize>,
+) -> R3aSeatSelectionOutput {
+    let max_2hop_seats_per_pool = max_3hop_seats_per_pool_pair.map(|_| MAX_2HOP_SEATS_PER_POOL);
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps(
+        candidates,
+        cfg,
+        two_hop_floor,
+        three_hop_floor,
+        max_3hop_seats_per_pool_pair,
+        max_2hop_seats_per_pool,
+    )
+}
+
+/// Pure-spread R3a seat selector with explicit `(two_hop_floor, three_hop_floor)` pure-hop floors
+/// and independent optional pure-topology crowding caps:
+/// - `max_3hop_seats_per_pool_pair` (production default `Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` = `2`)
+/// - `max_2hop_seats_per_pool` (production default `Some(MAX_2HOP_SEATS_PER_POOL)` = `4`)
+///
+/// Under `D1-F`, `cfg.has_capacity` and `capacity_weth` are unconditionally ignored (ZERO capacity
+/// or depth influence):
+/// - **Pass 1 (Diverse Admission)**:
+///   - A `<= 2`-hop candidate is admitted only if EVERY non-dominant pool `p` in its
+///     `pool_set_key` has been admitted `< max_2hop_seats_per_pool` times so far (any single
+///     dominant hub appearing in `>= 80%` of eligible 2-hop candidates is exempt so single-maker
+///     frames never starve their own unwind pools).
+///   - A `>= 3`-hop candidate is admitted only if EVERY unordered 2-pool sub-pair `(p_a, p_b)`
+///     (`p_a < p_b`) extracted from its `pool_set_key` has been admitted
+///     `< max_3hop_seats_per_pool_pair` times so far.
+///   - Seat #1 pinned incumbents are always admitted unconditionally.
+/// - **Pass 2 (Lossless Tiered Backfill)**: if Pass 1 admitted `< max_cycles`, first backfills
+///   deferred 2-hop candidates with relaxed cap `2 * max_2hop_seats_per_pool` (keeping
+///   `max_3hop_seats_per_pool_pair` intact), then backfills any remaining seats uncapped in exact
+///   pure-spread order so zero seats are ever wasted.
+pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
+    candidates: &[R3aSeatCandidateInput],
+    cfg: &R3aSeatSelectionConfig,
+    two_hop_floor: usize,
+    three_hop_floor: usize,
+    max_3hop_seats_per_pool_pair: Option<usize>,
+    max_2hop_seats_per_pool: Option<usize>,
 ) -> R3aSeatSelectionOutput {
     // D1-F: explicitly ignore retired capacity flag.
     let _ = cfg.has_capacity;
@@ -16021,6 +16104,7 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
         two_hop_floor,
         three_hop_floor,
         max_3hop_seats_per_pool_pair,
+        max_2hop_seats_per_pool,
     );
     let mut selected_orig_set: HashSet<i32> =
         HashSet::with_capacity(selected_distinct_positions.len());
@@ -16052,7 +16136,9 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
 /// Core pure-spread + valid incumbent #1 + pure short-hop floor seat picker operating on `distinct`
 /// positions (`0..distinct.len()`) under `D1-F` (ZERO capacity, ZERO depth, ZERO `capacity * spread`):
 /// 1. Valid incumbent takes Seat #1 (counts toward `max_cycles` and toward its hop floor if 2-hop/3-hop);
-/// 2. Guarantee pure-spread short-hop floors if enough eligible candidates exist;
+/// 2. Guarantee pure-spread short-hop floors if enough eligible candidates exist, applying pure-topology
+///    Pass-1 diversity caps (`max_2hop_seats_per_pool` with `>= 80%` single-dominant-hub exemption +
+///    `max_3hop_seats_per_pool_pair`) and Pass-2 lossless tiered backfill;
 /// 3. Fill remaining seats up to `max_cycles` strictly by merged pure-spread order (automatically
 ///    releasing unused slots when a hop bucket has fewer eligible candidates);
 /// 4. Final order preserves valid incumbent first, then original candidate spread order.
@@ -16062,6 +16148,7 @@ fn select_short_protected_positions<'a>(
     two_hop_floor: usize,
     three_hop_floor: usize,
     max_3hop_seats_per_pool_pair: Option<usize>,
+    max_2hop_seats_per_pool: Option<usize>,
 ) -> Vec<usize> {
     let _ = cfg.has_capacity;
     let max_cycles = cfg.max_cycles;
@@ -16136,21 +16223,84 @@ fn select_short_protected_positions<'a>(
     } else {
         Vec::new()
     };
+    let cand_two_hop_pools: Vec<Vec<&'a str>> = if max_2hop_seats_per_pool.is_some() {
+        distinct
+            .iter()
+            .map(|&(_, c)| extract_two_hop_pools(c))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Pure-topology single-dominant-hub detection for 2-hop cycles: if a pool appears in
+    // `>= DOMINANT_2HOP_HUB_EXEMPT_PCT` (80%) of all eligible 2-hop candidates (`count >= 2`),
+    // exempt it from the 2-hop per-pool cap so single-active-maker frames never starve their own
+    // unwind pools.
+    let mut dominant_two_hop_hubs: FxHashSet<&'a str> = FxHashSet::default();
+    if max_2hop_seats_per_pool.is_some() {
+        let mut two_hop_total = 0usize;
+        let mut two_hop_pool_freq: FxHashMap<&'a str, usize> = FxHashMap::default();
+        for (pos, &(_, c)) in distinct.iter().enumerate() {
+            if c.edge_ids.len() <= 2 {
+                two_hop_total += 1;
+                for &pool in &cand_two_hop_pools[pos] {
+                    *two_hop_pool_freq.entry(pool).or_insert(0) += 1;
+                }
+            }
+        }
+        if two_hop_total >= 2 {
+            let rhs = (two_hop_total as u128) * (DOMINANT_2HOP_HUB_EXEMPT_PCT as u128);
+            for (pool, freq) in two_hop_pool_freq {
+                if (freq as u128) * 100 >= rhs {
+                    dominant_two_hop_hubs.insert(pool);
+                }
+            }
+        }
+    }
+
     let mut pair_counts: FxHashMap<(&'a str, &'a str), usize> = FxHashMap::default();
-    let can_admit_diverse = |pos: usize, counts: &FxHashMap<(&'a str, &'a str), usize>| -> bool {
-        let Some(cap) = max_3hop_seats_per_pool_pair else {
+    let mut two_hop_pool_counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+
+    let can_admit_3hop = |pos: usize,
+                          counts: &FxHashMap<(&'a str, &'a str), usize>,
+                          cap_opt: Option<usize>|
+     -> bool {
+        let Some(cap) = cap_opt else {
             return true;
         };
+        if cand_pairs.is_empty() {
+            return true;
+        }
         cand_pairs[pos]
             .iter()
             .all(|pair| counts.get(pair).copied().unwrap_or(0) < cap)
     };
-    let record_admitted_pairs = |pos: usize, counts: &mut FxHashMap<(&'a str, &'a str), usize>| {
-        if max_3hop_seats_per_pool_pair.is_none() {
-            return;
+    let can_admit_2hop = |pos: usize,
+                          counts: &FxHashMap<&'a str, usize>,
+                          cap_opt: Option<usize>|
+     -> bool {
+        let Some(cap) = cap_opt else {
+            return true;
+        };
+        if cand_two_hop_pools.is_empty() {
+            return true;
         }
-        for &pair in &cand_pairs[pos] {
-            *counts.entry(pair).or_insert(0) += 1;
+        cand_two_hop_pools[pos].iter().all(|pool| {
+            dominant_two_hop_hubs.contains(pool) || counts.get(pool).copied().unwrap_or(0) < cap
+        })
+    };
+    let record_admitted = |pos: usize,
+                           p3_counts: &mut FxHashMap<(&'a str, &'a str), usize>,
+                           p2_counts: &mut FxHashMap<&'a str, usize>| {
+        if !cand_pairs.is_empty() {
+            for &pair in &cand_pairs[pos] {
+                *p3_counts.entry(pair).or_insert(0) += 1;
+            }
+        }
+        if !cand_two_hop_pools.is_empty() {
+            for &pool in &cand_two_hop_pools[pos] {
+                *p2_counts.entry(pool).or_insert(0) += 1;
+            }
         }
     };
 
@@ -16167,7 +16317,7 @@ fn select_short_protected_positions<'a>(
             if !picked[pos] {
                 picked[pos] = true;
                 picked_count += 1;
-                record_admitted_pairs(pos, &mut pair_counts);
+                record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
             }
         }
         // Pass 1 (Diverse Admission): cap crowded `>= 3`-hop 2-pool sub-pairs.
@@ -16175,10 +16325,10 @@ fn select_short_protected_positions<'a>(
             if picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] && can_admit_diverse(pos, &pair_counts) {
+            if !picked[pos] && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair) {
                 picked[pos] = true;
                 picked_count += 1;
-                record_admitted_pairs(pos, &mut pair_counts);
+                record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
             }
         }
         // Pass 2 (Lossless Backfill): fill remaining seats in exact pure-spread order.
@@ -16200,14 +16350,14 @@ fn select_short_protected_positions<'a>(
         if !picked[pos] {
             picked[pos] = true;
             picked_count += 1;
-            record_admitted_pairs(pos, &mut pair_counts);
+            record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
         }
     }
 
     if max_cycles >= 16 {
         // Large R3a budget (e.g. production 28 seats): pure-spread short-hop floors +
-        // two-pass pure-topology `>= 3`-hop pool-pair diversity cap + lossless backfill
-        // (ZERO capacity/depth reservations!).
+        // two-pass pure-topology 2-hop per-pool cap & `>= 3`-hop pool-pair cap + lossless
+        // tiered backfill (ZERO capacity/depth reservations!).
         let two_hop: Vec<usize> = short_cycles
             .iter()
             .copied()
@@ -16221,16 +16371,19 @@ fn select_short_protected_positions<'a>(
         let two_hop_quota = two_hop.len().min(two_hop_floor);
         let three_hop_quota = three_hop.len().min(three_hop_floor);
 
-        // Pass 1a: 2-hop floor (2-hop pairs are already unique after DuplicatePoolSet dedup).
+        // Pass 1a: diverse 2-hop floor (caps crowded non-dominant 2-hop pools).
         let mut two_picked = two_hop.iter().filter(|&&pos| picked[pos]).count();
         for &pos in &two_hop {
             if two_picked >= two_hop_quota || picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] {
+            if !picked[pos]
+                && can_admit_2hop(pos, &two_hop_pool_counts, max_2hop_seats_per_pool)
+            {
                 picked[pos] = true;
                 picked_count += 1;
                 two_picked += 1;
+                record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
             }
         }
 
@@ -16240,11 +16393,11 @@ fn select_short_protected_positions<'a>(
             if three_picked >= three_hop_quota || picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] && can_admit_diverse(pos, &pair_counts) {
+            if !picked[pos] && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair) {
                 picked[pos] = true;
                 picked_count += 1;
                 three_picked += 1;
-                record_admitted_pairs(pos, &mut pair_counts);
+                record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
             }
         }
 
@@ -16253,19 +16406,76 @@ fn select_short_protected_positions<'a>(
             if picked_count >= max_cycles {
                 break;
             }
-            if !picked[pos] && can_admit_diverse(pos, &pair_counts) {
+            if !picked[pos]
+                && can_admit_2hop(pos, &two_hop_pool_counts, max_2hop_seats_per_pool)
+                && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+            {
                 picked[pos] = true;
                 picked_count += 1;
-                if distinct[pos].1.edge_ids.len() == 3 {
+                let hops = distinct[pos].1.edge_ids.len();
+                if hops <= 2 {
+                    two_picked += 1;
+                } else if hops == 3 {
                     three_picked += 1;
                 }
-                record_admitted_pairs(pos, &mut pair_counts);
+                record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
             }
         }
 
-        // Pass 2 (Lossless Backfill): if Pass 1 admitted `< max_cycles`, backfill deferred
-        // 3-hop floor slots first, then remaining deferred candidates in exact pure-spread order.
+        // Pass 2a (Tiered Relaxed-2-Hop Backfill): if Pass 1 admitted `< max_cycles`, first
+        // backfill deferred 2-hop candidates with relaxed cap `2 * max_2hop_seats_per_pool`
+        // (preserving `max_3hop_seats_per_pool_pair` so crowded 3-hop sub-pairs do not flood back
+        // ahead of diverse 2-hop routes).
         if picked_count < max_cycles {
+            if let Some(cap2) = max_2hop_seats_per_pool {
+                let relaxed_cap2 = Some(cap2.saturating_mul(2));
+                for &pos in &two_hop {
+                    if two_picked >= two_hop_quota || picked_count >= max_cycles {
+                        break;
+                    }
+                    if !picked[pos] && can_admit_2hop(pos, &two_hop_pool_counts, relaxed_cap2) {
+                        picked[pos] = true;
+                        picked_count += 1;
+                        two_picked += 1;
+                        record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
+                    }
+                }
+                for pos in 0..distinct.len() {
+                    if picked_count >= max_cycles {
+                        break;
+                    }
+                    if !picked[pos]
+                        && can_admit_2hop(pos, &two_hop_pool_counts, relaxed_cap2)
+                        && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+                    {
+                        picked[pos] = true;
+                        picked_count += 1;
+                        let hops = distinct[pos].1.edge_ids.len();
+                        if hops <= 2 {
+                            two_picked += 1;
+                        } else if hops == 3 {
+                            three_picked += 1;
+                        }
+                        record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
+                    }
+                }
+            }
+        }
+
+        // Pass 2b (Uncapped Lossless Backfill): if seats STILL remain `< max_cycles`, backfill
+        // deferred 2-hop floor, then 3-hop floor, then remaining candidates in exact pure-spread
+        // order so zero seats are ever wasted.
+        if picked_count < max_cycles {
+            for &pos in &two_hop {
+                if two_picked >= two_hop_quota || picked_count >= max_cycles {
+                    break;
+                }
+                if !picked[pos] {
+                    picked[pos] = true;
+                    picked_count += 1;
+                    two_picked += 1;
+                }
+            }
             for &pos in &three_hop {
                 if three_picked >= three_hop_quota || picked_count >= max_cycles {
                     break;
@@ -16290,8 +16500,8 @@ fn select_short_protected_positions<'a>(
     }
 
     // Compact R3a budget (`2 <= max_cycles < 16`): pure-spread short-hop protection +
-    // two-pass `>= 3`-hop pool-pair diversity cap + lossless backfill (ZERO capacity/depth).
-    // Valid incumbent counts toward its hop floor if 2-hop or 3-hop.
+    // two-pass 2-hop per-pool & `>= 3`-hop pool-pair diversity caps + lossless tiered backfill
+    // (ZERO capacity/depth). Valid incumbent counts toward its hop floor if 2-hop or 3-hop.
     let base_short_quota = if max_cycles == 3 {
         2
     } else {
@@ -16308,14 +16518,16 @@ fn select_short_protected_positions<'a>(
 
     if short_quota >= 2 {
         if !two_already_picked {
-            if let Some(&best_2hop) = short_cycles
-                .iter()
-                .find(|&&pos| distinct[pos].1.edge_ids.len() <= 2)
-            {
-                if short_picked < short_quota && picked_count < max_cycles && !picked[best_2hop] {
+            if let Some(&best_2hop) = short_cycles.iter().find(|&&pos| {
+                distinct[pos].1.edge_ids.len() <= 2
+                    && !picked[pos]
+                    && can_admit_2hop(pos, &two_hop_pool_counts, max_2hop_seats_per_pool)
+            }) {
+                if short_picked < short_quota && picked_count < max_cycles {
                     picked[best_2hop] = true;
                     picked_count += 1;
                     short_picked += 1;
+                    record_admitted(best_2hop, &mut pair_counts, &mut two_hop_pool_counts);
                 }
             }
         }
@@ -16323,13 +16535,13 @@ fn select_short_protected_positions<'a>(
             if let Some(&best_3hop) = short_cycles.iter().find(|&&pos| {
                 distinct[pos].1.edge_ids.len() == 3
                     && !picked[pos]
-                    && can_admit_diverse(pos, &pair_counts)
+                    && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
             }) {
                 if short_picked < short_quota && picked_count < max_cycles {
                     picked[best_3hop] = true;
                     picked_count += 1;
                     short_picked += 1;
-                    record_admitted_pairs(best_3hop, &mut pair_counts);
+                    record_admitted(best_3hop, &mut pair_counts, &mut two_hop_pool_counts);
                 }
             }
         }
@@ -16338,24 +16550,65 @@ fn select_short_protected_positions<'a>(
         if short_picked >= short_quota || picked_count >= max_cycles {
             break;
         }
-        if !picked[pos] && can_admit_diverse(pos, &pair_counts) {
+        if !picked[pos]
+            && can_admit_2hop(pos, &two_hop_pool_counts, max_2hop_seats_per_pool)
+            && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+        {
             picked[pos] = true;
             picked_count += 1;
             short_picked += 1;
-            record_admitted_pairs(pos, &mut pair_counts);
+            record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
         }
     }
     for pos in 0..distinct.len() {
         if picked_count >= max_cycles {
             break;
         }
-        if !picked[pos] && can_admit_diverse(pos, &pair_counts) {
+        if !picked[pos]
+            && can_admit_2hop(pos, &two_hop_pool_counts, max_2hop_seats_per_pool)
+            && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+        {
             picked[pos] = true;
             picked_count += 1;
             if distinct[pos].1.edge_ids.len() <= 3 {
                 short_picked += 1;
             }
-            record_admitted_pairs(pos, &mut pair_counts);
+            record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
+        }
+    }
+    if picked_count < max_cycles {
+        if let Some(cap2) = max_2hop_seats_per_pool {
+            let relaxed_cap2 = Some(cap2.saturating_mul(2));
+            for &pos in &short_cycles {
+                if short_picked >= short_quota || picked_count >= max_cycles {
+                    break;
+                }
+                if !picked[pos]
+                    && can_admit_2hop(pos, &two_hop_pool_counts, relaxed_cap2)
+                    && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+                {
+                    picked[pos] = true;
+                    picked_count += 1;
+                    short_picked += 1;
+                    record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
+                }
+            }
+            for pos in 0..distinct.len() {
+                if picked_count >= max_cycles {
+                    break;
+                }
+                if !picked[pos]
+                    && can_admit_2hop(pos, &two_hop_pool_counts, relaxed_cap2)
+                    && can_admit_3hop(pos, &pair_counts, max_3hop_seats_per_pool_pair)
+                {
+                    picked[pos] = true;
+                    picked_count += 1;
+                    if distinct[pos].1.edge_ids.len() <= 3 {
+                        short_picked += 1;
+                    }
+                    record_admitted(pos, &mut pair_counts, &mut two_hop_pool_counts);
+                }
+            }
         }
     }
     if picked_count < max_cycles {
@@ -18416,6 +18669,470 @@ mod tests {
                     out_alt, out_base,
                     "D1-F violated under alternating extreme capacity_weth (max_cycles={max_cycles}, with_inc={with_inc})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn c14_3_two_hop_pool_diversity_caps_crowded_public_pools_unlocking_tricrypto2_26737105() {
+        let zero = BigUint::from(0u32);
+
+        // -------------------------------------------------------------------------
+        // Case A: Exact `26737105 seq=2922/2932` geometry (19 3-hop + 28 2-hop):
+        //   - 2 unrelated top 3-hops + 11 crowded `maker_goliath|pool_usds_df79|*` 3-hops +
+        //     6 crowded `maker_wilbrr|pool_usds_df79|*` 3-hops (19 3-hops total -> C14.2 cuts
+        //     to 6 diverse 3-hops, leaving 22 seats for 2-hops).
+        //   - 28 distinct 2-hop candidates across 10+ makers:
+        //       * 10 touching crowded public pool `pub_tri1` (Curve Tricrypto1 `0x8046`)
+        //       * 7 touching stale V4 hook `pub_v4_a` (`0x58de38`)
+        //       * 7 touching stale V4 hook `pub_v4_b` (`0xdd5df9`)
+        //       * 2 unrelated 2-hop unwinds
+        //       * #27: `maker_goliath|pub_tri2` (Goliath:USDT -> Curve Tricrypto2 `0xd51a`,
+        //              10.83 bps — Goliath's 4th 2-hop cycle after `pub_tri1`, `v4_a`, `v4_b`!)
+        //       * #28: `maker_wilbrr|pub_tri2` (Wilbrr:USDT -> Curve Tricrypto2 `0xd51a`, 9.01 bps)
+        //   - C14.2 (`cap3=Some(2), cap2=None`): 21 of 22 h2 seats monopolized by
+        //     `pub_tri1`/`pub_v4_a`/`pub_v4_b` -> BOTH `maker_goliath|pub_tri2` and
+        //     `maker_wilbrr|pub_tri2` evicted (`SeatCap`)!
+        //   - C14.3 (`cap3=Some(2), cap2=Some(MAX_2HOP_SEATS_PER_POOL)`): caps crowded 2-hop
+        //     public pools in Pass 1 -> ADMITS BOTH `maker_goliath|pub_tri2` AND
+        //     `maker_wilbrr|pub_tri2` directly into Top-28!
+        // -------------------------------------------------------------------------
+        let mut cands: Vec<R3aSeatCandidateInput> = Vec::new();
+        // 2 unrelated high-spread 3-hop cycles
+        for i in 0..2usize {
+            cands.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("h3_top_{i}_a"), format!("h3_top_{i}_b"), format!("h3_top_{i}_c")],
+                pool_set_key: format!("pub_tri1|maker_metric|pool_extra_{i}"),
+                spread_bps: 32.9 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        // 11 crowded 3-hop variants sharing `(maker_goliath, pool_usds_df79)`
+        for i in 0..11usize {
+            cands.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("h3_g_{i}_a"), format!("h3_g_{i}_b"), format!("h3_g_{i}_c")],
+                pool_set_key: format!("maker_goliath|pool_mid_g_{i:02}|pool_usds_df79"),
+                spread_bps: 31.1 - i as f64 * 0.03,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        // 6 crowded 3-hop variants sharing `(maker_wilbrr, pool_usds_df79)`
+        for i in 0..6usize {
+            cands.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("h3_w_{i}_a"), format!("h3_w_{i}_b"), format!("h3_w_{i}_c")],
+                pool_set_key: format!("maker_wilbrr|pool_mid_w_{i:02}|pool_usds_df79"),
+                spread_bps: 30.7 - i as f64 * 0.01,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        // 28 distinct 2-hop candidates reproducing exact `26737105 seq=2922` pool crowding!
+        let h2_specs: Vec<(&str, &str, f64)> = vec![
+            ("maker_goliath", "pub_tri1", 25.90),
+            ("v4_maker_6ecb", "pub_tri1", 25.15),
+            ("maker_blockzen", "pub_tri1", 24.62),
+            ("maker_wilbrr", "pub_tri1", 24.08),
+            ("maker_metric", "pub_bal_dai", 21.58),
+            ("maker_b405", "pub_tri1", 21.56),
+            ("maker_elzorro", "pub_tri1", 20.45),
+            ("maker_metric", "pub_tri1", 19.22),
+            ("maker_goliath", "pub_v4_a", 18.82),
+            ("maker_goliath", "pub_v4_b", 18.82),
+            ("maker_wilbrr", "pub_v4_a", 18.66),
+            ("maker_wilbrr", "pub_v4_b", 18.66),
+            ("maker_2086", "pub_v4_a", 18.19),
+            ("maker_2086", "pub_v4_b", 18.19),
+            ("maker_7704", "pub_tri1", 17.91),
+            ("maker_blockzen", "pub_v4_a", 17.90),
+            ("maker_blockzen", "pub_v4_b", 17.90),
+            ("v4_maker_d0a8", "pub_tri1", 17.81),
+            ("v4_maker_b0fc", "pub_tri1", 17.09),
+            ("maker_5cdb", "pub_v4_a", 16.12),
+            ("maker_5cdb", "pub_v4_b", 16.12),
+            ("v4_maker_1998", "pub_v4_a", 15.61),
+            ("v4_maker_1998", "pub_v4_b", 15.61),
+            ("v4_maker_a313", "pub_v4_a", 15.45),
+            ("v4_maker_a313", "pub_v4_b", 15.45),
+            ("maker_metric", "pub_4d1a", 15.31),
+            ("maker_goliath", "pub_tri2", 10.83),
+            ("maker_wilbrr", "pub_tri2", 9.01),
+        ];
+        let mut goliath_tri2_idx = -1i32;
+        let mut wilbrr_tri2_idx = -1i32;
+        for (i, &(p_a, p_b, spread)) in h2_specs.iter().enumerate() {
+            let idx = cands.len() as i32;
+            if p_a == "maker_goliath" && p_b == "pub_tri2" {
+                goliath_tri2_idx = idx;
+            } else if p_a == "maker_wilbrr" && p_b == "pub_tri2" {
+                wilbrr_tri2_idx = idx;
+            }
+            let mut ks = [p_a, p_b];
+            ks.sort_unstable();
+            cands.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("h2_{i}_a"), format!("h2_{i}_b")],
+                pool_set_key: format!("{}|{}", ks[0], ks[1]),
+                spread_bps: spread,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        assert!(goliath_tri2_idx >= 0 && wilbrr_tri2_idx >= 0);
+
+        let cfg_28 = R3aSeatSelectionConfig {
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            has_capacity: false,
+            incumbent_route_keys: Vec::new(),
+            synthesized_incumbent: None,
+        };
+
+        // Baseline C14.2 (`cap3=Some(2), cap2=None`): reproduces exact Track 4 residual gap!
+        let out_c14_2 = select_r3a_seats_with_pure_hop_floors_and_pool_caps(
+            &cands,
+            &cfg_28,
+            12,
+            5,
+            Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+            None,
+        );
+        assert_eq!(out_c14_2.selected_indices.len(), 28);
+        assert!(
+            !out_c14_2.selected_indices.contains(&goliath_tri2_idx),
+            "C14.2 (cap2=None) must reproduce eviction of Goliath+Tricrypto2 by 21 crowded 2-hop public pool seats"
+        );
+        assert_eq!(
+            out_c14_2.filter_reasons[goliath_tri2_idx as usize],
+            Some(R3aFilterReason::SeatCap)
+        );
+
+        // C14.3 production `select_r3a_seats` (`cap3=2, cap2=MAX_2HOP_SEATS_PER_POOL=4`):
+        let out_c14_3 = select_r3a_seats(&cands, &cfg_28);
+        assert_eq!(out_c14_3.selected_indices.len(), 28);
+        assert!(
+            out_c14_3.selected_indices.contains(&goliath_tri2_idx),
+            "C14.3 2-hop per-pool cap MUST admit Goliath:USDT -> Curve Tricrypto2 into Top-28!"
+        );
+        assert!(
+            out_c14_3.selected_indices.contains(&wilbrr_tri2_idx),
+            "C14.3 2-hop per-pool cap MUST admit Wilbrr:USDT -> Curve Tricrypto2 into Top-28!"
+        );
+        assert_eq!(out_c14_3.filter_reasons[goliath_tri2_idx as usize], None);
+        assert_eq!(out_c14_3.filter_reasons[wilbrr_tri2_idx as usize], None);
+        // USDS->0xdf79 crowded 3-hop seats MUST stay strictly at 4 (2 Goliath + 2 Wilbrr, zero regression!).
+        let usds_selected = out_c14_3
+            .selected_indices
+            .iter()
+            .filter(|&&idx| cands[idx as usize].pool_set_key.contains("pool_usds_df79"))
+            .count();
+        assert_eq!(
+            usds_selected, 4,
+            "Pass 2a relaxed 2-hop backfill must preserve C14.2's 4-seat cap on crowded 3-hop sub-pairs"
+        );
+
+        // -------------------------------------------------------------------------
+        // Case B: Saturated Pass-1 check (add 6 extra unrelated diverse 3-hops so Pass 1
+        // fills all 28 seats without needing Pass 2 -> `Goliath + Tricrypto2` STILL admitted
+        // directly in Pass 1, and crowded `pub_tri1` stays capped at `MAX_2HOP_SEATS_PER_POOL`!).
+        // -------------------------------------------------------------------------
+        let mut cands_sat = cands.clone();
+        for i in 0..6usize {
+            cands_sat.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("sat3_{i}_a"), format!("sat3_{i}_b"), format!("sat3_{i}_c")],
+                pool_set_key: format!("sat_a_{i}|sat_b_{i}|sat_c_{i}"),
+                spread_bps: 8.5 - i as f64 * 0.1,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        let out_sat = select_r3a_seats(&cands_sat, &cfg_28);
+        assert_eq!(out_sat.selected_indices.len(), 28);
+        assert!(
+            out_sat.selected_indices.contains(&goliath_tri2_idx),
+            "Goliath + Tricrypto2 MUST be admitted directly in Pass 1 even when Pass 1 saturates all 28 seats"
+        );
+        let tri1_sat_count = out_sat
+            .selected_indices
+            .iter()
+            .filter(|&&idx| {
+                cands_sat[idx as usize].edge_ids.len() == 2
+                    && cands_sat[idx as usize].pool_set_key.contains("pub_tri1")
+            })
+            .count();
+        assert_eq!(
+            tri1_sat_count, MAX_2HOP_SEATS_PER_POOL,
+            "crowded 2-hop `pub_tri1` must be strictly capped at MAX_2HOP_SEATS_PER_POOL in Pass 1"
+        );
+
+        // -------------------------------------------------------------------------
+        // Case C: Pass-2 lossless backfill when fewer than 28 diverse candidates exist
+        // (15 crowded `pub_a` 2-hops + 15 crowded `pub_b` 2-hops = 30 distinct -> ALL 28 seats
+        // MUST be filled via Pass 2a relaxed `2*cap2` + Pass 2b uncapped backfill, ZERO wasted!).
+        // -------------------------------------------------------------------------
+        let mut cands_bf: Vec<R3aSeatCandidateInput> = Vec::new();
+        for i in 0..15usize {
+            cands_bf.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("bfa_{i}_0"), format!("bfa_{i}_1")],
+                pool_set_key: format!("maker_bf_{i:02}|pub_crowd_a"),
+                spread_bps: 50.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..15usize {
+            cands_bf.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("bfb_{i}_0"), format!("bfb_{i}_1")],
+                pool_set_key: format!("maker_bf_{i:02}|pub_crowd_b"),
+                spread_bps: 30.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        let out_bf = select_r3a_seats(&cands_bf, &cfg_28);
+        assert_eq!(
+            out_bf.selected_indices.len(),
+            28,
+            "Pass 2 lossless backfill MUST fill all 28 seats with zero wasted seats"
+        );
+    }
+
+    #[test]
+    fn c14_3_two_hop_single_dominant_hub_never_starved() {
+        let zero = BigUint::from(0u32);
+        let cfg_28 = R3aSeatSelectionConfig {
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            has_capacity: false,
+            incumbent_route_keys: Vec::new(),
+            synthesized_incumbent: None,
+        };
+
+        // Case 1: Single active PropAMM `maker_goliath` appears in 100% (10/10) of eligible
+        // 2-hop cycles paired with 10 distinct public unwind pools, alongside 25 higher-spread
+        // diverse 3-hop cycles. Because `maker_goliath` appears in 100% >= 80% of eligible
+        // 2-hop cycles, it MUST be exempt from `MAX_2HOP_SEATS_PER_POOL` and ALL 10 distinct
+        // 2-hop unwinds MUST be admitted in Pass 1 (ZERO single-maker starvation!).
+        let mut cands_100: Vec<R3aSeatCandidateInput> = Vec::new();
+        for i in 0..25usize {
+            cands_100.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("d3_{i}_a"), format!("d3_{i}_b"), format!("d3_{i}_c")],
+                pool_set_key: format!("p3a_{i:02}|p3b_{i:02}|p3c_{i:02}"),
+                spread_bps: 90.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..10usize {
+            cands_100.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("gol_{i}_a"), format!("gol_{i}_b")],
+                pool_set_key: format!("maker_goliath|pub_unwind_{i:02}"),
+                spread_bps: 40.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        let out_100 = select_r3a_seats(&cands_100, &cfg_28);
+        assert_eq!(out_100.selected_indices.len(), 28);
+        let gol_admitted_100 = out_100
+            .selected_indices
+            .iter()
+            .filter(|&&idx| cands_100[idx as usize].edge_ids.len() == 2)
+            .count();
+        assert_eq!(
+            gol_admitted_100, 10,
+            "single dominant hub (100% of 2-hop cycles) MUST have all 10 unwinds admitted in Pass 1"
+        );
+
+        // Case 2: Dominant hub at 90% (9/10 of eligible 2-hop cycles >= 80% threshold) +
+        // 1 unrelated 2-hop cycle + 25 higher-spread diverse 3-hops -> STILL exempt, all 10
+        // 2-hop cycles admitted in Pass 1!
+        let mut cands_90 = cands_100.clone();
+        let last_idx = cands_90.len() - 1;
+        cands_90[last_idx].pool_set_key = "maker_other|pub_unwind_09".into();
+        let out_90 = select_r3a_seats(&cands_90, &cfg_28);
+        let h2_admitted_90 = out_90
+            .selected_indices
+            .iter()
+            .filter(|&&idx| cands_90[idx as usize].edge_ids.len() == 2)
+            .count();
+        assert_eq!(
+            h2_admitted_90, 10,
+            "single dominant hub at 90% (>= 80%) MUST remain exempt so none of its 9 unwinds are starved"
+        );
+
+        // Case 3: Two balanced hubs at 50%/50% (6/12 each < 80%) + 25 diverse 3-hops -> NEITHER
+        // is a >= 80% single dominant hub, so BOTH are capped at MAX_2HOP_SEATS_PER_POOL (4+4=8
+        // in Pass 1, with Pass 1c filling the remaining 20 seats from diverse 3-hops!).
+        let mut cands_50: Vec<R3aSeatCandidateInput> = Vec::new();
+        for i in 0..25usize {
+            cands_50.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("b3_{i}_a"), format!("b3_{i}_b"), format!("b3_{i}_c")],
+                pool_set_key: format!("b3a_{i:02}|b3b_{i:02}|b3c_{i:02}"),
+                spread_bps: 90.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..6usize {
+            cands_50.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("ha_{i}_a"), format!("ha_{i}_b")],
+                pool_set_key: format!("hub_a|pub_a_{i:02}"),
+                spread_bps: 40.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..6usize {
+            cands_50.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("hb_{i}_a"), format!("hb_{i}_b")],
+                pool_set_key: format!("hub_b|pub_b_{i:02}"),
+                spread_bps: 30.0 - i as f64,
+                capacity_weth: zero.clone(),
+                pre_filter_reason: None,
+            });
+        }
+        let out_50 = select_r3a_seats(&cands_50, &cfg_28);
+        assert_eq!(out_50.selected_indices.len(), 28);
+        let hub_a_sel = out_50
+            .selected_indices
+            .iter()
+            .filter(|&&idx| cands_50[idx as usize].pool_set_key.starts_with("hub_a|"))
+            .count();
+        let hub_b_sel = out_50
+            .selected_indices
+            .iter()
+            .filter(|&&idx| cands_50[idx as usize].pool_set_key.starts_with("hub_b|"))
+            .count();
+        assert_eq!(hub_a_sel, MAX_2HOP_SEATS_PER_POOL);
+        assert_eq!(hub_b_sel, MAX_2HOP_SEATS_PER_POOL);
+    }
+
+    #[test]
+    fn c14_3_two_hop_diversity_preserves_d1_f_zero_capacity_invariant() {
+        let mut base: Vec<R3aSeatCandidateInput> = Vec::new();
+        // Multi-maker crowded 2-hop pools + exact spread ties + crowded 3-hop pairs
+        for i in 0..10usize {
+            base.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("c3_{i}_a"), format!("c3_{i}_b"), format!("c3_{i}_c")],
+                pool_set_key: format!("maker_0|pool_leaf_{i:02}|pool_usds"),
+                spread_bps: 80.0 - (i / 2) as f64,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..10usize {
+            base.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("t1_{i}_a"), format!("t1_{i}_b")],
+                pool_set_key: format!("maker_{i:02}|pub_tri1"),
+                spread_bps: 50.0 - (i / 2) as f64,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..8usize {
+            base.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("v4a_{i}_a"), format!("v4a_{i}_b")],
+                pool_set_key: format!("maker_{i:02}|pub_v4_a"),
+                spread_bps: 40.0 - (i / 2) as f64,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..8usize {
+            base.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("v4b_{i}_a"), format!("v4b_{i}_b")],
+                pool_set_key: format!("maker_{i:02}|pub_v4_b"),
+                spread_bps: 40.0 - (i / 2) as f64,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: None,
+            });
+        }
+        for i in 0..6usize {
+            base.push(R3aSeatCandidateInput {
+                edge_ids: vec![format!("t2_{i}_a"), format!("t2_{i}_b")],
+                pool_set_key: format!("maker_{i:02}|pub_tri2"),
+                spread_bps: 20.0 - (i / 2) as f64,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: None,
+            });
+        }
+
+        let inverted_huge: Vec<R3aSeatCandidateInput> = base
+            .iter()
+            .enumerate()
+            .map(|(i, c)| R3aSeatCandidateInput {
+                capacity_weth: if i < 20 {
+                    BigUint::from(1u32)
+                } else {
+                    BigUint::from(u128::MAX)
+                },
+                ..c.clone()
+            })
+            .collect();
+        let alternating_extreme: Vec<R3aSeatCandidateInput> = base
+            .iter()
+            .enumerate()
+            .map(|(i, c)| R3aSeatCandidateInput {
+                capacity_weth: if i.is_multiple_of(2) {
+                    BigUint::from(u128::MAX)
+                } else {
+                    BigUint::from(0u32)
+                },
+                ..c.clone()
+            })
+            .collect();
+
+        let synth_2hop_zero = R3aSeatCandidateInput {
+            edge_ids: vec!["synth_h2_a".into(), "synth_h2_b".into()],
+            pool_set_key: "maker_00|pub_tri1".into(),
+            spread_bps: 5.0,
+            capacity_weth: BigUint::from(0u32),
+            pre_filter_reason: None,
+        };
+        let synth_2hop_max = R3aSeatCandidateInput {
+            capacity_weth: BigUint::from(u128::MAX),
+            ..synth_2hop_zero.clone()
+        };
+
+        for &max_cycles in &[3usize, 6, 12, 16, 28] {
+            for with_inc in [false, true] {
+                let inc_keys = if with_inc {
+                    vec!["synth_h2_a->synth_h2_b".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let cfg_off = R3aSeatSelectionConfig {
+                    max_cycles,
+                    distinct_scan_cap: 112,
+                    has_capacity: false,
+                    incumbent_route_keys: inc_keys.clone(),
+                    synthesized_incumbent: with_inc.then(|| synth_2hop_zero.clone()),
+                };
+                let cfg_on = R3aSeatSelectionConfig {
+                    max_cycles,
+                    distinct_scan_cap: 112,
+                    has_capacity: true,
+                    incumbent_route_keys: inc_keys,
+                    synthesized_incumbent: with_inc.then(|| synth_2hop_max.clone()),
+                };
+                let out_base = select_r3a_seats(&base, &cfg_off);
+                let out_inv = select_r3a_seats(&inverted_huge, &cfg_on);
+                let out_alt = select_r3a_seats(&alternating_extreme, &cfg_on);
+                assert_eq!(
+                    out_inv, out_base,
+                    "D1-F violated under inverted huge capacity_weth + has_capacity=true (max_cycles={max_cycles}, with_inc={with_inc})"
+                );
+                assert_eq!(
+                    out_alt, out_base,
+                    "D1-F violated under alternating extreme capacity_weth (max_cycles={max_cycles}, with_inc={with_inc})"
+                );
+                if with_inc {
+                    assert_eq!(
+                        out_base.selected_indices[0], -1,
+                        "pinned 2-hop incumbent must always occupy Seat #1 (max_cycles={max_cycles})"
+                    );
+                }
             }
         }
     }
