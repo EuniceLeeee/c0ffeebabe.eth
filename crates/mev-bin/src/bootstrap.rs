@@ -2415,6 +2415,97 @@ impl WaveSink for AccountingDryRunWaveSink {
     }
 }
 
+fn parse_env_mev_share_privacy_builders(
+    env: &dyn EnvSource,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = env.get("MEV_SHARE_PRIVACY_BUILDERS") else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut builders = Vec::new();
+    for tok in raw.split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !builders.iter().any(|existing: &String| existing == trimmed) {
+            builders.push(trimmed.to_string());
+        }
+    }
+    if builders.is_empty() {
+        return Err(
+            "invalid MEV_SHARE_PRIVACY_BUILDERS: expected comma-separated Flashbots builder names"
+                .to_string(),
+        );
+    }
+    Ok(Some(builders))
+}
+
+fn parse_env_mev_share_stream_builder_map(
+    env: &dyn EnvSource,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(raw) = env.get("MEV_SHARE_STREAM_BUILDER_MAP") else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut overrides = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((stream, builder)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "invalid MEV_SHARE_STREAM_BUILDER_MAP entry '{trimmed}': expected stream=BuilderName"
+            ));
+        };
+        let stream_key = stream.trim().to_ascii_lowercase();
+        let builder_name = builder.trim();
+        if stream_key.is_empty() || builder_name.is_empty() {
+            return Err(format!(
+                "invalid MEV_SHARE_STREAM_BUILDER_MAP entry '{trimmed}': stream and builder name must be non-empty"
+            ));
+        }
+        overrides.push((stream_key, builder_name.to_string()));
+    }
+    if overrides.is_empty() {
+        return Err(
+            "invalid MEV_SHARE_STREAM_BUILDER_MAP: expected comma-separated stream=BuilderName entries"
+                .to_string(),
+        );
+    }
+    Ok(Some(overrides))
+}
+
+fn build_mev_share_channel_route(
+    env: &dyn EnvSource,
+    allow_localhost_for_tests: bool,
+) -> Result<ChannelRouteConfig, String> {
+    let url = env
+        .get("MEV_SHARE_RELAY_URL")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://relay.flashbots.net".to_string());
+    assert_channel_endpoint_allowed(
+        PrivateChannelEndpointKind::MevShare,
+        &url,
+        allow_localhost_for_tests,
+    )?;
+    let mut route = ChannelRouteConfig::mev_share(url);
+    if let Some(builders) = parse_env_mev_share_privacy_builders(env)? {
+        route = route.with_mev_share_privacy_builders(builders);
+    }
+    if let Some(overrides) = parse_env_mev_share_stream_builder_map(env)? {
+        for (stream, builder) in overrides {
+            route = route.with_mev_share_stream_builder_override(stream, builder);
+        }
+    }
+    Ok(route)
+}
+
 /// Single Wave R4 production `WaveSink` builder constructing:
 /// - [`DryRunWaveSink`] for `live --dry-run`, `replay`, and `accept` (real `fast_sign` EIP-1559
 ///   signing + live `< 1 µs` `QuoteDependencyValidator` against `r2_overlay.overlay_store()`);
@@ -2705,12 +2796,7 @@ pub fn build_production_wave_sink_with_env(
                 routes.push(ChannelRouteConfig::builder_bundle(endpoints));
             }
             WaveChannelKind::MevShare => {
-                let url = env
-                    .get("MEV_SHARE_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://relay.flashbots.net".to_string());
-                assert_channel_endpoint_allowed(PrivateChannelEndpointKind::MevShare, &url, false)?;
-                routes.push(ChannelRouteConfig::mev_share(url));
+                routes.push(build_mev_share_channel_route(env, false)?);
             }
             WaveChannelKind::MevBlocker => {
                 let url = resolve_mev_blocker_rpc_url(env);
@@ -24923,5 +25009,70 @@ mod tests {
         assert_eq!(built_ok.wired_channels, vec![WaveChannelKind::BuilderBundle]);
 
         let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn track1_b0_mev_share_channel_route_env_privacy_builders_and_stream_map_overrides() {
+        // 1. Default route populates official Flashbots registered builder names & stream map.
+        let default_route =
+            build_mev_share_channel_route(&MapEnv::default(), false).expect("default route");
+        assert_eq!(default_route.endpoint_url, "https://relay.flashbots.net");
+        assert_eq!(
+            default_route.mev_share_privacy_builders,
+            vec![
+                "flashbots",
+                "beaverbuild.org",
+                "rsync",
+                "Titan",
+                "builder0x69",
+                "f1b.io"
+            ]
+        );
+        assert_eq!(
+            default_route
+                .mev_share_stream_builder_map
+                .get("titan-eu")
+                .map(String::as_str),
+            Some("Titan")
+        );
+
+        // 2. Env override for `MEV_SHARE_PRIVACY_BUILDERS` and `MEV_SHARE_STREAM_BUILDER_MAP`
+        //    preserves exact Flashbots casing, deduplicates, and extends/overrides mappings.
+        let custom_env = MapEnv::default()
+            .with(
+                "MEV_SHARE_PRIVACY_BUILDERS",
+                " flashbots, Titan , beaverbuild.org, Titan ",
+            )
+            .with(
+                "MEV_SHARE_STREAM_BUILDER_MAP",
+                "bombora=BomboraCustom,Titan-EU=TitanOverride",
+            );
+        let custom_route =
+            build_mev_share_channel_route(&custom_env, false).expect("custom route");
+        assert_eq!(
+            custom_route.mev_share_privacy_builders,
+            vec!["flashbots", "Titan", "beaverbuild.org"]
+        );
+        assert_eq!(
+            custom_route
+                .mev_share_stream_builder_map
+                .get("bombora")
+                .map(String::as_str),
+            Some("BomboraCustom")
+        );
+        assert_eq!(
+            custom_route
+                .mev_share_stream_builder_map
+                .get("titan-eu")
+                .map(String::as_str),
+            Some("TitanOverride")
+        );
+
+        // 3. Malformed env values fail closed cleanly.
+        let bad_builders = MapEnv::default().with("MEV_SHARE_PRIVACY_BUILDERS", " , , ");
+        assert!(build_mev_share_channel_route(&bad_builders, false).is_err());
+
+        let bad_map = MapEnv::default().with("MEV_SHARE_STREAM_BUILDER_MAP", "bombora_missing_eq");
+        assert!(build_mev_share_channel_route(&bad_map, false).is_err());
     }
 }

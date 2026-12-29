@@ -36,11 +36,13 @@ use mev_submitter::{
     classify_submission_receipt, compute_submission_fees, derive_signer_address,
     encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
     encode_mev_blocker_send_bundle_json_rpc, encode_mev_blocker_send_raw_tx_json_rpc,
-    encode_mev_share_send_bundle_json_rpc, encode_mev_share_wire_replacement_uuid,
-    encode_servo_send_bundle_json_rpc, encode_servo_wire_replacement_uuid,
-    fast_sign_flashbots_auth_header_value, parse_chrony_tracking, positive_gross_profit_bid,
-    production_economics_safety_reject, resolve_dynamic_expected_inner_gas,
+    encode_mev_share_send_bundle_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
+    encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
+    encode_servo_wire_replacement_uuid, fast_sign_flashbots_auth_header_value,
+    parse_chrony_tracking, positive_gross_profit_bid, production_economics_safety_reject,
+    resolve_dynamic_expected_inner_gas, resolve_mev_share_privacy_builders,
     shape_builder_bundle_json_rpc, sign_eip1559_and_flashbots_header,
+    default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
     standing_position_safety_reject, validate_live_safety, BoundedLiveSessionBounds,
     BoundedLiveSessionMarker, BribeGasBasis, BribePaymentMode, BuilderEndpointConfig,
     BundleSubmissionMode, ChannelRouteConfig, CircuitBreakerConfig, ClockSyncStatus,
@@ -811,6 +813,9 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     assert!(share_reqs[0].body.contains(r#""method":"mev_sendBundle""#));
     assert!(share_reqs[0].body.contains(r#""canRevert":false"#));
     assert!(share_reqs[0].body.contains(&victim_hash));
+    assert!(share_reqs[0].body.contains(
+        r#""privacy":{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}"#
+    ));
     assert!(share_reqs[0].headers.contains_key("x-flashbots-signature"));
 
     // MEV-Share host isolation fails closed when localhost test flag is disabled
@@ -2568,4 +2573,127 @@ fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_vi
     assert_eq!(builder_srv.requests().len(), 3);
     assert_eq!(blocker_srv.requests().len(), 3);
     assert_eq!(servo_srv.requests().len(), 3);
+}
+
+#[test]
+fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() {
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_005_000_000u64;
+    let target_block = 26_709_000u64;
+    let clock = VirtualClock::new(now_ms);
+    let victim_hash = B256::repeat_byte(0x99);
+    let victim_hash_hex = format!("{victim_hash:#x}");
+
+    let share_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+        )
+    });
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![ChannelRouteConfig::mev_share(share_srv.url())],
+        make_live_safety_config(owner, true),
+    )
+    .expect("mev_share sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(55).expect("sync nonce 55");
+
+    // 1. Direct wire helper sanity check with default Bundle A list + single-builder Bundle B.
+    let defaults = default_mev_share_privacy_builders();
+    let map = default_mev_share_stream_builder_map();
+    let resolved_a =
+        resolve_mev_share_privacy_builders(None, &defaults, &map).expect("resolve Bundle A");
+    let resolved_b = resolve_mev_share_privacy_builders(Some("titan-eu"), &defaults, &map)
+        .expect("resolve Bundle B");
+    assert_eq!(resolved_b, vec!["Titan"]);
+    let wire_a = encode_mev_share_send_bundle_json_rpc_with_privacy(
+        std::slice::from_ref(&victim_hash_hex),
+        "0x02f805",
+        target_block,
+        Some(&resolved_a),
+    )
+    .expect("wire Bundle A");
+    assert!(wire_a.contains(
+        r#""privacy":{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}"#
+    ));
+
+    // 2. Bundle A (`overlay_builder_stream = None`) -> full MEV-Share builder list on wire.
+    let mut cand_a = make_candidate(target_block, now_ms);
+    cand_a.nonce = 0;
+    cand_a.logical_replacement_uuid = "victim:mev-share:9999:base".to_string();
+    let ctx_a = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+        overlay_builder_stream: None,
+    };
+    assert_eq!(
+        sink.submit_wave_with_context(&cand_a, &ctx_a, &clock).kind,
+        WaveDispositionKind::Submitted
+    );
+
+    // 3. Bundle B (`overlay_builder_stream = Some("titan-eu")`) -> `"privacy":{"builders":["Titan"]}` ONLY.
+    let mut cand_b = make_candidate(target_block, now_ms);
+    cand_b.nonce = 0;
+    cand_b.logical_replacement_uuid = "victim:mev-share:9999:overlay:titan-eu".to_string();
+    cand_b.calldata = Bytes::from_static(&[0xca, 0xfe, 0x01]);
+    let ctx_b = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+        overlay_builder_stream: Some("titan-eu".to_string()),
+    };
+    assert_eq!(
+        sink.submit_wave_with_context(&cand_b, &ctx_b, &clock).kind,
+        WaveDispositionKind::Submitted
+    );
+
+    // 4. Bundle B unmapped stream (`Some("bombora")`) -> fail-closed, 0 HTTP requests sent!
+    let mut cand_bad = make_candidate(target_block, now_ms);
+    cand_bad.nonce = 0;
+    cand_bad.logical_replacement_uuid = "victim:mev-share:9999:overlay:bombora".to_string();
+    cand_bad.calldata = Bytes::from_static(&[0xca, 0xfe, 0x02]);
+    let ctx_bad = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+        overlay_builder_stream: Some("bombora".to_string()),
+    };
+    let disp_bad = sink.submit_wave_with_context(&cand_bad, &ctx_bad, &clock);
+    assert_eq!(disp_bad.kind, WaveDispositionKind::RejectedSafetyGuard);
+    assert!(
+        disp_bad
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("mev_share_unmapped_overlay_builder_stream")),
+        "expected unmapped error, got {:?}",
+        disp_bad.reason
+    );
+
+    let reqs = share_srv.requests();
+    assert_eq!(reqs.len(), 2, "only Bundle A and Bundle B (titan-eu) must hit HTTP");
+    let parsed_a: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("parse A");
+    let parsed_b: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("parse B");
+    assert_eq!(
+        parsed_a["params"][0]["privacy"]["builders"],
+        serde_json::json!([
+            "flashbots",
+            "beaverbuild.org",
+            "rsync",
+            "Titan",
+            "builder0x69",
+            "f1b.io"
+        ])
+    );
+    assert_eq!(
+        parsed_b["params"][0]["privacy"]["builders"],
+        serde_json::json!(["Titan"])
+    );
+    assert!(reqs[0].headers.contains_key("x-flashbots-signature"));
+    assert!(reqs[1].headers.contains_key("x-flashbots-signature"));
 }

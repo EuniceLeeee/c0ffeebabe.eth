@@ -48,12 +48,14 @@ use crate::safety::{
 use crate::wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
     build_safe_state_stream_bundle_json_rpc_with_seq, classify_http_response_ambiguity,
-    classify_submission_receipt, encode_builder_cancel_json_rpc,
+    classify_submission_receipt, default_mev_share_privacy_builders,
+    default_mev_share_stream_builder_map, encode_builder_cancel_json_rpc,
     encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
-    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
+    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, shape_builder_bundle_json_rpc_with_seq,
-    HttpResponseAmbiguityKind, PrivateChannelEndpointKind,
+    encode_servo_wire_replacement_uuid, resolve_mev_share_privacy_builders,
+    shape_builder_bundle_json_rpc_with_seq, HttpResponseAmbiguityKind,
+    PrivateChannelEndpointKind,
 };
 
 /// Default per-request HTTP timeout for live channel calls (milliseconds).
@@ -943,6 +945,12 @@ pub struct ChannelRouteConfig {
     pub state_stream_atomic_mode: bool,
     pub require_api_key: bool,
     pub require_victim_context: bool,
+    /// Configured Flashbots MEV-Share `privacy.builders` target list for Bundle A
+    /// (`overlay_builder_stream == None`). Respects exact Flashbots registered builder casing.
+    pub mev_share_privacy_builders: Vec<String>,
+    /// Configured stream-name -> canonical Flashbots MEV-Share builder name overrides/extensions
+    /// for Bundle B single-builder targeting (`overlay_builder_stream == Some(stream)`).
+    pub mev_share_stream_builder_map: BTreeMap<String, String>,
 }
 
 impl ChannelRouteConfig {
@@ -960,6 +968,8 @@ impl ChannelRouteConfig {
             state_stream_atomic_mode: true,
             require_api_key: false,
             require_victim_context: false,
+            mev_share_privacy_builders: Vec::new(),
+            mev_share_stream_builder_map: BTreeMap::new(),
         }
     }
 
@@ -973,7 +983,39 @@ impl ChannelRouteConfig {
             state_stream_atomic_mode: false,
             require_api_key: false,
             require_victim_context: true,
+            mev_share_privacy_builders: default_mev_share_privacy_builders(),
+            mev_share_stream_builder_map: default_mev_share_stream_builder_map(),
         }
+    }
+
+    /// Overrides the Bundle A (`overlay_builder_stream == None`) Flashbots MEV-Share
+    /// `privacy.builders` list on this route.
+    pub fn with_mev_share_privacy_builders(mut self, builders: Vec<String>) -> Self {
+        self.mev_share_privacy_builders = builders;
+        self
+    }
+
+    /// Replaces the Bundle B stream -> canonical Flashbots MEV-Share builder name map on this route.
+    pub fn with_mev_share_stream_builder_map(mut self, map: BTreeMap<String, String>) -> Self {
+        self.mev_share_stream_builder_map = map;
+        self
+    }
+
+    /// Inserts or overrides a single stream -> canonical Flashbots MEV-Share builder mapping
+    /// (normalizing the stream key to lowercase so overrides cleanly replace built-in entries).
+    pub fn with_mev_share_stream_builder_override(
+        mut self,
+        stream: impl Into<String>,
+        builder: impl Into<String>,
+    ) -> Self {
+        let key = stream.into().trim().to_ascii_lowercase();
+        let val = builder.into().trim().to_string();
+        if !key.is_empty() {
+            self.mev_share_stream_builder_map
+                .retain(|k, _| !k.trim().eq_ignore_ascii_case(&key));
+            self.mev_share_stream_builder_map.insert(key, val);
+        }
+        self
     }
 
     pub fn mev_blocker(
@@ -990,6 +1032,8 @@ impl ChannelRouteConfig {
             state_stream_atomic_mode: false,
             require_api_key: false,
             require_victim_context: wire_mode == MevBlockerWireMode::SendBundle,
+            mev_share_privacy_builders: Vec::new(),
+            mev_share_stream_builder_map: BTreeMap::new(),
         }
     }
 
@@ -1003,6 +1047,8 @@ impl ChannelRouteConfig {
             state_stream_atomic_mode: false,
             require_api_key: true,
             require_victim_context: true,
+            mev_share_privacy_builders: Vec::new(),
+            mev_share_stream_builder_map: BTreeMap::new(),
         }
     }
 
@@ -1017,6 +1063,8 @@ impl ChannelRouteConfig {
                 state_stream_atomic_mode: true,
                 require_api_key: false,
                 require_victim_context: false,
+                mev_share_privacy_builders: Vec::new(),
+                mev_share_stream_builder_map: BTreeMap::new(),
             },
             WaveChannelKind::MevShare => Self::mev_share(endpoint_url),
             WaveChannelKind::MevBlocker => {
@@ -1032,6 +1080,8 @@ impl ChannelRouteConfig {
                 state_stream_atomic_mode: false,
                 require_api_key: false,
                 require_victim_context: false,
+                mev_share_privacy_builders: Vec::new(),
+                mev_share_stream_builder_map: BTreeMap::new(),
             },
         }
     }
@@ -1370,6 +1420,28 @@ impl LiveMultiChannelWaveSink {
         Ok(self)
     }
 
+    pub fn with_mev_share_privacy_builders(mut self, builders: Vec<String>) -> Self {
+        if let Some(route) = self
+            .configured_channels
+            .iter_mut()
+            .find(|c| c.channel == WaveChannelKind::MevShare)
+        {
+            route.mev_share_privacy_builders = builders;
+        }
+        self
+    }
+
+    pub fn with_mev_share_stream_builder_map(mut self, map: BTreeMap<String, String>) -> Self {
+        if let Some(route) = self
+            .configured_channels
+            .iter_mut()
+            .find(|c| c.channel == WaveChannelKind::MevShare)
+        {
+            route.mev_share_stream_builder_map = map;
+        }
+        self
+    }
+
     pub fn with_mev_blocker_wire_mode(mut self, mode: MevBlockerWireMode) -> Self {
         if let Some(route) = self
             .configured_channels
@@ -1702,6 +1774,13 @@ impl LiveMultiChannelWaveSink {
                             .to_string(),
                     );
                 }
+                // Fail-closed BEFORE signing/nonce/budget/HTTP if Bundle B overlay stream is
+                // unmapped (or Bundle A builder list is empty).
+                let _ = resolve_mev_share_privacy_builders(
+                    ctx.overlay_builder_stream.as_deref(),
+                    &route.mev_share_privacy_builders,
+                    &route.mev_share_stream_builder_map,
+                )?;
             }
             WaveChannelKind::MevBlocker => {
                 assert_channel_endpoint_allowed(
@@ -2394,10 +2473,16 @@ impl LiveMultiChannelWaveSink {
                                 .to_string(),
                         );
                     }
-                    let body = encode_mev_share_send_bundle_json_rpc(
+                    let privacy_builders = resolve_mev_share_privacy_builders(
+                        ctx.overlay_builder_stream.as_deref(),
+                        &route.mev_share_privacy_builders,
+                        &route.mev_share_stream_builder_map,
+                    )?;
+                    let body = encode_mev_share_send_bundle_json_rpc_with_privacy(
                         &victims,
                         signed_raw_tx_hex,
                         target_block,
+                        Some(&privacy_builders),
                     )?;
                     let flashbots_sig =
                         fast_sign_flashbots_auth_header_cached(auth_signer, &body)?;
@@ -5849,5 +5934,278 @@ mod tests {
         assert_eq!(fb_relay.request_count(), 1);
         assert_eq!(titan_relay.request_count(), 2);
         assert_eq!(beaver_relay.request_count(), 1);
+    }
+
+    #[test]
+    fn track1_b0_mev_share_privacy_builders_bundle_a_b_replacement_and_fail_closed() {
+        let now_ms = 1_798_012_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb = 26_740_400u64;
+        let owner = derive_signer_address(TEST_ANVIL_PK_0).expect("derive owner");
+        let share_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-b0-mevshare-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let runtime_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: owner_balance,
+            max_wallet_wei: Some(crate::safety::AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(crate::safety::BoundedLiveSessionMarker {
+                session_id: "b0-mev-share-session".to_string(),
+                max_blocks: 100,
+                max_spend_wei: initial_remaining,
+                expires_at_ms: now_ms + 300_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(crate::safety::BoundedLiveSessionBounds {
+                first_target_block: tb,
+                last_target_block: tb + 99,
+                cumulative_spent_wei: U256::ZERO,
+            }),
+            coinbase_tipper_bytecode: crate::safety::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(crate::safety::canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(initial_remaining),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+        let followup = Arc::new(SubmissionFollowup::new(
+            crate::followup::CircuitBreakerConfig::default(),
+            Some(owner_balance),
+        ));
+        let sink = LiveMultiChannelWaveSink::new_multi_channel(
+            vec![ChannelRouteConfig::mev_share(share_relay.url.clone())],
+            safety_cfg.clone(),
+        )
+        .expect("mev-share sink")
+        .with_signer_private_key(TEST_ANVIL_PK_0)
+        .with_allow_localhost_for_tests(true)
+        .with_followup(Arc::clone(&followup))
+        .with_safety_state(runtime_state.clone());
+        sink.sync_onchain_nonce(400).expect("sync nonce");
+
+        let victim_hash = B256::repeat_byte(0xef);
+        let victim_hash_hex = format!("{victim_hash:#x}");
+
+        // 1. Bundle A (`overlay_builder_stream = None`) -> emits full 6-builder official list!
+        let mut cand_a =
+            sample_candidate(&format!("victim:mev-share:efef:base:{tb}"), 9301, now_ms);
+        cand_a.stream_name = "mev-share".to_string();
+        cand_a.target_block = tb;
+        cand_a.parent_block = tb - 1;
+        cand_a.nonce = 0;
+        let ctx_a = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: None,
+        };
+        let disp_a = sink.submit_wave_with_context(&cand_a, &ctx_a, &clock);
+        assert_eq!(
+            disp_a.kind,
+            WaveDispositionKind::Submitted,
+            "Bundle A must submit: {:?}",
+            disp_a.reason
+        );
+        assert_eq!(share_relay.request_count(), 1);
+        let req_a: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[0]).expect("parse req A");
+        assert_eq!(req_a["method"], "mev_sendBundle");
+        assert_eq!(req_a["params"][0]["body"][0]["hash"], victim_hash_hex);
+        assert_eq!(
+            req_a["params"][0]["privacy"]["builders"],
+            serde_json::json!([
+                "flashbots",
+                "beaverbuild.org",
+                "rsync",
+                "Titan",
+                "builder0x69",
+                "f1b.io"
+            ])
+        );
+
+        // 2. Bundle B (`overlay_builder_stream = Some("titan-eu")`) -> `"privacy":{"builders":["Titan"]}` ONLY!
+        let mut cand_b = sample_candidate(
+            &format!("victim:mev-share:efef:overlay:titan-eu:{tb}"),
+            9302,
+            now_ms,
+        );
+        cand_b.stream_name = "mev-share".to_string();
+        cand_b.target_block = tb;
+        cand_b.parent_block = tb - 1;
+        cand_b.nonce = 0;
+        cand_b.calldata = Bytes::from_static(&[0xaa, 0xbb, 0x01]);
+        let ctx_b = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: Some("titan-eu".to_string()),
+        };
+        let disp_b = sink.submit_wave_with_context(&cand_b, &ctx_b, &clock);
+        assert_eq!(
+            disp_b.kind,
+            WaveDispositionKind::Submitted,
+            "Bundle B (titan-eu) must submit: {:?}",
+            disp_b.reason
+        );
+        assert_eq!(share_relay.request_count(), 2);
+        let req_b: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[1]).expect("parse req B");
+        assert_eq!(
+            req_b["params"][0]["privacy"]["builders"],
+            serde_json::json!(["Titan"])
+        );
+
+        // 3. Wave 2 replacement of Bundle B MUST preserve `overlay_builder_stream = Some("titan-eu")`
+        //    and STILL emit `["Titan"]` ONLY (never degrading to full builder list)!
+        let mut cand_b_w2 = cand_b.clone();
+        cand_b_w2.wave_index = 2;
+        cand_b_w2.calldata = Bytes::from_static(&[0xaa, 0xbb, 0x02]);
+        let repl_b_w2 = sink.sign_wave(&cand_b_w2, &clock).expect("sign repl B w2");
+        let repl_out = sink
+            .revoke_or_replace(
+                &RevokeOrReplaceRequest {
+                    stream_name: cand_b.stream_name.clone(),
+                    target_block: tb,
+                    logical_replacement_uuid: cand_b.logical_replacement_uuid.clone(),
+                    cancel_gen: 0,
+                    reason: "mev_share_bundle_b_replace".to_string(),
+                    revoked_venue_keys: vec![],
+                    replacement: Some(repl_b_w2),
+                    requested_at_ms: now_ms + 10,
+                },
+                &clock,
+            )
+            .expect("Bundle B replacement must succeed");
+        assert_eq!(repl_out, RevokeOrReplaceOutcome::Replaced);
+        assert_eq!(share_relay.request_count(), 3);
+        let req_b_w2: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[2])
+                .expect("parse req B w2");
+        assert_eq!(
+            req_b_w2["params"][0]["privacy"]["builders"],
+            serde_json::json!(["Titan"])
+        );
+
+        // 4. Bundle B with unmapped stream (`Some("bombora")` and `Some("unknown-stream")`) ->
+        //    FAIL CLOSED with 0 HTTP requests sent (no leak to Flashbots or any other builder)!
+        for (idx, unmapped) in ["bombora", "unknown-stream"].iter().enumerate() {
+            let mut cand_bad = sample_candidate(
+                &format!("victim:mev-share:efef:overlay:{unmapped}:{tb}"),
+                9310 + idx as u64,
+                now_ms,
+            );
+            cand_bad.stream_name = "mev-share".to_string();
+            cand_bad.target_block = tb;
+            cand_bad.parent_block = tb - 1;
+            cand_bad.nonce = 0;
+            cand_bad.calldata = Bytes::from(vec![0xee, idx as u8]);
+            let ctx_bad = SubmissionContext {
+                victim_raw_txs: Vec::new(),
+                victim_tx_hashes: vec![victim_hash],
+                target_channels: vec![WaveChannelKind::MevShare],
+                requires_victim_context: true,
+                overlay_builder_stream: Some((*unmapped).to_string()),
+            };
+            let disp_bad = sink.submit_wave_with_context(&cand_bad, &ctx_bad, &clock);
+            assert_eq!(
+                disp_bad.kind,
+                WaveDispositionKind::RejectedSafetyGuard,
+                "unmapped stream '{unmapped}' must fail closed"
+            );
+            assert!(
+                disp_bad
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("mev_share_unmapped_overlay_builder_stream")),
+                "expected mev_share_unmapped_overlay_builder_stream for '{unmapped}', got {:?}",
+                disp_bad.reason
+            );
+        }
+        assert_eq!(
+            share_relay.request_count(),
+            3,
+            "unmapped Bundle B streams MUST send 0 HTTP requests"
+        );
+
+        // 5. Configurable custom Bundle A builder list + explicit Bundle B stream mapping override!
+        let custom_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let custom_route = ChannelRouteConfig::mev_share(custom_relay.url.clone())
+            .with_mev_share_privacy_builders(vec!["flashbots".to_string(), "Titan".to_string()])
+            .with_mev_share_stream_builder_override("bombora", "BomboraBuilder");
+        let custom_sink = LiveMultiChannelWaveSink::new_multi_channel(vec![custom_route], safety_cfg)
+            .expect("custom mev-share sink")
+            .with_signer_private_key(TEST_ANVIL_PK_0)
+            .with_allow_localhost_for_tests(true)
+            .with_followup(followup)
+            .with_safety_state(runtime_state);
+        custom_sink.sync_onchain_nonce(500).expect("sync nonce");
+
+        assert_eq!(
+            custom_sink
+                .submit_wave_with_context(&cand_a, &ctx_a, &clock)
+                .kind,
+            WaveDispositionKind::Submitted
+        );
+        let mut cand_bombora = sample_candidate(
+            &format!("victim:mev-share:efef:overlay:bombora-mapped:{tb}"),
+            9320,
+            now_ms,
+        );
+        cand_bombora.stream_name = "mev-share".to_string();
+        cand_bombora.target_block = tb;
+        cand_bombora.parent_block = tb - 1;
+        cand_bombora.nonce = 0;
+        cand_bombora.calldata = Bytes::from_static(&[0xdd, 0x01]);
+        let ctx_bombora = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: Some("bombora".to_string()),
+        };
+        assert_eq!(
+            custom_sink
+                .submit_wave_with_context(&cand_bombora, &ctx_bombora, &clock)
+                .kind,
+            WaveDispositionKind::Submitted
+        );
+        assert_eq!(custom_relay.request_count(), 2);
+        let custom_a: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&custom_relay.requests)[0]).expect("custom A");
+        assert_eq!(
+            custom_a["params"][0]["privacy"]["builders"],
+            serde_json::json!(["flashbots", "Titan"])
+        );
+        let custom_b: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&custom_relay.requests)[1]).expect("custom B");
+        assert_eq!(
+            custom_b["params"][0]["privacy"]["builders"],
+            serde_json::json!(["BomboraBuilder"])
+        );
     }
 }

@@ -54,13 +54,16 @@ pub use wave_sink::{
 };
 pub use wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    classify_http_response_ambiguity, classify_submission_receipt, encode_builder_cancel_json_rpc,
-    encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
-    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
+    classify_http_response_ambiguity, classify_submission_receipt,
+    default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
+    encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
+    encode_mev_blocker_send_bundle_json_rpc, encode_mev_blocker_send_raw_tx_json_rpc,
+    encode_mev_share_send_bundle_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, shape_builder_bundle_json_rpc,
-    sign_eip1559_and_flashbots_header, Eip1559SignedTxAndHeader, HttpResponseAmbiguityKind,
-    PrivateChannelEndpointKind, ReceiptStatusKind, SubmissionReceiptClassification,
+    encode_servo_wire_replacement_uuid, resolve_mev_share_privacy_builders,
+    shape_builder_bundle_json_rpc, sign_eip1559_and_flashbots_header, Eip1559SignedTxAndHeader,
+    HttpResponseAmbiguityKind, PrivateChannelEndpointKind, ReceiptStatusKind,
+    SubmissionReceiptClassification, DEFAULT_MEV_SHARE_PRIVACY_BUILDERS,
 };
 
 #[cfg(test)]

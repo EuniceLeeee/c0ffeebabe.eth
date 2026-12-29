@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -184,10 +185,137 @@ enum MevShareBodyItem<'a> {
 }
 
 #[derive(Serialize)]
+struct MevSharePrivacy<'a> {
+    builders: &'a [String],
+}
+
+#[derive(Serialize)]
 struct MevShareBundleParam<'a> {
     version: &'static str,
     inclusion: MevShareInclusion<'a>,
     body: Vec<MevShareBodyItem<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    privacy: Option<MevSharePrivacy<'a>>,
+}
+
+/// Official Flashbots MEV-Share registered builder names (respecting exact Flashbots casing).
+///
+/// Used as the default Bundle A (`overlay_builder_stream == None`) `privacy.builders` target list
+/// when no explicit override is configured. Omitting `privacy.builders` causes Flashbots MEV-Share
+/// to route exclusively to Flashbots' own builder, dropping Titan, Beaverbuild, Rsync, etc.
+pub const DEFAULT_MEV_SHARE_PRIVACY_BUILDERS: &[&str] = &[
+    "flashbots",
+    "beaverbuild.org",
+    "rsync",
+    "Titan",
+    "builder0x69",
+    "f1b.io",
+];
+
+/// Returns the default full Flashbots MEV-Share `privacy.builders` list for Bundle A submissions.
+pub fn default_mev_share_privacy_builders() -> Vec<String> {
+    DEFAULT_MEV_SHARE_PRIVACY_BUILDERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Returns the default stream-name -> canonical Flashbots MEV-Share builder name map for Bundle B
+/// single-builder targeting (respecting exact Flashbots casing, e.g. `"Titan"`).
+pub fn default_mev_share_stream_builder_map() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("titan-eu".to_string(), "Titan".to_string()),
+        ("titan".to_string(), "Titan".to_string()),
+        ("beaverbuild".to_string(), "beaverbuild.org".to_string()),
+        ("rsync".to_string(), "rsync".to_string()),
+        ("flashbots".to_string(), "flashbots".to_string()),
+    ])
+}
+
+fn builtin_mev_share_builder_for_stream(stream_lower: &str) -> Option<&'static str> {
+    match stream_lower {
+        "titan-eu" | "titan" => Some("Titan"),
+        "beaverbuild" => Some("beaverbuild.org"),
+        "rsync" => Some("rsync"),
+        "flashbots" => Some("flashbots"),
+        _ => None,
+    }
+}
+
+/// Resolves Flashbots MEV-Share `privacy.builders` for a submission:
+///
+/// - **Bundle A (`overlay_builder_stream == None`)**: returns the configured full MEV-Share
+///   `default_builders` list (trimmed, deduplicated preserving order & exact Flashbots casing).
+///   Fails closed with `Err` if `default_builders` contains no non-empty builder names.
+/// - **Bundle B (`overlay_builder_stream == Some(stream)`)**: maps `stream` to a single canonical
+///   Flashbots MEV-Share builder name using `stream_to_builder_map` first (allowing config
+///   overrides/extensions or explicit disabling via an empty value), falling back to the built-in
+///   map (`titan-eu`/`titan` -> `"Titan"`, `beaverbuild` -> `"beaverbuild.org"`, `rsync` ->
+///   `"rsync"`, `flashbots` -> `"flashbots"`).
+///
+/// **Fail-Closed Invariant**: if `overlay_builder_stream` is `Some(stream)` and cannot be mapped
+/// (e.g. `"bombora"` unless explicitly configured, or blank), returns `Err(...)` — NEVER falls
+/// back to `default_builders` and NEVER leaks private overlay state to unrelated builders.
+pub fn resolve_mev_share_privacy_builders(
+    overlay_builder_stream: Option<&str>,
+    default_builders: &[String],
+    stream_to_builder_map: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    match overlay_builder_stream {
+        None => {
+            let mut out = Vec::with_capacity(default_builders.len());
+            for entry in default_builders {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !out.iter().any(|existing| existing == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if out.is_empty() {
+                return Err(
+                    "mev_share_empty_privacy_builders: Bundle A requires at least one configured MEV-Share builder"
+                        .to_string(),
+                );
+            }
+            Ok(out)
+        }
+        Some(raw_stream) => {
+            let trimmed = raw_stream.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "mev_share_unmapped_overlay_builder_stream: overlay_builder_stream is empty"
+                        .to_string(),
+                );
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let configured_match = stream_to_builder_map
+                .get(trimmed)
+                .or_else(|| stream_to_builder_map.get(&lower))
+                .or_else(|| {
+                    stream_to_builder_map
+                        .iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case(trimmed))
+                        .map(|(_, v)| v)
+                });
+            if let Some(mapped) = configured_match {
+                let canonical = mapped.trim();
+                if canonical.is_empty() {
+                    return Err(format!(
+                        "mev_share_unmapped_overlay_builder_stream: overlay stream '{trimmed}' is explicitly disabled in MEV-Share builder map"
+                    ));
+                }
+                return Ok(vec![canonical.to_string()]);
+            }
+            if let Some(builtin) = builtin_mev_share_builder_for_stream(&lower) {
+                return Ok(vec![builtin.to_string()]);
+            }
+            Err(format!(
+                "mev_share_unmapped_overlay_builder_stream: no MEV-Share privacy builder mapping for overlay stream '{trimmed}'"
+            ))
+        }
+    }
 }
 
 /// Shapes a builder `eth_sendBundle` JSON-RPC 2.0 wire payload matching `shapeBuilderBundleWirePayload`.
@@ -266,15 +394,50 @@ pub fn encode_builder_cancel_json_rpc(replacement_uuid: &str) -> Result<String, 
     serde_json::to_string(&req).map_err(|e| format!("serialize eth_cancelBundle: {e}"))
 }
 
-/// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload byte-exact vs `mev-share-channel.ts`.
+/// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload byte-exact vs `mev-share-channel.ts`
+/// (omits `privacy`; use [`encode_mev_share_send_bundle_json_rpc_with_privacy`] to set `privacy.builders`).
 pub fn encode_mev_share_send_bundle_json_rpc(
     victim_hashes: &[String],
     signed_backrun_raw_tx: &str,
     target_block: u64,
 ) -> Result<String, String> {
+    encode_mev_share_send_bundle_json_rpc_with_privacy(
+        victim_hashes,
+        signed_backrun_raw_tx,
+        target_block,
+        None,
+    )
+}
+
+/// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload with optional
+/// `privacy.builders` routing targets.
+///
+/// - `builders == None`: omits the `privacy` object completely.
+/// - `builders == Some(list)`: emits `"privacy":{"builders":[...]}` and fails closed if `list` is
+///   empty or contains any blank builder name.
+pub fn encode_mev_share_send_bundle_json_rpc_with_privacy(
+    victim_hashes: &[String],
+    signed_backrun_raw_tx: &str,
+    target_block: u64,
+    builders: Option<&[String]>,
+) -> Result<String, String> {
     if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
         return Err("MEV-Share target block must be a positive safe integer".to_string());
     }
+    let privacy = match builders {
+        None => None,
+        Some(list) => {
+            if list.is_empty() {
+                return Err(
+                    "MEV-Share privacy.builders must be non-empty when specified".to_string(),
+                );
+            }
+            if list.iter().any(|b| b.trim().is_empty()) {
+                return Err("MEV-Share privacy.builders entries must be non-empty".to_string());
+            }
+            Some(MevSharePrivacy { builders: list })
+        }
+    };
     let block_hex = format!("0x{target_block:x}");
     let mut body = Vec::with_capacity(victim_hashes.len() + 1);
     for h in victim_hashes {
@@ -293,6 +456,7 @@ pub fn encode_mev_share_send_bundle_json_rpc(
             max_block: &block_hex,
         },
         body,
+        privacy,
     };
     let req = JsonRpcRequest {
         jsonrpc: "2.0",
@@ -1491,5 +1655,195 @@ mod tests {
                 && !unsupported_builder.contains("replacementSeqNumber"),
             "builder without replacementUuid support must omit both fields: {unsupported_builder}"
         );
+    }
+
+    #[test]
+    fn track1_b0_mev_share_wire_encoding_privacy_builders_and_omission() {
+        let victim_hash = format!("0x{}", "AB".repeat(32));
+        let victim_hash_lower = victim_hash.to_lowercase();
+        let raw_tx = "0x02f80501";
+        let target_block = 26_708_685u64;
+
+        // 1. `None` omits `privacy` completely (byte-exact parity with legacy wrapper).
+        let legacy = encode_mev_share_send_bundle_json_rpc(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+        )
+        .expect("legacy mev_sendBundle");
+        let with_none = encode_mev_share_send_bundle_json_rpc_with_privacy(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+            None,
+        )
+        .expect("mev_sendBundle with None privacy");
+        assert_eq!(legacy, with_none);
+        assert!(
+            !with_none.contains("privacy"),
+            "builders=None must omit privacy object: {with_none}"
+        );
+
+        // 2. Full default Bundle A builder list preserves exact Flashbots registered casing.
+        let full_builders = default_mev_share_privacy_builders();
+        let full_json = encode_mev_share_send_bundle_json_rpc_with_privacy(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+            Some(&full_builders),
+        )
+        .expect("mev_sendBundle with full builders");
+        assert_eq!(
+            full_json,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"mev_sendBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1978acd","maxBlock":"0x1978acd"}},"body":[{{"hash":"{victim_hash_lower}"}},{{"tx":"{raw_tx}","canRevert":false}}],"privacy":{{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}}}}]}}"#
+            )
+        );
+
+        // 3. Single-builder Bundle B targeting `["Titan"]`.
+        let titan_only = vec!["Titan".to_string()];
+        let titan_json = encode_mev_share_send_bundle_json_rpc_with_privacy(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+            Some(&titan_only),
+        )
+        .expect("mev_sendBundle with single builder");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&titan_json).expect("parse titan mev_sendBundle json");
+        assert_eq!(
+            parsed["params"][0]["privacy"]["builders"],
+            serde_json::json!(["Titan"])
+        );
+
+        // 4. Fail-closed on explicitly empty or blank `privacy.builders` slice.
+        assert!(encode_mev_share_send_bundle_json_rpc_with_privacy(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+            Some(&[]),
+        )
+        .is_err());
+        let blank_entry = vec!["Titan".to_string(), "   ".to_string()];
+        assert!(encode_mev_share_send_bundle_json_rpc_with_privacy(
+            std::slice::from_ref(&victim_hash),
+            raw_tx,
+            target_block,
+            Some(&blank_entry),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn track1_b0_resolve_mev_share_privacy_builders_bundle_a_b_and_fail_closed() {
+        let default_builders = default_mev_share_privacy_builders();
+        let default_map = default_mev_share_stream_builder_map();
+
+        // Bundle A (`None`) -> full default registered Flashbots builder list.
+        let bundle_a =
+            resolve_mev_share_privacy_builders(None, &default_builders, &default_map)
+                .expect("Bundle A default builders");
+        assert_eq!(
+            bundle_a,
+            vec![
+                "flashbots",
+                "beaverbuild.org",
+                "rsync",
+                "Titan",
+                "builder0x69",
+                "f1b.io"
+            ]
+        );
+
+        // Bundle A with custom configured builder list (deduplicates & trims, preserves exact casing).
+        let custom_a = vec![
+            " Titan ".to_string(),
+            "rsync".to_string(),
+            "Titan".to_string(),
+            " ".to_string(),
+        ];
+        assert_eq!(
+            resolve_mev_share_privacy_builders(None, &custom_a, &default_map)
+                .expect("Bundle A custom builders"),
+            vec!["Titan", "rsync"]
+        );
+
+        // Bundle A with empty default_builders fails closed.
+        assert!(resolve_mev_share_privacy_builders(None, &[], &default_map).is_err());
+
+        // Bundle B built-in canonical mappings (works both with default_map and empty override map).
+        for (stream, expected) in [
+            ("titan-eu", "Titan"),
+            ("Titan-EU", "Titan"),
+            ("titan", "Titan"),
+            ("beaverbuild", "beaverbuild.org"),
+            ("rsync", "rsync"),
+            ("flashbots", "flashbots"),
+        ] {
+            assert_eq!(
+                resolve_mev_share_privacy_builders(
+                    Some(stream),
+                    &default_builders,
+                    &default_map
+                )
+                .expect("built-in Bundle B mapping"),
+                vec![expected.to_string()],
+                "stream={stream} with default_map"
+            );
+            assert_eq!(
+                resolve_mev_share_privacy_builders(
+                    Some(stream),
+                    &default_builders,
+                    &BTreeMap::new()
+                )
+                .expect("built-in Bundle B fallback mapping"),
+                vec![expected.to_string()],
+                "stream={stream} with empty override map"
+            );
+        }
+
+        // Bundle B unmapped streams MUST fail closed (NEVER fall back to full list!).
+        for unmapped in ["bombora", "unknown-stream", "", "   "] {
+            let err = resolve_mev_share_privacy_builders(
+                Some(unmapped),
+                &default_builders,
+                &default_map,
+            )
+            .expect_err("unmapped overlay stream must fail closed");
+            assert!(
+                err.contains("mev_share_unmapped_overlay_builder_stream"),
+                "unexpected err for '{unmapped}': {err}"
+            );
+        }
+
+        // Config extensibility & override: map bombora explicitly, override titan-eu, and disable rsync.
+        let mut custom_map = default_map.clone();
+        custom_map.insert("bombora".to_string(), "BomboraBuilder".to_string());
+        custom_map.insert("titan-eu".to_string(), "TitanCustom".to_string());
+        custom_map.insert("rsync".to_string(), "".to_string());
+        assert_eq!(
+            resolve_mev_share_privacy_builders(
+                Some("bombora"),
+                &default_builders,
+                &custom_map
+            )
+            .expect("explicitly mapped bombora"),
+            vec!["BomboraBuilder"]
+        );
+        assert_eq!(
+            resolve_mev_share_privacy_builders(
+                Some("titan-eu"),
+                &default_builders,
+                &custom_map
+            )
+            .expect("overridden titan-eu"),
+            vec!["TitanCustom"]
+        );
+        assert!(resolve_mev_share_privacy_builders(
+            Some("rsync"),
+            &default_builders,
+            &custom_map
+        )
+        .is_err());
     }
 }
