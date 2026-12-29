@@ -1788,6 +1788,18 @@ impl LiveMultiChannelWaveSink {
                     &route.endpoint_url,
                     self.allow_localhost_for_tests,
                 )?;
+                if ctx
+                    .overlay_builder_stream
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    && !ctx.ofa_fanout_authorized
+                {
+                    return Err(
+                        "mev_blocker_overlay_fanout_unauthorized: builder-scoped PropAMM overlay requires explicit ofa_fanout_authorized=true"
+                            .to_string(),
+                    );
+                }
                 let key = route.api_key.as_deref().or(self.api_key.as_deref());
                 if route.require_api_key
                     && key.map(str::trim).filter(|s| !s.is_empty()).is_none()
@@ -1817,6 +1829,17 @@ impl LiveMultiChannelWaveSink {
                     &route.endpoint_url,
                     self.allow_localhost_for_tests,
                 )?;
+                if ctx
+                    .overlay_builder_stream
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(
+                        "servo_overlay_fanout_forbidden: SERVO does not support builder-scoped PropAMM overlays"
+                            .to_string(),
+                    );
+                }
                 let key = route.api_key.as_deref().or(self.api_key.as_deref());
                 if route.require_api_key
                     && key.map(str::trim).filter(|s| !s.is_empty()).is_none()
@@ -4361,6 +4384,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
 
         let cand1 = sample_candidate("dryrun:p0-6:w1", 1, now_ms);
@@ -4728,6 +4752,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
 
         let started = Instant::now();
@@ -5703,6 +5728,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
         let cost_05 = U256::from(50_000_000_000_000_000u128);
 
@@ -5724,6 +5750,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
+            ofa_fanout_authorized: false,
         };
 
         assert_eq!(sink.submit_wave(&w_ss, &clock).kind, WaveDispositionKind::Submitted);
@@ -5858,6 +5885,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
         assert_eq!(
             sink.submit_wave_with_context(&cand_a, &ctx_a, &clock).kind,
@@ -5883,6 +5911,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
+            ofa_fanout_authorized: false,
         };
         assert_eq!(
             sink.submit_wave_with_context(&cand_b, &ctx_b, &clock).kind,
@@ -5920,6 +5949,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: Some("bombora".to_string()),
+            ofa_fanout_authorized: false,
         };
         let disp_c = sink.submit_wave_with_context(&cand_c, &ctx_c, &clock);
         assert_eq!(disp_c.kind, WaveDispositionKind::RejectedSafetyGuard);
@@ -6022,6 +6052,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
         let disp_a = sink.submit_wave_with_context(&cand_a, &ctx_a, &clock);
         assert_eq!(
@@ -6064,6 +6095,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare],
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
+            ofa_fanout_authorized: false,
         };
         let disp_b = sink.submit_wave_with_context(&cand_b, &ctx_b, &clock);
         assert_eq!(
@@ -6130,6 +6162,7 @@ mod tests {
                 target_channels: vec![WaveChannelKind::MevShare],
                 requires_victim_context: true,
                 overlay_builder_stream: Some((*unmapped).to_string()),
+                ofa_fanout_authorized: false,
             };
             let disp_bad = sink.submit_wave_with_context(&cand_bad, &ctx_bad, &clock);
             assert_eq!(
@@ -6187,6 +6220,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare],
             requires_victim_context: true,
             overlay_builder_stream: Some("bombora".to_string()),
+            ofa_fanout_authorized: false,
         };
         assert_eq!(
             custom_sink
@@ -6207,5 +6241,130 @@ mod tests {
             custom_b["params"][0]["privacy"]["builders"],
             serde_json::json!(["BomboraBuilder"])
         );
+    }
+
+    #[test]
+    fn wave2_ofa_overlay_fanout_defense_in_depth_mev_blocker_and_servo() {
+        let now_ms = 1_798_013_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb = 26_740_500u64;
+        let owner = derive_signer_address(TEST_ANVIL_PK_0).expect("derive owner");
+        let mb_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let servo_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-wave2-ofa-defense-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+        let runtime_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: U256::from(150_000_000_000_000_000u128),
+            max_wallet_wei: Some(crate::safety::AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(crate::safety::BoundedLiveSessionMarker {
+                session_id: "wave2-ofa-defense".to_string(),
+                max_blocks: 100,
+                max_spend_wei: initial_remaining,
+                expires_at_ms: now_ms + 300_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(crate::safety::BoundedLiveSessionBounds {
+                first_target_block: tb,
+                last_target_block: tb + 99,
+                cumulative_spent_wei: U256::ZERO,
+            }),
+            coinbase_tipper_bytecode: crate::safety::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(crate::safety::canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(initial_remaining),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+        let followup = Arc::new(SubmissionFollowup::new(
+            crate::followup::CircuitBreakerConfig::default(),
+            Some(U256::from(150_000_000_000_000_000u128)),
+        ));
+        let mb_route = ChannelRouteConfig::mev_blocker(
+            mb_relay.url.clone(),
+            None,
+            MevBlockerWireMode::SendBundle,
+        );
+        let mut servo_route = ChannelRouteConfig::servo(servo_relay.url.clone(), None);
+        servo_route.require_api_key = false;
+        let sink = LiveMultiChannelWaveSink::new_multi_channel(
+            vec![mb_route, servo_route],
+            safety_cfg,
+        )
+        .expect("sink")
+        .with_signer_private_key(TEST_ANVIL_PK_0)
+        .with_allow_localhost_for_tests(true)
+        .with_followup(followup)
+        .with_safety_state(runtime_state);
+        sink.sync_onchain_nonce(700).expect("sync nonce");
+
+        let victim_hash = B256::repeat_byte(0xab);
+        let mut cand_unauth =
+            sample_candidate(&format!("victim:mev-blocker:abab:overlay:titan-eu:{tb}"), 1, now_ms);
+        cand_unauth.stream_name = "mev-blocker".to_string();
+        cand_unauth.target_block = tb;
+        cand_unauth.parent_block = tb - 1;
+        cand_unauth.nonce = 0;
+
+        // 1. MEV-Blocker overlay WITHOUT `ofa_fanout_authorized=true` MUST fail-closed (0 HTTP!).
+        let ctx_unauth = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::MevBlocker],
+            requires_victim_context: true,
+            overlay_builder_stream: Some("titan-eu".to_string()),
+            ofa_fanout_authorized: false,
+        };
+        let d_unauth = sink.submit_wave_with_context(&cand_unauth, &ctx_unauth, &clock);
+        assert_eq!(d_unauth.kind, WaveDispositionKind::RejectedSafetyGuard);
+        assert_eq!(mb_relay.request_count(), 0);
+
+        // 2. MEV-Blocker overlay WITH explicit `ofa_fanout_authorized=true` succeeds.
+        let mut ctx_auth = ctx_unauth.clone();
+        ctx_auth.ofa_fanout_authorized = true;
+        let d_auth = sink.submit_wave_with_context(&cand_unauth, &ctx_auth, &clock);
+        assert_eq!(d_auth.kind, WaveDispositionKind::Submitted);
+        assert_eq!(mb_relay.request_count(), 1);
+
+        // 3. SERVO overlay MUST ALWAYS fail-closed even if `ofa_fanout_authorized=true` (0 HTTP!).
+        let mut cand_servo =
+            sample_candidate(&format!("victim:servo:abab:overlay:titan-eu:{tb}"), 2, now_ms);
+        cand_servo.stream_name = "servo".to_string();
+        cand_servo.target_block = tb;
+        cand_servo.parent_block = tb - 1;
+        cand_servo.nonce = 0;
+        let ctx_servo = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![victim_hash],
+            target_channels: vec![WaveChannelKind::Servo],
+            requires_victim_context: true,
+            overlay_builder_stream: Some("titan-eu".to_string()),
+            ofa_fanout_authorized: true,
+        };
+        let d_servo = sink.submit_wave_with_context(&cand_servo, &ctx_servo, &clock);
+        assert_eq!(d_servo.kind, WaveDispositionKind::RejectedSafetyGuard);
+        assert_eq!(servo_relay.request_count(), 0);
     }
 }

@@ -30,7 +30,9 @@ use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, BoxFuture,
     ComputePoolKind, ComputePriorityTier, ComputeStage, EdgeQuoteEntry, EntryMode,
     FeeRecipientSpec, HotInternalAccountOverrideWire, JournalRunIdentity, LiveSafetyConfig,
-    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, PropAmmR2ProbeSpec,
+    MevBlockerAbCircuitBreaker, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    OrderflowStreamKind, OverlayDispatchPolicy, PropAmmR2ProbeSpec,
+    DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS,
     QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink,
     R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome,
     RevokeOrReplaceRequest, RunDirContract, RuntimeClock, ShardedQuoteMap, SignedWavePayload,
@@ -12498,6 +12500,32 @@ pub struct ProductionRuntimeComponents {
     pub tape_recorder: Option<Arc<StateDbReadRecorder>>,
 }
 
+fn resolve_overlay_dispatch_policy_from_env(env: &dyn EnvSource) -> OverlayDispatchPolicy {
+    let allow_ofa_fanout_for_mev_blocker = env
+        .get("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER")
+        .map(|v| {
+            let norm = v.trim().to_ascii_lowercase();
+            norm == "1" || norm == "true"
+        })
+        .unwrap_or(false);
+    let mev_blocker_min_boost_bps = env
+        .get("MEV_BLOCKER_MIN_BOOST_BPS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS);
+    OverlayDispatchPolicy {
+        allow_ofa_fanout_for_mev_blocker,
+        mev_blocker_min_boost_bps,
+    }
+}
+
+fn resolve_pass_b_max_hops_from_env(env: &dyn EnvSource, fallback_max_hops: usize) -> usize {
+    env.get("MEV_PASS_B_MAX_HOPS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&h| h >= 2)
+        .unwrap_or_else(|| fallback_max_hops.max(2))
+        .clamp(2, 6)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_production_opportunity_evaluator_with_shared(
     cfg: &ResolvedRuntimeConfig,
@@ -12510,6 +12538,35 @@ fn build_production_opportunity_evaluator_with_shared(
     discovered_readset_bindings: Option<&BTreeMap<Address, BTreeSet<String>>>,
     shared_address_index: Option<SharedR2AddressIndex>,
     erc20_balance_slots: Option<SharedErc20BalanceSlotMap>,
+) -> Result<(Arc<UnifiedOpportunityEvaluator>, bool), String> {
+    build_production_opportunity_evaluator_with_shared_and_env(
+        cfg,
+        boot,
+        shared_revm,
+        route_compiler,
+        leg_session,
+        cold_probe_compiler,
+        enriched_touch_index,
+        discovered_readset_bindings,
+        shared_address_index,
+        erc20_balance_slots,
+        &ProcessEnv,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_production_opportunity_evaluator_with_shared_and_env(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    shared_revm: &SharedRevmBundle,
+    route_compiler: Option<Arc<BackrunRouteCompiler>>,
+    leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
+    cold_probe_compiler: Option<Arc<dyn ColdProbeCompiler>>,
+    enriched_touch_index: Option<Arc<TouchIndex>>,
+    discovered_readset_bindings: Option<&BTreeMap<Address, BTreeSet<String>>>,
+    shared_address_index: Option<SharedR2AddressIndex>,
+    erc20_balance_slots: Option<SharedErc20BalanceSlotMap>,
+    env: &dyn EnvSource,
 ) -> Result<(Arc<UnifiedOpportunityEvaluator>, bool), String> {
     let probe_diagnostic_key = process_probe_diagnostic_key();
     let hop_diag_slot = hop_diagnostic_slot();
@@ -12604,6 +12661,9 @@ fn build_production_opportunity_evaluator_with_shared(
         // single-table eviction path as Live while keeping steady-state RAM flat under 24G!
         max_cached_enum_tables: 1,
         replay_discipline: cfg.replay_discipline,
+        overlay_dispatch_policy: resolve_overlay_dispatch_policy_from_env(env),
+        mev_blocker_ab_breaker: Some(Arc::new(MevBlockerAbCircuitBreaker::default())),
+        pass_b_max_hops_cap: resolve_pass_b_max_hops_from_env(env, cfg.max_hops as usize),
         ..UnifiedEvaluatorConfig::default()
     };
 
@@ -12972,19 +13032,21 @@ pub fn build_production_runtime_components_with_env(
     // 6. Concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider + ColdProbeCompiler +
     //    shared `erc20_balance_slots` for C13.3 Victim R2 direct single-leg probing +
     //    C12.3B/C13-2 enriched `TouchIndex` & `StateStreamAddressIndex`).
-    let (evaluator, claim_provider_attached) = build_production_opportunity_evaluator_with_shared(
-        cfg,
-        boot,
-        &shared_revm,
-        route_compiler,
-        leg_session,
-        cold_probe_compiler,
-        seed_outcome.enriched_touch_index,
-        (!seed_outcome.discovered_readset_bindings.is_empty())
-            .then_some(&seed_outcome.discovered_readset_bindings),
-        shared_r2_address_index.clone(),
-        Some(Arc::clone(&seed_outcome.erc20_balance_slots)),
-    )?;
+    let (evaluator, claim_provider_attached) =
+        build_production_opportunity_evaluator_with_shared_and_env(
+            cfg,
+            boot,
+            &shared_revm,
+            route_compiler,
+            leg_session,
+            cold_probe_compiler,
+            seed_outcome.enriched_touch_index,
+            (!seed_outcome.discovered_readset_bindings.is_empty())
+                .then_some(&seed_outcome.discovered_readset_bindings),
+            shared_r2_address_index.clone(),
+            Some(Arc::clone(&seed_outcome.erc20_balance_slots)),
+            env,
+        )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
         "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} offlineSqlite={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
@@ -17305,6 +17367,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
 
         let cand = WaveCandidate {
@@ -17404,6 +17467,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
         let mut cand_missing = cand.clone();
         cand_missing.seq = 43;
@@ -17710,6 +17774,7 @@ mod tests {
             target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
 
         let cand1 = WaveCandidate {
@@ -25074,5 +25139,30 @@ mod tests {
 
         let bad_map = MapEnv::default().with("MEV_SHARE_STREAM_BUILDER_MAP", "bombora_missing_eq");
         assert!(build_mev_share_channel_route(&bad_map, false).is_err());
+    }
+
+    #[test]
+    fn wave2_overlay_dispatch_policy_env_defaults_fail_closed() {
+        let default_policy = resolve_overlay_dispatch_policy_from_env(&MapEnv::default());
+        assert!(!default_policy.allow_ofa_fanout_for_mev_blocker);
+        assert_eq!(
+            default_policy.mev_blocker_min_boost_bps,
+            DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS
+        );
+        assert_eq!(resolve_pass_b_max_hops_from_env(&MapEnv::default(), 6), 6);
+
+        // Non-explicit values stay fail-closed `false`.
+        let fuzzy = MapEnv::default().with("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER", "yes");
+        assert!(!resolve_overlay_dispatch_policy_from_env(&fuzzy).allow_ofa_fanout_for_mev_blocker);
+
+        // Explicit opt-in enables MEV-Blocker Pass B with custom boost threshold.
+        let opt_in = MapEnv::default()
+            .with("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER", "1")
+            .with("MEV_BLOCKER_MIN_BOOST_BPS", "2500")
+            .with("MEV_PASS_B_MAX_HOPS", "5");
+        let p = resolve_overlay_dispatch_policy_from_env(&opt_in);
+        assert!(p.allow_ofa_fanout_for_mev_blocker);
+        assert_eq!(p.mev_blocker_min_boost_bps, 2_500);
+        assert_eq!(resolve_pass_b_max_hops_from_env(&opt_in, 6), 5);
     }
 }

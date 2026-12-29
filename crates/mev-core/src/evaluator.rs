@@ -45,15 +45,15 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    format_logical_replacement_uuid, BlockSnapshot, CausalStageTelemetry, ComputePoolKind,
-    ComputePriorityTier, ComputeStage, EntryMode, FeeRecipientSpec, FrameEdgeOwnership,
-    HotPoolTier, OpportunitySource, OpportunityTask, OrderflowPayload,
-    RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
-    RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
-    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, SourceExecutionProfile,
-    SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig, SubmissionContext,
-    WaveChannelKind, WaveDisposition, WaveDispositionKind, DEFAULT_STREAM_WEIGHT,
-    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
+    format_logical_replacement_uuid, plan_overlay_dispatch, BlockSnapshot, CausalStageTelemetry,
+    ComputePoolKind, ComputePriorityTier, ComputeStage, EntryMode, FeeRecipientSpec,
+    FrameEdgeOwnership, HotPoolTier, MevBlockerAbCircuitBreaker, OpportunitySource,
+    OpportunityTask, OrderflowPayload, OverlayDispatchPolicy, RecordedAmountExecutionStatus,
+    RecordedAmountPhase, RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
+    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock,
+    SourceExecutionProfile, SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig,
+    SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
+    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::closure::{default_pure_three_hop_floor, default_pure_two_hop_floor};
 use mev_graph_enum::econ_rules::{
@@ -659,6 +659,10 @@ pub struct FrameR2QuoteBundle {
     /// All contract/pool addresses touched during victim R1 simulation & logs (`P0-08` + `C13.3`:
     /// ensures even standby PropAMM pools mutated by the victim NEVER reuse pre-victim overlay quotes!).
     pub victim_touched_addresses: BTreeSet<Address>,
+    /// Non-synthetic storage slots `(addr, slot)` witnessed as read during Pass A victim R2
+    /// probing (`Wave 2` Module C: if any read slot intersects a builder overlay's write set,
+    /// Pass B skips reusing Pass A's post-victim quotes and falls back cleanly to Pass A).
+    pub victim_read_slots: BTreeSet<(Address, B256)>,
     pub r2_quote_facts: Vec<RecordedR2QuoteFact>,
     pub r2_probed_count: usize,
     pub r2_cap_hits: usize,
@@ -686,6 +690,7 @@ impl Default for FrameR2QuoteBundle {
             touched_accounts_by_edge: HashMap::new(),
             victim_touched_edge_ids: BTreeSet::new(),
             victim_touched_addresses: BTreeSet::new(),
+            victim_read_slots: BTreeSet::new(),
             r2_quote_facts: Vec::new(),
             r2_probed_count: 0,
             r2_cap_hits: 0,
@@ -3129,6 +3134,15 @@ pub struct UnifiedEvaluatorConfig {
     pub retain_eval_records_cap: Option<usize>,
     /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`, `C12.1`).
     pub replay_discipline: ReplayDiscipline,
+    /// Central channel-dispatch policy for builder-scoped PropAMM Pass B waves (`Wave 2` Module B-1).
+    pub overlay_dispatch_policy: OverlayDispatchPolicy,
+    /// Optional shared `MEV-Blocker` A/B landing-rate circuit breaker (`Wave 2` Module B-1).
+    pub mev_blocker_ab_breaker: Option<Arc<MevBlockerAbCircuitBreaker>>,
+    /// Maximum age in milliseconds for reading published builder PropAMM overlays in Pass B
+    /// (still bounded strictly by `ov.earliest_expires_at_ms`, `Wave 2` Module C; default `1_500`).
+    pub pass_b_overlay_max_age_ms: u64,
+    /// Configurable hop-depth ceiling for Pass B overlay enumeration (`Wave 2` Module C; default `6`).
+    pub pass_b_max_hops_cap: usize,
 }
 
 impl Default for UnifiedEvaluatorConfig {
@@ -3171,6 +3185,10 @@ impl Default for UnifiedEvaluatorConfig {
             max_self_heal_suspected_edges_per_frame: 16,
             retain_eval_records_cap: None,
             replay_discipline: ReplayDiscipline::DeterministicParity,
+            overlay_dispatch_policy: OverlayDispatchPolicy::default(),
+            mev_blocker_ab_breaker: None,
+            pass_b_overlay_max_age_ms: 1_500,
+            pass_b_max_hops_cap: DEFAULT_UNIFIED_MAX_HOPS,
         }
     }
 }
@@ -6060,6 +6078,20 @@ impl UnifiedOpportunityEvaluator {
                             out.raw_disabled_edge_ids.insert(item.edge_id.clone());
                             continue;
                         }
+                        // Wave 2 Module C: collect non-synthetic witnessed read slots for Pass B
+                        // read/write collision detection against builder `merged_state_diff`.
+                        for &(w_addr, w_slot) in &det.wire.witnessed_slots {
+                            let is_synthetic_funding_slot =
+                                item.extra_overrides.iter().any(|ov| {
+                                    ov.address == w_addr
+                                        && ov.state_diff.iter().any(|(k, _)| {
+                                            B256::from(k.to_be_bytes::<32>()) == w_slot
+                                        })
+                                });
+                            if !is_synthetic_funding_slot {
+                                out.victim_read_slots.insert((w_addr, w_slot));
+                            }
+                        }
                         match decode_l0_single_leg_dirty_evm_return_data(&det.wire.return_data) {
                             Ok(L0DirtyEvmSingleLegDecoded::Success {
                                 pre_in,
@@ -7555,24 +7587,62 @@ impl UnifiedOpportunityEvaluator {
         );
     }
 
-    /// `C13.3` Part 5.2: Per-stream PropAMM boost Pass B for `PublicMempool` direct-to-builder
-    /// victim backrun bundles (`target_channels == [BuilderBundle]` && `!victim_raw_txs.is_empty()`).
+    /// Returns `true` when any storage slot witnessed as read during Pass A victim simulation
+    /// intersects `overlay_diff`'s write set (or when `overlay_diff` applies a non-storage
+    /// account mutation to a read/victim-touched address). In that case Pass B MUST NOT reuse
+    /// Pass A's post-victim simulation results and fails closed back to Pass A (`Wave 2` Module C).
+    fn victim_read_slots_intersect_overlay_writes(
+        victim_read_slots: &BTreeSet<(Address, B256)>,
+        victim_touched_addresses: &BTreeSet<Address>,
+        overlay_diff: &CanonicalStateDiff,
+    ) -> bool {
+        for (addr, slot) in victim_read_slots {
+            if let Some(acct) = overlay_diff.accounts.get(addr) {
+                if acct.slots.contains_key(slot) || acct.has_non_storage_override() {
+                    return true;
+                }
+            }
+        }
+        for addr in victim_touched_addresses {
+            if let Some(acct) = overlay_diff.accounts.get(addr) {
+                if acct.has_non_storage_override() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `C13.3` Part 5.2 + `Wave 2` Module B-1/C: Per-stream PropAMM boost Pass B routed via the
+    /// single central [`plan_overlay_dispatch`] capability table.
     ///
-    /// Reuses Pass A's post-victim R2 quotes (0 extra R1, 0 extra R2), evaluates each fresh
-    /// `StateStream` overlay independently (NEVER mixing streams!), merges `ov.merged_state_diff`
-    /// FIRST then `victim_r1.state_diff` ON TOP, and enforces all 3 mandatory emission gates plus
-    /// fail-closed `overlay_builder_stream = Some(ov.stream_name)` routing.
+    /// - Reuses Pass A's post-victim R2 quotes (0 extra R1, 0 extra R2) whenever victim read slots
+    ///   do NOT intersect the builder overlay's write set (`victim_read_slots_intersect_overlay_writes`).
+    /// - Evaluates each fresh `StateStream` overlay independently (NEVER mixing streams!), merges
+    ///   `ov.merged_state_diff` FIRST then `victim_r1.state_diff` ON TOP, preserves `0x16`
+    ///   multi-cycle packing (no cycle-type pre-filter; final settled tx Gate 1 requires `>= 1`
+    ///   overlay edge), and enforces per-channel boost gates (`B > A` on zero-leak `BuilderBundle`
+    ///   / `MevShare`; `>= 1.20x` + explicit opt-in + audit log ONLY on `MevBlocker`).
     fn run_victim_overlay_boost_passes(
         &self,
         p: &VictimOverlayBoostContext<'_>,
         ctx: &OpportunityEvalContext<'_>,
     ) -> Result<VictimOverlayBoostOutcome, String> {
         const PASS_B_MIN_REMAINING_BUDGET_MS: u64 = 15;
-        const PASS_B_OVERLAY_MAX_AGE_MS: u64 = 500;
-        const PASS_B_MAX_HOPS_CAP: usize = 4;
 
-        if p.sub_ctx.target_channels.as_slice() != [WaveChannelKind::BuilderBundle]
-            || p.sub_ctx.victim_raw_txs.is_empty()
+        let breaker_tripped = self
+            .config
+            .mev_blocker_ab_breaker
+            .as_ref()
+            .is_some_and(|b| b.is_tripped());
+        // Fast pre-check via the single central capability table BEFORE touching overlay_store.
+        if plan_overlay_dispatch(
+            p.sub_ctx,
+            Some("__overlay_probe__"),
+            &self.config.overlay_dispatch_policy,
+            breaker_tripped,
+        )
+        .is_none()
             || p.r2_bundle_a.active_quotes.is_empty()
             || p.task.cancel_token.load(Ordering::Acquire)
             || !ctx.r2_overlay.is_context_committed()
@@ -7589,13 +7659,14 @@ impl UnifiedOpportunityEvaluator {
             return Ok(VictimOverlayBoostOutcome::default());
         }
 
+        let overlay_max_age_ms = self.config.pass_b_overlay_max_age_ms.max(1);
         let fresh_overlays = ctx.r2_overlay.overlay_store().read_fresh_overlays_validated(
             &OverlayFreshnessQuery {
                 head_number: p.bundle.snapshot.block_number,
                 head_hash: p.bundle.snapshot.block_hash,
                 graph_generation: p.bundle.snapshot.graph_generation,
                 now_ms,
-                max_age_ms: Some(PASS_B_OVERLAY_MAX_AGE_MS),
+                max_age_ms: Some(overlay_max_age_ms),
                 require_trusted_metadata: true,
             },
             p.bundle.execution_epoch,
@@ -7634,7 +7705,9 @@ impl UnifiedOpportunityEvaluator {
             );
 
         let compiler_authority_epoch = p.bundle.execution_epoch.max(1);
-        let pass_b_max_hops = p.effective_max_hops.clamp(2, PASS_B_MAX_HOPS_CAP);
+        let pass_b_max_hops = p
+            .effective_max_hops
+            .clamp(2, self.config.pass_b_max_hops_cap.max(2));
         let empty_priced_addrs: HashSet<Address> = HashSet::new();
         let mut compiled_seat_cache_b: HashMap<String, CachedSeatCompileOutcome> = HashMap::new();
         let mut tpl_hit = 0u32;
@@ -7651,6 +7724,26 @@ impl UnifiedOpportunityEvaluator {
                         < PASS_B_MIN_REMAINING_BUDGET_MS)
                 || loop_now_ms >= ov.earliest_expires_at_ms
             {
+                continue;
+            }
+            let Some(plan_b) = plan_overlay_dispatch(
+                p.sub_ctx,
+                Some(&ov.stream_name),
+                &self.config.overlay_dispatch_policy,
+                self.config
+                    .mev_blocker_ab_breaker
+                    .as_ref()
+                    .is_some_and(|b| b.is_tripped()),
+            ) else {
+                continue;
+            };
+            // Wave 2 Module C safety guard: if any slot read by Pass A victim simulation was
+            // written by this builder overlay, skip Pass B (fail-closed back to Pass A).
+            if Self::victim_read_slots_intersect_overlay_writes(
+                &p.r2_bundle_a.victim_read_slots,
+                &p.r2_bundle_a.victim_touched_addresses,
+                &ov.merged_state_diff,
+            ) {
                 continue;
             }
 
@@ -7821,18 +7914,11 @@ impl UnifiedOpportunityEvaluator {
             if enum_res_b.cancelled || p.task.cancel_token.load(Ordering::Acquire) {
                 break;
             }
-            let boost_cycles: Vec<UnifiedEnumCycle> = enum_res_b
-                .cycles
-                .into_iter()
-                .filter(|c| {
-                    c.edge_ids
-                        .iter()
-                        .any(|eid| victim_active_edge_ids.contains(eid.as_str()))
-                        && c.edge_ids
-                            .iter()
-                            .any(|eid| ov_injected_edge_ids.contains(eid.as_str()))
-                })
-                .collect();
+            // Wave 2 Module C: do NOT pre-filter by cycle type before seat selection / 0x16
+            // packing (under shared same-block nonce, 0x16 can combine a pure-PropAMM cycle with
+            // a victim cycle into one transaction; Gate 1 below enforces >= 1 overlay edge on the
+            // settled winner transaction, while `UnifiedSeatSelector` ranks seats by upper bound).
+            let boost_cycles = enum_res_b.cycles;
             out.enum_cycles_found = out.enum_cycles_found.max(boost_cycles.len());
             if boost_cycles.is_empty() {
                 continue;
@@ -8057,14 +8143,21 @@ impl UnifiedOpportunityEvaluator {
                 continue;
             }
 
-            // Gate 2: Economic boost gate (`>= 1.20x` AND strictly `>` Pass A when Pass A emitted).
+            // Gate 2: Channel-scoped economic boost gate (`Wave 2` Module B-1):
+            // - Zero-leak channels (`BuilderBundle`, `MevShare`): `min_boost_bps == 0` -> strictly
+            //   `Pass B > Pass A` (or `Pass B > 0` when Pass A emitted nothing).
+            // - Explicit opt-in OFA fan-out (`MevBlocker`): `min_boost_bps == 2_000` (`>= 1.20x`).
             let pass_b_net = winner_b.wave_candidate.net_profit_wei;
             let beats_pass_a = if p.pass_a_emitted_net_wei.is_zero() {
                 !pass_b_net.is_zero()
+            } else if plan_b.min_boost_bps == 0 {
+                pass_b_net > p.pass_a_emitted_net_wei
             } else {
                 pass_b_net > p.pass_a_emitted_net_wei
-                    && pass_b_net.saturating_mul(U256::from(100u64))
-                        >= p.pass_a_emitted_net_wei.saturating_mul(U256::from(120u64))
+                    && pass_b_net.saturating_mul(U256::from(10_000u64))
+                        >= p.pass_a_emitted_net_wei.saturating_mul(U256::from(
+                            10_000u64.saturating_add(plan_b.min_boost_bps),
+                        ))
             };
             if !beats_pass_a {
                 continue;
@@ -8146,8 +8239,19 @@ impl UnifiedOpportunityEvaluator {
                 .map(|(addr, ver)| (format!("{addr:#x}"), ver))
                 .collect();
 
-            let mut sub_ctx_b = p.sub_ctx.clone();
-            sub_ctx_b.overlay_builder_stream = Some(ov.stream_name.clone());
+            let sub_ctx_b = plan_b.sub_ctx;
+            if plan_b.audit_ofa_fanout_leak {
+                let _ = ctx.telemetry.emit_live_log_line(&format!(
+                    "[searcher/ofa-fanout-audit] stream={} target={} overlayStream={} uuid={} netB={} netA={} minBoostBps={} ofa_fanout_leak_flagged=true",
+                    p.stream_name,
+                    p.target_block,
+                    ov.stream_name,
+                    winner_b.wave_candidate.logical_replacement_uuid,
+                    pass_b_net,
+                    p.pass_a_emitted_net_wei,
+                    plan_b.min_boost_bps,
+                ));
+            }
 
             let disp_b = self.submit_settled_wave_wire(
                 ctx,
@@ -27797,13 +27901,13 @@ mod tests {
         let h = build_c13_3_victim_overlay_harness(one_eth)?;
 
         let profit_a = U256::from(20_000_000_000_000_000u128); // 0.02 ETH (Pass A pure public)
-        let profit_titan = U256::from(40_000_000_000_000_000u128); // 0.04 ETH (2.0x -> passes Gate 2!)
-        let profit_bombora = U256::from(21_000_000_000_000_000u128); // 0.021 ETH (1.05x -> blocked by Gate 2!)
+        let profit_titan = U256::from(40_000_000_000_000_000u128); // 0.04 ETH (2.0x -> passes B > A!)
+        let profit_bombora = U256::from(19_000_000_000_000_000u128); // 0.019 ETH (<= Pass A -> blocked by Gate 2!)
 
         // Publish TWO independent builder overlays via Part 4:
         // - titan-eu: sets slot(2) = 0.04 ETH AND sets slot(1) = 0.001 ETH (victim diff MUST
         //   overwrite slot(1) on top to prove `[ov.merged_state_diff] -> [victim_r1.state_diff]`!)
-        // - bombora: sets slot(3) = 0.021 ETH (below 1.20x Gate 2 threshold -> MUST NOT emit!)
+        // - bombora: sets slot(3) = 0.019 ETH (<= Pass A 0.02 ETH -> MUST NOT emit!)
         publish_stream_via_evaluator_part4(
             &h,
             "titan-eu",
@@ -27931,7 +28035,7 @@ mod tests {
         assert_eq!(
             submitted.len(),
             2,
-            "expected exactly Pass A + Titan Pass B (Bombora 1.05x blocked by Gate 2), got {:?}",
+            "expected exactly Pass A + Titan Pass B (Bombora 0.019 <= Pass A 0.020 blocked by Gate 2), got {:?}",
             submitted
                 .iter()
                 .map(|(w, c)| (&w.logical_replacement_uuid, &c.overlay_builder_stream))
@@ -29782,6 +29886,326 @@ mod tests {
                 >= submitted[0].0.net_profit_wei * U256::from(120u64)
                 && submitted[1].0.net_profit_wei > submitted[0].0.net_profit_wei
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wave2_plan_dispatch_mev_share_mev_blocker_servo_and_rw_slot_guard() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_953_000_000);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let h = build_c13_3_victim_overlay_harness(one_eth)?;
+
+        let profit_a = U256::from(20_000_000_000_000_000u128); // 0.020 ETH (Pass A)
+        let profit_titan = U256::from(40_000_000_000_000_000u128); // 0.040 ETH (2.00x)
+        let profit_bombora = U256::from(21_000_000_000_000_000u128); // 0.021 ETH (1.05x)
+
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            profit_titan,
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+        publish_stream_via_evaluator_part4(
+            &h,
+            "bombora",
+            9,
+            1,
+            "venue:bombora-prop",
+            "propamm_bombora_edge",
+            h.pool_prop_bombora,
+            3,
+            profit_bombora,
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+
+        let mut victim_diff = CanonicalStateDiff::default();
+        let mut victim_slots = BTreeMap::new();
+        victim_slots.insert(
+            B256::from(U256::from(1u64).to_be_bytes::<32>()),
+            B256::from(profit_a.to_be_bytes::<32>()),
+        );
+        victim_diff.accounts.insert(
+            h.oracle_addr,
+            StateDiffAccountOverride {
+                slots: victim_slots,
+                ..StateDiffAccountOverride::default()
+            },
+        );
+
+        let build_eval = |policy: OverlayDispatchPolicy,
+                          breaker: Option<Arc<MevBlockerAbCircuitBreaker>>| {
+            UnifiedOpportunityEvaluator::new(
+                UnifiedEvaluatorConfig {
+                    chain_id: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    weth_address: WETH_ADDRESS,
+                    funding_tokens: vec![WETH_ADDRESS],
+                    base_r2_overrides: h.base_r2_overrides.clone(),
+                    forbidden_r2_harness_addresses: vec![h.recorder_addr],
+                    overlay_dispatch_policy: policy,
+                    mev_blocker_ab_breaker: breaker,
+                    ..UnifiedEvaluatorConfig::default()
+                },
+                Arc::clone(&h.revm),
+                Some(Arc::clone(&h.compiler)),
+                None,
+                None,
+            )
+            .with_address_index(Arc::clone(&h.addr_index))
+            .with_victim_tx_simulator(Arc::new(MockVictimSim {
+                outcome: VictimTxR1Outcome {
+                    ok: true,
+                    status: true,
+                    r1_executed: true,
+                    victim_provenance: VictimR1Provenance::SignedRawTx,
+                    gas_used: 70_000,
+                    state_diff: victim_diff.clone(),
+                    touched_addresses: vec![h.pool_victim],
+                    logs: Vec::new(),
+                    reason: None,
+                },
+            }))
+        };
+
+        let tx_hash = b256!("123456780102030405060708090a0b0c0d0e0f101112131415161718191a1b1c");
+        let raw_tx = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc]);
+
+        // 1. PublicMempool (zero-leak): 1.05x Bombora AND 2.0x Titan BOTH emit (`B > A`, 0 bps)!
+        let eval_default = build_eval(OverlayDispatchPolicy::default(), None);
+        let sink_pm = ContextRecordingWaveSink::new();
+        let tel_pm = NoopTestTelemetry::new("wave2_pm");
+        let ctx_pm = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_pm,
+            telemetry: &tel_pm,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let pm_task = OpportunityTask {
+            task_id: 9001,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                raw_tx,
+                from: Address::repeat_byte(0x99),
+                to: None,
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_pm, _) = eval_default.evaluate_opportunity_task_detailed(&pm_task, &ctx_pm)?;
+        assert_eq!(
+            out_pm.waves_submitted, 3,
+            "zero-leak PublicMempool MUST emit Pass A + Titan (2.0x) + Bombora (1.05x)"
+        );
+        assert!(sink_pm
+            .snapshot()
+            .iter()
+            .all(|(_, c)| !c.ofa_fanout_authorized));
+
+        // 2. MEV-Share (zero-leak via privacy.builders): emits Pass A + Titan + Bombora (`B > A`).
+        let sink_ms = ContextRecordingWaveSink::new();
+        let tel_ms = NoopTestTelemetry::new("wave2_ms");
+        let ctx_ms = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_ms,
+            telemetry: &tel_ms,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let ms_task = OpportunityTask {
+            task_id: 9002,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevShare {
+                hint_hash: tx_hash,
+                logs_json: "{}".to_string(),
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_ms, _) = eval_default.evaluate_opportunity_task_detailed(&ms_task, &ctx_ms)?;
+        assert_eq!(
+            out_ms.waves_submitted, 3,
+            "zero-leak MEV-Share MUST emit Pass A + Titan (2.0x) + Bombora (1.05x)"
+        );
+        let snap_ms = sink_ms.snapshot();
+        assert_eq!(snap_ms[0].1.overlay_builder_stream, None);
+        assert!(snap_ms
+            .iter()
+            .skip(1)
+            .all(|(_, c)| c.overlay_builder_stream.is_some() && !c.ofa_fanout_authorized));
+
+        // 3. MEV-Blocker explicit opt-in: blocks Bombora (1.05x < 1.20x), emits Pass A + Titan (2.0x)
+        //    with `ofa_fanout_authorized == true`; tripped breaker blocks ALL Pass B!
+        let breaker = Arc::new(MevBlockerAbCircuitBreaker::default());
+        let opt_in = OverlayDispatchPolicy {
+            allow_ofa_fanout_for_mev_blocker: true,
+            mev_blocker_min_boost_bps: 2_000,
+        };
+        let eval_mb = build_eval(opt_in, Some(Arc::clone(&breaker)));
+        let sink_mb = ContextRecordingWaveSink::new();
+        let tel_mb = NoopTestTelemetry::new("wave2_mb");
+        let ctx_mb = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_mb,
+            telemetry: &tel_mb,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let mb_task = OpportunityTask {
+            task_id: 9003,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash,
+                hint_json: "{}".to_string(),
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_mb, _) = eval_mb.evaluate_opportunity_task_detailed(&mb_task, &ctx_mb)?;
+        assert_eq!(
+            out_mb.waves_submitted, 2,
+            "MEV-Blocker opt-in MUST emit Pass A + Titan (2.0x) and block Bombora (1.05x < 1.20x)"
+        );
+        let snap_mb = sink_mb.snapshot();
+        assert_eq!(snap_mb[0].1.overlay_builder_stream, None);
+        assert!(!snap_mb[0].1.ofa_fanout_authorized);
+        assert_eq!(
+            snap_mb[1].1.overlay_builder_stream.as_deref(),
+            Some("titan-eu")
+        );
+        assert!(snap_mb[1].1.ofa_fanout_authorized);
+
+        // Trip breaker -> MEV-Blocker emits ONLY Pass A (0 Pass B waves!).
+        breaker.trip();
+        let sink_mb_brk = ContextRecordingWaveSink::new();
+        let tel_mb_brk = NoopTestTelemetry::new("wave2_mb_brk");
+        let ctx_mb_brk = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_mb_brk,
+            telemetry: &tel_mb_brk,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let (out_mb_brk, _) = eval_mb.evaluate_opportunity_task_detailed(&mb_task, &ctx_mb_brk)?;
+        assert_eq!(
+            out_mb_brk.waves_submitted, 1,
+            "Tripped A/B breaker MUST suppress MEV-Blocker Pass B (Pass A still emits)"
+        );
+        assert_eq!(sink_mb_brk.snapshot()[0].1.overlay_builder_stream, None);
+
+        // 4. SERVO: NEVER emits Pass B even with MEV-Blocker opt-in enabled.
+        breaker.reset();
+        let sink_sv = ContextRecordingWaveSink::new();
+        let tel_sv = NoopTestTelemetry::new("wave2_sv");
+        let ctx_sv = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink_sv,
+            telemetry: &tel_sv,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let sv_task = OpportunityTask {
+            task_id: 9004,
+            source: OpportunitySource::Servo,
+            stream_name: "servo".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Servo {
+                order_id: "servo-1".to_string(),
+                target_block: h.target_block,
+                raw_payload: format!(r#"{{"txHash":"{tx_hash:#x}"}}"#),
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_sv, _) = eval_mb.evaluate_opportunity_task_detailed(&sv_task, &ctx_sv)?;
+        assert_eq!(
+            out_sv.waves_submitted, 1,
+            "SERVO MUST emit ONLY Pass A (0 Pass B waves)"
+        );
+        assert_eq!(sink_sv.snapshot()[0].1.overlay_builder_stream, None);
+
+        // 5. Read/write slot intersection guard (`victim_read_slots_intersect_overlay_writes`).
+        let shared_addr = Address::repeat_byte(0x77);
+        let shared_slot = B256::repeat_byte(0x05);
+        let other_slot = B256::repeat_byte(0x06);
+        let mut ov_diff = CanonicalStateDiff::default();
+        ov_diff.accounts.insert(
+            shared_addr,
+            StateDiffAccountOverride {
+                slots: BTreeMap::from([(shared_slot, B256::repeat_byte(0x01))]),
+                ..StateDiffAccountOverride::default()
+            },
+        );
+        assert!(!UnifiedOpportunityEvaluator::victim_read_slots_intersect_overlay_writes(
+            &BTreeSet::from([(shared_addr, other_slot)]),
+            &BTreeSet::new(),
+            &ov_diff,
+        ));
+        assert!(UnifiedOpportunityEvaluator::victim_read_slots_intersect_overlay_writes(
+            &BTreeSet::from([(shared_addr, shared_slot)]),
+            &BTreeSet::new(),
+            &ov_diff,
+        ));
         Ok(())
     }
 }

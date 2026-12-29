@@ -78,9 +78,11 @@ pub use telemetry::{
     SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
 };
 pub use wave_sink::{
-    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, SignedWavePayload, SubmissionChannelKind,
-    SubmissionContext, WaveCandidate, WaveChannelKind, WaveDisposition, WaveDispositionKind,
-    WaveSink,
+    plan_overlay_dispatch, MevBlockerAbCircuitBreaker, MevBlockerAbTelemetrySnapshot,
+    OverlayDispatchPolicy, PlannedOverlayDispatch, RevokeOrReplaceOutcome,
+    RevokeOrReplaceRequest, SignedWavePayload, SubmissionChannelKind, SubmissionContext,
+    WaveCandidate, WaveChannelKind, WaveDisposition, WaveDispositionKind, WaveSink,
+    DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS,
 };
 pub use whale_grid::{build_whale_extrapolation_grid, WhaleExtrapolationGrid};
 
@@ -427,6 +429,7 @@ mod tests {
             ],
             requires_victim_context: true,
             overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
         };
         let ctx_json = serde_json::to_string(&ctx).expect("serialize SubmissionContext");
         assert!(
@@ -830,5 +833,105 @@ mod tests {
         let packed_back: CausalStageTelemetry =
             serde_json::from_str(&packed_json).expect("deserialize packed telemetry");
         assert_eq!(packed_back, packed);
+    }
+
+    #[test]
+    fn wave2_plan_overlay_dispatch_capability_table_and_breaker() {
+        let raw = alloy_primitives::Bytes::from_static(&[0x02, 0xf8, 0x05]);
+        let hash = B256::repeat_byte(0x42);
+        let default_policy = OverlayDispatchPolicy::default();
+        assert!(!default_policy.allow_ofa_fanout_for_mev_blocker);
+        assert_eq!(
+            default_policy.mev_blocker_min_boost_bps,
+            DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS
+        );
+
+        // 1. PublicMempool (BuilderBundle + signed raw): Pass A -> None, Pass B -> 0 bps, unauth.
+        let pm = SubmissionContext {
+            victim_raw_txs: vec![raw.clone()],
+            victim_tx_hashes: vec![hash],
+            target_channels: vec![WaveChannelKind::BuilderBundle],
+            requires_victim_context: true,
+            ..SubmissionContext::default()
+        };
+        let pa = plan_overlay_dispatch(&pm, None, &default_policy, false).expect("pm pass A");
+        assert_eq!(pa.sub_ctx.overlay_builder_stream, None);
+        assert!(!pa.sub_ctx.ofa_fanout_authorized);
+        assert_eq!(pa.min_boost_bps, 0);
+
+        let pb = plan_overlay_dispatch(&pm, Some("titan-eu"), &default_policy, false)
+            .expect("pm pass B");
+        assert_eq!(pb.sub_ctx.overlay_builder_stream.as_deref(), Some("titan-eu"));
+        assert!(!pb.sub_ctx.ofa_fanout_authorized);
+        assert_eq!(pb.min_boost_bps, 0);
+        assert!(!pb.audit_ofa_fanout_leak);
+
+        // 2. MEV-Share (hashes): Pass B allowed with 0 bps (native privacy.builders targeting).
+        let ms = SubmissionContext {
+            victim_tx_hashes: vec![hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            ..SubmissionContext::default()
+        };
+        let ms_b = plan_overlay_dispatch(&ms, Some("titan-eu"), &default_policy, false)
+            .expect("mev-share pass B");
+        assert_eq!(
+            ms_b.sub_ctx.overlay_builder_stream.as_deref(),
+            Some("titan-eu")
+        );
+        assert!(!ms_b.sub_ctx.ofa_fanout_authorized);
+        assert_eq!(ms_b.min_boost_bps, 0);
+        assert!(!ms_b.audit_ofa_fanout_leak);
+
+        // 3. MEV-Blocker: default OFF -> None; explicit ON -> authorized + 2000 bps + audit;
+        //    breaker tripped -> None.
+        let mb = SubmissionContext {
+            victim_tx_hashes: vec![hash],
+            target_channels: vec![WaveChannelKind::MevBlocker],
+            requires_victim_context: true,
+            ..SubmissionContext::default()
+        };
+        assert!(plan_overlay_dispatch(&mb, Some("titan-eu"), &default_policy, false).is_none());
+
+        let opt_in = OverlayDispatchPolicy {
+            allow_ofa_fanout_for_mev_blocker: true,
+            mev_blocker_min_boost_bps: 2_000,
+        };
+        let mb_b =
+            plan_overlay_dispatch(&mb, Some("titan-eu"), &opt_in, false).expect("mb opt-in");
+        assert_eq!(
+            mb_b.sub_ctx.overlay_builder_stream.as_deref(),
+            Some("titan-eu")
+        );
+        assert!(mb_b.sub_ctx.ofa_fanout_authorized);
+        assert_eq!(mb_b.min_boost_bps, 2_000);
+        assert!(mb_b.audit_ofa_fanout_leak);
+        assert!(plan_overlay_dispatch(&mb, Some("titan-eu"), &opt_in, true).is_none());
+
+        // 4. SERVO: ALWAYS None for Pass B even when MEV-Blocker opt-in is enabled.
+        let sv = SubmissionContext {
+            victim_tx_hashes: vec![hash],
+            target_channels: vec![WaveChannelKind::Servo],
+            requires_victim_context: true,
+            ..SubmissionContext::default()
+        };
+        assert!(plan_overlay_dispatch(&sv, Some("titan-eu"), &opt_in, false).is_none());
+
+        // 5. Circuit breaker: healthy A-only 50% (5/10), paired drops to 10% (1/10) -> trips!
+        let brk = MevBlockerAbCircuitBreaker::new(10, 10);
+        for i in 0..10 {
+            assert!(!brk.record_non_target_builder_outcome(false, i < 5));
+        }
+        for i in 0..9 {
+            assert!(!brk.record_non_target_builder_outcome(true, i == 0));
+        }
+        assert!(brk.record_non_target_builder_outcome(true, false));
+        assert!(brk.is_tripped());
+        let snap = brk.snapshot();
+        assert_eq!(snap.a_only_landed, 5);
+        assert_eq!(snap.ab_paired_a_landed, 1);
+        assert!(snap.tripped);
+        brk.reset();
+        assert!(!brk.is_tripped());
     }
 }

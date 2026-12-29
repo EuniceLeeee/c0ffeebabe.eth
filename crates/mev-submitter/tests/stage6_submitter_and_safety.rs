@@ -1855,6 +1855,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand, &missing_share_ctx, &clock).kind,
@@ -1867,6 +1868,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         target_channels: vec![WaveChannelKind::BuilderBundle],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand, &missing_builder_victim_ctx, &clock)
@@ -1891,6 +1893,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         target_channels: vec![WaveChannelKind::Servo],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     assert_eq!(
         no_key_servo
@@ -1915,6 +1918,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         ],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     let disp = sink.submit_wave_with_context(&cand, &full_ctx, &clock);
     assert_eq!(disp.kind, WaveDispositionKind::Submitted);
@@ -2441,6 +2445,7 @@ fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_vi
         ],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     let disp1 = sink.submit_wave_with_context(&cand, &orig_ctx, &clock);
     assert_eq!(disp1.kind, WaveDispositionKind::Submitted);
@@ -2545,6 +2550,7 @@ fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_vi
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     let disp_ms = sink.submit_wave_with_context(&ms_cand, &ms_ctx, &clock);
     assert_eq!(disp_ms.kind, WaveDispositionKind::Submitted);
@@ -2629,6 +2635,7 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
         overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand_a, &ctx_a, &clock).kind,
@@ -2646,6 +2653,7 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
         overlay_builder_stream: Some("titan-eu".to_string()),
+        ofa_fanout_authorized: false,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand_b, &ctx_b, &clock).kind,
@@ -2663,6 +2671,7 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
         overlay_builder_stream: Some("bombora".to_string()),
+        ofa_fanout_authorized: false,
     };
     let disp_bad = sink.submit_wave_with_context(&cand_bad, &ctx_bad, &clock);
     assert_eq!(disp_bad.kind, WaveDispositionKind::RejectedSafetyGuard);
