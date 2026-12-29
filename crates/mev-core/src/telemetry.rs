@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -368,19 +368,58 @@ impl PendingProfitableFrame {
     }
 }
 
-type FrameKey = (String, u64, u64);
+type DispositionKey = (String, u64, u64, String);
+
+/// Derives a canonical maker-slot / wave-slot dedup tag from `logical_replacement_uuid`
+/// (`C14.3 D14`):
+/// - Primary `slot0` UUIDs (`state-stream:<stream>:<target_block>[#cN]`, empty, or victim Pass A) -> `"slot0"`.
+/// - Secondary maker-slot UUIDs (`state-stream:<stream>:slot<k>:<target_block>[#cN]`, `k >= 1`) -> `"slot<k>"` (e.g. `"slot1"`).
+/// - Victim Pass-B overlay boost UUIDs (`...:overlay:<stream>:...`) -> distinct overlay slot tag so Pass B never collides with Pass A.
+#[inline]
+fn canonical_maker_slot_tag(logical_replacement_uuid: &str) -> String {
+    let trimmed = logical_replacement_uuid.trim();
+    if !trimmed.is_empty() {
+        for seg in trimmed.split(':') {
+            if let Some(rest) = seg.strip_prefix("slot") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return if rest == "0" {
+                        "slot0".to_string()
+                    } else {
+                        format!("slot{rest}")
+                    };
+                }
+            }
+        }
+        if let Some(idx) = trimmed.find(":overlay:") {
+            let rest = &trimmed[idx + 1..];
+            let end = rest.find('#').unwrap_or(rest.len());
+            return rest[..end].to_ascii_lowercase();
+        }
+    }
+    "slot0".to_string()
+}
 
 #[inline]
-fn canonical_frame_key(stream_name: &str, connection_epoch: u64, seq: u64) -> FrameKey {
-    (stream_name.trim().to_ascii_lowercase(), connection_epoch, seq)
+fn canonical_disposition_key(
+    stream_name: &str,
+    connection_epoch: u64,
+    seq: u64,
+    logical_replacement_uuid: &str,
+) -> DispositionKey {
+    (
+        stream_name.trim().to_ascii_lowercase(),
+        connection_epoch,
+        seq,
+        canonical_maker_slot_tag(logical_replacement_uuid),
+    )
 }
 
 #[derive(Default)]
 struct LifecycleOwnershipState {
-    pending_profitable: HashMap<FrameKey, PendingProfitableFrame>,
-    pending_causal: HashMap<FrameKey, CausalStageTelemetry>,
-    pending_shadow_extras: HashMap<FrameKey, StateStreamShadowExtras>,
-    emitted_terminal: HashSet<FrameKey>,
+    pending_profitable: HashMap<DispositionKey, PendingProfitableFrame>,
+    pending_causal: HashMap<DispositionKey, CausalStageTelemetry>,
+    pending_shadow_extras: HashMap<DispositionKey, StateStreamShadowExtras>,
+    emitted_terminal: HashSet<DispositionKey>,
     dispositions: Vec<WaveDisposition>,
 }
 
@@ -940,6 +979,7 @@ pub struct UnifiedTelemetrySink {
     recorded_io_errors: Arc<Mutex<Vec<String>>>,
     extra_required_artifacts: Mutex<BTreeSet<String>>,
     last_manifest: Mutex<Option<RunArtifactsManifest>>,
+    direct_disposition_trace_seq: AtomicI64,
     shutdown_coordinator: Arc<ShutdownCoordinator>,
 }
 
@@ -1050,6 +1090,7 @@ impl UnifiedTelemetrySink {
             recorded_io_errors: Arc::new(Mutex::new(Vec::new())),
             extra_required_artifacts: Mutex::new(BTreeSet::new()),
             last_manifest: Mutex::new(None),
+            direct_disposition_trace_seq: AtomicI64::new(1_000_000_000),
             shutdown_coordinator: Arc::new(ShutdownCoordinator::new()),
         })
     }
@@ -1729,11 +1770,18 @@ impl UnifiedTelemetrySink {
                 pending.log_record.outcome.as_str()
             ));
         }
-        let key: FrameKey = canonical_frame_key(
+        let slot_uuid = pending
+            .shadow_record
+            .as_ref()
+            .map(|s| s.replacement_uuid.as_str())
+            .unwrap_or("");
+        let key: DispositionKey = canonical_disposition_key(
             &pending.stream_name,
             pending.connection_epoch,
             pending.seq,
+            slot_uuid,
         );
+        let is_secondary_slot = key.3 != "slot0";
         let should_emit_s4_s5 = {
             let mut guard = self
                 .lifecycle_ownership
@@ -1741,8 +1789,8 @@ impl UnifiedTelemetrySink {
                 .unwrap_or_else(|e| e.into_inner());
             if guard.emitted_terminal.contains(&key) {
                 return Err(format!(
-                    "terminal frame_lifecycle already emitted for {}:{}:{}",
-                    key.0, key.1, key.2
+                    "terminal frame_lifecycle already emitted for {}:{}:{}:{}",
+                    key.0, key.1, key.2, key.3
                 ));
             }
             if let std::collections::hash_map::Entry::Vacant(e) =
@@ -1762,7 +1810,7 @@ impl UnifiedTelemetrySink {
                 false
             }
         };
-        if should_emit_s4_s5 {
+        if should_emit_s4_s5 && !is_secondary_slot {
             self.emit_s4_s5_trace_rows(
                 pending.trace_id,
                 &pending.stream_name,
@@ -1822,7 +1870,8 @@ impl UnifiedTelemetrySink {
             ));
         }
 
-        let key: FrameKey = canonical_frame_key(&rec.stream_name, rec.connection_epoch, rec.seq);
+        let key: DispositionKey =
+            canonical_disposition_key(&rec.stream_name, rec.connection_epoch, rec.seq, "");
         let claimed = {
             let mut guard = self
                 .lifecycle_ownership
@@ -2533,11 +2582,13 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
     /// SOLE authorized writer of profitable terminal `frame_lifecycle` records,
     /// `frame_submitted_mark`, and `S9_SIGN_WIRE` SQLite trace rows (eliminates steal races).
     fn record_wave_disposition(&self, disposition: &WaveDisposition) -> Result<(), String> {
-        let key: FrameKey = canonical_frame_key(
+        let key: DispositionKey = canonical_disposition_key(
             &disposition.stream_name,
             disposition.connection_epoch,
             disposition.seq,
+            &disposition.logical_replacement_uuid,
         );
+        let is_secondary_slot = key.3 != "slot0";
         let (claimed, staged, staged_causal, staged_shadow_extras) = {
             let mut guard = self
                 .lifecycle_ownership
@@ -2587,12 +2638,18 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 if let Some(ready_ms) = disposition.first_wave_ready_at_ms {
                     pending.log_record.first_wave_ready_at_ms = Some(ready_ms);
                 }
-                let log_line = pending
-                    .log_record
-                    .format_line_with_causal(staged_causal.as_ref())?;
-                self.emit_live_log_line(&log_line)?;
+                // Preserve strictly ONE `[searcher/state-stream]` per-frame line in `live.log`
+                // (`slot1` emits `[searcher/state-stream-maker-slot]` instead so downstream
+                // per-frame parsers like `live-smoke-score.sh` and `latency.py` stay 1:1).
+                if !is_secondary_slot {
+                    let log_line = pending
+                        .log_record
+                        .format_line_with_causal(staged_causal.as_ref())?;
+                    self.emit_live_log_line(&log_line)?;
+                }
 
-                // C12.1: Update 4-dim profitability rollup (waves / replacement groups / target blocks / unique routes).
+                // C12.1 + C14.3 D14: Update 4-dim profitability rollup (waves / replacement groups
+                // / target blocks / unique routes) for BOTH `slot0` and `slot1`!
                 {
                     let logical_group = if !disposition.logical_replacement_uuid.trim().is_empty() {
                         disposition.logical_replacement_uuid.as_str()
@@ -2703,13 +2760,12 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
 
                 // Emit S9_SIGN_WIRE terminal SQLite row with real monotonic timestamp (>= S7EvGate).
                 let src = source_kind_from_name(&pending.stream_name) as u8;
-                let key_hex = format!(
-                    "0x{}",
-                    hex::encode(encode_victim_key_prefix(&format!(
-                        "{}:{}",
-                        pending.stream_name, pending.seq
-                    )))
-                );
+                let victim_key_input = if is_secondary_slot {
+                    format!("{}:{}:{}", pending.stream_name, pending.seq, key.3)
+                } else {
+                    format!("{}:{}", pending.stream_name, pending.seq)
+                };
+                let key_hex = format!("0x{}", hex::encode(encode_victim_key_prefix(&victim_key_input)));
                 let resolved_ts =
                     resolve_stage_timestamps_ns(&pending.log_record, staged_causal.as_ref());
                 let s9 = StageId::S9SignWire as u8;
@@ -2718,6 +2774,16 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     .shadow_record
                     .as_ref()
                     .map(|s| s.net_profit_wei.clone());
+                let payload_json = if is_secondary_slot {
+                    format!(
+                        "{{\"connectionEpoch\":{},\"makerSlot\":\"{}\",\"logicalReplacementUuid\":\"{}\"}}",
+                        pending.connection_epoch,
+                        key.3,
+                        scrub_log_secrets(&disposition.logical_replacement_uuid)
+                    )
+                } else {
+                    format!("{{\"connectionEpoch\":{}}}", pending.connection_epoch)
+                };
                 self.record_trace_event(&SqlTraceEventRow {
                     trace_id: pending.trace_id,
                     timestamp_ns: resolved_ts.s9_sign_wire_ns.to_string(),
@@ -2739,10 +2805,7 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     net_wei: net,
                     onchain_winner_tx: None,
                     postmortem_verdict: None,
-                    payload_json: Some(format!(
-                        "{{\"connectionEpoch\":{}}}",
-                        pending.connection_epoch
-                    )),
+                    payload_json: Some(payload_json),
                 })?;
 
                 if let Some(ref shadow) = pending.shadow_record {
@@ -2764,10 +2827,12 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 pending.log_record.outcome = StateStreamEvalOutcome::DeadlineOrAborted;
                 pending.log_record.first_wave_ready_at_ms = None;
                 pending.log_record.reason = Some(reject_reason.clone());
-                let log_line = pending
-                    .log_record
-                    .format_line_with_causal(staged_causal.as_ref())?;
-                self.emit_live_log_line(&log_line)?;
+                if !is_secondary_slot {
+                    let log_line = pending
+                        .log_record
+                        .format_line_with_causal(staged_causal.as_ref())?;
+                    self.emit_live_log_line(&log_line)?;
+                }
 
                 let guard = self
                     .state_stream_journal
@@ -2818,13 +2883,20 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
 
         // Direct disposition emission without a pre-staged `PendingProfitableFrame`
         if is_signed_wave {
-            let route_key = extract_canonical_route_key(
-                None,
-                None,
-                &disposition.stream_name,
-                disposition.connection_epoch,
-                disposition.seq,
-            );
+            let route_key = if is_secondary_slot {
+                format!(
+                    "{}:{}:{}:{}",
+                    disposition.stream_name, disposition.connection_epoch, disposition.seq, key.3
+                )
+            } else {
+                extract_canonical_route_key(
+                    None,
+                    None,
+                    &disposition.stream_name,
+                    disposition.connection_epoch,
+                    disposition.seq,
+                )
+            };
             self.profitability_four_dim
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2834,6 +2906,56 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     &disposition.logical_replacement_uuid,
                     &route_key,
                 );
+
+            // C14.3 D14: Emit S9_SIGN_WIRE SQLite row for direct/secondary signed dispositions too!
+            let src = source_kind_from_name(&disposition.stream_name) as u8;
+            let victim_key_input = if is_secondary_slot {
+                format!("{}:{}:{}", disposition.stream_name, disposition.seq, key.3)
+            } else {
+                format!("{}:{}", disposition.stream_name, disposition.seq)
+            };
+            let key_hex = format!(
+                "0x{}",
+                hex::encode(encode_victim_key_prefix(&victim_key_input))
+            );
+            let s9 = StageId::S9SignWire as u8;
+            let s9_ts_ns = disposition
+                .first_wave_ready_at_ms
+                .unwrap_or(now_ms)
+                .saturating_mul(1_000_000);
+            let trace_id = self
+                .direct_disposition_trace_seq
+                .fetch_add(1, Ordering::Relaxed);
+            self.record_trace_event(&SqlTraceEventRow {
+                trace_id,
+                timestamp_ns: s9_ts_ns.to_string(),
+                elapsed_us: 1,
+                target_block: i64::try_from(disposition.target_block).unwrap_or(i64::MAX),
+                stage_id: i64::from(s9),
+                stage_name: stage_name_by_id(s9),
+                source_kind: i64::from(src),
+                source_name: source_name_by_kind(src),
+                stall_code: i64::from(StallCode::SubmittedToBuilder as u16),
+                stall_name: stall_name_by_code(StallCode::SubmittedToBuilder as u16),
+                is_terminal: 1,
+                victim_key: key_hex,
+                victim_tx_hash: None,
+                stream_name: Some(disposition.stream_name.clone()),
+                stream_seq: Some(i64::try_from(disposition.seq).unwrap_or(i64::MAX)),
+                outcome: Some(StateStreamEvalOutcome::ProfitableOpportunity.as_str().to_string()),
+                gross_wei: None,
+                net_wei: None,
+                onchain_winner_tx: None,
+                postmortem_verdict: None,
+                payload_json: Some(format!(
+                    "{{\"connectionEpoch\":{},\"makerSlot\":\"{}\",\"logicalReplacementUuid\":\"{}\",\"wave\":{},\"revision\":{}}}",
+                    disposition.connection_epoch,
+                    key.3,
+                    scrub_log_secrets(&disposition.logical_replacement_uuid),
+                    disposition.wave_index,
+                    disposition.revision,
+                )),
+            })?;
         }
         let guard = self
             .state_stream_journal
@@ -5266,6 +5388,400 @@ mod tests {
         assert_eq!(br["byBuilder"]["titan-eu"]["rejected"], 1);
         assert_eq!(br["byBuilder"]["titan-eu"]["error"], 0);
         assert_eq!(br["byBuilder"]["bombora"]["error"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c14_3_telemetry_d14_dual_slot_records_both_slot0_and_slot1_dispositions() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c14_3_d14_dual_slot_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base_ms: u64 = 1_798_990_000_000;
+        let clock = Arc::new(mev_contracts::VirtualClock::new(base_ms));
+        let contract = RunDirContract::from_run_dir(&dir);
+        let sink = UnifiedTelemetrySink::open_with_config(UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            contract,
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "run-c14-3-d14".to_string(),
+            1,
+        ))
+        .expect("open telemetry sink");
+
+        let target_block = 26_738_069u64;
+        let parent_block = 26_738_068u64;
+        let parent_hash = format!("0x{}", "ab".repeat(32));
+
+        let mk_log = |seq: u64| StateStreamLogRecord {
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            target_block,
+            seq,
+            outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+            venues: 2,
+            slots: 4,
+            probed: 2,
+            cycles: 2,
+            r2_cap: 0,
+            r2_ms: 1.5,
+            enum_ms: 0.4,
+            r3a_ms: 4.0,
+            r3a_build_ms: 0.2,
+            r3a_rust_ms: 3.8,
+            total_ms: 6.2,
+            closure_fallback: false,
+            received_at_ms: base_ms + seq * 100,
+            queued_at_ms: base_ms + seq * 100,
+            eval_started_at_ms: base_ms + seq * 100 + 1,
+            first_wave_ready_at_ms: Some(base_ms + seq * 100 + 8),
+            r2_cache_hit: Some(1),
+            r2_wit_hit: Some(1),
+            r2_dirty: Some(2),
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(6),
+            best_gross_wei: Some("8000000000000000".to_string()),
+            gas_used: Some(220_000),
+            reason: None,
+        };
+
+        let mk_shadow = |seq: u64, uuid: &str, bundle_mode: &str, net_wei: &str, edges: Vec<&str>| {
+            StateStreamShadowRecord {
+                ts: "2026-12-29T20:00:00.000Z".to_string(),
+                stream_name: "titan-eu".to_string(),
+                snapshot_seq: seq,
+                disposition: "submitted".to_string(),
+                accepted: true,
+                channel: "builderbundle".to_string(),
+                bundle_mode: bundle_mode.to_string(),
+                mode: "live".to_string(),
+                submission_id: format!("sub-{seq}-{bundle_mode}"),
+                arb_tx_hash: format!("0x{:064x}", seq * 10 + u64::from(bundle_mode.contains("slot1"))),
+                revision: seq,
+                signal_id: format!("0x{:064x}", seq * 100 + u64::from(bundle_mode.contains("slot1"))),
+                target_block,
+                replacement_uuid: uuid.to_string(),
+                wire_replacement_uuid: format!("wire-{seq}-{bundle_mode}"),
+                wave: 1,
+                bundle_order: vec![format!("0x{:064x}", seq)],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec!["titan-eu".to_string()],
+                profit_token: format!("0x{}", "cc".repeat(20)),
+                bribe_mode: "direct".to_string(),
+                amount_in_weth: "1000000000000000000".to_string(),
+                gross_profit_raw: "8000000000000000".to_string(),
+                gross_profit_weth: "8000000000000000".to_string(),
+                base_gas_cost_wei: "1000000000000000".to_string(),
+                coinbase_bid_wei: "2000000000000000".to_string(),
+                net_profit_wei: net_wei.to_string(),
+                gas_used: "220000".to_string(),
+                hops: edges.len() as u32,
+                edge_ids: edges.into_iter().map(str::to_string).collect(),
+                eval_ms: 6.2,
+            }
+        };
+
+        let empty_facts = || RecordedEvaluationFacts {
+            r2_quotes: Vec::new(),
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            compilation: None,
+            self_heal: None,
+        };
+
+        let slot0_uuid = format!("state-stream:titan-eu:{target_block}");
+        let slot1_uuid = format!("state-stream:titan-eu:slot1:{target_block}");
+
+        // Frame seq=42: BOTH staged slot0 AND staged slot1 on the EXACT SAME (stream, epoch, seq)!
+        let shadow_42_s0 = mk_shadow(
+            42,
+            &slot0_uuid,
+            "state-stream-atomic",
+            "5000000000000000",
+            vec!["e_pub", "e_maker_a"],
+        );
+        sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            PendingProfitableFrame {
+                trace_id: 4200,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 42,
+                target_block,
+                parent_block,
+                parent_block_hash: parent_hash.clone(),
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: mk_log(42),
+                recording_facts: empty_facts(),
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow_42_s0),
+            },
+            None,
+            Some(&StateStreamShadowExtras {
+                packed_cycles: Some(1),
+                winner_kind: Some("single".to_string()),
+                gas_limit: Some("300000".to_string()),
+            }),
+        )
+        .expect("stage seq=42 slot0");
+
+        let disp_42_s0 = WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block,
+            logical_replacement_uuid: slot0_uuid.clone(),
+            cancel_gen: 0,
+            wave_index: 1,
+            revision: 1,
+            submission_id: Some("sub-42-slot0".to_string()),
+            signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0x10)),
+            first_wave_ready_at_ms: Some(base_ms + 4208),
+            remote_order_unknown: false,
+            reason: None,
+        };
+        sink.record_wave_disposition(&disp_42_s0)
+            .expect("finalize seq=42 slot0");
+        // Duplicate slot0 disposition MUST still be deduplicated!
+        sink.record_wave_disposition(&disp_42_s0)
+            .expect("duplicate slot0 ignored");
+
+        let shadow_42_s1 = mk_shadow(
+            42,
+            &slot1_uuid,
+            "state-stream-atomic-slot1",
+            "3000000000000000",
+            vec!["e_pub", "e_maker_b"],
+        );
+        sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            PendingProfitableFrame {
+                trace_id: 4201,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 42,
+                target_block,
+                parent_block,
+                parent_block_hash: parent_hash.clone(),
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: mk_log(42),
+                recording_facts: empty_facts(),
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow_42_s1),
+            },
+            None,
+            Some(&StateStreamShadowExtras {
+                packed_cycles: Some(1),
+                winner_kind: Some("single".to_string()),
+                gas_limit: Some("300000".to_string()),
+            }),
+        )
+        .expect("stage seq=42 slot1 must NOT collide with slot0");
+
+        let disp_42_s1 = WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 42,
+            target_block,
+            logical_replacement_uuid: slot1_uuid.clone(),
+            cancel_gen: 0,
+            wave_index: 1,
+            revision: 2,
+            submission_id: Some("sub-42-slot1".to_string()),
+            signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0x11)),
+            first_wave_ready_at_ms: Some(base_ms + 4210),
+            remote_order_unknown: false,
+            reason: None,
+        };
+        sink.record_wave_disposition(&disp_42_s1)
+            .expect("finalize seq=42 slot1");
+        // Duplicate slot1 disposition MUST also be deduplicated!
+        sink.record_wave_disposition(&disp_42_s1)
+            .expect("duplicate slot1 ignored");
+
+        // Frame seq=43: staged slot0 + DIRECT unstaged slot1 disposition (verifying BOTH paths!)
+        let shadow_43_s0 = mk_shadow(
+            43,
+            &slot0_uuid,
+            "state-stream-atomic",
+            "4000000000000000",
+            vec!["e_pub", "e_maker_c"],
+        );
+        sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            PendingProfitableFrame {
+                trace_id: 4300,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 43,
+                target_block,
+                parent_block,
+                parent_block_hash: parent_hash,
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: mk_log(43),
+                recording_facts: empty_facts(),
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow_43_s0),
+            },
+            None,
+            None,
+        )
+        .expect("stage seq=43 slot0");
+        sink.record_wave_disposition(&WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 43,
+            target_block,
+            logical_replacement_uuid: slot0_uuid.clone(),
+            cancel_gen: 0,
+            wave_index: 1,
+            revision: 3,
+            submission_id: Some("sub-43-slot0".to_string()),
+            signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0x20)),
+            first_wave_ready_at_ms: Some(base_ms + 4308),
+            remote_order_unknown: false,
+            reason: None,
+        })
+        .expect("finalize seq=43 slot0");
+
+        let disp_43_s1_direct = WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 43,
+            target_block,
+            logical_replacement_uuid: slot1_uuid.clone(),
+            cancel_gen: 0,
+            wave_index: 1,
+            revision: 4,
+            submission_id: Some("sub-43-slot1".to_string()),
+            signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(0x21)),
+            first_wave_ready_at_ms: Some(base_ms + 4310),
+            remote_order_unknown: false,
+            reason: None,
+        };
+        sink.record_wave_disposition(&disp_43_s1_direct)
+            .expect("direct unstaged slot1 disposition must NOT be dropped");
+        sink.record_wave_disposition(&disp_43_s1_direct)
+            .expect("duplicate direct slot1 ignored");
+
+        assert_eq!(sink.pending_profitable_frame_count(), 0);
+
+        // Verify SQLite has 4 S9_SIGN_WIRE rows (2 slot0 + 2 slot1) and strictly 2 S4 + 2 S5 rows!
+        sink.sqlite()
+            .flush_and_checkpoint()
+            .expect("flush sqlite before query");
+        let conn =
+            rusqlite::Connection::open(sink.sqlite().db_path()).expect("open sqlite for check");
+        let s9_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_events WHERE stage_name = 'S9_SIGN_WIRE'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count S9_SIGN_WIRE");
+        let s4_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_events WHERE stage_name = 'S4_R2_PROBE'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count S4_R2_PROBE");
+        drop(conn);
+        assert_eq!(
+            s9_count, 4,
+            "D14: SQLite MUST record S9_SIGN_WIRE for BOTH slot0 and slot1 waves (2+2=4)"
+        );
+        assert_eq!(
+            s4_count, 2,
+            "slot1 MUST NOT emit duplicate frame-level S4_R2_PROBE rows"
+        );
+
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("clean shutdown");
+        assert!(!report.had_gap, "shutdown report had_gap: {:?}", report.errors);
+
+        // Verify causal-telemetry-summary.json records BOTH slot0 and slot1 (4 waves, 2 groups, 4 unique routes)!
+        let summary_raw = fs::read_to_string(dir.join(CAUSAL_TELEMETRY_SUMMARY_FILENAME))
+            .expect("read causal-telemetry-summary.json");
+        let summary_val: serde_json::Value =
+            serde_json::from_str(&summary_raw).expect("parse causal-telemetry-summary.json");
+        let p4 = &summary_val["profitabilityFourDim"];
+        assert_eq!(
+            p4["profitableWaves"], 4,
+            "D14: causal-telemetry-summary.json must include all 4 waves (2 slot0 + 2 slot1); p4={p4}"
+        );
+        assert_eq!(
+            p4["logicalReplacementGroups"], 2,
+            "D14: both slot0 and slot1 logical replacement groups must be counted; p4={p4}"
+        );
+        assert_eq!(p4["profitableTargetBlocks"], 1);
+        assert_eq!(
+            p4["uniqueRouteOpportunities"], 4,
+            "D14: distinct slot0 & slot1 routes must all be counted; p4={p4}"
+        );
+
+        // Verify live.log keeps strictly ONE `[searcher/state-stream]` line per frame (2 total)!
+        let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        let ss_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.starts_with("[searcher/state-stream] "))
+            .collect();
+        assert_eq!(
+            ss_lines.len(),
+            2,
+            "live.log MUST keep strictly 1 [searcher/state-stream] line per frame; got {ss_lines:?}"
+        );
+
+        // Verify shadow.jsonl contains both seq=42 slot0 and seq=42 slot1 plus seq=43 slot0 (3 rows).
+        let shadow_raw = fs::read_to_string(dir.join("state-stream-shadow.jsonl"))
+            .expect("read state-stream-shadow.jsonl");
+        let shadow_lines: Vec<&str> = shadow_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(shadow_lines.len(), 3);
+        assert!(shadow_raw.contains("state-stream-atomic-slot1"));
+
+        // Verify live-smoke-score.sh picks up profitabilityFourDim with slot1 waves intact!
+        let scorer_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/live-smoke-score.sh");
+        let json_out = dir.join("scorecard.json");
+        let out = std::process::Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir)
+            .arg("--json-out")
+            .arg(&json_out)
+            .output()
+            .expect("run live-smoke-score.sh");
+        assert!(
+            out.status.success(),
+            "live-smoke-score.sh failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&json_out).expect("read scorecard"))
+                .expect("parse scorecard");
+        assert_eq!(
+            sc["point7SettlementHealth"]["profitabilityFourDim"]["profitableWaves"],
+            4
+        );
+        assert_eq!(
+            sc["point7SettlementHealth"]["profitabilityFourDim"]["logicalReplacementGroups"],
+            2
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

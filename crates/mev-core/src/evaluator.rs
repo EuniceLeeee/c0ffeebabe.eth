@@ -1060,6 +1060,68 @@ struct ExtractedVictimCall {
     gas_price: Option<u64>,
     raw_tx: Option<Bytes>,
     access_list_addresses: Vec<Address>,
+    tx_hash: Option<B256>,
+}
+
+/// Bounded O(1) FIFO cache of recent public-mempool `(tx_hash -> sender_address)` mappings
+/// (`C14.3 R2-P0-5`): allows `mev-share` hints that omit `from` (e.g. `26738069 tx[78]`) to
+/// immediately recover the real transaction signer when the tx was already seen on public mempool.
+const RECENT_MEMPOOL_SENDERS_MAX_ENTRIES: usize = 1_024;
+
+#[derive(Default)]
+struct RecentMempoolSenderInner {
+    map: HashMap<B256, Address>,
+    order: VecDeque<B256>,
+}
+
+#[derive(Default)]
+pub(crate) struct RecentMempoolSenderCache {
+    inner: Mutex<RecentMempoolSenderInner>,
+}
+
+impl RecentMempoolSenderCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record(&self, tx_hash: B256, sender: Address) {
+        if tx_hash.is_zero() || sender.is_zero() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.map.get_mut(&tx_hash) {
+            *existing = sender;
+            return;
+        }
+        while guard.order.len() >= RECENT_MEMPOOL_SENDERS_MAX_ENTRIES {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.map.remove(&oldest);
+            }
+        }
+        guard.map.insert(tx_hash, sender);
+        guard.order.push_back(tx_hash);
+    }
+
+    pub(crate) fn lookup(&self, tx_hash: B256) -> Option<Address> {
+        if tx_hash.is_zero() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .get(&tx_hash)
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .len()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1162,6 +1224,42 @@ fn is_transient_preemption_error(msg: &str) -> bool {
 }
 
 fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPayload) {
+    extract_victim_hint_from_json_value_with_sender(val, None, out);
+}
+
+fn upsert_signed_extracted_victim_call(
+    out: &mut ParsedVictimHintPayload,
+    call: ExtractedVictimCall,
+) {
+    if let Some(existing) = out
+        .calls
+        .iter_mut()
+        .find(|c| c.to == call.to && c.data == call.data && c.raw_tx.is_none())
+    {
+        if existing.from.is_zero() && !call.from.is_zero() {
+            existing.from = call.from;
+        }
+        existing.value = call.value;
+        existing.gas_limit = call.gas_limit.max(21_000);
+        existing.gas_price = call.gas_price;
+        existing.raw_tx = call.raw_tx;
+        existing.access_list_addresses = call.access_list_addresses;
+        if existing.tx_hash.is_none() {
+            existing.tx_hash = call.tx_hash;
+        }
+        return;
+    }
+    out.calls.push(ExtractedVictimCall {
+        gas_limit: call.gas_limit.max(21_000),
+        ..call
+    });
+}
+
+fn extract_victim_hint_from_json_value_with_sender(
+    val: &Value,
+    inherited_from: Option<Address>,
+    out: &mut ParsedVictimHintPayload,
+) {
     match val {
         Value::Array(items) => {
             for item in items {
@@ -1189,36 +1287,64 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                                     for &a in &al_addrs {
                                         out.touched_addresses.insert(a);
                                     }
-                                    out.calls.push(ExtractedVictimCall {
-                                        from: dec.sender,
-                                        to,
-                                        data: dec.data().clone(),
-                                        value: dec.value(),
-                                        gas_limit: dec.gas_limit().max(21_000),
-                                        gas_price: u64::try_from(dec.gas_price_u128()).ok(),
-                                        raw_tx: Some(raw),
-                                        access_list_addresses: al_addrs,
-                                    });
+                                    upsert_signed_extracted_victim_call(
+                                        out,
+                                        ExtractedVictimCall {
+                                            from: dec.sender,
+                                            to,
+                                            data: dec.data().clone(),
+                                            value: dec.value(),
+                                            gas_limit: dec.gas_limit(),
+                                            gas_price: u64::try_from(dec.gas_price_u128()).ok(),
+                                            raw_tx: Some(raw),
+                                            access_list_addresses: al_addrs,
+                                            tx_hash: (!dec.tx_hash.is_zero()).then_some(dec.tx_hash),
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
                 } else {
-                    extract_victim_hint_from_json_value(item, out);
+                    extract_victim_hint_from_json_value_with_sender(item, inherited_from, out);
                 }
             }
         }
         Value::Object(obj) => {
             // Check explicit tx hash fields (`txHash`, `tx_hash`, `hash`).
+            let mut obj_tx_hash: Option<B256> = None;
             for hash_key in ["txHash", "tx_hash", "hash"] {
                 if let Some(h) = obj
                     .get(hash_key)
                     .and_then(Value::as_str)
                     .and_then(parse_b256_strict)
                 {
+                    if obj_tx_hash.is_none() && !h.is_zero() {
+                        obj_tx_hash = Some(h);
+                    }
                     push_unique_b256(&mut out.tx_hashes, h);
                 }
             }
+            for hash_arr_key in ["txHashes", "tx_hashes"] {
+                if let Some(arr) = obj.get(hash_arr_key).and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(h) = item.as_str().and_then(parse_b256_strict) {
+                            push_unique_b256(&mut out.tx_hashes, h);
+                        }
+                    }
+                }
+            }
+
+            // C14.3 R2-P0-5: Extract non-zero `from` / `sender` / `origin` whenever present on this
+            // JSON object (or inherit from enclosing tx/envelope object when absent).
+            let obj_from_opt = obj
+                .get("from")
+                .or_else(|| obj.get("sender"))
+                .or_else(|| obj.get("origin"))
+                .and_then(Value::as_str)
+                .and_then(parse_address_strict)
+                .filter(|a| !a.is_zero());
+            let effective_from = obj_from_opt.or(inherited_from);
 
             // Check raw signed tx fields first.
             for raw_key in [
@@ -1246,26 +1372,30 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                                     for &a in &al_addrs {
                                         out.touched_addresses.insert(a);
                                     }
-                                    out.calls.push(ExtractedVictimCall {
-                                        from: dec.sender,
-                                        to,
-                                        data: dec.data().clone(),
-                                        value: dec.value(),
-                                        gas_limit: dec.gas_limit().max(21_000),
-                                        gas_price: u64::try_from(dec.gas_price_u128()).ok(),
-                                        raw_tx: Some(raw),
-                                        access_list_addresses: al_addrs,
-                                    });
+                                    upsert_signed_extracted_victim_call(
+                                        out,
+                                        ExtractedVictimCall {
+                                            from: dec.sender,
+                                            to,
+                                            data: dec.data().clone(),
+                                            value: dec.value(),
+                                            gas_limit: dec.gas_limit(),
+                                            gas_price: u64::try_from(dec.gas_price_u128()).ok(),
+                                            raw_tx: Some(raw),
+                                            access_list_addresses: al_addrs,
+                                            tx_hash: (!dec.tx_hash.is_zero()).then_some(dec.tx_hash),
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
                 } else if let Some(nested) = obj.get(raw_key).filter(|v| v.is_object()) {
-                    extract_victim_hint_from_json_value(nested, out);
+                    extract_victim_hint_from_json_value_with_sender(nested, effective_from, out);
                 }
             }
 
-            // Check JSON transaction call fields (`to` + optional `from`/`input`/`data`).
+            // Check JSON transaction call fields (`to` + optional `from`/`sender`/`input`/`data`/`callData`/`calldata`).
             let to_addr = obj
                 .get("to")
                 .and_then(Value::as_str)
@@ -1276,12 +1406,9 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                     .get("input")
                     .or_else(|| obj.get("data"))
                     .or_else(|| obj.get("callData"))
+                    .or_else(|| obj.get("calldata"))
                     .and_then(Value::as_str)
                     .and_then(parse_hex_bytes_opt);
-                let from_opt = obj
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .and_then(parse_address_strict);
                 if let Some(data) = data_opt {
                     if !data.is_empty() && out.calls.iter().all(|c| c.to != to || c.data != data) {
                         let value = obj
@@ -1299,7 +1426,7 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                             .or_else(|| obj.get("maxFeePerGas"))
                             .and_then(parse_u64_json_opt);
                         out.calls.push(ExtractedVictimCall {
-                            from: from_opt.unwrap_or(Address::ZERO),
+                            from: effective_from.unwrap_or(Address::ZERO),
                             to,
                             data,
                             value,
@@ -1307,6 +1434,7 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
                             gas_price,
                             raw_tx: None,
                             access_list_addresses: Vec::new(),
+                            tx_hash: obj_tx_hash,
                         });
                     }
                 }
@@ -1315,7 +1443,7 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
             // Nested bundle/tx arrays & containers (`txs`, `transactions`, `bundle`, `body`, `order`, `params`).
             for arr_key in ["txs", "transactions", "bundle", "body", "order", "params"] {
                 if let Some(v) = obj.get(arr_key) {
-                    extract_victim_hint_from_json_value(v, out);
+                    extract_victim_hint_from_json_value_with_sender(v, effective_from, out);
                 }
             }
 
@@ -1363,11 +1491,29 @@ fn extract_victim_hint_from_json_value(val: &Value, out: &mut ParsedVictimHintPa
 /// `PublicMempool` so public mempool spam NEVER starves `StateStream` / `MevBlocker` / `Servo` / `MevShare`).
 pub struct RevmVictimTxR1Simulator {
     revm_core: Arc<RevmCoreInner>,
+    recent_mempool_senders: Arc<RecentMempoolSenderCache>,
 }
 
 impl RevmVictimTxR1Simulator {
     pub fn new(revm_core: Arc<RevmCoreInner>) -> Self {
-        Self { revm_core }
+        Self {
+            revm_core,
+            recent_mempool_senders: Arc::new(RecentMempoolSenderCache::new()),
+        }
+    }
+
+    pub(crate) fn with_recent_mempool_senders(
+        revm_core: Arc<RevmCoreInner>,
+        recent_mempool_senders: Arc<RecentMempoolSenderCache>,
+    ) -> Self {
+        Self {
+            revm_core,
+            recent_mempool_senders,
+        }
+    }
+
+    pub fn record_mempool_sender(&self, tx_hash: B256, sender: Address) {
+        self.recent_mempool_senders.record(tx_hash, sender);
     }
 
     pub fn revm_core(&self) -> &Arc<RevmCoreInner> {
@@ -1578,6 +1724,7 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
         // (executed via `WireVictimCallInput` tagged `WireVictimSimKind::SimulatedCall`).
         match req.payload {
             OrderflowPayload::SimulatedCall(call) => {
+                self.recent_mempool_senders.record(call.tx_hash, call.from);
                 let Some(target_to) = call.to else {
                     return Ok(VictimTxR1Outcome {
                         ok: true,
@@ -1608,8 +1755,14 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                 Ok(out)
             }
             OrderflowPayload::PublicMempool {
-                to, raw_tx, ..
+                tx_hash,
+                from,
+                to,
+                raw_tx,
             } => {
+                if !from.is_zero() {
+                    self.recent_mempool_senders.record(*tx_hash, *from);
+                }
                 if raw_tx.is_empty() {
                     return Ok(VictimTxR1Outcome {
                         ok: false,
@@ -1633,6 +1786,12 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                         });
                     }
                 };
+                self.recent_mempool_senders
+                    .record(decoded.tx_hash, decoded.sender);
+                if !tx_hash.is_zero() && *tx_hash != decoded.tx_hash {
+                    self.recent_mempool_senders
+                        .record(*tx_hash, decoded.sender);
+                }
                 let Some(target_to) = decoded.to().or(*to) else {
                     return Ok(VictimTxR1Outcome {
                         ok: true,
@@ -1665,7 +1824,7 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                 out.touched_addresses = touched.into_iter().collect();
                 Ok(out)
             }
-            OrderflowPayload::MevBlocker { hint_json, .. } => {
+            OrderflowPayload::MevBlocker { tx_hash, hint_json } => {
                 let Ok(val) = serde_json::from_str::<Value>(hint_json) else {
                     return Ok(VictimTxR1Outcome {
                         ok: false,
@@ -1676,7 +1835,11 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                         ..VictimTxR1Outcome::default()
                     });
                 };
-                self.simulate_parsed_victim_hint_payload(req, &val)
+                self.simulate_parsed_victim_hint_payload(
+                    req,
+                    &val,
+                    (!tx_hash.is_zero()).then_some(*tx_hash),
+                )
             }
             OrderflowPayload::Servo { raw_payload, .. } => {
                 let Ok(val) = serde_json::from_str::<Value>(raw_payload) else {
@@ -1689,9 +1852,12 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                         ..VictimTxR1Outcome::default()
                     });
                 };
-                self.simulate_parsed_victim_hint_payload(req, &val)
+                self.simulate_parsed_victim_hint_payload(req, &val, None)
             }
-            OrderflowPayload::MevShare { logs_json, .. } => {
+            OrderflowPayload::MevShare {
+                hint_hash,
+                logs_json,
+            } => {
                 let Ok(val) = serde_json::from_str::<Value>(logs_json) else {
                     return Ok(VictimTxR1Outcome {
                         ok: false,
@@ -1702,7 +1868,11 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
                         ..VictimTxR1Outcome::default()
                     });
                 };
-                self.simulate_parsed_victim_hint_payload(req, &val)
+                self.simulate_parsed_victim_hint_payload(
+                    req,
+                    &val,
+                    (!hint_hash.is_zero()).then_some(*hint_hash),
+                )
             }
             OrderflowPayload::StateStream(_) | OrderflowPayload::Claim { .. } => {
                 Ok(VictimTxR1Outcome {
@@ -1718,11 +1888,48 @@ impl VictimTxR1Simulator for RevmVictimTxR1Simulator {
     }
 }
 
+/// Returns `true` iff real REVM victim execution actually mutated contract state or emitted
+/// real EVM logs (`C14.3 R2-P0-5`):
+/// - At least one account has changed storage (`!acc.slots.is_empty()`) or `state_clear`; OR
+/// - A non-sender account has `code` changed or `balance` changed (excluding priority-fee-only
+///   `fee_recipient` balance deltas unless `fee_recipient` was an explicit call target with ETH value); OR
+/// - Real REVM execution emitted at least one EVM log (`!actual_emitted_logs.is_empty()`).
+///
+/// Explicitly rejects sender-only nonce/gas diffs (e.g. `revm_core.rs:14259` inserting `0x0`
+/// `nonce_changed` on early-return NO-OP `24,310g` `STOP` calls such as `26738062 L4201`).
+fn has_real_contract_mutation(
+    agg_diff: &CanonicalStateDiff,
+    actual_emitted_logs: &[RawEthLog],
+    call_senders: &HashSet<Address>,
+    call_targets_with_value: &HashSet<Address>,
+    fee_recipient: Address,
+) -> bool {
+    if !actual_emitted_logs.is_empty() {
+        return true;
+    }
+    agg_diff.accounts.iter().any(|(addr, acc)| {
+        if !acc.slots.is_empty() || acc.state_clear {
+            return true;
+        }
+        if call_senders.contains(addr) {
+            return false;
+        }
+        if acc.code.is_some() {
+            return true;
+        }
+        if acc.balance.is_some() {
+            return *addr != fee_recipient || call_targets_with_value.contains(addr);
+        }
+        false
+    })
+}
+
 impl RevmVictimTxR1Simulator {
     fn simulate_parsed_victim_hint_payload(
         &self,
         req: &VictimTxR1Request<'_>,
         val: &Value,
+        payload_hint_hash: Option<B256>,
     ) -> Result<VictimTxR1Outcome, String> {
         let mut parsed = ParsedVictimHintPayload::default();
         extract_victim_hint_from_json_value(val, &mut parsed);
@@ -1744,11 +1951,46 @@ impl RevmVictimTxR1Simulator {
             });
         }
 
+        // C14.3 R2-P0-5: Recover `from` from our bounded recent public-mempool sender cache
+        // whenever an unsigned hint call omitted `from` (e.g. `mev-share` echoing a public tx).
+        let single_call_hint = parsed.calls.len() == 1;
+        for call in &mut parsed.calls {
+            if call.from.is_zero() && call.raw_tx.is_none() {
+                let recovered = call
+                    .tx_hash
+                    .and_then(|h| self.recent_mempool_senders.lookup(h))
+                    .or_else(|| {
+                        if single_call_hint {
+                            payload_hint_hash
+                                .and_then(|h| self.recent_mempool_senders.lookup(h))
+                                .or_else(|| {
+                                    parsed
+                                        .tx_hashes
+                                        .iter()
+                                        .find_map(|&h| self.recent_mempool_senders.lookup(h))
+                                })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(sender) = recovered {
+                    call.from = sender;
+                }
+            }
+        }
+
+        let is_mev_share = req.source == OpportunitySource::MevShare
+            || matches!(req.payload, OrderflowPayload::MevShare { .. });
+        let any_zero_sender_call = parsed.calls.iter().any(|c| c.from.is_zero());
+
         let mut agg_gas = 0u64;
-        // P0-07: ONLY real executed R1 txs produce a victim `CanonicalStateDiff` for R2/R3a!
+        // P0-07 + C14.3 R2-P0-5: ONLY real executed R1 txs produce a victim `CanonicalStateDiff`
+        // AND real `actual_emitted_logs` (NEVER pre-seed from unexecuted SSE hint `parsed.logs`!).
         let mut agg_diff = CanonicalStateDiff::default();
-        let mut agg_touched = parsed.touched_addresses;
-        let mut agg_logs = parsed.logs;
+        let mut actual_touched: BTreeSet<Address> = BTreeSet::new();
+        let mut actual_emitted_logs: Vec<RawEthLog> = Vec::new();
+        let mut call_senders: HashSet<Address> = HashSet::with_capacity(parsed.calls.len());
+        let mut call_targets_with_value: HashSet<Address> = HashSet::new();
         let all_signed_raw = parsed.calls.iter().all(|c| c.raw_tx.is_some());
         let bundle_provenance = if all_signed_raw {
             VictimR1Provenance::SignedRawTx
@@ -1766,6 +2008,10 @@ impl RevmVictimTxR1Simulator {
                     reason: Some("cancelled_in_victim_r1".to_string()),
                     ..VictimTxR1Outcome::default()
                 });
+            }
+            call_senders.insert(call.from);
+            if !call.value.is_zero() {
+                call_targets_with_value.insert(call.to);
             }
             let step_overrides = if agg_diff.accounts.is_empty() {
                 req.base_overrides.to_vec()
@@ -1788,6 +2034,13 @@ impl RevmVictimTxR1Simulator {
             )?;
             agg_gas = agg_gas.saturating_add(step.gas_used);
             if !step.ok || !step.status {
+                // C14.3 R2-P0-5: Tag redacted-sender (`from == 0x0`) MEV-Share reverts distinctly
+                // without leaking partial/fake diffs or unexecuted hint logs.
+                let reason = if is_mev_share && call.from.is_zero() && step.ok && !step.status {
+                    Some("victim_r1_missing_sender_revert".to_string())
+                } else {
+                    step.reason.or_else(|| Some("victim_reverted".to_string()))
+                };
                 return Ok(VictimTxR1Outcome {
                     ok: step.ok,
                     status: false,
@@ -1795,20 +2048,48 @@ impl RevmVictimTxR1Simulator {
                     victim_provenance: bundle_provenance,
                     gas_used: agg_gas,
                     state_diff: CanonicalStateDiff::default(),
-                    touched_addresses: agg_touched.into_iter().collect(),
-                    logs: agg_logs,
-                    reason: step.reason.or_else(|| Some("victim_reverted".to_string())),
+                    touched_addresses: actual_touched.into_iter().collect(),
+                    logs: Vec::new(),
+                    reason,
                 });
             }
             merge_canonical_state_diffs(&mut agg_diff, &step.state_diff);
             for a in step.touched_addresses {
-                agg_touched.insert(a);
+                actual_touched.insert(a);
             }
             for &a in &call.access_list_addresses {
-                agg_touched.insert(a);
+                actual_touched.insert(a);
             }
-            agg_logs.extend(step.logs);
+            actual_emitted_logs.extend(step.logs);
         }
+
+        // C14.3 R2-P0-5: Reject phantom early-return NO-OP executions (e.g. `26738062 L4201`
+        // returning `STOP` at 24,310 gas with 0 storage writes and 0 EVM logs while REVM inserts
+        // sender `0x0` `nonce_changed` into `state_diff.accounts`)!
+        if (is_mev_share || any_zero_sender_call)
+            && !has_real_contract_mutation(
+                &agg_diff,
+                &actual_emitted_logs,
+                &call_senders,
+                &call_targets_with_value,
+                req.target_env.fee_recipient,
+            )
+        {
+            return Ok(VictimTxR1Outcome {
+                ok: true,
+                status: false,
+                r1_executed: false,
+                victim_provenance: bundle_provenance,
+                gas_used: agg_gas,
+                state_diff: CanonicalStateDiff::default(),
+                touched_addresses: actual_touched.into_iter().collect(),
+                logs: Vec::new(),
+                reason: Some("victim_r1_noop_empty_contract_diff".to_string()),
+            });
+        }
+
+        let mut agg_touched = actual_touched;
+        agg_touched.extend(parsed.touched_addresses);
 
         Ok(VictimTxR1Outcome {
             ok: true,
@@ -1818,7 +2099,7 @@ impl RevmVictimTxR1Simulator {
             gas_used: agg_gas,
             state_diff: agg_diff,
             touched_addresses: agg_touched.into_iter().collect(),
-            logs: agg_logs,
+            logs: actual_emitted_logs,
             reason: None,
         })
     }
@@ -5042,6 +5323,14 @@ impl MakerReliabilityWindow {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct MakerReliabilityReconcileReport {
+    reconciled: usize,
+    newly_demoted: Vec<String>,
+    newly_healed: Vec<String>,
+    demoted_total: u64,
+}
+
 #[derive(Default)]
 struct MakerLandingReliabilityInner {
     pending_by_target_block: BTreeMap<u64, HashMap<String, Vec<MakerSlotProbe>>>,
@@ -5186,17 +5475,28 @@ impl MakerLandingReliabilityTracker {
         drained
     }
 
-    fn apply_head_verifications(&self, verdicts: Vec<(u64, String, bool)>) {
+    fn apply_head_verifications(
+        &self,
+        verdicts: Vec<(u64, String, bool)>,
+    ) -> MakerReliabilityReconcileReport {
         if verdicts.is_empty() {
-            return;
+            return MakerReliabilityReconcileReport::default();
         }
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut report = MakerReliabilityReconcileReport {
+            reconciled: verdicts.len(),
+            ..MakerReliabilityReconcileReport::default()
+        };
         for (target_block, maker_key, landed) in verdicts {
-            guard
-                .windows
-                .entry(maker_key)
-                .or_default()
-                .record_outcome(target_block, landed);
+            let entry = guard.windows.entry(maker_key.clone()).or_default();
+            let transitioned = entry.record_outcome(target_block, landed);
+            if transitioned {
+                if entry.demoted_zero_landed {
+                    report.newly_demoted.push(maker_key);
+                } else {
+                    report.newly_healed.push(maker_key);
+                }
+            }
         }
         while guard.windows.len() > MAKER_RELIABILITY_MAX_TRACKED_MAKERS {
             let oldest_key = guard
@@ -5209,8 +5509,11 @@ impl MakerLandingReliabilityTracker {
             };
             guard.windows.remove(&evict_key);
         }
+        let demoted_total = guard.count_demoted();
         self.demoted_maker_count
-            .store(guard.count_demoted(), Ordering::Release);
+            .store(demoted_total, Ordering::Release);
+        report.demoted_total = demoted_total;
+        report
     }
 
     #[cfg(test)]
@@ -5485,6 +5788,9 @@ pub struct UnifiedOpportunityEvaluator {
     pending_victim_retries: PendingVictimRetryRing,
     /// Zero-blacklist trailing-32-block on-chain maker landing reliability tracker (`C14.2 R1-P0-4`).
     maker_reliability: MakerLandingReliabilityTracker,
+    /// Bounded O(1) FIFO cache (`max 1,024`) mapping recently seen public-mempool `tx_hash -> sender`
+    /// shared with [`RevmVictimTxR1Simulator`] so `mev-share` hints recover real `from` (`C14.3 R2-P0-5`).
+    recent_mempool_senders: Arc<RecentMempoolSenderCache>,
     metrics: Arc<UnifiedEvaluatorMetrics>,
     next_trace_id: AtomicU64,
     next_revision: AtomicU64,
@@ -5529,8 +5835,12 @@ impl UnifiedOpportunityEvaluator {
             .as_ref()
             .map(|c| Arc::clone(&c.template_cache))
             .unwrap_or_else(|| Arc::new(CycleTemplateCache::new(2_048)));
+        let recent_mempool_senders = Arc::new(RecentMempoolSenderCache::new());
         let victim_tx_simulator: Arc<dyn VictimTxR1Simulator> =
-            Arc::new(RevmVictimTxR1Simulator::new(Arc::clone(&revm_core)));
+            Arc::new(RevmVictimTxR1Simulator::with_recent_mempool_senders(
+                Arc::clone(&revm_core),
+                Arc::clone(&recent_mempool_senders),
+            ));
         Self {
             config,
             revm_core,
@@ -5560,6 +5870,7 @@ impl UnifiedOpportunityEvaluator {
             incumbent_routes: RwLock::new(HashMap::new()),
             pending_victim_retries: PendingVictimRetryRing::new(),
             maker_reliability: MakerLandingReliabilityTracker::new(),
+            recent_mempool_senders,
             metrics: Arc::new(UnifiedEvaluatorMetrics::default()),
             next_trace_id: AtomicU64::new(100),
             next_revision: AtomicU64::new(1),
@@ -5920,12 +6231,56 @@ impl UnifiedOpportunityEvaluator {
             .map(|entry| entry.edge_ids.clone())
     }
 
+    /// Records a `(tx_hash -> sender)` observation into the bounded recent public-mempool cache
+    /// (`C14.3 R2-P0-5`) so subsequent `mev-share` hints sharing `tx_hash` recover the real signer.
+    pub fn record_public_mempool_sender(&self, tx_hash: B256, sender: Address) {
+        self.recent_mempool_senders.record(tx_hash, sender);
+    }
+
+    /// O(1) fast-path cache population for incoming `PublicMempool` / `SimulatedCall` payloads.
+    fn observe_public_mempool_sender(&self, payload: &OrderflowPayload) {
+        match payload {
+            OrderflowPayload::PublicMempool {
+                tx_hash,
+                from,
+                raw_tx,
+                ..
+            } => {
+                if !from.is_zero() {
+                    let effective_hash = if !tx_hash.is_zero() {
+                        *tx_hash
+                    } else if !raw_tx.is_empty() {
+                        keccak256(raw_tx)
+                    } else {
+                        B256::ZERO
+                    };
+                    self.recent_mempool_senders.record(effective_hash, *from);
+                } else if !raw_tx.is_empty() {
+                    if let Ok(dec) = decode_signed_raw_tx(raw_tx.as_ref(), self.config.chain_id) {
+                        self.recent_mempool_senders
+                            .record(dec.tx_hash, dec.sender);
+                        if !tx_hash.is_zero() && *tx_hash != dec.tx_hash {
+                            self.recent_mempool_senders.record(*tx_hash, dec.sender);
+                        }
+                    }
+                }
+            }
+            OrderflowPayload::SimulatedCall(call) => {
+                self.recent_mempool_senders.record(call.tx_hash, call.from);
+            }
+            _ => {}
+        }
+    }
+
     /// Enqueues a transiently R1-failed `MevBlocker`/`Servo`/`PublicMempool` executable victim
-    /// into the bounded next-head retry ring (`C14.2 R1-P0-2`).
+    /// into the bounded next-head retry ring (`C14.2 R1-P0-2`) and emits a concise structured
+    /// `[searcher/pending-victim-retry] action=enqueued ...` line when newly enqueued (`C14.3`).
     fn maybe_enqueue_pending_victim_retry(
         &self,
         task: &OpportunityTask,
         initial_head_block: u64,
+        reason: &str,
+        telemetry: &dyn mev_contracts::TelemetryAndJournal,
     ) -> bool {
         if !matches!(
             task.source,
@@ -5941,7 +6296,7 @@ impl UnifiedOpportunityEvaluator {
         let Some(tx_hash) = extract_victim_retry_dedup_hash(task) else {
             return false;
         };
-        self.pending_victim_retries.enqueue(PendingVictimRetryEntry {
+        let enqueued = self.pending_victim_retries.enqueue(PendingVictimRetryEntry {
             tx_hash,
             initial_head_block,
             source: task.source,
@@ -5952,7 +6307,14 @@ impl UnifiedOpportunityEvaluator {
             r2_targets: task.r2_targets.clone(),
             seed_edge_ids: task.seed_edge_ids.clone(),
             channel_hint: task.channel_hint,
-        })
+        });
+        if enqueued {
+            let _ = telemetry.emit_live_log_line(&format!(
+                "[searcher/pending-victim-retry] action=enqueued source={:?} stream={} headBlock={} txHash={:#x} reason={}",
+                task.source, task.stream_name, initial_head_block, tx_hash, reason,
+            ));
+        }
+        enqueued
     }
 
     /// Automatically drains and re-evaluates up to `4` eligible queued pending victims
@@ -5980,6 +6342,11 @@ impl UnifiedOpportunityEvaluator {
 
         let drain_started_ms = ctx.clock.now_unix_ms();
         let target_block = head_block.saturating_add(1);
+        let drained_count = drained.len();
+        let _ = ctx.telemetry.emit_live_log_line(&format!(
+            "[searcher/pending-victim-retry] action=drained headBlock={} targetBlock={} count={}",
+            head_block, target_block, drained_count,
+        ));
         let mut total_waves = 0u64;
 
         for entry in drained {
@@ -5995,6 +6362,9 @@ impl UnifiedOpportunityEvaluator {
             {
                 break;
             }
+            let entry_source = entry.source;
+            let entry_tx_hash = entry.tx_hash;
+            let entry_stream_name = entry.stream_name.clone();
             let retry_task_id =
                 self.next_trace_id.fetch_add(1, Ordering::Relaxed) | (1u64 << 62);
             let retry_task = OpportunityTask {
@@ -6014,6 +6384,17 @@ impl UnifiedOpportunityEvaluator {
             };
             match self.evaluate_opportunity_task_detailed_inner(&retry_task, ctx, true) {
                 Ok((out, _)) => {
+                    if out.waves_submitted > 0 {
+                        let _ = ctx.telemetry.emit_live_log_line(&format!(
+                            "[searcher/pending-victim-retry] action=submitted source={:?} stream={} headBlock={} targetBlock={} txHash={:#x} waves={}",
+                            entry_source,
+                            entry_stream_name,
+                            head_block,
+                            target_block,
+                            entry_tx_hash,
+                            out.waves_submitted,
+                        ));
+                    }
                     total_waves = total_waves.saturating_add(out.waves_submitted);
                 }
                 Err(err) if is_fatal_infra_error(&err) => return Err(err),
@@ -6026,8 +6407,15 @@ impl UnifiedOpportunityEvaluator {
     }
 
     /// Reconciles pending `StateStream` maker reliability probes targeting `B <= head_block`
-    /// via a single local batched storage read at `(head_block, head_hash)` (`C14.2 R1-P0-4`).
-    fn reconcile_maker_reliability_on_head(&self, head_block: u64, head_hash: B256) {
+    /// via a single local batched storage read at `(head_block, head_hash)` (`C14.2 R1-P0-4`)
+    /// and emits a compact `[searcher/maker-reliability]` log line ONLY when any maker
+    /// transitions state or is currently demoted (`C14.3`).
+    fn reconcile_maker_reliability_on_head(
+        &self,
+        head_block: u64,
+        head_hash: B256,
+        telemetry: &dyn mev_contracts::TelemetryAndJournal,
+    ) {
         if head_block < self.maker_reliability.min_pending_target_block() || head_hash.is_zero() {
             return;
         }
@@ -6060,7 +6448,31 @@ impl UnifiedOpportunityEvaluator {
             });
             verdicts.push((target_block, maker_key, landed));
         }
-        self.maker_reliability.apply_head_verifications(verdicts);
+        let report = self.maker_reliability.apply_head_verifications(verdicts);
+        if !report.newly_demoted.is_empty()
+            || !report.newly_healed.is_empty()
+            || report.demoted_total > 0
+        {
+            let newly_demoted = if report.newly_demoted.is_empty() {
+                "none".to_string()
+            } else {
+                report.newly_demoted.join(",")
+            };
+            let newly_healed = if report.newly_healed.is_empty() {
+                "none".to_string()
+            } else {
+                report.newly_healed.join(",")
+            };
+            let _ = telemetry.emit_live_log_line(&format!(
+                "[searcher/maker-reliability] block={} reconciled={} demoted={} healed={} newlyDemoted={} newlyHealed={}",
+                head_block,
+                report.reconciled,
+                report.demoted_total,
+                report.newly_healed.len(),
+                newly_demoted,
+                newly_healed,
+            ));
+        }
     }
 
     /// Records up to `4` representative `(addr, slot, pre_val_from_l0)` probes per newly-seen
@@ -6912,13 +7324,23 @@ impl UnifiedOpportunityEvaluator {
                         && !task.cancel_token.load(Ordering::Acquire)
                         && is_transient_victim_r1_reason(&err)
                     {
-                        self.maybe_enqueue_pending_victim_retry(task, bundle.snapshot.block_number);
+                        self.maybe_enqueue_pending_victim_retry(
+                            task,
+                            bundle.snapshot.block_number,
+                            &err,
+                            ctx.telemetry,
+                        );
                     }
                     return Ok(Err(format!("victim_tx_invalid:{err}")));
                 }
                 if is_transient_preemption_error(&err) {
                     if !is_pending_victim_retry && !task.cancel_token.load(Ordering::Acquire) {
-                        self.maybe_enqueue_pending_victim_retry(task, bundle.snapshot.block_number);
+                        self.maybe_enqueue_pending_victim_retry(
+                            task,
+                            bundle.snapshot.block_number,
+                            &err,
+                            ctx.telemetry,
+                        );
                     }
                     return Ok(Err(err));
                 }
@@ -6947,7 +7369,12 @@ impl UnifiedOpportunityEvaluator {
                 && !task.cancel_token.load(Ordering::Acquire)
                 && is_retryable_victim_r1_outcome(task.source, &r1, &reason)
             {
-                self.maybe_enqueue_pending_victim_retry(task, bundle.snapshot.block_number);
+                self.maybe_enqueue_pending_victim_retry(
+                    task,
+                    bundle.snapshot.block_number,
+                    &reason,
+                    ctx.telemetry,
+                );
             }
             return Ok(Err(reason));
         }
@@ -8680,20 +9107,26 @@ impl UnifiedOpportunityEvaluator {
         Ok(disp)
     }
 
-    /// `C14.1 ②b`: Emits shadow JSONL + dedicated `[searcher/state-stream-maker-slot]` summary
-    /// marker for a secondary disjoint-maker wave (`maker_slot >= 1`) strictly AFTER `slot0` has
-    /// finalized the single per-frame `[searcher/state-stream]` line (preserving 100% single-line
-    /// parser compatibility for `live-smoke-score.sh` and `latency.py`).
+    /// `C14.1 ②b` + `C14.3 D14`: Stages secondary disjoint-maker wave (`maker_slot >= 1`) under
+    /// its own `(stream, epoch, seq, "slot1")` disposition key, emits the dedicated
+    /// `[searcher/state-stream-maker-slot]` marker line (preserving 100% single-line `[searcher/state-stream]`
+    /// parser compatibility), and finalizes via `record_wave_disposition` so `slot1` lands cleanly
+    /// in `causal-telemetry-summary.json`, SQLite `S9_SIGN_WIRE`, `state-stream-frames.jsonl`,
+    /// and `state-stream-shadow.jsonl` without colliding with `slot0`!
     #[allow(clippy::too_many_arguments)]
     fn record_secondary_maker_slot_telemetry(
         &self,
         ctx: &OpportunityEvalContext<'_>,
         winner: &SettledWaveResult,
         disp: &WaveDisposition,
+        trace_id: i64,
+        parent_block: u64,
+        parent_block_hash: B256,
         stream_name: &str,
         connection_epoch: u64,
         seq: u64,
         maker_slot: usize,
+        received_at_ms: u64,
         eval_started_at_ms: u64,
     ) {
         let total_ms = ctx
@@ -8766,7 +9199,57 @@ impl UnifiedOpportunityEvaluator {
                 edge_ids: winner.wave_candidate.edge_ids.clone(),
                 eval_ms: total_ms,
             };
-            let _ = sink.append_state_stream_shadow_with_extras(&shadow, &shadow_extras);
+            let log_rec = StateStreamLogRecord {
+                stream_name: stream_name.to_string(),
+                connection_epoch,
+                target_block: winner.wave_candidate.target_block,
+                seq,
+                outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+                venues: 1,
+                slots: 1,
+                probed: 0,
+                cycles: 1,
+                r2_cap: 0,
+                r2_ms: 0.0,
+                enum_ms: 0.0,
+                r3a_ms: 0.0,
+                r3a_build_ms: 0.0,
+                r3a_rust_ms: 0.0,
+                total_ms,
+                closure_fallback: false,
+                received_at_ms,
+                queued_at_ms: received_at_ms.min(eval_started_at_ms),
+                eval_started_at_ms,
+                first_wave_ready_at_ms: disp.first_wave_ready_at_ms,
+                r2_cache_hit: None,
+                r2_wit_hit: None,
+                r2_dirty: None,
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: None,
+                best_gross_wei: Some(winner.wave_candidate.gross_profit_wei.to_string()),
+                gas_used: Some(actual_gas_used),
+                reason: None,
+            };
+            let _ = sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+                PendingProfitableFrame {
+                    trace_id,
+                    stream_name: stream_name.to_string(),
+                    connection_epoch,
+                    seq,
+                    target_block: winner.wave_candidate.target_block,
+                    parent_block,
+                    parent_block_hash: format!("{parent_block_hash:#x}"),
+                    is_hot_frame: true,
+                    used_frozen_closure: true,
+                    log_record: log_rec,
+                    recording_facts: empty_recording_facts(),
+                    callback_emit_to_ts_enter_ms: Some(0),
+                    shadow_record: Some(shadow),
+                },
+                None,
+                Some(&shadow_extras),
+            );
         }
 
         let marker_line = format_state_stream_maker_slot_line(&StateStreamMakerSlotLogRecord {
@@ -11003,6 +11486,12 @@ impl UnifiedOpportunityEvaluator {
         // (`RecordedFrameR2Provider`, `warmup_evaluator` cache, or `insert_precomputed_enum_table`).
         self.validate_replay_discipline()?;
 
+        // C14.3 R2-P0-5: O(1) population of bounded recent public-mempool sender cache (`max 1,024`)
+        // before permit shedding or R1 so subsequent `mev-share` hints recover real `from`.
+        if let Some(payload) = task.victim_context.as_ref() {
+            self.observe_public_mempool_sender(payload);
+        }
+
         // C14.2 R1-P0-4: Reconcile any pending StateStream maker landing probes for `B <= H`
         // once per new head via a 1ns atomic fast-path check (< 50 us local read on head boundary,
         // zero RPC, before `StateStream` `slot0`/`slot1` settlement and before `r2_acc_before`).
@@ -11013,6 +11502,7 @@ impl UnifiedOpportunityEvaluator {
                 self.reconcile_maker_reliability_on_head(
                     bundle.snapshot.block_number,
                     bundle.snapshot.block_hash,
+                    ctx.telemetry,
                 );
             }
         }
@@ -13061,14 +13551,20 @@ impl UnifiedOpportunityEvaluator {
             let mut slot1_accepted = false;
             if let Some((ref slot1_winner, ref slot1_disp)) = st.slot1_emitted {
                 if is_state_stream {
+                    let slot1_trace_id =
+                        self.next_trace_id.fetch_add(1, Ordering::Relaxed) as i64;
                     self.record_secondary_maker_slot_telemetry(
                         ctx,
                         slot1_winner,
                         slot1_disp,
+                        slot1_trace_id,
+                        bundle.snapshot.block_number,
+                        bundle.snapshot.block_hash,
                         &stream_name,
                         connection_epoch,
                         seq,
                         1,
+                        received_at_ms,
                         eval_started_at_ms,
                     );
                 }
@@ -37048,6 +37544,892 @@ mod tests {
             emitted_healed[1].candidate.edge_ids,
             vec!["pub_weth_usdc".to_string(), "reliable_b_edge".to_string()],
             "maker B moves cleanly back to slot1 after maker A self-heals"
+        );
+        Ok(())
+    }
+
+    /// Helper: builds EVM runtime bytecode that checks `CALLER == owner`:
+    /// - If `CALLER != owner`: early-returns `STOP` (NO-OP: 0 storage writes, 0 EVM logs, while
+    ///   REVM still records sender `nonce_changed` in `state_diff.accounts` like `26738062 L4201`!).
+    /// - If `CALLER == owner`: executes `SSTORE(0, 1)` and emits `LOG1(topic0)`.
+    fn build_owner_or_noop_storage_log_code(owner: Address, log_topic0: B256) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.push(0x73); // PUSH20 owner
+        code.extend_from_slice(owner.as_slice());
+        code.push(0x33); // CALLER
+        code.push(0x14); // EQ
+        let jpos = code.len();
+        code.extend_from_slice(&[0x60, 0x00, 0x57, 0x00]); // PUSH1 ok_pc; JUMPI; STOP
+        let ok_pc = code.len() as u8;
+        code[jpos + 1] = ok_pc;
+        code.push(0x5b); // JUMPDEST
+        code.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x55]); // SSTORE(0, 1)
+        code.push(0x7f); // PUSH32 log_topic0
+        code.extend_from_slice(log_topic0.as_slice());
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xa1, 0x00]); // LOG1(0, 0, topic0); STOP
+        code
+    }
+
+    /// Helper: builds EVM runtime bytecode that checks `CALLER == owner`:
+    /// - If `CALLER != owner`: reverts with ABI-encoded `Error("Only owner")` (like `26738069 tx[79]`).
+    /// - If `CALLER == owner`: executes `SSTORE(0, 0x42)` and `STOP`.
+    fn build_owner_or_revert_only_owner_code(owner: Address) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.push(0x73); // PUSH20 owner
+        code.extend_from_slice(owner.as_slice());
+        code.push(0x33); // CALLER
+        code.push(0x14); // EQ
+        let jpos = code.len();
+        code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 ok_pc; JUMPI
+        // Revert ABI Error("Only owner"):
+        // memory[0..4] = 0x08c379a0, memory[4..36] = 0x20, memory[36..68] = 10, memory[68..100] = "Only owner"
+        let mut word0 = [0u8; 32];
+        word0[..4].copy_from_slice(&[0x08, 0xc3, 0x79, 0xa0]);
+        code.push(0x7f);
+        code.extend_from_slice(&word0);
+        code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, word0)
+        code.extend_from_slice(&[0x60, 0x20, 0x60, 0x04, 0x52]); // MSTORE(4, 32)
+        code.extend_from_slice(&[0x60, 0x0a, 0x60, 0x24, 0x52]); // MSTORE(36, 10)
+        let mut msg_word = [0u8; 32];
+        msg_word[..10].copy_from_slice(b"Only owner");
+        code.push(0x7f);
+        code.extend_from_slice(&msg_word);
+        code.extend_from_slice(&[0x60, 0x44, 0x52]); // MSTORE(68, "Only owner")
+        code.extend_from_slice(&[0x60, 0x64, 0x60, 0x00, 0xfd]); // REVERT(0, 100)
+        let ok_pc = code.len() as u8;
+        code[jpos + 1] = ok_pc;
+        code.push(0x5b); // JUMPDEST
+        code.extend_from_slice(&[0x60, 0x42, 0x60, 0x00, 0x55, 0x00]); // SSTORE(0, 0x42); STOP
+        code
+    }
+
+    /// `C14.3 R2-P0-5` Regression (`L_r2_victim_02` `26738062 seq=5359` `#1175`):
+    /// - Early-return `mev-share` NO-OP (`from=0x0` -> `STOP`, 0 storage diffs, 0 EVM logs, while
+    ///   REVM inserts sender `0x0` `nonce_changed` and priority-fee `fee_recipient` balance delta,
+    ///   AND SSE JSON contains unexecuted hint `logs`) MUST be rejected with
+    ///   `r1_executed == false`, `status == false`, empty `state_diff`, empty `logs`, and
+    ///   `reason == Some("victim_r1_noop_empty_contract_diff")` — blocking phantom Pass-B waves!
+    /// - When real contract mutation (`SSTORE` + `LOG1`) occurs, R1 passes cleanly and returns
+    ///   ONLY real emitted EVM logs (NOT unexecuted SSE hint logs).
+    #[test]
+    fn c14_3_mev_share_noop_sender_nonce_only_rejected_from_r2_26738062() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_991_000_000);
+        let owner = address!("c143000000000000000000000000000000000001");
+        let l4201_target = address!("c143000000000000000000000000000000004201");
+        let pool_hint_emitter = address!("c14300000000000000000000000000000000beef");
+        let real_topic = B256::repeat_byte(0x99);
+        let hint_only_topic = B256::repeat_byte(0xaa);
+
+        let code = build_owner_or_noop_storage_log_code(owner, real_topic);
+        let revm = seed_memory_revm(
+            SYNTH_PARENT_HASH,
+            26_738_061,
+            &[
+                (
+                    owner,
+                    0,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (l4201_target, 1, U256::ZERO, Some(&code), Vec::new()),
+            ],
+        )?;
+        let sim = RevmVictimTxR1Simulator::new(Arc::clone(&revm));
+        let target_env = WireTargetEnv {
+            number: 26_738_062,
+            timestamp: 1_798_991_000,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: BOTVM_OWNER,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Redacted `mev-share` call (`from` absent -> `0x0`), with hint `logs` AND
+        //    `maxFeePerGas > base_fee` (so BOTH sender `0x0` nonce AND `fee_recipient` balance change!).
+        let noop_hint_json = format!(
+            "{{\"hash\":\"{:#x}\",\"logs\":[{{\"address\":\"{pool_hint_emitter:#x}\",\"topics\":[\"{hint_only_topic:#x}\"],\"data\":\"0x\"}}],\"txs\":[{{\"to\":\"{l4201_target:#x}\",\"callData\":\"0x11223344\",\"maxFeePerGas\":\"0x4a817c800\"}}]}}",
+            B256::repeat_byte(0x62)
+        );
+        let noop_payload = OrderflowPayload::MevShare {
+            hint_hash: B256::repeat_byte(0x62),
+            logs_json: noop_hint_json.clone(),
+        };
+        let noop_out = sim.simulate_victim_r1(&VictimTxR1Request {
+            source: OpportunitySource::MevShare,
+            chain_id: 1,
+            parent_block: 26_738_061,
+            parent_hash: SYNTH_PARENT_HASH,
+            target_env: &target_env,
+            payload: &noop_payload,
+            base_overrides: &[],
+            hot_pool_tier: HotPoolTier::HighPriority,
+            permit_already_held: false,
+            deadline_ms_from_now: Some(500),
+            cancel_flag: &cancel,
+        })?;
+        assert!(noop_out.ok);
+        assert!(
+            !noop_out.r1_executed,
+            "sender-nonce-only early-return NO-OP MUST set r1_executed=false; got {noop_out:?}"
+        );
+        assert!(
+            !noop_out.status,
+            "sender-nonce-only early-return NO-OP MUST set status=false; got {noop_out:?}"
+        );
+        assert_eq!(
+            noop_out.reason.as_deref(),
+            Some("victim_r1_noop_empty_contract_diff"),
+            "expected victim_r1_noop_empty_contract_diff, got {:?}",
+            noop_out.reason
+        );
+        assert!(
+            noop_out.state_diff.accounts.is_empty(),
+            "NO-OP rejection MUST return empty state_diff, got {:?}",
+            noop_out.state_diff.accounts
+        );
+        assert!(
+            noop_out.logs.is_empty(),
+            "NO-OP rejection MUST NOT leak pre-seeded SSE hint logs, got {:?}",
+            noop_out.logs
+        );
+
+        // 2. End-to-end through `UnifiedOpportunityEvaluator`: NO-OP `mev-share` task MUST abort
+        //    at R1 with `victim_r1_noop_empty_contract_diff`, 0 cycles, 0 waves (blocking Pass B!).
+        let tok_a = address!("c1430000000000000000000000000000000000aa");
+        let mk_edge = |eid: &str, pool: Address, tin: Address, tout: Address| StaticEdgeRecord {
+            edge_id: eid.to_string(),
+            pool_address: pool,
+            instance_key: format!("v2:{pool:#x}"),
+            token_in: tin,
+            token_out: tout,
+            state_resource_key: format!("{pool:#x}"),
+            conflict_resources: vec![format!("{pool:#x}")],
+            is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".into(),
+            protocol_action: None,
+            edge_kind: "swap".into(),
+        };
+        let topo = StaticTopology::build(
+            1,
+            "c14-3-noop-fp",
+            SYNTH_PARENT_HASH,
+            vec![
+                mk_edge("e_hint_a", pool_hint_emitter, WETH_ADDRESS, tok_a),
+                mk_edge("e_hint_b", l4201_target, tok_a, WETH_ADDRESS),
+            ],
+        );
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let mut overlay = QuoteOverlay {
+            block_number: 26_738_061,
+            block_hash: SYNTH_PARENT_HASH,
+            ..QuoteOverlay::default()
+        };
+        overlay.quotes.insert(
+            "e_hint_a".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: U256::from(1_200_000_000_000_000_000u128),
+            },
+        );
+        overlay.quotes.insert(
+            "e_hint_b".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: U256::from(1_200_000_000_000_000_000u128),
+            },
+        );
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_738_061,
+            block_hash: SYNTH_PARENT_HASH,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_990_988,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 15_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(overlay),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(addr_index);
+        let wave_sink = RecordingWaveSink::new();
+        let tel = NoopTestTelemetry::new("c14_3_noop");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: &tel,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let noop_task = OpportunityTask {
+            task_id: 14_301,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(noop_payload),
+            channel_hint: None,
+            target_block: Some(26_738_062),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_eval, rec_eval) = evaluator.evaluate_opportunity_task_detailed(&noop_task, &ctx)?;
+        assert_eq!(out_eval.waves_submitted, 0);
+        assert_eq!(rec_eval.enum_cycles_found, 0);
+        assert_eq!(rec_eval.outcome_label, "victim_r1_noop_empty_contract_diff");
+
+        // 3. Control proof: when real `owner` executes `SSTORE(0, 1)` + `LOG1(real_topic)`,
+        //    R1 passes cleanly and returns ONLY real emitted EVM logs (NOT unexecuted hint logs!).
+        let real_payload = OrderflowPayload::MevShare {
+            hint_hash: B256::repeat_byte(0x63),
+            logs_json: format!(
+                "{{\"hash\":\"{:#x}\",\"logs\":[{{\"address\":\"{pool_hint_emitter:#x}\",\"topics\":[\"{hint_only_topic:#x}\"],\"data\":\"0x\"}}],\"txs\":[{{\"from\":\"{owner:#x}\",\"to\":\"{l4201_target:#x}\",\"callData\":\"0x11223344\"}}]}}",
+                B256::repeat_byte(0x63)
+            ),
+        };
+        let real_out = sim.simulate_victim_r1(&VictimTxR1Request {
+            source: OpportunitySource::MevShare,
+            chain_id: 1,
+            parent_block: 26_738_061,
+            parent_hash: SYNTH_PARENT_HASH,
+            target_env: &target_env,
+            payload: &real_payload,
+            base_overrides: &[],
+            hot_pool_tier: HotPoolTier::HighPriority,
+            permit_already_held: false,
+            deadline_ms_from_now: Some(500),
+            cancel_flag: &cancel,
+        })?;
+        assert!(real_out.ok && real_out.status && real_out.r1_executed);
+        assert!(
+            real_out
+                .state_diff
+                .accounts
+                .get(&l4201_target)
+                .is_some_and(|a| !a.slots.is_empty()),
+            "real contract mutation must record storage slot diff on l4201_target"
+        );
+        assert_eq!(
+            real_out.logs.len(),
+            1,
+            "must return ONLY real emitted EVM log (not pre-seeded SSE hint log); got {:?}",
+            real_out.logs
+        );
+        assert_eq!(real_out.logs[0].address, l4201_target);
+        assert_eq!(real_out.logs[0].topics, vec![real_topic]);
+        Ok(())
+    }
+
+    /// `C14.3 R2-P0-5` Regression (`L_r2_victim_01` `26738069 tx[79]` `#1175`):
+    /// - Private redacted `mev-share` call (`from == 0x0`) reverting `"Only owner"` is tagged
+    ///   cleanly as `victim_r1_missing_sender_revert` with empty diff & logs.
+    /// - `extract_victim_hint_from_json_value` extracts `from` from `tx.from`, `tx.sender`,
+    ///   `txs[i].from`, inherited outer `from`, and signed `rawTx`.
+    /// - `UnifiedOpportunityEvaluator`'s bounded `recent_mempool_senders` (`max 1,024` FIFO)
+    ///   populated by an earlier `PublicMempool` tx recovers the exact real `from` for a matching
+    ///   `mev-share` hint (both single-tx and multi-tx bundle) so R1 succeeds instead of reverting!
+    #[test]
+    fn c14_3_mev_share_resolves_from_from_tx_json_and_mempool_cache_26738069() -> Result<(), String>
+    {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_992_000_000);
+        let owner_sk = [0x69u8; 32];
+        let target_contract = address!("c143000000000000000000000000000000007979");
+        let (real_from, signed_raw_tx) = sign_eip1559_raw_tx(
+            owner_sk,
+            1,
+            0,
+            1_000_000_000,
+            20_000_000_000,
+            200_000,
+            target_contract,
+            U256::ZERO,
+            &[0x11, 0x22, 0x33, 0x44],
+        )?;
+        let tx78_hash = keccak256(&signed_raw_tx);
+
+        let code = build_owner_or_revert_only_owner_code(real_from);
+        let revm = seed_memory_revm(
+            SYNTH_PARENT_HASH,
+            26_738_068,
+            &[
+                (
+                    real_from,
+                    0,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (target_contract, 1, U256::ZERO, Some(&code), Vec::new()),
+            ],
+        )?;
+        let target_env = WireTargetEnv {
+            number: 26_738_069,
+            timestamp: 1_798_992_000,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 10_000_000_000,
+            fee_recipient: BOTVM_OWNER,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Parser extracts `from` from `tx.from`, `tx.sender`, `txs[i].from`, inherited outer
+        //    `from`, AND signed `rawTx`.
+        for (label, json_str) in [
+            (
+                "tx.from",
+                format!("{{\"tx\":{{\"from\":\"{real_from:#x}\",\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}}}"),
+            ),
+            (
+                "tx.sender",
+                format!("{{\"tx\":{{\"sender\":\"{real_from:#x}\",\"to\":\"{target_contract:#x}\",\"calldata\":\"0x11223344\"}}}}"),
+            ),
+            (
+                "txs[i].from",
+                format!("{{\"hash\":\"{tx78_hash:#x}\",\"txs\":[{{\"from\":\"{real_from:#x}\",\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}]}}"),
+            ),
+            (
+                "inherited_outer_from",
+                format!("{{\"from\":\"{real_from:#x}\",\"txs\":[{{\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}]}}"),
+            ),
+            (
+                "signed_rawTx",
+                format!("{{\"rawTx\":\"0x{}\"}}", hex::encode(&signed_raw_tx)),
+            ),
+        ] {
+            let val: Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+            let mut parsed = ParsedVictimHintPayload::default();
+            extract_victim_hint_from_json_value(&val, &mut parsed);
+            assert_eq!(parsed.calls.len(), 1, "{label}: expected 1 call");
+            assert_eq!(
+                parsed.calls[0].from, real_from,
+                "{label}: failed to extract real_from"
+            );
+        }
+
+        // 2. Redacted private `mev-share` call (`from` absent and hash unknown) reverts "Only owner"
+        //    -> tagged cleanly as `victim_r1_missing_sender_revert` with empty state_diff!
+        let sim = RevmVictimTxR1Simulator::new(Arc::clone(&revm));
+        let unknown_hash = B256::repeat_byte(0xee);
+        let redacted_payload = OrderflowPayload::MevShare {
+            hint_hash: unknown_hash,
+            logs_json: format!(
+                "{{\"hash\":\"{unknown_hash:#x}\",\"txs\":[{{\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}]}}"
+            ),
+        };
+        let rev_out = sim.simulate_victim_r1(&VictimTxR1Request {
+            source: OpportunitySource::MevShare,
+            chain_id: 1,
+            parent_block: 26_738_068,
+            parent_hash: SYNTH_PARENT_HASH,
+            target_env: &target_env,
+            payload: &redacted_payload,
+            base_overrides: &[],
+            hot_pool_tier: HotPoolTier::HighPriority,
+            permit_already_held: false,
+            deadline_ms_from_now: Some(500),
+            cancel_flag: &cancel,
+        })?;
+        assert!(rev_out.ok);
+        assert!(!rev_out.status);
+        assert_eq!(
+            rev_out.reason.as_deref(),
+            Some("victim_r1_missing_sender_revert"),
+            "redacted from=0x0 revert MUST be tagged victim_r1_missing_sender_revert; got {rev_out:?}"
+        );
+        assert!(rev_out.state_diff.accounts.is_empty());
+        assert!(rev_out.logs.is_empty());
+
+        // 3. `UnifiedOpportunityEvaluator` recent public-mempool sender cache (`max 1,024` FIFO):
+        //    First observe `PublicMempool` tx (even with `from == Address::ZERO` in wrapper so it
+        //    recovers signer from `raw_tx`!), then evaluate `mev-share` with matching `tx78_hash`
+        //    and omitted `from` -> recovers `real_from`, executes R1 cleanly, reaches R2!
+        let tok_x = address!("c143000000000000000000000000000000000078");
+        let topo = StaticTopology::build(
+            1,
+            "c14-3-from-fp",
+            SYNTH_PARENT_HASH,
+            vec![StaticEdgeRecord {
+                edge_id: "e_target_pool".into(),
+                pool_address: target_contract,
+                instance_key: format!("v2:{target_contract:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: tok_x,
+                state_resource_key: format!("{target_contract:#x}"),
+                conflict_resources: vec![format!("{target_contract:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }],
+        );
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_738_068,
+            block_hash: SYNTH_PARENT_HASH,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_991_988,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 15_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        )
+        .with_address_index(addr_index);
+        let wave_sink = RecordingWaveSink::new();
+        let tel = NoopTestTelemetry::new("c14_3_from_cache");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: &tel,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        // Feed PublicMempool task carrying signed `raw_tx` (with `from: Address::ZERO` to prove
+        // O(1) signer recovery from signed `raw_tx` populates `recent_mempool_senders` too!).
+        let pm_task = OpportunityTask {
+            task_id: 14_310,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: tx78_hash,
+                from: Address::ZERO,
+                to: Some(target_contract),
+                raw_tx: signed_raw_tx,
+            }),
+            channel_hint: None,
+            target_block: Some(26_738_069),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let _ = evaluator.evaluate_opportunity_task_detailed(&pm_task, &ctx)?;
+        assert_eq!(
+            evaluator.recent_mempool_senders.lookup(tx78_hash),
+            Some(real_from),
+            "PublicMempool ingestion MUST populate recent_mempool_senders with real_from"
+        );
+
+        // Now submit the redacted `mev-share` event matching `tx78_hash` (NO `from` in JSON!):
+        // MUST recover `real_from`, pass R1 storage mutation, and reach R2 (`victim_r2_no_quotes`,
+        // NOT `victim_r1_missing_sender_revert`!)!
+        let ms_task = OpportunityTask {
+            task_id: 14_311,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevShare {
+                hint_hash: tx78_hash,
+                logs_json: format!(
+                    "{{\"hash\":\"{tx78_hash:#x}\",\"txs\":[{{\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}]}}"
+                ),
+            }),
+            channel_hint: None,
+            target_block: Some(26_738_069),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (_, ms_rec) = evaluator.evaluate_opportunity_task_detailed(&ms_task, &ctx)?;
+        assert_eq!(
+            ms_rec.outcome_label, "victim_r2_no_quotes",
+            "mev-share with cached mempool tx_hash MUST recover real_from and pass R1 into R2; got {}",
+            ms_rec.outcome_label
+        );
+
+        // Also test multi-tx bundle shape (`txs[i].hash`) directly via `victim_tx_simulator`!
+        let bundle_hash = B256::repeat_byte(0xbb);
+        let bundle_payload = OrderflowPayload::MevShare {
+            hint_hash: bundle_hash,
+            logs_json: format!(
+                "{{\"hash\":\"{bundle_hash:#x}\",\"txs\":[{{\"hash\":\"{tx78_hash:#x}\",\"to\":\"{target_contract:#x}\",\"callData\":\"0x11223344\"}}]}}"
+            ),
+        };
+        let bundle_out = evaluator
+            .victim_tx_simulator
+            .simulate_victim_r1(&VictimTxR1Request {
+                source: OpportunitySource::MevShare,
+                chain_id: 1,
+                parent_block: 26_738_068,
+                parent_hash: SYNTH_PARENT_HASH,
+                target_env: &target_env,
+                payload: &bundle_payload,
+                base_overrides: &[],
+                hot_pool_tier: HotPoolTier::HighPriority,
+                permit_already_held: false,
+                deadline_ms_from_now: Some(500),
+                cancel_flag: &cancel,
+            })?;
+        assert!(
+            bundle_out.ok && bundle_out.status && bundle_out.r1_executed,
+            "multi-tx bundle txs[i].hash MUST recover real_from from cache and mutate storage; got {bundle_out:?}"
+        );
+        assert_eq!(
+            bundle_out
+                .state_diff
+                .accounts
+                .get(&target_contract)
+                .and_then(|a| a.slots.get(&B256::ZERO)),
+            Some(&B256::from(U256::from(0x42u64).to_be_bytes::<32>()))
+        );
+
+        // 4. Verify bounded FIFO eviction at `RECENT_MEMPOOL_SENDERS_MAX_ENTRIES` (1,024)!
+        let cache = RecentMempoolSenderCache::new();
+        let first_hash = B256::from(U256::from(1u64).to_be_bytes::<32>());
+        for i in 1u64..=(RECENT_MEMPOOL_SENDERS_MAX_ENTRIES as u64 + 1) {
+            let h = B256::from(U256::from(i).to_be_bytes::<32>());
+            let s = Address::from_slice(&U256::from(i).to_be_bytes::<32>()[12..]);
+            cache.record(h, s);
+        }
+        assert_eq!(cache.len(), RECENT_MEMPOOL_SENDERS_MAX_ENTRIES);
+        assert_eq!(
+            cache.lookup(first_hash),
+            None,
+            "oldest entry must be FIFO-evicted once cache exceeds 1,024 entries"
+        );
+        let newest_hash = B256::from(
+            U256::from(RECENT_MEMPOOL_SENDERS_MAX_ENTRIES as u64 + 1).to_be_bytes::<32>(),
+        );
+        assert!(cache.lookup(newest_hash).is_some());
+        Ok(())
+    }
+
+    /// `C14.3` Compact Runtime Observability Logs:
+    /// Verifies zero-spam structured log lines for BOTH:
+    /// 1. `[searcher/pending-victim-retry] action=enqueued|drained ...`
+    /// 2. `[searcher/maker-reliability] block=... reconciled=... demoted=... healed=...`
+    #[test]
+    fn c14_3_runtime_observability_logs_pending_retry_and_maker_reliability() -> Result<(), String>
+    {
+        struct CapturingTelemetry {
+            contract: RunDirContract,
+            lines: Mutex<Vec<String>>,
+        }
+        impl CapturingTelemetry {
+            fn new() -> Self {
+                Self {
+                    contract: RunDirContract::from_run_dir("/tmp/c14-3-cap-tel"),
+                    lines: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_lines(&self) -> Vec<String> {
+                std::mem::take(&mut *self.lines.lock().unwrap_or_else(|p| p.into_inner()))
+            }
+        }
+        impl TelemetryAndJournal for CapturingTelemetry {
+            fn run_dir_contract(&self) -> &RunDirContract {
+                &self.contract
+            }
+            fn emit_live_log_line(&self, line: &str) -> Result<(), String> {
+                self.lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(line.to_string());
+                Ok(())
+            }
+            fn record_block_timing(
+                &self,
+                _timing: &mev_contracts::BlockTimingRecord,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn record_wave_disposition(&self, _disp: &WaveDisposition) -> Result<(), String> {
+                Ok(())
+            }
+            fn record_trace_event(
+                &self,
+                _row: &mev_contracts::SqlTraceEventRow,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn execute_ordered_shutdown(
+                &self,
+                _had_gap: bool,
+            ) -> Result<Vec<mev_contracts::ShutdownPhase>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_993_000_000);
+        let pool_addr = address!("c143000000000000000000000000000000009999");
+        let probe_slot = U256::from(7u64);
+        let base_block = 26_739_000u64;
+        let block_hash_for = |bn: u64| keccak256(format!("c14-3-obs-log:{bn}"));
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+        let seed_pool_slot = |bn: u64, val: U256| {
+            let bh = block_hash_for(bn);
+            revm.state_db().seed_verified_block_state(
+                bn,
+                bh,
+                vec![(
+                    pool_addr,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: alloy_primitives::KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                )],
+                vec![((pool_addr, probe_slot), val)],
+                Vec::new(),
+                &[(bn, bh)],
+            );
+        };
+        seed_pool_slot(base_block, U256::ZERO);
+        let topo = StaticTopology::build(1, "c14-3-obs-fp", block_hash_for(base_block), Vec::new());
+        let mk_snap = |bn: u64, epoch: u64| {
+            Arc::new(BlockSnapshot {
+                execution_epoch: epoch,
+                graph_generation: 1,
+                block_number: bn,
+                block_hash: block_hash_for(bn),
+                parent_hash: block_hash_for(bn.saturating_sub(1)),
+                timestamp_sec: 1_798_993_000 + bn.saturating_sub(base_block) * 12,
+                base_fee_per_gas_wei: 1_000_000_000,
+                next_base_fee_wei: 1_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 15_000_000,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(QuoteOverlay::default()),
+            })
+        };
+        let snap0 = mk_snap(base_block, 1);
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap0)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snap0), CommitSnapshotMeta::default())?;
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let cap_tel = CapturingTelemetry::new();
+
+        // 1. PendingVictimRetryRing enqueue + duplicate (silent) + drain log lines:
+        let retry_hash = B256::repeat_byte(0x44);
+        let mb_task = OpportunityTask {
+            task_id: 14_350,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap0),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash: retry_hash,
+                hint_json: "{}".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(base_block + 1),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(evaluator.maybe_enqueue_pending_victim_retry(
+            &mb_task,
+            base_block,
+            "victim_reverted",
+            &cap_tel
+        ));
+        // Duplicate enqueue is silently ignored (0 extra log lines!).
+        assert!(!evaluator.maybe_enqueue_pending_victim_retry(
+            &mb_task,
+            base_block,
+            "victim_reverted",
+            &cap_tel
+        ));
+        let enq_lines = cap_tel.take_lines();
+        assert_eq!(enq_lines.len(), 1);
+        assert!(
+            enq_lines[0].starts_with("[searcher/pending-victim-retry] action=enqueued ")
+                && enq_lines[0].contains("reason=victim_reverted"),
+            "unexpected enqueue log: {}",
+            enq_lines[0]
+        );
+
+        let snap1 = mk_snap(base_block + 1, 2);
+        seed_pool_slot(base_block + 1, U256::ZERO);
+        r2_overlay.commit_block_snapshot(Arc::clone(&snap1), CommitSnapshotMeta::default())?;
+        let bundle1 = r2_overlay.current_committed_bundle();
+        let wave_sink = RecordingWaveSink::new();
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: &cap_tel,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let cancel_false = Arc::new(AtomicBool::new(false));
+        let _ = evaluator.reeval_pending_victims_on_head(&bundle1, &ctx, &cancel_false)?;
+        let drain_lines = cap_tel.take_lines();
+        assert!(
+            drain_lines
+                .iter()
+                .any(|l| l.starts_with("[searcher/pending-victim-retry] action=drained ")
+                    && l.contains("count=1")),
+            "expected [searcher/pending-victim-retry] action=drained line; got {drain_lines:?}"
+        );
+
+        // 2. MakerLandingReliabilityTracker reconciliation log: silent when healthy, logs on
+        //    demotion (12th zero-landing block) and logs on self-heal (13th landed block)!
+        for i in 1u64..=12 {
+            let bn = base_block + i;
+            let bh = block_hash_for(bn);
+            seed_pool_slot(bn, U256::ZERO);
+            evaluator.maker_reliability.record_probes(
+                bn,
+                vec![(
+                    "venue:ghost-maker".to_string(),
+                    vec![MakerSlotProbe {
+                        address: pool_addr,
+                        slot: probe_slot,
+                        pre_val: U256::ZERO,
+                    }],
+                )],
+            );
+            evaluator.reconcile_maker_reliability_on_head(bn, bh, &cap_tel);
+            let lines = cap_tel.take_lines();
+            if i < 12 {
+                assert!(
+                    lines.is_empty(),
+                    "must emit ZERO spam before demotion (step {i}); got {lines:?}"
+                );
+            } else {
+                assert_eq!(lines.len(), 1);
+                assert!(
+                    lines[0].starts_with("[searcher/maker-reliability] block=")
+                        && lines[0].contains("reconciled=1")
+                        && lines[0].contains("demoted=1")
+                        && lines[0].contains("healed=0")
+                        && lines[0].contains("newlyDemoted=venue:ghost-maker"),
+                    "unexpected demotion log: {}",
+                    lines[0]
+                );
+            }
+        }
+
+        // Heal on block 13 when slot mutates on-chain:
+        let bn_heal = base_block + 13;
+        let bh_heal = block_hash_for(bn_heal);
+        seed_pool_slot(bn_heal, U256::from(1u64));
+        evaluator.maker_reliability.record_probes(
+            bn_heal,
+            vec![(
+                "venue:ghost-maker".to_string(),
+                vec![MakerSlotProbe {
+                    address: pool_addr,
+                    slot: probe_slot,
+                    pre_val: U256::ZERO,
+                }],
+            )],
+        );
+        evaluator.reconcile_maker_reliability_on_head(bn_heal, bh_heal, &cap_tel);
+        let heal_lines = cap_tel.take_lines();
+        assert_eq!(heal_lines.len(), 1);
+        assert!(
+            heal_lines[0].starts_with("[searcher/maker-reliability] block=")
+                && heal_lines[0].contains("reconciled=1")
+                && heal_lines[0].contains("demoted=0")
+                && heal_lines[0].contains("healed=1")
+                && heal_lines[0].contains("newlyHealed=venue:ghost-maker"),
+            "unexpected heal log: {}",
+            heal_lines[0]
         );
         Ok(())
     }
